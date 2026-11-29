@@ -6,8 +6,8 @@
 //! scrolling column rather than a uniform list; hosts page long lists.
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, Render, ScrollHandle,
-    SharedString, Window, div, prelude::*,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, Hsla, KeyDownEvent, Render,
+    ScrollHandle, SharedString, Stateful, Window, div, prelude::*,
 };
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
@@ -207,24 +207,12 @@ impl<D: ListDelegate> List<D> {
     fn render_row(
         &mut self,
         ix: usize,
-        row: ListRow,
+        mut row: ListRow,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
-        // A row with a state is tinted in its color, a pill's look at a card's scale.
-        let accent = row.state.map(|tone| theme.state_color(tone));
-        let (fill, rest, strong): (Hsla, Hsla, Hsla) = match accent {
-            Some(c) => (Theme::dim(c, CARD_FILL), Theme::dim(c, CARD_BORDER), c),
-            None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
-        };
-        let border = if self.selected == Some(ix) {
-            strong
-        } else {
-            rest
-        };
         let hover = theme.selection_bg;
-        let glyph = row.state.map(|tone| state_badge(tone, 20.0, &theme));
         let chevron = row.expanded.map(|open| {
             let icon = if open {
                 Icon::ChevronDown
@@ -247,92 +235,21 @@ impl<D: ListDelegate> List<D> {
                     this.delegate.toggle(ix, cx);
                     cx.notify();
                 }))
+                .into_any_element()
         });
-        let meta = row.meta.into_iter().fold(
-            div().flex().flex_row().items_center().gap(ui_px(14.0)),
-            |m, v| {
-                m.child(
-                    div()
-                        .text_size(ui_px(12.0))
-                        .text_color(theme.text_tertiary)
-                        .whitespace_nowrap()
-                        .child(v),
-                )
-            },
-        );
-        // One line, like the job page's task rows: the title and badge keep their room, the
-        // subtitle and then the arguments give way, clipped, when the line runs short.
-        let args = row.args.into_iter().fold(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(ui_px(4.0)),
-            |line, (key, value)| line.child(arg_pill(key, value, &theme)),
-        );
-        let head = div()
-            .h(ui_px(ROW_HEIGHT - 2.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(ui_px(10.0))
-            .children(glyph)
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(ui_px(320.0))
-                    .truncate()
-                    .text_color(theme.text_primary)
-                    .child(row.title),
-            )
-            .children(row.badge.map(|b| {
-                div()
-                    .flex_none()
-                    .px(ui_px(6.0))
-                    .rounded(ui_px(crate::row::PILL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border_primary)
-                    .text_size(ui_px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(b)
-            }))
-            .children(row.subtitle.map(|s| {
-                div()
-                    .flex_shrink(1.0)
-                    .min_w_0()
-                    .truncate()
-                    .text_size(ui_px(12.0))
-                    .text_color(theme.text_tertiary)
-                    .child(s)
-            }))
-            .child(args)
-            .child(meta)
-            .children(chevron);
         let detail = (row.expanded == Some(true))
             .then(|| self.delegate.detail(ix, window, cx))
             .flatten();
-        let card = div()
-            .id(("list-row", ix))
-            .flex()
-            .flex_col()
-            .px(ui_px(10.0))
-            .rounded(ui_px(crate::CONTROL_RADIUS))
-            .border_1()
-            .border_color(border)
-            .bg(fill)
-            .cursor_pointer()
-            .hover(move |s| s.border_color(strong))
-            .child(head)
+        let section = row.section.take();
+        let card = row
+            .card(("list-row", ix), self.selected == Some(ix), chevron, &theme)
             .children(detail.map(|d| div().pl(ui_px(28.0)).pb(ui_px(6.0)).child(d)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = Some(ix);
                 this.delegate.open(ix, window, cx);
                 cx.notify();
             }));
-        match row.section {
+        match section {
             Some(title) => div()
                 .flex()
                 .flex_col()
@@ -348,6 +265,103 @@ impl<D: ListDelegate> List<D> {
                 .into_any_element(),
             None => card.into_any_element(),
         }
+    }
+}
+
+impl ListRow {
+    /// The row as a card, for a [`List`] or for a host that draws rows of its own inside a
+    /// page that already scrolls. `trailing` ends the line, such as a [`List`]'s chevron; the
+    /// caller adds the click and anything under the line. `section` is not drawn.
+    pub fn card(
+        self,
+        id: impl Into<ElementId>,
+        selected: bool,
+        trailing: Option<AnyElement>,
+        theme: &Theme,
+    ) -> Stateful<Div> {
+        // A row with a state is tinted in its color, a pill's look at a card's scale.
+        let accent = self.state.map(|tone| theme.state_color(tone));
+        let (fill, rest, strong): (Hsla, Hsla, Hsla) = match accent {
+            Some(c) => (Theme::dim(c, CARD_FILL), Theme::dim(c, CARD_BORDER), c),
+            None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
+        };
+        let glyph = self.state.map(|tone| state_badge(tone, 20.0, theme));
+        let meta = self.meta.into_iter().fold(
+            div().flex().flex_row().items_center().gap(ui_px(14.0)),
+            |m, v| {
+                m.child(
+                    div()
+                        .text_size(ui_px(12.0))
+                        .text_color(theme.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(v),
+                )
+            },
+        );
+        // One line, like the job page's task rows: the title and badge keep their room, the
+        // subtitle and then the arguments give way, clipped, when the line runs short.
+        let args = self.args.into_iter().fold(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(4.0)),
+            |line, (key, value)| line.child(arg_pill(key, value, theme)),
+        );
+        let head = div()
+            .h(ui_px(ROW_HEIGHT - 2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(10.0))
+            .children(glyph)
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(ui_px(320.0))
+                    .truncate()
+                    .text_color(theme.text_primary)
+                    .child(self.title),
+            )
+            .children(self.badge.map(|b| {
+                div()
+                    .flex_none()
+                    .px(ui_px(6.0))
+                    .rounded(ui_px(crate::row::PILL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .text_size(ui_px(11.0))
+                    .text_color(theme.text_secondary)
+                    .child(b)
+            }))
+            .children(self.subtitle.map(|s| {
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui_px(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(s)
+            }))
+            .child(args)
+            .child(meta)
+            .children(trailing);
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .px(ui_px(10.0))
+            .rounded(ui_px(crate::CONTROL_RADIUS))
+            .border_1()
+            .border_color(if selected { strong } else { rest })
+            .bg(fill)
+            .text_size(ui_px(13.0))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(strong))
+            .child(head)
     }
 }
 
