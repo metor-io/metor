@@ -59,7 +59,11 @@ fn model() -> GraphModel {
             },
         })
         .collect();
-    GraphModel { nodes, edges }
+    GraphModel {
+        nodes,
+        edges,
+        ..Default::default()
+    }
 }
 
 fn main() {

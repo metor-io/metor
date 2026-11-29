@@ -1,9 +1,13 @@
 //! A pan-and-zoom view of a directed graph, laid out left to right in layers.
 //!
 //! [`GraphView`] is generic over what it draws: the app hands it a [`GraphModel`] of labelled
-//! nodes and edges, and hears back through [`GraphEvent`]. Layout runs on the UI thread, since
-//! the web has no threads, and only when the set of nodes, sizes or edges changes; a change of
-//! state or label only repaints.
+//! nodes, groups and edges, and hears back through [`GraphEvent`]. Layout runs on the UI thread,
+//! since the web has no threads, and only when the set of nodes, sizes, edges or collapsed groups
+//! changes; a change of state or label only repaints.
+//!
+//! A [`GraphGroup`] is a box with a header and a sub-graph of its own, such as a CI job and its
+//! tasks. Layout is recursive: each expanded group's sub-graph is laid out first, and the box it
+//! needs is then one node of the outer graph.
 
 mod layout;
 
@@ -26,6 +30,17 @@ const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 2.0;
 /// Length of an edge's arrowhead at zoom 1.
 const ARROW: f32 = 7.0;
+/// Height of a group's header at zoom 1.
+const HEADER: f32 = 32.0;
+/// Room around a group's sub-graph, inside its box. More than the box's radius, so the corners
+/// of the nodes inside stay clear of the box's.
+const PAD: f32 = 10.0;
+/// Narrowest a group's box gets, so a collapsed one still shows its label.
+const GROUP_MIN_WIDTH: f32 = 220.0;
+/// Width of the header's collapse toggle, from the box's left edge.
+const TOGGLE: f32 = 28.0;
+/// Corner radius of a group's box: a card's (metor-panel STYLE.md).
+const GROUP_RADIUS: f32 = 6.0;
 
 /// One node: what it shows and how much room it takes at zoom 1.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,31 +91,104 @@ pub struct GraphEdge {
     pub style: EdgeStyle,
 }
 
-/// The nodes and edges a [`GraphView`] draws.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GraphModel {
+/// A box with a header and a sub-graph inside, drawn as one node of the outer graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphGroup {
+    /// The app's id for the group, unique among the model's nodes and groups.
+    pub id: u64,
+    pub label: SharedString,
+    /// The state dot's tone and the box's border, or neither.
+    pub state: Option<StateTone>,
+    /// Short text after the label, such as a progress count.
+    pub badge: Option<SharedString>,
+    /// Secondary text at the header's right, such as a duration.
+    pub detail: Option<SharedString>,
+    /// Draws the header alone. The app flips it on [`GraphEvent::GroupToggled`].
+    pub collapsed: bool,
+    /// The sub-graph's nodes, with ids unique in the whole model.
     pub nodes: Vec<GraphNode>,
+    /// Edges between this group's nodes. Edges to anything outside the group are skipped.
     pub edges: Vec<GraphEdge>,
 }
 
+impl GraphGroup {
+    /// An expanded, empty group.
+    pub fn new(id: u64, label: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            state: None,
+            badge: None,
+            detail: None,
+            collapsed: false,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+}
+
+/// The nodes, groups and edges a [`GraphView`] draws. `edges` connect top-level nodes and
+/// groups; each group holds its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphModel {
+    pub nodes: Vec<GraphNode>,
+    pub groups: Vec<GraphGroup>,
+    pub edges: Vec<GraphEdge>,
+}
+
+/// Hashes the parts of a graph that layout depends on.
+fn hash_graph(nodes: &[GraphNode], edges: &[GraphEdge], hasher: &mut DefaultHasher) {
+    nodes.len().hash(hasher);
+    for node in nodes {
+        node.id.hash(hasher);
+        f32::from(node.size.width).to_bits().hash(hasher);
+        f32::from(node.size.height).to_bits().hash(hasher);
+    }
+    edges.len().hash(hasher);
+    for edge in edges {
+        (edge.from, edge.to).hash(hasher);
+    }
+}
+
+/// Lays out one flat graph.
+fn layout_graph(nodes: &[GraphNode], edges: &[GraphEdge]) -> Layout {
+    let nodes: Vec<NodeSpec> = nodes
+        .iter()
+        .map(|node| NodeSpec {
+            id: node.id,
+            width: node.size.width.into(),
+            height: node.size.height.into(),
+        })
+        .collect();
+    let edges: Vec<(u64, u64)> = edges.iter().map(|e| (e.from, e.to)).collect();
+    Layout::compute(&nodes, &edges, Spacing::default())
+}
+
 impl GraphModel {
-    /// A hash of everything layout depends on: ids, sizes and edges, but not labels or states.
+    /// A hash of everything layout depends on: ids, sizes, edges and which groups are collapsed,
+    /// but not labels or states.
     fn structure_hash(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        for node in &self.nodes {
-            node.id.hash(&mut hasher);
-            f32::from(node.size.width).to_bits().hash(&mut hasher);
-            f32::from(node.size.height).to_bits().hash(&mut hasher);
-        }
-        self.edges.len().hash(&mut hasher);
-        for edge in &self.edges {
-            (edge.from, edge.to).hash(&mut hasher);
+        hash_graph(&self.nodes, &self.edges, &mut hasher);
+        for group in &self.groups {
+            (group.id, group.collapsed).hash(&mut hasher);
+            if !group.collapsed {
+                hash_graph(&group.nodes, &group.edges, &mut hasher);
+            }
         }
         hasher.finish()
     }
 
-    fn layout(&self) -> Layout {
-        let nodes: Vec<NodeSpec> = self
+    /// Lays out each expanded group's sub-graph, then the outer graph of nodes and group boxes.
+    fn drawing(&self) -> Drawing {
+        let inner: Vec<Option<Layout>> = self
+            .groups
+            .iter()
+            .map(|g| {
+                (!g.collapsed && !g.nodes.is_empty()).then(|| layout_graph(&g.nodes, &g.edges))
+            })
+            .collect();
+        let specs: Vec<NodeSpec> = self
             .nodes
             .iter()
             .map(|node| NodeSpec {
@@ -108,9 +196,135 @@ impl GraphModel {
                 width: node.size.width.into(),
                 height: node.size.height.into(),
             })
+            .chain(self.groups.iter().zip(&inner).map(|(g, inner)| {
+                let (width, height) = group_size(inner.as_ref());
+                NodeSpec {
+                    id: g.id,
+                    width,
+                    height,
+                }
+            }))
             .collect();
         let edges: Vec<(u64, u64)> = self.edges.iter().map(|e| (e.from, e.to)).collect();
-        Layout::compute(&nodes, &edges, Spacing::default())
+        Drawing {
+            outer: Layout::compute(&specs, &edges, Spacing::default()),
+            inner,
+        }
+    }
+
+    /// Every edge's style, top-level and inside groups, by its ends.
+    fn edge_styles(&self) -> std::collections::HashMap<(u64, u64), EdgeStyle> {
+        self.edges
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| &g.edges))
+            .map(|edge| ((edge.from, edge.to), edge.style))
+            .collect()
+    }
+}
+
+/// The box a group needs around its laid-out sub-graph, or for its header alone.
+fn group_size(inner: Option<&Layout>) -> (f32, f32) {
+    match inner {
+        Some(l) => (
+            (l.width + 2.0 * PAD).max(GROUP_MIN_WIDTH),
+            HEADER + l.height + PAD,
+        ),
+        None => (GROUP_MIN_WIDTH, HEADER),
+    }
+}
+
+/// A laid-out model.
+#[derive(Clone, Debug, PartialEq)]
+struct Drawing {
+    /// The top-level nodes, then the groups, in model order.
+    outer: Layout,
+    /// Each group's sub-graph, in the group's own coordinates; `None` while collapsed or empty.
+    inner: Vec<Option<Layout>>,
+}
+
+/// What a point of the graph falls on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    /// A top-level node or a node inside a group.
+    Node(u64),
+    /// A group's header, outside its toggle.
+    Header(u64),
+    /// A group's collapse toggle.
+    Toggle(u64),
+}
+
+/// One drawn rect, in canvas units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl Rect {
+    fn contains(&self, (px, py): (f32, f32)) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+}
+
+impl From<Placement> for Rect {
+    fn from(p: Placement) -> Self {
+        Self {
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+        }
+    }
+}
+
+impl Drawing {
+    /// The offset of group `g`'s sub-graph from the canvas origin.
+    fn inner_origin(&self, nodes: usize, g: usize) -> (f32, f32) {
+        let p = self.outer.nodes[nodes + g];
+        (p.x + PAD, p.y + HEADER)
+    }
+
+    /// The rect of node `n` of group `g`, in canvas units.
+    fn member_rect(&self, nodes: usize, g: usize, n: usize) -> Option<Rect> {
+        let inner = self.inner[g].as_ref()?;
+        let (ox, oy) = self.inner_origin(nodes, g);
+        let p = inner.nodes[n];
+        Some(Rect {
+            x: ox + p.x,
+            y: oy + p.y,
+            ..Rect::from(p)
+        })
+    }
+
+    /// What `point`, in canvas units, falls on; the innermost thing wins.
+    fn hit(&self, model: &GraphModel, point: (f32, f32)) -> Option<Hit> {
+        let top = model.nodes.len();
+        for (g, group) in model.groups.iter().enumerate() {
+            let rect = Rect::from(self.outer.nodes[top + g]);
+            if !rect.contains(point) {
+                continue;
+            }
+            for (n, node) in group.nodes.iter().enumerate() {
+                if self
+                    .member_rect(top, g, n)
+                    .is_some_and(|r| r.contains(point))
+                {
+                    return Some(Hit::Node(node.id));
+                }
+            }
+            if point.1 <= rect.y + HEADER {
+                return Some(if point.0 <= rect.x + TOGGLE {
+                    Hit::Toggle(group.id)
+                } else {
+                    Hit::Header(group.id)
+                });
+            }
+            return None;
+        }
+        let index = self.outer.node_at(point)?;
+        (index < top).then(|| Hit::Node(model.nodes[index].id))
     }
 }
 
@@ -119,7 +333,13 @@ impl GraphModel {
 pub enum GraphEvent {
     /// A node was clicked, or `enter` was pressed on the selected one.
     NodeClicked(u64),
+    /// The pointer moved onto a node or a group's header, or off them.
     NodeHovered(Option<u64>),
+    /// A group's header was clicked outside its toggle, or `enter` was pressed on the selected
+    /// group.
+    GroupClicked(u64),
+    /// A group's collapse toggle was clicked. The app flips [`GraphGroup::collapsed`].
+    GroupToggled(u64),
 }
 
 /// A graph laid out left to right, with drag to pan, wheel or pinch to zoom around the cursor,
@@ -130,7 +350,7 @@ pub enum GraphEvent {
 /// [`fit`]: GraphView::fit
 pub struct GraphView {
     model: GraphModel,
-    layout: Layout,
+    drawing: Drawing,
     structure: u64,
     viewport: Viewport,
     /// The view's bounds from the last paint, in window coordinates.
@@ -156,7 +376,7 @@ impl GraphView {
     /// A view of `model`, laid out now and fitted to the view when first drawn.
     pub fn new(model: GraphModel, cx: &mut Context<Self>) -> Self {
         Self {
-            layout: model.layout(),
+            drawing: model.drawing(),
             structure: model.structure_hash(),
             model,
             viewport: Viewport::with_zoom_range(MIN_ZOOM, MAX_ZOOM),
@@ -175,21 +395,30 @@ impl GraphView {
         &self.model
     }
 
-    /// The layout of the current model, in unzoomed canvas units.
+    /// The layout of the current model's top level, in unzoomed canvas units: its nodes, then
+    /// its groups' boxes.
     pub fn layout(&self) -> &Layout {
-        &self.layout
+        &self.drawing.outer
     }
 
-    /// Replaces the model. Layout reruns only when ids, sizes or edges changed.
+    /// The layout of group `id`'s sub-graph, relative to the group's content origin, or `None`
+    /// while it is collapsed or empty.
+    pub fn group_layout(&self, id: u64) -> Option<&Layout> {
+        let g = self.model.groups.iter().position(|g| g.id == id)?;
+        self.drawing.inner[g].as_ref()
+    }
+
+    /// Replaces the model. Layout reruns only when ids, sizes, edges or collapsed groups
+    /// changed.
     pub fn set_model(&mut self, model: GraphModel, cx: &mut Context<Self>) {
         let structure = model.structure_hash();
         if structure != self.structure {
-            self.layout = model.layout();
+            self.drawing = model.drawing();
             self.structure = structure;
         }
         self.model = model;
-        let nodes = &self.model.nodes;
-        let known = |id: Option<u64>| id.filter(|id| nodes.iter().any(|node| node.id == *id));
+        let model = &self.model;
+        let known = |id: Option<u64>| id.filter(|id| model.contains(*id));
         let (selected, hovered, highlighted) = (
             known(self.selected),
             known(self.hovered),
@@ -224,30 +453,26 @@ impl GraphView {
         cx.notify();
     }
 
-    fn index_of(&self, id: u64) -> Option<usize> {
-        self.model.nodes.iter().position(|node| node.id == id)
-    }
-
     fn extent(&self) -> Point<f32> {
-        point(self.layout.width, self.layout.height)
+        point(self.drawing.outer.width, self.drawing.outer.height)
     }
 
     fn apply_fit(&mut self, view: Size<f32>) {
         let mut fitted = self.viewport.fitted(self.extent(), view);
         // Center the graph in whatever room the fit leaves.
         fitted.scroll = point(
-            ((view.width - self.layout.width * fitted.zoom) / 2.0).max(0.0),
-            ((view.height - self.layout.height * fitted.zoom) / 2.0).max(0.0),
+            ((view.width - self.drawing.outer.width * fitted.zoom) / 2.0).max(0.0),
+            ((view.height - self.drawing.outer.height * fitted.zoom) / 2.0).max(0.0),
         );
         self.viewport = fitted;
         self.needs_fit = false;
     }
 
-    /// The node under `position`, in window coordinates.
-    fn node_at(&self, position: Point<Pixels>) -> Option<u64> {
-        let origin = self.bounds?.origin;
-        hit_test(&self.layout, self.viewport, position - origin)
-            .map(|index| self.model.nodes[index].id)
+    /// What is under `position`, in window coordinates.
+    fn hit_at(&self, position: Point<Pixels>) -> Option<Hit> {
+        let local = position - self.bounds?.origin;
+        let canvas = self.viewport.to_canvas(point(local.x.into(), local.y.into()));
+        self.drawing.hit(&self.model, (canvas.x, canvas.y))
     }
 
     fn on_mouse_down(
@@ -257,14 +482,23 @@ impl GraphView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        match self.node_at(event.position) {
-            Some(id) => {
+        let event = match self.hit_at(event.position) {
+            Some(Hit::Node(id)) => {
                 self.selected = Some(id);
-                cx.emit(GraphEvent::NodeClicked(id));
-                cx.notify();
+                GraphEvent::NodeClicked(id)
             }
-            None => self.pan = Some(event.position),
-        }
+            Some(Hit::Header(id)) => {
+                self.selected = Some(id);
+                GraphEvent::GroupClicked(id)
+            }
+            Some(Hit::Toggle(id)) => GraphEvent::GroupToggled(id),
+            None => {
+                self.pan = Some(event.position);
+                return;
+            }
+        };
+        cx.emit(event);
+        cx.notify();
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -280,7 +514,9 @@ impl GraphView {
             cx.notify();
             return;
         }
-        let hovered = self.node_at(event.position);
+        let hovered = self.hit_at(event.position).map(|hit| match hit {
+            Hit::Node(id) | Hit::Header(id) | Hit::Toggle(id) => id,
+        });
         if hovered != self.hovered {
             self.hovered = hovered;
             cx.emit(GraphEvent::NodeHovered(hovered));
@@ -313,32 +549,98 @@ impl GraphView {
         let key = event.keystroke.key.as_str();
         if key == "enter" {
             if let Some(id) = self.selected {
-                cx.emit(GraphEvent::NodeClicked(id));
+                let is_group = self.model.groups.iter().any(|g| g.id == id);
+                cx.emit(if is_group {
+                    GraphEvent::GroupClicked(id)
+                } else {
+                    GraphEvent::NodeClicked(id)
+                });
             }
             return;
         }
         let Some(direction) = Step::from_key(key) else {
             return;
         };
-        let next = match self.selected.and_then(|id| self.index_of(id)) {
-            Some(from) => {
-                let ids: Vec<u64> = self.model.nodes.iter().map(|node| node.id).collect();
-                step(&self.layout, &ids, from, direction)
+        let next = match self.selected {
+            // Moves within whichever layout holds the selection: the top level, or a group's.
+            Some(id) => {
+                let (layout, ids) = self.scope_of(id);
+                ids.iter()
+                    .position(|&i| i == id)
+                    .and_then(|from| step(layout, &ids, from, direction))
+                    .map(|to| ids[to])
             }
-            None => (!self.model.nodes.is_empty()).then_some(0),
+            None => self.top_ids().first().copied(),
         };
         if let Some(next) = next {
-            self.selected = Some(self.model.nodes[next].id);
+            self.selected = Some(next);
             cx.stop_propagation();
             cx.notify();
         }
     }
 
-    fn render_node(&self, index: usize, theme: &Theme) -> impl IntoElement + use<> {
-        let node = &self.model.nodes[index];
-        let placement = self.layout.nodes[index];
+    /// The ids of the top level, in layout order: nodes, then groups.
+    fn top_ids(&self) -> Vec<u64> {
+        self.model
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .chain(self.model.groups.iter().map(|g| g.id))
+            .collect()
+    }
+
+    /// The layout holding `id` and the ids of that layout, in its order.
+    fn scope_of(&self, id: u64) -> (&Layout, Vec<u64>) {
+        for (g, group) in self.model.groups.iter().enumerate() {
+            if let Some(inner) = &self.drawing.inner[g]
+                && group.nodes.iter().any(|n| n.id == id)
+            {
+                return (inner, group.nodes.iter().map(|n| n.id).collect());
+            }
+        }
+        (&self.drawing.outer, self.top_ids())
+    }
+
+    /// The screen rect of `rect`, if any of it is in view.
+    fn on_screen(&self, rect: Rect) -> Option<(Point<f32>, Size<f32>)> {
         let zoom = self.viewport.zoom;
-        let at = self.viewport.to_screen(point(placement.x, placement.y));
+        let at = self.viewport.to_screen(point(rect.x, rect.y));
+        let size = size(rect.width * zoom, rect.height * zoom);
+        if let Some(bounds) = self.bounds {
+            let view = bounds.size;
+            let off = at.x >= f32::from(view.width)
+                || at.y >= f32::from(view.height)
+                || at.x + size.width <= 0.0
+                || at.y + size.height <= 0.0;
+            if off {
+                return None;
+            }
+        }
+        Some((at, size))
+    }
+
+    /// Every node to draw, top-level and inside expanded groups, with its canvas rect.
+    fn node_rects(&self) -> Vec<(&GraphNode, Rect)> {
+        let top = self.model.nodes.len();
+        let mut out: Vec<(&GraphNode, Rect)> = self
+            .model
+            .nodes
+            .iter()
+            .zip(&self.drawing.outer.nodes)
+            .map(|(node, p)| (node, Rect::from(*p)))
+            .collect();
+        for (g, group) in self.model.groups.iter().enumerate() {
+            for (n, node) in group.nodes.iter().enumerate() {
+                if let Some(rect) = self.drawing.member_rect(top, g, n) {
+                    out.push((node, rect));
+                }
+            }
+        }
+        out
+    }
+
+    fn render_node(&self, node: &GraphNode, rect: Rect, theme: &Theme) -> Option<gpui::Div> {
+        let (at, size) = self.on_screen(rect)?;
         let selected = self.selected == Some(node.id);
         let border = if self.highlighted == Some(node.id) {
             theme.line_color
@@ -352,12 +654,12 @@ impl GraphView {
         } else {
             theme.bg_elevated
         };
-        div()
+        let node_div = div()
             .absolute()
             .left(px(at.x))
             .top(px(at.y))
-            .w(px(placement.width * zoom))
-            .h(px(placement.height * zoom))
+            .w(px(size.width))
+            .h(px(size.height))
             .flex()
             .flex_row()
             .items_center()
@@ -395,47 +697,162 @@ impl GraphView {
                         .text_color(theme.text_tertiary)
                         .child(detail),
                 )
-            })
+            });
+        Some(node_div)
     }
 
-    /// Indices of the nodes whose rect is on screen.
-    fn visible_nodes(&self) -> Vec<usize> {
-        let Some(bounds) = self.bounds else {
-            return (0..self.model.nodes.len()).collect();
-        };
-        let view = bounds.size;
+    /// The border color of an item, by focus and then by `state`.
+    fn border(&self, id: u64, state: Option<StateTone>, theme: &Theme) -> Hsla {
+        if self.highlighted == Some(id) {
+            theme.line_color
+        } else if self.selected == Some(id) {
+            theme.text_secondary
+        } else if let Some(tone) = state {
+            theme.state_color(tone)
+        } else {
+            theme.border_primary
+        }
+    }
+
+    /// A group's border and header. Its fill is painted under the edges, with them.
+    fn render_group(&self, g: usize, theme: &Theme) -> Option<gpui::Div> {
+        let group = &self.model.groups[g];
+        let rect = Rect::from(self.drawing.outer.nodes[self.model.nodes.len() + g]);
+        let (at, size) = self.on_screen(rect)?;
         let zoom = self.viewport.zoom;
-        (0..self.model.nodes.len())
-            .filter(|&index| {
-                let p = self.layout.nodes[index];
-                let at = self.viewport.to_screen(point(p.x, p.y));
-                at.x < f32::from(view.width)
-                    && at.y < f32::from(view.height)
-                    && at.x + p.width * zoom > 0.0
-                    && at.y + p.height * zoom > 0.0
+        let header_bg = if self.hovered == Some(group.id) {
+            theme.selection_bg
+        } else {
+            gpui::transparent_black()
+        };
+        let chevron = if group.collapsed {
+            crate::Icon::ChevronRight
+        } else {
+            crate::Icon::ChevronDown
+        };
+        let header = div()
+            .w_full()
+            .h(px(HEADER * zoom))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(6.0))
+            .pr(ui_px(8.0))
+            .rounded_t(ui_px(GROUP_RADIUS))
+            .bg(header_bg)
+            .text_size(ui_px(12.0))
+            .text_color(theme.text_primary)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(TOGGLE * zoom))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(chevron.svg(12.0, theme.text_secondary)),
+            )
+            .when_some(group.state, |row, tone| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .size(ui_px(8.0))
+                        .rounded_full()
+                        .bg(theme.state_color(tone)),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(group.label.clone()),
+            )
+            .when_some(group.badge.clone(), |row, badge| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(ui_px(6.0))
+                        .rounded(ui_px(crate::row::PILL_RADIUS))
+                        .border_1()
+                        .border_color(theme.border_primary)
+                        .text_size(ui_px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child(badge),
+                )
+            })
+            .when_some(group.detail.clone(), |row, detail| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_px(11.0))
+                        .text_color(theme.text_tertiary)
+                        .child(detail),
+                )
+            });
+        Some(
+            div()
+                .absolute()
+                .left(px(at.x))
+                .top(px(at.y))
+                .w(px(size.width))
+                .h(px(size.height))
+                .rounded(ui_px(GROUP_RADIUS))
+                .border_1()
+                .border_color(self.border(group.id, group.state, theme))
+                .overflow_hidden()
+                .child(header),
+        )
+    }
+
+    /// Each group's fill, painted under the edges so the edges inside it show.
+    fn group_fills(&self, theme: &Theme) -> Vec<(Bounds<f32>, Hsla)> {
+        let top = self.model.nodes.len();
+        self.model
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(g, group)| {
+                let (at, size) = self.on_screen(Rect::from(self.drawing.outer.nodes[top + g]))?;
+                let fill = match group.state {
+                    Some(tone) => Theme::dim(theme.state_color(tone), 0.06),
+                    None => theme.bg_primary,
+                };
+                Some((Bounds::new(at, size), fill))
             })
             .collect()
     }
 
-    /// Each route as it is painted, styled by its edge and by whether it touches the focus.
+    /// Each route as it is painted, styled by its edge and by whether it touches the focus:
+    /// the top level's, then each expanded group's, offset into its box.
     fn strokes(&self, theme: &Theme) -> Vec<Stroke> {
-        let styles: std::collections::HashMap<(u64, u64), EdgeStyle> = self
-            .model
-            .edges
-            .iter()
-            .map(|edge| ((edge.from, edge.to), edge.style))
-            .collect();
+        let styles = self.model.edge_styles();
         let focus = self.hovered.or(self.selected);
-        self.layout
+        let top = self.model.nodes.len();
+        let offset = |g: usize| self.drawing.inner_origin(top, g);
+        let routes = self
+            .drawing
+            .outer
             .routes
             .iter()
-            .map(|route| {
+            .map(|route| (route, (0.0, 0.0)))
+            .chain(
+                self.drawing
+                    .inner
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(g, inner)| Some((inner.as_ref()?, offset(g))))
+                    .flat_map(|(inner, at)| inner.routes.iter().map(move |r| (r, at))),
+            );
+        routes
+            .map(|(route, (dx, dy))| {
                 let touches_focus = focus.is_some_and(|id| route.from == id || route.to == id);
                 Stroke {
                     points: route
                         .points
                         .iter()
-                        .map(|&(x, y)| self.viewport.to_screen(point(x, y)))
+                        .map(|&(x, y)| self.viewport.to_screen(point(x + dx, y + dy)))
                         .collect(),
                     dashed: styles.get(&(route.from, route.to)) == Some(&EdgeStyle::Dashed),
                     color: if touches_focus {
@@ -446,6 +863,17 @@ impl GraphView {
                 }
             })
             .collect()
+    }
+}
+
+impl GraphModel {
+    /// Whether a node or group has `id`.
+    fn contains(&self, id: u64) -> bool {
+        self.nodes.iter().any(|n| n.id == id)
+            || self
+                .groups
+                .iter()
+                .any(|g| g.id == id || g.nodes.iter().any(|n| n.id == id))
     }
 }
 
@@ -569,11 +997,16 @@ impl Render for GraphView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let strokes = self.strokes(&theme);
+        let fills = self.group_fills(&theme);
         let zoom = self.viewport.zoom;
+        // Group boxes first, so the nodes inside them draw on top.
+        let groups: Vec<_> = (0..self.model.groups.len())
+            .filter_map(|g| self.render_group(g, &theme))
+            .collect();
         let nodes: Vec<_> = self
-            .visible_nodes()
+            .node_rects()
             .into_iter()
-            .map(|index| self.render_node(index, &theme))
+            .filter_map(|(node, rect)| self.render_node(node, rect, &theme))
             .collect();
         let view = cx.entity().downgrade();
         div()
@@ -610,6 +1043,14 @@ impl Render for GraphView {
                         bounds.origin
                     },
                     move |_, origin, window, _| {
+                        let radius = px(GROUP_RADIUS * zoom);
+                        for (bounds, color) in &fills {
+                            let bounds = Bounds::new(
+                                origin + point(px(bounds.origin.x), px(bounds.origin.y)),
+                                size(px(bounds.size.width), px(bounds.size.height)),
+                            );
+                            window.paint_quad(gpui::fill(bounds, *color).corner_radii(radius));
+                        }
                         for stroke in &strokes {
                             paint_stroke(stroke, origin, zoom, window);
                         }
@@ -620,7 +1061,11 @@ impl Render for GraphView {
             )
             .child(Zoomed::new(
                 zoom,
-                div().absolute().size_full().children(nodes),
+                div()
+                    .absolute()
+                    .size_full()
+                    .children(groups)
+                    .children(nodes),
             ))
     }
 }
@@ -640,6 +1085,107 @@ mod tests {
         // 10 -> 20 -> 40 and 10 -> 30 -> 40: two nodes share the middle layer.
         let edges = [(10, 20), (10, 30), (20, 40), (30, 40)];
         Layout::compute(&nodes, &edges, Spacing::default())
+    }
+
+    fn edge(from: u64, to: u64) -> GraphEdge {
+        GraphEdge {
+            from,
+            to,
+            style: EdgeStyle::Solid,
+        }
+    }
+
+    /// A lone node feeding an expanded group of two tasks, which feeds a collapsed group.
+    fn grouped() -> GraphModel {
+        GraphModel {
+            nodes: vec![GraphNode::new(1, "solo")],
+            groups: vec![
+                GraphGroup {
+                    nodes: vec![GraphNode::new(10, "a"), GraphNode::new(11, "b")],
+                    edges: vec![edge(10, 11)],
+                    ..GraphGroup::new(2, "job")
+                },
+                GraphGroup {
+                    collapsed: true,
+                    nodes: vec![GraphNode::new(20, "hidden")],
+                    ..GraphGroup::new(3, "other")
+                },
+            ],
+            edges: vec![edge(1, 2), edge(2, 3)],
+        }
+    }
+
+    #[test]
+    fn groups_are_boxes_around_their_sub_graph() {
+        let model = grouped();
+        let d = model.drawing();
+        let (solo, job, other) = (d.outer.nodes[0], d.outer.nodes[1], d.outer.nodes[2]);
+        assert_eq!((solo.layer, job.layer, other.layer), (0, 1, 2));
+        let inner = d.inner[0].as_ref().unwrap();
+        assert_eq!(job.width, (inner.width + 2.0 * PAD).max(GROUP_MIN_WIDTH));
+        assert_eq!(job.height, HEADER + inner.height + PAD);
+        // Both tasks sit inside the box, below its header, laid out left to right.
+        let (a, b) = (
+            d.member_rect(1, 0, 0).unwrap(),
+            d.member_rect(1, 0, 1).unwrap(),
+        );
+        for r in [a, b] {
+            assert!(r.x >= job.x + PAD && r.x + r.width <= job.x + job.width);
+            assert!(r.y >= job.y + HEADER && r.y + r.height <= job.y + job.height);
+        }
+        assert!(b.x > a.x);
+        // A collapsed group is its header alone, and lays nothing out inside.
+        assert!(d.inner[1].is_none());
+        assert_eq!((other.width, other.height), (GROUP_MIN_WIDTH, HEADER));
+        assert_eq!(d.member_rect(1, 1, 0), None);
+    }
+
+    #[test]
+    fn hits_prefer_the_innermost_item() {
+        let model = grouped();
+        let d = model.drawing();
+        let center = |r: Rect| (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        let job = Rect::from(d.outer.nodes[1]);
+        assert_eq!(
+            d.hit(&model, center(d.member_rect(1, 0, 0).unwrap())),
+            Some(Hit::Node(10))
+        );
+        assert_eq!(
+            d.hit(&model, (job.x + TOGGLE / 2.0, job.y + HEADER / 2.0)),
+            Some(Hit::Toggle(2))
+        );
+        assert_eq!(
+            d.hit(&model, (job.x + job.width - 4.0, job.y + HEADER / 2.0)),
+            Some(Hit::Header(2))
+        );
+        // Empty room inside the box is background, so a drag there pans.
+        assert_eq!(
+            d.hit(&model, (job.x + 2.0, job.y + job.height - 2.0)),
+            None
+        );
+        assert_eq!(
+            d.hit(&model, center(Rect::from(d.outer.nodes[0]))),
+            Some(Hit::Node(1))
+        );
+        // The collapsed group's hidden node can't be hit.
+        let other = Rect::from(d.outer.nodes[2]);
+        assert_eq!(
+            d.hit(&model, (other.x + other.width - 4.0, other.y + 4.0)),
+            Some(Hit::Header(3))
+        );
+    }
+
+    #[test]
+    fn collapsing_relays_out_but_relabelling_does_not() {
+        let model = grouped();
+        let mut relabelled = model.clone();
+        relabelled.groups[0].label = "renamed".into();
+        relabelled.groups[0].state = Some(StateTone::Failure);
+        assert_eq!(model.structure_hash(), relabelled.structure_hash());
+        let mut collapsed = model.clone();
+        collapsed.groups[0].collapsed = true;
+        assert_ne!(model.structure_hash(), collapsed.structure_hash());
+        assert!(collapsed.contains(11), "a collapsed group's nodes still belong to it");
     }
 
     #[test]
