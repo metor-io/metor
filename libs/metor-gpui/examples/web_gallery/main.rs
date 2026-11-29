@@ -11,7 +11,7 @@ use gpui::{
     div, prelude::*, px, size,
 };
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
-use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphModel, GraphNode, GraphView};
+use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
 use metor_gpui::{
     Banner, Column, ColumnSort, Icon, IconAssets, Modal, StateTone, Table, TableDelegate,
     font_family, side_tab, side_tabs, theme,
@@ -111,7 +111,11 @@ fn graph_model() -> GraphModel {
         StateTone::Queued,
         StateTone::Idle,
     ];
-    GraphModel {
+    // The tasks inside a job's box, and two more jobs: one depending on it, one its child.
+    let build = GraphGroup {
+        state: Some(StateTone::Active),
+        badge: Some(format!("3/{}", tasks.len()).into()),
+        detail: Some("1m 12s".into()),
         nodes: tasks
             .iter()
             .enumerate()
@@ -129,6 +133,35 @@ fn graph_model() -> GraphModel {
                 style: EdgeStyle::Solid,
             })
             .collect(),
+        ..GraphGroup::new(100, "#42 build")
+    };
+    let deploy = GraphGroup {
+        state: Some(StateTone::Idle),
+        badge: Some("0/2".into()),
+        collapsed: true,
+        ..GraphGroup::new(101, "#43 deploy")
+    };
+    let docs = GraphGroup {
+        state: Some(StateTone::Success),
+        badge: Some("1/1".into()),
+        collapsed: true,
+        ..GraphGroup::new(102, "#44 docs")
+    };
+    GraphModel {
+        groups: vec![build, deploy, docs],
+        edges: vec![
+            GraphEdge {
+                from: 100,
+                to: 101,
+                style: EdgeStyle::Solid,
+            },
+            GraphEdge {
+                from: 100,
+                to: 102,
+                style: EdgeStyle::Dashed,
+            },
+        ],
+        ..Default::default()
     }
 }
 
