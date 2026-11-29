@@ -76,6 +76,14 @@ pub trait ListDelegate: Sized + 'static {
     fn empty(&self) -> Option<SharedString> {
         None
     }
+    /// What follows the last row, such as a "Load more" button.
+    fn footer(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) -> Option<AnyElement> {
+        None
+    }
     /// Called at the start of each render, before rows are read.
     fn before_render(&mut self, _cx: &mut Context<List<Self>>) {}
 }
@@ -312,6 +320,7 @@ impl<D: ListDelegate> Render for List<D> {
             })
             .collect();
         let empty = (n == 0).then(|| self.delegate.empty()).flatten();
+        let footer = self.delegate.footer(window, cx);
         div()
             .id("list")
             .track_focus(&self.focus)
@@ -326,6 +335,7 @@ impl<D: ListDelegate> Render for List<D> {
             .text_size(ui_px(13.0))
             .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
             .children(rows)
+            .children(footer)
     }
 }
 
