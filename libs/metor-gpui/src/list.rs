@@ -42,17 +42,38 @@ impl ListRow {
     }
 }
 
-/// The glyph for a state, as the CLI draws it.
-pub fn state_glyph(tone: StateTone) -> &'static str {
+/// The icon for a state.
+pub fn state_icon(tone: StateTone) -> Icon {
     match tone {
-        StateTone::Success => "✓",
-        StateTone::Failure => "✗",
-        StateTone::Active => "●",
-        StateTone::Queued => "○",
-        StateTone::Cancelled => "⊘",
-        StateTone::Skipped => "↷",
-        StateTone::Idle => "◌",
+        StateTone::Success => Icon::Check,
+        StateTone::Failure => Icon::Close,
+        StateTone::Active => Icon::Play,
+        StateTone::Queued => Icon::Pause,
+        StateTone::Cancelled => Icon::Cancel,
+        StateTone::Skipped => Icon::SkipForward,
+        StateTone::Idle => Icon::Dot,
     }
+}
+
+/// How strongly a row card is tinted in its state's color: lighter than a pill's
+/// [`ACCENT_FILL`](crate::row::ACCENT_FILL), since a card covers far more area.
+const CARD_FILL: f32 = 0.10;
+/// How strongly a row card's border shows its state's color.
+const CARD_BORDER: f32 = 0.45;
+
+/// A state as a square badge `size` tall: the state's icon on a dimmed fill of its color, like
+/// the alarm panel's acknowledge button.
+pub fn state_badge(tone: StateTone, size: f32, theme: &Theme) -> gpui::Div {
+    let color = theme.state_color(tone);
+    div()
+        .flex_none()
+        .size(ui_px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(ui_px(crate::CONTROL_RADIUS))
+        .bg(Theme::dim(color, 0.25))
+        .child(state_icon(tone).svg(size * 0.55, color))
 }
 
 /// The data behind a [`List`].
@@ -163,22 +184,19 @@ impl<D: ListDelegate> List<D> {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = theme(cx);
-        let failed = row.state == Some(StateTone::Failure);
-        let border: Hsla = if self.selected == Some(ix) {
-            theme.text_secondary
-        } else if failed {
-            Theme::dim(theme.state_color(StateTone::Failure), 0.6)
+        // A row with a state is tinted in its color, a pill's look at a card's scale.
+        let accent = row.state.map(|tone| theme.state_color(tone));
+        let (fill, rest, strong): (Hsla, Hsla, Hsla) = match accent {
+            Some(c) => (Theme::dim(c, CARD_FILL), Theme::dim(c, CARD_BORDER), c),
+            None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
+        };
+        let border = if self.selected == Some(ix) {
+            strong
         } else {
-            theme.border_primary
+            rest
         };
         let hover = theme.selection_bg;
-        let glyph = row.state.map(|tone| {
-            div()
-                .flex_none()
-                .w(ui_px(16.0))
-                .text_color(theme.state_color(tone))
-                .child(state_glyph(tone))
-        });
+        let glyph = row.state.map(|tone| state_badge(tone, 20.0, &theme));
         let chevron = row.expanded.map(|open| {
             let icon = if open {
                 Icon::ChevronDown
@@ -226,7 +244,7 @@ impl<D: ListDelegate> List<D> {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(ui_px(2.0))
+                    .gap(ui_px(1.0))
                     .child(
                         div()
                             .flex()
@@ -270,17 +288,17 @@ impl<D: ListDelegate> List<D> {
             .id(("list-row", ix))
             .flex()
             .flex_col()
-            .gap(ui_px(8.0))
-            .px(ui_px(12.0))
-            .py(ui_px(10.0))
+            .gap(ui_px(6.0))
+            .px(ui_px(10.0))
+            .py(ui_px(6.0))
             .rounded(ui_px(CARD_RADIUS))
             .border_1()
             .border_color(border)
-            .bg(theme.bg_elevated)
+            .bg(fill)
             .cursor_pointer()
-            .hover(move |s| s.bg(hover))
+            .hover(move |s| s.border_color(strong))
             .child(head)
-            .children(detail.map(|d| div().pl(ui_px(26.0)).child(d)))
+            .children(detail.map(|d| div().pl(ui_px(30.0)).child(d)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = Some(ix);
                 this.delegate.open(ix, window, cx);
@@ -330,9 +348,10 @@ impl<D: ListDelegate> Render for List<D> {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap(ui_px(8.0))
-            .p(ui_px(12.0))
+            .gap(ui_px(6.0))
+            .p(ui_px(10.0))
             .text_size(ui_px(13.0))
+            .line_height(gpui::relative(1.5))
             .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
             .children(rows)
             .children(footer)
@@ -344,10 +363,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glyphs_match_the_cli() {
-        assert_eq!(state_glyph(StateTone::Success), "✓");
-        assert_eq!(state_glyph(StateTone::Failure), "✗");
-        assert_eq!(state_glyph(StateTone::Active), "●");
+    fn finished_states_have_check_and_cross_icons() {
+        assert_eq!(state_icon(StateTone::Success), Icon::Check);
+        assert_eq!(state_icon(StateTone::Failure), Icon::Close);
     }
 
     #[test]
