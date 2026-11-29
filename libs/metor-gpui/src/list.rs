@@ -12,8 +12,8 @@ use gpui::{
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
 
-/// Corner radius of a row card: a card's (metor-panel STYLE.md).
-const CARD_RADIUS: f32 = 6.0;
+/// Height of a row's line, borders included: the job page's task rows'.
+const ROW_HEIGHT: f32 = 34.0;
 
 /// One row as a [`List`] draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +25,9 @@ pub struct ListRow {
     pub badge: Option<SharedString>,
     /// The muted second line.
     pub subtitle: Option<SharedString>,
+    /// Named values shown as pills after the subtitle, such as a run's arguments. They are
+    /// clipped first when the line runs short.
+    pub args: Vec<(SharedString, SharedString)>,
     /// Right-aligned values, such as a runner, a duration and an age.
     pub meta: Vec<SharedString>,
     /// `None` for a row with nothing to expand; otherwise whether it is expanded.
@@ -74,6 +77,31 @@ pub fn state_badge(tone: StateTone, size: f32, theme: &Theme) -> gpui::Div {
         .rounded(ui_px(crate::CONTROL_RADIUS))
         .bg(Theme::dim(color, 0.25))
         .child(state_icon(tone).svg(size * 0.55, color))
+}
+
+/// A named value as a pill: the name muted, the value in full text color, on the tag pills'
+/// fill. A run's arguments look like this wherever they are shown.
+pub fn arg_pill(
+    key: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(ui_px(4.0))
+        .px(ui_px(6.0))
+        .rounded(ui_px(crate::row::PILL_RADIUS))
+        .bg(theme.pill_bg)
+        .border_1()
+        .border_color(theme.pill_border)
+        .text_size(ui_px(11.0))
+        .line_height(gpui::relative(1.4))
+        .whitespace_nowrap()
+        .child(div().text_color(theme.text_tertiary).child(key.into()))
+        .child(div().text_color(theme.text_primary).child(value.into()))
 }
 
 /// The data behind a [`List`].
@@ -232,7 +260,21 @@ impl<D: ListDelegate> List<D> {
                 )
             },
         );
+        // One line, like the job page's task rows: the title and badge keep their room, the
+        // subtitle and then the arguments give way, clipped, when the line runs short.
+        let args = row.args.into_iter().fold(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(4.0)),
+            |line, (key, value)| line.child(arg_pill(key, value, &theme)),
+        );
         let head = div()
+            .h(ui_px(ROW_HEIGHT - 2.0))
             .flex()
             .flex_row()
             .items_center()
@@ -240,45 +282,33 @@ impl<D: ListDelegate> List<D> {
             .children(glyph)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(ui_px(1.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(ui_px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.text_primary)
-                                    .child(row.title),
-                            )
-                            .children(row.badge.map(|b| {
-                                div()
-                                    .flex_none()
-                                    .px(ui_px(6.0))
-                                    .rounded(ui_px(crate::row::PILL_RADIUS))
-                                    .border_1()
-                                    .border_color(theme.border_primary)
-                                    .text_size(ui_px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(b)
-                            })),
-                    )
-                    .children(row.subtitle.map(|s| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(ui_px(12.0))
-                            .text_color(theme.text_tertiary)
-                            .child(s)
-                    })),
+                    .flex_none()
+                    .max_w(ui_px(320.0))
+                    .truncate()
+                    .text_color(theme.text_primary)
+                    .child(row.title),
             )
+            .children(row.badge.map(|b| {
+                div()
+                    .flex_none()
+                    .px(ui_px(6.0))
+                    .rounded(ui_px(crate::row::PILL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .text_size(ui_px(11.0))
+                    .text_color(theme.text_secondary)
+                    .child(b)
+            }))
+            .children(row.subtitle.map(|s| {
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui_px(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(s)
+            }))
+            .child(args)
             .child(meta)
             .children(chevron);
         let detail = (row.expanded == Some(true))
@@ -288,17 +318,15 @@ impl<D: ListDelegate> List<D> {
             .id(("list-row", ix))
             .flex()
             .flex_col()
-            .gap(ui_px(6.0))
             .px(ui_px(10.0))
-            .py(ui_px(6.0))
-            .rounded(ui_px(CARD_RADIUS))
+            .rounded(ui_px(crate::CONTROL_RADIUS))
             .border_1()
             .border_color(border)
             .bg(fill)
             .cursor_pointer()
             .hover(move |s| s.border_color(strong))
             .child(head)
-            .children(detail.map(|d| div().pl(ui_px(30.0)).child(d)))
+            .children(detail.map(|d| div().pl(ui_px(28.0)).pb(ui_px(6.0)).child(d)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = Some(ix);
                 this.delegate.open(ix, window, cx);
@@ -348,10 +376,9 @@ impl<D: ListDelegate> Render for List<D> {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap(ui_px(6.0))
-            .p(ui_px(10.0))
+            .gap(ui_px(4.0))
+            .p(ui_px(16.0))
             .text_size(ui_px(13.0))
-            .line_height(gpui::relative(1.5))
             .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
             .children(rows)
             .children(footer)

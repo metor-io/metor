@@ -216,6 +216,14 @@ impl ListDelegate for JobList {
         ListRow {
             state: Some(tone),
             badge: (ix == 0).then(|| "release #3".into()),
+            args: if ix == 0 {
+                vec![
+                    ("ref".into(), "main".into()),
+                    ("env".into(), "staging".into()),
+                ]
+            } else {
+                Vec::new()
+            },
             subtitle: Some(format!("job #{} · 3 tasks", 40 + ix).into()),
             meta: vec![
                 "local-1".into(),
