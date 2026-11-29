@@ -13,14 +13,15 @@ use gpui::{
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
 use metor_gpui::{
-    Banner, Column, ColumnSort, Icon, IconAssets, Modal, StateTone, Table, TableDelegate,
-    font_family, side_tab, side_tabs, theme,
+    Banner, Column, ColumnSort, Icon, IconAssets, List, ListDelegate, ListRow, Modal, StateTone,
+    Table, TableDelegate, font_family, side_tab, side_tabs, theme,
 };
 use smallvec::smallvec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Jobs,
+    List,
     Graph,
     Timeline,
 }
@@ -200,9 +201,65 @@ fn gantt_model() -> GanttModel {
     }
 }
 
+/// The jobs as row cards, with the failed one expandable.
+struct JobList {
+    open: Option<usize>,
+}
+
+impl ListDelegate for JobList {
+    fn rows_count(&self) -> usize {
+        JOBS.len()
+    }
+
+    fn row(&self, ix: usize, _cx: &gpui::App) -> ListRow {
+        let (name, tone, duration) = JOBS[ix];
+        ListRow {
+            state: Some(tone),
+            badge: (ix == 0).then(|| "release #3".into()),
+            subtitle: Some(format!("job #{} · 3 tasks", 40 + ix).into()),
+            meta: vec![
+                "local-1".into(),
+                duration.into(),
+                format!("{}m", ix * 4 + 1).into(),
+            ],
+            expanded: (tone == StateTone::Failure).then_some(self.open == Some(ix)),
+            section: match ix {
+                0 => Some("Now".into()),
+                1 => Some("Recently finished".into()),
+                _ => None,
+            },
+            ..ListRow::new(name)
+        }
+    }
+
+    fn detail(
+        &mut self,
+        _ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) -> Option<gpui::AnyElement> {
+        Some(
+            div()
+                .child("✓ checkout 2s   ✗ test 12m 31s   ↷ upload")
+                .into_any_element(),
+        )
+    }
+
+    fn open(&mut self, _ix: usize, _window: &mut Window, _cx: &mut Context<List<Self>>) {}
+
+    fn toggle(&mut self, ix: usize, _cx: &mut Context<List<Self>>) {
+        self.open = if self.open == Some(ix) {
+            None
+        } else {
+            Some(ix)
+        };
+    }
+}
+
 struct Gallery {
     page: Page,
     jobs: Entity<Table<Jobs>>,
+    list: Entity<List<JobList>>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
     confirming: bool,
@@ -218,6 +275,7 @@ impl Gallery {
         Self {
             page: Page::Jobs,
             jobs: cx.new(|_| Table::new(Jobs)),
+            list: cx.new(|cx| List::new(JobList { open: None }, cx)),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
             confirming: false,
@@ -246,6 +304,7 @@ impl Render for Gallery {
         let theme = theme(cx);
         let page: AnyElement = match self.page {
             Page::Jobs => self.jobs.clone().into_any_element(),
+            Page::List => self.list.clone().into_any_element(),
             Page::Graph => self.graph.clone().into_any_element(),
             Page::Timeline => self.gantt.clone().into_any_element(),
         };
@@ -253,6 +312,7 @@ impl Render for Gallery {
             .w(px(200.0))
             .h_full()
             .child(self.tab(Page::Jobs, "Jobs", Icon::Job, cx))
+            .child(self.tab(Page::List, "List", Icon::Queue, cx))
             .child(self.tab(Page::Graph, "Graph", Icon::Dag, cx))
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
             .child(

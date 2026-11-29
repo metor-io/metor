@@ -1,0 +1,349 @@
+//! A list of two-line row cards, after Buildkite's list view: a status glyph, a title over a
+//! muted subtitle, right-aligned metadata and a chevron that expands the row in place.
+//!
+//! Like [`Table`](crate::Table), the list is generic over a delegate that owns the rows. Rows
+//! may differ in height, since an expanded row shows its detail under it, so the list is a
+//! scrolling column rather than a uniform list; hosts page long lists.
+
+use gpui::{
+    AnyElement, App, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, Render, ScrollHandle,
+    SharedString, Window, div, prelude::*,
+};
+
+use crate::{Icon, StateTone, Theme, theme, ui_px};
+
+/// Corner radius of a row card: a card's (metor-panel STYLE.md).
+const CARD_RADIUS: f32 = 6.0;
+
+/// One row as a [`List`] draws it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListRow {
+    /// The status glyph's tone, or none.
+    pub state: Option<StateTone>,
+    pub title: SharedString,
+    /// A short pill after the title, such as `rev 3` or `paused`.
+    pub badge: Option<SharedString>,
+    /// The muted second line.
+    pub subtitle: Option<SharedString>,
+    /// Right-aligned values, such as a runner, a duration and an age.
+    pub meta: Vec<SharedString>,
+    /// `None` for a row with nothing to expand; otherwise whether it is expanded.
+    pub expanded: Option<bool>,
+    /// A heading drawn above the row, such as "Recently finished".
+    pub section: Option<SharedString>,
+}
+
+impl ListRow {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The glyph for a state, as the CLI draws it.
+pub fn state_glyph(tone: StateTone) -> &'static str {
+    match tone {
+        StateTone::Success => "✓",
+        StateTone::Failure => "✗",
+        StateTone::Active => "●",
+        StateTone::Queued => "○",
+        StateTone::Cancelled => "⊘",
+        StateTone::Skipped => "↷",
+        StateTone::Idle => "◌",
+    }
+}
+
+/// The data behind a [`List`].
+pub trait ListDelegate: Sized + 'static {
+    fn rows_count(&self) -> usize;
+    fn row(&self, ix: usize, cx: &App) -> ListRow;
+    /// What an expanded row shows under it.
+    fn detail(
+        &mut self,
+        _ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) -> Option<AnyElement> {
+        None
+    }
+    /// The row was clicked outside its chevron, or `enter` was pressed on it.
+    fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<List<Self>>);
+    /// The row's chevron was clicked.
+    fn toggle(&mut self, _ix: usize, _cx: &mut Context<List<Self>>) {}
+    /// What to show when there are no rows.
+    fn empty(&self) -> Option<SharedString> {
+        None
+    }
+    /// Called at the start of each render, before rows are read.
+    fn before_render(&mut self, _cx: &mut Context<List<Self>>) {}
+}
+
+/// A list of row cards, keyboard-navigable with `j`, `k` and `enter`.
+pub struct List<D: ListDelegate> {
+    delegate: D,
+    selected: Option<usize>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+}
+
+impl<D: ListDelegate> Focusable for List<D> {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl<D: ListDelegate> List<D> {
+    pub fn new(delegate: D, cx: &mut Context<Self>) -> Self {
+        Self {
+            delegate,
+            selected: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub fn delegate(&self) -> &D {
+        &self.delegate
+    }
+
+    pub fn delegate_mut(&mut self) -> &mut D {
+        &mut self.delegate
+    }
+
+    /// The selected row.
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Moves the selection by `by` rows, clamped to the list.
+    pub fn select_next(&mut self, by: isize, cx: &mut Context<Self>) {
+        let n = self.delegate.rows_count();
+        if n == 0 {
+            return;
+        }
+        let next = match self.selected {
+            None if by >= 0 => 0,
+            None => n - 1,
+            Some(at) => (at as isize + by).clamp(0, n as isize - 1) as usize,
+        };
+        self.selected = Some(next);
+        self.scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "j" | "down" => self.select_next(1, cx),
+            "k" | "up" => self.select_next(-1, cx),
+            "enter" => {
+                if let Some(ix) = self.selected {
+                    self.delegate.open(ix, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn render_row(
+        &mut self,
+        ix: usize,
+        row: ListRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = theme(cx);
+        let failed = row.state == Some(StateTone::Failure);
+        let border: Hsla = if self.selected == Some(ix) {
+            theme.text_secondary
+        } else if failed {
+            Theme::dim(theme.state_color(StateTone::Failure), 0.6)
+        } else {
+            theme.border_primary
+        };
+        let hover = theme.selection_bg;
+        let glyph = row.state.map(|tone| {
+            div()
+                .flex_none()
+                .w(ui_px(16.0))
+                .text_color(theme.state_color(tone))
+                .child(state_glyph(tone))
+        });
+        let chevron = row.expanded.map(|open| {
+            let icon = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            div()
+                .id(("list-toggle", ix))
+                .flex_none()
+                .size(ui_px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(ui_px(crate::CONTROL_RADIUS))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(icon.svg(12.0, theme.text_secondary))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.delegate.toggle(ix, cx);
+                    cx.notify();
+                }))
+        });
+        let meta = row.meta.into_iter().fold(
+            div().flex().flex_row().items_center().gap(ui_px(14.0)),
+            |m, v| {
+                m.child(
+                    div()
+                        .text_size(ui_px(12.0))
+                        .text_color(theme.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(v),
+                )
+            },
+        );
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(10.0))
+            .children(glyph)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(ui_px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(ui_px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.text_primary)
+                                    .child(row.title),
+                            )
+                            .children(row.badge.map(|b| {
+                                div()
+                                    .flex_none()
+                                    .px(ui_px(6.0))
+                                    .rounded(ui_px(crate::row::PILL_RADIUS))
+                                    .border_1()
+                                    .border_color(theme.border_primary)
+                                    .text_size(ui_px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(b)
+                            })),
+                    )
+                    .children(row.subtitle.map(|s| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_px(12.0))
+                            .text_color(theme.text_tertiary)
+                            .child(s)
+                    })),
+            )
+            .child(meta)
+            .children(chevron);
+        let detail = (row.expanded == Some(true))
+            .then(|| self.delegate.detail(ix, window, cx))
+            .flatten();
+        let card = div()
+            .id(("list-row", ix))
+            .flex()
+            .flex_col()
+            .gap(ui_px(8.0))
+            .px(ui_px(12.0))
+            .py(ui_px(10.0))
+            .rounded(ui_px(CARD_RADIUS))
+            .border_1()
+            .border_color(border)
+            .bg(theme.bg_elevated)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(head)
+            .children(detail.map(|d| div().pl(ui_px(26.0)).child(d)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selected = Some(ix);
+                this.delegate.open(ix, window, cx);
+                cx.notify();
+            }));
+        match row.section {
+            Some(title) => div()
+                .flex()
+                .flex_col()
+                .gap(ui_px(8.0))
+                .child(
+                    div()
+                        .pt(ui_px(if ix == 0 { 0.0 } else { 8.0 }))
+                        .text_size(ui_px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(title),
+                )
+                .child(card)
+                .into_any_element(),
+            None => card.into_any_element(),
+        }
+    }
+}
+
+impl<D: ListDelegate> Render for List<D> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.delegate.before_render(cx);
+        let theme = theme(cx);
+        let n = self.delegate.rows_count();
+        if self.selected.is_some_and(|s| s >= n) {
+            self.selected = None;
+        }
+        let rows: Vec<AnyElement> = (0..n)
+            .map(|ix| {
+                let row = self.delegate.row(ix, cx);
+                self.render_row(ix, row, window, cx)
+            })
+            .collect();
+        let empty = (n == 0).then(|| self.delegate.empty()).flatten();
+        div()
+            .id("list")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap(ui_px(8.0))
+            .p(ui_px(12.0))
+            .text_size(ui_px(13.0))
+            .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
+            .children(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyphs_match_the_cli() {
+        assert_eq!(state_glyph(StateTone::Success), "✓");
+        assert_eq!(state_glyph(StateTone::Failure), "✗");
+        assert_eq!(state_glyph(StateTone::Active), "●");
+    }
+
+    #[test]
+    fn rows_start_without_state_or_chevron() {
+        let row = ListRow::new("release #3");
+        assert_eq!(row.title.as_ref(), "release #3");
+        assert!(row.state.is_none() && row.expanded.is_none());
+    }
+}
