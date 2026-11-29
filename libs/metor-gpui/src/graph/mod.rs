@@ -35,6 +35,9 @@ const HEADER: f32 = 32.0;
 /// Room around a group's sub-graph, inside its box. More than the box's radius, so the corners
 /// of the nodes inside stay clear of the box's.
 const PAD: f32 = 10.0;
+/// Where a group's sub-graph starts, below its top edge: the header, then the same room the
+/// box leaves below it, so the header's hover fill stops short of the nodes.
+const BODY_TOP: f32 = HEADER + PAD;
 /// Narrowest a group's box gets, so a collapsed one still shows its label.
 const GROUP_MIN_WIDTH: f32 = 220.0;
 /// Width of the header's collapse toggle, from the box's left edge.
@@ -227,7 +230,7 @@ fn group_size(inner: Option<&Layout>) -> (f32, f32) {
     match inner {
         Some(l) => (
             (l.width + 2.0 * PAD).max(GROUP_MIN_WIDTH),
-            HEADER + l.height + PAD,
+            BODY_TOP + l.height + PAD,
         ),
         None => (GROUP_MIN_WIDTH, HEADER),
     }
@@ -283,7 +286,7 @@ impl Drawing {
     /// The offset of group `g`'s sub-graph from the canvas origin.
     fn inner_origin(&self, nodes: usize, g: usize) -> (f32, f32) {
         let p = self.outer.nodes[nodes + g];
-        (p.x + PAD, p.y + HEADER)
+        (p.x + PAD, p.y + BODY_TOP)
     }
 
     /// The rect of node `n` of group `g`, in canvas units.
@@ -1123,7 +1126,7 @@ mod tests {
         assert_eq!((solo.layer, job.layer, other.layer), (0, 1, 2));
         let inner = d.inner[0].as_ref().unwrap();
         assert_eq!(job.width, (inner.width + 2.0 * PAD).max(GROUP_MIN_WIDTH));
-        assert_eq!(job.height, HEADER + inner.height + PAD);
+        assert_eq!(job.height, BODY_TOP + inner.height + PAD);
         // Both tasks sit inside the box, below its header, laid out left to right.
         let (a, b) = (
             d.member_rect(1, 0, 0).unwrap(),
@@ -1131,7 +1134,7 @@ mod tests {
         );
         for r in [a, b] {
             assert!(r.x >= job.x + PAD && r.x + r.width <= job.x + job.width);
-            assert!(r.y >= job.y + HEADER && r.y + r.height <= job.y + job.height);
+            assert!(r.y >= job.y + BODY_TOP && r.y + r.height <= job.y + job.height);
         }
         assert!(b.x > a.x);
         // A collapsed group is its header alone, and lays nothing out inside.
