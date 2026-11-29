@@ -240,7 +240,7 @@ impl ListDelegate for JobList {
     ) -> Option<gpui::AnyElement> {
         Some(
             div()
-                .child("✓ checkout 2s   ✗ test 12m 31s   ↷ upload")
+                .child("checkout 2s · test 12m 31s · upload skipped")
                 .into_any_element(),
         )
     }
