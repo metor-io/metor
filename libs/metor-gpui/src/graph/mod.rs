@@ -1035,19 +1035,28 @@ impl Render for GraphView {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
-                        view.update(cx, |view, cx| {
-                            let size = size(bounds.size.width.into(), bounds.size.height.into());
-                            let resized = view.bounds.map(|b| b.size) != Some(bounds.size);
-                            view.bounds = Some(bounds);
-                            if view.needs_fit && size.width > 0.0 {
-                                view.apply_fit(size);
-                                cx.notify();
-                            } else if resized {
-                                cx.notify();
-                            }
-                        })
-                        .ok();
+                    move |bounds, window, cx| {
+                        let redraw = view
+                            .update(cx, |view, _| {
+                                let size =
+                                    size(bounds.size.width.into(), bounds.size.height.into());
+                                let resized = view.bounds.map(|b| b.size) != Some(bounds.size);
+                                view.bounds = Some(bounds);
+                                if view.needs_fit && size.width > 0.0 {
+                                    view.apply_fit(size);
+                                    return true;
+                                }
+                                resized
+                            })
+                            .unwrap_or(false);
+                        // A notify while the window draws is dropped, which left a fresh fit
+                        // waiting for some unrelated event to show; ask for the next frame.
+                        if redraw {
+                            let view = view.clone();
+                            window.on_next_frame(move |_, cx| {
+                                view.update(cx, |_, cx| cx.notify()).ok();
+                            });
+                        }
                         bounds.origin
                     },
                     move |_, origin, window, _| {
