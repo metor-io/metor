@@ -999,18 +999,23 @@ fn paint_stroke(stroke: &Stroke, origin: Point<Pixels>, zoom: f32, window: &mut 
 impl Render for GraphView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let strokes = self.strokes(&theme);
-        let fills = self.group_fills(&theme);
         let zoom = self.viewport.zoom;
-        // Group boxes first, so the nodes inside them draw on top.
-        let groups: Vec<_> = (0..self.model.groups.len())
-            .filter_map(|g| self.render_group(g, &theme))
-            .collect();
-        let nodes: Vec<_> = self
-            .node_rects()
-            .into_iter()
-            .filter_map(|(node, rect)| self.render_node(node, rect, &theme))
-            .collect();
+        // Until the canvas has measured the view and fitted the graph to it, the viewport is a
+        // placeholder: drawing with it would flash the graph in the corner for a frame.
+        let (strokes, fills, groups, nodes) = if self.needs_fit {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            // Group boxes first, so the nodes inside them draw on top.
+            let groups: Vec<_> = (0..self.model.groups.len())
+                .filter_map(|g| self.render_group(g, &theme))
+                .collect();
+            let nodes: Vec<_> = self
+                .node_rects()
+                .into_iter()
+                .filter_map(|(node, rect)| self.render_node(node, rect, &theme))
+                .collect();
+            (self.strokes(&theme), self.group_fills(&theme), groups, nodes)
+        };
         let view = cx.entity().downgrade();
         div()
             .id("graph-view")
