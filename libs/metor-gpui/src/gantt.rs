@@ -526,17 +526,23 @@ impl Render for Gantt {
                                 .on_scroll_wheel(cx.listener(Self::on_scroll))
                                 .child(
                                     canvas(
-                                        move |bounds, _, cx| {
-                                            gantt
-                                                .update(cx, |gantt, cx| {
+                                        move |bounds, window, cx| {
+                                            let resized = gantt
+                                                .update(cx, |gantt, _| {
                                                     let resized = gantt.plot.map(|b| b.size)
                                                         != Some(bounds.size);
                                                     gantt.plot = Some(bounds);
-                                                    if resized {
-                                                        cx.notify();
-                                                    }
+                                                    resized
                                                 })
-                                                .ok();
+                                                .unwrap_or(false);
+                                            // A notify while the window draws is dropped; ask
+                                            // for the next frame instead.
+                                            if resized {
+                                                let gantt = gantt.clone();
+                                                window.on_next_frame(move |_, cx| {
+                                                    gantt.update(cx, |_, cx| cx.notify()).ok();
+                                                });
+                                            }
                                         },
                                         move |bounds, _, window, _| {
                                             scene.paint(bounds, &paint_theme, window)
