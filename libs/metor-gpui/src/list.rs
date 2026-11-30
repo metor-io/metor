@@ -28,6 +28,9 @@ pub struct ListRow {
     /// Named values shown as pills after the subtitle, such as a run's arguments. They are
     /// clipped first when the line runs short.
     pub args: Vec<(SharedString, SharedString)>,
+    /// Labels drawn as pills after the arguments, such as a commit or a coverage figure; they
+    /// clip with the arguments.
+    pub tags: Vec<MetaPill>,
     /// Right-aligned values, such as a runner, a duration and an age.
     pub meta: Vec<SharedString>,
     /// `None` for a row with nothing to expand; otherwise whether it is expanded.
@@ -80,6 +83,75 @@ pub fn state_badge(tone: StateTone, size: f32, theme: &Theme) -> gpui::Div {
 }
 
 /// A named value as a pill: the name muted, the value in full text color, on the tag pills'
+/// A labelled value drawn as a pill: a glyph, text, and maybe a tone and a link. Metadata such
+/// as a commit, a branch or a status value looks like this wherever it is shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetaPill {
+    /// A glyph in the bundled Nerd Font, such as a branch or the GitHub mark.
+    pub glyph: Option<SharedString>,
+    pub text: SharedString,
+    /// Tints the pill in a theme color, like a state pill: a state's color, or a palette
+    /// color such as yellow for a warning.
+    pub accent: Option<Hsla>,
+    /// Where a click goes, in a new tab.
+    pub href: Option<SharedString>,
+    /// Hover text, such as the full key and value.
+    pub tooltip: Option<SharedString>,
+}
+
+impl MetaPill {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The pill as an element with `id`: an accent pill when it has a tone, a tag pill
+    /// otherwise. A link opens on click without the click reaching the row under it.
+    pub fn render(&self, id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+        let (bg, border, glyph_color) = match self.accent {
+            Some(c) => (Theme::dim(c, crate::row::ACCENT_FILL), c, c),
+            None => (theme.pill_bg, theme.pill_border, theme.text_secondary),
+        };
+        let text = theme.text_primary;
+        let mut pill = div()
+            .id(id)
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(4.0))
+            .px(ui_px(6.0))
+            .rounded(ui_px(crate::row::PILL_RADIUS))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_size(ui_px(11.0))
+            .line_height(gpui::relative(1.4))
+            .whitespace_nowrap()
+            .children(
+                self.glyph
+                    .clone()
+                    .map(|g| div().text_color(glyph_color).child(g)),
+            )
+            .child(div().text_color(text).child(self.text.clone()));
+        if let Some(tip) = self.tooltip.clone() {
+            pill = pill.tooltip(move |_, cx| crate::TooltipText::build(tip.clone(), cx));
+        }
+        if let Some(href) = self.href.clone() {
+            pill = pill
+                .cursor_pointer()
+                .hover(move |s| s.border_color(text))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&href);
+                });
+        }
+        pill
+    }
+}
+
 /// fill. A run's arguments look like this wherever they are shown.
 pub fn arg_pill(
     key: impl Into<SharedString>,
@@ -311,6 +383,9 @@ impl ListRow {
                 .gap(ui_px(4.0)),
             |line, (key, value)| line.child(arg_pill(key, value, theme)),
         );
+        let args = self.tags.iter().enumerate().fold(args, |line, (ix, tag)| {
+            line.child(tag.render(("meta-tag", ix), theme))
+        });
         let head = div()
             .h(ui_px(ROW_HEIGHT - 2.0))
             .flex()
