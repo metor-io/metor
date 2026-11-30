@@ -39,7 +39,7 @@ use gpui::{App, Modifiers};
 pub use banner::Banner;
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
-pub use list::{List, ListDelegate, ListRow, arg_pill, state_badge, state_icon};
+pub use list::{List, ListDelegate, ListRow, MetaPill, arg_pill, state_badge, state_icon};
 pub use modal::{DialogButton, Modal};
 pub use motion::{Fade, MotionPreference, Reveal};
 pub use scrollbar::Scrollbar;
