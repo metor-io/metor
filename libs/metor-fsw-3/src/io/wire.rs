@@ -249,7 +249,7 @@ impl Baud {
     }
 }
 
-/// A rate no [`Baud`] has.
+/// Error returned when a baud rate is not a supported [`Baud`] variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0} baud is not a supported rate")]
 pub struct UnsupportedBaud(pub u32);

@@ -43,7 +43,7 @@ pub enum Format {
 /// The output flags every command takes.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct OutputArgs {
-    /// When to use colour.
+    /// When to use color.
     #[arg(
         long,
         value_enum,

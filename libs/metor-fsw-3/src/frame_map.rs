@@ -191,7 +191,7 @@ impl<T> FrameWriter<'_, T> {
     }
 }
 
-/// Returns the offset of the map `field` selects within `value`.
+/// Returns the offset of the map selected by `field` within `value`.
 fn field_offset<T, K, V>(
     value: &T,
     field: impl FnOnce(&T) -> &FrameMap<K, V>,
@@ -203,7 +203,7 @@ fn field_offset<T, K, V>(
         .ok_or(FrameWriteError::Field)
 }
 
-/// Appends the entries of one [`FrameMap`].
+/// Appends entries to a [`FrameMap`].
 pub struct MapWriter<'a, K, V> {
     table: Table<'a>,
     start: usize,
@@ -323,9 +323,9 @@ impl<'a, T: FromBytes + KnownLayout + Immutable> FrameRef<'a, T> {
 }
 
 impl<'a, T> FrameRef<'a, T> {
-    /// The map `field` selects.
+    /// Returns the map selected by `field`.
     ///
-    /// A slot that does not fit the record reads as an empty map.
+    /// If the slot does not fit in the record, returns an empty map.
     pub fn map<K: MapKey, V>(&self, field: impl FnOnce(&T) -> &FrameMap<K, V>) -> MapRef<'a, K, V> {
         let slot = field(self.value).slot();
         let (off, len) = (slot.off as usize, slot.byte_len as usize);
@@ -368,7 +368,7 @@ impl<T> Borrow<T> for FrameRef<'_, T> {
     }
 }
 
-/// The entries of one [`FrameMap`] in a record.
+/// Borrowed view of a [`FrameMap`] inside a record.
 pub struct MapRef<'a, K, V> {
     table: &'a [u8],
     start: usize,
@@ -377,17 +377,19 @@ pub struct MapRef<'a, K, V> {
 }
 
 impl<'a, K: MapKey, V: FromBytes + KnownLayout + Immutable + 'a> MapRef<'a, K, V> {
-    /// The number of entries, including any [`iter`](Self::iter) skips.
+    /// Returns the number of entries, including any skipped by [`iter`](Self::iter).
     pub fn len(&self) -> usize {
         self.count
     }
 
+    /// Returns `true` if the map contains no entries.
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// The entries in write order. An entry whose key or value does not
-    /// read is skipped.
+    /// Returns an iterator over valid entries in write order.
+    ///
+    /// Entries whose key or value cannot be decoded are skipped.
     pub fn iter(&self) -> impl Iterator<Item = (K::Ref<'a>, FrameRef<'a, V>)> + '_ {
         (0..self.count).filter_map(|i| self.entry(i))
     }

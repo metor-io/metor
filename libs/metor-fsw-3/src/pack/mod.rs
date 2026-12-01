@@ -244,7 +244,7 @@ fn write_json<T: serde::Serialize>(
     }
 }
 
-/// The arguments of `metor_fsw_create`, but its result slots.
+/// Arguments to `metor_fsw_create`, excluding output pointers.
 pub struct CreateArgs {
     pub ty: RawSlice,
     pub params: RawSlice,
@@ -253,20 +253,20 @@ pub struct CreateArgs {
     pub inputs: RawSlice,
     /// A slice of [`RawRing`]s.
     pub outputs: RawSlice,
-    /// Read and written. In, the host's copy of the system's IO region, or
-    /// empty on its first make; out, the region in use, or empty for a
-    /// system with no IO.
+    /// In/out IO arena region: on input, the host's existing IO region (or
+    /// empty on first construction); on output, the region in use (or empty if
+    /// the system uses no IO).
     pub table: *mut RawRing,
     /// The target seed every `Rng` parameter draws from.
     pub seed: u64,
 }
 
-/// Creates one system instance on the rings the host passed in, and writes
-/// it through `instance`.
+/// Creates a system instance bound to the host's rings and writes its handle to
+/// `instance`.
 ///
-/// Returns the status. If the type refuses to make, the [`MakeError`] is
-/// written into `dst` as JSON and the status is `Refused`. On any failure,
-/// `instance` is null.
+/// Returns the creation status. If construction fails, writes the serialized
+/// [`MakeError`] as JSON into `dst` and returns `Refused`. On any failure,
+/// `instance` is set to null.
 ///
 /// # Safety
 /// Each slice in `args` meets the contract of [`RawSlice::as_slice`]. Every

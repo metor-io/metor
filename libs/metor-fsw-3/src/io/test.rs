@@ -95,13 +95,13 @@ impl TestIo {
         state
     }
 
-    /// The ops the system has not taken back yet.
+    /// Returns the number of operations still in flight.
     pub fn in_flight(&self) -> usize {
         self.io.in_flight()
     }
 
-    /// Advances time, lands the timeouts it passes, and lends the queue's
-    /// other end, for the test to answer once.
+    /// Advances time, completes expired timeouts, and returns the port so the
+    /// test can answer pending requests.
     pub fn turn(&mut self) -> &mut TestPort {
         self.now = Timestamp(self.now.0 + TURN_MICROS);
         self.submitted = self.sq.drain().flatten().collect();
@@ -109,7 +109,7 @@ impl TestIo {
         &mut self.port
     }
 
-    /// The ops the last turn took.
+    /// Returns the operations submitted during the last turn.
     pub fn submitted(&self) -> &[Sqe] {
         &self.submitted
     }
@@ -119,7 +119,7 @@ impl TestIo {
     }
 }
 
-/// An op the test has not answered yet.
+/// An operation the test has not answered yet.
 struct Held {
     token: Token,
     handle: RawHandle,
@@ -127,33 +127,35 @@ struct Held {
     span: Span,
 }
 
-/// The other end of a system's queue: the test answers its ops one by one.
-/// Timeouts land on their own as turns pass, as the dispatch lands them.
+/// The host side of a system's IO queue for unit tests.
+///
+/// Timeouts complete automatically as turns advance, matching dispatch.
 pub struct TestPort {
     requests: Input<Sqe>,
     replies: Output<Cqe>,
     arena: Rc<Arena>,
     held: Vec<Held>,
-    /// Each timeout in flight and when it lands.
+    /// In-flight timeouts and their deadlines.
     timers: Vec<(Token, Timestamp)>,
     now: Timestamp,
     cursor: usize,
-    /// The handles `Request::open` has handed out.
+    /// Handles allocated by `Request::open`.
     opened: u16,
 }
 
 impl TestPort {
-    /// Starts a pass over the ops waiting for an answer, oldest first. A
-    /// cancel completes its target `Canceled` and is never lent.
+    /// Returns an iterator over pending operations in FIFO order.
+    ///
+    /// Cancel operations immediately complete their targets with `Canceled`
+    /// and are not yielded.
     pub fn requests(&mut self) -> Requests<'_> {
         self.take();
         self.cursor = 0;
         Requests { port: self }
     }
 
-    /// Takes what the system submitted since the last turn, timing its
-    /// timeouts from that turn, then lands those due at `now`. One a full
-    /// CQ refuses lands on a later turn.
+    /// Collects newly submitted operations, then completes timeouts due at
+    /// `now`. Timeouts blocked by a full CQ retry on a later turn.
     fn tick(&mut self, now: Timestamp) {
         self.take();
         self.now = now;

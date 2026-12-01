@@ -199,7 +199,7 @@ fn a_pass_lands_the_timeouts_its_clock_passes() {
     assert_eq!(r.slots(), [3]);
 }
 
-/// Timeouts landing past a full CQ wait in the dispatch, none lost.
+/// Timeouts expiring while the CQ is full wait in dispatch without being lost.
 #[test]
 fn timeouts_past_a_full_cq_land_on_later_passes() {
     let mut r = rig_with(40, 128, Cqe::DEPTH);

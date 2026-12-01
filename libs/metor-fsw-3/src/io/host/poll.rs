@@ -1,10 +1,10 @@
-//! `PollOs`: ops as nonblocking syscalls, with `polling` for readiness.
+//! `PollOs`: nonblocking syscall backend using `polling` for readiness.
 //!
-//! An op runs when it is pushed. One whose descriptor is not ready parks,
-//! and runs again once the descriptor polls ready for the union of its
-//! parked ops' interests. File, directory, and GPIO ops and opens never
-//! park. A dial starts its connect and parks on its new socket until it
-//! takes writes.
+//! Operations execute immediately when pushed. If a descriptor returns
+//! `EAGAIN`, the operation is parked and retried once the descriptor becomes
+//! ready for the union of its parked operations' interests. File, directory,
+//! and GPIO operations never park. Dial operations start `connect` and park on
+//! the new socket until it becomes writable.
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
@@ -80,8 +80,7 @@ impl PollOs {
         self.arm(op.fd);
     }
 
-    /// A dial's stream once its connect lands. Its socket closes on an
-    /// error.
+    /// Finishes a dial once its `connect` completes. Closes the socket on error.
     fn dialed(&mut self, op: &OsOp) -> Result<Out, IoError> {
         let result = sys::connected(op.fd);
         self.prune(op.fd);

@@ -204,10 +204,10 @@ pub enum AttachError {
     InvalidConfig(#[from] InvalidConfig),
 }
 
-/// Tells readers that the writer published new data.
+/// Notifies readers that the writer published a new record.
 ///
-/// New data is a record or wrap padding. The writer calls `notify` last, once the write is fully published, so
-/// `notify` may itself write to the ring again.
+/// The writer calls `notify` last, after the write is committed, so `notify`
+/// may itself write to the ring again.
 pub trait WakeSource {
     fn notify(&self);
 }
@@ -398,8 +398,8 @@ impl Inner {
         {
             return Err(ReadError);
         }
-        // A gap runs to the end of its lap, so skipping it lands on a lap start,
-        // which is aligned and still within a lap of `committed`.
+        // A gap runs to the end of its lap, so skipping it reaches the next lap
+        // start, which is aligned and still within a lap of `committed`.
         let read_pos = if read_pos == self.control().hwm.load(Acquire) {
             self.next_lap(read_pos).ok_or(ReadError)?
         } else {

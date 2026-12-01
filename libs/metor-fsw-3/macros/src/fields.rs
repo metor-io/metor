@@ -66,7 +66,7 @@ pub(crate) fn fields_impl(input: &StructInput, fsw: &TokenStream2) -> TokenStrea
     }
 }
 
-/// Refuses `nest`, a flattened scalar or array, and two members of one name.
+/// Rejects `nest`, a flattened scalar or array, and duplicate member names.
 fn check(fields: &[Field]) -> syn::Result<()> {
     let error = |tokens: &dyn quote::ToTokens, message: String| {
         Err(syn::Error::new_spanned(tokens, message))

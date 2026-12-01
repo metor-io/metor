@@ -168,14 +168,15 @@ impl Io {
         self.apply(usize::from(token.index()), Event::Dropped { generation });
     }
 
-    /// Cancels an op in flight. A cancel the SQ refuses is written again on
-    /// a later pump.
+    /// Cancels an in-flight operation. If the SQ is full, the cancel is retried
+    /// on a later pump.
     fn cancel(&self, token: Token) {
         let generation = token.generation();
         self.apply(usize::from(token.index()), Event::Canceled { generation });
     }
 
-    /// Ops not yet taken, or orphaned and not yet landed.
+    /// Returns the number of operations still in flight (including orphaned ones
+    /// awaiting completion).
     pub fn in_flight(&self) -> usize {
         self.pump();
         self.0.ops.iter().filter(|s| !s.get().is_free()).count()
@@ -202,8 +203,8 @@ pub struct Pending<O: IoOp> {
 }
 
 impl<O: IoOp> Pending<O> {
-    /// The result once the op has completed. `None` before that, and after
-    /// the result was taken.
+    /// Returns the result once the operation completes, or `None` if it is
+    /// still in flight or has already been taken.
     pub fn poll(&mut self) -> Option<O::Output> {
         let (status, value) = match self.state {
             OpState::Queued(token, _) => self.io.take(token)?,
@@ -218,13 +219,13 @@ impl<O: IoOp> Pending<O> {
         Some(O::finish(&self.io, status, value, lent))
     }
 
-    /// The result if the op has completed, or the op back.
+    /// Takes the result if the operation has completed, otherwise returns `self`.
     pub fn try_take(mut self) -> Result<O::Output, Self> {
         self.poll().ok_or(self)
     }
 
-    /// Cancels the op. Its completion still arrives, usually `Canceled`. The
-    /// cancel takes no slot of its own.
+    /// Cancels the operation. Its completion still arrives (typically
+    /// `Canceled`). Cancellation does not consume an operation slot.
     pub fn cancel(&self) {
         if let OpState::Queued(token, _) = self.state {
             self.io.cancel(token);
@@ -273,7 +274,8 @@ impl<O: BufOp> Slot<O> {
         }
     }
 
-    /// The op's result once it lands. Puts the buffer back as idle.
+    /// Polls the in-flight operation. When it completes, returns the buffer to
+    /// `Idle` and yields the result.
     pub fn poll(&mut self) -> Option<Result<O::Ok, IoError>> {
         let Self::Busy(pending) = self else {
             return None;
@@ -283,7 +285,7 @@ impl<O: BufOp> Slot<O> {
         Some(result)
     }
 
-    /// The idle buffer's bytes, or none.
+    /// Returns the idle buffer's bytes, or an empty slice if the slot is busy or empty.
     pub fn bytes(&self) -> &[u8] {
         match self {
             Self::Idle(buf) => buf,

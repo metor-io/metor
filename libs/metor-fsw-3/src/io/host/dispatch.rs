@@ -1,14 +1,15 @@
-//! `Dispatch`: every system's handles and ops in flight, in tables sized at
-//! build.
+//! `Dispatch`: tracks each system's handles and in-flight operations in tables
+//! sized at build time.
 //!
-//! Each system owns a run of the op table as long as its op budget, so a
-//! completion finds its system and token by arithmetic. `lower` turns an
-//! `Sqe` into a `Route` for the io steps to carry out, and `raise` turns a
-//! finished op back into a `Cqe`. A timeout never leaves the dispatch: it
-//! lands when `expire` passes its deadline. Nothing here does IO.
+//! Each system owns a contiguous slice of the operation table matching its
+//! budget, so completions map back to a system and token by arithmetic.
+//! `lower` turns an `Sqe` into a `Route` for the IO steps to execute, and
+//! `raise` turns a completed operation back into a `Cqe`. Timeouts never leave
+//! dispatch; they complete when `expire` passes their deadline. This module
+//! performs no OS IO.
 //!
-//! A grant's capability holds no descriptor. `Connect` and `Listen` on it
-//! open one, which a derived handle maps to.
+//! Granted capabilities hold no descriptor. `Connect` and `Listen` open one
+//! and return a derived handle mapped to it.
 
 use core::net::SocketAddr;
 use core::ptr::NonNull;
@@ -31,19 +32,19 @@ use crate::io::{
 };
 use crate::port::Output;
 
-/// The most `io_status` records written in one cycle.
+/// Maximum number of `io_status` records written in one cycle.
 const STATUS_PER_CYCLE: usize = 16;
-/// The SQ records one op slot may have lowered in one pass.
+/// Maximum SQ records lowered per operation slot in one pass.
 const LOWERED_PER_SLOT: usize = 2;
 const QUIESCE_CANCEL: usize = 1;
 const CLOSE_OPENED: usize = 1;
 const CLOSE_ON_DRAIN: usize = 1;
 const OWN_COMPLETION: usize = 1;
-/// The most routes one op slot queues between drains.
+/// Maximum routes queued per operation slot between drains.
 const ROUTES_PER_SLOT: usize = LOWERED_PER_SLOT + QUIESCE_CANCEL + CLOSE_OPENED + CLOSE_ON_DRAIN;
-/// The completions of one op slot a full CQ may hold back.
+/// Maximum completions held back per operation slot when a CQ is full.
 const HELD_PER_SLOT: usize = 2;
-/// The most completions one op slot queues before an io step posts them.
+/// Maximum completions queued per operation slot before an IO step posts them.
 const READY_PER_SLOT: usize = LOWERED_PER_SLOT + OWN_COMPLETION + HELD_PER_SLOT;
 
 /// What backs a resource.
@@ -76,7 +77,7 @@ struct Grant {
     res: u16,
     /// The end of a sim resource the grant holds.
     end: ResourceEnd,
-    /// False once the system closes the capability, until its next make.
+    /// Cleared when the system closes the capability, and reset on rebuild.
     open: bool,
 }
 
@@ -444,7 +445,7 @@ impl Dispatch {
         })
     }
 
-    /// Connects member `m` to end `end` of wire `w`, landing at once.
+    /// Connects member `m` to end `end` of wire `w`, completing immediately.
     fn connect_wire(
         &mut self,
         m: usize,
@@ -485,7 +486,7 @@ impl Dispatch {
         }
     }
 
-    /// Puts a timeout in flight at op `index`, landing at `at`.
+    /// Records an in-flight timeout at `index` expiring at `at`.
     fn start_timer(&mut self, index: usize, res: u16, generation: u16, at: Timestamp) {
         self.ops[index] = Some(InFlight {
             generation,
@@ -500,7 +501,7 @@ impl Dispatch {
         self.counters[usize::from(res)].submitted += 1;
     }
 
-    /// Lands every timeout whose deadline is at or before `now`.
+    /// Completes every timeout whose deadline is at or before `now`.
     pub(crate) fn expire(&mut self, now: Timestamp) {
         for index in 0..self.ops.len() {
             if self.timers == 0 {

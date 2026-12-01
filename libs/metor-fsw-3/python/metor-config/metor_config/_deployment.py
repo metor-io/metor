@@ -159,8 +159,8 @@ def emit(path: str | None = None) -> None:
 
 
 def _emit_at_exit() -> None:
-    # A target file is a script that runs to the end, so emit when it exits.
-    # A file that raised has already printed its traceback.
+    # A target file runs as a script to completion, so emit on clean exit.
+    # Skipped if an unhandled exception aborted the script or emit() ran already.
     if not _failed and not _emitted and (_targets or _deployments):
         emit()
 

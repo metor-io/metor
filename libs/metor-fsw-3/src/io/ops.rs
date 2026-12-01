@@ -81,15 +81,15 @@ pub struct CloseOp;
 pub struct FsyncOp;
 /// Configures or flushes a serial port.
 pub struct TtyOp;
-/// Reads or sets a GPIO line; resolves to the line's level.
+/// Reads or sets a GPIO line; resolves to the line's level on read or `0` on set.
 pub struct GpioOp;
-/// Lands once its time has passed.
+/// Completes once its deadline has passed.
 pub struct TimeoutOp;
 /// Any op, with its raw result.
 pub struct RawOp;
 
-/// The buffer back, with the length the op reports. A fill makes that many
-/// bytes from the span's start the filled ones.
+/// Returns `buf` with the completed length. When `fill` is true, marks the
+/// first `value` bytes of `buf` as filled.
 fn moved(status: IoStatus, value: u32, mut buf: Buf, fill: bool) -> (Result<usize, IoError>, Buf) {
     let result = status.result().map(|()| value as usize);
     if let (Ok(n), true) = (result, fill) {

@@ -33,10 +33,10 @@ pub enum PackError {
     #[error("loading the pack: {0}")]
     #[diagnostic(code(M0420))]
     Open(libloading::Error),
-    #[error("the pack exports no `{0}`")]
+    #[error("pack does not export `{0}`")]
     #[diagnostic(code(M0421))]
     MissingSymbol(&'static str),
-    #[error("the pack is built against ABI {found}, this host speaks {expected}")]
+    #[error("pack is built against ABI {found}, host expects ABI {expected}")]
     #[diagnostic(code(M0422), help("rebuild the pack against this metor"))]
     AbiMismatch { found: u32, expected: u32 },
     #[error("the pack's descriptor did not decode")]

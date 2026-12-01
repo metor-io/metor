@@ -48,7 +48,7 @@ pub enum WasmError {
     BadCeiling(usize),
     #[error("no host memory for a {0}-byte guest")]
     OutOfMemory(usize),
-    #[error("the module exports no `{0}`")]
+    #[error("module does not export `{0}`")]
     MissingExport(&'static str),
     #[error("the module's `{0}` has the wrong signature")]
     Signature(&'static str),

@@ -66,7 +66,8 @@ pub(crate) fn compose(id: &mut Id, parts: &[&str]) {
     }
 }
 
-/// True if `prefix` leaves room for `.redline.`, one byte, and a hash suffix.
+/// Returns `true` if `prefix` leaves room for `.redline.`, at least one byte,
+/// and a hash suffix.
 pub(crate) fn prefix_fits(prefix: &str) -> bool {
     prefix.len() + REDLINE.len() + 1 + HASH_SUFFIX_LEN <= ID_CAP
 }
