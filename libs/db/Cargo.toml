@@ -91,9 +91,10 @@ parquet.optional = true
 postcard-c-codegen.path = "../postcard-c/codegen"
 
 [target.'cfg(windows)'.dependencies]
-# FSCTL_SET_SPARSE for the append log; NTFS pre-allocates mapped files otherwise.
+# FSCTL_SET_SPARSE for the append log and GetCompressedFileSizeW for sparse disk accounting.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ] }

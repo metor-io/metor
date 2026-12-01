@@ -1,12 +1,10 @@
-//! Temporary database directories that outlive a crashed owner only until
-//! the next sweep.
+//! Temporary database directories guarded by an advisory process lock so
+//! directories left behind by a crashed process can be reclaimed by [`sweep`].
 //!
-//! A [`ScratchDir`] holds an exclusive advisory lock on a file inside its
-//! directory for as long as it lives. The OS releases that lock when the
-//! owning process exits, however it exits, so [`sweep`] can tell a live
-//! owner's directory from one a crash or kill left behind by trying to take
-//! the lock. The pid written into the lock file is only for humans: pids get
-//! reused, locks don't outlive their process.
+//! Each [`ScratchDir`] holds an exclusive advisory lock on a file inside its
+//! directory for its lifetime. Because the OS releases file locks when a
+//! process terminates, [`sweep`] distinguishes live owners from stale
+//! remnants without relying on PID reuse.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -102,18 +100,17 @@ impl ScratchDir {
 
     /// Removes the directory now, reporting what drop would ignore.
     pub fn remove(mut self) -> io::Result<()> {
-        // The lock is held until the directory is gone, so no sweep races
-        // this removal. Unix lets an open file's directory be removed.
-        let removed = remove_lock_last(&self.path, LOCK_FILE);
-        self.lock = None;
-        removed
+        match self.lock.take() {
+            Some(lock) => remove_lock_last(&self.path, LOCK_FILE, lock),
+            None => Ok(()),
+        }
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if self.lock.take().is_some() {
-            let _ = remove_lock_last(&self.path, LOCK_FILE);
+        if let Some(lock) = self.lock.take() {
+            let _ = remove_lock_last(&self.path, LOCK_FILE, lock);
         }
     }
 }
@@ -123,7 +120,7 @@ impl Drop for ScratchDir {
 /// lock file behind, so the next sweep finishes the job instead of
 /// mistaking the remnant for a lockless legacy directory and waiting out
 /// its age.
-pub(crate) fn remove_lock_last(path: &Path, lock_file: &str) -> io::Result<()> {
+pub(crate) fn remove_lock_last(path: &Path, lock_file: &str, lock: File) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if entry.file_name() == lock_file {
@@ -135,7 +132,25 @@ pub(crate) fn remove_lock_last(path: &Path, lock_file: &str) -> io::Result<()> {
             fs::remove_file(entry.path())?;
         }
     }
-    fs::remove_dir_all(path)
+    // Windows refuses to remove a directory while any handle inside it is
+    // still open, so drop the lock right before deleting the lock file and
+    // directory itself. Unix allows unlinking open files, so keep the lock
+    // held until the directory is gone.
+    #[cfg(windows)]
+    drop(lock);
+    match fs::remove_file(path.join(lock_file)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let res = match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    };
+    #[cfg(not(windows))]
+    drop(lock);
+    res
 }
 
 /// Removes every directory in the system temp dir whose name starts with
@@ -181,7 +196,7 @@ fn remove_if_stale(path: &Path) -> bool {
             }
             // Removed while holding the dead owner's lock, so a second
             // sweeper can't take it in between.
-            remove_lock_last(path, LOCK_FILE)
+            remove_lock_last(path, LOCK_FILE, lock)
         }
         Ok(_) => return false,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

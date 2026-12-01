@@ -1,6 +1,4 @@
-//! How much disk a mirroring client may use, shared by every host of a
-//! mirror (the panel, the fsw3 `Db` link, the db CLI) so they read one
-//! configuration the same way.
+//! Disk retention and peer-cache configuration for mirror databases.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,19 +8,21 @@ use serde::{Deserialize, Serialize};
 use crate::evict::Eviction;
 use crate::peer_cache::PeerCache;
 
-/// A mirror's disk policy: what it evicts while running, and how much the
-/// per-peer caches it leaves behind may hold across sessions.
+/// Disk retention policy for a mirror database and its persistent peer cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// What the open database does with history nobody is reading.
+    /// Eviction policy applied to inactive spans while the database is open.
     pub eviction: Eviction,
-    /// Where per-peer caches live; [`PeerCache::default_root`] when unset.
+    /// Root directory for per-peer caches, or [`PeerCache::default_root`] when `None`.
     pub cache_dir: Option<PathBuf>,
-    /// The most every cached peer database together may occupy on disk;
-    /// [`PeerCache::prune`] removes the least recently used past it.
+    /// Maximum total disk usage across all cached peer databases.
+    ///
+    /// [`PeerCache::prune`] removes the least recently used caches until
+    /// total usage is within this limit.
     pub cache_max_bytes: u64,
-    /// How long a peer can go unseen before its cache is removed.
+    /// Maximum time a cached peer database may remain unused before
+    /// [`PeerCache::prune`] removes it.
     pub cache_max_idle: Duration,
 }
 
@@ -30,8 +30,8 @@ impl StorageConfig {
     pub const DEFAULT_CACHE_MAX_BYTES: u64 = 20 << 30;
     pub const DEFAULT_CACHE_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-    /// The peer cache this config points at, or `None` when there is no
-    /// directory for it: no `cache_dir` and no user cache directory.
+    /// Returns the [`PeerCache`] configured by `cache_dir`, falling back to
+    /// [`PeerCache::default_root`]. Returns `None` if neither is available.
     pub fn peer_cache(&self) -> Option<PeerCache> {
         self.cache_dir
             .clone()
@@ -39,7 +39,8 @@ impl StorageConfig {
             .map(PeerCache::new)
     }
 
-    /// [`PeerCache::prune`] under this config's limits.
+    /// Prunes `cache` according to [`Self::cache_max_bytes`] and
+    /// [`Self::cache_max_idle`], skipping `skip` if provided.
     pub fn prune_cache(
         &self,
         cache: &PeerCache,
