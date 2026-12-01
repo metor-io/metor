@@ -21,11 +21,11 @@ pub enum Error {
     Postcard(#[from] postcard::Error),
     #[error("invalid component id")]
     InvalidComponentId,
-    #[error("time travel - you tried to push a time stamp in the past")]
+    #[error("timestamp precedes latest entry")]
     TimeTravel,
     #[error("datafusion {0}")]
     DataFusion(#[from] datafusion::error::DataFusionError),
-    #[error("arrow  {0}")]
+    #[error("arrow {0}")]
     Arrow(#[from] arrow::error::ArrowError),
     #[error("stream not found {0}")]
     StreamNotFound(StreamId),

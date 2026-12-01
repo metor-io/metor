@@ -85,7 +85,7 @@ async fn main() -> miette::Result<()> {
         }
         Commands::GenCpp => {
             let header = postcard_c_codegen::hpp_header(
-                "ELODIN_DB",
+                "METOR_DB",
                 [
                     include_str!("../../postcard-c/postcard.h").to_string(),
                     metor_proto_wkt::InitialTimestamp::to_cpp()?,
