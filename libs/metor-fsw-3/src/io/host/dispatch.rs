@@ -706,17 +706,28 @@ impl Dispatch {
             }
             return Err(IoError::Refused);
         };
+        let index = member
+            .grants
+            .len()
+            .checked_add(free)
+            .and_then(|n| u16::try_from(n).ok());
+        let Some(index) = index else {
+            if let Conn::Fd(fd, _) = conn {
+                self.routes.push(Route::Close(fd));
+            }
+            return Err(IoError::Refused);
+        };
         let slot = &mut member.derived[free];
         slot.generation = slot.generation.wrapping_add(1);
         slot.derived = Some(Derived { res, conn });
-        let index = member.grants.len() + free;
-        Ok(RawHandle::new(index as u16, slot.generation).get())
+        Ok(RawHandle::new(index, slot.generation).get())
     }
 
     /// Starts quiescing member `m`: drops its new ops and cancels those in
     /// flight.
     pub(crate) fn quiesce_member(&mut self, m: usize) {
         self.members[m].state = MemberState::Quiescing;
+        self.ready.retain(|(member, _)| *member != m);
         for index in self.ranges.range(m) {
             if let Some(op) = self.ops[index] {
                 let (_, slot) = self.ranges.owner(index);
@@ -728,10 +739,11 @@ impl Dispatch {
     /// Notes that a quiescing member's queue is drained. The first time,
     /// closes its derived handles and revives its grants for the next make.
     pub(crate) fn member_drained(&mut self, m: usize) {
-        let member = &mut self.members[m];
-        if member.state != MemberState::Quiescing {
+        if self.members[m].state != MemberState::Quiescing {
             return;
         }
+        self.ready.retain(|(member, _)| *member != m);
+        let member = &mut self.members[m];
         member.state = MemberState::Drained;
         member.grants.iter_mut().for_each(|g| g.open = true);
         let closed = member.derived.iter_mut().filter_map(|d| d.derived.take());

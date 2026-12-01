@@ -67,7 +67,9 @@ pub fn record(input: TokenStream) -> TokenStream {
         Some(RecordField {
             ident: Some(id), ..
         }) => Some(quote! {
-            fn timestamp(&self) -> Option<#fsw::Timestamp> { Some(self.#id) }
+            fn timestamp(&self) -> ::core::option::Option<#fsw::Timestamp> {
+                ::core::option::Option::Some(self.#id)
+            }
         }),
         Some(RecordField {
             ident: None, ty, ..
@@ -82,12 +84,12 @@ pub fn record(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = raw.generics.split_for_impl();
     quote! {
         impl #impl_generics #fsw::Payload for #ident #ty_generics #where_clause {
-            type Read<'a> = Self where Self: 'a;
+            type Read<'__fsw> = Self where Self: '__fsw;
             #timestamp
-            fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], #fsw::EncodeError> {
+            fn encode<'__fsw>(&'__fsw self, buf: &'__fsw mut [u8]) -> ::core::result::Result<&'__fsw [u8], #fsw::EncodeError> {
                 #fsw::record::postcard::encode(self, buf)
             }
-            fn decode(bytes: &[u8]) -> Result<Self, #fsw::DecodeError> {
+            fn decode(bytes: &[u8]) -> ::core::result::Result<Self, #fsw::DecodeError> {
                 #fsw::record::postcard::decode(bytes)
             }
         }

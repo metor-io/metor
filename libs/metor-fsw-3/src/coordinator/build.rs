@@ -89,6 +89,7 @@ impl CoordinatorConfig {
         if options.deterministic {
             self.clock.check_deterministic()?;
         }
+        index_by_id(&self)?;
         check_channels(&self)?;
         let bindings = Bindings::collect(&self)?;
         wire_io(&mut self.systems, &bindings)?;
@@ -245,7 +246,15 @@ impl<'a> Plan<'a> {
         index: usize,
         system: &SystemConfig,
     ) -> Result<(), BuildError> {
+        let mut seen_ports = Vec::with_capacity(system.inputs.len());
         for input in &system.inputs {
+            if seen_ports.contains(&input.port.as_str()) {
+                return Err(BuildError::DuplicateInput {
+                    system: system.id.clone(),
+                    port: input.port.clone(),
+                });
+            }
+            seen_ports.push(input.port.as_str());
             let Some(port) = self.systems[index]
                 .def
                 .inputs

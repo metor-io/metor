@@ -135,7 +135,9 @@ fn cargo(dir: &Path, args: &[&str], watch: &mut Watch<'_>) -> Result<Vec<u8>, Ca
             if let Some(name) = artifact_name(&line) {
                 (watch.artifact)(&name);
             }
-            if let Some(rendered) = rendered_error(&line) {
+            if !watch.verbose
+                && let Some(rendered) = rendered_error(&line)
+            {
                 errors.extend_from_slice(rendered.as_bytes());
             }
             stdout.extend_from_slice(&line);

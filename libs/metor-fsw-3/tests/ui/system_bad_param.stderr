@@ -11,6 +11,7 @@ error[E0277]: `u32` is not a parameter of a system whose inputs wake `NoWake`
             Sample<T>
             metor_fsw_3::Rng
             metor_fsw_3::Seq<'static>
+            metor_fsw_3::Timestamp
   = note: required for `(metor_fsw_3::Timestamp, u32)` to implement `Param<NoWake>`
 note: required by a bound in `metor_fsw_3::FnSignature::Params`
  --> src/fn_system/mod.rs
@@ -32,6 +33,7 @@ error[E0277]: `u32` is not a parameter of a system whose inputs wake `NoWake`
             Sample<T>
             metor_fsw_3::Rng
             metor_fsw_3::Seq<'static>
+            metor_fsw_3::Timestamp
   = note: required for `(metor_fsw_3::Timestamp, u32)` to implement `Param<NoWake>`
   = note: this error originates in the attribute macro `system` (in Nightly builds, run with -Z macro-backtrace for more info)
 
@@ -48,6 +50,7 @@ error[E0277]: `u32` is not a parameter of a system whose inputs wake `NoWake`
             Sample<T>
             metor_fsw_3::Rng
             metor_fsw_3::Seq<'static>
+            metor_fsw_3::Timestamp
 note: required by a bound in `metor_fsw_3::fn_system::assert_param`
  --> src/fn_system/mod.rs
   |

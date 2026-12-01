@@ -221,10 +221,10 @@ pub fn system_config(id: &str, systems: &[String]) -> SystemConfig {
     };
     let logs = systems
         .iter()
-        .map(|system| input(LOG_PORT, system.clone(), system));
+        .map(|system| input(LOG_PORT, format!("{LOG_PORT}.{system}"), system));
     let statuses = systems
         .iter()
-        .map(|system| input(STATUS_PORT, format!("{system}.{STATUS_PORT}"), system));
+        .map(|system| input(STATUS_PORT, format!("{STATUS_PORT}.{system}"), system));
     let inputs = logs.chain(statuses).collect();
     SystemConfig {
         inputs,
@@ -622,7 +622,7 @@ mod tests {
             .iter()
             .map(|input| input.port.as_str())
             .collect();
-        assert_eq!(names, ["a", "b", "a.status", "b.status"]);
+        assert_eq!(names, ["log.a", "log.b", "status.a", "status.b"]);
         assert_eq!(config.inputs[3].from[0].port, STATUS_PORT);
     }
 

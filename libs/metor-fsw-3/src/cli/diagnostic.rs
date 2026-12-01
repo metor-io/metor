@@ -27,10 +27,7 @@ pub fn report(error: &RunError) -> miette::Report {
 
 /// The diagnostic for `error`, reading its line relative to `base`.
 fn report_in(error: &RunError, base: &Path) -> miette::Report {
-    let code = error
-        .code()
-        .map(|code| code.to_string())
-        .unwrap_or_default();
+    let code = error.code().map(|code| code.to_string());
     let help = error.help().map(|help| help.to_string());
     let located =
         located(error).and_then(|(location, inner)| Some((snippet(location, base)?, inner)));
@@ -49,6 +46,7 @@ pub fn from_parts(
     at: Option<Location>,
 ) -> miette::Report {
     let snippet = at.as_ref().and_then(|at| snippet(at, Path::new(".")));
+    let code = (!code.is_empty()).then_some(code);
     build(code, message, help, snippet)
 }
 
@@ -56,13 +54,16 @@ pub fn from_parts(
 type Snippet = (NamedSource<String>, SourceSpan);
 
 fn build(
-    code: String,
+    code: Option<String>,
     message: String,
     help: Option<String>,
     snippet: Option<Snippet>,
 ) -> miette::Report {
-    let url = format!("{CODES_URL}#{}", code.to_lowercase());
-    let mut diagnostic = MietteDiagnostic::new(message).with_code(code).with_url(url);
+    let mut diagnostic = MietteDiagnostic::new(message);
+    if let Some(code) = code.filter(|c| !c.is_empty()) {
+        let url = format!("{CODES_URL}#{}", code.to_lowercase());
+        diagnostic = diagnostic.with_code(code).with_url(url);
+    }
     if let Some(help) = help {
         diagnostic = diagnostic.with_help(help);
     }
@@ -127,7 +128,8 @@ pub(crate) fn suggest(name: &str, known: &[String], (noun, lister): Noun) -> Str
         .filter(|(distance, candidate)| *distance <= candidate.len().div_ceil(3))
         .min_by_key(|(distance, _)| *distance);
     let list = match known.len() {
-        0..=LISTED => format!("{noun}: {}", known.join(", ")),
+        0 => format!("no {noun} defined"),
+        1..=LISTED => format!("{noun}: {}", known.join(", ")),
         n => format!("{n} {noun}; `{lister}` lists them"),
     };
     match closest {

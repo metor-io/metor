@@ -125,7 +125,13 @@ impl DeploymentConfig {
     /// mismatch rather than a confusing decode error.
     pub fn from_slice(bytes: &[u8]) -> Result<DeploymentConfig, ConfigError> {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
-        let found = value["config_version"].as_u64().unwrap_or(0) as u32;
+        if !value.is_object() {
+            return Ok(serde_json::from_value(value)?);
+        }
+        let found = value["config_version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
         if found != CONFIG_VERSION {
             return Err(ConfigError::Version {
                 found,

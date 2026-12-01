@@ -133,12 +133,16 @@ impl<'g> Args<'g> {
         Ok(self.guest.read_u32(offset)?)
     }
 
-    /// Allocates an output buffer for an export to write into.
-    ///
-    /// The buffer holds [`DESCRIPTOR_CAPACITY`] bytes, plus a slot for the
-    /// length the export wrote.
+    /// Allocates an output buffer of [`DESCRIPTOR_CAPACITY`] bytes for an
+    /// export to write into, plus a slot for the length the export wrote.
     pub(super) fn out(&mut self) -> Result<Out, PackError> {
-        let capacity = guest_usize(DESCRIPTOR_CAPACITY)?;
+        self.out_with_capacity(DESCRIPTOR_CAPACITY)
+    }
+
+    /// Allocates an output buffer of `capacity` bytes for an export to write
+    /// into, plus a slot for the length the export wrote.
+    pub(super) fn out_with_capacity(&mut self, capacity: usize) -> Result<Out, PackError> {
+        let capacity = guest_usize(capacity)?;
         Ok(Out {
             dst: self.alloc(capacity, 1)?,
             capacity,

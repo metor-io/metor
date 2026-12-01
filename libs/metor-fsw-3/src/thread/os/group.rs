@@ -157,13 +157,28 @@ impl Member {
             .map_err(|payload| MakeError::Panicked(crate::panic::into_message(payload)))?
     }
 
-    /// Runs a launched system. If it panics, the panic is caught and reported
-    /// through `panicked`.
+    /// Runs a launched system. If it panics (during polling or drop), the
+    /// panic is caught and reported through `panicked`.
     pub(super) async fn run(running: Running, panicked: Panicked) {
-        let caught = AssertUnwindSafe(running).catch_unwind().await;
+        struct DropGuard(Option<Running>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                if let Some(running) = self.0.take() {
+                    let _ = crate::panic::catch(|| drop(running));
+                }
+            }
+        }
+        let mut guard = DropGuard(Some(running));
+        let caught = AssertUnwindSafe(core::future::poll_fn(|cx| {
+            // PANIC Safety: `guard.0` is `Some` until `DropGuard` drops below.
+            guard.0.as_mut().expect("running future").as_mut().poll(cx)
+        }))
+        .catch_unwind()
+        .await;
         if let Err(payload) = caught {
             panicked.set(crate::panic::into_message(payload));
         }
+        drop(guard);
     }
 }
 
@@ -179,7 +194,9 @@ impl Drop for GroupHandle {
             .is_some_and(|thread| !thread.is_finished())
         {
             if Instant::now() >= deadline {
-                tracing::error!(thread = self.name, "detaching a thread that would not stop");
+                crate::panic::catch(|| {
+                    tracing::error!(thread = self.name, "detaching a thread that would not stop")
+                });
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));

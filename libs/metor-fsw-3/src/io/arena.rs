@@ -61,7 +61,7 @@ impl Arena {
         let Some(base) = base.filter(|_| self.region().is_none()) else {
             return;
         };
-        let keep = match ring.owner {
+        let keep = match ring.owner.into_owner() {
             // SAFETY: the caller's contract.
             Some(owner) => Keep::Lease(unsafe { Lease::acquire(owner) }),
             None => Keep::Unowned,
@@ -249,6 +249,11 @@ impl Buf {
         self.span = Span::new(self.span.off(), self.span.len() + tail.span.len());
         self.len += tail.len;
         Ok(())
+    }
+
+    /// Whether the buffer belongs to `arena`.
+    pub(crate) fn belongs_to(&self, arena: &Rc<Arena>) -> bool {
+        Rc::ptr_eq(&self.arena, arena)
     }
 
     /// Whether the buffer's arena is set and the buffer is from its current

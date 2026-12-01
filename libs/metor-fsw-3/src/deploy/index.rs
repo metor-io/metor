@@ -241,12 +241,11 @@ impl<'a> DefIndex<'a> {
     ) -> Result<HashMap<PortRef, Option<PortDef>>, DeployError> {
         let mut producers = HashMap::new();
         for input in &system.inputs {
+            if declared.iter().any(|p| p.name == input.port) {
+                continue;
+            }
             for from in &input.from {
-                let def = if declared.iter().any(|p| p.name == input.port) {
-                    None
-                } else {
-                    Some(self.output(index, from)?)
-                };
+                let def = Some(self.output(index, from)?);
                 producers.insert(from.clone(), def);
             }
         }

@@ -358,7 +358,7 @@ fn test_destroy_releases_ring_handles() {
 fn test_unowned_ring_attach() {
     let (imu, nav, log) = (ring::<Imu>(1), ring::<Nav>(1), ring::<LogEvent>(1));
     let unowned = |ring: &TestRing| RawRing {
-        owner: None,
+        owner: crate::pack::raw::RawOwnerOpt::NONE,
         ..ring.raw()
     };
     let edges = [unowned(&imu)];

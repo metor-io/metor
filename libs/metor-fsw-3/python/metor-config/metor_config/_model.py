@@ -24,6 +24,9 @@ from ._cal import Cal, Calibrated
 from ._config import ConfigError
 from ._fields import ArrayField, Field, _children, _is_index_run, index, indexable, signature
 
+if TYPE_CHECKING:
+    from ._target import SystemHandle
+
 T = TypeVar("T", bound="Record")
 
 
@@ -70,6 +73,9 @@ def _expand(record: type[Record], path: str, value: Any) -> list[tuple[str, Any]
     """``value`` by destination path; a `Mapping` gives one path per index."""
     if not isinstance(value, Mapping):
         return [(path, value)]
+    if not value:
+        _destination(record, path)
+        return []
     where = f"{record.__name__}.{path}"
     return [(f"{path}.{index(i, where)}", source) for i, source in value.items()]
 
@@ -120,7 +126,9 @@ def _check_calibrated(record: type[Record], path: str, value: Calibrated) -> Non
             f"is `{source.signature}` and {where} is `{dst}`"
         )
     excitation = value.cal.excitation
-    if excitation is not None and excitation.port.name != source.port.name:
+    if excitation is not None and (
+        excitation.port.name != source.port.name or excitation.port.target is not source.port.target
+    ):
         raise ConfigError(
             f"{where}: the excitation `{excitation.port.name}.{excitation.path}` "
             f"is not on `{source.port.name}`"
@@ -208,7 +216,7 @@ Source: TypeAlias = Union[OutPort[T], Loop[T]]
 Sources: TypeAlias = Union[Source[T], Sequence[Source[T]]]
 """One source, or a sequence of sources for fan-in, in edge order."""
 
-Item: TypeAlias = Union["SystemHandle", OutPort[Any]]
+Item: TypeAlias = Union["System", "SystemHandle", OutPort[Any]]
 """An entry in a port list: a system handle, which stands for all of its
 ports, or a single port."""
 
@@ -364,7 +372,7 @@ def _item_ports(items: Sequence[Item]) -> list[OutPort[Any]]:
     ports: list[OutPort[Any]] = []
     for item in items:
         if isinstance(item, SystemHandle):
-            ports.extend(getattr(item, port) for port in item._port_map())
+            ports.extend(item._out_port(port, record) for port, record in item._port_map().items())
         elif isinstance(item, OutPort):
             ports.append(item)
         else:

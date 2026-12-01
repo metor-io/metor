@@ -145,24 +145,32 @@ impl Mux {
         match spec.on {
             Trigger::Input(_) => false,
             Trigger::Any => fresh != 0,
-            Trigger::All => fresh == spec.deps,
+            Trigger::All => spec.deps != 0 && fresh == spec.deps,
             Trigger::Cycle => true,
         }
     }
 
-    /// Whether every mapped input has delivered, and none is older than
-    /// `max_age`.
+    /// Whether every mapped input (and any stamp input) has delivered, and
+    /// none is older than `max_age` or in the future.
     fn ready(&self, out: usize, now: Timestamp) -> bool {
         let spec = &self.plan.outs[out];
-        if self.seen & spec.deps != spec.deps {
+        let stamp_bit = match spec.stamp {
+            Stamp::Input(i) => bit(usize::from(i)),
+            Stamp::Now => 0,
+        };
+        let required = spec.deps | stamp_bit;
+        if self.seen & required != required {
             return false;
         }
         let Some(max_age) = spec.max_age else {
             return true;
         };
         (0..self.last.len())
-            .filter(|&i| spec.deps & bit(i) != 0)
-            .all(|i| self.last[i].is_some_and(|at| now.0.saturating_sub(at.0) <= max_age))
+            .filter(|&i| required & bit(i) != 0)
+            .all(|i| {
+                self.last[i]
+                    .is_some_and(|at| now.0 >= at.0 && now.0.saturating_sub(at.0) <= max_age)
+            })
     }
 
     fn stamp(&self, out: usize, now: Timestamp) -> Timestamp {

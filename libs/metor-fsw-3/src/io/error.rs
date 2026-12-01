@@ -130,7 +130,20 @@ impl IoError {
 
 impl From<IoError> for std::borrow::Cow<'static, str> {
     fn from(e: IoError) -> Self {
-        e.to_string().into()
+        use std::borrow::Cow;
+        match e {
+            IoError::Os(errno) => match errno.name() {
+                Some(name) => Cow::Borrowed(name),
+                None => Cow::Owned(errno.to_string()),
+            },
+            IoError::QueueFull => Cow::Borrowed("queue full"),
+            IoError::Stale => Cow::Borrowed("stale handle"),
+            IoError::Canceled => Cow::Borrowed("canceled"),
+            IoError::Refused => Cow::Borrowed("refused"),
+            IoError::Unsupported => Cow::Borrowed("unsupported op"),
+            IoError::BadBuf => Cow::Borrowed("bad buffer"),
+            IoError::BadAddr => Cow::Borrowed("bad address"),
+        }
     }
 }
 

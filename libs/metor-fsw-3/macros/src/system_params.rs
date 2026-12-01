@@ -105,6 +105,10 @@ fn impl_body(
     let get =
         parts.build(|key, i| quote!(<#key as #param>::get(&mut input.#i, &mut output.#i, cx)));
     let sampled = parts.build(|_, i| quote!(parts.#i.0));
+    let refresh = index
+        .iter()
+        .rev()
+        .fold(quote!(()), |acc, i| quote!((parts.#i.1, #acc)));
     quote! {
         type In = (#(<#keys as #param>::In,)*);
         type Out = (#(<#keys as #param>::Out,)*);
@@ -155,7 +159,7 @@ fn impl_body(
             cx: &mut #fsw::Cycle<'__p>,
         ) -> (#item, impl #fsw::fn_system::Refresh + use<'__p>) {
             let parts = (#(<#keys as #param>::get_sampled(&mut input.#index, &mut output.#index, cx),)*);
-            (#sampled, (#(parts.#index.1,)*))
+            (#sampled, #refresh)
         }
     }
 }
@@ -220,7 +224,10 @@ fn fields(input: &DeriveInput) -> syn::Result<Vec<Field>> {
 /// `#[derive(Fields)]` but take only `flatten`, `rename`, and `skip`.
 fn field(field: &syn::Field) -> syn::Result<Field> {
     let parsed = Field::from_field(field)?;
-    let component = parsed.unit.is_some() || !parsed.metadata.is_empty() || parsed.max.is_some();
+    let component = parsed.unit.is_some()
+        || !parsed.metadata.is_empty()
+        || parsed.max.is_some()
+        || parsed.component_id.is_some();
     if parsed.timestamp || parsed.nest || component {
         let message = "a `SystemParams` field takes only `flatten`, `rename`, and `skip`";
         return Err(syn::Error::new_spanned(field, message));

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence, TypeVar
 
 from . import _generated
 from ._cal import Calibrated
-from ._config import NANOS_PER_SEC, ConfigError
+from ._config import ConfigError, duration
 from ._fields import Field
 from ._generated import IO_RECORDS, SequenceRegistry
 from ._io import Kind, PeerDial, TcpDial, TcpListen
@@ -74,13 +74,14 @@ class Connect:
 class Peer:
     """Dial ``link``, a link on another target in the same deployment."""
 
-    link: SystemHandle
+    link: Link | Db | SystemHandle
 
     def __post_init__(self) -> None:
         if not isinstance(self.link, SystemHandle):
             raise ConfigError(f"`Peer` takes a link's handle, got {self.link!r}")
 
     def _kind(self) -> Kind:
+        assert isinstance(self.link, SystemHandle)
         return PeerDial(_namespace(self.link), self.link._name)
 
 
@@ -124,18 +125,21 @@ class Link(System):
 
     @property
     def _peer(self) -> SystemHandle | None:
-        return self._transport.link if isinstance(self._transport, Peer) else None
+        if isinstance(self._transport, Peer):
+            assert isinstance(self._transport.link, SystemHandle)
+            return self._transport.link
+        return None
 
     def _bind(self, target: Target, name: str) -> None:
         target.resource(_endpoint(name), self._transport._kind())
 
     def _grants_for(self, target: Target, index: int) -> dict[str, Any]:
-        return {"ep": target._resources[_endpoint(target._systems[index].name)]}
+        return {"ep": target._resources[_endpoint(target._entry(index).name)]}
 
     def _params_for(self, target: Any, index: int) -> Any:
         params = {
             "namespace": target.namespace,
-            "link": target._systems[index].name,
+            "link": target._entry(index).name,
             **self._params,
         }
         if isinstance(self._transport, Listen):
@@ -382,7 +386,9 @@ def _published(peer: SystemHandle) -> list[OutPort[Any]]:
     return [sources[0] for sources in inputs.values() if isinstance(sources[0], OutPort)]
 
 
-def _namespace(peer: SystemHandle) -> str:
+def _namespace(peer: Link | Db | SystemHandle) -> str:
+    if not isinstance(peer, SystemHandle):
+        raise ConfigError(f"expected a system handle, got {peer!r}")
     namespace = peer._target.namespace
     if not namespace:
         raise ConfigError(f"the target of peer `{peer._name}` names no namespace")
@@ -405,27 +411,42 @@ class DlSlot(_generated.DlSlot):
     ) -> None:
         if not allow:
             raise ConfigError("a slot allows at least one system")
+        for system in allow:
+            _check_candidate(system)
         names = _unique([system._ty for system in allow], "a slot allows")
         if initial is not None and initial not in names:
             raise ConfigError(f"`initial` names `{initial}`, which `allow` does not list")
         candidates = [_candidate(system) for system in allow]
         super().__init__(inputs, {"allow": candidates, "initial": initial})
+        self._allow = list(allow)
+        self._initial = initial
         self._ports = dict(type(allow[0])._ports)
         self._names = names
 
+    def _params_for(self, target: Any, index: int) -> Any:
+        candidates = [_candidate(system, target) for system in self._allow]
+        return {"allow": candidates, "initial": self._initial}
 
-def _candidate(system: System) -> dict[str, Any]:
-    """Returns one `allow` entry: the system's type and params, and the pack
-    that `metor build` opens to resolve it."""
-    if not isinstance(system, System) or isinstance(system, (Link, Db, DlSlot)):
+
+def _check_candidate(system: Any) -> None:
+    if not isinstance(system, System) or not system._pack.lib:
         raise ConfigError(f"a slot allows pack systems, got {system!r}")
     if any(system._inputs.values()):
         raise ConfigError(f"`{system._ty}` in a slot takes its inputs on the slot")
+
+
+def _candidate(system: System, target: Target | None = None) -> dict[str, Any]:
+    """Returns one `allow` entry: the system's type and params, and the pack
+    that `metor build` opens to resolve it."""
+    _check_candidate(system)
+    pack = system._pack.to_json()
+    if target is not None:
+        pack = {**pack, **target._wasm.get(system._pack.id, {})}
     return {
         "name": system._ty,
         "ty": system._ty,
         "params": _json(system._params) or None,
-        "pack": system._pack.to_json(),
+        "pack": pack,
     }
 
 
@@ -534,7 +555,9 @@ def _mux_inputs(outputs: dict[str, Record], on: Any, timestamp: Any) -> list[Out
     ports: list[OutPort[Any]] = []
     sources = [_source(f).port for r in outputs.values() for f in r._mapping.values()]
     for port in sources + [on, timestamp]:
-        if isinstance(port, OutPort) and all(port.name != p.name for p in ports):
+        if isinstance(port, OutPort) and all(
+            port.name != p.name or port.target is not p.target for p in ports
+        ):
             if port.record is None or port.record._kind != "frame":
                 raise ConfigError(f"a mux reads frames; `{port.name}` carries a message")
             ports.append(port)
@@ -565,10 +588,7 @@ def _stamp(timestamp: Any, on: Any, ports: list[OutPort[Any]]) -> Any:
 
 
 def _duration(seconds: float) -> dict[str, int]:
-    if seconds <= 0:
-        raise ConfigError(f"`max_age=` must be positive, got {seconds}")
-    nanos = round(seconds * NANOS_PER_SEC)
-    return {"secs": nanos // NANOS_PER_SEC, "nanos": nanos % NANOS_PER_SEC}
+    return duration(seconds, "`max_age=`")
 
 
 def _source(value: Field[Any] | Calibrated) -> Field[Any]:

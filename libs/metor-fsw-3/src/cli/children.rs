@@ -36,6 +36,16 @@ pub struct TargetProcess {
     drains: Vec<JoinHandle<()>>,
 }
 
+fn format_duration(d: Duration) -> String {
+    match (d.as_secs(), d.subsec_nanos()) {
+        (s, 0) => format!("{s}s"),
+        (0, ns) if ns % 1_000_000 == 0 => format!("{}ms", ns / 1_000_000),
+        (0, ns) => format!("{ns}ns"),
+        (s, ns) if ns % 1_000_000 == 0 => format!("{s}s{}ms", ns / 1_000_000),
+        (s, ns) => format!("{s}s{ns}ns"),
+    }
+}
+
 /// Returns the command-line arguments for one child.
 ///
 /// The child runs the target `namespace` from `envelope`, and inherits the
@@ -46,15 +56,9 @@ pub fn member_argv(envelope: &Path, namespace: &str, overrides: &Run) -> Vec<OsS
             "--cycles",
             overrides.cycles.map(|cycles| cycles.to_string()),
         ),
-        (
-            "--for",
-            overrides.run_for.map(|span| span.as_secs_f64().to_string()),
-        ),
+        ("--for", overrides.run_for.map(format_duration)),
         ("--wall", overrides.wall.map(|rate| rate.get().to_string())),
-        (
-            "--sim-dt",
-            overrides.sim_dt.map(|dt| dt.as_secs_f64().to_string()),
-        ),
+        ("--sim-dt", overrides.sim_dt.map(format_duration)),
         ("--epoch", overrides.epoch.map(|at| at.to_string())),
     ];
     let deterministic = overrides.deterministic.then(|| "--deterministic".into());
@@ -130,9 +134,13 @@ pub fn spawn_all(
 impl TargetProcess {
     /// Sends the child SIGINT. The parent forwards its own interrupt this way.
     fn interrupt(&self) {
-        // SAFETY: `kill` takes a pid and a signal number and does not touch
-        // memory.
-        unsafe { libc::kill(self.process.id() as i32, libc::SIGINT) };
+        if let Ok(pid) = i32::try_from(self.process.id())
+            && pid > 0
+        {
+            // SAFETY: `kill` takes a positive pid and a signal number and does not touch
+            // memory.
+            unsafe { libc::kill(pid, libc::SIGINT) };
+        }
     }
 }
 
@@ -173,6 +181,11 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
     let mut asked = vec![false; children.len()];
     let mut stopping: Option<Instant> = None;
     while exits.iter().any(Option::is_none) {
+        for (child, exit) in children.iter_mut().zip(&mut exits) {
+            if exit.is_none() {
+                *exit = child.process.try_wait().ok().flatten();
+            }
+        }
         let failing = exits
             .iter()
             .zip(&asked)
@@ -182,12 +195,12 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
             ask_to_stop(&children, &exits, &mut asked);
         }
         let overdue = stopping.is_some_and(|since| since.elapsed() > GRACE);
-        for (child, exit) in children.iter_mut().zip(&mut exits) {
-            if exit.is_none() && overdue {
-                let _ = child.process.kill();
-            }
-            if exit.is_none() {
-                *exit = child.process.try_wait().ok().flatten();
+        if overdue {
+            for (child, exit) in children.iter_mut().zip(&mut exits) {
+                if exit.is_none() {
+                    let _ = child.process.kill();
+                    *exit = child.process.try_wait().ok().flatten();
+                }
             }
         }
         if exits.iter().any(Option::is_none) {
@@ -257,13 +270,13 @@ mod tests {
         };
         assert_eq!(
             member_argv(Path::new("d.json"), "fsw", &timed),
-            ["run", "d.json", "--target", "fsw", "--for", "1.5"].map(OsString::from)
+            ["run", "d.json", "--target", "fsw", "--for", "1s500ms"].map(OsString::from)
         );
         let overrides = Run {
-            cycles: Some(3),
+            cycles: core::num::NonZeroU64::new(3),
             wall: crate::WallRate::try_from(50.0).ok(),
             sim_dt: Some(Duration::from_millis(10)),
-            epoch: Some(5),
+            epoch: Some(-5),
             deterministic: true,
             ..Run::default()
         };
@@ -279,9 +292,9 @@ mod tests {
                 "--wall",
                 "50",
                 "--sim-dt",
-                "0.01",
+                "10ms",
                 "--epoch",
-                "5",
+                "-5",
                 "--deterministic"
             ]
             .map(OsString::from)

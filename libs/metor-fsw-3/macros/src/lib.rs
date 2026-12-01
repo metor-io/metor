@@ -124,7 +124,15 @@ pub fn system_params_derive(input: TokenStream) -> TokenStream {
 /// table.register("nav", nav(), NavState::new)?;
 /// ```
 #[proc_macro_attribute]
-pub fn system(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn system(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(attr),
+            "`#[system]` does not take arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     system_attr::system(item)
 }
 
@@ -143,7 +151,15 @@ pub fn system(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// table.register_sequence("arm", arm(), Default::default)?;
 /// ```
 #[proc_macro_attribute]
-pub fn sequence(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn sequence(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(attr),
+            "`#[sequence]` does not take arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     system_attr::sequence(item)
 }
 
@@ -155,7 +171,7 @@ pub(crate) fn fsw_crate() -> syn::Result<proc_macro2::TokenStream> {
         Ok(FoundCrate::Itself) => Ok(quote!(::metor_fsw_3)),
         Ok(FoundCrate::Name(name)) => {
             let ident = Ident::new(&name, Span::call_site());
-            Ok(quote!( #ident ))
+            Ok(quote!(::#ident))
         }
         Err(_) => Err(syn::Error::new(
             Span::call_site(),

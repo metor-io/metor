@@ -306,10 +306,19 @@ fn ends_in_stop(args: &[Arg], state: Option<usize>) -> bool {
 }
 
 fn check_generics(generics: &Generics, kind: Kind) -> syn::Result<()> {
-    match generics.lifetimes().next() {
-        Some(lt) => Err(syn::Error::new_spanned(lt, named_lifetime(kind))),
-        None => Ok(()),
+    if let Some(lt) = generics.lifetimes().next() {
+        return Err(syn::Error::new_spanned(lt, named_lifetime(kind)));
     }
+    for param in generics.const_params() {
+        let is_usize = matches!(&param.ty, Type::Path(p) if p.path.is_ident("usize"));
+        if !is_usize {
+            return Err(syn::Error::new_spanned(
+                param,
+                "const generic parameters must have type `usize`",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_output(output: &ReturnType) -> syn::Result<()> {
@@ -413,6 +422,7 @@ fn emit(f: ItemFn, sig: &Sig, fsw: &TokenStream2) -> TokenStream2 {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (vis, name) = (&f.vis, &f.sig.ident);
     let type_params = f.sig.generics.type_params().map(|p| &p.ident);
+    let const_params = f.sig.generics.const_params().map(|p| &p.ident);
     let state_ty = sig.state_ty();
     // The trait bound the rewritten fn returns, plus the impls behind it.
     let (bound, call) = match &sig.shape {
@@ -439,7 +449,7 @@ fn emit(f: ItemFn, sig: &Sig, fsw: &TokenStream2) -> TokenStream2 {
         #vis fn #name #impl_generics () -> impl #bound #where_clause {
             #body
             struct __MetorSystem #impl_generics (
-                ::core::marker::PhantomData<fn() -> (#(#type_params,)*)>
+                ::core::marker::PhantomData<fn() -> (#(#type_params,)* #([(); #const_params],)*)>
             ) #where_clause;
             #ports
             #call

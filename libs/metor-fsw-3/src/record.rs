@@ -188,7 +188,13 @@ impl RecordSchema {
         let Self::Frame { vtable, metadata } = self else {
             return Ok(self.clone());
         };
-        let moved: Vec<ComponentMetadata> = metadata.iter().map(|m| renamed(m, from, to)).collect();
+        if from.is_empty() || to.is_empty() {
+            return Err(RerootError::Malformed);
+        }
+        let moved: Vec<ComponentMetadata> = metadata
+            .iter()
+            .map(|m| renamed(m, from, to).ok_or(RerootError::Malformed))
+            .collect::<Result<_, _>>()?;
         let mut vtable = vtable.clone();
         for (range, id) in reroot_ids(&vtable, metadata, &moved)? {
             vtable.data[range].copy_from_slice(&id.0.to_le_bytes());
@@ -223,10 +229,8 @@ pub enum RerootError {
 
 /// `meta` with its name moved from under `from` to under `to`, and the
 /// paths its frame tags name moved with it.
-fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> ComponentMetadata {
-    let Some(name) = moved(&meta.name, from, to) else {
-        return meta.clone();
-    };
+fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> Option<ComponentMetadata> {
+    let name = moved(&meta.name, from, to)?;
     let mut metadata = meta.metadata.clone();
     if let Some(root) = metadata.get_mut(FRAME_ROOT_KEY)
         && let Some(root_moved) = moved(root, from, to)
@@ -240,11 +244,11 @@ fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> ComponentMetadata 
             .collect::<Vec<_>>()
             .join(",");
     }
-    ComponentMetadata {
+    Some(ComponentMetadata {
         component_id: ComponentId::new(&name),
         name,
         metadata,
-    }
+    })
 }
 
 /// `path` moved from under `from` to under `to`, when it is under `from`.
@@ -372,7 +376,12 @@ pub mod fixed {
     pub fn decode<T: FromBytes + KnownLayout + Immutable>(bytes: &[u8]) -> Result<&T, DecodeError> {
         T::ref_from_prefix(bytes)
             .map(|(value, _)| value)
-            .map_err(|_| DecodeError::Truncated)
+            .map_err(|err| match err {
+                zerocopy::ConvertError::Alignment(_) => DecodeError::Codec,
+                zerocopy::ConvertError::Size(_) | zerocopy::ConvertError::Validity(_) => {
+                    DecodeError::Truncated
+                }
+            })
     }
 }
 

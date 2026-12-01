@@ -472,7 +472,13 @@ struct ClaimedSlot {
 impl ClaimedSlot {
     /// Claims a free reader slot at the current published position.
     fn claim(inner: &Arc<Inner>) -> Result<Self, FullReaderTable> {
-        let mut start = inner.control().committed.load(Acquire);
+        let committed = inner.control().committed.load(Acquire);
+        // Never store `FREE_SLOT` in a claimed cursor, or a second reader could claim the same slot.
+        let mut start = if committed == FREE_SLOT {
+            FREE_SLOT - 1
+        } else {
+            committed
+        };
         for index in 0..inner.geometry.max_readers {
             let shared_cursor = &inner.slot(index).cursor;
             // Acquire the slot released by its previous owner.
@@ -488,7 +494,7 @@ impl ClaimedSlot {
             loop {
                 fence(SeqCst);
                 let committed = inner.control().committed.load(Acquire);
-                if committed == start {
+                if committed == start || committed == FREE_SLOT {
                     break;
                 }
                 // Publication raced registration; start at the new edge and recheck.
@@ -717,8 +723,14 @@ impl RingBuffer {
             .writer
             .compare_exchange(0, owner_tag(), Acquire, Relaxed)
             .map_err(|_| WriterClaimed)?;
+        let committed = self.inner.control().committed.load(Relaxed);
+        // Clear a stale wrap marker left if a prior writer crashed after writing `hwm`
+        // but before advancing `committed`.
+        if self.inner.control().hwm.load(Relaxed) == committed {
+            self.inner.control().hwm.store(HWM_NONE, Release);
+        }
         Ok(Writer {
-            committed: self.inner.control().committed.load(Relaxed),
+            committed,
             inner: self.inner.clone(),
             wake,
         })
@@ -921,6 +933,14 @@ impl<RD: WakeSink> View<RD> {
         matches!(self.skip_gap_and_locate(), Ok(Some(_)))
     }
 
+    /// Settles any deferred drain and returns whether an unread record is waiting.
+    ///
+    /// Returns [`ReadError`] if the ring control state is corrupt.
+    pub fn try_has_record(&mut self) -> Result<bool, ReadError> {
+        self.settle();
+        Ok(self.skip_gap_and_locate()?.is_some())
+    }
+
     /// Applies a drain's deferred consumption now.
     ///
     /// After this, [`Self::cursor`] is exact.
@@ -961,12 +981,13 @@ impl<RD: WakeSink> View<RD> {
     /// view has no unread record.
     pub fn try_latest(&mut self) -> Result<Option<&[u8]>, ReadError> {
         self.settle();
+        let target = self.data_end();
         loop {
             let Some(loc) = self.skip_gap_and_locate()? else {
                 return Ok(None);
             };
             let end = loc.end();
-            if end >= self.data_end() {
+            if end >= target {
                 // SAFETY: lookup validated the record, and the lookup left the
                 // cursor at its start, pinning it until the next mutable access.
                 return Ok(Some(unsafe { self.slot.inner.payload(&loc) }));

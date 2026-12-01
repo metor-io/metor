@@ -29,12 +29,23 @@ enum Body {
 
 /// Runs one sequence, polling its body once per cycle until it ends.
 pub(crate) struct SequenceStep {
+    /// Declared first so `body` drops while `log` and `seq` are still live.
+    body: Body,
     seq: Rc<Seq<'static>>,
-    abort: Abort,
+    abort: Option<Abort>,
     log: LogPort,
     /// Counts failed writes on the outputs the body owns.
     dropped: Arc<AtomicU32>,
-    body: Body,
+}
+
+impl Drop for SequenceStep {
+    fn drop(&mut self) {
+        if matches!(self.body, Body::Running(_)) {
+            let now = self.seq.now();
+            let done = core::mem::replace(&mut self.body, Body::Ended(EndReason::Completed));
+            log::with_log_port(&mut self.log, now, || drop(done));
+        }
+    }
 }
 
 impl SequenceStep {
@@ -54,7 +65,7 @@ impl SequenceStep {
         Self {
             body: Body::Running(Box::pin(run::<S>(state, ins, outs, seq.clone()))),
             seq,
-            abort: Abort::new(abort),
+            abort: Some(Abort::new(abort)),
             log,
             dropped,
         }
@@ -89,7 +100,10 @@ async fn run<S: SequenceFn>(
         if !seq.aborted() {
             samples.refresh();
         }
-        seq.advance(body.as_mut(), cx)
+        if let Err(err) = seq.step_watches() {
+            return Poll::Ready(Err(err));
+        }
+        seq.poll_body(body.as_mut(), cx)
     })
     .await
 }
@@ -97,10 +111,12 @@ async fn run<S: SequenceFn>(
 impl Step for SequenceStep {
     fn execute(&mut self, now: Timestamp, _cx: &mut StepCx<'_>) {
         self.seq.set_now(now);
-        if self.abort.requested() {
+        if self.abort.as_mut().is_some_and(Abort::requested) {
             let _ = self.seq.abort();
         }
-        let Self { log, body, .. } = self;
+        let Self {
+            log, body, abort, ..
+        } = self;
         let Body::Running(run) = body else {
             return;
         };
@@ -111,6 +127,7 @@ impl Step for SequenceStep {
         if let Poll::Ready(result) = polled {
             let done = core::mem::replace(body, Body::Ended(Self::end_reason(result)));
             log::with_log_port(log, now, || drop(done));
+            *abort = None;
         }
         log.report_failed_writes(&self.dropped, now);
         // A failure's reason is logged too, since that line is the only way a
@@ -125,6 +142,7 @@ impl Step for SequenceStep {
         let _ = self.seq.abort();
         let done = core::mem::replace(&mut self.body, Body::Ended(EndReason::Panicked));
         log::with_log_port(&mut self.log, now, || drop(done));
+        self.abort = None;
         self.log.report_failed_writes(&self.dropped, now);
     }
 

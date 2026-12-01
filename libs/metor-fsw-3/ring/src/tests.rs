@@ -1180,3 +1180,42 @@ fn test_data_end_overflow_is_no_gap() {
     rb.inner.control().hwm.store(u64::MAX - 16, Release);
     assert_eq!(v.data_end(), u64::MAX);
 }
+
+#[test]
+fn test_stale_hwm_cleared_on_writer_claim() {
+    let rb = ring(64, 1);
+    let mut w = rb.writer(NoWake).unwrap();
+    let mut v = rb.view(NoWake).unwrap();
+    w.try_write(&[1; 8]).unwrap();
+    assert_eq!(read(&mut v).as_deref(), Some(&[1; 8][..]));
+    // Simulate a writer crash after storing hwm == committed before advancing committed.
+    rb.inner.control().hwm.store(rb.committed(), Release);
+    drop(w);
+
+    let mut w = rb.writer(NoWake).unwrap();
+    w.try_write(&[2; 8]).unwrap();
+    assert_eq!(read(&mut v).as_deref(), Some(&[2; 8][..]));
+}
+
+#[test]
+fn test_max_committed_does_not_alias_reader_slots() {
+    let rb = ring(64, 1);
+    peer_committed(&rb, FREE_SLOT);
+    let _v1 = rb.view(NoWake).unwrap();
+    assert!(rb.view(NoWake).is_err());
+}
+
+#[test]
+fn test_try_has_record_settles_and_reports_corrupt() {
+    let rb = ring(64, 1);
+    let mut w = rb.writer(NoWake).unwrap();
+    let mut v = rb.view(NoWake).unwrap();
+    assert_eq!(v.try_has_record(), Ok(false));
+    w.try_write(&[1; 8]).unwrap();
+    assert_eq!(v.try_has_record(), Ok(true));
+    assert_eq!(v.drain().count(), 1);
+    assert_eq!(v.try_has_record(), Ok(false));
+
+    peer_committed(&rb, u64::MAX);
+    assert_eq!(v.try_has_record(), Err(ReadError));
+}

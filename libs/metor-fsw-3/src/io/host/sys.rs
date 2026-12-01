@@ -4,7 +4,6 @@
 use core::mem::MaybeUninit;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::ptr::NonNull;
-use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use super::{Class, Make, OsOp, Out};
@@ -104,11 +103,11 @@ fn accept(fd: RawFd) -> Result<Out, IoError> {
     // SAFETY: `accept` returned a new descriptor, now owned here.
     let stream = unsafe { OwnedFd::from_raw_fd(raw) };
     #[cfg(not(target_os = "linux"))]
-    set_flags(stream.as_raw_fd());
+    set_flags(stream.as_raw_fd())?;
     Ok(Out::Opened {
         fd: stream,
         class: Class::Stream,
-        peer: socket_addr(&ss),
+        peer: socket_addr(&ss, len),
     })
 }
 
@@ -116,17 +115,19 @@ fn accept(fd: RawFd) -> Result<Out, IoError> {
 /// made it could not, and keeps a send to a closed peer from raising
 /// `SIGPIPE`, which `SEND_FLAGS` cannot here.
 #[cfg(not(target_os = "linux"))]
-fn set_flags(fd: RawFd) {
+fn set_flags(fd: RawFd) -> Result<(), IoError> {
     let on: libc::c_int = 1;
     let len = size_of::<libc::c_int>() as libc::socklen_t;
     let opt = (libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const on).cast());
     // SAFETY: plain `fcntl` and `setsockopt` on an open socket; `on` is
     // `len` bytes.
     unsafe {
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
-        libc::setsockopt(fd, opt.0, opt.1, opt.2, len);
+        cvt(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+        let flags = cvt(libc::fcntl(fd, libc::F_GETFL))?;
+        cvt(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
+        cvt(libc::setsockopt(fd, opt.0, opt.1, opt.2, len))?;
     }
+    Ok(())
 }
 
 /// A nonblocking TCP socket for `addr`'s family.
@@ -144,7 +145,7 @@ pub(super) fn stream_socket(addr: SocketAddr) -> Result<OwnedFd, IoError> {
     // SAFETY: `socket` returned a new descriptor, now owned here.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
     #[cfg(not(target_os = "linux"))]
-    set_flags(socket.as_raw_fd());
+    set_flags(socket.as_raw_fd())?;
     Ok(socket)
 }
 
@@ -180,23 +181,28 @@ pub(super) fn connected(fd: RawFd) -> Result<(), IoError> {
     cvt(unsafe { libc::getpeername(fd, (&raw mut ss).cast(), &mut len) }).map(drop)
 }
 
-/// The address in `ss`, if its family is IPv4 or IPv6.
-pub(super) fn socket_addr(ss: &libc::sockaddr_storage) -> Option<SocketAddr> {
+/// The address in `ss` of length `addr_len`, if its family is IPv4 or IPv6.
+pub(super) fn socket_addr(
+    ss: &libc::sockaddr_storage,
+    addr_len: libc::socklen_t,
+) -> Option<SocketAddr> {
+    let addr_len = addr_len as usize;
     let ptr = core::ptr::from_ref(ss);
     match i32::from(ss.ss_family) {
-        libc::AF_INET => {
+        libc::AF_INET if addr_len >= size_of::<libc::sockaddr_in>() => {
             // SAFETY: an `AF_INET` address is a `sockaddr_in`, which
             // `sockaddr_storage` is larger and more aligned than.
             let sin = unsafe { &*ptr.cast::<libc::sockaddr_in>() };
             let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
             Some(SocketAddrV4::new(ip, u16::from_be(sin.sin_port)).into())
         }
-        libc::AF_INET6 => {
+        libc::AF_INET6 if addr_len >= size_of::<libc::sockaddr_in6>() => {
             // SAFETY: as above, for `sockaddr_in6`.
             let sin6 = unsafe { &*ptr.cast::<libc::sockaddr_in6>() };
             let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
             let port = u16::from_be(sin6.sin6_port);
-            Some(SocketAddrV6::new(ip, port, sin6.sin6_flowinfo, sin6.sin6_scope_id).into())
+            let flowinfo = u32::from_be(sin6.sin6_flowinfo);
+            Some(SocketAddrV6::new(ip, port, flowinfo, sin6.sin6_scope_id).into())
         }
         _ => None,
     }
@@ -219,12 +225,22 @@ fn open_path(op: &OsOp) -> Result<Out, IoError> {
 
 /// Opens the path in `path`'s bytes under directory `dir`.
 pub(super) fn open_at(dir: RawFd, path: NonNull<[u8]>, flags: OpenFlags) -> Result<Out, IoError> {
+    const STACK_PATH_MAX: usize = 4096;
     // SAFETY: the op's span holds the path, and only this op reads it.
     let path = unsafe { path.as_ref() };
-    let path = CString::new(path).map_err(|_| IoError::Os(Errno::EINVAL))?;
+    if path.contains(&0) {
+        return Err(IoError::Os(Errno::EINVAL));
+    }
+    if path.len() >= STACK_PATH_MAX {
+        return Err(IoError::Os(Errno::ENAMETOOLONG));
+    }
+    let mut stack = [0u8; STACK_PATH_MAX];
+    stack[..path.len()].copy_from_slice(path);
     let (bits, mode) = open_flags(flags);
-    // SAFETY: `path` is NUL-terminated and `dir` is open.
-    let raw = cvt(unsafe { libc::openat(dir, path.as_ptr(), bits, mode as libc::c_uint) })?;
+    // SAFETY: `stack` is NUL-terminated and `dir` is open.
+    let raw = cvt(unsafe {
+        libc::openat(dir, stack.as_ptr().cast(), bits, mode as libc::c_uint)
+    })?;
     let class = match flags.contains(OpenFlags::DIRECTORY) {
         true => Class::Dir,
         false => Class::File,
@@ -385,7 +401,7 @@ pub(super) fn sockaddr(addr: core::net::SocketAddr) -> (libc::sockaddr_storage, 
             let sin6 = unsafe { &mut *(&raw mut ss).cast::<libc::sockaddr_in6>() };
             sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sin6.sin6_port = a.port().to_be();
-            sin6.sin6_flowinfo = a.flowinfo();
+            sin6.sin6_flowinfo = a.flowinfo().to_be();
             sin6.sin6_addr.s6_addr = a.ip().octets();
             sin6.sin6_scope_id = a.scope_id();
             size_of::<libc::sockaddr_in6>()

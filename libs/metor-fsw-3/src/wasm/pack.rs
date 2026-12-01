@@ -59,8 +59,7 @@ impl WasmPack {
     pub fn open(bytes: &[u8], limits: &Limits) -> Result<WasmPack, PackError> {
         let module = Module::compile(bytes)?;
         let memory = limits.memory.unwrap_or(DEFAULT_MEMORY);
-        let mut guest = Guest::new(&module, memory, DEFAULT_SETUP_FUEL)?;
-        PackError::check_abi(guest.abi_version(DEFAULT_SETUP_FUEL)?)?;
+        let mut guest = Guest::open_checked(&module, memory, DEFAULT_SETUP_FUEL)?;
         let def = guest.descriptor()?;
         Ok(WasmPack {
             module,
@@ -112,7 +111,8 @@ impl WasmPack {
         });
         let remade = ports
             .as_ref()
-            .and_then(|_| io.arena(&instance.id)?.region());
+            .and_then(|_| io.arena(&instance.id)?.region())
+            .filter(|(_, len)| *len > 0);
         let given = match remade {
             Some((_, len)) => Some(GuestRing::alloc_zeroed(&mut guest, len)?),
             None => None,
@@ -293,7 +293,7 @@ impl Create<'_> {
         let outputs = args.slice(outs, len)?;
         let io_arena = args.io_arena(self.io_arena)?;
         let handle = args.word()?;
-        let out = args.out()?;
+        let out = args.out_with_capacity(16 * 1024)?;
         let create = (
             ty,
             params,
@@ -312,7 +312,11 @@ impl Create<'_> {
             .create(create, DEFAULT_SETUP_FUEL)
             .map_err(PackError::from)?;
         MakeError::check_create(status, args.written(out).ok().as_deref())?;
-        Ok((args.read_word(handle)?, args.ring(io_arena)?))
+        let instance_handle = args.read_word(handle)?;
+        if instance_handle == 0 {
+            return Err(MakeError::Pack("returned a null instance handle".into()));
+        }
+        Ok((instance_handle, args.ring(io_arena)?))
     }
 }
 

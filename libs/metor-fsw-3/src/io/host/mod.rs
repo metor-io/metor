@@ -171,8 +171,10 @@ const TEARDOWN_ROUNDS: usize = 10;
 
 /// The dispatch, the backend its ops run on, and each member's queue pair.
 pub(crate) struct Host {
-    pub(crate) dispatch: Dispatch,
+    /// Declared before `dispatch` so `UringOs` drops before `dispatch` frees
+    /// recipe paths and closes derived fds.
     pub(crate) os: Box<dyn Os>,
+    pub(crate) dispatch: Dispatch,
     /// Each member's SQ and CQ, by member index, once an io step binds them.
     pub(crate) queues: Box<[MemberQueue]>,
 }

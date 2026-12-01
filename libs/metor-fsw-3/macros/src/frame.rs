@@ -77,7 +77,7 @@ pub fn frame(input: TokenStream) -> TokenStream {
     // FrameMap is built into the port's scratch by `Output::write_with`.
     let (read_ty, decode_body, max_len, scratch_len) = match &raw.max_len {
         Some(max_len) => (
-            quote! { #fsw::FrameRef<'a, Self> },
+            quote! { #fsw::FrameRef<'__fsw, Self> },
             quote! { #fsw::FrameRef::decode(bytes) },
             quote! {{
                 let max_len: usize = #max_len;
@@ -94,7 +94,7 @@ pub fn frame(input: TokenStream) -> TokenStream {
             quote! { Self::MAX_LEN },
         ),
         None => (
-            quote! { &'a Self },
+            quote! { &'__fsw Self },
             quote! { #fsw::record::fixed::decode(bytes) },
             quote! {{
                 assert!(
@@ -128,14 +128,14 @@ pub fn frame(input: TokenStream) -> TokenStream {
 
         impl #impl_generics #fsw::Payload for #ident #ty_generics #where_clause {
             const ALIGN: usize = ::core::mem::align_of::<Self>();
-            type Read<'a> = #read_ty where Self: 'a;
-            fn timestamp(&self) -> Option<#proto::types::Timestamp> {
-                Some(#timestamp_body)
+            type Read<'__fsw> = #read_ty where Self: '__fsw;
+            fn timestamp(&self) -> ::core::option::Option<#proto::types::Timestamp> {
+                ::core::option::Option::Some(#timestamp_body)
             }
-            fn encode<'a>(&'a self, _buf: &'a mut [u8]) -> Result<&'a [u8], #fsw::EncodeError> {
-                Ok(#fsw::zerocopy::IntoBytes::as_bytes(self))
+            fn encode<'__fsw>(&'__fsw self, _buf: &'__fsw mut [u8]) -> ::core::result::Result<&'__fsw [u8], #fsw::EncodeError> {
+                ::core::result::Result::Ok(#fsw::zerocopy::IntoBytes::as_bytes(self))
             }
-            fn decode(bytes: &[u8]) -> Result<Self::Read<'_>, #fsw::DecodeError> {
+            fn decode(bytes: &[u8]) -> ::core::result::Result<Self::Read<'_>, #fsw::DecodeError> {
                 #decode_body
             }
         }

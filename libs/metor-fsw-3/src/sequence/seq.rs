@@ -164,18 +164,11 @@ impl<'a> Seq<'a> {
         self.clock.now.set(now);
     }
 
-    /// Steps the watches, then polls `body` once, unless the sequence is
-    /// aborted or a redline trips.
+    /// Steps every linked watch and aborts if a redline trips.
     ///
-    /// Returns [`SeqError::Aborted`] without polling `body` once the sequence
-    /// is aborted. A tripped redline logs a `redline` fault with its name and
-    /// aborts the sequence. A panicking condition aborts the sequence before
-    /// the panic resumes, so the body's abort handlers run as it unwinds.
-    pub(crate) fn advance(
-        &self,
-        body: Pin<&mut dyn Future<Output = Result<(), SeqError>>>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), SeqError>> {
+    /// Returns `Err(SeqError::Aborted)` when the sequence is aborted. Call
+    /// this before borrowing the body future mutably.
+    pub(crate) fn step_watches(&self) -> Result<(), SeqError> {
         if !self.aborted()
             && let Some(name) =
                 catch_unwind(AssertUnwindSafe(|| self.walk())).unwrap_or_else(|payload| {
@@ -187,8 +180,17 @@ impl<'a> Seq<'a> {
             let _ = self.abort();
         }
         if self.aborted() {
-            return Poll::Ready(Err(SeqError::Aborted));
+            return Err(SeqError::Aborted);
         }
+        Ok(())
+    }
+
+    /// Polls `body` once under the polling guard.
+    pub(crate) fn poll_body(
+        &self,
+        body: Pin<&mut dyn Future<Output = Result<(), SeqError>>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), SeqError>> {
         let _polling = Raised::new(&self.polling);
         body.poll(cx)
     }
@@ -418,7 +420,7 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
         }
         let now = this.clock.now.get();
         let deadline = *this.deadline.get_or_insert_with(|| {
-            let micros = i64::try_from(this.timeout.as_micros()).unwrap_or(i64::MAX);
+            let micros = i64::try_from(this.timeout.as_nanos().div_ceil(1_000)).unwrap_or(i64::MAX);
             Timestamp(now.0.saturating_add(micros))
         });
         if now >= deadline {

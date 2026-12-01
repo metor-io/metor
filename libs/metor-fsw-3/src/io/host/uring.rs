@@ -49,6 +49,9 @@ pub struct UringOs {
     opens: Box<[NewFd]>,
     /// Ops the kernel holds, whose entries may still write into `msgs`.
     in_flight: usize,
+    /// Closed descriptors kept open until all in-flight ops drain so the OS
+    /// cannot reuse their numeric fd while kernel ops or cancels are pending.
+    closing: Vec<OwnedFd>,
     done: Vec<OsDone>,
 }
 
@@ -56,9 +59,11 @@ impl UringOs {
     /// A backend for at most `ops` ops in flight.
     pub fn new(ops: usize) -> std::io::Result<Self> {
         let ops = ops.max(1);
-        let entries = u32::try_from(2 * ops)
-            .unwrap_or(u32::MAX)
-            .next_power_of_two();
+        let entries = ops
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(u32::checked_next_power_of_two)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops"))?;
         // SAFETY: all-zero is a valid `Msg`; `push` fills it before use.
         let zeroed = || unsafe { core::mem::zeroed::<Msg>() };
         Ok(Self {
@@ -66,6 +71,7 @@ impl UringOs {
             msgs: (0..ops).map(|_| zeroed()).collect(),
             opens: (0..ops).map(|_| NewFd::None).collect(),
             in_flight: 0,
+            closing: Vec::new(),
             done: Vec::with_capacity(2 * ops),
         })
     }
@@ -108,6 +114,8 @@ impl UringOs {
             }
             (Op::Accept, Class::Listener, _) => {
                 let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+                // SAFETY: an all-zero `sockaddr_storage` is valid.
+                msg.addr = unsafe { core::mem::zeroed() };
                 msg.addr_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 let addr = (&raw mut msg.addr).cast();
                 *new_fd = NewFd::Accept;
@@ -196,6 +204,7 @@ impl Os for UringOs {
             opens,
             msgs,
             in_flight,
+            closing,
             ..
         } = self;
         for cqe in ring.completion() {
@@ -208,6 +217,9 @@ impl Os for UringOs {
             let result = finished(opens, msgs, id, cqe.result());
             done.push(OsDone { id, result });
         }
+        if *in_flight == 0 {
+            closing.clear();
+        }
     }
 
     fn close(&mut self, fd: OwnedFd) {
@@ -215,15 +227,21 @@ impl Os for UringOs {
         let entry = opcode::AsyncCancel2::new(every).build().user_data(CANCEL);
         self.queue(&entry);
         let _ = self.ring.submit();
+        if self.in_flight > 0 {
+            self.closing.push(fd);
+        }
     }
 }
 
-/// The kernel may still write a peer address into `msgs` for an op it
-/// holds after the ring closes, so with ops in flight `msgs` outlives this.
+/// The kernel may still write a peer address into `msgs` or hold descriptors
+/// in `opens`/`closing` after the ring closes, so with ops in flight they
+/// outlive this.
 impl Drop for UringOs {
     fn drop(&mut self) {
         if self.in_flight > 0 {
             core::mem::forget(core::mem::take(&mut self.msgs));
+            core::mem::forget(core::mem::take(&mut self.opens));
+            core::mem::forget(core::mem::take(&mut self.closing));
         }
     }
 }
@@ -234,12 +252,20 @@ fn finished(opens: &mut [NewFd], msgs: &[Msg], id: OpId, res: i32) -> Result<Out
     let new_fd = opens.get_mut(index).map(core::mem::take);
     match (res, new_fd) {
         (..0, _) if res == -libc::ECANCELED => Err(IoError::Canceled),
-        (..0, _) => Err(IoError::Os(sys::linux(-res).unwrap_or(Errno::EIO))),
+        (..0, _) => {
+            let errno = i32::try_from(res.unsigned_abs())
+                .ok()
+                .and_then(sys::linux)
+                .unwrap_or(Errno::EIO);
+            Err(IoError::Os(errno))
+        }
         (_, Some(NewFd::Accept)) => Ok(Out::Opened {
             // SAFETY: an accept's result is a new descriptor, now owned here.
             fd: unsafe { OwnedFd::from_raw_fd(res) },
             class: Class::Stream,
-            peer: msgs.get(index).and_then(|m| sys::socket_addr(&m.addr)),
+            peer: msgs
+                .get(index)
+                .and_then(|m| sys::socket_addr(&m.addr, m.addr_len)),
         }),
         (_, Some(NewFd::Dial(fd, to))) => Ok(Out::Opened {
             fd,
