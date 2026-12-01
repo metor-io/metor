@@ -1,41 +1,38 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use metor_proto::schema::Schema;
-use metor_proto::types::{ComponentId, IntoLenPacket, LenPacket, PacketTy, Timestamp};
-use metor_proto_stellar::{Client, PacketSink, PacketStream};
+use metor_proto::types::{ComponentId, IntoLenPacket, Timestamp};
+use metor_proto_stellar::Client;
 use metor_proto_wkt::{
     DbInfoResp, DumpMetadata, DumpMetadataResp, FEATURE_MSG_SYNC, GetDbInfo, InstanceId, Stream,
     StreamBehavior, SyncMsgs,
 };
-use stellarator::io::{OwnedReader, OwnedWriter};
-use stellarator::net::TcpStream;
 use stellarator::sync::{Mutex, WaitQueue};
 use tracing::{info, warn};
 
 use crate::{
-    AtomicTimestampExt as _, ComponentSchema, ConnState, DB, Error, PacketTx,
-    store::{Listing, NodeStore, PeerStore},
+    AtomicTimestampExt as _, ComponentSchema, ConnState, DB, Error,
+    store::{
+        Listing, NodeStore, PeerStore,
+        peer::{HANDSHAKE_TIMEOUT, bounded},
+    },
 };
 
 use super::Hydrator;
 
-/// Lifecycle notification from the mirror supervisor, so an embedding UI
-/// can surface connection health. Plain values through a plain callback —
-/// this crate stays free of any UI machinery.
+/// Lifecycle event emitted by [`RemoteDb`] during mirroring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MirrorEvent {
-    /// A connection attempt is starting (also fires before each reconnect).
+    /// A connection attempt is starting (including before each reconnect).
     Connecting,
-    /// The handshake completed; live telemetry is flowing.
+    /// The handshake completed and live streaming is active.
     Connected,
-    /// The peer closed the stream; the supervisor will reconnect.
+    /// The peer closed the connection; the supervisor will reconnect.
     Disconnected,
-    /// The attempt failed with an error; the supervisor will retry.
+    /// The connection attempt failed; the supervisor will retry after backoff.
     Failed,
-    /// A database other than the one [`RemoteDb::expect_instance`] named
-    /// answered (`found` is its id, `None` from a server that doesn't say).
-    /// Terminal: the supervisor stops, since writing that peer into the
-    /// expected one's mirror would mix two histories.
+    /// A peer answered with an [`InstanceId`] different from the one required
+    /// by [`RemoteDb::expect_instance`]. Terminal: mirroring stops.
     WrongPeer {
         expected: InstanceId,
         found: Option<InstanceId>,
@@ -44,21 +41,26 @@ pub enum MirrorEvent {
 
 type EventFn = Arc<dyn Fn(MirrorEvent) + Send + Sync>;
 
-/// Mirror of a long-running remote metor-db: a live-tail connection feeds
-/// the local DB exactly like a directly-attached producer would, while a
-/// separate bulk connection ([`PeerStore`]) serves on-demand hydration of
-/// sealed history — live telemetry never queues behind a 32MB node fetch.
+/// Client that mirrors a remote `metor-db` instance into a local [`DB`].
 ///
-/// The live mirror leans on the existing wire protocol: the remote's
-/// `Stream { RealTime }` pushes a `VTableMsg` + table packets per
-/// component (discovering new components as they appear), and those are
-/// the same packets the local ingest path already understands.
+/// Maintains a live-streaming connection for real-time telemetry and command
+/// forwarding alongside a separate [`PeerStore`] connection for manifest
+/// seeding and on-demand hydration of sealed history.
 pub struct RemoteDb {
     addr: SocketAddr,
     expected: Option<InstanceId>,
     store: Arc<PeerStore>,
     hydrator: Hydrator,
     on_event: Option<EventFn>,
+}
+
+impl std::fmt::Debug for RemoteDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDb")
+            .field("addr", &self.addr)
+            .field("expected", &self.expected)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteDb {
@@ -172,19 +174,13 @@ impl RemoteDb {
     }
 }
 
-pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Bound a handshake request: old-protocol peers record unknown request
-/// messages as telemetry and never reply, which would otherwise hang the
-/// mirror forever.
-pub(super) async fn handshake_request<T>(
+/// Bounds a handshake request so peers that ignore unknown requests cannot hang the mirror.
+async fn handshake_request<T>(
     fut: impl Future<Output = Result<T, metor_proto_stellar::Error>>,
 ) -> Result<T, Error> {
-    futures_lite::future::or(async { fut.await.map_err(Error::from) }, async {
-        stellarator::sleep(HANDSHAKE_TIMEOUT).await;
-        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
-    })
-    .await
+    bounded(HANDSHAKE_TIMEOUT, fut)
+        .await?
+        .map_err(Error::from)
 }
 
 /// One connection lifetime: handshake, metadata sync, then the real-time
@@ -199,7 +195,7 @@ async fn mirror(
     expected: Option<InstanceId>,
     emit: &impl Fn(MirrorEvent),
 ) -> Result<MirrorEvent, Error> {
-    let mut client = Client::connect(addr).await?;
+    let mut client = handshake_request(Client::connect(addr)).await?;
     let info: DbInfoResp = handshake_request(client.request(&GetDbInfo)).await?;
     if let Some(expected) = expected
         && info.instance_id != Some(expected)
@@ -226,13 +222,11 @@ async fn mirror(
     emit(MirrorEvent::Connected);
 
     let metadata: DumpMetadataResp = handshake_request(client.request(&DumpMetadata)).await?;
-    db.with_state_mut(|state| {
-        for component_metadata in metadata.component_metadata {
-            if let Err(err) = state.set_component_metadata(component_metadata, &db.path) {
-                warn!(?err, "failed to mirror component metadata");
-            }
+    for component_metadata in metadata.component_metadata {
+        if let Err(err) = db.set_component_metadata(component_metadata) {
+            warn!(?err, "failed to mirror component metadata");
         }
-    });
+    }
 
     let stream = Stream {
         behavior: StreamBehavior::RealTime,
@@ -243,45 +237,21 @@ async fn mirror(
         client.send((&SyncMsgs).with_request_id(2)).await.0?;
     }
 
-    // From here the remote pushes VTableMsg + table packets — the same
-    // shapes local producers send — so the local packet handler ingests
-    // them verbatim. Replies (none are expected) go back over the same
-    // socket, as do the commands the peer advertised.
     let Client { tx, rx, .. } = client;
     let tx = Arc::new(Mutex::new(tx));
     Err(futures_lite::future::race(
-        ingest(rx, tx.clone(), db),
+        super::ingest(
+            rx,
+            vec![0u8; 1024 * 1024],
+            tx.clone(),
+            db,
+            ConnState::mirror(),
+            "mirrored",
+            |_| {},
+        ),
         super::forward(info.command_ids, info.commands, tx, db),
     )
     .await)
-}
-
-/// Every pushed packet through the local packet handler, warn-and-continue
-/// on a bad one, returning the error that ended the connection.
-async fn ingest(
-    mut rx: PacketStream<OwnedReader<TcpStream>>,
-    tx: Arc<Mutex<PacketSink<OwnedWriter<TcpStream>>>>,
-    db: &Arc<DB>,
-) -> Error {
-    let mut conn = ConnState::mirror();
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut resp_pkt = LenPacket::new(PacketTy::Msg, [0; 8], 1024 * 1024);
-    loop {
-        let pkt = match rx.next_grow(buf).await {
-            Ok(pkt) => pkt,
-            Err(err) => return err.into(),
-        };
-        let mut pkt_tx = PacketTx {
-            req_id: pkt.req_id(),
-            tx: tx.clone(),
-            pkt: Some(resp_pkt),
-        };
-        if let Err(err) = crate::handle_packet(&pkt, db, &mut pkt_tx, &mut conn).await {
-            warn!(?err, "failed to ingest mirrored packet");
-        }
-        resp_pkt = pkt_tx.pkt.expect("len pkt taken and not given back");
-        buf = pkt.into_buf().into_inner();
-    }
 }
 
 /// Periodically import the peer's sealed-node manifests and unsealed
@@ -307,6 +277,70 @@ async fn seed_loop(db: Arc<DB>, store: Arc<PeerStore>, connected: Arc<WaitQueue>
             let _ = connected.wait().await;
         })
         .await;
+    }
+}
+
+/// Imports the peer's sealed-node manifest and unsealed head for each component
+/// in `schemas`, creating local components on demand when history exists.
+///
+/// Per-component errors are logged and skipped so one failing component does
+/// not prevent seeding the remaining archive.
+async fn seed_manifests(
+    db: &Arc<DB>,
+    store: &Arc<PeerStore>,
+    schemas: HashMap<ComponentId, Schema<Vec<u64>>>,
+) {
+    let mut components = 0usize;
+    let mut spans = 0usize;
+    for (component_id, schema) in schemas {
+        let name = super::range::component_name(db, component_id);
+        let Listing { nodes, head } = match store.listing(component_id, &name).await {
+            Ok(listing) => listing,
+            Err(err) => {
+                warn!(?err, ?component_id, "failed to list remote sealed nodes");
+                continue;
+            }
+        };
+        let existing = db.with_state(|state| state.components.get(&component_id).cloned());
+        if nodes.is_empty() && head.is_none() {
+            if let Some(component) = existing
+                && let Err(err) = component.time_series.sync_remote(nodes, None)
+            {
+                warn!(?err, ?component_id, "failed to sync remote spans");
+            }
+            continue;
+        }
+        if let Err(err) = db.insert_component(component_id, ComponentSchema::from(schema)) {
+            warn!(?err, ?component_id, "failed to create mirrored component");
+            continue;
+        }
+        let Some(component) = db.with_state(|state| state.components.get(&component_id).cloned())
+        else {
+            continue;
+        };
+        let bounds = nodes
+            .iter()
+            .map(|seal| (seal.start_ts.0, seal.end_ts.0))
+            .chain(head.map(|head| (head.start_ts.0, head.end_ts.0)))
+            .reduce(|(min, max), (start, end)| (min.min(start), max.max(end)));
+        match component.time_series.sync_remote(nodes, head) {
+            Ok(added) => {
+                if let Some((min, max)) = bounds {
+                    db.earliest_timestamp.update_min(Timestamp(min));
+                    db.last_updated.update_max(Timestamp(max));
+                }
+                if added > 0 {
+                    components += 1;
+                    spans += added;
+                }
+            }
+            Err(err) => {
+                warn!(?err, ?component_id, "failed to merge remote spans");
+            }
+        }
+    }
+    if spans > 0 {
+        info!(components, spans, "seeded remote manifests");
     }
 }
 
@@ -502,7 +536,7 @@ mod tests {
         // the peer wrote on between its listing and the stream's start.
         let live_start = series(&mirror)
             .unwrap()
-            .list
+            .list()
             .iter()
             .filter_map(|n| n.timestamps().first().copied())
             .min()
@@ -703,7 +737,7 @@ mod tests {
             ts += 1;
             series(&mirror)
                 .and_then(|s| {
-                    s.list
+                    s.list()
                         .iter()
                         .next()
                         .and_then(|n| n.timestamps().first().copied())
@@ -731,77 +765,5 @@ mod tests {
         .await;
         cancel.cancel();
         let _ = session.join().await;
-    }
-}
-
-/// Import the peer's sealed-node manifest for every component it knows,
-/// with its unsealed head, so history that never rides the live stream,
-/// and history from before the mirror connected that the peer has not
-/// sealed yet, shows up as fetchable remote-only coverage. Components are
-/// created on demand (a seeded component has no live writer, so the merge
-/// cannot conflict with ingest); ones with no history at all are skipped
-/// rather than created empty. Per-component failures are logged and
-/// skipped — one bad component must not hide the rest of the archive.
-async fn seed_manifests(
-    db: &Arc<DB>,
-    store: &Arc<PeerStore>,
-    schemas: HashMap<ComponentId, Schema<Vec<u64>>>,
-) {
-    let mut components = 0usize;
-    let mut spans = 0usize;
-    for (component_id, schema) in schemas {
-        let name = super::range::component_name(db, component_id);
-        let Listing { nodes, head } = match store.listing(component_id, &name).await {
-            Ok(listing) => listing,
-            Err(err) => {
-                warn!(?err, ?component_id, "failed to list remote sealed nodes");
-                continue;
-            }
-        };
-        // An empty listing still matters to a component seeded before: the
-        // peer dropped every seal it had.
-        let existing = db.with_state(|state| state.components.get(&component_id).cloned());
-        if nodes.is_empty() && head.is_none() {
-            if let Some(component) = existing
-                && let Err(err) = component.time_series.sync_remote(nodes, None)
-            {
-                warn!(?err, ?component_id, "failed to sync remote spans");
-            }
-            continue;
-        }
-        let inserted = db.with_state_mut(|state| {
-            state.insert_component(component_id, ComponentSchema::from(schema), &db.path)
-        });
-        if let Err(err) = inserted {
-            warn!(?err, ?component_id, "failed to create mirrored component");
-            continue;
-        }
-        let Some(component) = db.with_state(|state| state.components.get(&component_id).cloned())
-        else {
-            continue;
-        };
-        let bounds = nodes
-            .iter()
-            .map(|seal| (seal.start_ts.0, seal.end_ts.0))
-            .chain(head.map(|head| (head.start_ts.0, head.end_ts.0)))
-            .reduce(|(min, max), (start, end)| (min.min(start), max.max(end)));
-        match component.time_series.sync_remote(nodes, head) {
-            Ok(added) => {
-                if let Some((min, max)) = bounds {
-                    db.earliest_timestamp.update_min(Timestamp(min));
-                    db.last_updated.update_max(Timestamp(max));
-                }
-                if added > 0 {
-                    components += 1;
-                    spans += added;
-                }
-            }
-            Err(err) => {
-                warn!(?err, ?component_id, "failed to merge remote spans");
-            }
-        }
-    }
-    if spans > 0 {
-        info!(components, spans, "seeded remote manifests");
     }
 }

@@ -682,7 +682,7 @@ impl LinePlot {
         // Nodes iterate newest-first, but a historical cursor endpoint can
         // land in any of them — keep the global best, not the first hit.
         let mut best: Option<(i64, _, usize)> = None;
-        for node in component.time_series.list.iter() {
+        for node in component.time_series.list().iter() {
             let Some((idx, dist)) = super::cursor::nearest_in_node(node.timestamps(), ts) else {
                 continue;
             };

@@ -94,12 +94,11 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
         let component_id = ComponentId(4242);
         let node_dir = scratch.join("1000");
-        let node =
+        let (node, mut writer) =
             metor_db::time_series::TimeSeriesNode::create(&node_dir, Timestamp(1_000), 8).unwrap();
         for i in 0..64i64 {
-            node.data.write(&(1_000 + i).to_le_bytes()).unwrap();
-            node.index
-                .write(&Timestamp(1_000 + i).to_le_bytes())
+            writer
+                .push(Timestamp(1_000 + i), &(1_000 + i).to_le_bytes())
                 .unwrap();
         }
         let seal = metor_db::seal::seal_node(&node, &node_dir)
@@ -185,15 +184,12 @@ mod tests {
 
         for start in [0i64, 1_000] {
             let node_dir = scratch.join(start.to_string());
-            let node =
+            let (node, mut writer) =
                 metor_db::time_series::TimeSeriesNode::create(&node_dir, Timestamp(start), 8)
                     .unwrap();
             for i in 0..64i64 {
-                node.data
-                    .write(&((start + i) as u64).to_le_bytes())
-                    .unwrap();
-                node.index
-                    .write(&Timestamp(start + i).to_le_bytes())
+                writer
+                    .push(Timestamp(start + i), &((start + i) as u64).to_le_bytes())
                     .unwrap();
             }
             let seal = metor_db::seal::seal_node(&node, &node_dir)

@@ -2714,14 +2714,13 @@ mod tests {
     ) -> Component {
         for n in 0..nodes {
             let node_start = start_us + (n * samples_per_node) as i64 * step_us;
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.join(node_start.to_string()), Timestamp(node_start), 8)
                     .unwrap();
             for i in 0..samples_per_node {
                 let ts = node_start + i as i64 * step_us;
                 let v = (ts as f64 * 1e-6).sin();
-                node.data.write(&v.to_le_bytes()).unwrap();
-                node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+                writer.push(Timestamp(ts), &v.to_le_bytes()).unwrap();
             }
         }
         Component::from_time_series(ComponentId(1), f64_schema(), TimeSeries::open(dir).unwrap())

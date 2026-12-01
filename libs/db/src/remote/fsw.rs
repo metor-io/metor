@@ -1,44 +1,24 @@
-//! The fsw half of the unified remote client: stream an identified fsw
-//! link into the local DB.
-//!
-//! A metor-db server and an fsw link server speak one wire protocol in two
-//! modes; [`identify`](metor_proto_stellar::identify) tells them apart
-//! with a single read.
-//!
-//! [`fsw_stream`] then runs the fsw mode as two raced loops over the one
-//! connection: ingest (the mirror's shape — every pushed packet through the
-//! local packet handler) and a single [`forward`](super::forward) that
-//! tails the caller's command logs from the live edge. There is no supervisor here;
-//! reconnecting is a plain loop at the call site around
-//! `identify`/`fsw_stream`.
+//! Streaming client for a direct link peer identified via
+//! [`identify`](metor_proto_stellar::identify).
 
 use std::sync::Arc;
 
-use metor_proto::types::{LenPacket, PacketId, PacketTy};
+use metor_proto::types::PacketId;
 use metor_proto_stellar::{PacketSink, PacketStream};
 use metor_proto_wkt::CommandInfo;
 use stellarator::io::{OwnedReader, OwnedWriter};
 use stellarator::net::TcpStream;
 use stellarator::sync::Mutex;
-use tracing::warn;
 
-use crate::{ConnState, DB, Error, PacketTx};
+use crate::{ConnState, DB, Error};
 
-/// Stream an identified fsw link into `db` until the connection drops,
-/// returning the error that ended it (the caller loops). Two raced loops
-/// over the one socket: ingest every pushed packet through the local
-/// packet handler — the same shapes a directly-attached producer sends —
-/// and forward `command_ids`' logs up the link from their live edge
-/// (nothing queued before this call is replayed), each in the shape
-/// `commands` describes for it.
+/// Streams packets from an identified link into `db` while forwarding live
+/// records for `command_ids` back over the same connection.
 ///
-/// `db` advertises the forwarded set as its own commands, described by
-/// whichever of the link's `commands` it covers, so a client of `db` can
-/// build them and its commands ride on up the link.
-///
-/// `on_packet` is called once per ingested packet with whether the db took
-/// it, so a caller keeping a gauge counts what crossed without parsing the
-/// stream twice; a caller with no gauge passes `|_| {}`.
+/// Registers `command_ids` and matching entries from `commands` on `db` so
+/// local clients can discover and send them. Invokes `on_packet(true)` for
+/// each successfully ingested packet and `on_packet(false)` on ingest error.
+/// Returns the transport error that ended the connection.
 pub async fn fsw_stream(
     command_ids: Vec<PacketId>,
     commands: &[CommandInfo],
@@ -55,55 +35,26 @@ pub async fn fsw_stream(
         .cloned()
         .collect();
     db.add_commands(&described);
-    // The sink is shared the way the mirror already shares it (`PacketTx`
-    // holds it behind this same lock); the ingest arms never reply to an
-    // fsw stream, so the forwarder's sends are uncontended in practice.
     let tx = Arc::new(Mutex::new(tx));
     futures_lite::future::race(
-        ingest(rx, buf, tx.clone(), db, on_packet),
+        super::ingest(
+            rx,
+            buf,
+            tx.clone(),
+            db,
+            ConnState::downlink(),
+            "fsw link",
+            on_packet,
+        ),
         super::forward(command_ids, described, tx, db),
     )
     .await
 }
 
-/// The mirror's ingest tail: every packet through `handle_packet`,
-/// warn-and-continue on a bad one, return on a dead socket.
-async fn ingest(
-    mut rx: PacketStream<OwnedReader<TcpStream>>,
-    mut buf: Vec<u8>,
-    tx: Arc<Mutex<PacketSink<OwnedWriter<TcpStream>>>>,
-    db: &Arc<DB>,
-    mut on_packet: impl FnMut(bool),
-) -> Error {
-    let mut conn = ConnState::downlink();
-    let mut resp_pkt = LenPacket::new(PacketTy::Msg, [0; 8], 1024 * 1024);
-    loop {
-        let pkt = match rx.next_grow(buf).await {
-            Ok(pkt) => pkt,
-            Err(err) => return err.into(),
-        };
-        let mut pkt_tx = PacketTx {
-            req_id: pkt.req_id(),
-            tx: tx.clone(),
-            pkt: Some(resp_pkt),
-        };
-        match crate::handle_packet(&pkt, db, &mut pkt_tx, &mut conn).await {
-            Ok(()) => on_packet(true),
-            Err(err) => {
-                warn!(?err, "failed to ingest fsw link packet");
-                on_packet(false);
-            }
-        }
-        resp_pkt = pkt_tx.pkt.expect("len pkt taken and not given back");
-        buf = pkt.into_buf().into_inner();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metor_proto::types::short_id;
-    use metor_proto::types::{IntoLenPacket, OwnedPacket};
+    use metor_proto::types::{IntoLenPacket, LenPacket, OwnedPacket, short_id};
     use metor_proto_stellar::{Peer, identify};
     use metor_proto_wkt::{LINK_PROTOCOL_VERSION, LinkInfo};
     use std::sync::Mutex as StdMutex;
@@ -154,14 +105,13 @@ mod tests {
         panic!("never saw {what}");
     }
 
-    /// A hand-written fsw link server: accept one connection, push the
-    /// identity and one self-describing data msg, then record every inbound
-    /// msg. No flight-software dependency — the wire shapes are the contract.
+    type InboundLog = Arc<StdMutex<Vec<(PacketId, Vec<u8>)>>>;
+
     fn fake_fsw(
         listener: stellarator::net::TcpListener,
         command_ids: Vec<PacketId>,
-    ) -> Arc<StdMutex<Vec<(PacketId, Vec<u8>)>>> {
-        let inbound: Arc<StdMutex<Vec<(PacketId, Vec<u8>)>>> = Arc::new(StdMutex::new(Vec::new()));
+    ) -> InboundLog {
+        let inbound: InboundLog = Arc::new(StdMutex::new(Vec::new()));
         let seen = inbound.clone();
         stellarator::struc_con::stellar(move || async move {
             use stellarator::io::{AsyncWrite, SplitExt};

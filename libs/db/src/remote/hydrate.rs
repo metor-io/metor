@@ -45,19 +45,33 @@ const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// request visible gaps, so the live working set is tiny.
 const MEMO_CAP: usize = 256;
 
-/// Per-span retry state: a deterministically-failing span (corrupt remote
-/// bytes, a never-installable peer span) would otherwise be re-downloaded
-/// every frame forever, since the panel re-requests the same gap each frame.
+/// Per-span exponential backoff state preventing repeated downloads of
+/// persistently failing spans.
 struct Backoff {
     attempts: u32,
     retry_at: Instant,
 }
 
-/// Fetch one remote-only span, keyed by its `cover_start`, into
-/// residency. The download is the span's whole seal, so every other piece
-/// of that seal lands with it. Returns `Ok(false)` when there is nothing
-/// to do — the span is unknown, already resident, or another fetch holds
-/// the claim.
+struct FetchGuard<'a> {
+    series: &'a TimeSeries,
+    cover_start: Timestamp,
+    active: bool,
+}
+
+impl Drop for FetchGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.series.abort_fetch(self.cover_start);
+        }
+    }
+}
+
+/// Fetches the remote-only span identified by `cover_start` into local
+/// residency.
+///
+/// Downloads the span's full underlying seal so all pieces of that seal are
+/// installed together. Returns `Ok(false)` if the span is unknown, already
+/// resident, or already being fetched.
 pub async fn hydrate_span(
     time_series: &TimeSeries,
     store: &dyn NodeStore,
@@ -69,31 +83,29 @@ pub async fn hydrate_span(
     let Some(span) = time_series.begin_fetch(cover_start) else {
         return Ok(false);
     };
+    // Release the `Fetching` claim on error OR future cancellation.
+    let mut guard = FetchGuard {
+        series: time_series,
+        cover_start,
+        active: true,
+    };
     let seal = span.seal;
-    let result: Result<(), Error> = async {
-        let staging = NodeStaging::create(time_series.path(), &seal)?;
-        let wire_schema = schema.to_schema();
-        let key = NodeKey {
-            component_id,
-            component_name,
-            schema: &wire_schema,
-            start_ts: seal.start_ts,
-            checksum: seal.checksum,
-        };
-        let fetched = store.get(key, &staging).await?;
-        if fetched.checksum != seal.checksum {
-            return Err(StoreError::ChecksumMismatch.into());
-        }
-        time_series.install_fetched(staging, &seal)
+    let staging = NodeStaging::create(time_series.path(), &seal)?;
+    let wire_schema = schema.to_schema();
+    let key = NodeKey {
+        component_id,
+        component_name,
+        schema: &wire_schema,
+        start_ts: seal.start_ts,
+        checksum: seal.checksum,
+    };
+    let fetched = store.get(key, &staging).await?;
+    if fetched.checksum != seal.checksum {
+        return Err(StoreError::ChecksumMismatch.into());
     }
-    .await;
-    match result {
-        Ok(()) => Ok(true),
-        Err(err) => {
-            time_series.abort_fetch(cover_start);
-            Err(err)
-        }
-    }
+    time_series.install_fetched(staging, &seal)?;
+    guard.active = false;
+    Ok(true)
 }
 
 /// How urgently a view needs a range, highest first. The worker always
@@ -288,6 +300,12 @@ pub struct Hydrator {
     pub(super) inner: Arc<HydratorInner>,
 }
 
+impl std::fmt::Debug for Hydrator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hydrator").finish_non_exhaustive()
+    }
+}
+
 impl Default for Hydrator {
     fn default() -> Self {
         Self::new()
@@ -441,44 +459,58 @@ impl Hydrator {
                 self.request_range(component_id, gap.range, priority);
                 continue;
             }
-            // Keyed by seal: a seal's pieces, and so their keys, move as
-            // its coverage is re-derived, but a failing download is the
-            // seal's.
-            let key = (component_id, gap.seal_start);
-            if self.backed_off(key) {
-                continue;
-            }
-            // A per-gap failure no longer aborts the whole request: it
-            // records backoff and moves on, so one bad span can't starve
-            // the others sharing this range.
-            match hydrate_span(
-                &component.time_series,
-                store,
-                component_id,
-                &name,
-                &component.schema,
-                gap.start_ts,
-            )
-            .await
+            if let Err(err) = self
+                .hydrate_with_backoff(db, store, &component, &name, &gap)
+                .await
             {
-                Ok(installed) => {
-                    self.clear_backoff(key);
-                    if installed {
-                        db.earliest_timestamp.update_min(gap.start_ts);
-                    }
-                }
-                Err(err) => {
-                    self.record_failure(key);
-                    warn!(
-                        ?err,
-                        ?component_id,
-                        start_ts = gap.start_ts.0,
-                        "hydrate span failed; backing off"
-                    );
-                }
+                warn!(
+                    ?err,
+                    ?component_id,
+                    start_ts = gap.start_ts.0,
+                    "hydrate span failed; backing off"
+                );
             }
         }
         Ok(())
+    }
+
+    /// Hydrates a single remote span while updating per-seal failure backoff
+    /// and `db.earliest_timestamp`. Returns `Ok(None)` if the span is currently
+    /// backed off.
+    pub(super) async fn hydrate_with_backoff(
+        &self,
+        db: &DB,
+        store: &dyn NodeStore,
+        component: &crate::Component,
+        name: &str,
+        gap: &crate::manifest::Gap,
+    ) -> Result<Option<bool>, Error> {
+        let key = (component.component_id, gap.seal_start);
+        if self.backed_off(key) {
+            return Ok(None);
+        }
+        match hydrate_span(
+            &component.time_series,
+            store,
+            component.component_id,
+            name,
+            &component.schema,
+            gap.start_ts,
+        )
+        .await
+        {
+            Ok(installed) => {
+                self.clear_backoff(key);
+                if installed {
+                    db.earliest_timestamp.update_min(gap.start_ts);
+                }
+                Ok(Some(installed))
+            }
+            Err(err) => {
+                self.record_failure(key);
+                Err(err)
+            }
+        }
     }
 }
 

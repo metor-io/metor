@@ -288,7 +288,7 @@ mod tests {
         value: impl Fn(usize, usize) -> f64,
     ) -> Component {
         let schema = ComponentSchema::new(PrimType::F64, &[len][..]);
-        let node = TimeSeriesNode::create(
+        let (_node, mut writer) = TimeSeriesNode::create(
             dir.join(start_us.to_string()),
             Timestamp(start_us),
             len as u64 * 8,
@@ -300,8 +300,7 @@ mod tests {
             for bin in 0..len {
                 bytes.extend_from_slice(&value(i, bin).to_le_bytes());
             }
-            node.data.write(&bytes).unwrap();
-            node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer.push(Timestamp(ts), &bytes).unwrap();
         }
         Component::from_time_series(ComponentId(1), schema, TimeSeries::open(dir).unwrap())
     }
@@ -392,7 +391,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let len = 3;
         let schema = ComponentSchema::new(PrimType::F32, &[2, len][..]);
-        let node =
+        let (_node, mut writer) =
             TimeSeriesNode::create(dir.path().join("0"), Timestamp(0), len as u64 * 2 * 4).unwrap();
         for i in 0..4 {
             let mut bytes = Vec::new();
@@ -402,9 +401,8 @@ mod tests {
             for bin in 0..len {
                 bytes.extend_from_slice(&((bin as f32 + 1.0) * 10.0).to_le_bytes());
             }
-            node.data.write(&bytes).unwrap();
-            node.index
-                .write(&Timestamp(i as i64 * 1_000).to_le_bytes())
+            writer
+                .push(Timestamp(i as i64 * 1_000), &bytes)
                 .unwrap();
         }
         let lod = Component::from_time_series(

@@ -34,7 +34,7 @@ use crate::{
 
 use super::{
     HydratePriority, Hydrator,
-    hydrate::{Request, hydrate_span},
+    hydrate::Request,
 };
 
 /// Most bytes one range fetch asks for: a limit sized to a fragment. A
@@ -318,9 +318,10 @@ impl Hydrator {
     ) {
         let (this, db, store) = (self.clone(), db.clone(), store.clone());
         stellarator::spawn(async move {
-            let outcome = match this.reseed(&db, store.as_ref(), &sent.component).await {
-                true => land(&db, &sent, &reply),
-                false => Err(FetchError::NotHeld),
+            let outcome = if this.reseed(&db, store.as_ref(), &sent.component).await {
+                land(&db, &sent, &reply)
+            } else {
+                Err(FetchError::NotHeld)
             };
             sent.request.finish(outcome);
         });
@@ -403,30 +404,13 @@ impl Hydrator {
             let Some(gap) = gap.cloned() else {
                 return Err(FetchError::Expired);
             };
-            let key = (query.component_id, gap.seal_start);
-            if self.backed_off(key) {
-                return Err(FetchError::Failed("the span is backing off".into()));
-            }
-            match hydrate_span(
-                series,
-                store,
-                query.component_id,
-                &name,
-                &component.schema,
-                gap.start_ts,
-            )
-            .await
+            match self
+                .hydrate_with_backoff(db, store, component, &name, &gap)
+                .await
             {
-                Ok(installed) => {
-                    self.clear_backoff(key);
-                    if installed {
-                        db.earliest_timestamp.update_min(gap.start_ts);
-                    }
-                }
-                Err(err) => {
-                    self.record_failure(key);
-                    return Err(FetchError::Failed(err.to_string()));
-                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(FetchError::Failed("the span is backing off".into())),
+                Err(err) => return Err(FetchError::Failed(err.to_string())),
             }
         }
         answered_here(series, query)
@@ -491,19 +475,11 @@ fn wire_request(query: &GetTimeSeries, size: usize, held: &Range<Timestamp>) -> 
     }
 }
 
-/// Install one reply. Peer bytes are checked, never trusted: a malformed
-/// reply fails the request, and the reply vouches for no more than the
-/// range it was asked for.
+/// Validates and installs a range-fetch reply into the local series.
 ///
-/// Returns the range the local series answers for now:
-/// - once the query is answered here, the query's range, narrowed for a
-///   limited read to what the peer vouched for, since a point read's
-///   answer holds only that far;
-/// - for an unlimited read still incomplete, the stretch held from the
-///   requested end, if this reply extended it.
-///
-/// Otherwise [`FetchError::NotHeld`]: the reply changed nothing, as when
-/// its answer lies where no remote span here covers it.
+/// Clamps the claimed coverage to the requested range and returns the local
+/// range now covered, or [`FetchError::NotHeld`] if the reply did not advance
+/// coverage.
 fn land(db: &DB, sent: &Sent, reply: &SeriesReply) -> Result<Range<Timestamp>, FetchError> {
     let failed = |err: &dyn std::fmt::Display| FetchError::Failed(err.to_string());
     let timestamps = reply
@@ -535,9 +511,10 @@ fn land(db: &DB, sent: &Sent, reply: &SeriesReply) -> Result<Range<Timestamp>, F
         });
     }
     let len = |r: &Range<Timestamp>| (r.end.0 as i128) - (r.start.0 as i128);
-    match query.limit.is_none() && len(&after) > len(&sent.before) {
-        true => Ok(after),
-        false => Err(FetchError::NotHeld),
+    if query.limit.is_none() && len(&after) > len(&sent.before) {
+        Ok(after)
+    } else {
+        Err(FetchError::NotHeld)
     }
 }
 

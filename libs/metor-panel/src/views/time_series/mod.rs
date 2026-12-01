@@ -403,7 +403,7 @@ pub fn expand_value_bounds(
     let mut seen = false;
     let mut live: HashSet<i64> = HashSet::new();
 
-    for node in component.time_series.list.iter() {
+    for node in component.time_series.list().iter() {
         // First timestamp is the node's stable identity; an empty node
         // caches nothing, so skip it (it can't collide a key either).
         let Some(node_id) = node.timestamps().first().map(|t| t.0) else {
