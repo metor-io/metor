@@ -20,11 +20,10 @@ use crate::def::{DefCx, DefError};
 use crate::io::IoState;
 use crate::pack::ABI_VERSION;
 use crate::pack::def::{Instance, PackDef, PackSystemDef};
-use crate::pack::raw::RawRing;
 use crate::system::SystemDef;
 use crate::wasm::{Trap, WasmError, WasmPack};
 
-pub(crate) use pack::is_loaded;
+pub(crate) use pack::{is_loaded, is_verified, mark_verified};
 pub use pack::{DlPack, DlStep};
 pub use pack_ref::{PackKind, PackRef, WASM_TRIPLE, cdylib_name, triple, wasm_name};
 
@@ -112,19 +111,10 @@ impl Pack {
         rings: InstanceRings<'_>,
         io: &mut IoState,
     ) -> Result<Box<dyn Step>, MakeError> {
-        let arena = io.arena(&instance.id);
-        let mut table = arena.as_deref().map_or(RawRing::EMPTY, RawRing::from_arena);
-        let step: Box<dyn Step> = match self {
-            Pack::Dl(pack) => Box::new(pack.create(ty, params, instance, rings, &mut table)?),
-            Pack::Wasm(pack) => Box::new(pack.create(ty, params, instance, rings, io)?),
-        };
-        if !instance.def.grants.is_empty() {
-            let arena = io.get_or_add_member(&instance.id);
-            // SAFETY: a pack writes back a live region with an owner that
-            // meets `RawOwner`'s contract, or an empty one.
-            unsafe { arena.adopt(table) };
+        match self {
+            Pack::Dl(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
+            Pack::Wasm(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
         }
-        Ok(step)
     }
 }
 

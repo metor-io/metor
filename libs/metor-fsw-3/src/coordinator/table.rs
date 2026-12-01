@@ -338,16 +338,26 @@ impl SystemTable {
     ///
     /// This includes the `status` and channel ports the coordinator adds.
     pub(crate) fn records(&self) -> crate::def::Records {
-        let status = SystemStatus::port_def(&DefCx::empty());
-        #[cfg(feature = "host")]
-        let channel = crate::channel::channel_ports(&DefCx::empty());
-        #[cfg(not(feature = "host"))]
-        let channel: [PortDef; 0] = [];
+        let builtin = coordinator_ports();
         crate::def::Records::from_port_defs(
-            core::iter::once(&status)
-                .chain(&channel)
+            builtin
+                .iter()
                 .chain(self.entries().flat_map(|(_, entry)| entry.def.ports_iter())),
         )
+    }
+}
+
+/// The `status` and channel ports added by the coordinator.
+fn coordinator_ports() -> Vec<PortDef> {
+    #[cfg(feature = "host")]
+    {
+        let mut ports = vec![SystemStatus::port_def(&DefCx::empty())];
+        ports.extend(crate::channel::channel_ports(&DefCx::empty()));
+        ports
+    }
+    #[cfg(not(feature = "host"))]
+    {
+        vec![SystemStatus::port_def(&DefCx::empty())]
     }
 }
 
@@ -374,11 +384,13 @@ impl SystemDef {
     }
 
     /// Checks that the ports agree on their records, with each other and with
-    /// the `status` port the coordinator adds.
+    /// the coordinator's built-in `status` and channel ports.
     fn check_records(&self) -> Result<(), BuildError> {
-        let status = SystemStatus::port_def(&DefCx::empty());
+        let builtin = coordinator_ports();
         for (index, port) in self.ports_iter().enumerate() {
-            status.check_compatible(port)?;
+            for reserved in &builtin {
+                reserved.check_compatible(port)?;
+            }
             for known in self.ports_iter().take(index) {
                 known.check_compatible(port)?;
             }

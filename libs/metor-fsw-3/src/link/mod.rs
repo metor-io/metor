@@ -36,7 +36,7 @@ use crate::{Frame, SeqError};
 use conns::{Conns, ConnsConfig, Event, Stats, Turn};
 
 #[cfg(feature = "db")]
-pub use db::{Db, DbParams, DbStatus, OnExit};
+pub use db::{Db, DbCommand, DbParams, DbStatus, OnExit};
 pub use publish::Publish;
 pub use subscribe::Subscribe;
 
@@ -109,15 +109,22 @@ impl LinkParams {
 fn link_ops(cx: &DefCx<'_>) -> Result<u16, DefError> {
     let params = LinkParams::of(cx)?;
     let slots = params.map_or(max_connections().get(), |p| p.conns().slot_count());
-    u16::try_from(conns::ops_for(slots)).map_err(|_| DefError::Params {
-        message: format!("{slots} connections need more ops than a system holds"),
-    })
+    conns::ops_for(slots)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| DefError::Params {
+            message: format!("{slots} connections need more ops than a system holds"),
+        })
 }
 
-/// Rejects the first port whose records, framed as packets, do not fit the
-/// link's `conn_cap`.
+/// Rejects `conn_cap` past `u32::MAX` or the first port whose records, framed
+/// as packets, do not fit the link's `conn_cap`.
 fn check_conn_cap(cx: &DefCx<'_>, ports: &[PortDef]) -> Result<(), DefError> {
     let conn_cap = LinkParams::of(cx)?.map_or(conn_cap(), |p| p.conn_cap);
+    if conn_cap > u32::MAX as usize {
+        return Err(DefError::Params {
+            message: format!("conn_cap {conn_cap} exceeds u32::MAX"),
+        });
+    }
     match ports
         .iter()
         .find(|port| !wire::fits(port.max_len, conn_cap))

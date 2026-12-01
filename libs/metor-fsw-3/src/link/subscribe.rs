@@ -132,8 +132,14 @@ impl<W: InputWake> Param<W> for SubscribeOutputs {
 
     fn bind_in(_views: &mut Views<W>) {}
 
-    fn bind_out(at: &ParamPath<'_>, writers: &mut Writers) -> Result<SubscribeOutputs, MakeError> {
-        <DynOutputs as Param<W>>::bind_out(at, writers).map(SubscribeOutputs)
+    fn bind_out(_at: &ParamPath<'_>, writers: &mut Writers) -> Result<SubscribeOutputs, MakeError> {
+        // Subscribe tracks and reports failed deliveries as `inbound_dropped`;
+        // use an unshared counter so the same drop is not also reported as
+        // `publish_dropped`.
+        Ok(SubscribeOutputs(DynOutputs::new(
+            writers.bindings.take(),
+            &std::sync::Arc::default(),
+        )))
     }
 
     fn get<'a>(

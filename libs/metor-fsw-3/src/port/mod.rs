@@ -139,6 +139,12 @@ impl<T: Frame, W: WakeSource> Output<T, W> {
         fixed: &T,
         build: impl FnOnce(&mut FrameWriter<'_, T>) -> Result<(), FrameWriteError>,
     ) -> Result<(), SendError> {
+        const {
+            assert!(
+                <T as metor_component::AsVTable>::DYNAMIC,
+                "write_with is only for dynamic frames with `#[frame(max_len = ...)]`"
+            );
+        }
         let written = self.build_write(fixed, build);
         self.counted(written)
     }
@@ -288,17 +294,20 @@ impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
     /// Whether any producer has an unread record.
     #[cfg(feature = "host")]
     pub(crate) fn has_record(&mut self) -> bool {
-        self.ready().is_some()
+        self.ready().is_ok_and(|ready| ready.is_some())
     }
 
-    /// Returns the index of the first producer with an unread record.
+    /// Returns the index of the first producer with an unread record, or
+    /// `ReadError` if any producer ring is corrupt.
     ///
     /// Deferred drain consumption is applied first.
-    fn ready(&mut self) -> Option<usize> {
-        self.views.iter_mut().position(|view| {
-            view.settle();
-            view.has_record()
-        })
+    fn ready(&mut self) -> Result<Option<usize>, ReadError> {
+        for (index, view) in self.views.iter_mut().enumerate() {
+            if view.try_has_record()? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -315,10 +324,10 @@ impl<T: Payload + ?Sized> Input<T, Notifier> {
     /// If several producers have records, the earliest-bound one is read first.
     /// Never resolves on a port with no producer.
     pub async fn next(&mut self) -> Result<T::Read<'_>, RecvError> {
-        let at = readiness::wait(self).await;
+        let index = readiness::wait(self).await.map_err(RecvError::Ring)?;
         // PANIC Safety: `ready` located a record on this view and nothing
         // consumed it since; the view is this port's alone.
-        let bytes = self.views[at]
+        let bytes = self.views[index]
             .drain()
             .next()
             .expect("a located record")

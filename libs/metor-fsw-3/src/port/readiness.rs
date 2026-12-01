@@ -9,7 +9,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use maitake_sync::wait_queue::WaitOwned;
-use metor_fsw_3_ring::{NoWake, Notifier, View, WakeSink};
+use metor_fsw_3_ring::{NoWake, Notifier, ReadError, View, WakeSink};
 
 use super::{DynInputs, Input};
 use crate::record::Payload;
@@ -99,15 +99,21 @@ impl<R: Readiness> Drop for Waiting<'_, R> {
 }
 
 impl<T: Payload + ?Sized> Readiness for Input<T, Notifier> {
-    type Output = usize;
+    type Output = Result<usize, ReadError>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
-        if let Some(at) = self.ready() {
-            return Poll::Ready(at);
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
+        match self.ready() {
+            Ok(Some(index)) => return Poll::Ready(Ok(index)),
+            Err(err) => return Poll::Ready(Err(err)),
+            Ok(None) => {}
         }
         self.waiters.poll(cx);
         // Writers may publish while notification waits are being armed.
-        self.ready().map_or(Poll::Pending, Poll::Ready)
+        match self.ready() {
+            Ok(Some(index)) => Poll::Ready(Ok(index)),
+            Err(err) => Poll::Ready(Err(err)),
+            Ok(None) => Poll::Pending,
+        }
     }
 
     fn clear_waiters(&mut self) {
@@ -119,6 +125,11 @@ impl Readiness for DynInputs<Notifier> {
     type Output = ();
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        for (_, input) in &mut self.ports {
+            if !matches!(input.ready(), Ok(None)) {
+                return Poll::Ready(());
+            }
+        }
         for (_, input) in &mut self.ports {
             if input.poll_ready(cx).is_ready() {
                 return Poll::Ready(());

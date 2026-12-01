@@ -151,10 +151,10 @@ impl sealed::Sealed for OpenOp {}
 
 impl IoOp for OpenOp {
     type Lent = Buf;
-    type Output = Result<Handle<RegularFile>, IoError>;
+    type Output = (Result<Handle<RegularFile>, IoError>, Buf);
 
-    fn finish(io: &Io, status: IoStatus, value: u32, _path: Buf) -> Self::Output {
-        opened(io, status, value)
+    fn finish(io: &Io, status: IoStatus, value: u32, path: Buf) -> Self::Output {
+        (opened(io, status, value), path)
     }
 }
 

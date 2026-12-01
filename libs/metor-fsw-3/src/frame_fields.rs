@@ -55,9 +55,11 @@ impl FieldTable {
         if has_dynamic_op(vtable) {
             return Err(FieldError::Dynamic(def.record.to_string()));
         }
+        let len = u32::try_from(def.max_len)
+            .map_err(|_| FieldError::Malformed(def.record.to_string()))?;
         let mut table = Self {
             leaves: Vec::new(),
-            len: u32::try_from(def.max_len).unwrap_or(u32::MAX),
+            len,
             stamp_at: None,
         };
         let names = Names { def, metadata };
@@ -90,20 +92,39 @@ impl FieldTable {
                 names.def.record.to_string(),
             )));
         }
-        let stamp_at = field.timestamp_at.map(to_u32);
+        let malformed = || Walk::Field(FieldError::Malformed(names.def.record.to_string()));
+        let stamp_at = field
+            .timestamp_at
+            .map(|at| u32::try_from(at).map_err(|_| malformed()))
+            .transpose()?;
+        if let Some(at) = stamp_at
+            && at.checked_add(8).is_none_or(|end| end > self.len)
+        {
+            return Err(malformed());
+        }
         if !self.leaves.is_empty() && stamp_at != self.stamp_at {
             return Err(Walk::Field(FieldError::MixedStamps(
                 names.def.record.to_string(),
             )));
         }
         self.stamp_at = stamp_at;
-        let count: usize = field.shape.iter().product();
+        let count = field
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .ok_or_else(malformed)?;
+        let byte_len = field.ty.size().checked_mul(count).ok_or_else(malformed)?;
+        let offset = u32::try_from(field.offset).map_err(|_| malformed())?;
+        let len = u32::try_from(byte_len).map_err(|_| malformed())?;
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(malformed());
+        }
         self.leaves.push(Leaf {
             path: names.path(field.component_id)?.to_string(),
             ty: field.ty,
             shape: field.shape.to_vec(),
-            offset: to_u32(field.offset),
-            len: to_u32(field.ty.size().saturating_mul(count)),
+            offset,
+            len,
         });
         Ok(())
     }
@@ -198,10 +219,6 @@ fn has_dynamic_op(vtable: &VTable) -> bool {
         .ops
         .iter()
         .any(|op| matches!(op, Op::List { .. } | Op::Map { .. }))
-}
-
-fn to_u32(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Names a component by its metadata, relative to the port's root.

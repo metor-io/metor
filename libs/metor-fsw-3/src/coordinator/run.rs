@@ -85,21 +85,45 @@ impl Coordinator {
 
     /// Runs cycles until `stop` completes.
     ///
-    /// Under a wall clock, each cycle sleeps out the rest of its time budget.
-    /// If a cycle overruns, or the clock is simulated, it yields instead.
+    /// Under a wall clock, each cycle sleeps out the rest of its time budget
+    /// (waking early if `stop` completes). If a cycle overruns, or the clock
+    /// is simulated, it yields instead.
     pub async fn run(&mut self, stop: impl Future<Output = ()>) {
         let mut stop = pin!(stop);
         let budget = self.clock.cycle_budget();
+        let mut next_deadline = budget.map(|b| Instant::now() + b);
         loop {
-            let started = Instant::now();
             let now = self.now();
             self.step(now);
-            let elapsed = started.elapsed();
-            match budget {
-                Some(budget) if elapsed < budget => stellarator::sleep(budget - elapsed).await,
-                _ => stellarator::yield_now().await,
-            }
-            if poll_once(stop.as_mut()).await.is_some() {
+            let stopped = match (budget, &mut next_deadline) {
+                (Some(budget), Some(deadline)) => {
+                    let now = Instant::now();
+                    if let Some(remaining) = deadline.checked_duration_since(now) {
+                        let stopped = futures_lite::future::or(
+                            async {
+                                stop.as_mut().await;
+                                true
+                            },
+                            async {
+                                stellarator::sleep(remaining).await;
+                                false
+                            },
+                        )
+                        .await;
+                        *deadline += budget;
+                        stopped
+                    } else {
+                        *deadline = now + budget;
+                        stellarator::yield_now().await;
+                        poll_once(stop.as_mut()).await.is_some()
+                    }
+                }
+                _ => {
+                    stellarator::yield_now().await;
+                    poll_once(stop.as_mut()).await.is_some()
+                }
+            };
+            if stopped {
                 return;
             }
         }

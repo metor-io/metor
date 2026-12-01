@@ -29,11 +29,12 @@ pub struct Io(Rc<Queue>);
 impl Io {
     /// A queue pair with `ops` op slots.
     pub(crate) fn new(sq: Output<Sqe>, cq: Input<Cqe>, arena: Rc<Arena>, ops: u16) -> Self {
+        let initial_gen = (arena.epoch() as u16).wrapping_mul(257);
         Self(Rc::new(Queue {
             sq: RefCell::new(sq),
             cq: RefCell::new(cq),
             ops: (0..ops).map(|_| Cell::default()).collect(),
-            generation: Cell::new(0),
+            generation: Cell::new(initial_gen),
             arena,
             next_grant: Cell::new(0),
         }))
@@ -78,7 +79,13 @@ impl Io {
     /// no SQ room is free.
     fn queue_op(&self, handle: RawHandle, op: &Op, buf: Option<&Buf>) -> Result<Token, IoError> {
         let span = match buf {
-            Some(buf) if buf.live() && buf.capacity() >= op.min_buf() => buf.span_for(op),
+            Some(buf)
+                if buf.belongs_to(&self.0.arena)
+                    && buf.live()
+                    && buf.capacity() >= op.min_buf() =>
+            {
+                buf.span_for(op)
+            }
             Some(_) => return Err(IoError::BadBuf),
             None if op.needs_buf() => return Err(IoError::BadBuf),
             None => Span::default(),

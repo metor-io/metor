@@ -151,6 +151,7 @@ pub struct Out {
 
 /// The ABI's exports, resolved to typed functions once.
 struct Exports {
+    #[cfg(test)]
     abi_version: TypedFunc<(), u32>,
     pack_def: TypedFunc<(u32, u32, u32), u32>,
     def: TypedFunc<(u32, u32, u32, u32, u32), u32>,
@@ -175,6 +176,49 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// Instantiates `module`, checks `metor_fsw_abi_version` before resolving
+    /// the remaining exports, and returns the ready guest.
+    pub fn open_checked(
+        module: &Module,
+        ceiling: usize,
+        fuel: u64,
+    ) -> Result<Guest, crate::dl::PackError> {
+        let backing = GuestMemory::new(ceiling)?;
+        let ty = backing.bound(module.memory_import()?)?;
+        let limits = StoreLimitsBuilder::new()
+            .memories(2)
+            .tables(1)
+            .table_elements(TABLE_ELEMENTS)
+            .instances(1)
+            .build();
+        let mut store = Store::new(module.0.engine(), limits);
+        store.limiter(|limits| limits);
+        store.set_fuel(fuel).map_err(WasmError::from)?;
+        // SAFETY: the store is the only user of these bytes from here. It is
+        // declared after `backing` here and before it in `Guest`, so it drops
+        // first either way.
+        let bytes = unsafe { backing.bytes() };
+        let memory = Memory::new_static(&mut store, ty, bytes).map_err(WasmError::from)?;
+        let mut linker = Linker::new(module.0.engine());
+        linker
+            .define("env", "memory", memory)
+            .map_err(wasmi::Error::from)
+            .map_err(WasmError::from)?;
+        let instance = linker
+            .instantiate_and_start(&mut store, &module.0)
+            .map_err(WasmError::from)?;
+        let abi_fn: TypedFunc<(), u32> = typed(&instance, &store, "metor_fsw_abi_version")?;
+        let found = call(&mut store, abi_fn, (), fuel)?;
+        crate::dl::PackError::check_abi(found)?;
+        let exports = Exports::resolve(&instance, &store)?;
+        Ok(Guest {
+            store,
+            memory,
+            exports,
+            backing,
+        })
+    }
+
     /// Instantiates `module` in a new memory of at most `ceiling` bytes.
     ///
     /// The ceiling is rounded up to whole pages. Instantiation copies the
@@ -214,6 +258,7 @@ impl Guest {
     }
 
     /// Calls `metor_fsw_abi_version`.
+    #[cfg(test)]
     pub fn abi_version(&mut self, fuel: u64) -> Result<u32, Trap> {
         call(&mut self.store, self.exports.abi_version, (), fuel)
     }
@@ -281,19 +326,22 @@ impl Guest {
 
     /// Copies `dst.len()` bytes from guest memory at `offset` into `dst`.
     pub fn read(&self, offset: u32, dst: &mut [u8]) -> Result<(), WasmError> {
-        let src = self.host_ptr(offset, dst.len())?;
-        // SAFETY: `host_ptr` checked the range lies in the memory, and no
-        // guest call runs while `self` is borrowed.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), dst.len()) };
-        Ok(())
+        self.memory
+            .read(&self.store, offset as usize, dst)
+            .map_err(|_| WasmError::OutOfBounds {
+                offset,
+                len: dst.len(),
+            })
     }
 
     /// Copies `src` into guest memory at `offset`.
     pub fn write(&mut self, offset: u32, src: &[u8]) -> Result<(), WasmError> {
-        let dst = self.host_ptr(offset, src.len())?;
-        // SAFETY: as in `read`. `src` is host memory, so the ranges do not overlap.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len()) };
-        Ok(())
+        self.memory
+            .write(&mut self.store, offset as usize, src)
+            .map_err(|_| WasmError::OutOfBounds {
+                offset,
+                len: src.len(),
+            })
     }
 
     /// Returns the host address of `len` bytes at `offset`, for setting up a
@@ -326,6 +374,7 @@ impl Guest {
 impl Exports {
     fn resolve(instance: &wasmi::Instance, store: &Store<StoreLimits>) -> Result<Self, WasmError> {
         Ok(Exports {
+            #[cfg(test)]
             abi_version: typed(instance, store, "metor_fsw_abi_version")?,
             pack_def: typed(instance, store, "metor_fsw_pack_def")?,
             def: typed(instance, store, "metor_fsw_def")?,

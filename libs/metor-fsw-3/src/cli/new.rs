@@ -65,7 +65,7 @@ impl Source {
     /// The metor-fsw-3 dependency, for a `Cargo.toml` in `dir`.
     fn cargo(&self, dir: &Path) -> String {
         match self {
-            Self::Tree(tree) => format!("path = \"{}\"", relative(dir, tree)),
+            Self::Tree(tree) => format!("path = \"{}\"", toml_escape(&relative(dir, tree))),
             Self::Git => format!("git = \"{REPO}\""),
         }
     }
@@ -75,13 +75,18 @@ impl Source {
         match self {
             Self::Tree(tree) => format!(
                 "path = \"{}\", editable = true",
-                relative(dir, &tree.join("python").join(package))
+                toml_escape(&relative(dir, &tree.join("python").join(package)))
             ),
             Self::Git => {
                 format!("git = \"{REPO}\", subdirectory = \"{REPO_DIR}/python/{package}\"")
             }
         }
     }
+}
+
+/// Escapes backslashes and quotes for a TOML basic string.
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// `to` from `from`, both absolute, with `/` between parts.
@@ -230,6 +235,16 @@ pub fn new(args: New, ui: &Ui) -> Result<(), RunError> {
         return Err(RunError::Exists(args.path));
     }
     let files = files(args.kind, &dir, &Source::detect())?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(RunError::Exists(args.path));
+        }
+        Err(err) => return Err(io(&dir)(err)),
+    }
     phased(ui, Verb::CREATE, &args.path.display().to_string(), || {
         write(&dir, &files).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&dir);
@@ -292,8 +307,9 @@ fn report(ui: &Ui, args: &New, cwd: &Path, files: &[File]) {
         Kind::Target => format!("\n    cd {shown}\n    metor run\n"),
         Kind::Pack if cwd.join("pyproject.toml").is_file() => {
             let dist = args.path.file_name().unwrap_or_default().to_string_lossy();
+            let escaped = toml_escape(&shown.to_string());
             format!(
-                "\n    add the pack to this project's pyproject.toml:\n\n    [tool.uv.sources]\n    {dist} = {{ path = \"{shown}\", editable = true }}\n"
+                "\n    add the pack to this project's pyproject.toml:\n\n    [tool.uv.sources]\n    {dist} = {{ path = \"{escaped}\", editable = true }}\n"
             )
         }
         Kind::Pack => format!("\n    cd {shown}\n    metor pack dev\n"),

@@ -611,8 +611,8 @@ mod quiesce {
         let (t, (_, accepts)) = *waited.unwrap_or_else(|| panic!("no wait: {states:?}"));
         assert_eq!(
             accepts,
-            SequenceAccepts::STOP | SequenceAccepts::RESET,
-            "a quiescing channel takes only stop and reset"
+            SequenceAccepts::RESET,
+            "a quiescing channel takes only reset"
         );
         let after = states
             .iter()

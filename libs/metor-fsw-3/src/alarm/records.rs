@@ -61,7 +61,7 @@ impl Payload for ClearedMsg {
 impl Record for ClearedMsg {
     const NAME: &'static str = "alarm_cleared";
     const MAX_LEN: usize = 128;
-    const DEPTH: usize = 4;
+    const DEPTH: usize = 32;
 
     fn schema_with_root(_root: &str) -> RecordSchema {
         RecordSchema::postcard::<AlarmCleared>(Self::NAME)

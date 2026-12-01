@@ -14,7 +14,7 @@ use metor_proto_wkt::{LogEvent, SequenceCommand};
 
 use super::pack_dev::PackDevError;
 use super::port_class::Accessors;
-use super::port_stub::{Attr, GroupClass, Keyword, Leaf, Stubs};
+use super::port_stub::{Attr, GroupClass, Keyword, Leaf, Stubs, is_python_identifier};
 use super::port_tree::{ShapeError, port_tree};
 use crate::channel::{ABORT_PORT, COMMANDS_PORT, ChannelMessage, ChannelStatus};
 use crate::coordinator::{STATUS_PORT, SystemStatus, SystemTable};
@@ -90,6 +90,8 @@ struct Module {
     takes_groups: bool,
     /// Whether any system takes a `Cap`, so the module imports `ResourceHandle`.
     takes_caps: bool,
+    /// Whether any system `__init__` has a mutable default needing `_UNSET`.
+    has_mutable_defaults: bool,
 }
 
 /// A record class in the generated module.
@@ -189,6 +191,9 @@ struct Field {
     annotation: String,
     /// The default, rendered as ` = <literal>`. Empty for a required field.
     default: String,
+    /// Literal for a mutable `__init__` default (`list`/`dict`), rendered as
+    /// `None` in the signature and materialized per call.
+    mutable_default: Option<String>,
     /// The property's description, or empty.
     doc: String,
 }
@@ -351,6 +356,9 @@ fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackD
             .iter()
             .any(|entry| entry.takes_inputs || entry.takes_outputs),
         takes_caps: systems.iter().any(|entry| !entry.caps.is_empty()),
+        has_mutable_defaults: systems
+            .iter()
+            .any(|entry| entry.params.iter().any(|f| f.mutable_default.is_some())),
         takes_sequences: systems.iter().any(Entry::names_sequence),
         takes_groups: systems.iter().any(|entry| !entry.groups.is_empty()),
         pack_id: pack.id.clone(),
@@ -445,7 +453,7 @@ fn type_name<T>() -> &'static str {
 }
 
 pub(super) fn pascal(name: &str) -> String {
-    name.split('_')
+    name.split(['_', '.', '-'])
         .flat_map(|part| {
             let mut chars = part.chars();
             chars
@@ -495,11 +503,25 @@ fn dataclass(name: &str, object: &Value, defs: &BTreeMap<String, Value>) -> Clas
 fn fields(schema: &Value, defs: &BTreeMap<String, Value>, dataclass: bool) -> Vec<Field> {
     properties(schema)
         .into_iter()
-        .map(|(name, property)| Field {
-            annotation: python_type(&property, defs),
-            default: default_of(&property, is_required(schema, &name), dataclass),
-            doc: description(&property),
-            name,
+        .map(|(name, property)| {
+            let annotation = python_type(&property, defs);
+            let mutable_default = (!dataclass)
+                .then(|| property.get("default"))
+                .flatten()
+                .filter(|v| v.is_array() || v.is_object())
+                .map(literal);
+            let default = if mutable_default.is_some() {
+                " = _UNSET".to_string()
+            } else {
+                default_of(&property, is_required(schema, &name), dataclass)
+            };
+            Field {
+                annotation,
+                default,
+                mutable_default,
+                doc: description(&property),
+                name,
+            }
         })
         .collect()
 }
@@ -528,9 +550,22 @@ fn entry(
     let stubs = port_stubs(system).map_err(shape)?;
     let input = |name: &str| stubs.inputs.iter().any(|keyword| keyword.name == name);
     let param = |name: &str| params.iter().any(|field| field.name == name);
-    let clash = params.iter().map(|f| &f.name).find(|name| input(name));
-    let taken = |name: &str| input(name) || param(name) || RESERVED_KEYWORDS.contains(&name);
-    let clash = clash.or(caps.iter().find(|name| taken(name)));
+    let reserved = |name: &str| RESERVED_KEYWORDS.contains(&name) || !is_python_identifier(name);
+    let clash = params
+        .iter()
+        .map(|f| &f.name)
+        .find(|name| input(name) || reserved(name))
+        .or_else(|| {
+            stubs
+                .inputs
+                .iter()
+                .map(|k| &k.name)
+                .find(|name| reserved(name))
+        })
+        .or_else(|| {
+            caps.iter()
+                .find(|name| input(name) || param(name) || reserved(name))
+        });
     if let Some(name) = clash {
         return Err(PackDevError::NameClash {
             system: system.ty.to_string(),
@@ -674,6 +709,22 @@ fn python_type(schema: &Value, defs: &BTreeMap<String, Value>) -> String {
             return name.to_string();
         }
         return "object".to_string();
+    }
+    if let Some(variants) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut names = Vec::with_capacity(variants.len());
+        for variant in variants {
+            let name = python_type(variant, defs);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            return names.join(" | ");
+        }
     }
     match schema.get("type") {
         Some(Value::String(ty)) => python_ty(ty, schema, defs),
@@ -826,7 +877,8 @@ mod tests {
         );
         assert!(text.contains("armed: bool = False"));
         assert!(text.contains("mode: str = \"nadir\""));
-        assert!(text.contains("gains: list[float] = [1.0, 2.0]"));
+        assert!(text.contains("gains: list[float] = _UNSET"));
+        assert!(text.contains("\"gains\": [1.0, 2.0] if gains is _UNSET else gains"));
         assert!(text.contains("count: int = 3"));
         assert!(
             text.contains("limits: Limits,"),

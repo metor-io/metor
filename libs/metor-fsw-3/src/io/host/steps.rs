@@ -216,7 +216,9 @@ impl IoStep {
                     Err(_) => faults.corrupt = true,
                 }
             }
-            dispatch.member_drained(m);
+            if !sq.has_record() {
+                dispatch.member_drained(m);
+            }
         }
         faults
     }

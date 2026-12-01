@@ -56,7 +56,9 @@ pub(crate) fn compose(id: &mut Id, parts: &[&str]) {
         ID_CAP - HASH_SUFFIX_LEN
     };
     for p in parts {
-        push_cut(id, p, cap);
+        if !push_cut(id, p, cap) {
+            break;
+        }
     }
     if !fits {
         let hash = fnv1a_32(parts.iter().flat_map(|p| p.bytes()));

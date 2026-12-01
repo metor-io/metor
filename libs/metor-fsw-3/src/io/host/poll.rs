@@ -116,8 +116,8 @@ impl PollOs {
             // SAFETY: as above.
             false => unsafe { self.poller.add(fd, event) }.inspect(|()| self.added.push(fd)),
         };
-        if armed.is_err() {
-            let e = sys::errno();
+        if let Err(err) = armed {
+            let e = sys::os(err);
             self.finish_where(|p| p.fd == fd, e);
             self.prune(fd);
         }
@@ -176,7 +176,11 @@ impl Os for PollOs {
             return;
         };
         self.finish_where(|p| p.id == id, IoError::Canceled);
-        self.prune(fd);
+        if self.parked.iter().any(|p| p.fd == fd) {
+            self.arm(fd);
+        } else {
+            self.prune(fd);
+        }
     }
 
     fn submit(&mut self) {

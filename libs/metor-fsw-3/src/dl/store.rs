@@ -25,17 +25,60 @@ pub fn dir(target_dir: &Path) -> PathBuf {
 /// A stored file is never rewritten. That way, a library another process has
 /// mapped keeps its inode.
 pub fn put(store: &Path, artifact: &Path) -> io::Result<StoredLibrary> {
-    let hash = hash(artifact)?;
     let name = artifact
         .file_name()
         .ok_or_else(|| io::Error::other(format!("`{}` names no file", artifact.display())))?;
+    std::fs::create_dir_all(store)?;
+    // Copy and hash in one pass into a unique temp file so the stored bytes
+    // always match the hash even if `artifact` changes concurrently.
+    let tmp = TempFile::new(temp_beside(&store.join(name)));
+    let hash = copy_and_hash(artifact, &tmp.path)?;
     let dir = store.join(hash.to_hex().as_str());
     let path = dir.join(name);
-    if !path.exists() {
-        std::fs::create_dir_all(&dir)?;
-        copy_atomic(artifact, &path)?;
+    std::fs::create_dir_all(&dir)?;
+    // Hard-link into place without overwriting an existing entry so any mapped
+    // library keeps its inode (macOS code-signature cache).
+    match std::fs::hard_link(&tmp.path, &path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) if !path.exists() => std::fs::rename(&tmp.path, &path)?,
+        Err(e) => return Err(e),
     }
     Ok(StoredLibrary { path, hash })
+}
+
+fn copy_and_hash(src: &Path, dst: &Path) -> io::Result<blake3::Hash> {
+    use std::io::{Read, Write};
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    Ok(hasher.finalize())
+}
+
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Returns the blake3 hash of the file at `path`.
@@ -86,22 +129,25 @@ impl Hashed {
 /// macOS caches a library's code signature by inode. If a dylib is overwritten
 /// in place, the next process that `dlopen`s it is killed.
 pub fn copy_atomic(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    let tmp = temp_beside(dst);
-    std::fs::copy(src, &tmp)?;
-    std::fs::rename(&tmp, dst)
+    let tmp = TempFile::new(temp_beside(dst));
+    std::fs::copy(src, &tmp.path)?;
+    std::fs::rename(&tmp.path, dst)
 }
 
 /// Writes `bytes` to `dst` through a temp file, like [`copy_atomic`].
 pub fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let tmp = temp_beside(dst);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dst)
+    let tmp = TempFile::new(temp_beside(dst));
+    std::fs::write(&tmp.path, bytes)?;
+    std::fs::rename(&tmp.path, dst)
 }
 
-/// Returns a temp path next to `dst`, unique to this process.
+/// Returns a unique temp path next to `dst`.
 fn temp_beside(dst: &Path) -> PathBuf {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = dst.as_os_str().to_owned();
-    name.push(format!(".tmp{}", std::process::id()));
+    name.push(format!(".tmp{}-{seq}", std::process::id()));
     PathBuf::from(name)
 }
 

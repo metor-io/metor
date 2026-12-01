@@ -272,6 +272,7 @@ pub async fn db(
             false
         };
         if !future::or(stopped, ready).await {
+            ingest(&db, inputs, &sinks, &mut status);
             break;
         }
         ingest(&db, inputs, &sinks, &mut status);
@@ -295,11 +296,11 @@ pub async fn db(
 fn describe(db: &DB, commands: &[(&str, RecordSchema)], log: &mut Log) -> Vec<CommandInfo> {
     commands
         .iter()
-        .map(|(record, schema)| {
+        .filter_map(|(record, schema)| {
             if let RecordSchema::Frame { vtable, metadata } = schema {
-                register_frame(db, record, vtable, metadata, log);
+                register_frame(db, record, vtable, metadata, log)?;
             }
-            schema.command(record)
+            Some(schema.command(record))
         })
         .collect()
 }

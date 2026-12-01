@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import NamedTuple, Sequence
 
-from ._builtins import Db, Peer, Subscribe, _namespace
+from ._builtins import Db, Peer, Publish, Subscribe, _namespace
 from ._composite import Scope, composite
 from ._target import SystemHandle
 
@@ -19,7 +19,7 @@ class Gateway(NamedTuple):
 def gateway(
     s: Scope,
     *,
-    peers: Sequence[SystemHandle],
+    peers: Sequence[Publish | SystemHandle],
     listen: str,
     path: str | None = None,
     keep: bool | None = None,

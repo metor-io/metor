@@ -30,7 +30,7 @@ use crate::system::{PortDef, SystemDef};
 use crate::wasm::{Limits, WasmPack};
 use crate::{FrameBytes, FrameStr};
 
-use super::{DlPack, InstanceRings, Pack, is_loaded, store};
+use super::{DlPack, InstanceRings, Pack, is_verified, mark_verified, store};
 
 /// The name in the slot's system definition.
 const SLOT_NAME: &str = "dl_slot";
@@ -131,6 +131,8 @@ impl SystemDef {
         same(&self.inputs, &other.inputs)
             && same(&self.outputs, &other.outputs)
             && self.grants == other.grants
+            && self.io == other.io
+            && self.log == other.log
     }
 }
 
@@ -151,8 +153,8 @@ impl Resolved {
     /// hashed.
     fn open_dylib(&self) -> Result<Pack, LoadError> {
         let io_error = |e: std::io::Error| LoadError::Open(e.to_string());
-        if is_loaded(&self.path) {
-            // SAFETY: the library is already mapped in this process.
+        if is_verified(&self.path, self.hash) {
+            // SAFETY: the library is already mapped and verified against `self.hash`.
             let pack = unsafe { DlPack::open(&self.path) };
             return Ok(Pack::Dl(pack.map_err(|e| LoadError::Open(e.to_string()))?));
         }
@@ -167,6 +169,7 @@ impl Resolved {
         if !hashed.still_at(&self.path).map_err(io_error)? {
             return Err(LoadError::Hash(self.name.clone()));
         }
+        mark_verified(&self.path, self.hash);
         Ok(Pack::Dl(pack))
     }
 

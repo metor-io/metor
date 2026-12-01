@@ -179,6 +179,9 @@ impl<K: Device> Reconnect<K> {
 
     /// Closes the connection, to make it again after the backoff.
     pub fn lose(&mut self) {
+        if !matches!(self.state, State::Up(_)) {
+            return;
+        }
         if let State::Up(handle) = core::mem::replace(&mut self.state, State::Down) {
             self.state = State::Closing(handle);
             self.pause.start();

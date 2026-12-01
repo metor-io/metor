@@ -98,6 +98,7 @@ impl IoCopy {
                 });
             }
             if op.drains()
+                && !self.reads.iter().flatten().any(|r| overlaps(r.span, sqe.buf))
                 && let Some((base, len)) = self.mirror.region()
             {
                 copy(
@@ -109,6 +110,13 @@ impl IoCopy {
         }
         Ok(())
     }
+}
+
+fn overlaps(a: Span, b: Span) -> bool {
+    let (Some(a_end), Some(b_end)) = (a.end(), b.end()) else {
+        return true;
+    };
+    a.len() > 0 && b.len() > 0 && a.off() < b_end && b.off() < a_end
 }
 
 /// Copies `span` from `from` to `to`. A span outside either is left for the

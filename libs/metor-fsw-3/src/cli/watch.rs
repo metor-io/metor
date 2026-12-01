@@ -208,8 +208,12 @@ fn stop(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
-    // SAFETY: `kill` takes a pid and a signal number and touches no memory.
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: `kill` takes a positive pid and a signal number and touches no memory.
+        unsafe { libc::kill(pid, libc::SIGINT) };
+    }
     let deadline = Instant::now() + GRACE;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {

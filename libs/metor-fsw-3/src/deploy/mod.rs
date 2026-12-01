@@ -139,7 +139,7 @@ fn assign_ports(
             continue;
         }
         let host = host_of(envelope, index);
-        let port = (first..=u16::MAX)
+        let port = (first.max(1)..=u16::MAX)
             .find(|&port| !taken.contains(&(host.clone(), port)))
             .ok_or_else(|| DeployError::NoFreePort { host: host.clone() })?;
         taken.insert((host, port));
@@ -196,7 +196,13 @@ struct Listeners(HashMap<SystemIndex, String>);
 impl Listeners {
     /// The port the system at `index` listens on, if it listens.
     fn port(&self, index: SystemIndex) -> Option<u16> {
-        self.0.get(&index)?.rsplit_once(':')?.1.parse().ok()
+        let addr = self.0.get(&index)?;
+        let (host, port) = addr.rsplit_once(':')?;
+        // Reject bare IPv6 literals like `::1` whose last segment looks numeric.
+        if host.contains(':') && !host.starts_with('[') {
+            return None;
+        }
+        port.parse().ok()
     }
 
     /// The port the system at `index` listens on, unless it is zero or the
@@ -216,7 +222,9 @@ impl Listeners {
         };
         *addr = format!("{host}:{port}");
         let system = index.get_mut(envelope);
-        if let Some(listen) = system.params.get_mut("listen") {
+        if let Some(listen) = system.params.get_mut("listen")
+            && listen.is_string()
+        {
             *listen = Value::String(addr.clone());
             return;
         }
@@ -228,6 +236,7 @@ impl Listeners {
             }))) = resources.get_mut(&id)
             {
                 addr.set_port(port);
+                break;
             }
         }
     }
@@ -332,7 +341,7 @@ pub(crate) fn host<'a, S, R>(envelope: &'a DeploymentConfig<S, R>, target: &str)
 
 /// Formats `host:port`, wrapping an IPv6 host in brackets.
 pub(crate) fn address(host: &str, port: u16) -> String {
-    if host.contains(':') {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")

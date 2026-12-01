@@ -15,7 +15,7 @@ use crate::FrameStr;
 use crate::coordinator::SystemTable;
 use crate::def::{DefCx, DefError};
 use crate::dl::slot::{Candidate, SlotParams, Stored};
-use crate::dl::{Pack, PackRef, store};
+use crate::dl::{Pack, PackKind, PackRef, store};
 use crate::pack::def::DefCxOwned;
 use crate::system::SystemDef;
 
@@ -206,11 +206,20 @@ impl SlotCx {
             cap: FrameStr::<ARTIFACT_LEN>::CAPACITY,
         })?;
         let within = |e: String| self.fail(format!("`{candidate}`: {e}"));
-        let opened = pack.open().map_err(|e| within(e.to_string()))?;
+        let put = store::put(store, &artifact).map_err(|e| within(e.to_string()))?;
+        let opened = match pack.kind {
+            PackKind::Dylib => {
+                // SAFETY: `put.path` was just copied into the content-addressed store.
+                Pack::Dl(unsafe { crate::dl::DlPack::open(&put.path) }.map_err(|e| within(e.to_string()))?)
+            }
+            PackKind::Wasm(limits) => {
+                let bytes = std::fs::read(&put.path).map_err(|e| within(e.to_string()))?;
+                Pack::Wasm(crate::wasm::WasmPack::open(&bytes, &limits).map_err(|e| within(e.to_string()))?)
+            }
+        };
         let def = self
             .def(&opened, ty, params)
             .map_err(|e| within(e.to_string()))?;
-        let put = store::put(store, &artifact).map_err(|e| within(e.to_string()))?;
         Ok(Stored {
             path: put.path,
             hash: put.hash,

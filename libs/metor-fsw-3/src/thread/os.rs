@@ -220,6 +220,9 @@ impl Step for ThreadAdapter {
             self.end = Some(EndReason::Failed(Cow::Borrowed("corrupt ring")));
             self.mirrors
                 .write_line(now, LogLevel::Error, "corrupt", "a mirror ring is corrupt");
+            self.mirrors.release_inputs();
+            self._group = None;
+            return;
         }
         self.mirrors.report_drops(now);
         self.check_panic(now);
@@ -246,6 +249,8 @@ impl ThreadAdapter {
             self.end = Some(EndReason::Panicked);
             self.mirrors
                 .write_line(now, LogLevel::Error, "panic", message);
+            self.mirrors.release_inputs();
+            self._group = None;
         }
     }
 }
@@ -282,8 +287,8 @@ impl Bound {
         ports: &[PortDef],
         inputs: Vec<Vec<&RingBuffer>>,
     ) -> Result<(), MakeError> {
-        let wake = Notifier::default();
         for (port, rings) in ports.iter().zip(inputs) {
+            let wake = Notifier::default();
             let mut views = Vec::with_capacity(rings.len());
             for ring in rings {
                 let mirror = Mirror::ring_for(ring, port.max_len, MIRROR_FACTOR)?;

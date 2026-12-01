@@ -261,11 +261,11 @@ pub(super) fn validate_header(
     if hdr.magic != MAGIC {
         return Err(AttachError::BadMagic);
     }
-    if hdr.version != VERSION {
-        return Err(AttachError::BadVersion);
-    }
     if hdr.arch_tag != arch_tag() {
         return Err(AttachError::ArchMismatch);
+    }
+    if hdr.version != VERSION {
+        return Err(AttachError::BadVersion);
     }
     let capacity = hdr.capacity;
     let data_offset = hdr.data_offset;
@@ -294,6 +294,9 @@ pub(super) fn validate_header(
         .checked_add(capacity)
         .ok_or(AttachError::BadGeometry)?;
     if !data_offset.is_multiple_of(PAYLOAD_ALIGNMENT as u64) || data_end > total_size {
+        return Err(AttachError::BadGeometry);
+    }
+    if total_size > isize::MAX as u64 {
         return Err(AttachError::BadGeometry);
     }
     if total_size > region_len as u64 {

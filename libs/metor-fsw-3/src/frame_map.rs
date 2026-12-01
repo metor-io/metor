@@ -169,6 +169,7 @@ impl<T> FrameWriter<'_, T> {
             .ok_or(FrameWriteError::Oversize {
                 max: self.table.buf.len(),
             })?;
+        let saved_len = *self.table.len;
         let start = self.table.reserve(bytes, FrameMap::<K, V>::ENTRY_ALIGN)?;
         let mut map = MapWriter {
             table: self.table.reborrow(),
@@ -177,7 +178,10 @@ impl<T> FrameWriter<'_, T> {
             count: 0,
             _kv: PhantomData,
         };
-        build(&mut map)?;
+        if let Err(err) = build(&mut map) {
+            *map.table.len = saved_len;
+            return Err(err);
+        }
         let slot = Slot {
             off: start as u32,
             byte_len: (map.count * FrameMap::<K, V>::STRIDE) as u32,
@@ -195,7 +199,7 @@ fn field_offset<T, K, V>(
     let base = core::ptr::from_ref(value).addr();
     let at = core::ptr::from_ref(field(value)).addr();
     at.checked_sub(base)
-        .filter(|off| off + size_of::<Slot>() <= size_of::<T>())
+        .filter(|off| off.checked_add(size_of::<Slot>()).is_some_and(|end| end <= size_of::<T>()))
         .ok_or(FrameWriteError::Field)
 }
 
@@ -272,8 +276,9 @@ pub(crate) fn build_frame<T: IntoBytes + Immutable>(
     buf: &mut [u8],
     build: impl FnOnce(&mut FrameWriter<'_, T>) -> Result<(), FrameWriteError>,
 ) -> Result<usize, FrameWriteError> {
+    let max = buf.len().min(u32::MAX as usize);
+    let buf = &mut buf[..max];
     let fixed = value.as_bytes();
-    let max = buf.len();
     buf.get_mut(..fixed.len())
         .ok_or(FrameWriteError::Oversize { max })?
         .copy_from_slice(fixed);
@@ -325,6 +330,7 @@ impl<'a, T> FrameRef<'a, T> {
         let slot = field(self.value).slot();
         let (off, len) = (slot.off as usize, slot.byte_len as usize);
         let fits = off % FrameMap::<K, V>::ENTRY_ALIGN == 0
+            && (self.table.as_ptr().addr() + off) % FrameMap::<K, V>::ENTRY_ALIGN == 0
             && len % FrameMap::<K, V>::STRIDE == 0
             && off
                 .checked_add(len)

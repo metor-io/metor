@@ -94,7 +94,7 @@ fn ops(params: serde_json::Value) -> Result<u16, DefError> {
 
 #[test]
 fn test_link_ops_follow_the_slots() {
-    let budget = |slots| Ok(ops_for(slots) as u16);
+    let budget = |slots| Ok(ops_for(slots).expect("ops") as u16);
     assert_eq!(ops(serde_json::Value::Null), budget(8), "the default slots");
     assert_eq!(ops(serde_json::json!({ "max_connections": 2 })), budget(2));
     let dialing = serde_json::json!({ "max_connections": 4, "dialing": true });
@@ -172,7 +172,7 @@ struct End {
 
 impl End {
     fn new() -> Self {
-        let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1) as u16);
+        let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1).expect("ops") as u16);
         Self {
             ep,
             io,

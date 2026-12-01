@@ -110,6 +110,8 @@ pub enum MuxError {
     TooManyCals(usize),
     #[error("`{port}.{a}` and `{port}.{b}` overlap")]
     Overlap { port: String, a: String, b: String },
+    #[error("port `{0}` is listed more than once")]
+    DuplicatePort(String),
 }
 
 /// The most calibrations a mux holds; each `Copy` indexes one by `u16`.
@@ -120,6 +122,16 @@ impl Plan {
     pub fn resolve(params: &MuxParams, bound: &Bound<'_>) -> Result<Self, MuxError> {
         if params.inputs.len() > MAX_INPUTS {
             return Err(MuxError::TooManyInputs(params.inputs.len()));
+        }
+        for (i, port) in params.inputs.iter().enumerate() {
+            if params.inputs[..i].contains(port) {
+                return Err(MuxError::DuplicatePort(port.clone()));
+            }
+        }
+        for (i, out) in params.outputs.iter().enumerate() {
+            if params.outputs[..i].iter().any(|prev| prev.port == out.port) {
+                return Err(MuxError::DuplicatePort(out.port.clone()));
+            }
         }
         let ins: Vec<(usize, FieldTable)> = params
             .inputs

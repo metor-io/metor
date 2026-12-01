@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use metor_fsw_3_ring::{Config, NoWake, RingBuffer};
+use metor_fsw_3_ring::{Config, NoWake, RingBuffer, View, Writer};
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::{SequenceChannelState, SequenceCommand, SequenceCommandKind};
 
@@ -81,6 +81,7 @@ pub(crate) fn make_channel(
         .map(|rings| rings.into_iter().cloned().collect())
         .collect();
     let abort = private_abort(&def, &mut inputs);
+    let input_gates = build_input_gates(&def, &mut inputs)?;
     let recipe = SystemRecipe {
         make: make.clone(),
         id: cx.id.to_string(),
@@ -93,26 +94,111 @@ pub(crate) fn make_channel(
         namespace: cx.namespace.map(str::to_string),
         records: cx.records.clone(),
     };
-    let mut threads = Threads::default();
+    let mut threads = if cx.threads.is_deterministic() {
+        Threads::deterministic()
+    } else {
+        Threads::default()
+    };
     let inner = recipe.make(&mut threads, cx.io)?;
+    let mut core = Core {
+        name: channel.name.to_string(),
+        phase: ChannelPhase::Live {
+            inner,
+            run: channel.start,
+        },
+        reported_end_reason: None,
+        loaded: None,
+        recipe,
+        threads,
+        input_gates,
+        abort,
+        status: writer(status),
+        message: writer(message),
+        clock: RunClock::default(),
+    };
+    if core.is_live_startable() {
+        core.attach_inputs();
+    }
     Ok(Box::new(Channel {
         commands: command_input(commands),
-        core: Core {
-            name: channel.name.to_string(),
-            phase: ChannelPhase::Live {
-                inner,
-                run: channel.start,
-            },
-            reported_end_reason: None,
-            loaded: None,
-            recipe,
-            threads,
-            abort,
-            status: writer(status),
-            message: writer(message),
-            clock: RunClock::default(),
-        },
+        core,
     }))
+}
+
+/// Detachable bridge from a real upstream ring to the wrapped system's input
+/// ring. Discards upstream records while stopped and detaches `view` once
+/// ended/gone/quiescing so upstream producers are never wedged.
+struct InputGate {
+    upstream: RingBuffer,
+    view: Option<View<NoWake>>,
+    downstream: Writer<NoWake>,
+}
+
+impl InputGate {
+    fn attach(&mut self) {
+        if self.view.is_none() {
+            // PANIC Safety: the build pass counted one reader slot per edge.
+            self.view = Some(self.upstream.view(NoWake).expect("a counted reader slot"));
+        }
+    }
+
+    fn detach(&mut self) {
+        self.view = None;
+    }
+
+    fn drain(&mut self) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        while let Ok(Some(record)) = view.try_read() {
+            let _ = self.downstream.try_write(&record);
+        }
+    }
+
+    fn discard(&mut self) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        while let Ok(Some(_)) = view.try_read() {}
+    }
+}
+
+/// Replaces each external upstream input ring with a private ring fed through
+/// an [`InputGate`], skipping the private `abort` ring and `io_cq`.
+fn build_input_gates(
+    def: &SystemDef,
+    inputs: &mut [Vec<RingBuffer>],
+) -> Result<Vec<InputGate>, MakeError> {
+    let io_cq = def.io.map(|io| io.cq);
+    let mut gates = Vec::new();
+    for (port_idx, rings) in inputs.iter_mut().enumerate() {
+        let port = &def.inputs[port_idx];
+        if port.name == ABORT_PORT
+            || io_cq == Some(port_idx)
+            || port.record == crate::io::Sqe::NAME
+            || port.record == crate::io::Cqe::NAME
+        {
+            continue;
+        }
+        for ring in rings.iter_mut() {
+            let upstream = ring.clone();
+            let capacity = upstream.config().capacity;
+            let downstream = RingBuffer::create_in_memory(Config {
+                capacity,
+                max_readers: 1,
+            })
+            .map_err(|_| MakeError::MirrorTooLarge { capacity })?;
+            // PANIC Safety: fresh ring has no writer claimed.
+            let writer = downstream.writer(NoWake).expect("a fresh ring");
+            *ring = downstream;
+            gates.push(InputGate {
+                upstream,
+                view: None,
+                downstream: writer,
+            });
+        }
+    }
+    Ok(gates)
 }
 
 /// Rebinds the system's `abort` input to a private ring.
@@ -205,6 +291,7 @@ struct Core {
     loaded: Option<String>,
     recipe: SystemRecipe,
     threads: Threads,
+    input_gates: Vec<InputGate>,
     abort: Option<Output<AbortRequest>>,
     status: Output<ChannelStatus>,
     message: Output<ChannelMessage>,
@@ -250,7 +337,7 @@ struct Stopwatch {
 
 impl Stopwatch {
     fn advance(&mut self, now: Timestamp, running: bool) -> f64 {
-        let seconds = |from: Timestamp| (now.0 - from.0) as f64 / 1e6;
+        let seconds = |from: Timestamp| now.0.saturating_sub(from.0).max(0) as f64 / 1e6;
         if running {
             self.since.get_or_insert(now);
         } else if let Some(since) = self.since.take() {
@@ -375,51 +462,111 @@ impl Core {
         "abort requested".into()
     }
 
+    /// Replaces `self.phase`, catching any panic when dropping the old phase.
+    fn replace_phase(&mut self, next: ChannelPhase) {
+        let old = core::mem::replace(&mut self.phase, next);
+        let _ = crate::panic::catch(|| drop(old));
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self.phase,
+            ChannelPhase::Live {
+                run: RunState::Running,
+                ..
+            }
+        ) && self.ended().is_none()
+    }
+
+    fn is_live_startable(&self) -> bool {
+        matches!(self.phase, ChannelPhase::Live { .. }) && self.ended().is_none()
+    }
+
+    fn attach_inputs(&mut self) {
+        for gate in &mut self.input_gates {
+            gate.attach();
+        }
+    }
+
+    fn detach_inputs(&mut self) {
+        for gate in &mut self.input_gates {
+            gate.detach();
+        }
+    }
+
+    fn drain_inputs(&mut self) {
+        for gate in &mut self.input_gates {
+            gate.drain();
+        }
+    }
+
+    fn discard_inputs(&mut self) {
+        for gate in &mut self.input_gates {
+            gate.discard();
+        }
+    }
+
     /// Resets the system. An IO system is dropped now and made again once its
     /// ops in flight finish.
     fn reset(&mut self, io: &mut IoState) -> String {
+        self.detach_inputs();
         if !self.has_io(io) {
             return self.restart_message(io);
         }
-        self.phase = ChannelPhase::Restarting;
+        self.replace_phase(ChannelPhase::Restarting);
         io.quiesce_system(&self.recipe.id);
         "quiescing".into()
     }
 
     fn restart_message(&mut self, io: &mut IoState) -> String {
-        match self.restart(io) {
-            Ok(()) => match &self.loaded {
-                Some(name) => format!("loaded {name}"),
-                None => "reset".into(),
-            },
-            Err(reason) => self.fail(reason),
-        }
-    }
-
-    /// Loads the last loaded name again, stopped.
-    ///
-    /// If the system is gone or has nothing loaded, builds it again first.
-    fn restart(&mut self, io: &mut IoState) -> Result<(), String> {
         let phase = core::mem::replace(&mut self.phase, ChannelPhase::Restarting);
         let kept = match (phase, &self.loaded) {
             (ChannelPhase::Live { inner, .. }, Some(_)) => Some(inner),
-            _ => None,
+            (other, _) => {
+                let _ = crate::panic::catch(|| drop(other));
+                None
+            }
         };
         let mut inner = match kept {
             Some(inner) => inner,
-            None => self.remake(io)?,
+            None => match self.remake(io) {
+                Ok(inner) => inner,
+                Err(reason) => return self.fail(reason),
+            },
         };
-        if let Some(name) = &self.loaded {
-            crate::panic::catch(|| inner.load(name, &mut StepCx::new(io)))
-                .ok_or_else(|| "the load panicked".to_string())?
-                .map_err(|e| e.to_string())?;
+        if let Some(name) = self.loaded.clone() {
+            match crate::panic::catch(|| inner.load(&name, &mut StepCx::new(io))) {
+                Some(Ok(())) => {
+                    self.phase = ChannelPhase::Live {
+                        inner,
+                        run: RunState::Stopped,
+                    };
+                    self.fresh_run();
+                    return format!("loaded {name}");
+                }
+                Some(Err(err)) => {
+                    // Keep the live slot usable so an operator can load another candidate.
+                    self.loaded = None;
+                    self.phase = ChannelPhase::Live {
+                        inner,
+                        run: RunState::Stopped,
+                    };
+                    self.fresh_run();
+                    return refused(err);
+                }
+                None => {
+                    let _ = crate::panic::catch(|| drop(inner));
+                    self.loaded = None;
+                    return self.fail("the load panicked".into());
+                }
+            }
         }
         self.phase = ChannelPhase::Live {
             inner,
             run: RunState::Stopped,
         };
         self.fresh_run();
-        Ok(())
+        "reset".into()
     }
 
     /// Loads `name`. On an IO system whose step holds an occupant, the load
@@ -525,16 +672,28 @@ impl Core {
             self.phase,
             ChannelPhase::Restarting | ChannelPhase::Loading { .. }
         ) {
+            self.detach_inputs();
             self.settle(now, cx.io);
-        } else if let ChannelPhase::Live {
-            inner,
-            run: RunState::Running,
-        } = &mut self.phase
-            && catch_execute(inner.as_mut(), now, cx)
-        {
-            let panicked = ChannelPhase::Gone(EndReason::Panicked);
-            let phase = core::mem::replace(&mut self.phase, panicked);
-            crate::panic::catch(|| drop(phase));
+        } else if self.is_running() {
+            self.attach_inputs();
+            self.drain_inputs();
+            if let ChannelPhase::Live {
+                inner,
+                run: RunState::Running,
+            } = &mut self.phase
+                && catch_execute(inner.as_mut(), now, cx)
+            {
+                let panicked = ChannelPhase::Gone(EndReason::Panicked);
+                self.replace_phase(panicked);
+            }
+            if !self.is_live_startable() {
+                self.detach_inputs();
+            }
+        } else if self.is_live_startable() {
+            self.attach_inputs();
+            self.discard_inputs();
+        } else {
+            self.detach_inputs();
         }
         self.report_end(now);
         self.write_status(now);
@@ -552,14 +711,30 @@ impl Core {
     /// Raises a message the first cycle the end differs from the last one
     /// reported.
     fn report_end(&mut self, now: Timestamp) {
-        let end = self.ended().cloned();
-        if end == self.reported_end_reason {
+        if self.ended() == self.reported_end_reason.as_ref() {
             return;
         }
+        let end = self.ended().cloned();
         if let Some(end) = &end {
-            self.say(&end_message(end), now);
+            self.say_end(end, now);
         }
         self.reported_end_reason = end;
+    }
+
+    fn say_end(&mut self, end: &EndReason, now: Timestamp) {
+        match end {
+            EndReason::Completed => self.say("completed", now),
+            EndReason::Aborted => self.say("aborted", now),
+            EndReason::Failed(reason) => self.say_fmt(format_args!("failed: {reason}"), now),
+            EndReason::Panicked => self.say("panicked", now),
+            EndReason::Unloaded => self.say("unloaded", now),
+        }
+    }
+
+    fn say_fmt(&mut self, args: core::fmt::Arguments<'_>, now: Timestamp) {
+        let mut buf = StackMsg::new();
+        let _ = core::fmt::Write::write_fmt(&mut buf, args);
+        self.say(buf.as_str(), now);
     }
 
     /// Writes `text` as a message raised at `now`.
@@ -594,6 +769,42 @@ impl Core {
             _pad: 0,
         };
         let _ = self.status.write(&status);
+    }
+}
+
+/// Fixed-capacity UTF-8 formatter for [`ChannelMessage`] text without heap allocation.
+struct StackMsg {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl StackMsg {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 128],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // PANIC Safety: `write_str` only appends valid UTF-8 on char boundaries.
+        core::str::from_utf8(&self.buf[..self.len]).expect("valid utf-8")
+    }
+}
+
+impl core::fmt::Write for StackMsg {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.buf.len() - self.len;
+        if room == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(room);
+        while !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
     }
 }
 

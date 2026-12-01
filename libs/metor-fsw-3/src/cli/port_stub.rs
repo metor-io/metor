@@ -158,17 +158,39 @@ impl<'s> Stubs<'s> {
     }
 
     fn input_element(&mut self, items: &[PortNode<'_>], path: &str) -> Result<String, ShapeError> {
-        match items.first() {
-            Some(first) => self.input(first, &join(path, "0")),
-            None => Ok("object".into()),
+        let Some((first, rest)) = items.split_first() else {
+            return Ok("object".into());
+        };
+        let ty = self.input(first, &join(path, "0"))?;
+        for (i, item) in rest.iter().enumerate() {
+            let elem_path = join(path, &(i + 1).to_string());
+            let other = self.input(item, &elem_path)?;
+            if other != ty {
+                return Err(ShapeError {
+                    port: elem_path,
+                    other: Some(join(path, "0")),
+                });
+            }
         }
+        Ok(ty)
     }
 
     fn output_element(&mut self, items: &[PortNode<'_>], path: &str) -> Result<String, ShapeError> {
-        match items.first() {
-            Some(first) => self.output(first, &join(path, "0")),
-            None => Ok("object".into()),
+        let Some((first, rest)) = items.split_first() else {
+            return Ok("object".into());
+        };
+        let ty = self.output(first, &join(path, "0"))?;
+        for (i, item) in rest.iter().enumerate() {
+            let elem_path = join(path, &(i + 1).to_string());
+            let other = self.output(item, &elem_path)?;
+            if other != ty {
+                return Err(ShapeError {
+                    port: elem_path,
+                    other: Some(join(path, "0")),
+                });
+            }
         }
+        Ok(ty)
     }
 
     /// Keeps `class` once, and returns how the system's stub names it.
@@ -252,12 +274,17 @@ const PYTHON_KEYWORDS: [&str; 36] = [
     "with", "yield", "self",
 ];
 
-/// Refuses a keyword or attribute that Python cannot spell.
-fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
+/// Returns whether `name` is a valid Python identifier and not a keyword.
+pub(super) fn is_python_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let first = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic());
     let spelled = first && chars.all(|c| c == '_' || c.is_alphanumeric());
-    match spelled && !PYTHON_KEYWORDS.contains(&name) {
+    spelled && !PYTHON_KEYWORDS.contains(&name)
+}
+
+/// Refuses a keyword or attribute that Python cannot spell.
+fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
+    match is_python_identifier(name) {
         true => Ok(()),
         false => Err(ShapeError::at(path)),
     }

@@ -19,8 +19,11 @@ use super::peer::ConnectionState;
 /// The ops `slots` connections have in flight at most: the stream op, a
 /// backoff timer, a refused stream's close, a lost listener's close, and
 /// per slot a recv, a send, a write timer, and a close.
-pub(crate) const fn ops_for(slots: usize) -> usize {
-    4 + 4 * slots
+pub(crate) const fn ops_for(slots: usize) -> Option<usize> {
+    match slots.checked_mul(4) {
+        Some(n) => n.checked_add(4),
+        None => None,
+    }
 }
 
 /// How a link's connections are sized and run.
@@ -178,7 +181,13 @@ impl Conns {
             slots,
             peer,
         } = mem;
-        let (needed, budget) = (ops_for(slots.len()), ep.budget());
+        let budget = ep.budget();
+        let Some(needed) = ops_for(slots.len()) else {
+            return Err(MakeError::IoOps {
+                needed: usize::MAX,
+                budget,
+            });
+        };
         if needed > budget {
             return Err(MakeError::IoOps { needed, budget });
         }
@@ -214,7 +223,9 @@ impl Conns {
         if closed > 0 && self.config.dialing {
             self.pause.start();
         }
-        let stream = self.take_stream().or_else(|| self.step_listener());
+        let stream_event = self.take_stream();
+        let listener_event = self.step_listener();
+        let stream = stream_event.or(listener_event);
         step(&mut self.refused);
         self.ask_stream();
         Turn { closed, stream }
@@ -264,9 +275,12 @@ impl Conns {
             .ok()
             .and_then(|addr| SocketAddr::try_from(addr).ok());
         let watch = self.config.dialing;
+        let ep = &self.ep;
+        let after = self.config.write_timeout;
         match self.slots.iter_mut().find(|c| c.is_free()) {
             Some(conn) => {
                 conn.open(stream, &self.seed, watch);
+                conn.send(ep, after);
                 Some(Event::Opened(peer))
             }
             None => {

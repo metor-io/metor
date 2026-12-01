@@ -568,7 +568,13 @@ impl<W: InputWake> Param<W> for DynInputs<W> {
     type Out = ();
     type Item<'a> = &'a mut DynInputs<W>;
 
-    fn append_defs(_at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
+    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
+        if defs.takes_inputs {
+            return Err(DefError::DuplicateParam {
+                kind: "DynInputs".into(),
+                name: at.to_name().into_owned(),
+            });
+        }
         let ports = cx.dyn_input_defs(&defs.declared_inputs)?;
         defs.inputs.extend(ports);
         defs.takes_inputs = true;
@@ -597,7 +603,13 @@ impl<W: InputWake> Param<W> for DynOutputs {
     type Out = DynOutputs;
     type Item<'a> = &'a mut DynOutputs;
 
-    fn append_defs(_at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
+    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
+        if defs.takes_outputs {
+            return Err(DefError::DuplicateParam {
+                kind: "DynOutputs".into(),
+                name: at.to_name().into_owned(),
+            });
+        }
         let ports = cx.dyn_output_defs(&defs.declared_outputs)?;
         defs.outputs.extend(ports);
         defs.takes_outputs = true;
@@ -619,7 +631,7 @@ impl<W: InputWake> Param<W> for DynOutputs {
     }
 }
 
-impl<W: InputWake> Param<W> for Timestamp {
+impl Param<NoWake> for Timestamp {
     type In = ();
     type Out = ();
     type Item<'a> = Timestamp;
@@ -628,7 +640,7 @@ impl<W: InputWake> Param<W> for Timestamp {
         Ok(())
     }
 
-    fn bind_in(_views: &mut Views<W>) {}
+    fn bind_in(_views: &mut Views<NoWake>) {}
 
     fn bind_out(_at: &ParamPath<'_>, _writers: &mut Writers) -> Result<(), MakeError> {
         Ok(())
