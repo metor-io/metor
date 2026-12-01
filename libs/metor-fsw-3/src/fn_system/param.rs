@@ -170,7 +170,7 @@ impl Defs {
     }
 
     /// Refuses an empty name, a `Cap` whose name has more than one segment,
-    /// and two `Cap`s or two `Rng`s of one name.
+    /// and duplicate `Cap` or `Rng` names.
     fn check_names(&self) -> Result<(), DefError> {
         let grants: Vec<&str> = self.grants.iter().map(|g| &*g.param).collect();
         let rngs: Vec<&str> = self.rngs.iter().map(|r| &**r).collect();

@@ -532,8 +532,8 @@ mod tests {
         assert_eq!(seen[0].timestamp, Timestamp(4));
     }
 
-    /// The count survives a ring with no room for the warning and lands once
-    /// there is room again.
+    /// The drop count survives a full ring and is written once space is
+    /// available again.
     #[test]
     fn test_log_overflow_report() {
         let padded = "p".repeat(LogEvent::MAX_LEN / 2);

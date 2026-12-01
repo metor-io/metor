@@ -57,19 +57,18 @@ pub struct LinkParams {
     /// The link's name, unique within its target.
     #[serde(default)]
     pub link: String,
-    /// The most peers served at once. A dialing link serves one.
+    /// Maximum number of concurrent peers. A dialing link serves one peer.
     #[serde(default = "max_connections")]
     pub max_connections: NonZeroUsize,
     /// Whether `ep` dials its peer rather than listening.
     #[serde(default)]
     pub dialing: bool,
-    /// The bytes of each connection's receive buffer and of each of its two
-    /// send buffers. It is also the largest batch. Every port's records must
-    /// fit, with their packet overhead.
+    /// Capacity in bytes of each connection's receive buffer, send buffers, and
+    /// maximum batch. Every port's records plus packet overhead must fit.
     #[serde(default = "conn_cap")]
     pub conn_cap: usize,
-    /// How long a send may stay in flight with none finishing before its
-    /// connection closes, in milliseconds.
+    /// Maximum time (in milliseconds) a send may remain in flight with no
+    /// progress before the connection is closed.
     #[serde(default = "write_timeout_ms")]
     pub write_timeout_ms: u64,
 }

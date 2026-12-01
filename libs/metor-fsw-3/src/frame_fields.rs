@@ -1,4 +1,4 @@
-//! A fixed frame's leaves, by path, read from its port's schema.
+//! Fixed-frame leaf layout extracted from a port's schema.
 
 use metor_proto::types::{ComponentId, PrimType};
 use metor_proto::vtable::{Op, RealizedField, VTable};
@@ -17,8 +17,7 @@ pub struct Leaf {
     pub len: u32,
 }
 
-/// A fixed frame's leaves, its size, and where its stamp lives, which every
-/// leaf agrees on.
+/// Layout of a fixed frame's leaves, byte length, and shared timestamp offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldTable {
     /// In vtable order.
@@ -69,14 +68,14 @@ impl FieldTable {
         Ok(table)
     }
 
-    /// The leaves equal to `path` or under `path.`.
+    /// Returns an iterator over leaves equal to `path` or nested under `path.`.
     pub fn under<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Leaf> + 'a {
         self.leaves
             .iter()
             .filter(move |leaf| is_under(&leaf.path, path))
     }
 
-    /// `"f64"`, `"f64[3]"`, `"f64[6,6]"`.
+    /// Formats `leaf`'s type and shape signature (for example, `"f64"` or `"f64[3]"`).
     pub fn signature(leaf: &Leaf) -> String {
         let ty = leaf.ty.as_str();
         if leaf.shape.is_empty() {
@@ -129,7 +128,7 @@ impl FieldTable {
         Ok(())
     }
 
-    /// The element of a shaped leaf at `path`, as its own leaf.
+    /// Resolves an element of a shaped leaf at `path` as its own [`Leaf`].
     pub fn element(&self, path: &str) -> Result<Leaf, ElementError> {
         let (leaf, rest) = self.prefix_of(path).ok_or(ElementError::Unknown)?;
         let indices = indices(rest).ok_or(ElementError::Unknown)?;
@@ -150,7 +149,7 @@ impl FieldTable {
         })
     }
 
-    /// The leaf that is a proper prefix of `path`, and the rest after its `.`.
+    /// Finds the leaf that is a proper prefix of `path` and returns the remainder after `.`.
     fn prefix_of<'a>(&self, path: &'a str) -> Option<(&Leaf, &'a str)> {
         self.leaves.iter().find_map(|leaf| {
             let rest = path.strip_prefix(leaf.path.as_str())?.strip_prefix('.')?;
@@ -159,13 +158,13 @@ impl FieldTable {
     }
 }
 
-/// Why an element path does not resolve.
+/// Error returned when an element path cannot be resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementError {
     /// No leaf is a proper prefix, a segment is not a canonical decimal
     /// index, or there are more indices than dimensions.
     Unknown,
-    /// An index at or past its dimension, of length `len`.
+    /// An index is out of bounds for a dimension of length `len`.
     Index { len: usize },
 }
 

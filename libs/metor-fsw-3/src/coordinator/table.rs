@@ -36,7 +36,7 @@ pub struct MakeCx<'a> {
     pub inputs: Vec<Vec<&'a RingBuffer>>,
     pub outputs: Vec<&'a RingBuffer>,
     pub threads: &'a mut Threads,
-    /// The coordinator's IO state, lent for the make.
+    /// Coordinator IO state borrowed during construction.
     pub io: &'a mut IoState,
     /// The target seed every `Rng` parameter draws from.
     pub seed: u64,

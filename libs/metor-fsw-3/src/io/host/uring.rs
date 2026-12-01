@@ -189,7 +189,7 @@ impl Os for UringOs {
         let entry = opcode::AsyncCancel::new(target)
             .build()
             .user_data(CANCEL | target);
-        // A cancel the ring has no room for is dropped; the op still lands.
+        // If the SQ is full the cancel is dropped and the operation completes normally.
         self.queue(&entry);
     }
 

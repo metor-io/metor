@@ -115,7 +115,7 @@ impl CoordinatorConfig {
         };
         let mut entries = make_systems(&plan, &rings, &mut threads, &mut io, args)?;
         for group in threads.into_turned() {
-            // PANIC Safety: a group starts with the make of an entry.
+            // PANIC Safety: a group always starts when constructing an entry.
             let first = entries.iter_mut().find(|e| e.name == group.first());
             first.expect("the group's first member").turned = Some(group);
         }
@@ -445,7 +445,8 @@ struct IoPoints {
 }
 
 impl IoPoints {
-    /// `None` when the config places no `fsw.io`.
+    /// Collects the positions of `fsw.io` instances, or returns `None` if the
+    /// config has none.
     fn new(systems: &[SystemConfig]) -> Option<Self> {
         let positions: Vec<usize> = (0..systems.len())
             .filter(|&position| systems[position].ty == IO_TYPE)

@@ -408,7 +408,7 @@ fn test_each_end() {
         (
             "i32.const 9".into(),
             Some(EndReason::Panicked),
-            &["bad_status: the guest returned no known status"],
+            &["bad_status: guest returned an unknown status"],
         ),
         (
             "unreachable".into(),

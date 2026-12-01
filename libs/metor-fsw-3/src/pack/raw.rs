@@ -28,7 +28,7 @@ pub struct RawSlice {
 }
 
 impl RawSlice {
-    /// An empty array. Exports return it when they have nothing to report.
+    /// An empty slice.
     pub const EMPTY: RawSlice = RawSlice {
         ptr: core::ptr::null(),
         len: 0,

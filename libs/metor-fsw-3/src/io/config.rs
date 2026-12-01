@@ -48,15 +48,15 @@ pub enum RealKind {
     Dir {
         path: PathBuf,
     },
-    /// Accepts streams on `addr` from the peers `allow` names, or from any
-    /// peer when it is empty.
+    /// Accepts streams on `addr` from peers matching `allow`, or from any
+    /// peer when `allow` is empty.
     TcpListen {
         addr: SocketAddr,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow: Vec<Cidr>,
     },
-    /// Dials `addr`, a `host:port`, for each stream. A host name resolves
-    /// when the resource opens.
+    /// Dials `addr` (`host:port`) for each stream. Hostnames are resolved
+    /// when the coordinator is built.
     TcpDial {
         addr: String,
     },
@@ -71,8 +71,8 @@ pub struct Cidr {
 }
 
 impl Cidr {
-    /// The block, or `None` if `prefix` is wider than `addr`'s family. A
-    /// block inside the IPv4-mapped range is kept as its IPv4 block.
+    /// Creates a CIDR block, or returns `None` if `prefix` exceeds `addr`'s
+    /// bit width. IPv4-mapped IPv6 blocks are normalized to IPv4.
     pub fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
         if u32::from(prefix) > width(addr) {
             return None;

@@ -168,19 +168,20 @@ impl Buf {
         self.span.len() as usize
     }
 
-    /// The bytes free past the filled ones.
+    /// Returns the number of free bytes after the filled region.
     pub fn spare(&self) -> usize {
         self.capacity() - self.end()
     }
 
-    /// Copies as much of `bytes` as fits and makes them the filled bytes.
+    /// Replaces the filled region with as much of `bytes` as fits and returns
+    /// the number of bytes copied.
     pub fn fill(&mut self, bytes: &[u8]) -> usize {
         self.clear();
         self.extend(bytes)
     }
 
-    /// Copies as much of `bytes` as fits after the filled bytes, and returns
-    /// how many it took.
+    /// Appends as much of `bytes` as fits after the filled region and returns
+    /// the number of bytes copied.
     pub fn extend(&mut self, bytes: &[u8]) -> usize {
         let Some(whole) = self.whole() else {
             return 0;
@@ -206,20 +207,19 @@ impl Buf {
         self.len = 0;
     }
 
-    /// Sets the filled length, clamped to the bytes past the start.
+    /// Sets the filled length, clamped to the remaining capacity after `start`.
     pub fn set_len(&mut self, n: usize) {
         self.len = n.min(self.capacity() - self.start as usize) as u32;
     }
 
-    /// Makes the first `n` bytes of the span the filled ones, as a fill op
-    /// leaves them.
+    /// Marks the first `n` bytes of the span as filled.
     pub(crate) fn set_filled(&mut self, n: usize) {
         self.start = 0;
         self.set_len(n);
     }
 
-    /// Splits the span at `at`, returning the empty tail. `None` if `at` is
-    /// past the capacity or inside the filled bytes.
+    /// Splits the span at `at` and returns the empty tail, or `None` if `at`
+    /// exceeds the capacity or lies inside the filled region.
     pub fn split_off(&mut self, at: usize) -> Option<Buf> {
         let at = u32::try_from(at).ok()?;
         if at < self.end() as u32 || at > self.span.len() {
@@ -408,8 +408,8 @@ impl<'a> IoInit<'a> {
         }
     }
 
-    /// The next `len` bytes, if they fit: past the end of a set arena's
-    /// memory fails, and staged memory grows.
+    /// Reserves the next `len` bytes if they fit in an existing arena region
+    /// (or always succeeds when staging a fresh arena).
     fn bump(&mut self, len: usize) -> Option<Span> {
         let cap = u32::try_from(len).ok()?;
         let off = self.top;
@@ -424,7 +424,7 @@ impl<'a> IoInit<'a> {
         })
     }
 
-    /// Ends the make and gives a first make's arena its memory.
+    /// Finishes buffer allocation and commits staged memory on initial build.
     pub(crate) fn finish(self) {
         if let Some(arena) = self.arena.filter(|a| a.region().is_none()) {
             arena.set_owned(self.staged.into_boxed_slice());

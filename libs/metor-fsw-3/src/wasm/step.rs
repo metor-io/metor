@@ -114,16 +114,16 @@ impl End {
         }
     }
 
-    /// The end of a step whose guest's buffer table did not match its mirror.
+    /// End reason for a step whose guest IO arena does not match its mirror.
     fn corrupt_table() -> Self {
         let reason = EndReason::Failed(Cow::Borrowed("corrupt table"));
-        Self::logged(reason, "corrupt", "a guest's buffer table is corrupt")
+        Self::logged(reason, "corrupt", "guest IO arena is corrupt")
     }
 
-    /// Decides whether one cycle ended the step.
+    /// Determines whether a cycle ended the step.
     ///
-    /// `copied` is the result of copying the rings, and `result` is the result
-    /// of the `execute` call. Returns `None` if the step is still running.
+    /// `copied` is the result of mirroring rings, and `result` is the result
+    /// of calling `execute`. Returns `None` if the step is still running.
     pub(super) fn from_cycle(
         copied: Result<(), Corrupt>,
         result: Result<u32, Trap>,
@@ -138,7 +138,7 @@ impl End {
                 Err(_) => Some(Self::logged(
                     EndReason::Panicked,
                     "bad_status",
-                    "the guest returned no known status",
+                    "guest returned an unknown status",
                 )),
             },
             Err(Trap::OutOfFuel) => Some(Self::logged(

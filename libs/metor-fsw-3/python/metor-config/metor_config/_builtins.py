@@ -61,8 +61,8 @@ class Listen:
 
 @dataclass(frozen=True)
 class Connect:
-    """Dial ``addr``, a ``host:port``, and keep one connection open. A host
-    name resolves on the target, when the link's resource opens."""
+    """Dial ``addr``, a ``host:port``, and keep one connection open. Hostnames
+    are resolved when the coordinator is built."""
 
     addr: str
 
@@ -577,7 +577,8 @@ def _trigger(on: Any, ports: list[OutPort[Any]]) -> Any:
 
 
 def _stamp(timestamp: Any, on: Any, ports: list[OutPort[Any]]) -> Any:
-    """The stamp source: ``timestamp``, else the trigger port, else the cycle time."""
+    """Returns the timestamp source: ``timestamp`` if given, otherwise the trigger
+    port, or ``"now"`` for the cycle timestamp."""
     if isinstance(timestamp, OutPort):
         return {"input": timestamp.name}
     if timestamp not in (None, "now"):

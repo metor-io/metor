@@ -1,8 +1,8 @@
 //! `metor pack dev` builds a pack and writes its editable Python module.
 //!
-//! The module lands in `.metor/` next to the pack, so a target in the same
+//! The module is written to `.metor/` next to the pack so a target in the same
 //! workspace can import it without installing a wheel. A pack with
-//! `wasm = true` is also built as a wasm module, which is checked against the
+//! `wasm = true` is also built as a WebAssembly module and verified against the
 //! native library.
 
 use std::path::{Path, PathBuf};
@@ -70,8 +70,8 @@ pub enum PackDevError {
     #[diagnostic(code(M0408))]
     DescriptorMismatch,
     #[error(
-        "the ports of system `{system}` do not form lists and groups at `{port}`{}",
-        other.as_ref().map(|other| format!(", whose class `{other}` also names")).unwrap_or_default()
+        "system `{system}` has invalid port grouping at `{port}`{}",
+        other.as_ref().map(|other| format!(" (clashes with `{other}`)")).unwrap_or_default()
     )]
     #[diagnostic(
         code(M0409),

@@ -34,20 +34,23 @@ pub enum Cal {
 }
 
 impl Cal {
-    /// `None` when empty or a coefficient is not finite.
+    /// Creates a polynomial calibration, or returns `None` if `coeffs` is empty
+    /// or contains a non-finite value.
     pub fn poly(coeffs: &[f64]) -> Option<Self> {
         let finite = coeffs.iter().all(|c| c.is_finite());
         (finite && !coeffs.is_empty()).then(|| Self::Poly(coeffs.into()))
     }
 
-    /// `None` when empty, not strictly increasing in `x`, or not finite.
+    /// Creates a lookup-table calibration, or returns `None` if `points` is
+    /// empty, not strictly increasing in `x`, or contains a non-finite value.
     pub fn table(points: &[(f64, f64)]) -> Option<Self> {
         let finite = points.iter().all(|(x, y)| x.is_finite() && y.is_finite());
         let increasing = points.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0));
         (finite && increasing && !points.is_empty()).then(|| Self::Table(points.into()))
     }
 
-    /// `None` when `span` has zero width or a value is not finite.
+    /// Creates a ratiometric calibration, or returns `None` if `span` has zero
+    /// width or any endpoint is non-finite.
     pub fn ratiometric(excitation: u32, span: (f64, f64), eng: (f64, f64)) -> Option<Self> {
         let finite = [span.0, span.1, eng.0, eng.1].iter().all(|v| v.is_finite());
         (finite && span.0 != span.1).then_some(Self::Ratiometric {
@@ -57,7 +60,8 @@ impl Cal {
         })
     }
 
-    /// Evaluates at `x`; `record` is the source record, read by `Ratiometric`.
+    /// Evaluates the calibration at `x`, reading the excitation field from
+    /// `record` for [`Cal::Ratiometric`].
     pub fn eval(&self, x: f64, record: &[u8]) -> f64 {
         match self {
             Self::Poly(coeffs) => poly(coeffs, x),

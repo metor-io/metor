@@ -79,7 +79,7 @@ pub fn record_derive(input: TokenStream) -> TokenStream {
 /// The derive refuses `Seq`, `Timestamp`, `Abort`, and tuple fields, and
 /// `flatten` on a field whose type is a single param or an array. A
 /// flattened leaf it cannot see through fails the system's definition with
-/// `DefError::EmptyName`, as do two `Cap`s or `Rng`s of one name
+/// `DefError::EmptyName`, as do duplicate `Cap` or `Rng` names
 /// (`DefError::DuplicateParam`) and a `Cap` under a field or an array
 /// (`DefError::NestedCap`).
 ///

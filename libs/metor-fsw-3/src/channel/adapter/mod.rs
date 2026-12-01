@@ -401,8 +401,8 @@ impl Core {
         }
     }
 
-    /// The channel's state: how its system ended, if it has, else whether it
-    /// runs.
+    /// Returns the channel's state: its terminal state if ended, or whether it
+    /// is running or stopped.
     fn channel_state(&self) -> SequenceChannelState {
         match (&self.phase, self.ended()) {
             (ChannelPhase::Restarting | ChannelPhase::Loading { .. }, _) => {

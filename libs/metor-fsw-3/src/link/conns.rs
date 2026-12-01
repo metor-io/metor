@@ -108,20 +108,20 @@ enum Listening {
     Down,
     Asked(Pending<ListenOp>),
     Up(Handle<Listener>),
-    /// Lost, until its close lands.
+    /// Lost until its close completes.
     Closing(Closing<Listener>),
 }
 
-/// A handle's close, from the handle to the op landing.
+/// Tracks closing a handle until the close operation completes.
 enum Closing<K> {
-    /// Waiting for room on the queue.
+    /// Waiting for room in the submission queue.
     Waiting(Handle<K>),
     Sent(Pending<CloseOp>),
 }
 
-/// The arena buffers of a link's connections, allocated at make: per slot
-/// a receive buffer and two send buffers, and the peer address the stream
-/// op fills.
+/// Arena buffers for a link's connections, allocated during construction: per
+/// slot a receive buffer and two send buffers, plus a peer-address buffer for
+/// the stream operation.
 pub(crate) struct ConnsMem {
     config: ConnsConfig,
     slots: Vec<[Buf; 3]>,
@@ -135,7 +135,7 @@ pub(crate) struct Conns {
     listener: Listening,
     next: Slot<StreamOp>,
     pause: Pause,
-    /// A stream with no free slot, until its close lands.
+    /// An accepted stream with no free slot, waiting for its close to complete.
     refused: Option<Closing<Stream>>,
     seed: Box<[u8]>,
     slots: Box<[Conn]>,
@@ -253,10 +253,10 @@ impl Conns {
         }
     }
 
-    /// Reaps the stream op: a new stream takes a free slot, or is refused;
-    /// a failure waits out the backoff, and one that loses the listener
-    /// closes it. One the full queue refused, or a listener's peer the
-    /// endpoint turned away, is asked for again.
+    /// Reaps the stream operation. A new stream takes a free slot or is
+    /// closed; a failure triggers backoff (and closes a lost listener). Retries
+    /// immediately if the queue was full or if a listener's endpoint rejected a
+    /// peer.
     fn take_stream(&mut self) -> Option<Event> {
         let stream = match self.next.poll()? {
             Err(IoError::QueueFull) => return None,
@@ -361,8 +361,8 @@ impl Conn {
         }
     }
 
-    /// Whether the slot is closed, every op has landed, and every buffer
-    /// is back.
+    /// Returns `true` if the slot is closed, every operation has completed, and
+    /// all buffers have been returned.
     fn is_free(&self) -> bool {
         !self.open
             && self.stream.is_none()
@@ -408,8 +408,8 @@ impl Conn {
         false
     }
 
-    /// Reaps the recv and asks for more. True if the peer hung up, failed,
-    /// or sent a body past the buffer.
+    /// Reaps the receive operation and submits the next one. Returns `true` if
+    /// the peer hung up, failed, or sent a frame exceeding the buffer capacity.
     fn recv(&mut self, on_body: &mut impl FnMut(&mut ConnectionState, &[u8])) -> bool {
         if let Some(pending) = &mut self.rx {
             let Some((result, tail)) = pending.poll() else {
@@ -447,8 +447,8 @@ impl Conn {
         }
     }
 
-    /// Cancels the ops in flight and closes the stream. The slot stays
-    /// taken until every op has landed.
+    /// Cancels in-flight operations and closes the stream. The slot remains
+    /// occupied until every operation completes.
     fn close(&mut self) {
         self.open = false;
         self.closing = self.stream.take().map(Closing::Waiting);
@@ -483,9 +483,9 @@ impl Conn {
 }
 
 impl Tx {
-    /// Reaps a finished send, dropping the bytes it sent. `Some(false)` if
-    /// it failed or sent nothing; `None` if none landed, or the full queue
-    /// refused it and it is sent again.
+    /// Reaps a completed send and advances past the sent bytes. Returns
+    /// `Some(false)` if the send failed or wrote zero bytes, or `None` if no
+    /// send completed (or the queue was full and will be retried).
     fn reap(&mut self, bytes_out: &mut u64) -> Option<bool> {
         match (self.sending.poll()?, &mut self.sending) {
             (Ok(n @ 1..), Slot::Idle(buf)) => {
@@ -498,22 +498,22 @@ impl Tx {
         }
     }
 
-    /// Whether the write timer landed with no send finished since it was
-    /// set. A send that finishes cancels it, so the next one gets a new
-    /// timer.
+    /// Returns `true` if the write timer expired with no send completing since
+    /// it was armed. Completing a send cancels the timer so the next send arms
+    /// a fresh one.
     fn stuck(&mut self, sent: bool) -> bool {
         let Some((deadline, canceled)) = &mut self.deadline else {
             return false;
         };
         let canceled = *canceled;
-        let Some(landed) = deadline.poll() else {
+        let Some(expired) = deadline.poll() else {
             if sent {
                 self.cancel_deadline();
             }
             return false;
         };
         self.deadline = None;
-        landed.is_ok() && !canceled && !sent && matches!(self.sending, Slot::Busy(_))
+        expired.is_ok() && !canceled && !sent && matches!(self.sending, Slot::Busy(_))
     }
 
     fn cancel_deadline(&mut self) {
@@ -523,7 +523,7 @@ impl Tx {
         }
     }
 
-    /// Sends the rest of the last send, else everything filled since.
+    /// Sends the remainder of the previous buffer, or any data queued since.
     fn start(&mut self, stream: &Handle<Stream>) {
         let Slot::Idle(buf) = &mut self.sending else {
             return;
@@ -542,7 +542,7 @@ impl Tx {
 }
 
 impl<K> Closing<K> {
-    /// Queues the close, or reaps it. `None` once it has landed.
+    /// Queues or polls the close operation, returning `None` once it completes.
     fn step(self) -> Option<Self> {
         match self {
             Self::Waiting(stream) => {
@@ -558,7 +558,7 @@ impl<K> Closing<K> {
     }
 }
 
-/// Moves `closing` along, emptying it once the close has landed.
+/// Advances `closing`, clearing it to `None` once the close completes.
 fn step<K>(closing: &mut Option<Closing<K>>) {
     *closing = closing.take().and_then(Closing::step);
 }

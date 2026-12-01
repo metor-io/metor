@@ -27,14 +27,13 @@ impl Batcher {
         }
     }
 
-    /// Encodes one packet per waiting record, stopping before the batch
-    /// would outgrow the scratch buffer. `None` if no record was waiting,
-    /// or the buffer is from an earlier make. A record longer than its port
-    /// allows is dropped.
+    /// Encodes one packet per pending record, stopping before the batch would
+    /// exceed the scratch buffer. Returns `None` if no records are waiting or
+    /// the buffer is from an earlier generation. Oversize records are dropped.
     ///
-    /// The next batch starts at the first port past this one's start that
-    /// it left records on, else at the port after its start. So a port that
-    /// fills every batch crowds out none of the others.
+    /// The next batch starts at the first port after `start` that still has
+    /// unread records, or at the port following `start`, preventing a busy port
+    /// from starving others.
     pub(crate) fn fill<W: InputWake>(&mut self, inputs: &mut DynInputs<W>) -> Option<&[u8]> {
         self.scratch.clear();
         if !self.scratch.live() {

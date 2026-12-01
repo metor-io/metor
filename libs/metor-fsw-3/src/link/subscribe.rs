@@ -279,8 +279,8 @@ mod tests {
         )
     }
 
-    /// Routes `body` the way a connection that checks no announce does.
-    /// True if the port's ring was full.
+    /// Routes `body` without checking announcements. Returns `true` if the
+    /// destination port's ring was full.
     fn route(routes: &mut Routes<'_>, body: &[u8]) -> bool {
         let tables = routes.ids(PacketTy::Table);
         let mut state = ConnectionState::new(tables.len());

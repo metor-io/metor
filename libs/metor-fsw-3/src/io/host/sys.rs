@@ -162,9 +162,9 @@ pub(super) fn connect(addr: SocketAddr) -> Result<OwnedFd, IoError> {
     }
 }
 
-/// How the connect started on `fd` ended, once it takes writes: `Ok` once
-/// connected, or its error. A socket that takes writes unconnected with no
-/// error is `ENOTCONN`.
+/// Checks the result of an in-progress `connect` on `fd` after it becomes
+/// writable. Returns `Ok(())` when connected, the socket error if failed, or
+/// `ENOTCONN` if still unconnected.
 pub(super) fn connected(fd: RawFd) -> Result<(), IoError> {
     let mut error: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;

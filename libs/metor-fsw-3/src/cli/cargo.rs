@@ -38,7 +38,7 @@ pub enum CargoError {
 pub struct Watch<'a> {
     /// Pass cargo's stderr through instead of keeping it.
     pub verbose: bool,
-    /// Render compiler errors with colour.
+    /// Render compiler errors with color.
     pub color: bool,
     /// Called with each crate cargo finishes.
     pub artifact: Box<dyn FnMut(&str) + 'a>,

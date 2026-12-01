@@ -1183,7 +1183,7 @@ mod async_tests {
         ]);
         assert!(poll_once(inputs.any_ready()).await.is_none());
         a.write(&Imu::new(1, 1.0)).expect("ring has room");
-        // The record landed on a ring no port reads, so nothing is ready.
+        // The record was written to a ring that no port reads, so nothing is ready.
         assert!(poll_once(inputs.any_ready()).await.is_none());
         let mut out = Output::<Imu, _>::new(right.writer(wake).expect("free writer"));
         out.write(&Imu::new(2, 2.0)).expect("ring has room");
