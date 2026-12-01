@@ -1,7 +1,5 @@
-//! Threads the db owns for the background work of its components and message
-//! logs: draining their WALs into storage, and sealing the nodes their writers
-//! roll past. The work runs here rather than on the thread that created a
-//! component, so it outlives the connection that announced it.
+//! Background worker threads owned by [`DB`](crate::DB) for draining WAL
+//! buffers into storage and sealing rolled time-series nodes.
 
 use std::{
     future::Future,
@@ -46,19 +44,17 @@ impl Pending {
     }
 }
 
-/// How the persist thread lets pushes gather once it has work. A WAL drained
-/// the moment it has a sample is queued again, and the thread woken again, by
-/// the producer's next push; one drain per window spares a busy producer both.
+/// Batching policy for the background persistence thread.
 ///
-/// The window delays what readers see by as much, and a WAL holds 512 samples,
-/// so it suits windows well under a stream tick.
+/// Waiting briefly before draining lets multiple pushes coalesce into a single
+/// wakeup and write pass. Larger windows add corresponding visibility latency
+/// for persisted readers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gather {
-    /// Sleeps out the window, so the thread idles between batches. A sleep
-    /// overshoots by the timer's slack, tens of microseconds or more.
+    /// Sleeps for the gather window, minimizing idle CPU usage.
     Sleep(Duration),
-    /// Yields in a loop for the window: the shortest windows hold, and the
-    /// thread takes a core under steady load.
+    /// Yields in a loop for the gather window to minimize wake-up latency at
+    /// the cost of higher CPU usage under load.
     Spin(Duration),
 }
 
@@ -78,8 +74,7 @@ impl Gather {
 }
 
 impl Default for Gather {
-    /// Idle CPU over latency: an interactive host such as the panel leaves
-    /// most of its time between pushes.
+    /// Defaults to a 1 ms sleep window to minimize idle CPU usage.
     fn default() -> Self {
         Gather::Sleep(Duration::from_millis(1))
     }
@@ -106,14 +101,15 @@ impl PersistQueue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Persists what is queued until the queue closes.
+    /// Persists what is queued until the queue closes, draining any remaining
+    /// queued batches before exiting.
     fn run(&self) {
         let mut state = self.lock();
         loop {
-            if state.closed {
-                return;
-            }
             if state.pending.is_empty() {
+                if state.closed {
+                    return;
+                }
                 state = self
                     .ready
                     .wait(state)
@@ -121,8 +117,11 @@ impl PersistQueue {
                 continue;
             }
             let gather = state.gather;
+            let closed = state.closed;
             drop(state);
-            gather.wait();
+            if !closed {
+                gather.wait();
+            }
             state = self.lock();
             let batch = mem::take(&mut state.pending);
             drop(state);
