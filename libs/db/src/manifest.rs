@@ -22,23 +22,19 @@ const MANIFEST_VERSION: u32 = 3;
 pub enum SpanSource {
     LocalIngest,
     RemoteFetch,
-    /// A local copy of data a peer is the authority for, in node boundaries
-    /// the peer does not share: what a mirror's live ingest writes, and the
-    /// pieces hydration cuts from a peer node around data already resident.
-    /// The peer's seals stay in the manifest beside it (as pieces or
-    /// [`ComponentManifest::shadowed`]), so dropping a mirrored node only
-    /// gives its range back to them.
+    /// Local copy of data owned by a remote peer whose node boundaries differ
+    /// from the peer's seals (for example, live mirrored ingest or a fragment
+    /// split around existing local data).
+    ///
+    /// The peer's seals remain recorded alongside it so purging the local copy
+    /// restores remote coverage over the same range.
     Mirrored,
-    /// A stretch of a peer's unsealed head (see
-    /// [`metor_proto_wkt::UnsealedHead`]): history the peer holds but has
-    /// not sealed into a node, so a mirror can read it before the peer
-    /// seals. Always [`SpanState::RemoteOnly`], and only range-fetchable:
-    /// its seal is a synthetic record (checksum 0) no `FetchNode` serves,
-    /// which every listing of the peer replaces, by the next head or by the
-    /// sealed nodes the peer cut from it. Fragments read from it stay valid
-    /// across that, as they would over any remote span. In memory only:
-    /// never persisted, never shadowed, and never a reason to drop local
-    /// data, since the peer has not committed to keeping it.
+    /// Unsealed tail range advertised by a peer via
+    /// [`metor_proto_wkt::UnsealedHead`].
+    ///
+    /// Always [`SpanState::RemoteOnly`] and fetched by range rather than by
+    /// node seal (its synthetic seal carries checksum `0`). Held in memory only
+    /// and replaced on every subsequent peer listing.
     PeerHead,
 }
 
@@ -101,17 +97,18 @@ impl NodeSpan {
     }
 }
 
-/// A sub-range of a query that exists remotely but not locally — the
-/// actionable unit the hydrator fetches. Gaps are reported per span, not
-/// merged, since fetches happen per node anyway.
+/// A contiguous remote-only sub-range of a query that requires hydration.
+///
+/// Gaps are reported per span rather than merged across spans because
+/// hydration operates at node granularity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
     pub range: Range<Timestamp>,
     pub state: SpanState,
-    /// The span's key (its `cover_start`), which the hydrator claims.
+    /// Manifest key (`cover_start`) of the span to claim for fetching.
     pub start_ts: Timestamp,
-    /// Where the span's seal starts: the seal, not the key, identifies
-    /// what a fetch downloads, and stays put as coverage is re-derived.
+    /// Start timestamp of the underlying remote seal, which remains constant
+    /// as effective coverage is re-derived.
     pub seal_start: Timestamp,
 }
 
@@ -217,9 +214,8 @@ impl Fragment {
     }
 }
 
-/// A stretch of a remote seal that needs no fetch: everything the seal
-/// holds in `start..=end` is resident. Recorded when a fetch of the seal
-/// lands, and cut back when local data in the stretch goes away.
+/// A sub-range of a remote seal already verified to have all its samples
+/// resident locally. Trimmed whenever overlapping local data is purged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settled {
     pub seal_start: Timestamp,
@@ -294,18 +290,21 @@ impl ComponentManifest {
     /// signal plots use to choose raw rendering versus the envelope — it
     /// needs no data access at all.
     pub fn count_in(&self, range: &Range<Timestamp>) -> u64 {
+        if range.end.0 <= range.start.0 {
+            return 0;
+        }
         let mut total = 0u64;
         for span in self.overlapping(range) {
             let ov_start = range.start.0.max(span.cover_start.0);
-            let ov_end = (range.end.0 - 1).min(span.cover_end.0);
+            let ov_end = range.end.0.saturating_sub(1).min(span.cover_end.0);
             if ov_end < ov_start {
                 continue;
             }
             // seal.count covers the seal's whole range even when coverage
             // is trimmed, so prorate against the seal.
-            let seal_len = (span.seal.end_ts.0 - span.seal.start_ts.0) as u128 + 1;
-            let ov_len = (ov_end - ov_start) as u128 + 1;
-            total += ((span.seal.count as u128 * ov_len) / seal_len) as u64;
+            let seal_len = (span.seal.end_ts.0 as i128 - span.seal.start_ts.0 as i128 + 1) as u128;
+            let ov_len = (ov_end as i128 - ov_start as i128 + 1) as u128;
+            total = total.saturating_add(((span.seal.count as u128 * ov_len) / seal_len) as u64);
         }
         total
     }

@@ -1,13 +1,11 @@
-//! Answering [`GetTimeSeries`]: which samples a reply carries, and the range
-//! it vouches for.
+//! Answering [`GetTimeSeries`] requests with bounded replies and conservative
+//! coverage ranges.
 //!
-//! A reply's `covered` range is what lets a client cache it: inside it, the
-//! client holds every sample this server holds, so "checked and empty" is
-//! distinguishable from "not checked". It is therefore computed
-//! conservatively. It stops at the first stretch this server doesn't hold
-//! itself (a span it only knows remotely, or tiered out), at the limit and
-//! at the size budget, and never splits a run of equal timestamps: a reply
-//! either carries every sample at a timestamp or vouches for none of them.
+//! A reply's `covered` range guarantees that every local sample within that
+//! range is included in the reply, allowing clients to distinguish checked
+//! empty intervals from unchecked gaps. Coverage stops at the first non-local
+//! gap, sample limit, or byte budget, and never splits a run of equal
+//! timestamps.
 
 use std::ops::Range;
 
@@ -134,9 +132,10 @@ impl Flat {
             data[out * size..(out + n) * size].copy_from_slice(src);
             out += n;
         }
-        match out == run.len() {
-            true => Ok(()),
-            false => Err(Error::SeriesTruncated),
+        if out == run.len() {
+            Ok(())
+        } else {
+            Err(Error::SeriesTruncated)
         }
     }
 }
@@ -207,9 +206,10 @@ fn run(
     let n = flat.len();
     let len = len.min(n);
     let whole = |run: Range<usize>| -> Result<Range<usize>, Error> {
-        match run.len() <= cap {
-            true => Ok(run),
-            false => Err(Error::ComponentTooLarge(size)),
+        if run.len() <= cap {
+            Ok(run)
+        } else {
+            Err(Error::ComponentTooLarge(size))
         }
     };
     match from {
@@ -235,9 +235,10 @@ fn run(
                     start => start,
                 };
             }
-            let covered = match end == n {
-                true => held,
-                false => held.start..flat.stamp(end),
+            let covered = if end == n {
+                held
+            } else {
+                held.start..flat.stamp(end)
             };
             Ok(Reply {
                 picks: 0..end,
@@ -268,7 +269,7 @@ fn run(
             }
             let covered = match start {
                 0 => held,
-                start => Timestamp(flat.stamp(start - 1).0 + 1)..held.end,
+                start => Timestamp(flat.stamp(start - 1).0.saturating_add(1))..held.end,
             };
             Ok(Reply {
                 picks: start..n,

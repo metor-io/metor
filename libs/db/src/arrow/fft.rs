@@ -61,34 +61,37 @@ impl ScalarUDFImpl for FrequencyDomainUDF {
                     "Expected TimestampMicrosecondArray input".to_string(),
                 )
             })?;
-        let (count, sum) = input.values()[..]
-            .windows(2)
-            .map(|window| {
-                let a = window[0] as f64;
-                let b = window[1] as f64;
-                (b - a) * 1e-6
-            })
-            .fold((0, 0.0), |(count, sum), x| (count + 1, sum + x));
-        let period = sum / count as f64;
-
         let n = input.len();
-
         if n == 0 {
             return Ok(ColumnarValue::Array(Arc::new(Float64Array::new_null(0))));
         }
 
-        let sample_rate = 1. / period;
-        let n = if n % 2 == 0 { n } else { n - 1 };
-        let frequencies: Float64Array = (0..n / 2)
-            .rev()
-            .map(|i| i as f64 * -sample_rate / n as f64)
-            .chain((0..n / 2).map(|i| i as f64 * sample_rate / n as f64))
-            .chain(std::iter::repeat(0f64))
-            .take(input.len())
-            .collect();
-
+        let frequencies = compute_fft_frequencies(input.values());
         Ok(ColumnarValue::Array(Arc::new(frequencies)))
     }
+}
+
+fn compute_fft_frequencies(timestamps_us: &[i64]) -> Float64Array {
+    let n = timestamps_us.len();
+    if n <= 1 {
+        return Float64Array::from(vec![0.0; n]);
+    }
+    let (count, sum) = timestamps_us
+        .windows(2)
+        .map(|window| (window[1] as f64 - window[0] as f64) * 1e-6)
+        .fold((0usize, 0.0), |(count, sum), x| (count + 1, sum + x));
+    let period = sum / count as f64;
+    if !period.is_finite() || period <= 0.0 {
+        return Float64Array::from(vec![0.0; n]);
+    }
+
+    // Matches `compute_fft_magnitudes`'s `rotate_right(n / 2)` (centered
+    // fftshift): bin `i` corresponds to signed index `i - (n / 2)`.
+    let sample_rate = 1.0 / period;
+    let shift = (n / 2) as isize;
+    (0..n)
+        .map(|i| ((i as isize - shift) as f64) * sample_rate / n as f64)
+        .collect()
 }
 
 #[derive(Debug)]
@@ -160,4 +163,23 @@ fn compute_fft_magnitudes(input: &[f64]) -> Float64Array {
     let shift = mags.len() / 2;
     mags.rotate_right(shift);
     Float64Array::from(mags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_frequencies_match_centered_fftshift() {
+        // 1 Hz sampling (1_000_000 µs step).
+        let even = compute_fft_frequencies(&[0, 1_000_000, 2_000_000, 3_000_000]);
+        assert_eq!(even.values(), &[-0.5, -0.25, 0.0, 0.25]);
+
+        let odd = compute_fft_frequencies(&[0, 1_000_000, 2_000_000, 3_000_000, 4_000_000]);
+        assert_eq!(odd.values(), &[-0.4, -0.2, 0.0, 0.2, 0.4]);
+
+        // Edge cases do not produce NaN/Inf.
+        assert_eq!(compute_fft_frequencies(&[42]).values(), &[0.0]);
+        assert_eq!(compute_fft_frequencies(&[10, 10, 10]).values(), &[0.0, 0.0, 0.0]);
+    }
 }
