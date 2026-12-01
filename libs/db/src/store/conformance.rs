@@ -22,11 +22,11 @@ struct Fixture {
 
 fn fixture(scratch: &Path, start: i64, samples: i64) -> Fixture {
     let dir = scratch.join(format!("fixture-{start}"));
-    let node = TimeSeriesNode::create(&dir, Timestamp(start), 8).expect("create fixture node");
+    let (node, mut writer) =
+        TimeSeriesNode::create(&dir, Timestamp(start), 8).expect("create fixture node");
     for i in 0..samples {
-        node.data.write(&(start + i).to_le_bytes()).expect("write");
-        node.index
-            .write(&Timestamp(start + i).to_le_bytes())
+        writer
+            .push(Timestamp(start + i), &(start + i).to_le_bytes())
             .expect("write");
     }
     let seal = seal_node(&node, &dir).expect("seal").expect("non-empty");

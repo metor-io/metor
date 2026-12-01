@@ -1,24 +1,14 @@
-//! Deriving what a remote seal still has to offer once local data overlaps
-//! it.
+//! Effective remote-coverage derivation when local data overlaps remote seals.
 //!
-//! A remote seal (a peer's sealed node, or a span a store holds) covers its
-//! range minus everything this side already answers. Mirrored nodes, cut
-//! hydration pieces and other remote seals all claim time, so one seal may
-//! leave several pieces or none at all; a seal left with none is kept in
-//! [`ComponentManifest::shadowed`] so that dropping the local data over it
-//! hands the range back.
+//! A remote seal covers its timestamp range minus ranges already covered by
+//! resident nodes or other remote seals. A seal completely shadowed by local
+//! data is retained in [`ComponentManifest::shadowed`] so purging that local
+//! data restores remote coverage over the range.
 //!
-//! Local nodes are bounded by their first and last samples, so the gap
-//! between two mirrored nodes looks uncovered by range even when the peer
-//! holds nothing there. Only a download can tell, so the first fetch of a
-//! seal settles it: the stretches it reconciled are recorded in
-//! [`ComponentManifest::settled`] and never offered again until local data
-//! inside them is dropped.
-//!
-//! Two of the peer's nodes can share a boundary timestamp (its writer
-//! rolled between samples stamped alike). A claim that is a peer seal's own
-//! edge therefore leaves that timestamp to the neighbouring seal, so the
-//! samples on both sides of the tie stay fetchable.
+//! Stretches already verified empty by a prior download are tracked in
+//! [`ComponentManifest::settled`] so they are not re-fetched until overlapping
+//! local data is removed. Boundary timestamps shared by adjacent peer nodes
+//! remain fetchable on both sides of the seam.
 
 use std::{ops::RangeInclusive, sync::Arc};
 

@@ -11,12 +11,21 @@ use stellarator::sync::WaitQueue;
 
 #[derive(Clone)]
 pub struct Disruptor {
-    core: Arc<DistruptorCore>,
+    core: Arc<DisruptorCore>,
+}
+
+impl std::fmt::Debug for Disruptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disruptor")
+            .field("capacity", &self.core.ringbuf.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Disruptor {
     pub fn new(capacity: usize) -> Self {
-        let core = Arc::new(DistruptorCore {
+        assert!(capacity > 0, "disruptor capacity must be non-zero");
+        let core = Arc::new(DisruptorCore {
             ringbuf: (0..capacity).map(|_| UnsafeCell::new(0)).collect(),
             write_head: WriteHead {
                 committed: AtomicU64::new(0),
@@ -30,39 +39,6 @@ impl Disruptor {
         });
         Self { core }
     }
-
-    // TODO(sphw): this function "works", but can cause deadlocks due to the mutex lock
-    // pub async fn grant(&self, len: usize) -> Result<WriteGrant<'_>, DisruptorError> {
-    //     let Disruptor { core } = self;
-    //     let _lock_guard = core.write_head.write_lock.lock().expect("poisoned lock");
-    //     let mut write = (core.write_head.committed.load(Ordering::Acquire)
-    //         % core.ringbuf.len() as u64) as usize;
-    //     let max = core.ringbuf.len();
-    //     if len > max {
-    //         return Err(DisruptorError::InsufficientCapacity);
-    //     }
-    //     let _ = core
-    //         .buffer_full_cell
-    //         .wait_for(|| can_write(core, len, write, max))
-    //         .await;
-
-    //     if write + len > max {
-    //         write = 0;
-    //         core.write_head
-    //             .high_water_mark
-    //             .store(write as u64, Ordering::Release);
-    //     } else if write + len > core.write_head.high_water_mark.load(Ordering::Acquire) as usize {
-    //         core.write_head
-    //             .high_water_mark
-    //             .store((write + len) as u64, Ordering::Release);
-    //     }
-
-    //     Ok(WriteGrant {
-    //         range: write..write + len,
-    //         disruptor: self.core.as_ref(),
-    //         _lock_guard,
-    //     })
-    // }
 
     pub fn try_grant(&self, len: usize) -> Result<WriteGrant<'_>, DisruptorError> {
         let Disruptor { core } = self;
@@ -88,31 +64,32 @@ impl Disruptor {
         // Backpressure: the slowest reader must not be overwritten. With every
         // cursor absolute, in-flight bytes = committed - slowest_cursor; a reader
         // advancing concurrently only frees space, so a stale (older) cursor is
-        // conservatively safe.
+        // conservatively safe. When `in_use == 0`, no reader has unread bytes,
+        // so a wrap to offset 0 of any `len <= cap` cannot overwrite live data.
         let slowest = core.slowest_cursor().unwrap_or(committed);
         let in_use = committed - slowest;
-        if in_use + need > cap {
+        if in_use > 0 && in_use + need > cap {
             return Err(DisruptorError::WouldBlock);
         }
 
         let start_abs = committed + gap;
-        if gap > 0 {
-            // Publish where valid data ends before the gap so readers skip it.
-            core.write_head
-                .high_water_mark
-                .store(committed, Ordering::Release);
-        }
-
         let start = (start_abs % cap) as usize;
         Ok(WriteGrant {
             range: start..start + len,
+            gap,
+            prev_committed: committed,
             end_abs: start_abs + len as u64,
+            cancelled: false,
             disruptor: self.core.as_ref(),
             _lock_guard,
         })
     }
 
     pub fn reader(&self) -> Reader {
+        // Hold `write_lock` while reading `committed` and publishing the slot
+        // so the writer cannot wrap past this initial cursor before the reader
+        // becomes visible to `slowest_cursor`.
+        let _lock_guard = self.core.write_head.write_lock.lock().expect("poisoned");
         // A new reader only ever sees data committed from now on.
         let write = self.core.write_head.committed.load(Ordering::Acquire);
         let node = self.core.readers.push(write);
@@ -131,7 +108,7 @@ impl Disruptor {
     }
 }
 
-pub struct DistruptorCore {
+struct DisruptorCore {
     ringbuf: Box<[UnsafeCell<u8>]>,
     write_head: WriteHead,
     readers: Readers,
@@ -144,9 +121,9 @@ pub struct DistruptorCore {
 // handshake, and backpressure (`slowest_cursor`) guarantees the writer never
 // overwrites a region a reader is still reading. So no two threads ever access
 // the same byte without a happens-before edge between them.
-unsafe impl Sync for DistruptorCore {}
+unsafe impl Sync for DisruptorCore {}
 
-impl DistruptorCore {
+impl DisruptorCore {
     /// Raw pointer to byte `offset` of the ring, carrying whole-buffer
     /// provenance. Deriving from the slice base (not an indexed `UnsafeCell`)
     /// keeps the provenance wide enough to form multi-byte grant slices, and the
@@ -174,7 +151,7 @@ impl DistruptorCore {
     }
 }
 
-pub struct WriteHead {
+struct WriteHead {
     committed: AtomicU64,
     high_water_mark: AtomicU64,
     write_lock: std::sync::Mutex<()>,
@@ -183,10 +160,23 @@ pub struct WriteHead {
 pub struct WriteGrant<'a> {
     /// Physical byte range within `ringbuf` (already offset by any wrap gap).
     range: Range<usize>,
+    /// Wrap gap skipped before this grant, if any.
+    gap: u64,
+    /// `committed` value prior to this grant (published to `high_water_mark` if `gap > 0`).
+    prev_committed: u64,
     /// Absolute commit position once this grant is dropped.
     end_abs: u64,
-    disruptor: &'a DistruptorCore,
+    /// When true, `Drop` releases the lock without publishing any bytes.
+    cancelled: bool,
+    disruptor: &'a DisruptorCore,
     _lock_guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl WriteGrant<'_> {
+    /// Aborts this grant without publishing any bytes or advancing the cursor.
+    pub fn cancel(mut self) {
+        self.cancelled = true;
+    }
 }
 
 impl Deref for WriteGrant<'_> {
@@ -211,6 +201,16 @@ impl DerefMut for WriteGrant<'_> {
 
 impl Drop for WriteGrant<'_> {
     fn drop(&mut self) {
+        if self.cancelled {
+            return;
+        }
+        if self.gap > 0 {
+            // Publish where valid data ends before the gap so readers skip it.
+            self.disruptor
+                .write_head
+                .high_water_mark
+                .store(self.prev_committed, Ordering::Release);
+        }
         // Publishing `committed` (Release) hands the freshly written bytes to
         // readers, which load it with Acquire before touching the ring.
         self.disruptor
@@ -223,7 +223,15 @@ impl Drop for WriteGrant<'_> {
 
 pub struct Reader {
     node: Arc<ReadNode>,
-    core: Arc<DistruptorCore>,
+    core: Arc<DisruptorCore>,
+}
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reader")
+            .field("cursor", &self.node.cursor.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Reader {
@@ -326,7 +334,7 @@ impl Drop for ReadGrant<'_> {
     }
 }
 
-pub struct Readers(ReadNode);
+struct Readers(ReadNode);
 
 impl Default for Readers {
     fn default() -> Self {
@@ -339,14 +347,14 @@ impl Default for Readers {
 const FREE_SLOT: u64 = u64::MAX;
 
 impl Readers {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self(ReadNode {
             cursor: AtomicU64::new(FREE_SLOT),
             next: ArcAtomic::null(),
         })
     }
 
-    pub fn first(&self) -> Option<Arc<ReadNode>> {
+    fn first(&self) -> Option<Arc<ReadNode>> {
         self.0.next.load_ref(Ordering::Acquire)
     }
 
@@ -359,7 +367,7 @@ impl Readers {
     /// node stays alive for the life of the core — which is what lets traversals
     /// upgrade a raw `next` pointer with `load_ref` without a use-after-free
     /// race.
-    pub fn push(&self, cursor: u64) -> Arc<ReadNode> {
+    fn push(&self, cursor: u64) -> Arc<ReadNode> {
         // Reuse a free slot: one CAS atomically claims it and sets the start
         // position.
         let mut node = self.first();
@@ -406,7 +414,7 @@ impl Readers {
         }
     }
 
-    pub fn reader_count(&self) -> usize {
+    fn reader_count(&self) -> usize {
         let mut count = 0;
         let mut cursor = self.first();
         while let Some(node) = cursor {
@@ -419,44 +427,43 @@ impl Readers {
     }
 }
 
-pub struct ReadNode {
+struct ReadNode {
     cursor: AtomicU64,
     next: ArcAtomic<ReadNode>,
 }
 
 impl ReadNode {
-    pub fn next(&self) -> Option<Arc<ReadNode>> {
+    fn next(&self) -> Option<Arc<ReadNode>> {
         self.next.load_ref(Ordering::Acquire)
     }
 }
 
-pub struct ArcAtomic<T> {
+/// Internal atomic `Arc` slot.
+///
+/// Callers must ensure that no concurrent `store`/`swap`/`take` can drop the
+/// last strong reference to the stored pointee while another thread is inside
+/// `load_ref` or `clone`. (`Readers` guarantees this by never unlinking nodes;
+/// `AtomicStack` guards swaps with an `RwLock`.)
+pub(crate) struct ArcAtomic<T> {
     pub(crate) ptr: AtomicPtr<T>,
 }
 
 impl<T> ArcAtomic<T> {
-    pub fn new(val: T) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(val: T) -> Self {
         let arc = Arc::new(val);
         let ptr = Arc::into_raw(arc);
         let ptr = AtomicPtr::new(ptr as *mut _);
         Self { ptr }
     }
 
-    pub fn null() -> Self {
+    pub(crate) fn null() -> Self {
         Self {
             ptr: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
-    pub fn load(self, ordering: Ordering) -> Option<Arc<T>> {
-        let ptr = self.ptr.load(ordering);
-        if ptr.is_null() {
-            return None;
-        }
-        Some(unsafe { Arc::from_raw(ptr) })
-    }
-
-    pub fn load_ref(&self, ordering: Ordering) -> Option<Arc<T>> {
+    pub(crate) fn load_ref(&self, ordering: Ordering) -> Option<Arc<T>> {
         let ptr = self.ptr.load(ordering);
         if ptr.is_null() {
             return None;
@@ -467,7 +474,8 @@ impl<T> ArcAtomic<T> {
         })
     }
 
-    pub fn store(&self, arc: Arc<T>, ordering: Ordering) {
+    #[cfg(test)]
+    pub(crate) fn store(&self, arc: Arc<T>, ordering: Ordering) {
         let ptr = Arc::into_raw(arc);
         let old = self.ptr.swap(ptr as *mut _, ordering);
         if old.is_null() {
@@ -478,7 +486,8 @@ impl<T> ArcAtomic<T> {
         }
     }
 
-    pub fn swap(&self, arc: Arc<T>, ordering: Ordering) -> Option<Arc<T>> {
+    #[cfg(test)]
+    pub(crate) fn swap(&self, arc: Arc<T>, ordering: Ordering) -> Option<Arc<T>> {
         let ptr = Arc::into_raw(arc);
         let old = self.ptr.swap(ptr as *mut _, ordering);
         if old.is_null() {
@@ -534,9 +543,11 @@ impl<T> Clone for ArcAtomic<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DisruptorError {
+    #[error("disruptor ring buffer is full")]
     WouldBlock,
+    #[error("grant size exceeds disruptor capacity")]
     InsufficientCapacity,
 }
 
@@ -956,5 +967,44 @@ mod tests {
         assert_eq!(disruptor.reader_count(), 1);
         drop(r);
         assert_eq!(disruptor.reader_count(), 0);
+    }
+
+    #[test]
+    fn empty_ring_wraps_for_large_grant() {
+        let disruptor = Disruptor::new(100);
+        let mut reader = disruptor.reader();
+
+        // Advance past the midpoint and drain so the ring is empty at phys = 60.
+        let mut write = disruptor.try_grant(60).unwrap();
+        write.fill(1);
+        drop(write);
+        assert_eq!(reader.try_next().unwrap().len(), 60);
+
+        // A grant larger than half the ring must wrap to 0 rather than
+        // deadlocking with WouldBlock while the ring is empty.
+        let mut write = disruptor.try_grant(70).unwrap();
+        write.fill(2);
+        drop(write);
+        // While the reader has not yet drained the wrapped grant, a subsequent
+        // grant must still observe backpressure.
+        assert_eq!(disruptor.try_grant(40).err(), Some(DisruptorError::WouldBlock));
+        let got = reader.try_next().unwrap();
+        assert_eq!(got.len(), 70);
+        assert!(got.iter().all(|&b| b == 2));
+        drop(got);
+
+        // A full-capacity grant after another wrap also succeeds when drained.
+        let mut write = disruptor.try_grant(100).unwrap();
+        write.fill(3);
+        drop(write);
+        let got = reader.try_next().unwrap();
+        assert_eq!(got.len(), 100);
+        assert!(got.iter().all(|&b| b == 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "non-zero")]
+    fn zero_capacity_panics() {
+        let _ = Disruptor::new(0);
     }
 }

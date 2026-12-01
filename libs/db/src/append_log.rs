@@ -8,8 +8,10 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsRawHandle;
 use std::{
     fs::OpenOptions,
-    io::{Seek, SeekFrom, Write as _},
+    io::{self, Seek, SeekFrom, Write as _},
     marker::PhantomData,
+    mem::offset_of,
+    ops::Deref,
     path::Path,
     slice::{self, SliceIndex},
     sync::{
@@ -24,7 +26,6 @@ use std::{
 /// the sparse attribute, so this must run before the file is extended.
 #[cfg(windows)]
 fn set_sparse(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
@@ -54,16 +55,13 @@ fn set_sparse(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// [`AppendLog`] is a memory-mapped append-only time-series data file.
-/// It works by mapping a large amount of memory ~8g to a sparse file. The file contains a
-/// a `Header`, a series of committed data, and finally the uncommitted `head` data.
+/// Read-only view of a memory-mapped append-only data file.
 ///
-/// ```ignore
-/// | Header | Committed Data | Head |
-/// ```
-///
-/// When a `AppendLog` is created or opened you get access to both a [`TimeSeries`] and an associated [`TimeSeriesWriter`]. [`TimeSeries`] is a read only view into the time series,
-/// giving you access to only the committed data. [`AppendLogWriter`] provides write access to the `head` of the [`TimeSeries`] with [`TimeSeriesWriter::write_head`].
+/// The file begins with a fixed-size header containing `committed_len` and a
+/// user-defined `E`, followed by committed payload bytes. Writes are performed
+/// exclusively through [`AppendLogWriter`], which advances `committed_len`
+/// with release ordering after copying new bytes; readers observe only the
+/// committed prefix.
 pub struct AppendLog<E> {
     map: Arc<memmap2::MmapRaw>,
     header_extra: PhantomData<E>,
@@ -78,20 +76,180 @@ impl<E> Clone for AppendLog<E> {
     }
 }
 
+/// Exclusive writer handle for an [`AppendLog`].
+///
+/// Not `Clone`: requiring `&mut self` on [`AppendLogWriter::write`] ensures
+/// at compile time that at most one thread appends to a given mapping at a
+/// time, while any number of [`AppendLog`] clones read the committed prefix
+/// concurrently.
+pub struct AppendLogWriter<E> {
+    log: AppendLog<E>,
+}
+
+impl<E> std::fmt::Debug for AppendLog<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendLog")
+            .field("capacity", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E> std::fmt::Debug for AppendLogWriter<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendLogWriter")
+            .field("capacity", &self.log.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E> Deref for AppendLogWriter<E> {
+    type Target = AppendLog<E>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.log
+    }
+}
+
 #[repr(C)]
 struct Header<E> {
     pub committed_len: AtomicU64,
-    pub head_len: AtomicU64,
+    pub _reserved: AtomicU64,
     pub extra: E,
 }
 
+fn map_file(file: &std::fs::File) -> io::Result<Arc<MmapRaw>> {
+    #[cfg(unix)]
+    let map = MmapRaw::map_raw(file.as_raw_fd())?;
+    #[cfg(target_os = "windows")]
+    let map = MmapRaw::map_raw(file.as_raw_handle())?;
+    Ok(Arc::new(map))
+}
+
 impl<E: IntoBytes + Immutable> AppendLog<E> {
+    /// Opens an existing append log for reading and validates its header bounds.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let file = OpenOptions::new().write(true).read(true).open(path)?;
+        let map = map_file(&file)?;
+        let header_size = size_of::<Header<E>>();
+        if map.len() < header_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "append log file is smaller than its header",
+            )
+            .into());
+        }
+        let log = Self {
+            map,
+            header_extra: PhantomData,
+        };
+        let committed = log.committed_len().load(Ordering::Acquire);
+        if committed < header_size as u64 || committed > log.map.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "append log committed_len ({committed}) out of bounds ({header_size}..={})",
+                    log.map.len()
+                ),
+            )
+            .into());
+        }
+        Ok(log)
+    }
+
+    /// Returns a slice of data offset into the committed data region of the [`AppendLog`].
+    pub fn get(&self, range: impl SliceIndex<[u8], Output = [u8]>) -> Option<&'_ [u8]> {
+        self.data().get(range)
+    }
+
+    fn header(&self) -> &Header<E> {
+        let ptr = self.map.as_ptr();
+        // SAFETY: `open` and `with_size` guarantee `map.len() >= size_of::<Header<E>>()`,
+        // and mmap base addresses are page-aligned.
+        unsafe { &*(ptr as *const Header<E>) }
+    }
+
+    /// Returns a reference to the [`AppendLog`]'s `committed_len`.
+    ///
+    /// Includes the header size, so an empty log has `committed_len == size_of::<Header<E>>()`.
+    fn committed_len(&self) -> &AtomicU64 {
+        &self.header().committed_len
+    }
+
+    /// Returns the extra metadata stored in the header.
+    pub fn extra(&self) -> &E {
+        &self.header().extra
+    }
+
+    /// Returns the current committed payload length, excluding the header.
+    pub fn len(&self) -> u64 {
+        self.committed_len()
+            .load(Ordering::Acquire)
+            .saturating_sub(size_of::<Header<E>>() as u64)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the committed payload bytes.
+    pub fn data(&self) -> &[u8] {
+        let header_size = size_of::<Header<E>>();
+        let end = (self.committed_len().load(Ordering::Acquire) as usize)
+            .clamp(header_size, self.map.len());
+        // SAFETY: Never form a slice over mutable headers or the uncommitted
+        // tail. `end` is clamped to `header_size..=map.len()`, and the single
+        // writer only ever appends beyond `committed_len`.
+        unsafe { slice::from_raw_parts(self.map.as_ptr().add(header_size), end - header_size) }
+    }
+
+    pub(crate) fn raw_mmap(&self) -> &Arc<MmapRaw> {
+        &self.map
+    }
+
+    /// Freeze a prefix bounded by its record index, whose commit follows data.
+    pub(crate) fn freeze_prefix(&self, len: usize) -> Result<FrozenLog, Error> {
+        let offset = size_of::<Header<E>>();
+        if len as u64 > self.len() {
+            return Err(Error::MapOverflow);
+        }
+        let extra_offset = offset_of!(Header<E>, extra);
+        let mut header = vec![0; offset];
+        header[..8].copy_from_slice(&((offset + len) as u64).to_le_bytes());
+        header[extra_offset..extra_offset + size_of::<E>()]
+            .copy_from_slice(self.extra().as_bytes());
+        Ok(FrozenLog {
+            map: self.map.clone(),
+            offset,
+            len,
+            header,
+        })
+    }
+
+    /// Returns the maximum payload capacity in bytes.
+    pub fn capacity(&self) -> usize {
+        self.map.len() - size_of::<Header<E>>()
+    }
+
+    /// Synchronously flushes the mapping to disk.
+    pub fn flush(&self) -> Result<(), Error> {
+        self.map.flush()?;
+        Ok(())
+    }
+}
+
+impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
+    /// Creates a new sparse append log with the default 8 GiB mapping size.
     pub fn create(path: impl AsRef<Path>, extra: E) -> Result<Self, Error> {
-        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8; // 8gb
+        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8; // 8 GiB
         Self::with_size(FILE_SIZE, path, extra)
     }
 
+    /// Creates a new append log mapped to at least `size` bytes.
     pub fn with_size(size: u64, path: impl AsRef<Path>, extra: E) -> Result<Self, Error> {
+        let header_size = size_of::<Header<E>>() as u64;
+        if size < header_size {
+            return Err(Error::MapOverflow);
+        }
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -105,135 +263,61 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
         }
         file.seek(SeekFrom::Start(size))?;
         file.write_all(&[0])?;
-        #[cfg(unix)]
-        let map = Arc::new(memmap2::MmapRaw::map_raw(file.as_raw_fd())?);
-        #[cfg(target_os = "windows")]
-        let map = Arc::new(memmap2::MmapRaw::map_raw(file.as_raw_handle())?);
-        let map = Self {
+        let map = map_file(&file)?;
+        let log = AppendLog {
             map,
             header_extra: PhantomData,
         };
+        let extra_offset = offset_of!(Header<E>, extra);
+        // SAFETY: `size >= size_of::<Header<E>>()`, so `extra` lies within the
+        // mapping and no readers exist yet.
         unsafe {
-            let map = map.map.as_mut_ptr().add(size_of::<AtomicU64>() * 2);
-            let extra_buf = std::slice::from_raw_parts_mut(map, size_of::<E>());
+            let dst = log.map.as_mut_ptr().add(extra_offset);
+            let extra_buf = slice::from_raw_parts_mut(dst, size_of::<E>());
             extra_buf.copy_from_slice(extra.as_bytes());
         }
-        map.committed_len()
-            .store(size_of::<Header<E>>() as u64, Ordering::SeqCst);
-        map.head_len().store(0, Ordering::SeqCst);
-        Ok(map)
+        log.committed_len().store(header_size, Ordering::SeqCst);
+        log.header()._reserved.store(0, Ordering::SeqCst);
+        Ok(Self { log })
     }
 
+    /// Opens an existing append log for appending.
+    ///
+    /// Callers must ensure no other [`AppendLogWriter`] concurrently writes to
+    /// the same underlying file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = OpenOptions::new().write(true).read(true).open(path)?;
-        #[cfg(unix)]
-        let map = Arc::new(memmap2::MmapRaw::map_raw(file.as_raw_fd())?);
-        #[cfg(target_os = "windows")]
-        let map = Arc::new(memmap2::MmapRaw::map_raw(file.as_raw_handle())?);
-        let map = Self {
-            map,
-            header_extra: PhantomData,
-        };
-        Ok(map)
-    }
-
-    /// Returns a slice of data offset into the committed data region of the [`AppendLog`]
-    pub fn get(&self, range: impl SliceIndex<[u8], Output = [u8]>) -> Option<&'_ [u8]> {
-        self.data().get(range)
-    }
-
-    fn header(&self) -> &Header<E> {
-        let ptr = self.map.as_mut_ptr();
-        unsafe { &*(ptr as *const Header<E>) }
-    }
-
-    /// Returns a reference to the [`AppendLog`]'s committed_len
-    ///
-    /// Since this is an `AtomicU64` we can use `committed_len` to push the committed length forward
-    ///
-    /// NOTE: `committed_len` represents the region including the header. So even when zero data is in the time-series
-    /// `committed_len` will be `HEADER_SIZE`
-    fn committed_len(&self) -> &AtomicU64 {
-        &self.header().committed_len
-    }
-
-    /// Returns a reference to the [`AppendLog`]'s head length. This is the length of the current "head" of the writer -- aka the data waiting to be committed.
-    fn head_len(&self) -> &AtomicU64 {
-        &self.header().head_len
-    }
-
-    /// The extra data stored in the header
-    pub fn extra(&self) -> &E {
-        &self.header().extra
-    }
-
-    /// The current committed length, excluding the `HEADER_SIZE`
-    pub fn len(&self) -> u64 {
-        self.committed_len().load(Ordering::Acquire) - size_of::<Header<E>>() as u64
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn data(&self) -> &[u8] {
-        let end = self.committed_len().load(Ordering::Acquire) as usize;
-        // Never form a slice over mutable headers or the uncommitted tail.
-        unsafe {
-            slice::from_raw_parts(
-                self.map.as_mut_ptr().add(size_of::<Header<E>>()),
-                end - size_of::<Header<E>>(),
-            )
-        }
-    }
-
-    pub(crate) fn raw_mmap(&self) -> &Arc<MmapRaw> {
-        &self.map
-    }
-
-    pub fn write(&self, buf: &[u8]) -> Result<usize, Error> {
-        let end = self.committed_len().load(Ordering::Acquire) as usize;
-        let head_end = end.checked_add(buf.len()).ok_or(Error::MapOverflow)?;
-        if head_end > self.map.len() {
-            return Err(Error::MapOverflow);
-        }
-        // Only the append range is mutable. Readers, including snapshots, may
-        // hold immutable slices into earlier committed bytes at the same time.
-        unsafe { slice::from_raw_parts_mut(self.map.as_mut_ptr().add(end), buf.len()) }
-            .copy_from_slice(buf);
-
-        self.committed_len()
-            .store(head_end as u64, Ordering::Release);
-        Ok(end - size_of::<Header<E>>())
-    }
-
-    /// Freeze a prefix bounded by its record index, whose commit follows data.
-    pub(crate) fn freeze_prefix(&self, len: usize) -> Result<FrozenLog, Error> {
-        let offset = size_of::<Header<E>>();
-        if len as u64 > self.len() {
-            return Err(Error::MapOverflow);
-        }
-        let mut header = vec![0; offset];
-        header[..8].copy_from_slice(&((offset + len) as u64).to_le_bytes());
-        header[16..16 + size_of::<E>()].copy_from_slice(self.extra().as_bytes());
-        Ok(FrozenLog {
-            map: self.map.clone(),
-            offset,
-            len,
-            header,
+        Ok(Self {
+            log: AppendLog::open(path)?,
         })
     }
 
-    pub fn capacity(&self) -> usize {
-        self.map.len() - size_of::<Header<E>>()
+    /// Returns a cloned read-only [`AppendLog`] view sharing the same mapping.
+    pub fn log(&self) -> AppendLog<E> {
+        self.log.clone()
     }
 
-    /// Synchronously flush the mapping to disk. Durability is otherwise
-    /// left to OS writeback; call this before recording a durability
-    /// claim about the contents (e.g. a seal record).
-    pub fn flush(&self) -> Result<(), Error> {
-        self.map.flush()?;
-        Ok(())
+    /// Consumes the writer and returns a read-only [`AppendLog`] view.
+    pub fn into_log(self) -> AppendLog<E> {
+        self.log
+    }
+
+    /// Appends `buf` to the log and returns the starting payload offset.
+    pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        let end = self.log.committed_len().load(Ordering::Acquire) as usize;
+        let head_end = end.checked_add(buf.len()).ok_or(Error::MapOverflow)?;
+        if head_end > self.log.map.len() {
+            return Err(Error::MapOverflow);
+        }
+        // SAFETY: `&mut self` guarantees exclusive write access to the
+        // uncommitted tail `[end..head_end)`. Concurrent readers only slice
+        // bytes below `committed_len`.
+        unsafe { slice::from_raw_parts_mut(self.log.map.as_mut_ptr().add(end), buf.len()) }
+            .copy_from_slice(buf);
+
+        self.log
+            .committed_len()
+            .store(head_end as u64, Ordering::Release);
+        Ok(end - size_of::<Header<E>>())
     }
 }
 
@@ -245,11 +329,40 @@ pub(crate) struct FrozenLog {
     len: usize,
     header: Vec<u8>,
 }
+
 impl FrozenLog {
     pub(crate) fn parts(&self) -> [&[u8]; 2] {
-        // Normal storage writers only append beyond the captured boundary;
-        // staging truncation never operates on a published node.
+        // SAFETY: Normal storage writers only append beyond the captured
+        // boundary; staging truncation never operates on a published node.
         let data = unsafe { slice::from_raw_parts(self.map.as_ptr().add(self.offset), self.len) };
         [&self.header, data]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rejects_truncated_and_corrupt_logs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Smaller than header.
+        let tiny = dir.path().join("tiny");
+        std::fs::write(&tiny, [0u8; 8]).unwrap();
+        assert!(AppendLog::<u64>::open(&tiny).is_err());
+
+        // Committed length smaller than header size.
+        let underflow = dir.path().join("underflow");
+        let mut buf = vec![0u8; 64];
+        buf[..8].copy_from_slice(&4u64.to_le_bytes());
+        std::fs::write(&underflow, &buf).unwrap();
+        assert!(AppendLog::<u64>::open(&underflow).is_err());
+
+        // Committed length past EOF.
+        let overflow = dir.path().join("overflow");
+        buf[..8].copy_from_slice(&9999u64.to_le_bytes());
+        std::fs::write(&overflow, &buf).unwrap();
+        assert!(AppendLog::<u64>::open(&overflow).is_err());
     }
 }

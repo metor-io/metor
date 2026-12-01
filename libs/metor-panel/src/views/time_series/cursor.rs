@@ -138,7 +138,7 @@ pub fn nearest_sample_timestamp(
     target: Timestamp,
 ) -> Option<Timestamp> {
     let mut best: Option<(i64, Timestamp)> = None;
-    for node in component.time_series.list.iter() {
+    for node in component.time_series.list().iter() {
         let timestamps = node.timestamps();
         let Some((idx, d)) = nearest_in_node(timestamps, target) else {
             continue;

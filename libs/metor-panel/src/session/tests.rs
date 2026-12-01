@@ -47,7 +47,7 @@ pub(super) fn assert_bundle(path: &Path) {
                 assert_eq!(
                     component
                         .time_series
-                        .list
+                        .list()
                         .iter()
                         .map(|n| n.timestamps().len())
                         .sum::<usize>(),

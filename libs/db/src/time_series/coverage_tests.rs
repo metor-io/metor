@@ -14,11 +14,12 @@ use crate::{
 };
 
 pub(super) fn peer_node(dir: &Path, stamps: &[i64]) -> TimeSeriesNode {
-    let src =
+    let (src, mut writer) =
         TimeSeriesNode::create(dir.join(stamps[0].to_string()), Timestamp(stamps[0]), 8).unwrap();
     for ts in stamps {
-        src.data.write(&(*ts as u64).to_le_bytes()).unwrap();
-        src.index.write(&Timestamp(*ts).to_le_bytes()).unwrap();
+        writer
+            .push(Timestamp(*ts), &(*ts as u64).to_le_bytes())
+            .unwrap();
     }
     src
 }
@@ -537,7 +538,7 @@ fn a_whole_node_supersedes_its_fragments() {
         SpanState::Resident
     );
     assert_eq!(stamps(&series, 0, 141), every_10(140));
-    assert_eq!(series.list.iter().count(), 1);
+    assert_eq!(series.list().iter().count(), 1);
     assert_eq!(fragment_dirs(&cdir), 0);
 }
 
@@ -676,7 +677,7 @@ fn fragments_stay_below_an_unsealed_head() {
     writer
         .push_buf(Timestamp(105), &105u64.to_le_bytes())
         .unwrap();
-    assert_eq!(series.list.iter().count(), 2);
+    assert_eq!(series.list().iter().count(), 2);
 }
 
 /// In an archive without a writer, a fragment can become the newest node;

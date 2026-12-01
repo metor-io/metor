@@ -1,11 +1,9 @@
-//! Background eviction of cold sealed spans.
+//! Background offload and eviction of cold sealed spans.
 //!
-//! One task per DB walks every component's manifest and frees local bytes
-//! under two policies: an age limit (data older than `max_age` moves out)
-//! and a size budget (when resident bytes exceed `max_db_bytes`, the
-//! oldest evictable spans go first). Eviction is always offload-then-purge
-//! — a span leaves disk only once a store holds a durable, acked copy —
-//! and data with no store copy and no configured store is never touched.
+//! Periodically walks every component's manifest and enforces an optional age
+//! limit (`max_age`) and resident byte budget (`max_db_bytes`). Spans are
+//! purged only after a configured [`NodeStore`] holds a durable, verified copy
+//! (or when the span is already acknowledged).
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -19,14 +17,18 @@ use crate::{
     store::NodeStore,
 };
 
+/// Configuration for the background tiering loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TieringConfig {
-    /// Purge oldest evictable spans once resident sealed bytes exceed this.
+    /// Maximum resident sealed bytes across the database before evicting the
+    /// oldest eligible spans.
     pub max_db_bytes: Option<u64>,
-    /// Evict spans whose newest sample is older than this.
+    /// Maximum age of a span's newest sample before it becomes eligible for
+    /// eviction.
     pub max_age: Option<Duration>,
-    /// Never purge a span newer than this, whatever the policies say —
-    /// views are almost certainly still reading the recent past.
+    /// Minimum age a span must reach before any policy may evict it.
     pub min_resident: Duration,
+    /// Delay between tiering passes.
     pub check_interval: Duration,
 }
 
@@ -117,6 +119,9 @@ pub async fn tier_once(
     now: Timestamp,
     scratch: &mut TieringScratch,
 ) -> Result<(), Error> {
+    if !crate::evict::SUPPORTED {
+        return Ok(());
+    }
     if config.max_age.is_none() && config.max_db_bytes.is_none() {
         return Ok(());
     }
@@ -132,17 +137,9 @@ pub async fn tier_once(
                 .map(|(id, component)| (*id, component.clone())),
         );
     });
-    let min_resident_cutoff =
-        Timestamp(now.0.saturating_sub(config.min_resident.as_micros() as i64));
-    // The LoD frontier per source: raw spans newer than this still feed an
-    // un-folded bucket, so they are not cold whatever their age. Sources
-    // with no levels are absent and keep the age/budget-only behavior.
-    scratch.frontiers.clear();
-    for (id, _) in &scratch.components {
-        if let Some(f) = lod::summarized_frontier(db, *id) {
-            scratch.frontiers.insert(*id, f);
-        }
-    }
+    let min_resident_us = i64::try_from(config.min_resident.as_micros()).unwrap_or(i64::MAX);
+    let min_resident_cutoff = Timestamp(now.0.saturating_sub(min_resident_us));
+    lod::summarized_frontiers(db, &mut scratch.frontiers);
     scratch.victims.clear();
     let mut resident_bytes = collect_victims(
         &scratch.components,
@@ -152,7 +149,8 @@ pub async fn tier_once(
     );
 
     if let Some(max_age) = config.max_age {
-        let cutoff = Timestamp(now.0.saturating_sub(max_age.as_micros() as i64));
+        let max_age_us = i64::try_from(max_age.as_micros()).unwrap_or(i64::MAX);
+        let cutoff = Timestamp(now.0.saturating_sub(max_age_us));
         scratch.victims.sort_unstable_by_key(|v| v.end_ts.0);
         for victim in scratch.victims.iter_mut() {
             if victim.end_ts.0 < cutoff.0 && try_evict(db, victim, store).await {
@@ -212,8 +210,10 @@ fn collect_victims(
             }
             // LoD hasn't folded this span into every level yet; folding
             // reads the raw bytes, so purging now would lose buckets that
-            // can never be recomputed. Not cold until summarized.
-            if frontier.is_some_and(|f| f < span.cover_end.0) {
+            // can never be recomputed. `frontier` is exclusive while
+            // `cover_end` is inclusive, so `f <= cover_end` means the final
+            // sample has not yet been folded.
+            if frontier.is_some_and(|f| f <= span.cover_end.0) {
                 continue;
             }
             victims.push(Victim {
@@ -313,15 +313,12 @@ mod tests {
     fn build_db(dir: &Path, starts: &[i64]) -> Arc<DB> {
         let comp_dir = dir.join(COMPONENT.to_string());
         for start in starts {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(comp_dir.join(start.to_string()), Timestamp(*start), 8)
                     .unwrap();
             for i in 0..4 {
-                node.data
-                    .write(&((start + i) as u64).to_le_bytes())
-                    .unwrap();
-                node.index
-                    .write(&Timestamp(start + i).to_le_bytes())
+                writer
+                    .push(Timestamp(start + i), &((start + i) as u64).to_le_bytes())
                     .unwrap();
             }
         }

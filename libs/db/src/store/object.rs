@@ -22,9 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::seal::{SEAL_FILE, SealRecord};
 
-use super::{
-    BoxFuture, CHUNK_BYTES, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, StoreError,
-};
+use super::{BoxFuture, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, StoreError};
 
 /// A node's seal plus its two payloads, fetched whole.
 type FetchedNode = (SealRecord, Vec<u8>, Vec<u8>);
