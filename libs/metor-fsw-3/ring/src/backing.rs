@@ -116,4 +116,5 @@ impl Backing {
 // SAFETY: callers uphold storage lifetimes; the ring synchronizes all shared access.
 // Backing owners may be dropped on any thread.
 unsafe impl Send for Backing {}
+// SAFETY: callers uphold storage lifetimes; the ring synchronizes all shared access.
 unsafe impl Sync for Backing {}

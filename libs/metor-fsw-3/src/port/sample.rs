@@ -10,11 +10,19 @@ use crate::log::Log;
 ///
 /// The value is refreshed once per cycle, before the system runs. It keeps the
 /// last record until a newer one arrives.
+#[derive(Debug)]
 pub struct Sample<T: Frame + Copy> {
     value: Cell<Option<T>>,
 }
 
 impl<T: Frame + Copy> Sample<T> {
+    /// Creates a sample initialized with `value`.
+    pub fn new(value: Option<T>) -> Self {
+        Self {
+            value: Cell::new(value),
+        }
+    }
+
     /// Returns the newest record as of this cycle.
     ///
     /// Returns `None` until the first record arrives.
@@ -35,6 +43,7 @@ impl<T: Frame + Copy> Sample<T> {
 }
 
 /// A bound [`Sample`] and the input that fills it.
+#[derive(Debug)]
 pub struct SampledInput<T: Frame + Copy, W: InputWake> {
     pub(crate) input: Input<T, W>,
     pub(crate) sample: Sample<T>,

@@ -56,6 +56,15 @@ pub struct Human<W> {
     source_width: usize,
 }
 
+impl<W> core::fmt::Debug for Human<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Human")
+            .field("caps", &self.caps)
+            .field("source_width", &self.source_width)
+            .finish()
+    }
+}
+
 impl<W: Write> Human<W> {
     pub fn new(out: W, caps: Caps) -> Self {
         Self {

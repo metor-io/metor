@@ -61,6 +61,7 @@ impl Class {
 }
 
 /// The table an [`OpId`] indexes.
+#[derive(Debug)]
 pub enum DispatchTable {}
 
 /// An op's index in the dispatch's op table, and its system's generation.

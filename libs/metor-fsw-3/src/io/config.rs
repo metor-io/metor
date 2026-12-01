@@ -142,9 +142,15 @@ impl TryFrom<String> for Cidr {
     }
 }
 
+impl core::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 impl From<Cidr> for String {
     fn from(cidr: Cidr) -> Self {
-        format!("{}/{}", cidr.addr, cidr.prefix)
+        cidr.to_string()
     }
 }
 
@@ -174,10 +180,17 @@ impl TryFrom<String> for CanIface {
 
     fn try_from(name: String) -> Result<Self, BadCanIface> {
         let fits = (1..=Self::MAX_LEN).contains(&name.len());
-        match fits && !name.contains('\0') {
-            true => Ok(Self(name)),
-            false => Err(BadCanIface(name)),
+        if fits && !name.contains('\0') {
+            Ok(Self(name))
+        } else {
+            Err(BadCanIface(name))
         }
+    }
+}
+
+impl core::fmt::Display for CanIface {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

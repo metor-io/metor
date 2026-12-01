@@ -43,6 +43,7 @@ fn reader<T: Record>(ring: &RingBuffer) -> Input<T> {
 }
 
 /// The test's end of a [`cap`].
+#[derive(Debug)]
 pub struct TestIo {
     io: Io,
     port: TestPort,
@@ -120,6 +121,7 @@ impl TestIo {
 }
 
 /// An operation the test has not answered yet.
+#[derive(Debug)]
 struct Held {
     token: Token,
     handle: RawHandle,
@@ -141,6 +143,16 @@ pub struct TestPort {
     cursor: usize,
     /// Handles allocated by `Request::open`.
     opened: u16,
+}
+
+impl core::fmt::Debug for TestPort {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TestPort")
+            .field("held", &self.held.len())
+            .field("timers", &self.timers.len())
+            .field("now", &self.now)
+            .finish()
+    }
 }
 
 impl TestPort {
@@ -214,6 +226,7 @@ fn cancel(held: &mut Vec<Held>, timers: &mut Vec<(Token, Timestamp)>, token: Tok
 }
 
 /// One pass over a [`TestPort`]'s ops.
+#[derive(Debug)]
 pub struct Requests<'a> {
     port: &'a mut TestPort,
 }
@@ -235,6 +248,7 @@ impl Requests<'_> {
 }
 
 /// An op to answer. Dropped unanswered, it waits for the next pass.
+#[derive(Debug)]
 pub struct Request<'a> {
     port: &'a mut TestPort,
     at: usize,
@@ -301,7 +315,7 @@ impl Drop for Request<'_> {
 }
 
 /// A serial device that replies from a script and records every write.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ScriptedUart {
     script: VecDeque<Vec<u8>>,
     written: Vec<Vec<u8>>,

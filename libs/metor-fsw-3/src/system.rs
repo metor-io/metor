@@ -105,12 +105,14 @@ impl SystemDef {
 /// A resolved input port, ready to bind.
 ///
 /// It holds one view per producer.
+#[derive(Debug)]
 pub struct InputBinding<W: WakeSink = NoWake> {
     pub def: PortDef,
     pub views: Vec<View<W>>,
 }
 
 /// A resolved output port, ready to bind.
+#[derive(Debug)]
 pub struct OutputBinding<W: WakeSource = NoWake> {
     pub def: PortDef,
     pub writer: Writer<W>,
@@ -187,6 +189,14 @@ impl<B> Ports<B> for () {
 pub struct BindCx {
     pub(crate) instance: Instance,
     pub(crate) io: Option<Io>,
+}
+
+impl core::fmt::Debug for BindCx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BindCx")
+            .field("has_io", &self.io.is_some())
+            .finish()
+    }
 }
 
 #[cfg(test)]

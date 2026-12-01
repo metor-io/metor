@@ -27,6 +27,14 @@ pub struct Publish {
     mem: Option<(ConnsMem, Buf)>,
 }
 
+impl core::fmt::Debug for Publish {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Publish")
+            .field("params", &self.params)
+            .finish()
+    }
+}
+
 impl Publish {
     /// Allocates the connections' buffers and the batch's.
     pub fn new(params: LinkParams, io: &mut IoInit<'_>) -> Result<Self, MakeError> {

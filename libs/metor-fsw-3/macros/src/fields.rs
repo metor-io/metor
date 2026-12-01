@@ -116,9 +116,10 @@ fn duplicate_segment(fields: &[Field]) -> Option<&Field> {
         .iter()
         .filter(|f| f.is_member())
         .filter_map(|f| f.segment(None).map(|name| (f, name)))
-        .find_map(|(f, name)| match seen.contains(&name) {
-            true => Some(f),
-            false => {
+        .find_map(|(f, name)| {
+            if seen.contains(&name) {
+                Some(f)
+            } else {
                 seen.push(name);
                 None
             }

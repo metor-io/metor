@@ -66,8 +66,10 @@ impl Span {
 pub struct Generational<Tag>(U32, PhantomData<Tag>);
 
 /// The table a [`Token`] indexes.
+#[derive(Debug)]
 pub enum OpTable {}
 /// The table a [`RawHandle`] indexes.
+#[derive(Debug)]
 pub enum HandleTable {}
 
 /// A slot in a system's op table. A completion carries its op's token.

@@ -189,17 +189,19 @@ fn wake(input: &DeriveInput, fsw: &TokenStream2) -> syn::Result<TokenStream2> {
         .iter()
         .filter(|a| a.path().is_ident("system_params"))
     {
-        attr.parse_nested_meta(|meta| match meta.path.is_ident("async") {
-            true => {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("async") {
                 is_async = true;
                 Ok(())
+            } else {
+                Err(meta.error("expected `async`"))
             }
-            false => Err(meta.error("expected `async`")),
         })?;
     }
-    Ok(match is_async {
-        true => quote!(#fsw::ring::Notifier),
-        false => quote!(#fsw::ring::NoWake),
+    Ok(if is_async {
+        quote!(#fsw::ring::Notifier)
+    } else {
+        quote!(#fsw::ring::NoWake)
     })
 }
 
@@ -281,9 +283,10 @@ fn check_field(field: &syn::Field, flatten: bool) -> syn::Result<()> {
 /// `name<'lt>`, or `name` for a struct without a lifetime.
 fn with_lifetime(name: &Ident, has_lifetime: bool, lt: &str) -> TokenStream2 {
     let lt = Lifetime::new(lt, Span::call_site());
-    match has_lifetime {
-        true => quote!(#name<#lt>),
-        false => quote!(#name),
+    if has_lifetime {
+        quote!(#name<#lt>)
+    } else {
+        quote!(#name)
     }
 }
 

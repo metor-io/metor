@@ -44,6 +44,15 @@ pub struct Pending {
     slots: Vec<(SystemIndex, DeploySlot)>,
 }
 
+impl core::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pending")
+            .field("listeners", &self.listen.0.len())
+            .field("slots", &self.slots.len())
+            .finish()
+    }
+}
+
 /// Decodes every slot's params in `envelope` once, and returns them if a
 /// peer reference or a slot candidate that points at a pack is left.
 ///

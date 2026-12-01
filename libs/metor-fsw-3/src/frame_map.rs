@@ -145,6 +145,15 @@ pub struct FrameWriter<'a, T> {
     value: &'a T,
 }
 
+impl<T> core::fmt::Debug for FrameWriter<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FrameWriter")
+            .field("base", &self.base)
+            .field("len", &*self.table.len)
+            .finish()
+    }
+}
+
 impl<T> FrameWriter<'_, T> {
     /// Writes the map `field` selects, reserving room for `cap` entries.
     pub fn map<K: MapKey, V: AsVTable + IntoBytes + Immutable>(
@@ -210,6 +219,16 @@ pub struct MapWriter<'a, K, V> {
     cap: usize,
     count: usize,
     _kv: PhantomData<fn() -> (K, V)>,
+}
+
+impl<K, V> core::fmt::Debug for MapWriter<'_, K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MapWriter")
+            .field("start", &self.start)
+            .field("count", &self.count)
+            .field("cap", &self.cap)
+            .finish()
+    }
 }
 
 impl<K: MapKey, V: IntoBytes + Immutable> MapWriter<'_, K, V> {
@@ -306,6 +325,15 @@ pub struct FrameRef<'a, T> {
     value: &'a T,
 }
 
+impl<T: core::fmt::Debug> core::fmt::Debug for FrameRef<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FrameRef")
+            .field("value", &self.value)
+            .field("table_len", &self.table.len())
+            .finish()
+    }
+}
+
 impl<T> Clone for FrameRef<'_, T> {
     fn clone(&self) -> Self {
         *self
@@ -329,9 +357,9 @@ impl<'a, T> FrameRef<'a, T> {
     pub fn map<K: MapKey, V>(&self, field: impl FnOnce(&T) -> &FrameMap<K, V>) -> MapRef<'a, K, V> {
         let slot = field(self.value).slot();
         let (off, len) = (slot.off as usize, slot.byte_len as usize);
-        let fits = off % FrameMap::<K, V>::ENTRY_ALIGN == 0
-            && (self.table.as_ptr().addr() + off) % FrameMap::<K, V>::ENTRY_ALIGN == 0
-            && len % FrameMap::<K, V>::STRIDE == 0
+        let fits = off.is_multiple_of(FrameMap::<K, V>::ENTRY_ALIGN)
+            && (self.table.as_ptr().addr() + off).is_multiple_of(FrameMap::<K, V>::ENTRY_ALIGN)
+            && len.is_multiple_of(FrameMap::<K, V>::STRIDE)
             && off
                 .checked_add(len)
                 .is_some_and(|end| end <= self.table.len());
@@ -376,6 +404,23 @@ pub struct MapRef<'a, K, V> {
     _kv: PhantomData<fn() -> (K, V)>,
 }
 
+impl<K, V> Clone for MapRef<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for MapRef<'_, K, V> {}
+
+impl<K, V> core::fmt::Debug for MapRef<'_, K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MapRef")
+            .field("start", &self.start)
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
 impl<'a, K: MapKey, V: FromBytes + KnownLayout + Immutable + 'a> MapRef<'a, K, V> {
     /// Returns the number of entries, including any skipped by [`iter`](Self::iter).
     pub fn len(&self) -> usize {
@@ -390,8 +435,9 @@ impl<'a, K: MapKey, V: FromBytes + KnownLayout + Immutable + 'a> MapRef<'a, K, V
     /// Returns an iterator over valid entries in write order.
     ///
     /// Entries whose key or value cannot be decoded are skipped.
-    pub fn iter(&self) -> impl Iterator<Item = (K::Ref<'a>, FrameRef<'a, V>)> + '_ {
-        (0..self.count).filter_map(|i| self.entry(i))
+    pub fn iter(&self) -> impl Iterator<Item = (K::Ref<'a>, FrameRef<'a, V>)> + use<'a, K, V> {
+        let this = *self;
+        (0..this.count).filter_map(move |i| this.entry(i))
     }
 
     pub fn get(&self, key: K::Ref<'_>) -> Option<FrameRef<'a, V>> {

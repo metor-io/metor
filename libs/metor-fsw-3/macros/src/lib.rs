@@ -1,5 +1,13 @@
 //! Derive and attribute macros for metor-fsw-3.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::Span;

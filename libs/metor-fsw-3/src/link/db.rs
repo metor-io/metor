@@ -136,6 +136,15 @@ pub struct Db {
     scratch: Option<ScratchDir>,
 }
 
+impl core::fmt::Debug for Db {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Db")
+            .field("listen", &self.params.listen)
+            .field("path", &self.params.path)
+            .finish()
+    }
+}
+
 impl Db {
     /// Binds the listener and opens the database, creating it if needed.
     ///
@@ -424,10 +433,7 @@ fn ingest(db: &DB, inputs: &mut DynInputs<Notifier>, sinks: &[Sink], status: &mu
                 (Sink::Table(id), Ok(bytes)) => db.ingest_table(*id, bytes).is_ok(),
                 (Sink::Msg(id), Ok(bytes)) => db.push_msg(Timestamp::now(), *id, bytes).is_ok(),
             };
-            match stored {
-                true => status.records += 1,
-                false => status.refused += 1,
-            }
+            if stored { status.records += 1 } else { status.refused += 1 }
         }
     }
 }

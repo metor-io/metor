@@ -159,12 +159,14 @@ impl FieldTable {
 }
 
 /// Error returned when an element path cannot be resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ElementError {
     /// No leaf is a proper prefix, a segment is not a canonical decimal
     /// index, or there are more indices than dimensions.
+    #[error("unknown element path")]
     Unknown,
     /// An index is out of bounds for a dimension of length `len`.
+    #[error("index out of bounds for dimension of length {len}")]
     Index { len: usize },
 }
 

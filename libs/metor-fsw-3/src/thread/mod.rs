@@ -1,4 +1,4 @@
-//! Runs [`AsyncSystem`](crate::async_system::AsyncSystem)s on background
+//! Runs [`AsyncSystem`]s on background
 //! threads.
 //!
 //! Each async system runs on a named thread, shared with any other system

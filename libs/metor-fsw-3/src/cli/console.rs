@@ -108,6 +108,7 @@ impl RunStats {
 }
 
 /// The state of `fsw.console`.
+#[derive(Debug)]
 pub struct Console {
     tx: SyncSender<Message>,
     settings: Settings,
@@ -349,6 +350,7 @@ pub struct Route {
 /// Events inside a system reach the terminal through its `log` port and the
 /// console instead. While a run is on, lines go through the printer, so the
 /// thread that logged never waits on the terminal.
+#[derive(Debug)]
 pub struct ConsoleLayer {
     pub ui: Ui,
     pub route: Arc<Mutex<Route>>,

@@ -34,6 +34,16 @@ pub struct WasmStep {
     end: Option<End>,
 }
 
+impl core::fmt::Debug for WasmStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WasmStep")
+            .field("instance", &self.instance)
+            .field("fuel", &self.fuel)
+            .field("ended", &self.end.as_ref().map(|e| &e.reason))
+            .finish()
+    }
+}
+
 impl WasmStep {
     pub(super) fn new(
         mirrors: Mirrors<NoWake>,

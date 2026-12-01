@@ -113,11 +113,12 @@ mod platform {
 
     pub fn wait(a: &AtomicU32, expected: u32, timeout: Option<Duration>) -> WaitOutcome {
         let addr = a as *const AtomicU32 as *mut c_void;
-        // SAFETY: `addr` points to a live, aligned four-byte atomic for each call.
         let rc = match timeout {
+            // SAFETY: `addr` points to a live, aligned four-byte atomic.
             None => unsafe {
                 os_sync_wait_on_address(addr, expected as u64, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED)
             },
+            // SAFETY: `addr` points to a live, aligned four-byte atomic.
             Some(t) => unsafe {
                 os_sync_wait_on_address_with_timeout(
                     addr,

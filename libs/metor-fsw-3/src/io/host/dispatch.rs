@@ -290,10 +290,7 @@ impl Dispatch {
 
     /// `ops`, if an `OpId` can name each of that many ops.
     pub(crate) fn check_ops(ops: usize) -> Result<usize, BuildError> {
-        match ops <= usize::from(u16::MAX) + 1 {
-            true => Ok(ops),
-            false => Err(BuildError::TooManyIoOps { ops }),
-        }
+        if ops <= usize::from(u16::MAX) + 1 { Ok(ops) } else { Err(BuildError::TooManyIoOps { ops }) }
     }
 
     /// Lowers one op from member `m`'s queue at cycle time `now`, whose
@@ -829,10 +826,7 @@ fn lent(op: &Op, span: Span, arena: &Arena) -> Result<Option<NonNull<[u8]>>, IoE
         return Ok(None);
     }
     let buf = arena.get_slice(span).ok_or(IoError::BadBuf)?;
-    match buf.len() < op.min_buf() {
-        true => Err(IoError::BadBuf),
-        false => Ok(Some(buf)),
-    }
+    if buf.len() < op.min_buf() { Err(IoError::BadBuf) } else { Ok(Some(buf)) }
 }
 
 /// `after` past `now`, saturating.

@@ -59,33 +59,47 @@ pub trait BufOp: IoOp<Output = (Result<Self::Ok, IoError>, Buf)> {
 }
 
 /// Fills a buffer; resolves to the bytes read.
+#[derive(Debug)]
 pub struct ReadOp;
 /// Sends a buffer's bytes; resolves to the bytes written.
+#[derive(Debug)]
 pub struct WriteOp;
 /// Receives one message into a buffer.
+#[derive(Debug)]
 pub struct RecvOp;
 /// Sends one message from a buffer.
+#[derive(Debug)]
 pub struct SendOp;
 /// Opens a file under a directory.
+#[derive(Debug)]
 pub struct OpenOp;
 /// Opens a stream, by dialing or accepting; resolves to it, with the
 /// peer's `RawAddr` in the buffer.
+#[derive(Debug)]
 pub struct StreamOp;
 /// Opens a new connection to a capability's resource.
+#[derive(Debug)]
 pub struct ConnectOp<K>(PhantomData<K>);
 /// Opens a listener.
+#[derive(Debug)]
 pub struct ListenOp;
 /// Closes a handle.
+#[derive(Debug)]
 pub struct CloseOp;
 /// Flushes a file to storage.
+#[derive(Debug)]
 pub struct FsyncOp;
 /// Configures or flushes a serial port.
+#[derive(Debug)]
 pub struct TtyOp;
 /// Reads or sets a GPIO line; resolves to the line's level on read or `0` on set.
+#[derive(Debug)]
 pub struct GpioOp;
 /// Completes once its deadline has passed.
+#[derive(Debug)]
 pub struct TimeoutOp;
 /// Any op, with its raw result.
+#[derive(Debug)]
 pub struct RawOp;
 
 /// Returns `buf` with the completed length. When `fill` is true, marks the

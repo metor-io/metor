@@ -35,6 +35,14 @@
 //! `Notifier` for async readers in the same process. Pass [`NoWake`] when
 //! readers poll. `DESIGN.md` covers the region layout and memory ordering.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wake;
 
@@ -243,7 +251,7 @@ impl WakeSink for NoWake {
 ///
 /// Notifying it wakes every task waiting on any clone of it.
 #[cfg(feature = "notify")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Notifier(Arc<maitake_sync::WaitQueue>);
 
 #[cfg(feature = "notify")]
@@ -289,6 +297,8 @@ struct Inner {
 // SAFETY: `region` points into `backing`, which is `Send` and `Sync`, and
 // `Region` documents why sharing it is sound.
 unsafe impl Send for Inner {}
+// SAFETY: `region` points into `backing`, which is `Send` and `Sync`, and
+// `Region` documents why sharing it is sound.
 unsafe impl Sync for Inner {}
 
 impl Inner {
@@ -533,6 +543,15 @@ impl Drop for ClaimedSlot {
 #[derive(Clone)]
 pub struct RingBuffer {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for RingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingBuffer")
+            .field("capacity", &self.inner.geometry.capacity)
+            .field("max_readers", &self.inner.geometry.max_readers)
+            .finish()
+    }
 }
 
 impl RingBuffer {
@@ -785,6 +804,15 @@ pub struct Writer<WD: WakeSource> {
     committed: u64,
 }
 
+impl<WD: WakeSource> std::fmt::Debug for Writer<WD> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("capacity", &self.inner.geometry.capacity)
+            .field("committed", &self.committed)
+            .finish()
+    }
+}
+
 impl<WD: WakeSource> Writer<WD> {
     /// Publishes one record without blocking.
     ///
@@ -902,6 +930,15 @@ pub struct View<RD: WakeSink> {
     ///
     /// It is applied to the cursor once the drain's slices can no longer be used.
     pending: Option<u64>,
+}
+
+impl<RD: WakeSink> std::fmt::Debug for View<RD> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View")
+            .field("cursor", &self.slot.cursor)
+            .field("pending", &self.pending)
+            .finish()
+    }
 }
 
 impl<RD: WakeSink> View<RD> {
@@ -1075,6 +1112,15 @@ pub struct ReadGrant<'a> {
     slice: &'a [u8],
 }
 
+impl std::fmt::Debug for ReadGrant<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadGrant")
+            .field("len", &self.slice.len())
+            .field("end", &self.end)
+            .finish()
+    }
+}
+
 impl std::ops::Deref for ReadGrant<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -1093,9 +1139,9 @@ impl Drop for ReadGrant<'_> {
 /// from.
 ///
 /// It derefs to the payload bytes not yet [`skip`](Self::skip)ped. The
-/// record stays pinned until the grant is consumed: [`into_view`]
-/// (Self::into_view) consumes the record and returns the view, and dropping
-/// the grant releases the view's reader slot.
+/// record stays pinned until the grant is consumed: [`into_view`](Self::into_view)
+/// consumes the record and returns the view, and dropping the grant releases
+/// the view's reader slot.
 pub struct OwnedGrant<RD: WakeSink> {
     slot: ClaimedSlot,
     /// Data-region offset of the first unskipped payload byte.
@@ -1105,6 +1151,15 @@ pub struct OwnedGrant<RD: WakeSink> {
     /// Absolute end of the record.
     end: u64,
     wake: RD,
+}
+
+impl<RD: WakeSink> std::fmt::Debug for OwnedGrant<RD> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedGrant")
+            .field("len", &self.len)
+            .field("end", &self.end)
+            .finish()
+    }
 }
 
 impl<RD: WakeSink> OwnedGrant<RD> {
@@ -1145,6 +1200,16 @@ pub struct Drain<'a> {
     committed: u64,
     pending: &'a mut Option<u64>,
     done: bool,
+}
+
+impl std::fmt::Debug for Drain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Drain")
+            .field("pos", &self.pos)
+            .field("committed", &self.committed)
+            .field("done", &self.done)
+            .finish()
+    }
 }
 
 impl<'a> Iterator for Drain<'a> {

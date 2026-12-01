@@ -3,19 +3,19 @@
 use core::time::Duration;
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::cal::TcKind;
 
 /// Every input port and output of one mux.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct MuxParams {
     pub inputs: Vec<String>,
     pub outputs: Vec<OutParam>,
 }
 
 /// One output port: when it emits, how it is stamped, and its fields.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OutParam {
     pub port: String,
     pub on: TriggerParam,
@@ -28,7 +28,7 @@ pub struct OutParam {
 }
 
 /// When an output emits.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerParam {
     /// Once per record drained from this input.
@@ -42,7 +42,7 @@ pub enum TriggerParam {
 }
 
 /// Where an output's stamp comes from.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StampParam {
     /// The latest stamp of this input.
@@ -53,7 +53,7 @@ pub enum StampParam {
 
 /// Copies input `input`'s field `src` to the output's field `dst`, through
 /// `cal` when set.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FieldMap {
     pub dst: String,
     pub input: String,
@@ -63,7 +63,7 @@ pub struct FieldMap {
 }
 
 /// A calibration from a scalar `f64` to a scalar `f64`.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CalParam {
     /// Ascending coefficients.

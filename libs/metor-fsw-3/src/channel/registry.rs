@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::port::Output;
 
 /// The config for [`channel_registry`].
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryParams {
     pub channels: Vec<ChannelSpec>,
@@ -23,7 +23,7 @@ pub struct RegistryParams {
 
 /// One channel, the names a `Load` command on it may use, and the
 /// components carrying its state.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSpec {
     pub name: String,
@@ -37,7 +37,7 @@ pub struct ChannelSpec {
 /// The full component name of each component carrying the channel's state:
 /// every field of its [`ChannelStatus`](super::ChannelStatus), and its
 /// [`ChannelMessage`](super::ChannelMessage)'s text as `message`.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelComponents {
     pub state: String,
@@ -72,6 +72,7 @@ fn default_period() -> NonZeroU64 {
 }
 
 /// The state of [`channel_registry`].
+#[derive(Debug)]
 pub struct Registry {
     registry: SequenceRegistry,
     period: NonZeroU64,

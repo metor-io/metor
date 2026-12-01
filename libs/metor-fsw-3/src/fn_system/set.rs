@@ -24,6 +24,12 @@ pub struct InSet<S: FnSignature> {
     pub(crate) ins: <S::Params as Param<S::Wake>>::In,
 }
 
+impl<S: FnSignature> core::fmt::Debug for InSet<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InSet").finish()
+    }
+}
+
 /// The bound outputs of a fn system's parameters, plus its `log` output.
 ///
 /// Failed writes on any of the outputs are counted and reported together on
@@ -32,6 +38,14 @@ pub struct OutSet<S: FnSignature> {
     pub(crate) outs: <S::Params as Param<S::Wake>>::Out,
     pub(crate) log: LogPort,
     pub(crate) dropped: Arc<AtomicU32>,
+}
+
+impl<S: FnSignature> core::fmt::Debug for OutSet<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OutSet")
+            .field("log", &self.log)
+            .finish()
+    }
 }
 
 impl<S: FnSignature> InSet<S> {

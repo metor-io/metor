@@ -44,6 +44,15 @@ pub struct Watch<'a> {
     pub artifact: Box<dyn FnMut(&str) + 'a>,
 }
 
+impl core::fmt::Debug for Watch<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Watch")
+            .field("verbose", &self.verbose)
+            .field("color", &self.color)
+            .finish()
+    }
+}
+
 impl Watch<'_> {
     /// Keeps cargo's stderr and reports no progress.
     pub fn quiet() -> Self {

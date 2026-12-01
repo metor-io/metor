@@ -65,6 +65,7 @@ impl RawSlice {
     /// # Safety
     /// The same as for [`as_slice`](RawSlice::as_slice), with `T` as `u8`.
     pub unsafe fn as_bytes<'a>(&self) -> &'a [u8] {
+        // SAFETY: the caller upholds `as_slice::<u8>`'s safety contract.
         unsafe { self.as_slice() }
     }
 }
@@ -73,7 +74,7 @@ impl RawSlice {
 ///
 /// Both function pointers are `None` when absent and `Some` when present.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RawOwnerOpt {
     pub context: *const c_void,
     pub retain: Option<unsafe extern "C" fn(*const c_void)>,
@@ -118,7 +119,7 @@ impl RawOwnerOpt {
 /// receiver uses it. A ring with no owner lives in the receiver's own memory,
 /// which outlives every handle the receiver attaches to it.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RawRing {
     pub base: *mut u8,
     pub len: usize,

@@ -41,6 +41,21 @@ pub(crate) use turned::TurnedGroup;
 /// a new one.
 pub struct Threads(Groups);
 
+impl core::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Groups::Spawned(map) => f
+                .debug_struct("Threads::Spawned")
+                .field("groups", &map.len())
+                .finish(),
+            Groups::Turned(map) => f
+                .debug_struct("Threads::Turned")
+                .field("groups", &map.len())
+                .finish(),
+        }
+    }
+}
+
 /// The groups of a [`Threads`] registry.
 enum Groups {
     /// Each group runs on its own OS thread.

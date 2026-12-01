@@ -122,12 +122,29 @@ enum State<K> {
     Closing(Handle<K>),
 }
 
+impl<K: Device> core::fmt::Debug for Reconnect<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let state = match &self.state {
+            State::Down => "Down",
+            State::Connecting(_) => "Connecting",
+            State::Up(_) => "Up",
+            State::Closing(_) => "Closing",
+        };
+        f.debug_struct("Reconnect").field("state", &state).finish()
+    }
+}
+
 impl<K: Device> Reconnect<K> {
     /// Connects on the first poll, then backs off by doubling waits.
     pub fn new() -> Self {
+        Self::with_backoff(Backoff::doubling())
+    }
+
+    /// Connects on the first poll, using `backoff` after failures or loss.
+    pub fn with_backoff(backoff: Backoff) -> Self {
         Self {
             state: State::Down,
-            pause: Pause::new(Backoff::doubling()),
+            pause: Pause::new(backoff),
         }
     }
 

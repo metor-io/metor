@@ -17,22 +17,31 @@ pub trait Interface: 'static {
 }
 
 /// A serial port.
+#[derive(Debug)]
 pub struct Uart;
 /// A CAN bus.
+#[derive(Debug)]
 pub struct Can;
 /// A UDP socket.
+#[derive(Debug)]
 pub struct Udp;
 /// A directory files are opened under.
+#[derive(Debug)]
 pub struct Dir;
 /// A file, granted directly or opened under a `Dir`.
+#[derive(Debug)]
 pub struct RegularFile;
 /// Where streams come from: a TCP listener or a TCP dialer.
+#[derive(Debug)]
 pub struct Endpoint;
 /// A GPIO line.
+#[derive(Debug)]
 pub struct GpioLine;
 /// A connected stream, dialed or accepted.
+#[derive(Debug)]
 pub struct Stream;
 /// A TCP listener, from `Cap<Endpoint>::listen`.
+#[derive(Debug)]
 pub struct Listener;
 
 impl Interface for Uart {
@@ -74,6 +83,12 @@ pub struct Handle<K> {
     raw: RawHandle,
     io: Io,
     _k: PhantomData<K>,
+}
+
+impl<K> core::fmt::Debug for Handle<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Handle").field("raw", &self.raw).finish()
+    }
 }
 
 impl<K> Clone for Handle<K> {
@@ -196,6 +211,12 @@ impl Handle<GpioLine> {
 /// The capability a system was granted: a way to reach a resource. Each
 /// `connect` or `listen` opens a new handle to it.
 pub struct Cap<K: Interface>(Handle<K>);
+
+impl<K: Interface> core::fmt::Debug for Cap<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Cap").field(&self.0).finish()
+    }
+}
 
 impl<K: Interface> Clone for Cap<K> {
     fn clone(&self) -> Self {

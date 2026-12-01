@@ -245,6 +245,7 @@ fn write_json<T: serde::Serialize>(
 }
 
 /// Arguments to `metor_fsw_create`, excluding output pointers.
+#[derive(Debug)]
 pub struct CreateArgs {
     pub ty: RawSlice,
     pub params: RawSlice,
@@ -410,10 +411,7 @@ fn make_step(
         let mut threads = Threads::deterministic();
         let step = make(&mut threads)?;
         let groups: Vec<TurnedGroup> = threads.into_turned().collect();
-        match groups.is_empty() {
-            true => Ok(step),
-            false => Ok(Box::new(Turning { groups, step })),
-        }
+        if groups.is_empty() { Ok(step) } else { Ok(Box::new(Turning { groups, step })) }
     })
 }
 

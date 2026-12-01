@@ -175,6 +175,14 @@
 //! `Subscribe` writes the records peers send onto its outputs. Together they
 //! carry a target's telemetry out and its commands back.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 // The derives name this crate by its package name, in doctests as well as here.
 extern crate self as metor_fsw_3;
 

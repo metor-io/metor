@@ -284,8 +284,5 @@ pub(super) fn is_python_identifier(name: &str) -> bool {
 
 /// Refuses a keyword or attribute that Python cannot spell.
 fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
-    match is_python_identifier(name) {
-        true => Ok(()),
-        false => Err(ShapeError::at(path)),
-    }
+    if is_python_identifier(name) { Ok(()) } else { Err(ShapeError::at(path)) }
 }

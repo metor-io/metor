@@ -46,9 +46,25 @@ struct StopInner {
 #[derive(Clone)]
 pub struct Stop(Arc<StopInner>);
 
+impl core::fmt::Debug for Stop {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stop")
+            .field("is_set", &self.is_set())
+            .finish()
+    }
+}
+
 /// Sets a [`Stop`], telling every system that shares it to return.
 #[derive(Clone)]
 pub struct StopHandle(Arc<StopInner>);
+
+impl core::fmt::Debug for StopHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StopHandle")
+            .field("is_set", &self.0.set.load(Ordering::Relaxed))
+            .finish()
+    }
+}
 
 impl Stop {
     /// Creates a linked [`StopHandle`] and [`Stop`].

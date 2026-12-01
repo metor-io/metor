@@ -42,6 +42,7 @@ pub use apply::{Command, Phase, Refusal, State, accepts, apply};
 pub use registry::{ChannelComponents, ChannelSpec, Registry, RegistryParams, channel_registry};
 
 /// A system parameter that reports whether an abort was requested.
+#[derive(Debug)]
 pub struct Abort<W: InputWake = NoWake> {
     input: Input<AbortRequest, W>,
     requested: bool,
@@ -72,7 +73,7 @@ impl<W: InputWake> Abort<W> {
 pub struct ChannelStatus {
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// A [`SequenceChannelState`] code.
+    /// A [`metor_proto_wkt::SequenceChannelState`] code.
     pub state: u32,
     /// The loaded occupant's index in the registry's `available` list, or
     /// `u32::MAX` if nothing is loaded.

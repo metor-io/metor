@@ -32,7 +32,7 @@ pub use pack_ref::{PackKind, PackRef, WASM_TRIPLE, cdylib_name, triple, wasm_nam
 pub enum PackError {
     #[error("loading the pack: {0}")]
     #[diagnostic(code(M0420))]
-    Open(libloading::Error),
+    Open(#[source] libloading::Error),
     #[error("pack does not export `{0}`")]
     #[diagnostic(code(M0421))]
     MissingSymbol(&'static str),
@@ -50,7 +50,7 @@ pub enum PackError {
     DescriptorStatus(u32),
     #[error("reading the module: {0}")]
     #[diagnostic(code(M0426))]
-    Read(std::io::Error),
+    Read(#[source] std::io::Error),
     #[error("the module: {0}")]
     #[diagnostic(code(M0427))]
     Wasm(#[from] WasmError),
@@ -76,6 +76,7 @@ impl PackError {
 pub const SLOT_TYPE: &str = "fsw.dl_slot";
 
 /// An opened pack of either kind.
+#[derive(Debug)]
 pub enum Pack {
     Dl(DlPack),
     Wasm(WasmPack),
@@ -119,7 +120,7 @@ impl Pack {
 }
 
 /// An instance's input and output rings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct InstanceRings<'a> {
     pub inputs: &'a [Vec<&'a RingBuffer>],
     pub outputs: &'a [&'a RingBuffer],

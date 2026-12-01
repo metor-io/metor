@@ -67,6 +67,14 @@ pub struct Views<W: WakeSink> {
     pub(crate) bindings: Bindings<InputBinding<W>>,
 }
 
+impl<W: WakeSink> core::fmt::Debug for Views<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Views")
+            .field("remaining", &self.bindings.items.len())
+            .finish()
+    }
+}
+
 impl<W: WakeSink> Views<W> {
     /// Wraps `inputs`, of which `declared` belong to declared parameters.
     pub(crate) fn new(inputs: Vec<InputBinding<W>>, declared: usize) -> Self {
@@ -86,6 +94,15 @@ pub struct Writers {
     pub(crate) dropped: Arc<AtomicU32>,
     pub(crate) instance: Instance,
     pub(crate) io: Option<Io>,
+}
+
+impl core::fmt::Debug for Writers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Writers")
+            .field("remaining", &self.bindings.items.len())
+            .field("instance", &self.instance)
+            .finish()
+    }
 }
 
 impl Writers {
@@ -136,7 +153,7 @@ impl Instance {
 }
 
 /// The ports a system's parameters take under one instance's config.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Defs {
     pub(crate) inputs: Vec<PortDef>,
     pub(crate) outputs: Vec<PortDef>,
@@ -254,6 +271,15 @@ fn names(ports: &[PortDef]) -> Vec<Cow<'static, str>> {
 pub struct Cycle<'a> {
     pub now: Timestamp,
     seq: Option<&'a Seq<'static>>,
+}
+
+impl core::fmt::Debug for Cycle<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Cycle")
+            .field("now", &self.now)
+            .field("has_seq", &self.seq.is_some())
+            .finish()
+    }
 }
 
 impl<'a> Cycle<'a> {

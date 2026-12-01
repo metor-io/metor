@@ -30,6 +30,7 @@ const POLL: Duration = Duration::from_millis(50);
 const GRACE: Duration = Duration::from_secs(5);
 
 /// A running target process. Dropping it kills the process.
+#[derive(Debug)]
 pub struct TargetProcess {
     pub namespace: String,
     process: Child,
@@ -173,7 +174,7 @@ pub fn each_line(reader: impl Read, mut f: impl FnMut(&str)) {
 /// Waits for every child to exit.
 ///
 /// When one fails, or this process gets SIGINT, the rest are asked to stop
-/// with SIGINT, and killed after [`GRACE`], so each still reports its
+/// with SIGINT, and killed after the grace period, so each still reports its
 /// summary. Returns the namespace of every child that failed on its own; a
 /// child stopped this way has not failed.
 pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
@@ -213,10 +214,7 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
         .filter(|(_, (exit, asked))| !**asked && !exit.is_some_and(|status| status.success()))
         .map(|(child, _)| child.namespace.clone())
         .collect();
-    match failed.is_empty() {
-        true => Ok(()),
-        false => Err(failed),
-    }
+    if failed.is_empty() { Ok(()) } else { Err(failed) }
 }
 
 /// Sends SIGINT to every child still running, and marks it as asked.

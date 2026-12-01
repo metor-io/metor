@@ -116,7 +116,7 @@ fn overlaps(a: Span, b: Span) -> bool {
     let (Some(a_end), Some(b_end)) = (a.end(), b.end()) else {
         return true;
     };
-    a.len() > 0 && b.len() > 0 && a.off() < b_end && b.off() < a_end
+    !a.is_empty() && !b.is_empty() && a.off() < b_end && b.off() < a_end
 }
 
 /// Copies `span` from `from` to `to`. A span outside either is left for the

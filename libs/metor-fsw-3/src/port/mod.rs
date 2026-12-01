@@ -102,6 +102,16 @@ pub struct Output<T: ?Sized, W: WakeSource = NoWake> {
     _t: PhantomData<T>,
 }
 
+impl<T: ?Sized, W: WakeSource> core::fmt::Debug for Output<T, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Output")
+            .field("writer", &self.writer)
+            .field("max_len", &self.max_len)
+            .field("dropped", &self.dropped.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 impl<T: Payload + ?Sized, W: WakeSource> Output<T, W> {
     /// Encodes `value` and publishes it as one record.
     ///
@@ -239,6 +249,14 @@ pub struct Input<T: ?Sized, W: InputWake = NoWake> {
     _t: PhantomData<T>,
 }
 
+impl<T: ?Sized, W: InputWake> core::fmt::Debug for Input<T, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Input")
+            .field("views", &self.views)
+            .finish()
+    }
+}
+
 impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
     /// Creates an input that reads from `views`, one per producer.
     ///
@@ -340,6 +358,7 @@ impl<T: Payload + ?Sized> Input<T, Notifier> {
 ///
 /// Records arrive as raw bytes, undecoded. Each port comes with the definition
 /// computed from the config, so the system can tell what it carries.
+#[derive(Debug)]
 pub struct DynInputs<W: InputWake = NoWake> {
     ports: Vec<(PortDef, Input<Bytes, W>)>,
 }
@@ -406,6 +425,7 @@ impl<W: InputWake> Ports<InputBinding<W>> for DynInputs<W> {
 }
 
 /// Outputs for a system whose ports are listed in config instead of code.
+#[derive(Debug)]
 pub struct DynOutputs<W: WakeSource = NoWake> {
     ports: Vec<(PortDef, Output<Bytes, W>)>,
 }
@@ -455,6 +475,12 @@ impl<W: WakeSource> Ports<OutputBinding<W>> for DynOutputs<W> {
 /// It derefs to the decoded record.
 pub struct Latest<'a, T: Payload + ?Sized + 'a> {
     decoded: T::Read<'a>,
+}
+
+impl<T: Payload + core::fmt::Debug + ?Sized> core::fmt::Debug for Latest<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Latest").field(&&**self).finish()
+    }
 }
 
 impl<'a, T: Payload + ?Sized> Latest<'a, T> {

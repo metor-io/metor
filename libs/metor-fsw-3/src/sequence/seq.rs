@@ -36,7 +36,17 @@ pub struct Seq<'a> {
     _share_lifetime: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
+impl core::fmt::Debug for Seq<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Seq")
+            .field("now", &self.clock.now.get())
+            .field("aborted", &self.clock.aborted.get())
+            .finish()
+    }
+}
+
 /// The cycle time and abort flag that the wait futures read.
+#[derive(Debug)]
 pub(crate) struct Clock {
     now: Cell<Timestamp>,
     aborted: Cell<bool>,
@@ -341,6 +351,17 @@ pub struct OnAbort<'s, 'a, T, F: FnOnce(&Seq<'a>, &mut T)> {
     f: Option<F>,
 }
 
+impl<'a, T: core::fmt::Debug, F: FnOnce(&Seq<'a>, &mut T)> core::fmt::Debug
+    for OnAbort<'_, 'a, T, F>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OnAbort")
+            .field("value", &self.value)
+            .field("armed", &self.f.is_some())
+            .finish()
+    }
+}
+
 impl<'a, T, F: FnOnce(&Seq<'a>, &mut T)> core::ops::Deref for OnAbort<'_, 'a, T, F> {
     type Target = T;
 
@@ -385,6 +406,7 @@ fn run_handler<'a, T>(seq: &Seq<'a>, value: &mut T, f: impl FnOnce(&Seq<'a>, &mu
 /// It wraps a [`WaitFor`] whose condition is never true, and treats that
 /// wait's timeout as success.
 #[must_use = "a sleep does nothing unless awaited"]
+#[derive(Debug)]
 pub struct Sleep<'a>(WaitFor<'a, fn() -> bool>);
 
 impl Future for Sleep<'_> {
@@ -405,6 +427,15 @@ pub struct WaitFor<'a, F> {
     timeout: Duration,
     pred: F,
     deadline: Option<Timestamp>,
+}
+
+impl<F> core::fmt::Debug for WaitFor<'_, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WaitFor")
+            .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
@@ -432,6 +463,7 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
 
 /// The future returned by [`Seq::next_cycle`].
 #[must_use = "a cycle wait does nothing unless awaited"]
+#[derive(Debug)]
 pub struct NextCycle<'a> {
     clock: &'a Clock,
     polled: bool,

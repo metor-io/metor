@@ -134,6 +134,14 @@ pub struct DlPack {
     def: PackDef,
 }
 
+impl core::fmt::Debug for DlPack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DlPack")
+            .field("systems", &self.def.systems.len())
+            .finish()
+    }
+}
+
 impl DlPack {
     /// Loads the pack at `path`.
     ///
@@ -279,6 +287,15 @@ pub struct DlStep {
     /// Keeps the library loaded for as long as the instance lives.
     _lib: Arc<Library>,
     end: Option<EndReason>,
+}
+
+impl core::fmt::Debug for DlStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DlStep")
+            .field("instance", &self.instance)
+            .field("end", &self.end)
+            .finish()
+    }
 }
 
 impl Step for DlStep {

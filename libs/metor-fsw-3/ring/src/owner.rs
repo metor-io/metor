@@ -15,7 +15,7 @@ use crate::{Inner, sync::Arc};
 /// `release`. Only the library that created the context knows what it points to,
 /// so that library's code must stay loaded.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RawOwner {
     pub context: *const c_void,
     pub retain: unsafe extern "C" fn(*const c_void),
@@ -23,6 +23,7 @@ pub struct RawOwner {
 }
 
 /// One reference on a `RawOwner`, given back on drop.
+#[derive(Debug)]
 pub struct Lease(RawOwner);
 
 impl Lease {
@@ -50,6 +51,7 @@ impl Drop for Lease {
 
 // SAFETY: creating a lease requires thread-safe retain/release callbacks.
 unsafe impl Send for Lease {}
+// SAFETY: creating a lease requires thread-safe retain/release callbacks.
 unsafe impl Sync for Lease {}
 
 /// A ring prepared for passing to another library.
@@ -58,6 +60,7 @@ unsafe impl Sync for Lease {}
 /// [`RingBuffer::attach_owned`].
 ///
 /// [`RingBuffer::attach_owned`]: crate::RingBuffer::attach_owned
+#[derive(Debug)]
 pub struct RingExport {
     base: *mut u8,
     len: usize,
@@ -97,6 +100,7 @@ impl RingExport {
 
 // SAFETY: the lease retains the region; ring access is synchronized internally.
 unsafe impl Send for RingExport {}
+// SAFETY: the lease retains the region; ring access is synchronized internally.
 unsafe impl Sync for RingExport {}
 
 unsafe extern "C" fn retain(context: *const c_void) {

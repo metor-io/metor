@@ -16,6 +16,7 @@ use crate::record::{RecordSchema, RerootError};
 use crate::system::PortDef;
 
 /// The part of one instance's config a system sees when computing its ports.
+#[derive(Debug)]
 pub struct DefCx<'a> {
     /// The ID of the instance being defined.
     pub id: &'a str,

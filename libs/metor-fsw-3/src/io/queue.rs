@@ -26,6 +26,15 @@ struct Queue {
 #[derive(Clone)]
 pub struct Io(Rc<Queue>);
 
+impl core::fmt::Debug for Io {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Io")
+            .field("ops", &self.0.ops.len())
+            .field("generation", &self.0.generation.get())
+            .finish()
+    }
+}
+
 impl Io {
     /// A queue pair with `ops` op slots.
     pub(crate) fn new(sq: Output<Sqe>, cq: Input<Cqe>, arena: Rc<Arena>, ops: u16) -> Self {
@@ -202,6 +211,17 @@ pub struct Pending<O: IoOp> {
     state: OpState<O::Lent>,
 }
 
+impl<O: IoOp> core::fmt::Debug for Pending<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let state = match &self.state {
+            OpState::Queued(token, _) => format!("Queued({token:?})"),
+            OpState::Failed(status, _) => format!("Failed({status:?})"),
+            OpState::Returned => "Returned".into(),
+        };
+        f.debug_struct("Pending").field("state", &state).finish()
+    }
+}
+
 impl<O: IoOp> Pending<O> {
     /// Returns the result once the operation completes, or `None` if it is
     /// still in flight or has already been taken.
@@ -260,6 +280,16 @@ pub enum Slot<O: BufOp> {
     Busy(Pending<O>),
     /// Between `take_idle` and storing the op that took the buffer.
     Empty,
+}
+
+impl<O: BufOp> core::fmt::Debug for Slot<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Idle(buf) => f.debug_tuple("Idle").field(&buf.len()).finish(),
+            Self::Busy(pending) => f.debug_tuple("Busy").field(pending).finish(),
+            Self::Empty => f.write_str("Empty"),
+        }
+    }
 }
 
 impl<O: BufOp> Slot<O> {

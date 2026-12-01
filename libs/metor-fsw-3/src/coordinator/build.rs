@@ -102,10 +102,7 @@ impl CoordinatorConfig {
             .iter()
             .map(|spec| spec.allocate(self.ring_depth))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut threads = match options.deterministic {
-            true => Threads::deterministic(),
-            false => Threads::default(),
-        };
+        let mut threads = if options.deterministic { Threads::deterministic() } else { Threads::default() };
         let members = io_members(&plan, &bindings);
         let mut io = IoState::build(&self.resources, members)?;
         let args = SharedMakeArgs {

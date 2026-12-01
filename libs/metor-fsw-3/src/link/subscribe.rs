@@ -27,6 +27,14 @@ pub struct Subscribe {
     mem: Option<ConnsMem>,
 }
 
+impl core::fmt::Debug for Subscribe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Subscribe")
+            .field("params", &self.params)
+            .finish()
+    }
+}
+
 impl Subscribe {
     /// Allocates the connections' buffers.
     pub fn new(params: LinkParams, io: &mut IoInit<'_>) -> Result<Self, MakeError> {

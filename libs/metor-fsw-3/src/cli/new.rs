@@ -102,10 +102,7 @@ fn relative(from: &Path, to: &Path) -> String {
         .skip(common)
         .map(|part| part.as_os_str().to_string_lossy().into_owned());
     let parts: Vec<String> = up.chain(down).collect();
-    match parts.is_empty() {
-        true => ".".into(),
-        false => parts.join("/"),
-    }
+    if parts.is_empty() { ".".into() } else { parts.join("/") }
 }
 
 /// Words neither Python nor Rust takes as a name.
@@ -134,10 +131,7 @@ pub fn identifier(name: &str) -> Result<String, &'static str> {
         return Err("a metor package has that name");
     }
     let ident = name.replace('-', "_");
-    match RESERVED.contains(&ident.as_str()) {
-        true => Err("Python or Rust reserves it"),
-        false => Ok(ident),
-    }
+    if RESERVED.contains(&ident.as_str()) { Err("Python or Rust reserves it") } else { Ok(ident) }
 }
 
 /// The packages a new project depends on, which it cannot share a name with.

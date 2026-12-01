@@ -282,6 +282,15 @@ pub struct Channel {
     core: Core,
 }
 
+impl core::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Channel")
+            .field("name", &self.core.name)
+            .field("state", &self.core.channel_state())
+            .finish()
+    }
+}
+
 struct Core {
     name: String,
     phase: ChannelPhase,

@@ -96,19 +96,15 @@ impl<'a> DefIndex<'a> {
     ) -> Result<SystemIndex, DeployError> {
         SystemIndex::find(self.envelope, target, link).ok_or_else(|| {
             let (from, target) = (from.to_string(), target.to_string());
-            match self
+            if self
                 .envelope
                 .targets
                 .iter()
-                .any(|m| m.namespace() == target)
-            {
-                true => DeployError::NoSuchLink {
-                    from,
-                    target,
-                    link: link.to_string(),
-                },
-                false => DeployError::NoSuchTarget { from, target },
-            }
+                .any(|m| m.namespace() == target) { DeployError::NoSuchLink {
+                from,
+                target,
+                link: link.to_string(),
+            } } else { DeployError::NoSuchTarget { from, target } }
         })
     }
 

@@ -43,6 +43,17 @@ pub struct Coordinator {
     pub(super) rings: Vec<RingBuffer>,
 }
 
+impl core::fmt::Debug for Coordinator {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Coordinator")
+            .field("systems", &self.entries.len())
+            .field("clock", &self.clock)
+            .field("cycle", &self.cycle)
+            .field("rings", &self.rings.len())
+            .finish()
+    }
+}
+
 impl Coordinator {
     /// Returns the number of rings allocated.
     ///

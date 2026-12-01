@@ -40,7 +40,7 @@ use ui::event::Event;
 use ui::theme::Theme;
 use ui::{OutputArgs, Ui};
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
     name = "metor",
     version,
@@ -54,7 +54,7 @@ pub struct Cli {
     pub output: OutputArgs,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum Command {
     /// Create a pack crate or a runnable target project.
     #[command(
@@ -118,7 +118,7 @@ const SHOW_EXAMPLES: &str = "Examples:
   metor show flight            every target in a group
   metor show fsw.nav           one system, with its params and grants";
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum PackCommand {
     /// Build a pack and write its editable Python module under `.metor`.
     Dev {

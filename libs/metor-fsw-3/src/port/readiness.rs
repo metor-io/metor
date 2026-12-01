@@ -15,7 +15,7 @@ use super::{DynInputs, Input};
 use crate::record::Payload;
 
 /// The wake sink of an [`Input`]'s views. Only a [`Notifier`] input carries
-/// [`Waiters`].
+/// waiter slots.
 pub trait InputWake: WakeSink + Clone + 'static {
     /// What the input keeps to wait on its views.
     type Waiters;
@@ -41,6 +41,14 @@ impl InputWake for Notifier {
 /// One wait slot per producer, each beside the [`Notifier`] that re-arms it.
 pub struct Waiters {
     slots: Vec<(Notifier, Pin<Box<Option<WaitOwned>>>)>,
+}
+
+impl core::fmt::Debug for Waiters {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Waiters")
+            .field("len", &self.slots.len())
+            .finish()
+    }
 }
 
 impl Waiters {

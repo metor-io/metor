@@ -224,6 +224,16 @@ pub struct DlSlot {
     occupancy: Occupancy,
 }
 
+impl core::fmt::Debug for DlSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DlSlot")
+            .field("id", &self.instance.id)
+            .field("candidates", &self.candidates.len())
+            .field("occupant", &self.occupant())
+            .finish()
+    }
+}
+
 /// What a slot holds.
 enum Occupancy {
     Loaded(Loaded),
@@ -307,10 +317,7 @@ impl DlSlot {
     fn check_adapter(&self, pack: &Pack, candidate: &Resolved) -> Result<(), LoadError> {
         let adapter = self.instance.adapter.as_ref();
         let mut systems = pack.descriptor().systems.iter();
-        match systems.any(|s| s.ty == candidate.ty && s.kind.adapters().accepts(adapter)) {
-            true => Ok(()),
-            false => Err(LoadError::Adapter(candidate.name.clone())),
-        }
+        if systems.any(|s| s.ty == candidate.ty && s.kind.adapters().accepts(adapter)) { Ok(()) } else { Err(LoadError::Adapter(candidate.name.clone())) }
     }
 
     fn create(

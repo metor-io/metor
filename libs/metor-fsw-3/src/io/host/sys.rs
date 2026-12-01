@@ -241,10 +241,7 @@ pub(super) fn open_at(dir: RawFd, path: NonNull<[u8]>, flags: OpenFlags) -> Resu
     let raw = cvt(unsafe {
         libc::openat(dir, stack.as_ptr().cast(), bits, mode as libc::c_uint)
     })?;
-    let class = match flags.contains(OpenFlags::DIRECTORY) {
-        true => Class::Dir,
-        false => Class::File,
-    };
+    let class = if flags.contains(OpenFlags::DIRECTORY) { Class::Dir } else { Class::File };
     // SAFETY: `openat` returned a new descriptor, now owned here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     Ok(Out::Opened {

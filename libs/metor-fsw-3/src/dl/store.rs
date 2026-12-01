@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// A library that [`put`] copied into the store.
+#[derive(Debug)]
 pub struct StoredLibrary {
     pub path: PathBuf,
     pub hash: blake3::Hash,
@@ -90,6 +91,7 @@ pub fn hash(path: &Path) -> io::Result<blake3::Hash> {
 ///
 /// [`Hashed::still_at`] tells you whether a path still refers to the file that
 /// was hashed, so the bytes you load are the bytes you checked.
+#[derive(Debug)]
 pub struct Hashed {
     pub hash: blake3::Hash,
     file: File,

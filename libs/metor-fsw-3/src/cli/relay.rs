@@ -14,7 +14,7 @@ use super::ui::event::{Event, LogLine, Source, TargetSummary};
 use crate::coordinator::Location;
 
 /// What a child's lines are shown through. Clones share the summary rows.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Relay {
     ui: Ui,
     /// The deployment's targets, in order; a target's place picks its hue.

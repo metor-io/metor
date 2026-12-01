@@ -121,6 +121,7 @@ pub(crate) struct Owned(NonNull<[u8]>);
 // SAFETY: `Owned` only frees its memory. The bytes are reached through
 // arenas, where each span belongs to one party at a time.
 unsafe impl Send for Owned {}
+// SAFETY: `Owned` only frees its memory; concurrent arena access is disjoint.
 unsafe impl Sync for Owned {}
 
 impl Drop for Owned {
@@ -265,10 +266,7 @@ impl Buf {
     /// The span an op on this buffer names: the whole capacity for an op
     /// that fills it, the filled bytes otherwise.
     pub(crate) fn span_for(&self, op: &Op) -> Span {
-        match op.fills() {
-            true => self.span,
-            false => Span::new(self.span.off() + self.start, self.len),
-        }
+        if op.fills() { self.span } else { Span::new(self.span.off() + self.start, self.len) }
     }
 
     /// The end of the filled bytes, from the span's start.
@@ -335,6 +333,15 @@ pub struct IoInit<'a> {
     /// The first make's bytes, before the arena's memory is set.
     staged: Vec<u8>,
     top: u32,
+}
+
+impl core::fmt::Debug for IoInit<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IoInit")
+            .field("system", &self.system)
+            .field("top", &self.top)
+            .finish()
+    }
 }
 
 impl<'a> IoInit<'a> {

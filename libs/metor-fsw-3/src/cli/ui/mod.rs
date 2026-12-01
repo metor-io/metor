@@ -87,6 +87,18 @@ pub struct Ui {
     child: bool,
 }
 
+impl core::fmt::Debug for Ui {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ui")
+            .field("caps", &self.caps)
+            .field("color", &self.color)
+            .field("format", &self.format)
+            .field("verbose", &self.verbose)
+            .field("child", &self.child)
+            .finish()
+    }
+}
+
 impl Ui {
     /// Picks the renderer for `args` on a `terminal`. With `--verbose`,
     /// cargo writes to the terminal too, so nothing spins.

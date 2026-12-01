@@ -10,7 +10,7 @@ use super::{LaunchCx, Launched};
 
 /// A stand-in for the thread registry. Builds without OS threads run no
 /// threads.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Threads(bool);
 
 impl Threads {

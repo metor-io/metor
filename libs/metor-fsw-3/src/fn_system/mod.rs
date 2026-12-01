@@ -78,6 +78,12 @@ pub fn assert_param<P: Param<W>, W: InputWake>() {}
 /// `AsyncSystem`.
 pub struct FnSystem<S>(PhantomData<S>);
 
+impl<S> core::fmt::Debug for FnSystem<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FnSystem").finish()
+    }
+}
+
 impl<S> Default for FnSystem<S> {
     fn default() -> Self {
         Self(PhantomData)

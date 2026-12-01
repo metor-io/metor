@@ -12,7 +12,9 @@ use crate::RecordSchema;
 use crate::async_system::AsyncSystem;
 use crate::def::{DefCx, DefError, Records};
 use crate::fn_system::{self, AsyncSystemFn, Bound, Ctor, FnSystem, InSet, OutSet, SystemFn};
-use crate::io::{Io, IoState, Sqe};
+#[cfg(feature = "host")]
+use crate::io::Sqe;
+use crate::io::{Io, IoState};
 use crate::port::{Input, Output};
 use crate::sequence::{self, SeqInputs, SeqOutputs, SequenceFn, SequenceStep};
 use crate::system::{BindCx, InputBinding, OutputBinding, PortDef, Ports, System, SystemDef};
@@ -44,6 +46,16 @@ pub struct MakeCx<'a> {
     pub namespace: Option<&'a str>,
     /// Every record the system table knows about.
     pub records: &'a Arc<Records>,
+}
+
+impl core::fmt::Debug for MakeCx<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MakeCx")
+            .field("id", &self.id)
+            .field("adapter", &self.adapter)
+            .field("namespace", &self.namespace)
+            .finish()
+    }
 }
 
 impl MakeCx<'_> {
@@ -181,6 +193,14 @@ pub(crate) struct TableEntry {
 #[derive(Default)]
 pub struct SystemTable {
     entries: IndexMap<String, TableEntry>,
+}
+
+impl core::fmt::Debug for SystemTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SystemTable")
+            .field("types", &self.entries.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl SystemTable {
@@ -325,6 +345,7 @@ impl SystemTable {
         self.entries.get(ty)
     }
 
+    #[cfg(feature = "host")]
     pub(crate) fn get_mut(&mut self, ty: &str) -> Option<&mut TableEntry> {
         self.entries.get_mut(ty)
     }
@@ -567,6 +588,7 @@ impl TableEntry {
     /// Sets each instance's op budget from its config, and sizes its SQ to
     /// match. An instance whose def has no queue pair fails with `NoIo`, and
     /// a budget of 0 with `NoOps`.
+    #[cfg(feature = "host")]
     pub(crate) fn set_ops(&mut self, ops: fn(&DefCx<'_>) -> Result<u16, DefError>) {
         let def_fn = core::mem::replace(&mut self.def_fn, Box::new(|_| Err(DefError::NoIo)));
         self.def_fn = Box::new(move |cx| {

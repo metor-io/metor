@@ -25,6 +25,15 @@ pub struct Mux {
     outs: Vec<OutState>,
 }
 
+impl core::fmt::Debug for Mux {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mux")
+            .field("inputs", &self.last.len())
+            .field("outputs", &self.outs.len())
+            .finish()
+    }
+}
+
 /// One output's staged record.
 struct OutState {
     /// Inputs delivered since the last emit, one bit each.

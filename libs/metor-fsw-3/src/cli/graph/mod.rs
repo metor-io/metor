@@ -59,10 +59,7 @@ pub fn graph(args: Graph, ui: &Ui) -> Result<(), RunError> {
         })
         .collect();
     let within = within(&links, &chosen);
-    let detail = match args.ports {
-        true => Detail::Ports,
-        false => Detail::Systems,
-    };
+    let detail = if args.ports { Detail::Ports } else { Detail::Systems };
     match (args.text, ui.format) {
         (Some(Text::Mermaid), _) => print(ui, |out, _, _| {
             out.write_all(export::mermaid(&targets, &within).as_bytes())

@@ -37,6 +37,7 @@ pub use error::*;
 pub use host::{IO_STATUS_PORT, IO_TYPE};
 pub use ops::*;
 pub use queue::*;
+#[cfg(feature = "host")]
 pub(crate) use reconnect::Pause;
 pub use reconnect::{Backoff, Reconnect, Reconnected};
 pub use shared::*;

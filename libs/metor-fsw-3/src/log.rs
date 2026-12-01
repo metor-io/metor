@@ -80,6 +80,7 @@ impl Record for LogEvent {
 ///
 /// Lines are stamped with the cycle time. Lines that don't fit in the ring are
 /// counted, and the count is reported in a later line.
+#[derive(Debug)]
 pub struct LogPort {
     output: Output<LogEvent>,
     now: Timestamp,
@@ -150,6 +151,7 @@ impl LogPort {
 ///
 /// Lines go to the current thread's [`LogPort`]. Outside a system, they are
 /// discarded.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Log;
 
 impl Log {
@@ -222,6 +224,7 @@ pub fn with_logs<F: core::future::Future + Unpin>(port: &mut LogPort, inner: F) 
 }
 
 /// The future [`with_logs`] returns.
+#[derive(Debug)]
 pub struct LogScope<'a, F> {
     port: &'a mut LogPort,
     inner: F,
@@ -269,6 +272,7 @@ fn with_port(f: impl FnOnce(&mut LogPort)) {
 /// A `tracing` layer that writes events to the current log port.
 ///
 /// Each event becomes one [`LogEvent`].
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LogLayer;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {

@@ -51,6 +51,16 @@ pub struct WasmPack {
     def: PackDef,
 }
 
+impl core::fmt::Debug for WasmPack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WasmPack")
+            .field("memory", &self.memory)
+            .field("fuel", &self.fuel)
+            .field("systems", &self.def.systems.len())
+            .finish()
+    }
+}
+
 impl WasmPack {
     /// Compiles a module and reads its descriptor.
     ///

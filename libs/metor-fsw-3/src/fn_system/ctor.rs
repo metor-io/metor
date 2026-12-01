@@ -10,7 +10,7 @@ use crate::io::{Io, IoInit};
 use crate::system::SystemDef;
 
 /// What a ctor may read about the instance it builds.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     /// The instance's ports, as bound.
     pub def: &'a SystemDef,
@@ -79,6 +79,7 @@ impl Bound<'static> {
 }
 
 /// Marks the constructor forms that take an `&mut IoInit`.
+#[derive(Debug)]
 pub struct WithIo;
 
 fn schema_of<P: JsonSchema>() -> Option<Box<RawValue>> {
@@ -143,6 +144,7 @@ where
 }
 
 /// Marks the constructor form that takes the instance's [`Bound`] ports.
+#[derive(Debug)]
 pub struct WithDef;
 
 impl<S, P, F> Ctor<S, (P, WithDef)> for F
