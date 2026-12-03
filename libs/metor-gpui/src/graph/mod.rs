@@ -343,6 +343,8 @@ pub enum GraphEvent {
     GroupClicked(u64),
     /// A group's collapse toggle was clicked. The app flips [`GraphGroup::collapsed`].
     GroupToggled(u64),
+    /// A group's header was right-clicked at this window position, for a context menu.
+    GroupMenu(u64, Point<Pixels>),
 }
 
 /// A graph laid out left to right, with drag to pan, wheel or pinch to zoom around the cursor,
@@ -502,6 +504,21 @@ impl GraphView {
         };
         cx.emit(event);
         cx.notify();
+    }
+
+    /// A right-click on a group's header asks for its menu; elsewhere it does nothing.
+    fn on_secondary_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Hit::Header(id) | Hit::Toggle(id)) = self.hit_at(event.position) {
+            self.selected = Some(id);
+            cx.emit(GraphEvent::GroupMenu(id, event.position));
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1025,6 +1042,7 @@ impl Render for GraphView {
             .overflow_hidden()
             .bg(theme.bg_secondary)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_secondary_down))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.pan = None),
