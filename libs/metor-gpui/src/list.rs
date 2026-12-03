@@ -31,6 +31,8 @@ pub struct ListRow {
     /// Labels drawn as pills after the arguments, such as a commit or a coverage figure; they
     /// clip with the arguments.
     pub tags: Vec<MetaPill>,
+    /// How far the row's work has got, drawn before the meta with its `finished/total`.
+    pub progress: Option<crate::ProgressBar>,
     /// Right-aligned values, such as a runner, a duration and an age.
     pub meta: Vec<SharedString>,
     /// `None` for a row with nothing to expand; otherwise whether it is expanded.
@@ -358,8 +360,28 @@ impl ListRow {
             None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
         };
         let glyph = self.state.map(|tone| state_badge(tone, 20.0, theme));
+        let progress = self.progress.filter(|p| p.total() > 0).map(|p| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(6.0))
+                .child(p.render(64.0, theme))
+                .child(
+                    div()
+                        .text_size(ui_px(12.0))
+                        .text_color(theme.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(p.label()),
+                )
+        });
         let meta = self.meta.into_iter().fold(
-            div().flex().flex_row().items_center().gap(ui_px(14.0)),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(14.0))
+                .children(progress),
             |m, v| {
                 m.child(
                     div()

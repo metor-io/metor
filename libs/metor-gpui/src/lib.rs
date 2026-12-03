@@ -21,6 +21,7 @@ pub mod menu;
 mod modal;
 pub mod motion;
 pub mod popover;
+mod progress;
 pub mod row;
 mod scrollbar;
 pub mod selection;
@@ -42,6 +43,7 @@ pub use icons::{Icon, IconAssets};
 pub use list::{List, ListDelegate, ListRow, MetaPill, arg_pill, state_badge, state_icon};
 pub use modal::{DialogButton, Modal};
 pub use motion::{Fade, MotionPreference, Reveal};
+pub use progress::ProgressBar;
 pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
 pub use selection::SelectableText;
 pub use side_tabs::{
