@@ -42,7 +42,7 @@ pub use icons::{Icon, IconAssets};
 pub use list::{List, ListDelegate, ListRow, MetaPill, arg_pill, state_badge, state_icon};
 pub use modal::{DialogButton, Modal};
 pub use motion::{Fade, MotionPreference, Reveal};
-pub use scrollbar::Scrollbar;
+pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
 pub use selection::SelectableText;
 pub use side_tabs::{
     SIDE_RAIL_WIDTH, SIDE_TABS_GAP, SIDE_TABS_PADDING, SideTab, side_tab, side_tabs,
