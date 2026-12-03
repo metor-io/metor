@@ -6,14 +6,18 @@
 //! scrolling column rather than a uniform list; hosts page long lists.
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, Hsla, KeyDownEvent, Render,
-    ScrollHandle, SharedString, Stateful, Window, div, prelude::*,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
+    Window, div, prelude::*,
 };
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
 
 /// Height of a row's line, borders included: the job page's task rows'.
 const ROW_HEIGHT: f32 = 34.0;
+
+/// The hover group of a row card, which shows its actions.
+const ROW_GROUP: &str = "list-row";
 
 /// One row as a [`List`] draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -195,6 +199,26 @@ pub trait ListDelegate: Sized + 'static {
     fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<List<Self>>);
     /// The row's chevron was clicked.
     fn toggle(&mut self, _ix: usize, _cx: &mut Context<List<Self>>) {}
+    /// The row was right-clicked at `position`, in window coordinates, for a context menu.
+    fn menu(
+        &mut self,
+        _ix: usize,
+        _position: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) {
+    }
+    /// Buttons shown at the row's end while it is hovered, before the chevron, such as a
+    /// re-run and a `⋯` that opens [`menu`](Self::menu). They should stop their clicks'
+    /// propagation, so the row doesn't open.
+    fn actions(
+        &mut self,
+        _ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) -> Option<AnyElement> {
+        None
+    }
     /// What to show when there are no rows.
     fn empty(&self) -> Option<SharedString> {
         None
@@ -314,9 +338,38 @@ impl<D: ListDelegate> List<D> {
         let detail = (row.expanded == Some(true))
             .then(|| self.delegate.detail(ix, window, cx))
             .flatten();
+        // Hover actions sit before the chevron and show only while the row is hovered.
+        let trailing = match self.delegate.actions(ix, window, cx) {
+            Some(actions) => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(ui_px(4.0))
+                    .child(
+                        div()
+                            .invisible()
+                            .group_hover(ROW_GROUP, |s| s.visible())
+                            .child(actions),
+                    )
+                    .children(chevron)
+                    .into_any_element(),
+            ),
+            None => chevron,
+        };
         let section = row.section.take();
         let card = row
-            .card(("list-row", ix), self.selected == Some(ix), chevron, &theme)
+            .card(("list-row", ix), self.selected == Some(ix), trailing, &theme)
+            .group(ROW_GROUP)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.selected = Some(ix);
+                    this.delegate.menu(ix, event.position, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .children(detail.map(|d| div().pl(ui_px(28.0)).pb(ui_px(6.0)).child(d)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = Some(ix);
