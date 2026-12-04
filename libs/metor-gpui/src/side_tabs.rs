@@ -27,6 +27,8 @@ pub struct SideTab {
     id: ElementId,
     label: SharedString,
     icon: Option<Icon>,
+    lead: Option<AnyElement>,
+    indent: f32,
     active: bool,
     disabled: bool,
     compact: bool,
@@ -40,6 +42,8 @@ pub fn side_tab(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Sid
         id: id.into(),
         label: label.into(),
         icon: None,
+        lead: None,
+        indent: 0.0,
         active: false,
         disabled: false,
         compact: false,
@@ -62,6 +66,20 @@ impl SideTab {
     /// Shows `icon` before the label.
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Shows `element` before the label, after any icon, such as a state badge. A compact
+    /// tab shows it centered.
+    pub fn lead(mut self, element: impl IntoElement) -> Self {
+        self.lead = Some(element.into_any_element());
+        self
+    }
+
+    /// Indents the tab's content by `by` pixels, for an entry nested under another. Compact
+    /// tabs ignore it.
+    pub fn indent(mut self, by: f32) -> Self {
+        self.indent = by;
         self
     }
 
@@ -120,7 +138,7 @@ impl SideTab {
             .w_full()
             .h(px(CONTROL_HEIGHT))
             .flex_shrink_0()
-            .pl(px(8.0))
+            .pl(px(8.0 + self.indent))
             .pr(px(4.0))
             .rounded(px(CONTROL_RADIUS))
             .border_1()
@@ -140,6 +158,7 @@ impl SideTab {
                     .hover(move |s| s.bg(bg_primary).text_color(text_primary))
             })
             .when_some(self.icon, |tab, icon| tab.child(icon.svg(14.0, text_color)))
+            .children(self.lead)
             .map(|tab| {
                 if self.compact {
                     let label = self.label;
