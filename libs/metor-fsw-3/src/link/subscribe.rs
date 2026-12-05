@@ -75,7 +75,7 @@ pub async fn subscribe(
         false => wire::command_announce(defs, namespace.as_deref(), link),
     };
     let mut routes = Routes::of(outputs);
-    let tables = routes.ids(PacketTy::Table);
+    let tables = routes.table_ids();
     let mem = s.mem.take().ok_or_else(made_once)?;
     let mut conns = Conns::new(mem, ep, &seed, tables.len()).map_err(failed)?;
     let mut dropped = 0;
@@ -179,9 +179,6 @@ fn check_route_keys(ports: &[PortDef]) -> Result<(), DefError> {
 pub(super) struct Routes<'a> {
     /// Each output port.
     ports: Vec<&'a mut Output<Bytes>>,
-    /// The packet type and id each port's records arrive under, in port
-    /// order.
-    keys: Vec<(PacketTy, PacketId)>,
     /// The index of the port for each packet type and id.
     index: HashMap<(PacketTy, PacketId), usize>,
     /// The table id and name of every frame port.
@@ -197,7 +194,6 @@ impl<'a> Routes<'a> {
     pub(super) fn of(outputs: &'a mut DynOutputs) -> Self {
         let mut routes = Routes {
             ports: Vec::new(),
-            keys: Vec::new(),
             index: HashMap::new(),
             tables: Vec::new(),
         };
@@ -206,20 +202,15 @@ impl<'a> Routes<'a> {
             if let RecordSchema::Frame { .. } = def.schema {
                 routes.tables.push((key.1, def.name.to_string()));
             }
-            routes.keys.push(key);
             routes.index.insert(key, index);
             routes.ports.push(output);
         }
         routes
     }
 
-    /// Returns the ids of the ports with packet type `ty`.
-    pub(super) fn ids(&self, ty: PacketTy) -> Vec<PacketId> {
-        self.keys
-            .iter()
-            .filter(|(t, _)| *t == ty)
-            .map(|(_, id)| *id)
-            .collect()
+    /// Returns the table ids of all frame ports.
+    pub(super) fn table_ids(&self) -> Vec<PacketId> {
+        self.tables.iter().map(|(id, _)| *id).collect()
     }
 
     /// Writes one record onto the port for its type and id. True if that
@@ -290,7 +281,7 @@ mod tests {
     /// Routes `body` without checking announcements. Returns `true` if the
     /// destination port's ring was full.
     fn route(routes: &mut Routes<'_>, body: &[u8]) -> bool {
-        let tables = routes.ids(PacketTy::Table);
+        let tables = routes.table_ids();
         let mut state = ConnectionState::new(tables.len());
         state
             .route(&tables, body, |_| {})
@@ -323,8 +314,7 @@ mod tests {
             "a table id is the port's, not the record's"
         );
         assert_eq!(routes.tables, vec![(table, "plant.imu".to_string())]);
-        assert_eq!(routes.ids(PacketTy::Msg), vec![id_of::<Fixed>()]);
-        assert_eq!(routes.ids(PacketTy::Table), vec![table]);
+        assert_eq!(routes.table_ids(), vec![table]);
 
         let mut imu = rings[1].view(NoWake).expect("a free slot");
         let frame = Imu::new(3, 4.0);

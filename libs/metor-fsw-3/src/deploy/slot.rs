@@ -15,7 +15,7 @@ use crate::FrameStr;
 use crate::coordinator::SystemTable;
 use crate::def::{DefCx, DefError};
 use crate::dl::slot::{Candidate, SlotParams, Stored};
-use crate::dl::{Pack, PackKind, PackRef, store};
+use crate::dl::{Pack, PackRef, store};
 use crate::pack::def::DefCxOwned;
 use crate::system::SystemDef;
 
@@ -27,16 +27,11 @@ use super::index::{DefIndex, SystemIndex};
 const ARTIFACT_LEN: usize = 64;
 
 /// A slot's params as a deployment writes them.
-#[derive(Deserialize)]
-pub(crate) struct DeploySlot {
-    allow: Vec<DeployCandidate>,
-    #[serde(default)]
-    initial: Option<String>,
-}
+pub(crate) type DeploySlot = SlotParams<DeployCandidate>;
 
 /// A candidate as a deployment writes it.
 #[derive(Deserialize)]
-struct DeployCandidate {
+pub(crate) struct DeployCandidate {
     name: String,
     ty: String,
     #[serde(default)]
@@ -62,17 +57,19 @@ impl DeploySlot {
         system: &DeploySystem,
     ) -> Result<Self, DeployError> {
         Self::deserialize(&system.params).map_err(|e| {
-            let namespace = envelope.targets[index.target].namespace();
-            let slot = format!("{namespace}.{}", system.id);
-            let message = e.to_string();
-            DeployError::Slot { slot, message }.at(system.location.as_ref())
+            DeployError::Slot {
+                slot: index.name(envelope),
+                message: e.to_string(),
+            }
+            .at(system.location.as_ref())
         })
     }
 
     /// Whether a candidate still points at a pack.
     pub(crate) fn pending(&self) -> bool {
-        let mut allow = self.allow.iter();
-        allow.any(|candidate| matches!(candidate.library, Library::Pack(_)))
+        self.allow
+            .iter()
+            .any(|candidate| matches!(candidate.library, Library::Pack(_)))
     }
 }
 
@@ -114,17 +111,9 @@ impl SlotCx {
         index: SystemIndex,
     ) -> Result<Self, DeployError> {
         let mut defs = DefIndex::new(envelope, tables);
-        let system = index.get(envelope);
         Ok(Self {
             slot: defs.name(index),
-            cx: DefCxOwned {
-                id: system.id.clone(),
-                namespace: envelope.targets[index.target].coordinator.namespace.clone(),
-                inputs: defs.edges(index)?,
-                outputs: defs.runtime(index)?.outputs,
-                records: defs.records(index.target).clone(),
-                params: Value::Null,
-            },
+            cx: defs.def_cx(index)?,
         })
     }
 
@@ -207,16 +196,8 @@ impl SlotCx {
         })?;
         let within = |e: String| self.fail(format!("`{candidate}`: {e}"));
         let put = store::put(store, &artifact).map_err(|e| within(e.to_string()))?;
-        let opened = match pack.kind {
-            PackKind::Dylib => {
-                // SAFETY: `put.path` was just copied into the content-addressed store.
-                Pack::Dl(unsafe { crate::dl::DlPack::open(&put.path) }.map_err(|e| within(e.to_string()))?)
-            }
-            PackKind::Wasm(limits) => {
-                let bytes = std::fs::read(&put.path).map_err(|e| within(e.to_string()))?;
-                Pack::Wasm(crate::wasm::WasmPack::open(&bytes, &limits).map_err(|e| within(e.to_string()))?)
-            }
-        };
+        // SAFETY: `put.path` was just copied into the content-addressed store.
+        let opened = unsafe { Pack::open(&put.path, pack.kind) }.map_err(|e| within(e.to_string()))?;
         let def = self
             .def(&opened, ty, params)
             .map_err(|e| within(e.to_string()))?;

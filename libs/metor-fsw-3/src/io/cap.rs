@@ -44,39 +44,30 @@ pub struct Stream;
 #[derive(Debug)]
 pub struct Listener;
 
-impl Interface for Uart {
-    const NAME: &'static str = "uart";
-}
-impl Interface for Can {
-    const NAME: &'static str = "can";
-}
-impl Interface for Udp {
-    const NAME: &'static str = "udp";
-}
-impl Interface for Dir {
-    const NAME: &'static str = "dir";
-}
-impl Interface for RegularFile {
-    const NAME: &'static str = "file";
-}
-impl Interface for Endpoint {
-    const NAME: &'static str = "endpoint";
-}
-impl Interface for GpioLine {
-    const NAME: &'static str = "gpio_line";
-}
-impl Interface for Stream {
-    const NAME: &'static str = "stream";
-}
-
 /// An interface whose `connect` gives a handle of the same interface.
 pub trait Device: Interface {}
-impl Device for Uart {}
-impl Device for Can {}
-impl Device for Udp {}
-impl Device for Dir {}
-impl Device for RegularFile {}
-impl Device for GpioLine {}
+
+macro_rules! impl_interfaces {
+    ($($ty:ident = $name:expr $(=> $dev:ident)?),* $(,)?) => {
+        $(
+            impl Interface for $ty {
+                const NAME: &'static str = $name;
+            }
+            $(impl $dev for $ty {})?
+        )*
+    };
+}
+
+impl_interfaces!(
+    Uart = "uart" => Device,
+    Can = "can" => Device,
+    Udp = "udp" => Device,
+    Dir = "dir" => Device,
+    RegularFile = "file" => Device,
+    Endpoint = "endpoint",
+    GpioLine = "gpio_line" => Device,
+    Stream = "stream",
+);
 
 /// A handle to a resource. Its methods submit ops on its system's queue.
 pub struct Handle<K> {

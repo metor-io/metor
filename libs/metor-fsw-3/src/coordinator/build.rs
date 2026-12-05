@@ -30,12 +30,11 @@ use super::config::{
     SystemConfig,
 };
 use super::error::BuildError;
-use super::params::MakeError;
 use super::params::Params;
 use super::run::{Coordinator, Entry};
 use super::status::{STATUS_PORT, SystemStatus};
-use super::step::{Step, StepState};
-use super::table::{MakeCx, MakeFn, SystemTable, TableEntry};
+use super::step::StepState;
+use super::table::{MakeCx, SystemTable, TableEntry};
 
 struct RingSpec {
     system: String,
@@ -89,28 +88,24 @@ impl CoordinatorConfig {
         if options.deterministic {
             self.clock.check_deterministic()?;
         }
-        index_by_id(&self)?;
         check_channels(&self)?;
-        let bindings = Bindings::collect(&self)?;
+        let bindings = Bindings::collect(&self, &index_by_id(&self)?)?;
         wire_io(&mut self.systems, &bindings)?;
         let records = Arc::new(table.records());
-        let mut plan = Plan::resolve(&self, table, &records, &bindings)?;
-        plan.check_ids()?;
-        plan.set_reader_counts();
+        let plan = Plan::resolve(&self, table, &records, &bindings)?;
         let rings = plan
             .rings
             .iter()
             .map(|spec| spec.allocate(self.ring_depth))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut threads = if options.deterministic { Threads::deterministic() } else { Threads::default() };
+        let mut threads = if options.deterministic {
+            Threads::deterministic()
+        } else {
+            Threads::default()
+        };
         let members = io_members(&plan, &bindings);
         let mut io = IoState::build(&self.resources, members)?;
-        let args = SharedMakeArgs {
-            seed: self.seed,
-            namespace: self.namespace.as_deref(),
-            records: &records,
-        };
-        let mut entries = make_systems(&plan, &rings, &mut threads, &mut io, args)?;
+        let mut entries = make_systems(&plan, &rings, &mut threads, &mut io, &self, &records)?;
         for group in threads.into_turned() {
             // PANIC Safety: a group always starts when constructing an entry.
             let first = entries.iter_mut().find(|e| e.name == group.first());
@@ -265,43 +260,19 @@ impl<'a> Plan<'a> {
             };
             for from in &input.from {
                 if let Some(ring) = self.producer_ring(&system.id, &input.port, from)? {
-                    self.systems[index].inputs[port].push(ring);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Sets each ring's reader count to the number of edges into it.
-    ///
-    /// A ring with no edges still gets one slot, because the ring format requires
-    /// at least one.
-    fn set_reader_counts(&mut self) {
-        for edge in self.systems.iter().flat_map(|s| s.inputs.iter().flatten()) {
-            self.rings[*edge].readers += 1;
-        }
-        for ring in &mut self.rings {
-            ring.readers = ring.readers.max(1);
-        }
-    }
-
-    /// Checks that every input edge reads the record id its port expects.
-    fn check_ids(&self) -> Result<(), BuildError> {
-        for system in &self.systems {
-            for (port, edges) in system.inputs.iter().enumerate() {
-                let def = &system.def.inputs[port];
-                for &ring in edges {
+                    let def = &self.systems[index].def.inputs[port];
                     let spec = &self.rings[ring];
                     if spec.port.id != def.id {
                         return Err(BuildError::IdMismatch {
-                            id: system.id.to_string(),
+                            id: system.id.clone(),
                             port: def.name.to_string(),
                             from: format!("{}.{}", spec.system, spec.port.name),
                             expected: def.id,
                             found: spec.port.id,
-                        }
-                        .at(system.location));
+                        });
                     }
+                    self.systems[index].inputs[port].push(ring);
+                    self.rings[ring].readers += 1;
                 }
             }
         }
@@ -321,13 +292,16 @@ impl SystemConfig {
         declared: &[PortDef],
         producer: impl Fn(&str, &PortRef) -> Result<Option<PortDef>, BuildError>,
     ) -> Result<Vec<(&str, PortDef)>, BuildError> {
-        let adapter = self.adapter.as_ref();
+        let channeled = matches!(self.adapter, Some(Adapter::Channel(_)));
         let mut edges = Vec::new();
         for input in &self.inputs {
-            if adapter.is_some_and(|a| a.reserves_input(&input.port)) {
-                return Err(BuildError::reserved_channel_port(&self.id, &input.port));
+            if channeled && input.port == ABORT_PORT {
+                return Err(BuildError::ReservedChannelPort {
+                    id: self.id.clone(),
+                    port: input.port.clone(),
+                });
             }
-            if adapter.is_some_and(|a| a.reads_input(&input.port)) {
+            if channeled && input.port == COMMANDS_PORT {
                 continue;
             }
             for from in &input.from {
@@ -347,44 +321,15 @@ impl SystemConfig {
     }
 }
 
-impl Adapter {
-    /// Whether a system behind the adapter may not take input `port`.
-    fn reserves_input(&self, port: &str) -> bool {
-        matches!(self, Self::Channel(_)) && port == ABORT_PORT
-    }
-
-    /// Whether the adapter reads input `port` itself, so the system never
-    /// sees it.
-    fn reads_input(&self, port: &str) -> bool {
-        matches!(self, Self::Channel(_)) && port == COMMANDS_PORT
-    }
-
-    /// Appends the adapter's ports to `def`.
-    ///
-    /// # Errors
-    /// Returns the name of a port of `def` that the adapter's ports take.
-    fn add_ports(&self, def: SystemDef, cx: &DefCx<'_>) -> Result<SystemDef, String> {
-        match self {
-            Self::Thread(_) => Ok(def),
-            Self::Channel(_) => crate::channel::def(def, cx),
-        }
-    }
-
-    /// Makes a system with `make`, behind the adapter.
-    ///
-    /// `cx.def` is the definition [`Adapter::add_ports`] returned.
-    fn make(&self, make: &Arc<MakeFn>, cx: MakeCx<'_>) -> Result<Box<dyn Step>, MakeError> {
-        match self {
-            Self::Thread(_) => make(cx),
-            Self::Channel(channel) => crate::channel::make_channel(make, channel, cx),
-        }
-    }
-}
-
 impl TableEntry {
     /// Checks that the type runs behind the adapter `system` gives it.
     fn check_adapter(&self, system: &SystemConfig) -> Result<(), BuildError> {
-        if self.adapters.accepts(system.adapter.as_ref()) {
+        let ok = if self.requires_channel {
+            matches!(system.adapter, Some(Adapter::Channel(_)))
+        } else {
+            self.kind.accepts(system.adapter.as_ref())
+        };
+        if ok {
             return Ok(());
         }
         let adapter = match &system.adapter {
@@ -410,7 +355,10 @@ fn wire_io(systems: &mut [SystemConfig], bindings: &Bindings) -> Result<(), Buil
     let members: Vec<usize> = (0..systems.len())
         .filter(|&m| bindings.holds(&systems[m].id))
         .collect();
-    let Some(points) = IoPoints::new(systems) else {
+    let points: Vec<usize> = (0..systems.len())
+        .filter(|&p| systems[p].ty == IO_TYPE)
+        .collect();
+    let Some(&last_io) = points.last() else {
         return match members.first() {
             Some(&m) => Err(BuildError::NoIoStep {
                 system: systems[m].id.clone(),
@@ -421,11 +369,11 @@ fn wire_io(systems: &mut [SystemConfig], bindings: &Bindings) -> Result<(), Buil
     };
     for m in members {
         let id = systems[m].id.clone();
-        let Some(next) = points.next(m) else {
+        let Some(next) = points.iter().copied().find(|&p| p > m) else {
             let error = BuildError::NoIoStepAfter { system: id };
             return Err(error.at(systems[m].location.as_ref()));
         };
-        let prev = points.prev(m);
+        let prev = points.iter().rev().copied().find(|&p| p < m).unwrap_or(last_io);
         let prev_id = systems[prev].id.clone();
         systems[next].inputs.push(InputConfig::new(&id, &id, IO_SQ));
         systems[prev]
@@ -434,36 +382,6 @@ fn wire_io(systems: &mut [SystemConfig], bindings: &Bindings) -> Result<(), Buil
         systems[m].inputs.push(InputConfig::new(IO_CQ, prev_id, id));
     }
     Ok(())
-}
-
-/// The positions of the `fsw.io` instances in the schedule, never empty.
-struct IoPoints {
-    positions: Vec<usize>,
-}
-
-impl IoPoints {
-    /// Collects the positions of `fsw.io` instances, or returns `None` if the
-    /// config has none.
-    fn new(systems: &[SystemConfig]) -> Option<Self> {
-        let positions: Vec<usize> = (0..systems.len())
-            .filter(|&position| systems[position].ty == IO_TYPE)
-            .collect();
-        (!positions.is_empty()).then_some(Self { positions })
-    }
-
-    /// The instance after `position`.
-    fn next(&self, position: usize) -> Option<usize> {
-        self.positions.iter().copied().find(|&p| p > position)
-    }
-
-    /// The instance before `position`, wrapping to the last.
-    fn prev(&self, position: usize) -> usize {
-        let before = self.positions.iter().rev().copied().find(|&p| p < position);
-        // PANIC Safety: `new` makes no `IoPoints` without a position.
-        before
-            .or(self.positions.last().copied())
-            .expect("an fsw.io")
-    }
 }
 
 /// Checks that no two systems use the same channel name.
@@ -510,8 +428,7 @@ impl SystemDef {
             Ok(ring.map(|ring| plan.rings[ring].port.clone()))
         })?;
         def.check_port_names(system)?;
-        def.check_leaves(&system.id)?;
-        def.check_alignment(&system.id)?;
+        def.check_ports(&system.id)?;
         def.check_outputs(system)?;
         Ok(def)
     }
@@ -527,7 +444,6 @@ impl SystemDef {
         records: &Records,
         producer: impl Fn(&str, &PortRef) -> Result<Option<PortDef>, BuildError>,
     ) -> Result<Self, BuildError> {
-        let adapter = system.adapter.as_ref();
         let edges = system.edges(&entry.def.inputs, producer)?;
         let inputs: Vec<(&str, &PortDef)> = edges.iter().map(|(port, def)| (*port, def)).collect();
         let cx = DefCx {
@@ -547,10 +463,11 @@ impl SystemDef {
                 ty: system.ty.clone(),
             });
         }
-        if let Some(adapter) = adapter {
-            def = adapter
-                .add_ports(def, &cx)
-                .map_err(|port| BuildError::reserved_channel_port(&system.id, &port))?;
+        if matches!(system.adapter, Some(Adapter::Channel(_))) {
+            def = crate::channel::def(def, &cx).map_err(|port| BuildError::ReservedChannelPort {
+                id: system.id.clone(),
+                port,
+            })?;
         }
         def.outputs.push(SystemStatus::port_def(&cx));
         Ok(def)
@@ -568,9 +485,9 @@ impl SystemDef {
         Ok(())
     }
 
-    /// Checks that no port's frame names a leaf twice.
-    fn check_leaves(&self, system: &str) -> Result<(), BuildError> {
-        for port in self.inputs.iter().chain(&self.outputs) {
+    /// Checks that no port's frame names a leaf twice or exceeds ring payload alignment.
+    fn check_ports(&self, system: &str) -> Result<(), BuildError> {
+        for port in self.ports_iter() {
             if let Some(leaf) = port.schema.duplicate_leaf() {
                 return Err(BuildError::DuplicateLeaf {
                     system: system.to_string(),
@@ -578,13 +495,6 @@ impl SystemDef {
                     leaf,
                 });
             }
-        }
-        Ok(())
-    }
-
-    /// Checks that no port needs more alignment than ring payloads get.
-    fn check_alignment(&self, system: &str) -> Result<(), BuildError> {
-        for port in self.inputs.iter().chain(&self.outputs) {
             if port.alignment > metor_fsw_3_ring::PAYLOAD_ALIGNMENT {
                 return Err(BuildError::UnsupportedFrameAlignment {
                     system: system.to_string(),
@@ -628,7 +538,10 @@ impl Bindings {
     ///
     /// Rejects a grant of an unknown or a sim resource, a holder the config
     /// does not have, and a parameter bound twice.
-    fn collect(config: &CoordinatorConfig) -> Result<Self, BuildError> {
+    fn collect(
+        config: &CoordinatorConfig,
+        systems: &HashMap<&str, usize>,
+    ) -> Result<Self, BuildError> {
         let mut bound = Self::default();
         for system in &config.systems {
             bound
@@ -643,7 +556,7 @@ impl Bindings {
                 (&sim.host, ResourceEnd::Host),
                 (&sim.device, ResourceEnd::Device),
             ] {
-                if !config.systems.iter().any(|s| s.id == holder.system) {
+                if !systems.contains_key(holder.system.as_str()) {
                     return Err(BuildError::UnknownHolder {
                         resource: id.clone(),
                         system: holder.system.clone(),
@@ -809,7 +722,7 @@ impl RingSpec {
         let capacity = ring_capacity(self.port.max_len, records).ok_or_else(too_large)?;
         let config = Config {
             capacity,
-            max_readers: self.readers,
+            max_readers: self.readers.max(1),
         };
         RingBuffer::create_in_memory(config).map_err(|_| too_large())
     }
@@ -825,21 +738,14 @@ fn ring_records(max_len: usize, depth: usize) -> usize {
     depth.min(fit).max(2)
 }
 
-/// The make arguments every system in the target shares.
-#[derive(Clone, Copy)]
-struct SharedMakeArgs<'a> {
-    seed: u64,
-    namespace: Option<&'a str>,
-    records: &'a Arc<Records>,
-}
-
 /// Makes every planned system, bound to its rings.
 fn make_systems(
     plan: &Plan<'_>,
     rings: &[RingBuffer],
     threads: &mut Threads,
     io: &mut IoState,
-    args: SharedMakeArgs<'_>,
+    config: &CoordinatorConfig,
+    records: &Arc<Records>,
 ) -> Result<Vec<Entry>, BuildError> {
     let mut entries = Vec::with_capacity(plan.systems.len());
     for system in &plan.systems {
@@ -866,13 +772,15 @@ fn make_systems(
             outputs,
             threads,
             io,
-            seed: args.seed,
-            namespace: args.namespace,
-            records: args.records,
+            seed: config.seed,
+            namespace: config.namespace.as_deref(),
+            records,
         };
         let step = match system.adapter {
-            Some(adapter) => adapter.make(&system.entry.make, cx),
-            None => (system.entry.make)(cx),
+            Some(Adapter::Channel(channel)) => {
+                crate::channel::make_channel(&system.entry.make, channel, cx)
+            }
+            Some(Adapter::Thread(_)) | None => (system.entry.make)(cx),
         }
         .map_err(|source| {
             let id = system.id.to_string();
@@ -1002,7 +910,7 @@ mod tests {
                 io: None,
             };
             assert_eq!(
-                def.check_alignment("test"),
+                def.check_ports("test"),
                 Err(BuildError::UnsupportedFrameAlignment {
                     system: "test".into(),
                     port: "aligned".into(),
@@ -1059,7 +967,7 @@ mod tests {
             io: None,
         };
         let imu = Output::<utils::Imu>::def(&DefCx::empty(), "imu");
-        assert_eq!(def(imu).check_leaves("instance"), Ok(()));
+        assert_eq!(def(imu).check_ports("instance"), Ok(()));
         let collide = Output::<utils::Collide>::def(&DefCx::empty(), "collide");
         let expected = BuildError::DuplicateLeaf {
             system: "instance".into(),
@@ -1067,7 +975,7 @@ mod tests {
             leaf: "collide.x".into(),
         };
         assert_eq!(
-            def(collide.clone()).check_leaves("instance"),
+            def(collide.clone()).check_ports("instance"),
             Err(expected.clone())
         );
         let input = crate::SystemDef {
@@ -1075,7 +983,7 @@ mod tests {
             outputs: Vec::new(),
             ..def(imu_def())
         };
-        assert_eq!(input.check_leaves("instance"), Err(expected));
+        assert_eq!(input.check_ports("instance"), Err(expected));
     }
 
     fn imu_def() -> PortDef {
@@ -1684,7 +1592,8 @@ mod tests {
         #[test]
         fn test_io_wiring_follows_step_order() {
             let config = config(nominal(), "a", "b");
-            let bindings = Bindings::collect(&config).unwrap();
+            let index = index_by_id(&config).unwrap();
+            let bindings = Bindings::collect(&config, &index).unwrap();
             let mut systems = config.systems;
             wire_io(&mut systems, &bindings).unwrap();
             let ports = |s: &SystemConfig| {

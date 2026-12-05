@@ -133,15 +133,7 @@ pub fn system_params_derive(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn system(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if !attr.is_empty() {
-        return syn::Error::new_spanned(
-            proc_macro2::TokenStream::from(attr),
-            "`#[system]` does not take arguments",
-        )
-        .to_compile_error()
-        .into();
-    }
-    system_attr::system(item)
+    system_attr::system(attr, item)
 }
 
 /// Turns an `async fn` into a sequence.
@@ -160,15 +152,36 @@ pub fn system(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn sequence(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if !attr.is_empty() {
-        return syn::Error::new_spanned(
-            proc_macro2::TokenStream::from(attr),
-            "`#[sequence]` does not take arguments",
-        )
-        .to_compile_error()
-        .into();
+    system_attr::sequence(attr, item)
+}
+
+/// Default snake_case record name, unless `explicit` overrides it.
+pub(crate) fn record_name(ident: &Ident, explicit: Option<String>) -> String {
+    use convert_case::{Case, Casing};
+    explicit.unwrap_or_else(|| ident.to_string().to_case(Case::Snake))
+}
+
+/// Optional `const DEPTH: usize = ...;` override for a derived record.
+pub(crate) fn depth_const(depth: Option<usize>) -> Option<proc_macro2::TokenStream> {
+    depth.map(|depth| quote! { const DEPTH: usize = #depth; })
+}
+
+/// Returns the single field matching `is_stamp`, or an error if more than one matches.
+pub(crate) fn single_timestamp<'a, F, T: quote::ToTokens>(
+    fields: &'a [F],
+    attr: &str,
+    is_stamp: impl Fn(&F) -> bool,
+    span_of: impl Fn(&F) -> &T,
+) -> syn::Result<Option<&'a F>> {
+    let mut stamps = fields.iter().filter(|f| is_stamp(f));
+    let first = stamps.next();
+    if let Some(extra) = stamps.next() {
+        return Err(syn::Error::new_spanned(
+            span_of(extra),
+            format!("only one field can be marked {attr}"),
+        ));
     }
-    system_attr::sequence(item)
+    Ok(first)
 }
 
 /// Returns the path generated code uses to reach `metor-fsw-3`.

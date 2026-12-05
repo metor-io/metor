@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar, cast, overload
 
 from ._composite import Composite, Scope
-from ._config import ConfigError, duration, simulated_clock, wall_clock
+from ._config import ConfigError, simulated_clock, wall_clock
 from ._generated import CHANNEL_PORTS, COMMANDS_PORT, Io, ResourceStatus
 from ._io import Kind, ResourceHandle, SimKind
 from ._model import Loop, OutPort, Pack, Record, Source, System, _json, _out_node, _sources
@@ -125,9 +125,8 @@ class Target:
             raise ConfigError(f"ring_depth must be an integer >= 1, got {ring_depth!r}")
         if isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed < (1 << 64)):
             raise ConfigError(f"seed must be an integer in [0, 2^64), got {seed!r}")
-        wall_clock(cycle_rate)
-        if sim_dt is not None:
-            duration(sim_dt, "sim_dt")
+        clock = wall_clock(cycle_rate)
+        self._clock_cfg = simulated_clock(sim_dt, epoch) if sim_dt is not None else clock
         self.epoch = epoch
         self.seed = seed
         self.cycle_rate = float(cycle_rate)
@@ -261,8 +260,6 @@ class Target:
         system._bind(self, name)
         for pack in (system._pack, *system._record_packs):
             self._packs.setdefault(pack.id, pack)
-        system._name = name
-        system._target = self
         systems.append(_Entry(name, system, adapter))
         handle = SystemHandle(name, self, system)
         self._handles[name] = handle
@@ -335,7 +332,7 @@ class Target:
         """
         self._check_commands()
         coordinator: dict[str, Any] = {
-            "clock": self._clock(),
+            "clock": self._clock_cfg,
             "ring_depth": self.ring_depth,
             "namespace": self.namespace,
             "systems": self._steps(),
@@ -385,7 +382,7 @@ class Target:
         parameter holding each of its ends, and raises `ConfigError` if either
         end has no holder."""
         if not isinstance(resource.kind, SimKind):
-            return resource.to_json()
+            return resource.kind.to_json()
         ends: dict[str, dict[str, str]] = {}
         for entry in self._systems + self._sims:
             for param, grant in entry.system._grants.items():
@@ -444,11 +441,6 @@ class Target:
         if system._location is not None:
             entry["location"] = system._location
         return entry
-
-    def _clock(self) -> dict[str, Any]:
-        if self.sim_dt is not None:
-            return simulated_clock(self.sim_dt, self.epoch)
-        return wall_clock(self.cycle_rate)
 
 
 def _adapter(

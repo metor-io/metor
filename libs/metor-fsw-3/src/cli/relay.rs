@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use metor_proto_wkt::LogLevel;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::diagnostic;
 use super::ui::Ui;
@@ -34,9 +35,9 @@ impl Relay {
     /// Shows one line of a child's stdout. A line that is not an event is
     /// shown as it is.
     pub fn line(&self, line: &str) {
-        let shown = serde_json::from_str::<Value>(line)
+        let shown = serde_json::from_str::<WireEvent>(line)
             .ok()
-            .and_then(|value| self.event(&value));
+            .and_then(|event| self.emit(event));
         if shown.is_none() {
             self.output(line);
         }
@@ -54,112 +55,131 @@ impl Relay {
         rows
     }
 
-    fn event(&self, value: &Value) -> Option<()> {
-        match value["type"].as_str()? {
-            "log" => self.log(value),
-            "diagnostic" => {
-                self.ui.emit(Event::Diagnostic(&*report(value)?));
-                Some(())
+    fn emit(&self, event: WireEvent) -> Option<()> {
+        match event {
+            WireEvent::Log {
+                secs,
+                level,
+                target,
+                system,
+                message,
+                fields,
+            } => {
+                let target = target.as_deref().map(|name| {
+                    let hue = self
+                        .namespaces
+                        .iter()
+                        .position(|ns| ns == name)
+                        .unwrap_or(0);
+                    (name, hue)
+                });
+                let fields: Vec<(Cow<'static, str>, Cow<'static, str>)> = fields
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let text = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                        (k.into(), text.into())
+                    })
+                    .collect();
+                self.ui.emit(Event::Log(&LogLine {
+                    elapsed: secs.and_then(|s| Duration::try_from_secs_f64(s).ok()),
+                    level: level.into(),
+                    source: Source {
+                        target,
+                        system: &system,
+                    },
+                    message: &message,
+                    fields: &fields,
+                }));
             }
-            "ended" => {
-                let rows = summary_rows(value)?;
+            WireEvent::Diagnostic {
+                code,
+                message,
+                help,
+                file,
+                line,
+            } => {
+                let at = file.zip(line).map(|(file, line)| Location { file, line });
+                self.ui
+                    .emit(Event::Diagnostic(&*diagnostic::from_parts(code, message, help, at)));
+            }
+            WireEvent::Ended { targets } => {
+                let rows: Vec<TargetSummary> = targets
+                    .into_iter()
+                    .map(|row| {
+                        Some(TargetSummary {
+                            name: row.name,
+                            cycles: row.cycles,
+                            max_cycle: Duration::try_from_secs_f64(row.max_cycle_secs).ok()?,
+                            overruns: row.overruns,
+                        })
+                    })
+                    .collect::<Option<_>>()?;
                 self.rows
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend(rows);
-                Some(())
             }
-            "output" => {
-                self.ui
-                    .emit(Event::Output(value["text"].as_str()?.as_bytes()));
-                Some(())
-            }
-            _ => None,
+            WireEvent::Output { text } => self.ui.emit(Event::Output(text.as_bytes())),
         }
-    }
-
-    fn log(&self, value: &Value) -> Option<()> {
-        let target = value["target"].as_str().map(|name| {
-            let hue = self
-                .namespaces
-                .iter()
-                .position(|ns| ns == name)
-                .unwrap_or(0);
-            (name, hue)
-        });
-        let fields = fields(&value["fields"]);
-        self.ui.emit(Event::Log(&LogLine {
-            elapsed: value["secs"]
-                .as_f64()
-                .and_then(|secs| Duration::try_from_secs_f64(secs).ok()),
-            level: level(value["level"].as_str()?)?,
-            source: Source {
-                target,
-                system: value["system"].as_str()?,
-            },
-            message: value["message"].as_str()?,
-            fields: &fields,
-        }));
         Some(())
     }
 }
 
-fn level(name: &str) -> Option<LogLevel> {
-    Some(match name {
-        "trace" => LogLevel::Trace,
-        "debug" => LogLevel::Debug,
-        "info" => LogLevel::Info,
-        "warn" => LogLevel::Warn,
-        "error" => LogLevel::Error,
-        _ => return None,
-    })
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireEvent {
+    Log {
+        secs: Option<f64>,
+        level: WireLevel,
+        target: Option<String>,
+        system: String,
+        message: String,
+        #[serde(default)]
+        fields: Map<String, Value>,
+    },
+    Diagnostic {
+        code: String,
+        message: String,
+        help: Option<String>,
+        file: Option<String>,
+        line: Option<u32>,
+    },
+    Ended {
+        targets: Vec<WireSummary>,
+    },
+    Output {
+        text: String,
+    },
 }
 
-fn fields(value: &Value) -> Vec<(Cow<'static, str>, Cow<'static, str>)> {
-    let Some(map) = value.as_object() else {
-        return Vec::new();
-    };
-    map.iter()
-        .map(|(key, value)| {
-            let text = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_string);
-            (key.clone().into(), text.into())
-        })
-        .collect()
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
 }
 
-fn report(value: &Value) -> Option<miette::Report> {
-    let text = |key: &str| value[key].as_str().map(str::to_string);
-    let at = text("file")
-        .zip(value["line"].as_u64())
-        .and_then(|(file, line)| {
-            Some(Location {
-                file,
-                line: u32::try_from(line).ok()?,
-            })
-        });
-    Some(diagnostic::from_parts(
-        text("code")?,
-        text("message")?,
-        text("help"),
-        at,
-    ))
+impl From<WireLevel> for LogLevel {
+    fn from(level: WireLevel) -> Self {
+        match level {
+            WireLevel::Trace => Self::Trace,
+            WireLevel::Debug => Self::Debug,
+            WireLevel::Info => Self::Info,
+            WireLevel::Warn => Self::Warn,
+            WireLevel::Error => Self::Error,
+        }
+    }
 }
 
-fn summary_rows(value: &Value) -> Option<Vec<TargetSummary>> {
-    value["targets"]
-        .as_array()?
-        .iter()
-        .map(|row| {
-            Some(TargetSummary {
-                name: row["name"].as_str()?.to_string(),
-                cycles: row["cycles"].as_u64()?,
-                max_cycle: Duration::try_from_secs_f64(row["max_cycle_secs"].as_f64()?).ok()?,
-                overruns: row["overruns"].as_u64()?,
-            })
-        })
-        .collect()
+#[derive(Deserialize)]
+struct WireSummary {
+    name: String,
+    cycles: u64,
+    max_cycle_secs: f64,
+    overruns: u64,
 }
 
 #[cfg(test)]

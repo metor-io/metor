@@ -174,45 +174,6 @@ pub enum Adapter {
     Channel(ChannelConfig),
 }
 
-/// The adapters a system type runs behind. `bare` is running behind none.
-#[cfg(feature = "host")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Adapters {
-    pub bare: bool,
-    pub thread: bool,
-    pub channel: bool,
-}
-
-#[cfg(feature = "host")]
-impl Default for Adapters {
-    fn default() -> Self {
-        Self {
-            bare: true,
-            thread: true,
-            channel: true,
-        }
-    }
-}
-
-#[cfg(feature = "host")]
-impl Adapters {
-    /// Running behind no adapter or a channel, but never on a thread.
-    pub const OFF_THREAD: Self = Self {
-        bare: true,
-        thread: false,
-        channel: true,
-    };
-
-    /// Whether the type runs behind `adapter`, or behind none for `None`.
-    pub fn accepts(self, adapter: Option<&Adapter>) -> bool {
-        match adapter {
-            None => self.bare,
-            Some(Adapter::Thread(_)) => self.thread,
-            Some(Adapter::Channel(_)) => self.channel,
-        }
-    }
-}
-
 /// Configures a channel.
 ///
 /// Commands find the channel by `name`. `start` sets whether its system runs at
@@ -273,7 +234,7 @@ pub struct ChannelNameTooLong(pub String);
 /// Serializes an [`Adapter`] as either a `thread` key or a `channel` key.
 mod adapter_keys {
     use serde::de::Error;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
 
     use super::{Adapter, ChannelConfig};
 
@@ -285,27 +246,15 @@ mod adapter_keys {
         channel: Option<ChannelConfig>,
     }
 
-    #[derive(Default, Serialize)]
-    struct KeysRef<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        thread: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        channel: Option<&'a ChannelConfig>,
-    }
-
     pub fn serialize<S: Serializer>(adapter: &Option<Adapter>, s: S) -> Result<S::Ok, S::Error> {
-        let keys = match adapter {
-            Some(Adapter::Thread(thread)) => KeysRef {
-                thread: Some(thread),
-                ..KeysRef::default()
-            },
-            Some(Adapter::Channel(channel)) => KeysRef {
-                channel: Some(channel),
-                ..KeysRef::default()
-            },
-            None => KeysRef::default(),
-        };
-        keys.serialize(s)
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(usize::from(adapter.is_some())))?;
+        match adapter {
+            Some(Adapter::Thread(thread)) => map.serialize_entry("thread", thread)?,
+            Some(Adapter::Channel(channel)) => map.serialize_entry("channel", channel)?,
+            None => {}
+        }
+        map.end()
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Adapter>, D::Error> {
@@ -608,24 +557,6 @@ mod tests {
             serde_json::from_str::<CoordinatorConfig>(&text).unwrap(),
             config
         );
-    }
-
-    #[test]
-    fn test_adapters_accept() {
-        let thread = Adapter::Thread("gps".into());
-        let all = Adapters::default();
-        assert!(all.accepts(None) && all.accepts(Some(&thread)));
-        let bare = Adapters {
-            thread: false,
-            ..all
-        };
-        assert!(bare.accepts(None));
-        assert!(!bare.accepts(Some(&thread)));
-        let none = Adapters {
-            bare: false,
-            ..bare
-        };
-        assert!(!none.accepts(None));
     }
 
     fn adapter_of(text: &str) -> Result<Option<Adapter>, serde_json::Error> {

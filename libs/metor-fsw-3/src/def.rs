@@ -112,19 +112,26 @@ impl DefCx<'_> {
     /// Returns a definition for output `port` carrying `record`, with a frame
     /// re-rooted at the port's own path.
     fn record_output(&self, port: &str, record: &str) -> Result<PortDef, DefError> {
-        let mut def = self.records.port_def(port, record)?;
-        let from = self
+        let known = self
             .records
             .get(record)
-            .map_or("", |known| known.name.as_ref());
-        def.schema = def
+            .ok_or_else(|| DefError::UnknownRecord {
+                port: port.to_string(),
+                record: record.to_string(),
+            })?;
+        let schema = known
             .schema
-            .reroot(from, &self.port_path(port))
+            .clone()
+            .reroot(&known.name, &self.port_path(port))
             .map_err(|e| DefError::Reroot {
                 port: port.to_string(),
                 message: e.to_string(),
             })?;
-        Ok(def)
+        Ok(PortDef {
+            name: port.to_string().into(),
+            schema,
+            ..known.clone()
+        })
     }
 
     /// Returns `{namespace}.{id}.{port}`, leaving out any part that is empty.

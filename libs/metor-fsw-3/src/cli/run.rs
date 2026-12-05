@@ -113,7 +113,7 @@ pub enum RunError {
     #[diagnostic(code(M0105), help("each fix is listed under its check"))]
     Doctor(String),
     #[error("nothing in the deployment is named `{name}`")]
-    #[diagnostic(code(M0104), help("{}", crate::cli::diagnostic::suggest(.name, .known, crate::cli::diagnostic::SHOW_NAMES)))]
+    #[diagnostic(code(M0104), help("{}", crate::cli::diagnostic::suggest(.name, .known, "names")))]
     NoSuchName { name: String, known: Vec<String> },
     #[error("`{name}` cannot name a project: {why}")]
     #[diagnostic(

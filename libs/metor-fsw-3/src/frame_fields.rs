@@ -132,11 +132,7 @@ impl FieldTable {
     pub fn element(&self, path: &str) -> Result<Leaf, ElementError> {
         let (leaf, rest) = self.prefix_of(path).ok_or(ElementError::Unknown)?;
         let indices = indices(rest).ok_or(ElementError::Unknown)?;
-        let (off, len) = locate(&leaf.shape, leaf.ty.size(), &indices)?;
-        let shape = leaf
-            .shape
-            .get(indices.len()..)
-            .ok_or(ElementError::Unknown)?;
+        let (off, len, shape) = locate(&leaf.shape, leaf.ty.size(), &indices)?;
         let offset = u32::try_from(off)
             .ok()
             .and_then(|off| leaf.offset.checked_add(off));
@@ -175,9 +171,13 @@ fn indices(rest: &str) -> Option<Vec<usize>> {
     rest.split('.').map(index).collect()
 }
 
-/// `(offset, len)` in bytes of the element at `indices` of a `shape` of
-/// `size`-byte elements, relative to the leaf.
-fn locate(shape: &[usize], size: usize, indices: &[usize]) -> Result<(usize, usize), ElementError> {
+/// `(offset, len, remaining_shape)` in bytes of the element at `indices` of a
+/// `shape` of `size`-byte elements, relative to the leaf.
+fn locate<'a>(
+    shape: &'a [usize],
+    size: usize,
+    indices: &[usize],
+) -> Result<(usize, usize, &'a [usize]), ElementError> {
     let unknown = ElementError::Unknown;
     let (head, tail) = (
         shape.get(..indices.len()).ok_or(unknown)?,
@@ -199,7 +199,7 @@ fn locate(shape: &[usize], size: usize, indices: &[usize]) -> Result<(usize, usi
             .ok_or(unknown)?;
         stride = stride.checked_mul(d).ok_or(unknown)?;
     }
-    Ok((off, len))
+    Ok((off, len, tail))
 }
 
 /// A canonical decimal index: digits only, no leading zero but "0".
@@ -285,7 +285,7 @@ mod proofs {
         let (shape, indices) = (&dims[..rank], &idx[..count]);
         let inside = indices.iter().zip(shape).all(|(i, d)| i < d);
         match locate(shape, size, indices) {
-            Ok((off, len)) => {
+            Ok((off, len, _)) => {
                 assert!(inside);
                 assert!(off + len <= size * shape.iter().product::<usize>());
             }

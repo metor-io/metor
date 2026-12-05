@@ -52,14 +52,6 @@ const RESERVED_NAMES: [&str; 10] = [
     "signature",
 ];
 
-/// Python's hard keywords.
-const KEYWORDS: [&str; 35] = [
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
-
 /// A view of a frame's leaves, `(path, signature)` in vtable order.
 struct Tree<'a> {
     leaves: &'a [(String, String)],
@@ -213,13 +205,8 @@ fn relative<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix)?.strip_prefix('.')
 }
 
-fn join(prefix: &str, segment: &str) -> String {
-    if prefix.is_empty() {
-        segment.to_string()
-    } else {
-        format!("{prefix}.{segment}")
-    }
-}
+use super::module::python_string as quoted;
+use super::port_stub::{PYTHON_KEYWORDS, join};
 
 /// The Python name of a segment: itself, with `_` after a keyword or a
 /// reserved name, or `None` when it is not an identifier.
@@ -231,7 +218,8 @@ pub(crate) fn py_name(segment: &str) -> Option<String> {
     if !ident {
         return None;
     }
-    if KEYWORDS.contains(&segment) || RESERVED_NAMES.contains(&segment) {
+    // `PYTHON_KEYWORDS` puts `"self"` last; hard keywords are `..35`.
+    if PYTHON_KEYWORDS[..35].contains(&segment) || RESERVED_NAMES.contains(&segment) {
         return Some(format!("{segment}_"));
     }
     Some(segment.to_string())
@@ -295,10 +283,6 @@ fn mapped_type(signature: &str) -> String {
 
 fn field_type(signature: &str) -> String {
     format!("Field[Literal[{}]]", quoted(signature))
-}
-
-fn quoted(text: &str) -> String {
-    serde_json::Value::String(text.to_string()).to_string()
 }
 
 #[cfg(test)]

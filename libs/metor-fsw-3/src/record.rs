@@ -480,6 +480,52 @@ impl Payload for Bytes {
     }
 }
 
+/// Implements [`Payload`] and [`Record`] for a postcard-encoded message type.
+macro_rules! postcard_record {
+    (
+        $ty:ty,
+        name = $name:expr,
+        max_len = $max_len:expr
+        $(, depth = $depth:expr)?
+        $(, schema = $schema:ty)?
+        $(, timestamp = |$s:ident| $ts:expr)?
+        $(,)?
+    ) => {
+        impl $crate::record::Payload for $ty {
+            type Read<'a> = Self;
+
+            $(
+                fn timestamp(&self) -> Option<$crate::Timestamp> {
+                    let $s = self;
+                    $ts
+                }
+            )?
+
+            fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], $crate::record::EncodeError> {
+                $crate::record::postcard::encode(self, buf)
+            }
+
+            fn decode(bytes: &[u8]) -> Result<Self, $crate::record::DecodeError> {
+                $crate::record::postcard::decode(bytes)
+            }
+        }
+
+        impl $crate::record::Record for $ty {
+            const NAME: &'static str = $name;
+            const MAX_LEN: usize = $max_len;
+            $(const DEPTH: usize = $depth;)?
+
+            fn schema_with_root(_root: &str) -> $crate::record::RecordSchema {
+                $crate::record::RecordSchema::postcard::<$crate::record::postcard_record!(@schema $ty $(, $schema)?)>(Self::NAME)
+            }
+        }
+    };
+    (@schema $ty:ty) => { $ty };
+    (@schema $ty:ty, $schema:ty) => { $schema };
+}
+
+pub(crate) use postcard_record;
+
 #[cfg(test)]
 mod tests {
     use metor_proto::types::ComponentId;

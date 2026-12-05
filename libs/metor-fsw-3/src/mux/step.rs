@@ -7,6 +7,7 @@ use crate::fn_system::Bound;
 use crate::log::Log;
 use crate::port::{DynInputs, DynOutputs};
 
+use super::cal::f64_at;
 use super::params::MuxParams;
 use super::plan::{Plan, Stamp, Trigger, apply};
 
@@ -45,10 +46,7 @@ impl Mux {
     /// Resolves `params` against the bound ports and allocates staging.
     pub fn new(params: MuxParams, bound: &Bound<'_>) -> Result<Self, MakeError> {
         let plan = Plan::resolve(&params, bound)?;
-        let triggers = plan.outs.iter().fold(0, |mask, out| match out.on {
-            Trigger::Input(i) => mask | bit(usize::from(i)),
-            _ => mask,
-        });
+        let triggers = plan.trigger_mask();
         let outs = plan
             .outs
             .iter()
@@ -209,14 +207,12 @@ fn bit(i: usize) -> u64 {
 }
 
 fn read_stamp(record: &[u8], at: u32) -> Option<Timestamp> {
-    let at = at as usize;
-    let bytes = record.get(at..at.checked_add(8)?)?;
+    let bytes = record.get(f64_at(at)?)?;
     Some(Timestamp(i64::from_le_bytes(bytes.try_into().ok()?)))
 }
 
 fn write_stamp(staging: &mut [u8], at: u32, stamp: Timestamp) {
-    let at = at as usize;
-    if let Some(bytes) = at.checked_add(8).and_then(|end| staging.get_mut(at..end)) {
+    if let Some(bytes) = f64_at(at).and_then(|r| staging.get_mut(r)) {
         bytes.copy_from_slice(&stamp.0.to_le_bytes());
     }
 }

@@ -1,6 +1,5 @@
 //! `#[derive(Record)]` for messages encoded with postcard.
 
-use convert_case::{Case, Casing};
 use darling::ast;
 use darling::{FromDeriveInput, FromField};
 use proc_macro::TokenStream;
@@ -41,27 +40,19 @@ pub fn record(input: TokenStream) -> TokenStream {
         Ok(fsw) => fsw,
         Err(e) => return e.to_compile_error().into(),
     };
-    let name = raw
-        .name
-        .unwrap_or_else(|| raw.ident.to_string().to_case(Case::Snake));
+    let name = crate::record_name(&raw.ident, raw.name);
     let max_len = match raw.max_len {
         Some(len) => quote! { #len },
         None => quote! { <Self as #fsw::MaxSize>::POSTCARD_MAX_SIZE },
     };
-    let depth = raw
-        .depth
-        .map(|depth| quote! { const DEPTH: usize = #depth; });
+    let depth = crate::depth_const(raw.depth);
     // PANIC Safety: darling's `supports(struct_any)` rejects every other
     // shape before this point.
     let fields = raw.data.as_ref().take_struct().expect("a struct").fields;
-    let mut stamps = fields.into_iter().filter(|f| f.timestamp);
-    let stamp = stamps.next();
-    if let Some(extra) = stamps.next() {
-        let message = "only one field can be marked #[record(timestamp)]";
-        return syn::Error::new_spanned(&extra.ty, message)
-            .to_compile_error()
-            .into();
-    }
+    let stamp = match crate::single_timestamp(&fields, "#[record(timestamp)]", |f| f.timestamp, |f| &f.ty) {
+        Ok(stamp) => stamp,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let timestamp = match stamp {
         None => None,
         Some(RecordField {

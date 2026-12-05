@@ -5,8 +5,9 @@ use core::sync::atomic::AtomicU32;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use metor_fsw_3_ring::{NoWake, WakeSink};
+use metor_fsw_3_ring::NoWake;
 use metor_proto::types::Timestamp;
+use metor_proto_wkt::LogEvent;
 
 use crate::{
     Rng,
@@ -24,6 +25,7 @@ use crate::{
 };
 
 use super::path::ParamPath;
+use super::set::LOG_PORT;
 
 /// Hands out port bindings to parameters, in parameter order.
 ///
@@ -33,6 +35,14 @@ use super::path::ParamPath;
 pub struct Bindings<B> {
     items: std::vec::IntoIter<B>,
     spare: usize,
+}
+
+impl<B> core::fmt::Debug for Bindings<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Bindings")
+            .field("remaining", &self.items.len())
+            .finish()
+    }
 }
 
 impl<B> Bindings<B> {
@@ -63,26 +73,7 @@ impl<B> Bindings<B> {
 }
 
 /// Bound inputs, waiting to be handed to parameters.
-pub struct Views<W: WakeSink> {
-    pub(crate) bindings: Bindings<InputBinding<W>>,
-}
-
-impl<W: WakeSink> core::fmt::Debug for Views<W> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Views")
-            .field("remaining", &self.bindings.items.len())
-            .finish()
-    }
-}
-
-impl<W: WakeSink> Views<W> {
-    /// Wraps `inputs`, of which `declared` belong to declared parameters.
-    pub(crate) fn new(inputs: Vec<InputBinding<W>>, declared: usize) -> Self {
-        Self {
-            bindings: Bindings::new(inputs, declared),
-        }
-    }
-}
+pub type Views<W> = Bindings<InputBinding<W>>;
 
 /// Bound outputs, waiting to be handed to parameters, and the instance they
 /// belong to.
@@ -253,6 +244,13 @@ impl Defs {
     pub(crate) fn param_outputs(&self) -> usize {
         self.outputs.len() - usize::from(self.io.is_some())
     }
+
+    /// Appends the `log` output port and returns its index.
+    pub(crate) fn push_log(&mut self, cx: &DefCx<'_>) -> usize {
+        let log = self.outputs.len();
+        self.outputs.push(Output::<LogEvent>::def(cx, LOG_PORT));
+        log
+    }
 }
 
 /// A name `names` holds twice.
@@ -350,7 +348,13 @@ pub trait Param<W: InputWake> {
     /// Declares the ports this parameter takes under the config in `cx`.
     ///
     /// Names them after `at` and appends them to `defs`.
-    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError>;
+    fn append_defs(
+        _at: &ParamPath<'_>,
+        _cx: &DefCx<'_>,
+        _defs: &mut Defs,
+    ) -> Result<(), DefError> {
+        Ok(())
+    }
 
     /// Binds this parameter's input, if it has one, from `views`.
     fn bind_in(views: &mut Views<W>) -> Self::In;
@@ -400,7 +404,7 @@ impl<T: Frame + Copy> Refresh for SampleRefresh<'_, T> {
 fn bind_input<T: Record + ?Sized, W: InputWake>(views: &mut Views<W>) -> Input<T, W> {
     // PANIC Safety: the coordinator binds one list per declared input;
     // a mismatch is a coordinator bug.
-    let binding = views.bindings.next().expect("one binding per input param");
+    let binding = views.next().expect("one binding per input param");
     Input::new(binding.views)
 }
 
@@ -539,10 +543,6 @@ impl<W: InputWake> Param<W> for Records {
     type Out = Arc<Records>;
     type Item<'a> = &'a Records;
 
-    fn append_defs(_at: &ParamPath<'_>, _cx: &DefCx<'_>, _defs: &mut Defs) -> Result<(), DefError> {
-        Ok(())
-    }
-
     fn bind_in(_views: &mut Views<W>) {}
 
     fn bind_out(_at: &ParamPath<'_>, writers: &mut Writers) -> Result<Arc<Records>, MakeError> {
@@ -608,7 +608,7 @@ impl<W: InputWake> Param<W> for DynInputs<W> {
     }
 
     fn bind_in(views: &mut Views<W>) -> Self::In {
-        DynInputs::new(views.bindings.take())
+        DynInputs::new(views.take())
     }
 
     fn bind_out(_at: &ParamPath<'_>, _writers: &mut Writers) -> Result<(), MakeError> {
@@ -662,10 +662,6 @@ impl Param<NoWake> for Timestamp {
     type Out = ();
     type Item<'a> = Timestamp;
 
-    fn append_defs(_at: &ParamPath<'_>, _cx: &DefCx<'_>, _defs: &mut Defs) -> Result<(), DefError> {
-        Ok(())
-    }
-
     fn bind_in(_views: &mut Views<NoWake>) {}
 
     fn bind_out(_at: &ParamPath<'_>, _writers: &mut Writers) -> Result<(), MakeError> {
@@ -710,10 +706,6 @@ impl Param<NoWake> for Seq<'static> {
     type Out = ();
     type Item<'a> = &'a Seq<'a>;
 
-    fn append_defs(_at: &ParamPath<'_>, _cx: &DefCx<'_>, _defs: &mut Defs) -> Result<(), DefError> {
-        Ok(())
-    }
-
     fn bind_in(_views: &mut Views<NoWake>) {}
 
     fn bind_out(_at: &ParamPath<'_>, _writers: &mut Writers) -> Result<(), MakeError> {
@@ -729,10 +721,6 @@ impl<W: InputWake> Param<W> for Log {
     type In = ();
     type Out = Log;
     type Item<'a> = &'a mut Log;
-
-    fn append_defs(_at: &ParamPath<'_>, _cx: &DefCx<'_>, _defs: &mut Defs) -> Result<(), DefError> {
-        Ok(())
-    }
 
     fn bind_in(_views: &mut Views<W>) {}
 

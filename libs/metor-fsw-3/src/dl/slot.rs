@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::coordinator::{
-    Adapters, EndReason, LoadError, MakeCx, MakeError, Occupant, ParamError, Step, StepCx,
-    SystemKind, TableEntry,
+    EndReason, LoadError, MakeCx, MakeError, Occupant, ParamError, Step, StepCx, SystemKind,
+    TableEntry,
 };
 use crate::def::{DefCx, DefError};
 use crate::dl::PackKind;
@@ -37,8 +37,8 @@ const SLOT_NAME: &str = "dl_slot";
 
 /// A slot's params.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct SlotParams {
-    pub(crate) allow: Vec<Candidate>,
+pub(crate) struct SlotParams<C = Candidate> {
+    pub(crate) allow: Vec<C>,
     #[serde(default)]
     pub(crate) initial: Option<String>,
 }
@@ -95,11 +95,7 @@ impl TableEntry {
     pub(crate) fn dl_slot() -> Self {
         Self {
             kind: SystemKind::Cyclic,
-            adapters: Adapters {
-                bare: false,
-                thread: false,
-                channel: true,
-            },
+            requires_channel: true,
             def: SystemDef {
                 name: SLOT_NAME.into(),
                 inputs: Vec::new(),
@@ -152,36 +148,40 @@ impl Resolved {
     /// and then checked to make sure the opened file is the one that was
     /// hashed.
     fn open_dylib(&self) -> Result<Pack, LoadError> {
-        let io_error = |e: std::io::Error| LoadError::Open(e.to_string());
-        if is_verified(&self.path, self.hash) {
-            // SAFETY: the library is already mapped and verified against `self.hash`.
-            let pack = unsafe { DlPack::open(&self.path) };
-            return Ok(Pack::Dl(pack.map_err(|e| LoadError::Open(e.to_string()))?));
+        let open_err = |e: &dyn core::fmt::Display| LoadError::Open(e.to_string());
+        let verified = is_verified(&self.path, self.hash);
+        let hashed = if verified {
+            None
+        } else {
+            let hashed = store::Hashed::of(&self.path).map_err(|e| open_err(&e))?;
+            if hashed.hash != self.hash {
+                return Err(LoadError::Hash(self.name.clone()));
+            }
+            Some(hashed)
+        };
+        // SAFETY: the library is either already mapped and verified against
+        // `self.hash`, or was just hashed in the store with matching bytes.
+        let pack = unsafe { DlPack::open(&self.path) }.map_err(|e| open_err(&e))?;
+        if let Some(hashed) = hashed {
+            if !hashed.still_at(&self.path).map_err(|e| open_err(&e))? {
+                return Err(LoadError::Hash(self.name.clone()));
+            }
+            mark_verified(&self.path, self.hash);
         }
-        let hashed = store::Hashed::of(&self.path).map_err(io_error)?;
-        if hashed.hash != self.hash {
-            return Err(LoadError::Hash(self.name.clone()));
-        }
-        // SAFETY: the library is in the store that `metor build` wrote, and its
-        // bytes match the hash build recorded. `open` checks the ABI first.
-        let pack = unsafe { DlPack::open(&self.path) };
-        let pack = pack.map_err(|e| LoadError::Open(e.to_string()))?;
-        if !hashed.still_at(&self.path).map_err(io_error)? {
-            return Err(LoadError::Hash(self.name.clone()));
-        }
-        mark_verified(&self.path, self.hash);
         Ok(Pack::Dl(pack))
     }
 
     /// Reads this candidate's module, checks its hash, and compiles those
     /// bytes.
     fn open_wasm(&self, limits: &Limits) -> Result<Pack, LoadError> {
-        let bytes = std::fs::read(&self.path).map_err(|e| LoadError::Open(e.to_string()))?;
+        let open_err = |e: &dyn core::fmt::Display| LoadError::Open(e.to_string());
+        let bytes = std::fs::read(&self.path).map_err(|e| open_err(&e))?;
         if blake3::hash(&bytes) != self.hash {
             return Err(LoadError::Hash(self.name.clone()));
         }
-        let pack = WasmPack::open(&bytes, limits).map_err(|e| LoadError::Open(e.to_string()))?;
-        Ok(Pack::Wasm(pack))
+        WasmPack::open(&bytes, limits)
+            .map(Pack::Wasm)
+            .map_err(|e| open_err(&e))
     }
 
     fn of(index: usize, candidate: Candidate) -> Result<Self, MakeError> {
@@ -244,7 +244,7 @@ enum Occupancy {
 /// The loaded system and the pack it was created from.
 struct Loaded {
     index: usize,
-    pack: Arc<Pack>,
+    pack: Pack,
     step: Box<dyn Step>,
 }
 
@@ -252,7 +252,8 @@ impl DlSlot {
     /// Returns the slot's definition, using the first candidate's ports.
     fn def(cx: &DefCx<'_>) -> Result<SystemDef, DefError> {
         let refused = |message: String| DefError::Slot { message };
-        let params = SlotParams::deserialize(cx.params).map_err(|e| refused(e.to_string()))?;
+        let params: SlotParams =
+            SlotParams::deserialize(cx.params).map_err(|e| refused(e.to_string()))?;
         let first = params
             .allow
             .into_iter()
@@ -274,13 +275,7 @@ impl DlSlot {
             .map(|(index, candidate)| Resolved::of(index, candidate))
             .collect::<Result<_, _>>()?;
         let mut slot = DlSlot {
-            instance: Instance {
-                id: cx.id.to_string(),
-                def: cx.def.clone(),
-                adapter: cx.adapter.cloned(),
-                seed: cx.seed,
-                deterministic: cx.threads.is_deterministic(),
-            },
+            instance: Instance::from_make(&cx),
             inputs: cx
                 .inputs
                 .into_iter()
@@ -317,15 +312,14 @@ impl DlSlot {
     fn check_adapter(&self, pack: &Pack, candidate: &Resolved) -> Result<(), LoadError> {
         let adapter = self.instance.adapter.as_ref();
         let mut systems = pack.descriptor().systems.iter();
-        if systems.any(|s| s.ty == candidate.ty && s.kind.adapters().accepts(adapter)) { Ok(()) } else { Err(LoadError::Adapter(candidate.name.clone())) }
+        if systems.any(|s| s.ty == candidate.ty && s.kind.accepts(adapter)) { Ok(()) } else { Err(LoadError::Adapter(candidate.name.clone())) }
     }
 
-    fn create(
-        &self,
-        pack: &Pack,
-        candidate: &Resolved,
-        io: &mut IoState,
-    ) -> Result<Box<dyn Step>, LoadError> {
+    /// Creates candidate `index` on the slot's rings.
+    ///
+    /// No other system may be loaded when this is called.
+    fn place(&mut self, index: usize, pack: Pack, io: &mut IoState) -> Result<(), LoadError> {
+        let candidate = &self.candidates[index];
         let inputs: Vec<Vec<&RingBuffer>> = self
             .inputs
             .iter()
@@ -336,15 +330,9 @@ impl DlSlot {
             inputs: &inputs,
             outputs: &outputs,
         };
-        pack.create(&candidate.ty, &candidate.params, &self.instance, rings, io)
-            .map_err(LoadError::Create)
-    }
-
-    /// Creates candidate `index` on the slot's rings.
-    ///
-    /// No other system may be loaded when this is called.
-    fn place(&mut self, index: usize, pack: Arc<Pack>, io: &mut IoState) -> Result<(), LoadError> {
-        let step = self.create(&pack, &self.candidates[index], io)?;
+        let step = pack
+            .create(&candidate.ty, &candidate.params, &self.instance, rings, io)
+            .map_err(LoadError::Create)?;
         self.occupancy = Occupancy::Loaded(Loaded { index, pack, step });
         Ok(())
     }
@@ -380,7 +368,7 @@ impl Step for DlSlot {
             .iter()
             .position(|candidate| candidate.name == name)
             .ok_or_else(|| LoadError::Unknown(name.to_string()))?;
-        let pack = Arc::new(self.candidates[index].open()?);
+        let pack = self.candidates[index].open()?;
         self.check_ports(&pack, &self.candidates[index])?;
         self.check_adapter(&pack, &self.candidates[index])?;
         // Drop the old system first so its ring readers and writers are free

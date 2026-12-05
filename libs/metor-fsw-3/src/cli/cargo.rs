@@ -64,6 +64,11 @@ impl Watch<'_> {
     }
 }
 
+/// The cargo binary from `$CARGO`, falling back to `cargo`.
+pub(super) fn cargo_bin() -> std::ffi::OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
+}
+
 /// Builds `package` from `manifest_dir` and returns the path of its cdylib.
 pub fn cargo_build(
     package: &str,
@@ -71,8 +76,8 @@ pub fn cargo_build(
     watch: &mut Watch<'_>,
 ) -> Result<PathBuf, CargoError> {
     let args = ["build", "-p", package, message_format(watch)];
-    let stdout = cargo(manifest_dir, &args, watch)?;
-    cdylib(&stdout).ok_or_else(|| CargoError::NoArtifact("cdylib", package.to_string()))
+    cargo(manifest_dir, &args, watch, is_cdylib_file)?
+        .ok_or_else(|| CargoError::NoArtifact("cdylib", package.to_string()))
 }
 
 /// Builds `package` from `manifest_dir` as a wasm module and returns its path.
@@ -97,8 +102,16 @@ pub fn wasm_build(
         "-C",
         "link-arg=--import-memory",
     ];
-    let stdout = cargo(manifest_dir, &args, watch)?;
-    module(&stdout).ok_or_else(|| CargoError::NoArtifact("module", package.to_string()))
+    cargo(manifest_dir, &args, watch, is_wasm_file)?
+        .ok_or_else(|| CargoError::NoArtifact("module", package.to_string()))
+}
+
+fn is_cdylib_file(name: &str) -> bool {
+    !name.ends_with(".rlib") && !name.ends_with(".rmeta")
+}
+
+fn is_wasm_file(name: &str) -> bool {
+    name.ends_with(".wasm")
 }
 
 /// JSON messages on stdout, each diagnostic carrying its rendered text.
@@ -113,14 +126,80 @@ fn message_format(watch: &Watch<'_>) -> &'static str {
     }
 }
 
-/// Runs cargo with `args` in `dir` and returns its stdout.
-///
-/// Each finished crate is reported to `watch` as it arrives. Compiler
-/// errors and cargo's stderr are kept, and returned with the error if the
-/// build fails.
-fn cargo(dir: &Path, args: &[&str], watch: &mut Watch<'_>) -> Result<Vec<u8>, CargoError> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut child = Command::new(cargo)
+#[derive(Deserialize)]
+#[serde(tag = "reason", rename_all = "kebab-case")]
+enum CargoMessage {
+    CompilerArtifact {
+        target: CargoTarget,
+        #[serde(default)]
+        filenames: Vec<String>,
+    },
+    CompilerMessage {
+        message: CargoDiagnostic,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    name: String,
+    #[serde(default)]
+    kind: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CargoDiagnostic {
+    #[serde(default)]
+    level: String,
+    rendered: Option<String>,
+}
+
+impl CargoMessage {
+    fn parse(line: &[u8]) -> Option<Self> {
+        serde_json::from_slice(line).ok()
+    }
+
+    fn artifact_name(&self) -> Option<&str> {
+        match self {
+            Self::CompilerArtifact { target, .. }
+                if !target.kind.iter().any(|k| k == "custom-build") =>
+            {
+                Some(&target.name)
+            }
+            _ => None,
+        }
+    }
+
+    fn rendered_error(&self) -> Option<&str> {
+        match self {
+            Self::CompilerMessage { message } if message.level == "error" => {
+                message.rendered.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    fn cdylib_file(&self, pick: impl Fn(&str) -> bool) -> Option<PathBuf> {
+        match self {
+            Self::CompilerArtifact { target, filenames }
+                if target.kind.iter().any(|k| k == "cdylib") =>
+            {
+                filenames.iter().find(|n| pick(n)).map(PathBuf::from)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Runs cargo with `args` in `dir` and returns the last cdylib artifact matching `pick`.
+fn cargo(
+    dir: &Path,
+    args: &[&str],
+    watch: &mut Watch<'_>,
+    pick: fn(&str) -> bool,
+) -> Result<Option<PathBuf>, CargoError> {
+    let mut child = Command::new(cargo_bin())
         .current_dir(dir)
         .args(args)
         .stdout(Stdio::piped())
@@ -137,20 +216,24 @@ fn cargo(dir: &Path, args: &[&str], watch: &mut Watch<'_>) -> Result<Vec<u8>, Ca
             kept
         })
     });
-    let mut stdout = Vec::new();
+    let mut artifact = None;
     let mut errors = Vec::new();
     if let Some(pipe) = child.stdout.take() {
         for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
-            if let Some(name) = artifact_name(&line) {
-                (watch.artifact)(&name);
+            let Some(msg) = CargoMessage::parse(&line) else {
+                continue;
+            };
+            if let Some(name) = msg.artifact_name() {
+                (watch.artifact)(name);
             }
             if !watch.verbose
-                && let Some(rendered) = rendered_error(&line)
+                && let Some(rendered) = msg.rendered_error()
             {
                 errors.extend_from_slice(rendered.as_bytes());
             }
-            stdout.extend_from_slice(&line);
-            stdout.push(b'\n');
+            if let Some(path) = msg.cdylib_file(pick) {
+                artifact = Some(path);
+            }
         }
     }
     let status = child.wait()?;
@@ -159,64 +242,7 @@ fn cargo(dir: &Path, args: &[&str], watch: &mut Watch<'_>) -> Result<Vec<u8>, Ca
         let output = if errors.is_empty() { stderr } else { errors };
         return Err(CargoError::Cargo { status, output });
     }
-    Ok(stdout)
-}
-
-/// The rendered text of a compiler error, or `None` for any other message.
-fn rendered_error(line: &[u8]) -> Option<String> {
-    let message: serde_json::Value = serde_json::from_slice(line).ok()?;
-    let diagnostic = &message["message"];
-    if message["reason"] != "compiler-message" || diagnostic["level"] != "error" {
-        return None;
-    }
-    diagnostic["rendered"].as_str().map(str::to_string)
-}
-
-/// The crate name of a `compiler-artifact` message, or `None` for any
-/// other message or a build script.
-fn artifact_name(line: &[u8]) -> Option<String> {
-    let message: serde_json::Value = serde_json::from_slice(line).ok()?;
-    let target = &message["target"];
-    let script = target["kind"]
-        .as_array()
-        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"));
-    if message["reason"] != "compiler-artifact" || script {
-        return None;
-    }
-    target["name"].as_str().map(str::to_string)
-}
-
-/// Finds the native library of the last cdylib in cargo's JSON output.
-fn cdylib(stdout: &[u8]) -> Option<PathBuf> {
-    cdylib_file(stdout, |name| {
-        !name.ends_with(".rlib") && !name.ends_with(".rmeta")
-    })
-}
-
-/// Finds the wasm module of the last cdylib in cargo's JSON output.
-fn module(stdout: &[u8]) -> Option<PathBuf> {
-    cdylib_file(stdout, |name| name.ends_with(".wasm"))
-}
-
-/// Returns the first file matching `pick` from the last cdylib artifact in
-/// cargo's JSON output.
-fn cdylib_file(stdout: &[u8], pick: impl Fn(&str) -> bool) -> Option<PathBuf> {
-    stdout.split(|&byte| byte == b'\n').rev().find_map(|line| {
-        let message: serde_json::Value = serde_json::from_slice(line).ok()?;
-        if message["reason"] != "compiler-artifact" {
-            return None;
-        }
-        let kinds = message["target"]["kind"].as_array()?;
-        if !kinds.iter().any(|kind| kind == "cdylib") {
-            return None;
-        }
-        let names = message["filenames"].as_array()?;
-        names
-            .iter()
-            .filter_map(|name| name.as_str())
-            .find(|name| pick(name))
-            .map(PathBuf::from)
-    })
+    Ok(artifact)
 }
 
 /// A pack's names and build settings, read from its `pyproject.toml`.
@@ -352,15 +378,23 @@ fn identifier(name: &str) -> String {
 mod tests {
     use super::*;
 
+    fn last_artifact(stdout: &[u8], pick: fn(&str) -> bool) -> Option<PathBuf> {
+        stdout
+            .split(|&b| b == b'\n')
+            .filter_map(CargoMessage::parse)
+            .filter_map(|m| m.cdylib_file(pick))
+            .last()
+    }
+
     #[test]
     fn test_artifact_name_skips_build_scripts_and_other_messages() {
         let lib = br#"{"reason":"compiler-artifact","target":{"name":"nalgebra","kind":["lib"]}}"#;
         let script = br#"{"reason":"compiler-artifact","target":{"name":"build-script-build","kind":["custom-build"]}}"#;
         let note = br#"{"reason":"compiler-message","target":{"name":"nalgebra","kind":["lib"]}}"#;
-        assert_eq!(artifact_name(lib).as_deref(), Some("nalgebra"));
-        assert_eq!(artifact_name(script), None);
-        assert_eq!(artifact_name(note), None);
-        assert_eq!(artifact_name(b"not json"), None);
+        assert_eq!(CargoMessage::parse(lib).and_then(|m| m.artifact_name().map(str::to_string)).as_deref(), Some("nalgebra"));
+        assert_eq!(CargoMessage::parse(script).and_then(|m| m.artifact_name().map(str::to_string)), None);
+        assert_eq!(CargoMessage::parse(note).and_then(|m| m.artifact_name().map(str::to_string)), None);
+        assert!(CargoMessage::parse(b"not json").is_none());
     }
 
     #[test]
@@ -369,9 +403,9 @@ mod tests {
             br#"{"reason":"compiler-message","message":{"level":"error","rendered":"error: nope\n"}}"#;
         let warning =
             br#"{"reason":"compiler-message","message":{"level":"warning","rendered":"warning: hm\n"}}"#;
-        assert_eq!(rendered_error(error).as_deref(), Some("error: nope\n"));
-        assert_eq!(rendered_error(warning), None);
-        assert_eq!(rendered_error(b"{}"), None);
+        assert_eq!(CargoMessage::parse(error).and_then(|m| m.rendered_error().map(str::to_string)).as_deref(), Some("error: nope\n"));
+        assert_eq!(CargoMessage::parse(warning).and_then(|m| m.rendered_error().map(str::to_string)), None);
+        assert!(CargoMessage::parse(b"{}").is_none());
     }
 
     const ARTIFACT: &str = r#"{"reason":"compiler-artifact",
@@ -385,7 +419,7 @@ mod tests {
             ARTIFACT.replace('\n', "")
         );
         assert_eq!(
-            cdylib(stdout.as_bytes()),
+            last_artifact(stdout.as_bytes(), is_cdylib_file),
             Some(PathBuf::from("/t/libecho_pack.dylib"))
         );
     }
@@ -396,7 +430,7 @@ mod tests {
             "target":{"name":"metor_fsw_3","kind":["lib"]},
             "filenames":["/t/libmetor_fsw_3.rlib"]}"#
             .replace('\n', "");
-        assert_eq!(cdylib(line.as_bytes()), None);
+        assert_eq!(last_artifact(line.as_bytes(), is_cdylib_file), None);
     }
 
     #[test]
@@ -406,14 +440,14 @@ mod tests {
             "filenames":["/t/wasm32-unknown-unknown/release/echo_pack.wasm"]}"#
             .replace('\n', "");
         let module = PathBuf::from("/t/wasm32-unknown-unknown/release/echo_pack.wasm");
-        assert_eq!(super::module(line.as_bytes()), Some(module));
-        assert_eq!(super::module(ARTIFACT.replace('\n', "").as_bytes()), None);
+        assert_eq!(last_artifact(line.as_bytes(), is_wasm_file), Some(module));
+        assert_eq!(last_artifact(ARTIFACT.replace('\n', "").as_bytes(), is_wasm_file), None);
     }
 
     #[test]
     fn test_skip_non_json_output() {
-        assert_eq!(cdylib(b"warning: something\n"), None);
-        assert_eq!(cdylib(b""), None);
+        assert_eq!(last_artifact(b"warning: something\n", is_cdylib_file), None);
+        assert_eq!(last_artifact(b"", is_cdylib_file), None);
     }
 
     /// Creates a pack directory with the two manifests `PackConfig::read`

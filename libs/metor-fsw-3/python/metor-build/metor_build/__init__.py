@@ -20,12 +20,7 @@ __all__ = [
     "build_editable",
     "build_sdist",
     "build_wheel",
-    "get_requires_for_build_editable",
 ]
-
-
-def get_requires_for_build_editable(config_settings: dict[str, Any] | None = None) -> list[str]:
-    return []
 
 
 def build_editable(
@@ -98,7 +93,8 @@ def _binary() -> list[str]:
 def _cargo_root() -> Path:
     """Returns the cargo workspace root, for the `cargo run` fallback inside
     the repo. Raises `RuntimeError` if no workspace is above the cwd."""
-    for directory in [Path.cwd().resolve(), *Path.cwd().resolve().parents]:
+    cwd = Path.cwd().resolve()
+    for directory in (cwd, *cwd.parents):
         manifest = directory / "Cargo.toml"
         if manifest.is_file() and "[workspace]" in manifest.read_text(encoding="utf-8"):
             return directory

@@ -191,8 +191,8 @@ fn test_element_refusals() {
 
 #[test]
 fn test_locate() {
-    assert_eq!(locate(&[6, 6], 8, &[]), Ok((0, 288)));
-    assert_eq!(locate(&[6, 6], 8, &[2, 3]), Ok((120, 8)));
+    assert_eq!(locate(&[6, 6], 8, &[]), Ok((0, 288, &[6, 6][..])));
+    assert_eq!(locate(&[6, 6], 8, &[2, 3]), Ok((120, 8, &[][..])));
     assert_eq!(
         locate(&[6, 6], 8, &[6]),
         Err(ElementError::Index { len: 6 })

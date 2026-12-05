@@ -132,16 +132,37 @@ pub fn spawn_all(
         .collect()
 }
 
+/// Sends `SIGINT` to `child`.
+pub(super) fn send_sigint(child: &Child) {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: `kill` takes a positive pid and a signal number and touches no memory.
+        unsafe { libc::kill(pid, libc::SIGINT) };
+    }
+}
+
+/// Sends `SIGINT` to `child` and waits up to [`GRACE`] before killing it.
+pub(super) fn stop_gracefully(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    send_sigint(child);
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl TargetProcess {
     /// Sends the child SIGINT. The parent forwards its own interrupt this way.
     fn interrupt(&self) {
-        if let Ok(pid) = i32::try_from(self.process.id())
-            && pid > 0
-        {
-            // SAFETY: `kill` takes a positive pid and a signal number and does not touch
-            // memory.
-            unsafe { libc::kill(pid, libc::SIGINT) };
-        }
+        send_sigint(&self.process);
     }
 }
 

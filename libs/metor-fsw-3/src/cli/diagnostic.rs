@@ -113,15 +113,9 @@ pub fn exit_code(error: &RunError) -> i32 {
 /// How many known names a help line lists in full.
 const LISTED: usize = 8;
 
-/// What a list of known names holds, and the command that lists them.
-pub(crate) type Noun = (&'static str, &'static str);
-
-pub(crate) const SHOW_NAMES: Noun = ("names", "metor show");
-pub(crate) const SHOW_TARGETS: Noun = ("targets", "metor show");
-
 /// A help line naming the closest of `known` to `name`, then all of them
 /// if there are few.
-pub(crate) fn suggest(name: &str, known: &[String], (noun, lister): Noun) -> String {
+pub(crate) fn suggest(name: &str, known: &[String], noun: &str) -> String {
     let closest = known
         .iter()
         .map(|candidate| (strsim::damerau_levenshtein(name, candidate), candidate))
@@ -130,7 +124,7 @@ pub(crate) fn suggest(name: &str, known: &[String], (noun, lister): Noun) -> Str
     let list = match known.len() {
         0 => format!("no {noun} defined"),
         1..=LISTED => format!("{noun}: {}", known.join(", ")),
-        n => format!("{n} {noun}; `{lister}` lists them"),
+        n => format!("{n} {noun}; `metor show` lists them"),
     };
     match closest {
         Some((_, candidate)) => format!("did you mean `{candidate}`?  {list}"),
@@ -202,7 +196,7 @@ mod tests {
     #[test]
     fn test_suggest_names_the_closest_target() {
         let known = ["plant", "fsw", "gw"].map(String::from);
-        let suggest = |name| suggest(name, &known, SHOW_TARGETS);
+        let suggest = |name| suggest(name, &known, "targets");
         assert_eq!(
             suggest("fws"),
             "did you mean `fsw`?  targets: plant, fsw, gw"
@@ -218,7 +212,7 @@ mod tests {
     fn test_suggest_summarises_many_names() {
         let known: Vec<String> = (0..20).map(|i| format!("sys{i}")).collect();
         assert_eq!(
-            suggest("sys1x", &known, SHOW_NAMES),
+            suggest("sys1x", &known, "names"),
             "did you mean `sys1`?  20 names; `metor show` lists them"
         );
     }

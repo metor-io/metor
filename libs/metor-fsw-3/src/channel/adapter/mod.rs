@@ -93,13 +93,9 @@ pub(crate) fn make_channel(
         seed: cx.seed,
         namespace: cx.namespace.map(str::to_string),
         records: cx.records.clone(),
+        deterministic: cx.threads.is_deterministic(),
     };
-    let mut threads = if cx.threads.is_deterministic() {
-        Threads::deterministic()
-    } else {
-        Threads::default()
-    };
-    let inner = recipe.make(&mut threads, cx.io)?;
+    let inner = recipe.make(cx.io)?;
     let mut core = Core {
         name: channel.name.to_string(),
         phase: ChannelPhase::Live {
@@ -109,14 +105,13 @@ pub(crate) fn make_channel(
         reported_end_reason: None,
         loaded: None,
         recipe,
-        threads,
         input_gates,
         abort,
         status: writer(status),
         message: writer(message),
         clock: RunClock::default(),
     };
-    if core.is_live_startable() {
+    if core.ended().is_none() {
         core.attach_inputs();
     }
     Ok(Box::new(Channel {
@@ -146,20 +141,15 @@ impl InputGate {
         self.view = None;
     }
 
-    fn drain(&mut self) {
+    fn pump(&mut self, forward: bool) {
         let Some(view) = &mut self.view else {
             return;
         };
         while let Ok(Some(record)) = view.try_read() {
-            let _ = self.downstream.try_write(&record);
+            if forward {
+                let _ = self.downstream.try_write(&record);
+            }
         }
-    }
-
-    fn discard(&mut self) {
-        let Some(view) = &mut self.view else {
-            return;
-        };
-        while let Ok(Some(_)) = view.try_read() {}
     }
 }
 
@@ -249,10 +239,16 @@ struct SystemRecipe {
     seed: u64,
     namespace: Option<String>,
     records: Arc<Records>,
+    deterministic: bool,
 }
 
 impl SystemRecipe {
-    fn make(&self, threads: &mut Threads, io: &mut IoState) -> Result<Box<dyn Step>, MakeError> {
+    fn make(&self, io: &mut IoState) -> Result<Box<dyn Step>, MakeError> {
+        let mut threads = if self.deterministic {
+            Threads::deterministic()
+        } else {
+            Threads::default()
+        };
         (self.make)(MakeCx {
             id: &self.id,
             adapter: Some(&self.adapter),
@@ -264,7 +260,7 @@ impl SystemRecipe {
                 .map(|rings| rings.iter().collect())
                 .collect(),
             outputs: self.outputs.iter().collect(),
-            threads,
+            threads: &mut threads,
             io,
             seed: self.seed,
             namespace: self.namespace.as_deref(),
@@ -299,7 +295,6 @@ struct Core {
     /// The last name a `Load` accepted. A reset loads it again.
     loaded: Option<String>,
     recipe: SystemRecipe,
-    threads: Threads,
     input_gates: Vec<InputGate>,
     abort: Option<Output<AbortRequest>>,
     status: Output<ChannelStatus>,
@@ -477,41 +472,17 @@ impl Core {
         let _ = crate::panic::catch(|| drop(old));
     }
 
-    fn is_running(&self) -> bool {
-        matches!(
-            self.phase,
-            ChannelPhase::Live {
-                run: RunState::Running,
-                ..
-            }
-        ) && self.ended().is_none()
-    }
-
-    fn is_live_startable(&self) -> bool {
-        matches!(self.phase, ChannelPhase::Live { .. }) && self.ended().is_none()
-    }
-
     fn attach_inputs(&mut self) {
-        for gate in &mut self.input_gates {
-            gate.attach();
-        }
+        self.input_gates.iter_mut().for_each(InputGate::attach);
     }
 
     fn detach_inputs(&mut self) {
-        for gate in &mut self.input_gates {
-            gate.detach();
-        }
+        self.input_gates.iter_mut().for_each(InputGate::detach);
     }
 
-    fn drain_inputs(&mut self) {
+    fn pump_inputs(&mut self, forward: bool) {
         for gate in &mut self.input_gates {
-            gate.drain();
-        }
-    }
-
-    fn discard_inputs(&mut self) {
-        for gate in &mut self.input_gates {
-            gate.discard();
+            gate.pump(forward);
         }
     }
 
@@ -536,7 +507,7 @@ impl Core {
                 None
             }
         };
-        let mut inner = match kept {
+        let inner = match kept {
             Some(inner) => inner,
             None => match self.remake(io) {
                 Ok(inner) => inner,
@@ -544,31 +515,7 @@ impl Core {
             },
         };
         if let Some(name) = self.loaded.clone() {
-            match crate::panic::catch(|| inner.load(&name, &mut StepCx::new(io))) {
-                Some(Ok(())) => {
-                    self.phase = ChannelPhase::Live {
-                        inner,
-                        run: RunState::Stopped,
-                    };
-                    self.fresh_run();
-                    return format!("loaded {name}");
-                }
-                Some(Err(err)) => {
-                    // Keep the live slot usable so an operator can load another candidate.
-                    self.loaded = None;
-                    self.phase = ChannelPhase::Live {
-                        inner,
-                        run: RunState::Stopped,
-                    };
-                    self.fresh_run();
-                    return refused(err);
-                }
-                None => {
-                    let _ = crate::panic::catch(|| drop(inner));
-                    self.loaded = None;
-                    return self.fail("the load panicked".into());
-                }
-            }
+            return self.load(inner, RunState::Stopped, name, io, true);
         }
         self.phase = ChannelPhase::Live {
             inner,
@@ -599,7 +546,7 @@ impl Core {
             io.quiesce_system(&self.recipe.id);
             return message;
         }
-        self.load(inner, run, name, io)
+        self.load(inner, run, name, io, false)
     }
 
     /// Whether the system does IO.
@@ -616,7 +563,9 @@ impl Core {
         io.end_quiescing_system(id);
         let message = match core::mem::replace(&mut self.phase, ChannelPhase::Restarting) {
             ChannelPhase::Restarting => self.restart_message(io),
-            ChannelPhase::Loading { inner, name } => self.load(inner, RunState::Stopped, name, io),
+            ChannelPhase::Loading { inner, name } => {
+                self.load(inner, RunState::Stopped, name, io, false)
+            }
             phase => {
                 self.phase = phase;
                 return;
@@ -625,14 +574,16 @@ impl Core {
         self.say(&message, now);
     }
 
-    /// Loads `name` into `inner`, which was in `run`. A refused load leaves
-    /// `inner` as it was.
+    /// Loads `name` into `inner`, which was in `run`. On `reset`, a refused
+    /// load clears `self.loaded` and starts a fresh stopped run; otherwise it
+    /// leaves `inner` in `run`.
     fn load(
         &mut self,
         mut inner: Box<dyn Step>,
         run: RunState,
         name: String,
         io: &mut IoState,
+        reset: bool,
     ) -> String {
         match crate::panic::catch(|| inner.load(&name, &mut StepCx::new(io))) {
             Some(Ok(())) => {
@@ -647,10 +598,16 @@ impl Core {
             }
             Some(Err(error)) => {
                 self.phase = ChannelPhase::Live { inner, run };
+                if reset {
+                    // Keep the live slot usable so an operator can load another candidate.
+                    self.loaded = None;
+                    self.fresh_run();
+                }
                 refused(error)
             }
             None => {
                 crate::panic::catch(|| drop(inner));
+                self.loaded = None;
                 self.fail("the load panicked".into())
             }
         }
@@ -659,7 +616,7 @@ impl Core {
     /// Builds the system again over the same rings. The old one must already
     /// be dropped.
     fn remake(&mut self, io: &mut IoState) -> Result<Box<dyn Step>, String> {
-        let made = crate::panic::catch(|| self.recipe.make(&mut self.threads, io))
+        let made = crate::panic::catch(|| self.recipe.make(io))
             .ok_or_else(|| "the system's constructor panicked".to_string())?;
         made.map_err(|e| e.to_string())
     }
@@ -669,40 +626,42 @@ impl Core {
     /// The end is marked as already reported, so the next cycle does not
     /// report it again.
     fn fail(&mut self, reason: String) -> String {
+        let message = format!("failed: {reason}");
         let end = EndReason::Failed(reason.into());
-        let message = end_message(&end);
         self.reported_end_reason = Some(end.clone());
         self.phase = ChannelPhase::Gone(end);
         message
     }
 
     fn step(&mut self, now: Timestamp, cx: &mut StepCx<'_>) {
-        if matches!(
-            self.phase,
-            ChannelPhase::Restarting | ChannelPhase::Loading { .. }
-        ) {
-            self.detach_inputs();
-            self.settle(now, cx.io);
-        } else if self.is_running() {
-            self.attach_inputs();
-            self.drain_inputs();
-            if let ChannelPhase::Live {
+        match &self.phase {
+            ChannelPhase::Restarting | ChannelPhase::Loading { .. } => {
+                self.detach_inputs();
+                self.settle(now, cx.io);
+            }
+            ChannelPhase::Live {
                 inner,
                 run: RunState::Running,
-            } = &mut self.phase
-                && catch_execute(inner.as_mut(), now, cx)
-            {
-                let panicked = ChannelPhase::Gone(EndReason::Panicked);
-                self.replace_phase(panicked);
+            } if inner.ended().is_none() => {
+                self.attach_inputs();
+                self.pump_inputs(true);
+                let panicked = if let ChannelPhase::Live { inner, .. } = &mut self.phase {
+                    catch_execute(inner.as_mut(), now, cx)
+                } else {
+                    false
+                };
+                if panicked {
+                    self.replace_phase(ChannelPhase::Gone(EndReason::Panicked));
+                }
+                if self.ended().is_some() {
+                    self.detach_inputs();
+                }
             }
-            if !self.is_live_startable() {
-                self.detach_inputs();
+            ChannelPhase::Live { inner, .. } if inner.ended().is_none() => {
+                self.attach_inputs();
+                self.pump_inputs(false);
             }
-        } else if self.is_live_startable() {
-            self.attach_inputs();
-            self.discard_inputs();
-        } else {
-            self.detach_inputs();
+            _ => self.detach_inputs(),
         }
         self.report_end(now);
         self.write_status(now);
@@ -734,16 +693,14 @@ impl Core {
         match end {
             EndReason::Completed => self.say("completed", now),
             EndReason::Aborted => self.say("aborted", now),
-            EndReason::Failed(reason) => self.say_fmt(format_args!("failed: {reason}"), now),
+            EndReason::Failed(reason) => {
+                let mut msg = crate::alarm::Msg::default();
+                let _ = write!(msg, "failed: {reason}");
+                self.say(msg.as_str(), now);
+            }
             EndReason::Panicked => self.say("panicked", now),
             EndReason::Unloaded => self.say("unloaded", now),
         }
-    }
-
-    fn say_fmt(&mut self, args: core::fmt::Arguments<'_>, now: Timestamp) {
-        let mut buf = StackMsg::new();
-        let _ = core::fmt::Write::write_fmt(&mut buf, args);
-        self.say(buf.as_str(), now);
     }
 
     /// Writes `text` as a message raised at `now`.
@@ -781,42 +738,6 @@ impl Core {
     }
 }
 
-/// Fixed-capacity UTF-8 formatter for [`ChannelMessage`] text without heap allocation.
-struct StackMsg {
-    buf: [u8; 128],
-    len: usize,
-}
-
-impl StackMsg {
-    const fn new() -> Self {
-        Self {
-            buf: [0; 128],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        // PANIC Safety: `write_str` only appends valid UTF-8 on char boundaries.
-        core::str::from_utf8(&self.buf[..self.len]).expect("valid utf-8")
-    }
-}
-
-impl core::fmt::Write for StackMsg {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let room = self.buf.len() - self.len;
-        if room == 0 {
-            return Ok(());
-        }
-        let mut take = s.len().min(room);
-        while !s.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
-        Ok(())
-    }
-}
-
 /// The message for a refused command.
 fn refused(reason: impl core::fmt::Display) -> String {
     format!("refused: {reason}")
@@ -830,17 +751,6 @@ fn end_state(end: &EndReason) -> SequenceChannelState {
         EndReason::Failed(_) => SequenceChannelState::Failed,
         EndReason::Panicked => SequenceChannelState::Panicked,
         EndReason::Unloaded => SequenceChannelState::Unloaded,
-    }
-}
-
-/// The message for how a system ended.
-fn end_message(end: &EndReason) -> String {
-    match end {
-        EndReason::Completed => "completed".into(),
-        EndReason::Aborted => "aborted".into(),
-        EndReason::Failed(reason) => format!("failed: {reason}"),
-        EndReason::Panicked => "panicked".into(),
-        EndReason::Unloaded => "unloaded".into(),
     }
 }
 

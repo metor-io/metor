@@ -203,8 +203,7 @@ fn uv(dir: &Path) -> Check {
 }
 
 fn cargo(dir: &Path) -> Check {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    match first_line(dir, cargo, &["--version"]) {
+    match first_line(dir, super::cargo::cargo_bin(), &["--version"]) {
         Some(version) => Check::ok("cargo", version_number(&version)),
         None => Check::failed("cargo", "not found", "install Rust from https://rustup.rs"),
     }

@@ -131,13 +131,6 @@ pub enum Out {
     },
 }
 
-impl Out {
-    /// A length of `n` bytes, which an op's buffer bounds below `u32::MAX`.
-    pub(crate) fn len(n: usize) -> Self {
-        Self::Len(n as u32)
-    }
-}
-
 #[derive(Debug)]
 pub struct OsDone {
     pub id: OpId,
@@ -227,8 +220,8 @@ impl Host {
         dispatch.quiesce_all();
         let mut done = Vec::new();
         for _ in 0..TEARDOWN_ROUNDS {
-            let routes: Vec<Route> = dispatch.drain_routes().collect();
-            for route in routes {
+            let mut routes = dispatch.take_routes();
+            for route in routes.drain(..) {
                 match route {
                     Route::Cancel(id) => os.cancel(id),
                     Route::Close(fd) => os.close(fd),
@@ -238,6 +231,7 @@ impl Host {
                     }),
                 }
             }
+            dispatch.put_routes(routes);
             os.submit();
             os.reap(&mut done);
             for d in done.drain(..) {

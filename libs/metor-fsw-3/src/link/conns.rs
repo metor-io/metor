@@ -87,7 +87,6 @@ impl Turn {
 struct Conn {
     stream: Option<Handle<Stream>>,
     closing: Option<Closing<Stream>>,
-    open: bool,
     rx: Option<Pending<RecvOp>>,
     deframe: Deframer,
     state: ConnectionState,
@@ -232,7 +231,7 @@ impl Conns {
     /// its send. A connection without room counts one dropped batch.
     pub(crate) fn broadcast(&mut self, batch: &[u8]) {
         let (ep, after) = (&self.ep, self.config.write_timeout);
-        for conn in self.slots.iter_mut().filter(|c| c.open) {
+        for conn in self.slots.iter_mut().filter(|c| c.is_open()) {
             if conn.tx.filling.spare() < batch.len() {
                 self.batches_dropped += 1;
                 continue;
@@ -244,7 +243,7 @@ impl Conns {
 
     pub(crate) fn stats(&self) -> Stats {
         Stats {
-            connections: self.slots.iter().filter(|c| c.open).count() as u32,
+            connections: self.slots.iter().filter(|c| c.is_open()).count() as u32,
             bytes_out: self.bytes_out,
             batches_dropped: self.batches_dropped,
         }
@@ -346,7 +345,6 @@ impl Conn {
         Self {
             stream: None,
             closing: None,
-            open: false,
             rx: None,
             deframe: Deframer::new(rx),
             state: ConnectionState::new(tables),
@@ -358,11 +356,14 @@ impl Conn {
         }
     }
 
+    fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+
     /// Returns `true` if the slot is closed, every operation has completed, and
     /// all buffers have been returned.
     fn is_free(&self) -> bool {
-        !self.open
-            && self.stream.is_none()
+        self.stream.is_none()
             && self.closing.is_none()
             && !self.deframe.lent()
             && self.rx.is_none()
@@ -379,7 +380,6 @@ impl Conn {
             buf.clear();
         }
         self.stream = Some(stream);
-        self.open = true;
     }
 
     /// One pass over the slot. True if the connection closed in it.
@@ -390,7 +390,7 @@ impl Conn {
         bytes_out: &mut u64,
         on_body: &mut impl FnMut(&mut ConnectionState, &[u8]),
     ) -> bool {
-        if !self.open {
+        if !self.is_open() {
             self.drain();
             return false;
         }
@@ -447,7 +447,6 @@ impl Conn {
     /// Cancels in-flight operations and closes the stream. The slot remains
     /// occupied until every operation completes.
     fn close(&mut self) {
-        self.open = false;
         self.closing = self.stream.take().map(Closing::Waiting);
         if let Some(rx) = &self.rx {
             rx.cancel();
@@ -522,19 +521,18 @@ impl Tx {
 
     /// Sends the remainder of the previous buffer, or any data queued since.
     fn start(&mut self, stream: &Handle<Stream>) {
-        let Slot::Idle(buf) = &mut self.sending else {
+        let Some(mut buf) = self.sending.take_idle() else {
             return;
         };
         if buf.is_empty() {
             buf.clear();
-            core::mem::swap(buf, &mut self.filling);
+            core::mem::swap(&mut buf, &mut self.filling);
         }
-        if buf.is_empty() {
-            return;
-        }
-        if let Some(buf) = self.sending.take_idle() {
-            self.sending = Slot::Busy(stream.send(buf));
-        }
+        self.sending = if buf.is_empty() {
+            Slot::Idle(buf)
+        } else {
+            Slot::Busy(stream.send(buf))
+        };
     }
 }
 

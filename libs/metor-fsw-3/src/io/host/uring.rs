@@ -39,15 +39,19 @@ enum NewFd {
     Open(Class),
 }
 
+/// Per-op kernel submission scratch and open tracking.
+struct Slot {
+    msg: Msg,
+    new_fd: NewFd,
+}
+
 /// The `Os` for Linux targets.
 pub struct UringOs {
     ring: IoUring,
-    /// One per op table entry.
-    msgs: Box<[Msg]>,
-    /// Each op table entry's new descriptor op, if it is one. A cancel names the op by
-    /// its id alone, so the kind is kept here rather than in `user_data`.
-    opens: Box<[NewFd]>,
-    /// Ops the kernel holds, whose entries may still write into `msgs`.
+    /// One per op table entry. A cancel names the op by its id alone, so its
+    /// `new_fd` kind and kernel scratch live here rather than in `user_data`.
+    slots: Box<[Slot]>,
+    /// Ops the kernel holds, whose entries may still write into `slots`.
     in_flight: usize,
     /// Closed descriptors kept open until all in-flight ops drain so the OS
     /// cannot reuse their numeric fd while kernel ops or cancels are pending.
@@ -64,12 +68,14 @@ impl UringOs {
             .and_then(|n| u32::try_from(n).ok())
             .and_then(u32::checked_next_power_of_two)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops"))?;
-        // SAFETY: all-zero is a valid `Msg`; `push` fills it before use.
-        let zeroed = || unsafe { core::mem::zeroed::<Msg>() };
+        let slot = || Slot {
+            // SAFETY: all-zero is a valid `Msg`; `entry` fills it before use.
+            msg: unsafe { core::mem::zeroed::<Msg>() },
+            new_fd: NewFd::None,
+        };
         Ok(Self {
             ring: IoUring::new(entries)?,
-            msgs: (0..ops).map(|_| zeroed()).collect(),
-            opens: (0..ops).map(|_| NewFd::None).collect(),
+            slots: (0..ops).map(|_| slot()).collect(),
             in_flight: 0,
             closing: Vec::new(),
             done: Vec::with_capacity(2 * ops),
@@ -78,11 +84,10 @@ impl UringOs {
 
     /// The kernel entry for `op`, or `None` for one `sys::run` runs inline.
     fn entry(&mut self, op: &OsOp) -> Result<Option<Entry>, IoError> {
-        let index = usize::from(op.id.index());
-        let (Some(msg), Some(new_fd)) = (self.msgs.get_mut(index), self.opens.get_mut(index))
-        else {
+        let Some(slot) = self.slots.get_mut(usize::from(op.id.index())) else {
             return Ok(None);
         };
+        let (msg, new_fd) = (&mut slot.msg, &mut slot.new_fd);
         *new_fd = NewFd::None;
         let fd = Fd(op.fd);
         let buf = op.bytes();
@@ -172,11 +177,9 @@ impl Os for UringOs {
         if self.queue(&entry) {
             self.in_flight += 1;
         } else {
-            drop(
-                self.opens
-                    .get_mut(usize::from(op.id.index()))
-                    .map(core::mem::take),
-            );
+            if let Some(slot) = self.slots.get_mut(usize::from(op.id.index())) {
+                slot.new_fd = NewFd::None;
+            }
             self.done.push(OsDone {
                 id: op.id,
                 result: Err(IoError::QueueFull),
@@ -201,8 +204,7 @@ impl Os for UringOs {
         done.append(&mut self.done);
         let Self {
             ring,
-            opens,
-            msgs,
+            slots,
             in_flight,
             closing,
             ..
@@ -214,7 +216,7 @@ impl Os for UringOs {
             }
             *in_flight = in_flight.saturating_sub(1);
             let id = OpId::from_raw(data as u32);
-            let result = finished(opens, msgs, id, cqe.result());
+            let result = finished(slots, id, cqe.result());
             done.push(OsDone { id, result });
         }
         if *in_flight == 0 {
@@ -233,23 +235,22 @@ impl Os for UringOs {
     }
 }
 
-/// The kernel may still write a peer address into `msgs` or hold descriptors
-/// in `opens`/`closing` after the ring closes, so with ops in flight they
+/// The kernel may still write a peer address into `slots` or hold descriptors
+/// in `slots`/`closing` after the ring closes, so with ops in flight they
 /// outlive this.
 impl Drop for UringOs {
     fn drop(&mut self) {
         if self.in_flight > 0 {
-            core::mem::forget(core::mem::take(&mut self.msgs));
-            core::mem::forget(core::mem::take(&mut self.opens));
+            core::mem::forget(core::mem::take(&mut self.slots));
             core::mem::forget(core::mem::take(&mut self.closing));
         }
     }
 }
 
 /// What finished op `id` gives back, from the kernel's result `res`.
-fn finished(opens: &mut [NewFd], msgs: &[Msg], id: OpId, res: i32) -> Result<Out, IoError> {
-    let index = usize::from(id.index());
-    let new_fd = opens.get_mut(index).map(core::mem::take);
+fn finished(slots: &mut [Slot], id: OpId, res: i32) -> Result<Out, IoError> {
+    let slot = slots.get_mut(usize::from(id.index()));
+    let new_fd = slot.as_deref_mut().map(|s| core::mem::take(&mut s.new_fd));
     match (res, new_fd) {
         (..0, _) if res == -libc::ECANCELED => Err(IoError::Canceled),
         (..0, _) => {
@@ -263,9 +264,7 @@ fn finished(opens: &mut [NewFd], msgs: &[Msg], id: OpId, res: i32) -> Result<Out
             // SAFETY: an accept's result is a new descriptor, now owned here.
             fd: unsafe { OwnedFd::from_raw_fd(res) },
             class: Class::Stream,
-            peer: msgs
-                .get(index)
-                .and_then(|m| sys::socket_addr(&m.addr, m.addr_len)),
+            peer: slot.and_then(|s| sys::socket_addr(&s.msg.addr, s.msg.addr_len)),
         }),
         (_, Some(NewFd::Dial(fd, to))) => Ok(Out::Opened {
             fd,

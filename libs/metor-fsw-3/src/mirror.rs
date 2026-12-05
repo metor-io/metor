@@ -8,7 +8,6 @@
 //! many each port dropped.
 
 use core::fmt::Write;
-use core::ops::Range;
 use std::borrow::Cow;
 
 use metor_fsw_3_ring::{
@@ -112,8 +111,6 @@ pub(crate) struct Mirrors<W: WakeSource> {
     /// One field per port. Counts are written into these in place, so a drop
     /// report does not allocate.
     fields: Fields,
-    /// The fields of the input ports.
-    input_fields: Range<usize>,
     since_report: u64,
 }
 
@@ -134,7 +131,6 @@ impl<W: WakeSource> Mirrors<W> {
         Self {
             line: vec![0; LogEvent::MAX_LEN],
             fields: core::iter::once(kind).chain(counts).collect(),
-            input_fields: 1..1 + inputs.len(),
             since_report: 0,
             log: def.log,
             inputs,
@@ -217,8 +213,7 @@ impl<W: WakeSource> Mirrors<W> {
     /// Drops the input mirrors, which frees their reader slots on the real
     /// rings.
     pub(crate) fn release_inputs(&mut self) {
-        self.fields.drain(self.input_fields.clone());
-        self.input_fields.end = self.input_fields.start;
+        self.fields.drain(1..1 + self.inputs.len());
         self.inputs.clear();
     }
 }

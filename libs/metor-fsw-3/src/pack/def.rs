@@ -30,6 +30,20 @@ pub struct Instance {
     pub deterministic: bool,
 }
 
+#[cfg(feature = "host")]
+impl Instance {
+    /// Builds an [`Instance`] describing the system being created in `cx`.
+    pub(crate) fn from_make(cx: &crate::coordinator::MakeCx<'_>) -> Self {
+        Self {
+            id: cx.id.to_string(),
+            def: cx.def.clone(),
+            adapter: cx.adapter.cloned(),
+            seed: cx.seed,
+            deterministic: cx.threads.is_deterministic(),
+        }
+    }
+}
+
 /// Lists the systems a pack exports, in registration order.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct PackDef {

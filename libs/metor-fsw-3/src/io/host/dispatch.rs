@@ -609,6 +609,12 @@ impl Dispatch {
             return;
         };
         let (m, slot) = self.ranges.owner(index);
+        if self.members[m].state != MemberState::Running {
+            if let Ok(Out::Opened { fd, .. }) = done.result {
+                self.routes.push(Route::Close(fd));
+            }
+            return;
+        }
         let token = Token::new(slot, op.generation);
         let result = match done.result {
             Ok(Out::Len(n)) => Ok(n),
@@ -623,9 +629,6 @@ impl Dispatch {
             }
             Err(e) => Err(e),
         };
-        if self.members[m].state != MemberState::Running {
-            return;
-        }
         self.counters[usize::from(op.res)].record_completion(op.kind, &result);
         let cqe = result.map_or_else(|e| Cqe::err(token, e), |n| Cqe::ok(token, n));
         self.ready.push((m, cqe));
@@ -697,19 +700,18 @@ impl Dispatch {
     /// closes it when none is free or the member is quiescing.
     fn derive(&mut self, m: usize, res: u16, conn: Conn) -> Result<u32, IoError> {
         let member = &mut self.members[m];
-        let free = member.derived.iter().position(|d| d.derived.is_none());
-        let (Some(free), MemberState::Running) = (free, member.state) else {
-            if let Conn::Fd(fd, _) = conn {
-                self.routes.push(Route::Close(fd));
-            }
-            return Err(IoError::Refused);
-        };
-        let index = member
-            .grants
-            .len()
-            .checked_add(free)
-            .and_then(|n| u16::try_from(n).ok());
-        let Some(index) = index else {
+        let found = (member.state == MemberState::Running)
+            .then(|| member.derived.iter().position(|d| d.derived.is_none()))
+            .flatten()
+            .and_then(|free| {
+                let index = member
+                    .grants
+                    .len()
+                    .checked_add(free)
+                    .and_then(|n| u16::try_from(n).ok())?;
+                Some((free, index))
+            });
+        let Some((free, index)) = found else {
             if let Conn::Fd(fd, _) = conn {
                 self.routes.push(Route::Close(fd));
             }
@@ -767,6 +769,7 @@ impl Dispatch {
     }
 
     /// The routes queued since the last call.
+    #[cfg(test)]
     pub(crate) fn drain_routes(&mut self) -> std::vec::Drain<'_, Route> {
         self.routes.drain(..)
     }

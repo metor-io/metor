@@ -83,6 +83,22 @@ pub enum Pack {
 }
 
 impl Pack {
+    /// Opens a pack artifact at `path` according to `kind`.
+    ///
+    /// # Safety
+    /// When `kind` is [`PackKind::Dylib`], `path` must point to a trusted
+    /// shared library built for this ABI.
+    pub(crate) unsafe fn open(path: &std::path::Path, kind: PackKind) -> Result<Self, PackError> {
+        match kind {
+            // SAFETY: caller's contract.
+            PackKind::Dylib => unsafe { DlPack::open(path) }.map(Pack::Dl),
+            PackKind::Wasm(limits) => {
+                let bytes = std::fs::read(path).map_err(PackError::Read)?;
+                WasmPack::open(&bytes, &limits).map(Pack::Wasm)
+            }
+        }
+    }
+
     /// Returns the descriptor this pack exported.
     pub fn descriptor(&self) -> &PackDef {
         match self {
@@ -132,16 +148,11 @@ impl SystemTable {
     /// Stops at the first conflict. Systems registered before the conflict stay
     /// in the table.
     pub fn register_pack(&mut self, id: &str, pack: Arc<Pack>) -> Result<(), BuildError> {
-        let entries = pack
-            .descriptor()
-            .systems
-            .iter()
-            .map(|system| {
-                let entry = TableEntry::from_pack(&pack, system);
-                (format!("{id}.{}", system.ty), entry)
-            })
-            .collect();
-        self.insert_all(entries)
+        for system in &pack.descriptor().systems {
+            let entry = TableEntry::from_pack(&pack, system);
+            self.insert(&format!("{id}.{}", system.ty), entry)?;
+        }
+        Ok(())
     }
 }
 
@@ -154,7 +165,7 @@ impl TableEntry {
         let (make_pack, make_ty) = (pack.clone(), system.ty.clone());
         Self {
             kind: system.kind,
-            adapters: system.kind.adapters(),
+            requires_channel: false,
             def: system.def.clone(),
             takes_inputs: system.takes_inputs,
             takes_outputs: system.takes_outputs,
@@ -162,13 +173,7 @@ impl TableEntry {
             doc: system.doc.clone(),
             schema: system.params.clone(),
             make: Arc::new(move |cx| {
-                let instance = Instance {
-                    id: cx.id.to_string(),
-                    def: cx.def.clone(),
-                    adapter: cx.adapter.cloned(),
-                    seed: cx.seed,
-                    deterministic: cx.threads.is_deterministic(),
-                };
+                let instance = Instance::from_make(&cx);
                 let rings = InstanceRings {
                     inputs: &cx.inputs,
                     outputs: &cx.outputs,

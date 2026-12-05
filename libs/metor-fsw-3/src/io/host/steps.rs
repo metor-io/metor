@@ -17,7 +17,7 @@ use std::os::fd::OwnedFd;
 use super::dispatch::Dispatch;
 use super::recipe::PathKind;
 use super::{Class, Host, MemberQueue, Os, OsDone, Out, Route, open};
-use crate::coordinator::{Adapters, MakeCx, MakeError, Step, StepCx, SystemKind, TableEntry};
+use crate::coordinator::{MakeCx, MakeError, Step, StepCx, SystemKind, TableEntry};
 use crate::def::{DefCx, DefError};
 use crate::fn_system::LOG_PORT;
 use crate::io::arena::Arena;
@@ -43,7 +43,7 @@ struct IoParams {
 pub(crate) fn entry() -> TableEntry {
     TableEntry {
         kind: SystemKind::Cyclic,
-        adapters: Adapters::OFF_THREAD,
+        requires_channel: false,
         // PANIC Safety: the empty context names no ports, which cannot fail.
         def: def(&DefCx::empty()).expect("a static definition"),
         takes_inputs: true,

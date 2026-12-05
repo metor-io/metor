@@ -58,6 +58,12 @@ impl SystemIndex {
     pub(crate) fn get_mut(self, envelope: &mut DeploymentConfig) -> &mut DeploySystem {
         &mut envelope.targets[self.target].coordinator.systems[self.system]
     }
+
+    /// Returns the name used for a system in errors: `{namespace}.{id}`.
+    pub(crate) fn name(self, envelope: &DeploymentConfig) -> String {
+        let namespace = envelope.targets[self.target].namespace();
+        format!("{namespace}.{}", self.get(envelope).id)
+    }
 }
 
 /// Computes and caches system definitions across a deployment.
@@ -110,8 +116,7 @@ impl<'a> DefIndex<'a> {
 
     /// Returns the name used for a system in errors: `{namespace}.{id}`.
     pub(crate) fn name(&self, index: SystemIndex) -> String {
-        let namespace = self.envelope.targets[index.target].namespace();
-        format!("{namespace}.{}", index.get(self.envelope).id)
+        index.name(self.envelope)
     }
 
     /// Returns the definition of the peer input port that `peer` refers to,
@@ -175,29 +180,36 @@ impl<'a> DefIndex<'a> {
             entry,
             target.coordinator.namespace.as_deref(),
             &self.records[index.target],
-            |_, from| Ok(producers.get(from).cloned().flatten()),
+            |_, from| Ok(producers.get(from).cloned()),
         )
         .map_err(|source| self.build_error(index, source))
     }
 
-    /// Returns the records known to the system table of target `target`.
-    pub(crate) fn records(&self, target: usize) -> &Records {
-        &self.records[target]
-    }
-
-    /// Returns every edge the type of the system at `index` sees, with the
-    /// definition of the output that feeds it.
-    pub(crate) fn edges(
+    /// Returns the owned def context for the system at `index`, resolving its
+    /// peer outputs and input edges in one pass.
+    pub(crate) fn def_cx(
         &mut self,
         index: SystemIndex,
-    ) -> Result<Vec<(String, PortDef)>, DeployError> {
+    ) -> Result<crate::pack::def::DefCxOwned, DeployError> {
         let system = self.runtime(index)?;
         let producers = self.producers(index, &system, &[])?;
-        let edges = system
-            .edges(&[], |_, from| Ok(producers.get(from).cloned().flatten()))
-            .map_err(|source| self.build_error(index, source))?;
-        let owned = edges.into_iter().map(|(port, def)| (port.to_string(), def));
-        Ok(owned.collect())
+        let inputs = system
+            .edges(&[], |_, from| Ok(producers.get(from).cloned()))
+            .map_err(|source| self.build_error(index, source))?
+            .into_iter()
+            .map(|(port, def)| (port.to_string(), def))
+            .collect();
+        Ok(crate::pack::def::DefCxOwned {
+            id: system.id,
+            namespace: self.envelope.targets[index.target]
+                .coordinator
+                .namespace
+                .clone(),
+            inputs,
+            outputs: system.outputs,
+            records: self.records[index.target].clone(),
+            params: serde_json::Value::Null,
+        })
     }
 
     /// Returns the table entry for the type of the system at `index`.
@@ -234,14 +246,14 @@ impl<'a> DefIndex<'a> {
         index: SystemIndex,
         system: &SystemConfig,
         declared: &[PortDef],
-    ) -> Result<HashMap<PortRef, Option<PortDef>>, DeployError> {
+    ) -> Result<HashMap<PortRef, PortDef>, DeployError> {
         let mut producers = HashMap::new();
         for input in &system.inputs {
             if declared.iter().any(|p| p.name == input.port) {
                 continue;
             }
             for from in &input.from {
-                let def = Some(self.output(index, from)?);
+                let def = self.output(index, from)?;
                 producers.insert(from.clone(), def);
             }
         }

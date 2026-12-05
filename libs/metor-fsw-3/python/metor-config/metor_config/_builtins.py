@@ -313,10 +313,12 @@ class Subscribe(Link, _generated.Subscribe):
         ]
         return copies + self._dyn_outputs
 
-    def port(self, source: P) -> P:
-        """Returns this subscriber's copy of ``source``, a port of its peer's
-        target."""
-        return self._port(source, self._name, self._target)
+    if TYPE_CHECKING:
+
+        def port(self, source: P) -> P:
+            """Returns this subscriber's copy of ``source``, a port of its peer's
+            target."""
+            ...
 
     def _port(self, source: P, name: str, target: Any) -> P:
         for copy in self._peer_copies():
@@ -416,8 +418,7 @@ class DlSlot(_generated.DlSlot):
         names = _unique([system._ty for system in allow], "a slot allows")
         if initial is not None and initial not in names:
             raise ConfigError(f"`initial` names `{initial}`, which `allow` does not list")
-        candidates = [_candidate(system) for system in allow]
-        super().__init__(inputs, {"allow": candidates, "initial": initial})
+        super().__init__(inputs, {})
         self._allow = list(allow)
         self._initial = initial
         self._ports = dict(type(allow[0])._ports)
@@ -438,7 +439,6 @@ def _check_candidate(system: Any) -> None:
 def _candidate(system: System, target: Target | None = None) -> dict[str, Any]:
     """Returns one `allow` entry: the system's type and params, and the pack
     that `metor build` opens to resolve it."""
-    _check_candidate(system)
     pack = system._pack.to_json()
     if target is not None:
         pack = {**pack, **target._wasm.get(system._pack.id, {})}
@@ -450,24 +450,14 @@ def _candidate(system: System, target: Target | None = None) -> dict[str, Any]:
     }
 
 
-_CHANNEL_STATUS_FIELDS = (
-    "state",
-    "loaded",
-    "artifact",
-    "hash",
-    "accepts",
-    "elapsed",
-    "abort_elapsed",
-)
-"""The fields of a channel's ``channel_status``, each its own component."""
-
-
 def _channel_spec(name: str, id: str, system: System, namespace: str | None) -> dict[str, Any]:
     """Returns one registry entry: the channel, what it can load, the wrapped
     system's type, and the full component name of each field of its
     ``channel_status``, plus ``message``, the text of its ``channel_message``."""
     prefix = ".".join(part for part in (namespace, id) if part)
-    components = {field: f"{prefix}.channel_status.{field}" for field in _CHANNEL_STATUS_FIELDS}
+    components = {
+        field: f"{prefix}.channel_status.{field}" for field in _generated.ChannelStatus._fields
+    }
     components["message"] = f"{prefix}.channel_message.text"
     return {
         "name": name,
@@ -528,10 +518,17 @@ class Mux(_generated.Mux):
         ports = _mux_inputs(outputs, on, timestamp)
         common = {"on": _trigger(on, ports), "stamp": _stamp(timestamp, on, ports)}
         if max_age is not None:
-            common["max_age"] = _duration(max_age)
+            common["max_age"] = duration(max_age, "`max_age=`")
         params = {
             "inputs": [p.name for p in ports],
-            "outputs": [{"port": k, **common, "fields": _fields(r)} for k, r in outputs.items()],
+            "outputs": [
+                {
+                    "port": k,
+                    **common,
+                    "fields": [_field(dst, value) for dst, value in r._mapping.items()],
+                }
+                for k, r in outputs.items()
+            ],
         }
         dyn = [{"port": key, "record": record._name} for key, record in outputs.items()]
         super().__init__({}, params, outputs=dyn, items=ports)
@@ -588,16 +585,8 @@ def _stamp(timestamp: Any, on: Any, ports: list[OutPort[Any]]) -> Any:
     return "now"
 
 
-def _duration(seconds: float) -> dict[str, int]:
-    return duration(seconds, "`max_age=`")
-
-
 def _source(value: Field[Any] | Calibrated) -> Field[Any]:
     return value.source if isinstance(value, Calibrated) else value
-
-
-def _fields(record: Record) -> list[dict[str, Any]]:
-    return [_field(dst, value) for dst, value in record._mapping.items()]
 
 
 def _field(dst: str, value: Field[Any] | Calibrated) -> dict[str, Any]:

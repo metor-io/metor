@@ -16,7 +16,6 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 
 use crate::port::Output;
-use crate::record::{DecodeError, EncodeError, Payload, Record, RecordSchema, postcard};
 
 /// Builds the log lines the runtime writes itself.
 pub(crate) trait LogEventExt {
@@ -50,31 +49,13 @@ impl LogEventExt for LogEvent {
     }
 }
 
-impl Payload for LogEvent {
-    type Read<'a> = Self;
-
-    fn timestamp(&self) -> Option<Timestamp> {
-        Some(self.timestamp)
-    }
-
-    fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
-        postcard::encode(self, buf)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        postcard::decode(bytes)
-    }
-}
-
-impl Record for LogEvent {
-    const NAME: &'static str = "log";
-    const MAX_LEN: usize = 4096;
-    const DEPTH: usize = 8;
-
-    fn schema_with_root(_root: &str) -> RecordSchema {
-        RecordSchema::postcard::<Self>(Self::NAME)
-    }
-}
+crate::record::postcard_record!(
+    LogEvent,
+    name = "log",
+    max_len = 4096,
+    depth = 8,
+    timestamp = |e| Some(e.timestamp),
+);
 
 /// The output a system's log lines are written to.
 ///
@@ -308,28 +289,28 @@ pub(crate) fn level_of(level: &tracing::Level) -> LogLevel {
 
 /// Collects an event's `message` and other fields as strings.
 #[derive(Default)]
-struct Fields {
-    message: Cow<'static, str>,
-    fields: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+pub(crate) struct Fields {
+    pub(crate) message: Cow<'static, str>,
+    pub(crate) fields: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+}
+
+impl Fields {
+    fn push(&mut self, field: &Field, value: String) {
+        if field.name() == "message" {
+            self.message = value.into();
+        } else {
+            self.fields.push((Cow::Borrowed(field.name()), value.into()));
+        }
+    }
 }
 
 impl Visit for Fields {
     fn record_debug(&mut self, field: &Field, value: &dyn core::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}").into();
-        } else {
-            self.fields
-                .push((Cow::Borrowed(field.name()), format!("{value:?}").into()));
-        }
+        self.push(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = value.to_string().into();
-        } else {
-            self.fields
-                .push((Cow::Borrowed(field.name()), value.to_string().into()));
-        }
+        self.push(field, value.to_string());
     }
 }
 
@@ -340,7 +321,7 @@ mod tests {
 
     use super::*;
     use crate::port::{Input, ring_capacity};
-    use crate::record::Record;
+    use crate::record::{Payload, Record};
     use crate::tests::utils::pair;
 
     /// A port whose ring holds `records` lines of `MAX_LEN`.

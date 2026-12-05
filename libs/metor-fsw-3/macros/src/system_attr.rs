@@ -43,16 +43,24 @@ impl Kind {
 }
 
 /// Expands `#[system]`.
-pub fn system(item: TokenStream) -> TokenStream {
-    expand_attr(item, Kind::System)
+pub fn system(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_attr(attr, item, Kind::System)
 }
 
 /// Expands `#[sequence]`.
-pub fn sequence(item: TokenStream) -> TokenStream {
-    expand_attr(item, Kind::Sequence)
+pub fn sequence(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_attr(attr, item, Kind::Sequence)
 }
 
-fn expand_attr(item: TokenStream, kind: Kind) -> TokenStream {
+fn expand_attr(attr: TokenStream, item: TokenStream, kind: Kind) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            TokenStream2::from(attr),
+            format!("`{}` does not take arguments", kind.attr()),
+        )
+        .to_compile_error()
+        .into();
+    }
     match crate::fsw_crate() {
         Ok(fsw) => expand(item.into(), &fsw, kind).into(),
         Err(e) => e.to_compile_error().into(),

@@ -29,7 +29,7 @@ pub enum ConfigError {
     #[diagnostic(code(M0205))]
     Decode(#[from] serde_json::Error),
     #[error("no target is named `{name}` or sits under it")]
-    #[diagnostic(code(M0102), help("{}", crate::cli::diagnostic::suggest(.name, .known, crate::cli::diagnostic::SHOW_TARGETS)))]
+    #[diagnostic(code(M0102), help("{}", crate::cli::diagnostic::suggest(.name, .known, "targets")))]
     NoSuchTarget { name: String, known: Vec<String> },
     #[error("`--except` leaves out every target `--target` selects")]
     #[diagnostic(

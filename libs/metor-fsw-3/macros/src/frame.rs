@@ -1,4 +1,3 @@
-use convert_case::{Case, Casing};
 use darling::FromDeriveInput;
 use darling::ast;
 use darling::util::Override;
@@ -42,26 +41,21 @@ pub fn frame(input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let proto = quote! { #fsw::metor_proto };
-    let frame_name = raw
-        .name
-        .unwrap_or_else(|| raw.ident.to_string().to_case(Case::Snake));
-    let depth = raw
-        .depth
-        .map(|depth| quote! { const DEPTH: usize = #depth; });
+    let frame_name = crate::record_name(&raw.ident, raw.name);
+    let depth = crate::depth_const(raw.depth);
 
-    let mut stamps = fields.iter().filter(|f| f.timestamp);
-    let Some(stamp) = stamps.next() else {
-        let message = "#[derive(Frame)] requires a #[fsw(timestamp)] field";
-        return syn::Error::new_spanned(&raw.ident, message)
+    let stamp = match crate::single_timestamp(&fields, "#[fsw(timestamp)]", |f| f.timestamp, |f| &f.ident) {
+        Ok(Some(stamp)) => stamp,
+        Ok(None) => {
+            return syn::Error::new_spanned(
+                &raw.ident,
+                "#[derive(Frame)] requires a #[fsw(timestamp)] field",
+            )
             .to_compile_error()
             .into();
+        }
+        Err(e) => return e.to_compile_error().into(),
     };
-    if let Some(extra) = stamps.next() {
-        let message = "only one field can be marked #[fsw(timestamp)]";
-        return syn::Error::new_spanned(&extra.ident, message)
-            .to_compile_error()
-            .into();
-    }
     let stamp_ty = &stamp.ty;
     // PANIC Safety: a named struct's fields all have idents.
     let stamp = stamp.ident.as_ref().expect("named field");

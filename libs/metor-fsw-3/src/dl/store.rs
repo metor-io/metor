@@ -32,17 +32,17 @@ pub fn put(store: &Path, artifact: &Path) -> io::Result<StoredLibrary> {
     std::fs::create_dir_all(store)?;
     // Copy and hash in one pass into a unique temp file so the stored bytes
     // always match the hash even if `artifact` changes concurrently.
-    let tmp = TempFile::new(temp_beside(&store.join(name)));
-    let hash = copy_and_hash(artifact, &tmp.path)?;
+    let tmp = TempFile(temp_beside(&store.join(name)));
+    let hash = copy_and_hash(artifact, &tmp.0)?;
     let dir = store.join(hash.to_hex().as_str());
     let path = dir.join(name);
     std::fs::create_dir_all(&dir)?;
     // Hard-link into place without overwriting an existing entry so any mapped
     // library keeps its inode (macOS code-signature cache).
-    match std::fs::hard_link(&tmp.path, &path) {
+    match std::fs::hard_link(&tmp.0, &path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) if !path.exists() => std::fs::rename(&tmp.path, &path)?,
+        Err(_) if !path.exists() => std::fs::rename(&tmp.0, &path)?,
         Err(e) => return Err(e),
     }
     Ok(StoredLibrary { path, hash })
@@ -66,19 +66,11 @@ fn copy_and_hash(src: &Path, dst: &Path) -> io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-struct TempFile {
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
+struct TempFile(PathBuf);
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -131,16 +123,16 @@ impl Hashed {
 /// macOS caches a library's code signature by inode. If a dylib is overwritten
 /// in place, the next process that `dlopen`s it is killed.
 pub fn copy_atomic(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    let tmp = TempFile::new(temp_beside(dst));
-    std::fs::copy(src, &tmp.path)?;
-    std::fs::rename(&tmp.path, dst)
+    let tmp = TempFile(temp_beside(dst));
+    std::fs::copy(src, &tmp.0)?;
+    std::fs::rename(&tmp.0, dst)
 }
 
 /// Writes `bytes` to `dst` through a temp file, like [`copy_atomic`].
 pub fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let tmp = TempFile::new(temp_beside(dst));
-    std::fs::write(&tmp.path, bytes)?;
-    std::fs::rename(&tmp.path, dst)
+    let tmp = TempFile(temp_beside(dst));
+    std::fs::write(&tmp.0, bytes)?;
+    std::fs::rename(&tmp.0, dst)
 }
 
 /// Returns a unique temp path next to `dst`.

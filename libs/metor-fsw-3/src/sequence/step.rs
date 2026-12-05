@@ -41,14 +41,19 @@ pub(crate) struct SequenceStep {
 impl Drop for SequenceStep {
     fn drop(&mut self) {
         if matches!(self.body, Body::Running(_)) {
-            let now = self.seq.now();
-            let done = core::mem::replace(&mut self.body, Body::Ended(EndReason::Completed));
-            log::with_log_port(&mut self.log, now, || drop(done));
+            self.finish(self.seq.now(), EndReason::Completed);
         }
     }
 }
 
 impl SequenceStep {
+    /// Replaces the running body with `end`, dropping the future with `log` active.
+    fn finish(&mut self, now: Timestamp, end: EndReason) {
+        let done = core::mem::replace(&mut self.body, Body::Ended(end));
+        log::with_log_port(&mut self.log, now, || drop(done));
+        self.abort = None;
+    }
+
     /// Creates the sequence's body over its bound ports.
     ///
     /// The body does not start running until it is first polled.
@@ -97,9 +102,10 @@ async fn run<S: SequenceFn>(
     let (items, mut samples) = S::Params::get_sampled(&mut ins, &mut outs, &mut cx);
     let mut body = pin!(S::call(&mut state, items));
     poll_fn(|cx| {
-        if !seq.aborted() {
-            samples.refresh();
+        if seq.aborted() {
+            return Poll::Ready(Err(SeqError::Aborted));
         }
+        samples.refresh();
         if let Err(err) = seq.step_watches() {
             return Poll::Ready(Err(err));
         }
@@ -114,35 +120,35 @@ impl Step for SequenceStep {
         if self.abort.as_mut().is_some_and(Abort::requested) {
             let _ = self.seq.abort();
         }
-        let Self {
-            log, body, abort, ..
-        } = self;
-        let Body::Running(run) = body else {
+        let Body::Running(run) = &mut self.body else {
             return;
         };
-        let polled = log::with_log_port(log, now, || {
+        let polled = log::with_log_port(&mut self.log, now, || {
             run.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         });
-        let finished = polled.is_ready();
-        if let Poll::Ready(result) = polled {
-            let done = core::mem::replace(body, Body::Ended(Self::end_reason(result)));
-            log::with_log_port(log, now, || drop(done));
-            *abort = None;
-        }
-        log.report_failed_writes(&self.dropped, now);
+        let failed = if let Poll::Ready(result) = polled {
+            let end = Self::end_reason(result);
+            let reason = match &end {
+                EndReason::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            };
+            self.finish(now, end);
+            reason
+        } else {
+            None
+        };
+        self.log.report_failed_writes(&self.dropped, now);
         // A failure's reason is logged too, since that line is the only way a
         // pack's host sees it.
-        if finished && let Body::Ended(EndReason::Failed(reason)) = &self.body {
-            self.log.fault(now, "failed", reason.clone());
+        if let Some(reason) = failed {
+            self.log.fault(now, "failed", reason);
         }
     }
 
     fn fault(&mut self, now: Timestamp, message: &str) {
         self.log.fault(now, "panic", message.to_string());
         let _ = self.seq.abort();
-        let done = core::mem::replace(&mut self.body, Body::Ended(EndReason::Panicked));
-        log::with_log_port(&mut self.log, now, || drop(done));
-        self.abort = None;
+        self.finish(now, EndReason::Panicked);
         self.log.report_failed_writes(&self.dropped, now);
     }
 

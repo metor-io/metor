@@ -8,11 +8,9 @@ from __future__ import annotations
 from typing import {% if takes_groups %}TYPE_CHECKING, {% endif %}{% if has_mutable_defaults %}Any, {% endif %}Literal, Mapping{% if takes_sequences %}, Sequence{% endif %}
 
 from metor_config import ArrayField, Calibrated, Field, {% if takes_ports %}Item, {% endif %}{% if takes_groups %}OutGroup, {% endif %}OutPort, Pack, {% if takes_groups %}PortGroup, {% endif %}Record, {% if takes_caps %}ResourceHandle, {% endif %}Sources, System
-from metor_config._fields import _given
 {% if has_mutable_defaults %}
 _UNSET: Any = object()
 {% endif %}
-
 PACK = Pack(
     id={{ pack_id | python_string }},
     lib={{ lib | python_string }},
@@ -40,9 +38,7 @@ class {{ system.name }}(System):
 
 {% endif %}    _pack = PACK
     _ty = {{ system.ty | python_string }}
-{% if system.takes_inputs %}    _takes_inputs = True
-{% endif %}{% if system.takes_outputs %}    _takes_outputs = True
-{% endif %}{% if system.input_ports %}    _input_ports = {{ '{' }}{% for port in system.input_ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
+{% if system.input_ports %}    _input_ports = {{ '{' }}{% for port in system.input_ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
 {% endif %}    _ports = {{ '{' }}{% for port in system.ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
 {% if system.caps %}    _caps = ({% for cap in system.caps %}{{ cap | python_string }}{% if not loop.last %}, {% elif loop.length == 1 %},{% endif %}{% endfor %})
 {% endif %}{% for group in system.groups %}

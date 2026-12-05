@@ -63,9 +63,10 @@ pub fn pending(envelope: &DeploymentConfig) -> Result<Option<Pending>, DeployErr
         listen: Listeners(HashMap::new()),
         slots: Vec::new(),
     };
+    let mut peer_output = false;
     for (index, system) in SystemIndex::iter(envelope) {
-        if let Some(addr) = listen_addr(envelope, index, system) {
-            pending.listen.0.insert(index, addr);
+        if let Some(port) = listen_port(envelope, index, system) {
+            pending.listen.0.insert(index, port);
         }
         if system.ty == SLOT_TYPE {
             let slot = DeploySlot::read(envelope, index, system)?;
@@ -73,28 +74,40 @@ pub fn pending(envelope: &DeploymentConfig) -> Result<Option<Pending>, DeployErr
                 pending.slots.push((index, slot));
             }
         }
+        peer_output |= system
+            .outputs
+            .iter()
+            .any(|output| matches!(output.source, DeploySource::Peer(_)));
     }
-    let peer_output = SystemIndex::iter(envelope).any(|(_, system)| {
-        let mut outputs = system.outputs.iter();
-        outputs.any(|output| matches!(output.source, DeploySource::Peer(_)))
-    });
     let peer_dial = envelope.targets.iter().any(|target| {
-        let mut resources = target.coordinator.resources.values();
-        resources.any(|r| matches!(r, DeployBacking::Peer(_)))
+        target
+            .coordinator
+            .resources
+            .values()
+            .any(|r| matches!(r, DeployBacking::Peer(_)))
     });
     let left = peer_output || peer_dial || !pending.slots.is_empty();
     Ok(left.then_some(pending))
 }
 
-/// The address `system` listens on: its `listen` param, or the
-/// `tcp_listen` resource it is granted.
-fn listen_addr(
+/// Parses the port from `host:port`, rejecting bare IPv6 literals like `::1`.
+fn parse_port(addr: &str) -> Option<u16> {
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') && !host.starts_with('[') {
+        return None;
+    }
+    port.parse().ok()
+}
+
+/// The port `system` listens on: its `listen` param, or the `tcp_listen`
+/// resource it is granted.
+fn listen_port(
     envelope: &DeploymentConfig,
     index: SystemIndex,
     system: &DeploySystem,
-) -> Option<String> {
+) -> Option<u16> {
     if let Some(addr) = system.params.get("listen").and_then(Value::as_str) {
-        return Some(addr.to_string());
+        return parse_port(addr);
     }
     let resources = &envelope.targets[index.target].coordinator.resources;
     system
@@ -102,7 +115,7 @@ fn listen_addr(
         .values()
         .find_map(|id| match resources.get(id)? {
             DeployBacking::Runtime(Backing::Real(RealKind::TcpListen { addr, .. })) => {
-                Some(addr.to_string())
+                Some(addr.port())
             }
             _ => None,
         })
@@ -199,19 +212,13 @@ fn resolve_peers(
     Ok(())
 }
 
-/// The address each system listens on, decoded once.
-struct Listeners(HashMap<SystemIndex, String>);
+/// The port each listening system binds, decoded once.
+struct Listeners(HashMap<SystemIndex, u16>);
 
 impl Listeners {
     /// The port the system at `index` listens on, if it listens.
     fn port(&self, index: SystemIndex) -> Option<u16> {
-        let addr = self.0.get(&index)?;
-        let (host, port) = addr.rsplit_once(':')?;
-        // Reject bare IPv6 literals like `::1` whose last segment looks numeric.
-        if host.contains(':') && !host.starts_with('[') {
-            return None;
-        }
-        port.parse().ok()
+        self.0.get(&index).copied()
     }
 
     /// The port the system at `index` listens on, unless it is zero or the
@@ -223,18 +230,15 @@ impl Listeners {
     /// Makes the system at `index` listen on `port`, here and in its
     /// `listen` param or `tcp_listen` resource.
     fn set_port(&mut self, envelope: &mut DeploymentConfig, index: SystemIndex, port: u16) {
-        let Some(addr) = self.0.get_mut(&index) else {
+        let Some(entry) = self.0.get_mut(&index) else {
             return;
         };
-        let Some((host, _)) = addr.rsplit_once(':') else {
-            return;
-        };
-        *addr = format!("{host}:{port}");
+        *entry = port;
         let system = index.get_mut(envelope);
         if let Some(listen) = system.params.get_mut("listen")
-            && listen.is_string()
+            && let Some((host, _)) = listen.as_str().and_then(|s| s.rsplit_once(':'))
         {
-            *listen = Value::String(addr.clone());
+            *listen = Value::String(format!("{host}:{port}"));
             return;
         }
         let grants: Vec<String> = system.grants.values().cloned().collect();
@@ -328,9 +332,8 @@ fn check_ports(envelope: &DeploymentConfig, listen: &Listeners) -> Result<(), De
         let Some(port) = listen.fixed_port(index) else {
             continue;
         };
-        let target = &envelope.targets[index.target];
-        let host = host(envelope, target.namespace()).to_string();
-        let name = format!("{}.{}", target.namespace(), system.id);
+        let host = host_of(envelope, index);
+        let name = index.name(envelope);
         if let Some(first) = bound.insert((host.clone(), port), name.clone()) {
             let taken = DeployError::PortTaken {
                 host,

@@ -8,6 +8,7 @@
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use polling::{Event, Events, Poller};
@@ -56,7 +57,7 @@ impl PollOs {
 
     fn attempt(&mut self, op: OsOp) {
         let result = match op.dials() {
-            Some(_) => self.dialed(&op),
+            Some(to) => self.dialed(&op, to),
             None => sys::run(&op),
         };
         match result {
@@ -70,12 +71,8 @@ impl PollOs {
     }
 
     /// Starts a dial's connect, then parks it on its new socket.
-    fn dial(&mut self, mut op: OsOp) {
-        let socket = op
-            .dials()
-            .ok_or(IoError::Unsupported)
-            .and_then(sys::connect);
-        let socket = match socket {
+    fn dial(&mut self, mut op: OsOp, to: SocketAddr) {
+        let socket = match sys::connect(to) {
             Ok(socket) => socket,
             Err(e) => {
                 return self.done.push(OsDone {
@@ -91,14 +88,14 @@ impl PollOs {
     }
 
     /// Finishes a dial once its `connect` completes. Closes the socket on error.
-    fn dialed(&mut self, op: &OsOp) -> Result<Out, IoError> {
+    fn dialed(&mut self, op: &OsOp, to: SocketAddr) -> Result<Out, IoError> {
         let result = sys::connected(op.fd);
         self.prune(op.fd);
         let socket = self.end_dial(op.id).ok_or(IoError::Os(Errno::EBADF))?;
         result.map(|()| Out::Opened {
             fd: socket,
             class: Class::Stream,
-            peer: op.dials(),
+            peer: Some(to),
         })
     }
 
@@ -171,7 +168,7 @@ impl PollOs {
 impl Os for PollOs {
     fn push(&mut self, op: OsOp) {
         match op.dials() {
-            Some(_) => self.dial(op),
+            Some(to) => self.dial(op, to),
             None => self.attempt(op),
         }
     }

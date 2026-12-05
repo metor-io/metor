@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Literal, Mapping
 
 from ._cal import Calibrated
-from ._fields import ArrayField, Field, _given
+from ._fields import ArrayField, Field
 from ._model import OutPort, Pack, Record, System
 
 ABI_VERSION = {{ abi_version }}
@@ -19,9 +19,6 @@ CONFIG_VERSION = {{ config_version }}
 PACK = Pack(id={{ pack_id | python_string }}, lib="", libs="", abi_version=ABI_VERSION)
 """The built-in systems' pack. It has no library, so no config lists it."""
 {% for record in records %}{% include "record" %}{% endfor %}
-
-FRAMEWORK_PORTS: dict[str, type[Record]] = {{ '{' }}{% for port in framework_ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
-"""The outputs every system has, whether or not it declares them."""
 
 CHANNEL_PORTS: dict[str, type[Record]] = {{ '{' }}{% for port in channel_ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
 """The outputs a system gets when it runs behind a channel."""
@@ -38,7 +35,5 @@ IO_RECORDS = ({% for record in io_records %}{{ record | python_string }}{% if no
 class {{ system.name }}(System):
     _pack = PACK
     _ty = {{ system.ty | python_string }}
-{% if system.takes_inputs %}    _takes_inputs = True
-{% endif %}{% if system.takes_outputs %}    _takes_outputs = True
-{% endif %}    _ports = {{ '{' }}{% for port in system.ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
+    _ports = {{ '{' }}{% for port in system.ports %}{{ port.name | python_string }}: {{ port.record }}{% if not loop.last %}, {% endif %}{% endfor %}{{ '}' }}
 {% endfor %}

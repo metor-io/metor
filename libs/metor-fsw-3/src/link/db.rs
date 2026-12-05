@@ -88,13 +88,13 @@ impl DbCommand {
     /// name and the schema it is sent with.
     fn resolve<'a>(&'a self, records: &Records) -> Result<(&'a str, RecordSchema), RecordError> {
         match self {
-            Self::Msg(name) => {
-                records.msg_command(name)?;
-                let def = records
-                    .get(name)
-                    .ok_or_else(|| RecordError::Unknown(name.clone()))?;
-                Ok((name, def.schema.clone()))
-            }
+            Self::Msg(name) => match records.get(name) {
+                Some(def) if matches!(def.schema, RecordSchema::Msg { .. }) => {
+                    Ok((name, def.schema.clone()))
+                }
+                Some(_) => Err(RecordError::Frame(name.clone())),
+                None => Err(RecordError::Unknown(name.clone())),
+            },
             Self::Frame { frame, port } => Ok((frame, records.frame_at(frame, port)?)),
         }
     }

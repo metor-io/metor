@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
 use crate::dl::{InstanceRings, PackError};
-use crate::io::{Cqe, DEFAULT_OPS, IoState, Sqe};
+use crate::io::{DEFAULT_OPS, IoState};
 use crate::mirror::{Mirror, Mirrors, mirror_config};
 use crate::pack::def::{DefCxOwned, Instance, PackDef};
 use crate::port::Input;
@@ -115,31 +115,26 @@ impl WasmPack {
         let ins = Copies::inputs(&mut guest, &instance.def.inputs, inputs, capped)?;
         let outs = Copies::outputs(&mut guest, &instance.def.outputs, outputs, capped)?;
         let mirrors = Mirrors::new(&instance.def, ins.mirrors, outs.mirrors);
-        let ports = ins.io.zip(outs.io).map(|(cq, sq)| IoPorts {
-            sq: Input::new(vec![sq]),
-            cq: Input::new(vec![cq]),
-        });
-        let remade = ports
+        let io_views = ins.io.zip(outs.io);
+        let given = io_views
             .as_ref()
             .and_then(|_| io.arena(&instance.id)?.region())
-            .filter(|(_, len)| *len > 0);
-        let given = match remade {
-            Some((_, len)) => Some(GuestRing::alloc_zeroed(&mut guest, len)?),
-            None => None,
-        };
-        let call = Create {
-            ty: ty.as_bytes(),
-            params: &params,
-            def: &def,
-            inputs: &ins.rings,
-            outputs: &outs.rings,
-            io_arena: given,
-            seed: instance.seed,
-        };
-        let (handle, region) = call.call(&mut guest)?;
-        let copy = ports
+            .filter(|(_, len)| *len > 0)
+            .map(|(_, len)| GuestRing::alloc_zeroed(&mut guest, len))
+            .transpose()?;
+        let (handle, region) = call_create(
+            &mut guest,
+            ty.as_bytes(),
+            &params,
+            &def,
+            &ins.rings,
+            &outs.rings,
+            given,
+            instance.seed,
+        )?;
+        let copy = io_views
             .filter(|_| region.len > 0)
-            .map(|ports| attach(&guest, io, instance, region, ports))
+            .map(|(cq, sq)| attach(&guest, io, instance, region, sq, cq))
             .transpose()?;
         Ok(WasmStep::new(mirrors, copy, guest, handle, self.fuel))
     }
@@ -157,8 +152,8 @@ impl WasmPack {
         let mut args = Args::new(&mut guest);
         let ty = args.byte_slice(ty.as_bytes())?;
         let cx = args.byte_slice(cx)?;
-        let out = args.out()?;
-        let status = args.guest().def(ty, cx, out, DEFAULT_SETUP_FUEL)?;
+        let out = args.descriptor_out()?;
+        let status = args.guest.def(ty, cx, out, DEFAULT_SETUP_FUEL)?;
         Ok((status, args.written(out)?))
     }
 }
@@ -167,8 +162,8 @@ impl Guest {
     /// Reads the pack's descriptor.
     fn descriptor(&mut self) -> Result<PackDef, PackError> {
         let mut args = Args::new(self);
-        let out = args.out()?;
-        let status = args.guest().pack_def(out, DEFAULT_SETUP_FUEL)?;
+        let out = args.descriptor_out()?;
+        let status = args.guest.pack_def(out, DEFAULT_SETUP_FUEL)?;
         PackDef::decode(status, Some(&args.written(out)?))
     }
 }
@@ -181,18 +176,6 @@ impl From<PackError> for MakeError {
             error => MakeError::Wasm(error.to_string()),
         }
     }
-}
-
-/// The arguments to `create`, before they are copied into the guest.
-struct Create<'a> {
-    ty: &'a [u8],
-    params: &'a [u8],
-    def: &'a [u8],
-    inputs: &'a [Vec<GuestRing>],
-    outputs: &'a [GuestRing],
-    /// Room for the system's IO arena, on a remake.
-    io_arena: Option<GuestRing>,
-    seed: u64,
 }
 
 impl GuestRing {
@@ -249,13 +232,6 @@ fn copy_ring_error(error: PackError, port: &PortDef, len: u32) -> MakeError {
     }
 }
 
-/// A capped system's IO ports: second readers on the guest's copies of its
-/// SQ and CQ.
-struct IoPorts {
-    sq: Input<Sqe>,
-    cq: Input<Cqe>,
-}
-
 /// Makes the host's mirror of the IO arena the guest laid out at `region`,
 /// and the copy that keeps the two in step.
 fn attach(
@@ -263,7 +239,8 @@ fn attach(
     io: &mut IoState,
     instance: &Instance,
     region: GuestRing,
-    IoPorts { sq, cq }: IoPorts,
+    sq: View<NoWake>,
+    cq: View<NoWake>,
 ) -> Result<IoCopy, MakeError> {
     let len = region.len as usize;
     let mirror = io.get_or_add_member(&instance.id);
@@ -280,54 +257,65 @@ fn attach(
     let guest = NonNull::slice_from_raw_parts(base, len);
     // SAFETY: the guest's memory never moves, and `WasmStep` drops the copy
     // before the guest.
-    Ok(unsafe { IoCopy::new(guest, mirror, sq, cq, ops) })
+    Ok(unsafe {
+        IoCopy::new(
+            guest,
+            mirror,
+            Input::new(vec![sq]),
+            Input::new(vec![cq]),
+            ops,
+        )
+    })
 }
 
-impl Create<'_> {
-    /// Copies these arguments into guest memory and calls `metor_fsw_create`.
-    ///
-    /// Returns the instance and the IO arena the guest wrote back, or the
-    /// error the guest wrote.
-    fn call(self, guest: &mut Guest) -> Result<(u32, GuestRing), MakeError> {
-        let mut args = Args::new(guest);
-        let ty = args.byte_slice(self.ty)?;
-        let params = args.byte_slice(self.params)?;
-        let def = args.byte_slice(self.def)?;
-        let edges = self
-            .inputs
-            .iter()
-            .map(|edge| args.rings(edge))
-            .collect::<Result<Vec<_>, _>>()?;
-        let inputs = args.ports(&edges)?;
-        let (outs, len) = args.rings(self.outputs)?;
-        let outputs = args.slice(outs, len)?;
-        let io_arena = args.io_arena(self.io_arena)?;
-        let handle = args.word()?;
-        let out = args.out_with_capacity(16 * 1024)?;
-        let create = (
-            ty,
-            params,
-            def,
-            inputs,
-            outputs,
-            io_arena,
-            self.seed,
-            handle,
-            out.dst,
-            out.capacity,
-            out.written,
-        );
-        let status = args
-            .guest()
-            .create(create, DEFAULT_SETUP_FUEL)
-            .map_err(PackError::from)?;
-        MakeError::check_create(status, args.written(out).ok().as_deref())?;
-        let instance_handle = args.read_word(handle)?;
-        if instance_handle == 0 {
-            return Err(MakeError::Pack("returned a null instance handle".into()));
-        }
-        Ok((instance_handle, args.ring(io_arena)?))
+/// Copies the `create` arguments into guest memory and calls `metor_fsw_create`.
+#[allow(clippy::too_many_arguments)]
+fn call_create(
+    guest: &mut Guest,
+    ty: &[u8],
+    params: &[u8],
+    def: &[u8],
+    inputs: &[Vec<GuestRing>],
+    outputs: &[GuestRing],
+    io_arena: Option<GuestRing>,
+    seed: u64,
+) -> Result<(u32, GuestRing), MakeError> {
+    let mut args = Args::new(guest);
+    let ty = args.byte_slice(ty)?;
+    let params = args.byte_slice(params)?;
+    let def = args.byte_slice(def)?;
+    let edges = inputs
+        .iter()
+        .map(|edge| args.rings(edge))
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = args.ports(&edges)?;
+    let outputs = args.ring_slice(outputs)?;
+    let io_arena = args.io_arena(io_arena)?;
+    let handle = args.word()?;
+    let out = args.out(16 * 1024)?;
+    let create = (
+        ty,
+        params,
+        def,
+        inputs,
+        outputs,
+        io_arena,
+        seed,
+        handle,
+        out.dst,
+        out.capacity,
+        out.written,
+    );
+    let status = args
+        .guest
+        .create(create, DEFAULT_SETUP_FUEL)
+        .map_err(PackError::from)?;
+    MakeError::check_create(status, args.written(out).ok().as_deref())?;
+    let instance_handle = args.guest.read_u32(handle).map_err(PackError::from)?;
+    if instance_handle == 0 {
+        return Err(MakeError::Pack("returned a null instance handle".into()));
     }
+    Ok((instance_handle, args.ring(io_arena)?))
 }
 
 /// The guest copies of a system's rings.
@@ -340,10 +328,38 @@ struct Copies<R> {
     io: Option<View<NoWake>>,
 }
 
+type CopiedRing = (GuestRing, Mirror<NoWake>, Option<View<NoWake>>);
+
+/// Creates one guest copy ring and its mirror (real->copy for inputs,
+/// copy->real for outputs), plus a second reader when `capped && port.is_io()`.
+fn copy_ring(
+    guest: &mut Guest,
+    port: &PortDef,
+    real: &RingBuffer,
+    capped: bool,
+    is_input: bool,
+) -> Result<CopiedRing, MakeError> {
+    let readers = 1 + usize::from(capped && port.is_io());
+    let (guest_ring, copy) = GuestRing::create(guest, port, real.config().capacity, readers)?;
+    // PANIC Safety: build counted one reader/writer on `real`, and `copy` is fresh.
+    let (from, into) = if is_input {
+        (
+            real.view(NoWake).expect("a counted reader slot"),
+            copy.writer(NoWake).expect("a fresh ring"),
+        )
+    } else {
+        (
+            copy.view(NoWake).expect("a fresh ring"),
+            real.writer(NoWake).expect("one writer per output ring"),
+        )
+    };
+    let io = (readers > 1).then(|| copy.view(NoWake).expect("a second reader"));
+    Ok((guest_ring, Mirror::new(port.name.clone(), from, into), io))
+}
+
 impl Copies<Vec<GuestRing>> {
     /// Creates a guest copy of each input edge's ring, and mirrors that fill
-    /// each copy from its real ring. With `capped`, an IO port's copy takes a
-    /// second reader.
+    /// each copy from its real ring.
     fn inputs(
         guest: &mut Guest,
         ports: &[PortDef],
@@ -357,21 +373,11 @@ impl Copies<Vec<GuestRing>> {
         };
         for (port, reals) in ports.iter().zip(inputs) {
             let mut edge = Vec::with_capacity(reals.len());
-            let readers = 1 + usize::from(capped && port.is_io());
             for real in reals {
-                let (guest_ring, copy) =
-                    GuestRing::create(guest, port, real.config().capacity, readers)?;
-                // PANIC Safety: build counted this reader, and the copy is fresh.
-                copies.mirrors.push(Mirror::new(
-                    port.name.clone(),
-                    real.view(NoWake).expect("a counted reader slot"),
-                    copy.writer(NoWake).expect("a fresh ring"),
-                ));
-                if readers > 1 {
-                    // PANIC Safety: the copy was made with a second reader slot.
-                    copies.io = Some(copy.view(NoWake).expect("a second reader"));
-                }
-                edge.push(guest_ring);
+                let (ring, mirror, io) = copy_ring(guest, port, real, capped, true)?;
+                copies.mirrors.push(mirror);
+                copies.io = copies.io.or(io);
+                edge.push(ring);
             }
             copies.rings.push(edge);
         }
@@ -381,8 +387,7 @@ impl Copies<Vec<GuestRing>> {
 
 impl Copies<GuestRing> {
     /// Creates a guest copy of each output ring, and mirrors that drain each
-    /// copy into its real ring. With `capped`, an IO port's copy takes a
-    /// second reader.
+    /// copy into its real ring.
     fn outputs(
         guest: &mut Guest,
         ports: &[PortDef],
@@ -395,20 +400,10 @@ impl Copies<GuestRing> {
             io: None,
         };
         for (port, real) in ports.iter().zip(outputs) {
-            let readers = 1 + usize::from(capped && port.is_io());
-            let (guest_ring, copy) =
-                GuestRing::create(guest, port, real.config().capacity, readers)?;
-            // PANIC Safety: the copy is fresh, and build counted one writer per output.
-            copies.mirrors.push(Mirror::new(
-                port.name.clone(),
-                copy.view(NoWake).expect("a fresh ring"),
-                real.writer(NoWake).expect("one writer per output ring"),
-            ));
-            if readers > 1 {
-                // PANIC Safety: the copy was made with a second reader slot.
-                copies.io = Some(copy.view(NoWake).expect("a second reader"));
-            }
-            copies.rings.push(guest_ring);
+            let (ring, mirror, io) = copy_ring(guest, port, real, capped, false)?;
+            copies.mirrors.push(mirror);
+            copies.io = copies.io.or(io);
+            copies.rings.push(ring);
         }
         Ok(copies)
     }

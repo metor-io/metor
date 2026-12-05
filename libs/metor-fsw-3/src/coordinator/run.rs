@@ -101,38 +101,35 @@ impl Coordinator {
     /// is simulated, it yields instead.
     pub async fn run(&mut self, stop: impl Future<Output = ()>) {
         let mut stop = pin!(stop);
-        let budget = self.clock.cycle_budget();
-        let mut next_deadline = budget.map(|b| Instant::now() + b);
+        let mut pacing = self
+            .clock
+            .cycle_budget()
+            .map(|b| (b, Instant::now() + b));
         loop {
             let now = self.now();
             self.step(now);
-            let stopped = match (budget, &mut next_deadline) {
-                (Some(budget), Some(deadline)) => {
-                    let now = Instant::now();
-                    if let Some(remaining) = deadline.checked_duration_since(now) {
-                        let stopped = futures_lite::future::or(
-                            async {
-                                stop.as_mut().await;
-                                true
-                            },
-                            async {
-                                stellarator::sleep(remaining).await;
-                                false
-                            },
-                        )
-                        .await;
-                        *deadline += budget;
-                        stopped
-                    } else {
-                        *deadline = now + budget;
-                        stellarator::yield_now().await;
-                        poll_once(stop.as_mut()).await.is_some()
-                    }
+            let stopped = if let Some((budget, deadline)) = &mut pacing
+                && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            {
+                let stopped = futures_lite::future::or(
+                    async {
+                        stop.as_mut().await;
+                        true
+                    },
+                    async {
+                        stellarator::sleep(remaining).await;
+                        false
+                    },
+                )
+                .await;
+                *deadline += *budget;
+                stopped
+            } else {
+                if let Some((budget, deadline)) = &mut pacing {
+                    *deadline = Instant::now() + *budget;
                 }
-                _ => {
-                    stellarator::yield_now().await;
-                    poll_once(stop.as_mut()).await.is_some()
-                }
+                stellarator::yield_now().await;
+                poll_once(stop.as_mut()).await.is_some()
             };
             if stopped {
                 return;

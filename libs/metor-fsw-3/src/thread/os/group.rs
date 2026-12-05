@@ -38,7 +38,7 @@ impl Panicked {
 
 /// An async system waiting to be built on a group's thread.
 pub(crate) struct Member {
-    pub launch: Box<dyn Launch>,
+    pub launch: Launch,
     pub panicked: Panicked,
 }
 
@@ -153,7 +153,7 @@ impl Member {
     /// not take down the group's thread.
     pub(super) fn launch(self, stop: Stop) -> Result<Running, MakeError> {
         let launch = self.launch;
-        std::panic::catch_unwind(AssertUnwindSafe(|| launch.launch(stop)))
+        std::panic::catch_unwind(AssertUnwindSafe(|| launch(stop)))
             .map_err(|payload| MakeError::Panicked(crate::panic::into_message(payload)))?
     }
 
@@ -213,31 +213,11 @@ mod tests {
 
     use super::*;
 
-    /// A launch that panics, like a user's constructor might.
-    struct PanicCtor;
-
-    impl Launch for PanicCtor {
-        fn launch(self: Box<Self>, _stop: Stop) -> Result<Running, MakeError> {
-            panic!("a constructor that panics")
-        }
-    }
-
-    /// A launch whose task signals that it started, then waits forever.
-    struct Started(SyncSender<()>);
-
-    impl Launch for Started {
-        fn launch(self: Box<Self>, stop: Stop) -> Result<Running, MakeError> {
-            let started = self.0;
-            Ok(Box::pin(async move {
-                let _ = started.send(());
-                stop.wait().await;
-            }))
-        }
-    }
-
-    fn member(launch: Box<dyn Launch>) -> Member {
+    fn member(
+        launch: impl FnOnce(Stop) -> Result<Running, MakeError> + Send + 'static,
+    ) -> Member {
         Member {
-            launch,
+            launch: Box::new(launch),
             panicked: Panicked::default(),
         }
     }
@@ -245,14 +225,19 @@ mod tests {
     #[test]
     fn test_group_survives_constructor_panic() {
         let group = GroupHandle::spawn("ctor").expect("a thread");
-        let Err(MakeError::Panicked(message)) = group.add(member(Box::new(PanicCtor))) else {
+        let Err(MakeError::Panicked(message)) = group.add(member(|_| panic!("a constructor that panics"))) else {
             panic!("a panicking constructor is a param error")
         };
         assert!(message.contains("a constructor that panics"), "{message}");
 
         let (tx, started) = sync_channel(1);
         group
-            .add(member(Box::new(Started(tx))))
+            .add(member(move |stop| {
+                Ok(Box::pin(async move {
+                    let _ = tx.send(());
+                    stop.wait().await;
+                }))
+            }))
             .expect("the group still builds");
         assert_eq!(started.recv_timeout(Duration::from_secs(5)), Ok(()));
 

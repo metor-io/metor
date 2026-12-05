@@ -5,7 +5,6 @@ use metor_proto_wkt::{AlarmCleared, AlarmRaised};
 use serde::{Deserialize, Serialize};
 
 use super::{Id, Msg, Severity};
-use crate::record::{DecodeError, EncodeError, Payload, Record, RecordSchema, postcard};
 
 /// `AlarmRaised` with fixed buffers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -24,53 +23,26 @@ pub struct ClearedMsg {
     pub occurrence: u64,
 }
 
-impl Payload for RaisedMsg {
-    type Read<'a> = Self;
+crate::record::postcard_record!(
+    RaisedMsg,
+    name = "alarm_raised",
+    max_len = 256,
+    depth = 4,
+    schema = AlarmRaised,
+);
 
-    fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
-        postcard::encode(self, buf)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        postcard::decode(bytes)
-    }
-}
-
-impl Record for RaisedMsg {
-    const NAME: &'static str = "alarm_raised";
-    const MAX_LEN: usize = 256;
-    const DEPTH: usize = 4;
-
-    fn schema_with_root(_root: &str) -> RecordSchema {
-        RecordSchema::postcard::<AlarmRaised>(Self::NAME)
-    }
-}
-
-impl Payload for ClearedMsg {
-    type Read<'a> = Self;
-
-    fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
-        postcard::encode(self, buf)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        postcard::decode(bytes)
-    }
-}
-
-impl Record for ClearedMsg {
-    const NAME: &'static str = "alarm_cleared";
-    const MAX_LEN: usize = 128;
-    const DEPTH: usize = 32;
-
-    fn schema_with_root(_root: &str) -> RecordSchema {
-        RecordSchema::postcard::<AlarmCleared>(Self::NAME)
-    }
-}
+crate::record::postcard_record!(
+    ClearedMsg,
+    name = "alarm_cleared",
+    max_len = 128,
+    depth = 32,
+    schema = AlarmCleared,
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::{DecodeError, Payload, Record, RecordSchema};
 
     fn id(s: &str) -> Id {
         Id::try_from(s).expect("fits")

@@ -107,8 +107,6 @@ struct RecordClass {
     fields: Vec<(String, String)>,
     /// A frame's `__init__` keywords and port classes.
     accessors: Accessors,
-    /// The frame's port class name.
-    port: String,
 }
 
 impl RecordClass {
@@ -126,10 +124,14 @@ impl RecordClass {
         } else {
             Vec::new()
         };
+        let accessors = if frame {
+            Accessors::of(&class, &fields)
+        } else {
+            Accessors::default()
+        };
         Self {
             name: def.record.to_string(),
-            accessors: Accessors::of(&class, &fields),
-            port: annotation(&class, true),
+            accessors,
             class,
             kind: kind(frame),
             fields,
@@ -158,7 +160,6 @@ struct BuiltinModule {
     /// One class per record the framework or a built-in system uses, sorted
     /// by class name.
     records: Vec<RecordClass>,
-    framework_ports: Vec<Port>,
     channel_ports: Vec<Port>,
     commands_port: &'static str,
     /// The records on the IO ports, which the build wires.
@@ -171,8 +172,6 @@ struct BuiltinModule {
 struct BuiltinClass {
     name: String,
     ty: String,
-    takes_inputs: bool,
-    takes_outputs: bool,
     ports: Vec<Port>,
 }
 
@@ -241,26 +240,20 @@ impl Entry {
 struct Port {
     name: String,
     record: String,
-    /// The type of the port on a handle: the frame's port class, or
-    /// `OutPort[...]` for a message.
-    annotation: String,
 }
 
 impl Port {
     fn of((name, record): (&str, RecordClass)) -> Self {
         Self {
             name: name.to_string(),
-            annotation: annotation(&record.class, record.kind == "frame"),
             record: record.class,
         }
     }
 
     fn from_def(port: &PortDef) -> Self {
-        let record = class_of(&port.record);
         Self {
             name: port.name.to_string(),
-            annotation: annotation(&record, is_frame(port)),
-            record,
+            record: class_of(&port.record),
         }
     }
 }
@@ -277,14 +270,22 @@ fn is_frame(port: &PortDef) -> bool {
     matches!(port.schema, RecordSchema::Frame { .. })
 }
 
-/// Renders `metor_config/_generated.py` from the built-in systems in `table`.
-pub fn render_builtins(table: &SystemTable) -> Result<String, PackDevError> {
-    let def = PackDef::from_table(table);
+fn render_template(
+    name: &'static str,
+    source: &'static str,
+    ctx: impl Serialize,
+) -> Result<String, PackDevError> {
     let mut env = minijinja::Environment::new();
     env.add_filter("python_string", python_string);
+    env.add_filter("docstring", docstring);
     env.add_template("record", RECORD_TEMPLATE)?;
-    env.add_template("builtins", BUILTINS_TEMPLATE)?;
-    Ok(env.get_template("builtins")?.render(builtin_view(&def))?)
+    env.add_template(name, source)?;
+    Ok(env.get_template(name)?.render(ctx)?)
+}
+
+/// Renders `metor_config/_generated.py` from the built-in systems in `table`.
+pub fn render_builtins(table: &SystemTable) -> Result<String, PackDevError> {
+    render_template("builtins", BUILTINS_TEMPLATE, builtin_view(&PackDef::from_table(table)))
 }
 
 fn builtin_view(def: &PackDef) -> BuiltinModule {
@@ -305,8 +306,6 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
             BuiltinClass {
                 name: pascal(ty),
                 ty: ty.to_string(),
-                takes_inputs: system.takes_inputs,
-                takes_outputs: system.takes_outputs,
                 ports: output_ports(system),
             }
         })
@@ -316,7 +315,6 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
         abi_version: ABI_VERSION,
         config_version: crate::deploy::CONFIG_VERSION,
         records,
-        framework_ports: framework_ports().into_iter().map(Port::of).collect(),
         channel_ports: channel_ports().into_iter().map(Port::of).collect(),
         commands_port: COMMANDS_PORT,
         io_records: [Sqe::NAME, Cqe::NAME],
@@ -326,13 +324,7 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
 
 /// Renders `<module>/__init__.py` for `def`.
 pub fn render(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<String, PackDevError> {
-    let module = view(pack, abi_version, def)?;
-    let mut env = minijinja::Environment::new();
-    env.add_filter("python_string", python_string);
-    env.add_filter("docstring", docstring);
-    env.add_template("record", RECORD_TEMPLATE)?;
-    env.add_template("module", TEMPLATE)?;
-    Ok(env.get_template("module")?.render(module)?)
+    render_template("module", TEMPLATE, view(pack, abi_version, def)?)
 }
 
 fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackDevError> {
@@ -600,18 +592,15 @@ struct PortStubs {
 fn port_stubs(system: &PackSystemDef) -> Result<PortStubs, ShapeError> {
     let class = pascal(&system.ty);
     let record = |name: &str| class_of(name);
-    let port = |def: &PortDef| Port::from_def(def).annotation;
+    let port = |def: &PortDef| annotation(&class_of(&def.record), is_frame(def));
     let mut stubs = Stubs::new(&class, &record, &port);
     let inputs = port_tree(wired_inputs(system))?;
     let declared = exposed_outputs(system).filter(|p| !is_framework(&p.name));
     let outputs = port_tree(declared)?;
     let keywords = stubs.keywords(&inputs, "")?;
-    let framework = framework_ports().into_iter().map(|port| {
-        let port = Port::of(port);
-        Attr {
-            name: port.name,
-            annotation: port.annotation,
-        }
+    let framework = framework_ports().into_iter().map(|(name, record)| Attr {
+        name: name.to_string(),
+        annotation: annotation(&record.class, record.kind == "frame"),
     });
     let attrs = stubs
         .attrs(&outputs, "")?
@@ -793,7 +782,7 @@ fn literal(value: &Value) -> String {
     }
 }
 
-fn python_string(text: &str) -> String {
+pub(super) fn python_string(text: &str) -> String {
     Value::String(text.to_string()).to_string()
 }
 
@@ -1065,7 +1054,6 @@ mod tests {
             text.contains("class ChannelRegistry(System):\n    _pack = PACK\n    _ty = \"channel_registry\"\n    _ports = {\"registry\": SequenceRegistry, \"log\": LogEvent, \"status\": SystemStatus}\n"),
             "{text}"
         );
-        assert!(text.contains("FRAMEWORK_PORTS: dict[str, type[Record]] = {\"log\": LogEvent, \"status\": SystemStatus}\n"));
         assert!(text.contains(
             "CHANNEL_PORTS: dict[str, type[Record]] = {\"channel_status\": ChannelStatus, \"channel_message\": ChannelMessage}\n"
         ));

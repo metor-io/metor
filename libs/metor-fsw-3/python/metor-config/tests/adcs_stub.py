@@ -167,7 +167,6 @@ class Tap(System):
 
     _pack = PACK
     _ty = "tap"
-    _takes_inputs = True
     _ports = {"output": Ping, "log": LogEvent, "status": SystemStatus}
 
     def __init__(self, *, items: Sequence[Item] = (), gain: float = 1.0) -> None:
@@ -183,7 +182,6 @@ class Fan(System):
 
     _pack = PACK
     _ty = "fan"
-    _takes_outputs = True
     _ports = {"log": LogEvent, "status": SystemStatus}
 
     def __init__(self, *, records: Sequence[type[Record]] = ()) -> None:

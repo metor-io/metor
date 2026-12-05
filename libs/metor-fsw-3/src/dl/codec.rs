@@ -34,20 +34,21 @@ impl SystemDef {
     /// Decodes the definition an export wrote, or the error it wrote in its
     /// place.
     pub(crate) fn decode(status: u32, bytes: Option<&[u8]>) -> Result<Self, DefError> {
-        match DefStatus::try_from(status) {
-            Ok(DefStatus::Ok) => {
-                let bytes = bytes
-                    .ok_or_else(|| refused("pack reported length exceeding output buffer".into()))?;
-                serde_json::from_slice(bytes).map_err(|e| refused(e.to_string()))
+        let ok = match DefStatus::try_from(status) {
+            Ok(DefStatus::Ok) => true,
+            Ok(DefStatus::Refused) => false,
+            _ => {
+                return Err(refused(format!(
+                    "definition export failed with status {status}"
+                )));
             }
-            Ok(DefStatus::Refused) => {
-                let bytes = bytes
-                    .ok_or_else(|| refused("pack reported length exceeding output buffer".into()))?;
-                Err(serde_json::from_slice(bytes).unwrap_or_else(|e| refused(e.to_string())))
-            }
-            _ => Err(refused(format!(
-                "definition export failed with status {status}"
-            ))),
+        };
+        let bytes =
+            bytes.ok_or_else(|| refused("pack reported length exceeding output buffer".into()))?;
+        if ok {
+            serde_json::from_slice(bytes).map_err(|e| refused(e.to_string()))
+        } else {
+            Err(serde_json::from_slice(bytes).unwrap_or_else(|e| refused(e.to_string())))
         }
     }
 }

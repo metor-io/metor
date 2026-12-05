@@ -149,8 +149,13 @@ fn lay_out(
     detail: Detail,
 ) -> (Layout, Vec<Span>, Vec<usize>) {
     let first = layout(wiring, notes, detail, &[]);
+    let spans = first.spans();
+    let columns = lanes::pack(&spans);
+    if detail == Detail::Ports {
+        return (first, spans, columns);
+    }
     let mut rank = vec![0; wiring.nodes.len()];
-    for (((node, _), _), column) in first.sources.iter().zip(lanes::pack(&first.spans())) {
+    for (((node, _), _), column) in first.sources.iter().zip(columns) {
         rank[*node] = column;
     }
     let layout = layout(wiring, notes, detail, &rank);
@@ -285,28 +290,24 @@ struct Size {
 
 impl Size {
     fn of(wiring: &Wiring<'_>, layout: &Layout) -> Self {
-        let widest = |f: &dyn Fn(&Node<'_>, &Part) -> usize| {
-            let parts = layout.parts.iter();
-            parts
-                .map(|(node, part)| f(&wiring.nodes[*node], part))
-                .max()
-                .unwrap_or(0)
-        };
-        let id = widest(&|node, _| width(node.id));
-        let title = id + 2 + widest(&|node, _| width(node.kind));
-        let ports = widest(&|_, part| match part {
-            Part::Input { ports, .. } => width(ports),
-            _ => 0,
-        });
-        let rest = widest(&|_, part| match part {
-            Part::Input { from, .. } => width(&source(from.as_deref())),
-            Part::Output(text) => width(text).saturating_sub(ports),
-            _ => 0,
-        });
+        let (mut id, mut kind, mut ports, mut from_w, mut out_w) = (0, 0, 0, 0, 0);
+        for (node, part) in &layout.parts {
+            let node = &wiring.nodes[*node];
+            id = id.max(width(node.id));
+            kind = kind.max(width(node.kind));
+            match part {
+                Part::Input { ports: p, from } => {
+                    ports = ports.max(width(p));
+                    from_w = from_w.max(width(&source(from.as_deref())));
+                }
+                Part::Output(text) => out_w = out_w.max(width(text)),
+                _ => {}
+            }
+        }
         Self {
             id,
             ports,
-            inner: title.max(ports + rest),
+            inner: (id + 2 + kind).max(ports + from_w).max(out_w),
         }
     }
 }

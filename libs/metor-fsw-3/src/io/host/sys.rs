@@ -74,7 +74,7 @@ pub(super) fn run(op: &OsOp) -> Result<Out, IoError> {
             Op::Accept if op.class == Class::Listener => return accept(fd),
             Op::Connect => return open_path(op),
             Op::Open(flags) => return open_at(fd, buf, flags),
-            Op::TtyConfigure(cfg) => return configure(fd, &cfg).map(|()| Out::len(0)),
+            Op::TtyConfigure(cfg) => return configure(fd, &cfg).map(|()| Out::Len(0)),
             Op::TtyFlush(queue) => return flush(fd, queue).map(|()| Out::Len(0)),
             Op::GpioGet => return gpio(fd, None).map(Out::Len),
             Op::GpioSet(level) => return gpio(fd, Some(level)).map(Out::Len),

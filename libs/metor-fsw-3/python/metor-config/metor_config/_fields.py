@@ -128,8 +128,3 @@ def _element(fields: dict[str, str], path: str) -> str | None:
 def _canonical(segment: str) -> bool:
     """Digits only, no leading zero but ``"0"``."""
     return segment.isascii() and segment.isdigit() and (segment == "0" or segment[0] != "0")
-
-
-def _given(fields: dict[str, Any]) -> dict[str, Any]:
-    """Drops the keywords a generated ``__init__`` was not given."""
-    return {key: value for key, value in fields.items() if value is not None}

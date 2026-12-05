@@ -51,36 +51,28 @@ fn library_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn lock_libraries() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, LoadedLib>> {
+    LIBRARIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn is_loaded(path: &Path) -> bool {
-    let key = library_key(path);
-    LIBRARIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&key)
+    lock_libraries().contains_key(&library_key(path))
 }
 
 pub(crate) fn is_verified(path: &Path, expected: blake3::Hash) -> bool {
-    let key = library_key(path);
-    LIBRARIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+    lock_libraries()
+        .get(&library_key(path))
         .is_some_and(|loaded| loaded.verified_hash == Some(expected))
 }
 
 pub(crate) fn mark_verified(path: &Path, hash: blake3::Hash) {
-    let key = library_key(path);
-    if let Some(loaded) = LIBRARIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&key)
-    {
+    if let Some(loaded) = lock_libraries().get_mut(&library_key(path)) {
         loaded.verified_hash = Some(hash);
     }
 }
 
 unsafe fn resident_library(path: &Path) -> Result<Arc<Library>, PackError> {
-    let mut libraries = LIBRARIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut libraries = lock_libraries();
     match libraries.entry(library_key(path)) {
         Entry::Occupied(entry) => Ok(entry.get().lib.clone()),
         Entry::Vacant(entry) => {

@@ -176,20 +176,16 @@ impl<'a> Seq<'a> {
 
     /// Steps every linked watch and aborts if a redline trips.
     ///
-    /// Returns `Err(SeqError::Aborted)` when the sequence is aborted. Call
-    /// this before borrowing the body future mutably.
+    /// Call this before borrowing the body future mutably.
     pub(crate) fn step_watches(&self) -> Result<(), SeqError> {
-        if !self.aborted()
-            && let Some(name) =
-                catch_unwind(AssertUnwindSafe(|| self.walk())).unwrap_or_else(|payload| {
-                    let _ = self.abort();
-                    resume_unwind(payload)
-                })
+        if let Some(name) =
+            catch_unwind(AssertUnwindSafe(|| self.walk())).unwrap_or_else(|payload| {
+                let _ = self.abort();
+                resume_unwind(payload)
+            })
         {
             Log.fault("redline", name);
             let _ = self.abort();
-        }
-        if self.aborted() {
             return Err(SeqError::Aborted);
         }
         Ok(())
@@ -265,19 +261,18 @@ impl<'a> Seq<'a> {
             // takes shared borrows. The body's own `&mut` to its `!Unpin`
             // frame does not claim exclusive access, just as for any
             // `async fn` that borrows a local across an `.await`.
-            if let Some(edge) = unsafe { Node::step(node, now) }
+            let edge = unsafe { Node::step(node, now) };
+            // SAFETY: as above, a linked node is live.
+            let n = unsafe { node.as_ref() };
+            if let Some(edge) = edge
                 && let Some(ports) = alarms
             {
-                // SAFETY: as above.
-                let n = unsafe { node.as_ref() };
                 // SAFETY: as above.
                 let fmt = |m: &mut Msg| unsafe { Node::format(node, m) };
                 publish(ports, n, edge, fmt);
             }
-            // SAFETY: as above, a linked node is live.
-            let node = unsafe { node.as_ref() };
-            if tripped.is_none() && node.tripped() {
-                tripped = Some(node.spec.id);
+            if tripped.is_none() && n.tripped() {
+                tripped = Some(n.spec.id);
             }
         }
         tripped

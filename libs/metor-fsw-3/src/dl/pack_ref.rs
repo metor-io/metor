@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DlPack, Pack, PackError};
-use crate::wasm::{Limits, WasmPack};
+use super::{Pack, PackError};
+use crate::wasm::Limits;
 
 /// How a pack is built and loaded.
 ///
@@ -110,17 +110,9 @@ impl PackRef {
 
     /// Opens the pack's build output as the kind of pack it is.
     pub fn open(&self) -> Result<Pack, PackError> {
-        let path = self.artifact();
-        match self.kind {
-            // SAFETY: a pack reference points at a library that `pack dev`
-            // built against this ABI. `open` checks the version before calling
-            // anything else.
-            PackKind::Dylib => unsafe { DlPack::open(&path) }.map(Pack::Dl),
-            PackKind::Wasm(limits) => {
-                let bytes = std::fs::read(&path).map_err(PackError::Read)?;
-                WasmPack::open(&bytes, &limits).map(Pack::Wasm)
-            }
-        }
+        // SAFETY: a pack reference points at a library that `pack dev` built
+        // against this ABI. `open` checks the version before calling anything else.
+        unsafe { Pack::open(&self.artifact(), self.kind) }
     }
 }
 

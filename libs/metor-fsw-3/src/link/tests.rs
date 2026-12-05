@@ -1,5 +1,5 @@
 use metor_fsw_3_ring::{NoWake, RingBuffer};
-use metor_proto::types::{PacketId, PacketTy};
+use metor_proto::types::PacketId;
 use zerocopy::IntoBytes;
 
 use crate::DefCx;
@@ -250,7 +250,7 @@ fn test_records_cross_from_publish_to_subscribe() {
     let mut published = Conns::new(mem, &publisher.ep, &announce, 0).expect("fits");
     let mut batcher = Batcher::new(ids, scratch);
     let mut routes = Routes::of(&mut outputs);
-    let tables = routes.ids(PacketTy::Table);
+    let tables = routes.table_ids();
     let (mem, _) = subscriber.make(true);
     let mut subscribed = Conns::new(mem, &subscriber.ep, &[], tables.len()).expect("fits");
 

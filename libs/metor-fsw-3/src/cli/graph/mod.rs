@@ -58,18 +58,21 @@ pub fn graph(args: Graph, ui: &Ui) -> Result<(), RunError> {
             )
         })
         .collect();
-    let within = within(&links, &chosen);
     let detail = if args.ports { Detail::Ports } else { Detail::Systems };
     match (args.text, ui.format) {
-        (Some(Text::Mermaid), _) => print(ui, |out, _, _| {
-            out.write_all(export::mermaid(&targets, &within).as_bytes())
-        }),
+        (Some(Text::Mermaid), _) => {
+            let within = within(&links, &chosen);
+            print(ui, |out, _, _| {
+                out.write_all(export::mermaid(&targets, &within).as_bytes())
+            })
+        }
         (None, Format::Json) => {
+            let within = within(&links, &chosen);
             ui.emit(Event::Data("graph", &export::json(&targets, &within)));
             Ok(())
         }
         (None, Format::Human) => print(ui, |out, theme, _| {
-            draw(out, &config, &links, &chosen, theme, detail)
+            draw(out, &config, &links, &chosen, &targets, theme, detail)
         }),
     }
 }
@@ -80,18 +83,18 @@ fn draw(
     config: &ResolvedDeployment,
     links: &[Link],
     chosen: &[usize],
+    targets: &[export::Target<'_>],
     theme: &Theme,
     detail: Detail,
 ) -> io::Result<()> {
-    for (index, &t) in chosen.iter().enumerate() {
+    for (index, (&t, (_, wiring))) in chosen.iter().zip(targets).enumerate() {
         if index > 0 {
             writeln!(out)?;
         }
         show::write_title(out, &config.targets[t], t, theme)?;
         writeln!(out)?;
         let notes = notes(config, links, t, glyph::LINK);
-        let wiring = wiring::wiring(&config.targets[t]);
-        picture::render(out, &wiring, &notes, theme, "  ", detail)?;
+        picture::render(out, wiring, &notes, theme, "  ", detail)?;
     }
     Ok(())
 }

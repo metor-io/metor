@@ -13,8 +13,7 @@ use metor_proto::types::Timestamp;
 use tracing_subscriber::layer::SubscriberExt;
 
 use crate::coordinator::{
-    EndReason, LoadError, MakeCx, MakeError, Occupant, ParamError, Params, Step, StepCx, StepState,
-    SystemTable,
+    EndReason, MakeCx, MakeError, ParamError, Params, Step, StepCx, StepState, SystemTable,
 };
 use crate::def::DefError;
 use crate::io::IoState;
@@ -151,15 +150,9 @@ pub unsafe fn def(
     // SAFETY: the caller supplies a writable result pointer.
     unsafe { written.write(0) };
     crate::panic::catch(|| {
-        // SAFETY: the caller's contract.
-        let mut out = unsafe { out_buf(dst, capacity) };
         with_table(build, |table| {
-            write_json(
-                &mut out,
-                &PackDef::from_table(table),
-                written,
-                DefStatus::Ok,
-            )
+            // SAFETY: the caller's contract.
+            unsafe { write_json(dst, capacity, written, &PackDef::from_table(table), DefStatus::Ok) }
         })
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -189,11 +182,11 @@ pub unsafe fn system_def(
     crate::panic::catch(|| {
         // SAFETY: the caller's contract.
         let (ty, cx) = unsafe { (ty.as_bytes(), cx.as_bytes()) };
-        // SAFETY: the caller's contract.
-        let mut out = unsafe { out_buf(dst, capacity) };
         match with_table(build, |table| resolve_def(table, ty, cx)) {
-            Ok(def) => write_json(&mut out, &def, written, DefStatus::Ok),
-            Err(source) => write_json(&mut out, &source, written, DefStatus::Refused),
+            // SAFETY: the caller's contract.
+            Ok(def) => unsafe { write_json(dst, capacity, written, &def, DefStatus::Ok) },
+            // SAFETY: the caller's contract.
+            Err(source) => unsafe { write_json(dst, capacity, written, &source, DefStatus::Refused) },
         }
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -211,29 +204,26 @@ fn resolve_def(table: &SystemTable, ty: &[u8], cx: &[u8]) -> Result<SystemDef, D
     (entry.def_fn)(&owned.borrow(&edges))
 }
 
-/// Wraps the caller's output buffer in a cursor.
+/// Writes one value as JSON into `dst[..capacity]` and returns `ok` if it fit.
 ///
 /// # Safety
 /// `dst` must point to `capacity` writable bytes that nothing else touches
-/// while the cursor lives, or `capacity` must be zero.
-unsafe fn out_buf<'a>(dst: *mut u8, capacity: usize) -> std::io::Cursor<&'a mut [u8]> {
+/// during the call, or `capacity` must be zero. `written` must be writable.
+unsafe fn write_json<T: serde::Serialize>(
+    dst: *mut u8,
+    capacity: usize,
+    written: *mut usize,
+    value: &T,
+    ok: DefStatus,
+) -> DefStatus {
     let buffer = if capacity == 0 {
         &mut []
     } else {
         // SAFETY: the caller's contract.
         unsafe { core::slice::from_raw_parts_mut(dst, capacity) }
     };
-    std::io::Cursor::new(buffer)
-}
-
-/// Writes one value as JSON and returns `ok` if it fit.
-fn write_json<T: serde::Serialize>(
-    out: &mut std::io::Cursor<&mut [u8]>,
-    value: &T,
-    written: *mut usize,
-    ok: DefStatus,
-) -> DefStatus {
-    match serde_json::to_writer(&mut *out, value) {
+    let mut out = std::io::Cursor::new(buffer);
+    match serde_json::to_writer(&mut out, value) {
         Ok(()) => {
             // SAFETY: the cursor wrote at most `capacity` bytes.
             unsafe { written.write(out.position() as usize) };
@@ -301,8 +291,7 @@ pub unsafe fn create(
             }
             Err(source) => {
                 // SAFETY: the caller's contract.
-                let mut out = unsafe { out_buf(dst, capacity) };
-                write_json(&mut out, &source, written, DefStatus::Refused)
+                unsafe { write_json(dst, capacity, written, &source, DefStatus::Refused) }
             }
         }
     })
@@ -435,18 +424,6 @@ impl Step for Turning {
 
     fn ended(&self) -> Option<&EndReason> {
         self.step.ended()
-    }
-
-    fn loads(&self) -> bool {
-        self.step.loads()
-    }
-
-    fn load(&mut self, name: &str, cx: &mut StepCx<'_>) -> Result<(), LoadError> {
-        self.step.load(name, cx)
-    }
-
-    fn occupant(&self) -> Option<&Occupant> {
-        self.step.occupant()
     }
 }
 

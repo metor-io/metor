@@ -176,54 +176,13 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Instantiates `module`, checks `metor_fsw_abi_version` before resolving
-    /// the remaining exports, and returns the ready guest.
-    pub fn open_checked(
+    /// Instantiates `module` in a new memory of at most `ceiling` bytes,
+    /// without resolving exports yet.
+    fn instantiate(
         module: &Module,
         ceiling: usize,
         fuel: u64,
-    ) -> Result<Guest, crate::dl::PackError> {
-        let backing = GuestMemory::new(ceiling)?;
-        let ty = backing.bound(module.memory_import()?)?;
-        let limits = StoreLimitsBuilder::new()
-            .memories(2)
-            .tables(1)
-            .table_elements(TABLE_ELEMENTS)
-            .instances(1)
-            .build();
-        let mut store = Store::new(module.0.engine(), limits);
-        store.limiter(|limits| limits);
-        store.set_fuel(fuel).map_err(WasmError::from)?;
-        // SAFETY: the store is the only user of these bytes from here. It is
-        // declared after `backing` here and before it in `Guest`, so it drops
-        // first either way.
-        let bytes = unsafe { backing.bytes() };
-        let memory = Memory::new_static(&mut store, ty, bytes).map_err(WasmError::from)?;
-        let mut linker = Linker::new(module.0.engine());
-        linker
-            .define("env", "memory", memory)
-            .map_err(wasmi::Error::from)
-            .map_err(WasmError::from)?;
-        let instance = linker
-            .instantiate_and_start(&mut store, &module.0)
-            .map_err(WasmError::from)?;
-        let abi_fn: TypedFunc<(), u32> = typed(&instance, &store, "metor_fsw_abi_version")?;
-        let found = call(&mut store, abi_fn, (), fuel)?;
-        crate::dl::PackError::check_abi(found)?;
-        let exports = Exports::resolve(&instance, &store)?;
-        Ok(Guest {
-            store,
-            memory,
-            exports,
-            backing,
-        })
-    }
-
-    /// Instantiates `module` in a new memory of at most `ceiling` bytes.
-    ///
-    /// The ceiling is rounded up to whole pages. Instantiation copies the
-    /// module's data into memory and may use up to `fuel`.
-    pub fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Guest, WasmError> {
+    ) -> Result<(Store<StoreLimits>, Memory, wasmi::Instance, GuestMemory), WasmError> {
         let backing = GuestMemory::new(ceiling)?;
         let ty = backing.bound(module.memory_import()?)?;
         // A store holds one instance, one table, and the host's memory. That
@@ -248,6 +207,35 @@ impl Guest {
             .define("env", "memory", memory)
             .map_err(wasmi::Error::from)?;
         let instance = linker.instantiate_and_start(&mut store, &module.0)?;
+        Ok((store, memory, instance, backing))
+    }
+
+    /// Instantiates `module`, checks `metor_fsw_abi_version` before resolving
+    /// the remaining exports, and returns the ready guest.
+    pub fn open_checked(
+        module: &Module,
+        ceiling: usize,
+        fuel: u64,
+    ) -> Result<Guest, crate::dl::PackError> {
+        let (mut store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
+        let abi_fn: TypedFunc<(), u32> = typed(&instance, &store, "metor_fsw_abi_version")?;
+        let found = call(&mut store, abi_fn, (), fuel)?;
+        crate::dl::PackError::check_abi(found)?;
+        let exports = Exports::resolve(&instance, &store)?;
+        Ok(Guest {
+            store,
+            memory,
+            exports,
+            backing,
+        })
+    }
+
+    /// Instantiates `module` in a new memory of at most `ceiling` bytes.
+    ///
+    /// The ceiling is rounded up to whole pages. Instantiation copies the
+    /// module's data into memory and may use up to `fuel`.
+    pub fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Guest, WasmError> {
+        let (store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
         let exports = Exports::resolve(&instance, &store)?;
         Ok(Guest {
             store,

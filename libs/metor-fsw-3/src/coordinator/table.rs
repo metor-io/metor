@@ -23,8 +23,6 @@ use crate::thread::{DEFAULT_THREAD, LaunchCx, Launched, Threads};
 use super::BuildError;
 use super::SystemStatus;
 use super::config::Adapter;
-#[cfg(feature = "host")]
-use super::config::Adapters;
 use super::params::{MakeError, Params};
 use super::step::Runner;
 use super::step::Step;
@@ -69,12 +67,16 @@ impl MakeCx<'_> {
         }
     }
 
-    /// Opens the ring handles a cyclic system needs, leaving `inputs` and
-    /// `outputs` empty.
+    /// Binds a system's ports under this instance.
     ///
-    /// That is one reader per input edge and one writer per output.
-    pub(crate) fn take_bindings(&mut self) -> (Vec<InputBinding>, Vec<OutputBinding>) {
-        let views = self
+    /// The queue pair's ports, at the positions the def records, become the
+    /// `Io` the outputs' `Cap`s use, over the member's arena.
+    pub(crate) fn bind_ports<I, O>(&mut self) -> Result<(I, O, Option<Io>), MakeError>
+    where
+        I: Ports<InputBinding>,
+        O: Ports<OutputBinding>,
+    {
+        let mut views: Vec<InputBinding> = self
             .def
             .inputs
             .iter()
@@ -88,30 +90,17 @@ impl MakeCx<'_> {
                     .collect(),
             })
             .collect();
-        let writers = self
+        let mut writers: Vec<OutputBinding> = self
             .def
             .outputs
             .iter()
             .zip(core::mem::take(&mut self.outputs))
             .map(|(def, ring)| OutputBinding {
                 def: def.clone(),
-                // PANIC Safety: one ring is allocated per output port.
+                // PANIC Safety: one ring is allocated per output ring.
                 writer: ring.writer(NoWake).expect("one writer per output ring"),
             })
             .collect();
-        (views, writers)
-    }
-
-    /// Binds a system's ports under this instance.
-    ///
-    /// The queue pair's ports, at the positions the def records, become the
-    /// `Io` the outputs' `Cap`s use, over the member's arena.
-    pub(crate) fn bind_ports<I, O>(&mut self) -> Result<(I, O, Option<Io>), MakeError>
-    where
-        I: Ports<InputBinding>,
-        O: Ports<OutputBinding>,
-    {
-        let (mut views, mut writers) = self.take_bindings();
         let io = self.def.io.map(|ports| {
             let cq = views.remove(ports.cq);
             let sq = writers.remove(ports.sq);
@@ -152,25 +141,21 @@ pub enum SystemKind {
 
 #[cfg(feature = "host")]
 impl SystemKind {
-    /// The adapters a type of this kind runs behind.
-    pub(crate) fn adapters(self) -> Adapters {
-        match self {
-            Self::Cyclic | Self::Sequence => Adapters {
-                thread: false,
-                ..Adapters::default()
-            },
-            Self::Async => Adapters {
-                channel: false,
-                ..Adapters::default()
-            },
-        }
+    /// Whether a type of this kind runs behind `adapter`, or behind none for `None`.
+    pub(crate) fn accepts(self, adapter: Option<&Adapter>) -> bool {
+        matches!(
+            (self, adapter),
+            (_, None)
+                | (Self::Cyclic | Self::Sequence, Some(Adapter::Channel(_)))
+                | (Self::Async, Some(Adapter::Thread(_)))
+        )
     }
 }
 
 pub(crate) struct TableEntry {
     pub kind: SystemKind,
     #[cfg(feature = "host")]
-    pub adapters: Adapters,
+    pub requires_channel: bool,
     /// The ports the type always has, whatever the config says.
     pub def: SystemDef,
     /// Whether the type adds the inputs a config lists.
@@ -208,6 +193,18 @@ impl SystemTable {
         Self::default()
     }
 
+    fn register_entry(
+        &mut self,
+        ty: &str,
+        entry: Result<TableEntry, DefError>,
+    ) -> Result<(), BuildError> {
+        let entry = entry.map_err(|source| BuildError::TypeDef {
+            ty: ty.to_string(),
+            source,
+        })?;
+        self.insert(ty, entry)
+    }
+
     /// Registers a `System` under the name `ty`.
     ///
     /// Replaces any type already registered under that name.
@@ -216,13 +213,7 @@ impl SystemTable {
         ty: &str,
         make: impl Fn(Params<'_>) -> Result<(S, S::State), MakeError> + 'static,
     ) -> Result<(), BuildError> {
-        let entry = TableEntry::system::<S>(make, Cow::Borrowed(""), None).map_err(|source| {
-            BuildError::TypeDef {
-                ty: ty.to_string(),
-                source,
-            }
-        })?;
-        self.insert(ty, entry)
+        self.register_entry(ty, TableEntry::system::<S>(make))
     }
 
     /// Registers a `#[system]` fn under the name `ty`.
@@ -234,12 +225,7 @@ impl SystemTable {
         _system: S,
         ctor: C,
     ) -> Result<(), BuildError> {
-        let entry =
-            TableEntry::system_fn::<S, M, C>(ctor).map_err(|source| BuildError::TypeDef {
-                ty: ty.to_string(),
-                source,
-            })?;
-        self.insert(ty, entry)
+        self.register_entry(ty, TableEntry::system_fn::<S, M, C>(ctor))
     }
 
     /// Registers a `#[sequence]` fn under the name `ty`.
@@ -251,12 +237,7 @@ impl SystemTable {
         _sequence: S,
         ctor: C,
     ) -> Result<(), BuildError> {
-        let entry =
-            TableEntry::sequence::<S, M, C>(ctor).map_err(|source| BuildError::TypeDef {
-                ty: ty.to_string(),
-                source,
-            })?;
-        self.insert(ty, entry)
+        self.register_entry(ty, TableEntry::sequence::<S, M, C>(ctor))
     }
 
     /// Registers an `AsyncSystem` under the name `ty`.
@@ -280,14 +261,10 @@ impl SystemTable {
                 outputs: A::Outputs::bind(cx.outputs, &bind)?,
             })
         };
-        let entry =
-            TableEntry::async_system::<A, _>(make, Cow::Borrowed(""), None).map_err(|source| {
-                BuildError::TypeDef {
-                    ty: ty.to_string(),
-                    source,
-                }
-            })?;
-        self.insert(ty, entry)
+        self.register_entry(
+            ty,
+            TableEntry::async_system::<A, _>(make, Cow::Borrowed(""), None),
+        )
     }
 
     /// Registers an async `#[system]` fn under the name `ty`.
@@ -317,13 +294,10 @@ impl SystemTable {
                 outputs: OutSet::bind(cx.outputs, &bind)?,
             })
         };
-        let entry =
-            TableEntry::async_system::<FnSystem<S>, _>(make, Cow::Borrowed(S::DOC), C::schema())
-                .map_err(|source| BuildError::TypeDef {
-                    ty: ty.to_string(),
-                    source,
-                })?;
-        self.insert(ty, entry)
+        self.register_entry(
+            ty,
+            TableEntry::async_system::<FnSystem<S>, _>(make, Cow::Borrowed(S::DOC), C::schema()),
+        )
     }
 
     /// Adds an entry if its records agree with every other entry.
@@ -379,22 +353,6 @@ fn coordinator_ports() -> Vec<PortDef> {
     #[cfg(not(feature = "host"))]
     {
         vec![SystemStatus::port_def(&DefCx::empty())]
-    }
-}
-
-#[cfg(feature = "host")]
-impl SystemTable {
-    /// Inserts entries in order, stopping at the first conflict.
-    ///
-    /// Entries inserted before the conflict stay in the table.
-    pub(crate) fn insert_all(
-        &mut self,
-        entries: Vec<(String, TableEntry)>,
-    ) -> Result<(), BuildError> {
-        for (ty, entry) in entries {
-            self.insert(&ty, entry)?;
-        }
-        Ok(())
     }
 }
 
@@ -462,26 +420,65 @@ impl PortDef {
 }
 
 impl TableEntry {
-    /// Builds the table entry for a cyclic `System`.
-    ///
-    /// The entry's `make` binds the system's inputs and outputs to the rings it is
-    /// given.
-    fn system<S: System + 'static>(
-        make: impl Fn(Params<'_>) -> Result<(S, S::State), MakeError> + 'static,
+    fn new<I, IB, O>(
+        kind: SystemKind,
+        def_fn: fn(&DefCx<'_>) -> Result<SystemDef, DefError>,
         doc: Cow<'static, str>,
         schema: Option<Box<RawValue>>,
-    ) -> Result<Self, DefError> {
+        make: impl Fn(MakeCx<'_>) -> Result<Box<dyn Step>, MakeError> + 'static,
+    ) -> Result<Self, DefError>
+    where
+        I: Ports<IB>,
+        O: Ports<OutputBinding>,
+    {
         Ok(Self {
-            kind: SystemKind::Cyclic,
+            kind,
             #[cfg(feature = "host")]
-            adapters: SystemKind::Cyclic.adapters(),
-            def: S::def(&DefCx::empty())?,
-            takes_inputs: S::Inputs::takes_config_ports(),
-            takes_outputs: S::Outputs::takes_config_ports(),
-            def_fn: Box::new(S::def),
+            requires_channel: false,
+            def: def_fn(&DefCx::empty())?,
+            takes_inputs: I::takes_config_ports(),
+            takes_outputs: O::takes_config_ports(),
+            def_fn: Box::new(def_fn),
             doc,
             schema,
-            make: Arc::new(move |mut cx| {
+            make: Arc::new(make),
+        })
+    }
+
+    fn fn_entry<I, O, State, M, C>(
+        kind: SystemKind,
+        def_fn: fn(&DefCx<'_>) -> Result<SystemDef, DefError>,
+        doc: &'static str,
+        ctor: C,
+        build: fn(State, I, O) -> Box<dyn Step>,
+    ) -> Result<Self, DefError>
+    where
+        I: Ports<InputBinding> + 'static,
+        O: Ports<OutputBinding> + 'static,
+        State: 'static,
+        C: Ctor<State, M> + 'static,
+    {
+        Self::new::<I, InputBinding, O>(kind, def_fn, Cow::Borrowed(doc), C::schema(), move |mut cx| {
+            let (inputs, outputs, io) = cx.bind_ports::<I, O>()?;
+            let bound = Bound {
+                def: cx.def,
+                records: cx.records,
+            };
+            let state = ctor.make_with_io(cx.id, cx.params, io.as_ref(), &bound)?;
+            Ok(build(state, inputs, outputs))
+        })
+    }
+
+    /// Builds the table entry for a cyclic `System`.
+    fn system<S: System + 'static>(
+        make: impl Fn(Params<'_>) -> Result<(S, S::State), MakeError> + 'static,
+    ) -> Result<Self, DefError> {
+        Self::new::<S::Inputs, InputBinding, S::Outputs>(
+            SystemKind::Cyclic,
+            S::def,
+            Cow::Borrowed(""),
+            None,
+            move |mut cx| {
                 let (system, state) = make(cx.params)?;
                 let (inputs, outputs, _io) = cx.bind_ports::<S::Inputs, S::Outputs>()?;
                 Ok(Box::new(Runner {
@@ -490,77 +487,46 @@ impl TableEntry {
                     inputs,
                     outputs,
                 }))
-            }),
-        })
+            },
+        )
     }
 
     /// Builds the table entry for a `#[system]` fn.
-    ///
-    /// The entry's `make` binds the system's ports, including its queue pair,
-    /// before `ctor` builds its state.
     fn system_fn<S: SystemFn, M, C: Ctor<S::State, M> + 'static>(
         ctor: C,
     ) -> Result<Self, DefError> {
-        Ok(Self {
-            kind: SystemKind::Cyclic,
-            #[cfg(feature = "host")]
-            adapters: SystemKind::Cyclic.adapters(),
-            def: FnSystem::<S>::def(&DefCx::empty())?,
-            takes_inputs: InSet::<S>::takes_config_ports(),
-            takes_outputs: OutSet::<S>::takes_config_ports(),
-            def_fn: Box::new(FnSystem::<S>::def),
-            doc: Cow::Borrowed(S::DOC),
-            schema: C::schema(),
-            make: Arc::new(move |mut cx| {
-                let (inputs, outputs, io) = cx.bind_ports::<InSet<S>, OutSet<S>>()?;
-                let bound = Bound {
-                    def: cx.def,
-                    records: cx.records,
-                };
-                let state = ctor.make_with_io(cx.id, cx.params, io.as_ref(), &bound)?;
-                Ok(Box::new(Runner {
+        Self::fn_entry::<InSet<S>, OutSet<S>, S::State, M, C>(
+            SystemKind::Cyclic,
+            FnSystem::<S>::def,
+            S::DOC,
+            ctor,
+            |state, inputs, outputs| {
+                Box::new(Runner {
                     system: FnSystem::default(),
                     state,
                     inputs,
                     outputs,
-                }))
-            }),
-        })
+                })
+            },
+        )
     }
 
     /// Builds the table entry for a `#[sequence]` fn.
-    ///
-    /// `ctor` creates the sequence's state each time the sequence is made.
     fn sequence<S: SequenceFn, M, C: Ctor<S::State, M> + 'static>(
         ctor: C,
     ) -> Result<Self, DefError> {
-        Ok(Self {
-            kind: SystemKind::Sequence,
-            #[cfg(feature = "host")]
-            adapters: SystemKind::Sequence.adapters(),
-            def: sequence::def::<S>(&DefCx::empty())?,
-            takes_inputs: SeqInputs::<S>::takes_config_ports(),
-            takes_outputs: SeqOutputs::<S>::takes_config_ports(),
-            def_fn: Box::new(sequence::def::<S>),
-            doc: Cow::Borrowed(S::DOC),
-            schema: C::schema(),
-            make: Arc::new(move |mut cx| {
-                let (inputs, outs, io) = cx.bind_ports::<SeqInputs<S>, SeqOutputs<S>>()?;
-                let bound = Bound {
-                    def: cx.def,
-                    records: cx.records,
-                };
-                let state = ctor.make_with_io(cx.id, cx.params, io.as_ref(), &bound)?;
-                let SeqInputs { abort, ins } = inputs;
-                Ok(Box::new(SequenceStep::new::<S>(state, abort, ins, outs)))
-            }),
-        })
+        Self::fn_entry::<SeqInputs<S>, SeqOutputs<S>, S::State, M, C>(
+            SystemKind::Sequence,
+            sequence::def::<S>,
+            S::DOC,
+            ctor,
+            |state, SeqInputs { abort, ins }, outs| {
+                Box::new(SequenceStep::new::<S>(state, abort, ins, outs))
+            },
+        )
     }
 
     /// Builds the table entry for an async system.
-    ///
-    /// The entry's `make` places the system on the thread its adapter asks for, or on
-    /// the default thread.
     fn async_system<A, M>(
         make: M,
         doc: Cow<'static, str>,
@@ -571,18 +537,13 @@ impl TableEntry {
         M: Fn(LaunchCx<'_>) -> Result<Launched<A>, MakeError> + Send + Sync + 'static,
     {
         let make = Arc::new(make);
-        Ok(Self {
-            kind: SystemKind::Async,
-            #[cfg(feature = "host")]
-            adapters: SystemKind::Async.adapters(),
-            def: A::def(&DefCx::empty())?,
-            takes_inputs: A::Inputs::takes_config_ports(),
-            takes_outputs: A::Outputs::takes_config_ports(),
-            def_fn: Box::new(A::def),
+        Self::new::<A::Inputs, InputBinding<metor_fsw_3_ring::Notifier>, A::Outputs>(
+            SystemKind::Async,
+            A::def,
             doc,
             schema,
-            make: Arc::new(move |cx| crate::thread::place::<A, M>(make.clone(), cx)),
-        })
+            move |cx| crate::thread::place::<A, M>(make.clone(), cx),
+        )
     }
 
     /// Sets each instance's op budget from its config, and sizes its SQ to
@@ -641,7 +602,7 @@ mod tests {
     }
 
     fn declared(outputs: Vec<PortDef>) -> TableEntry {
-        let mut entry = TableEntry::system::<Trap>(|_| Ok((Trap, ())), Cow::Borrowed(""), None)
+        let mut entry = TableEntry::system::<Trap>(|_| Ok((Trap, ())))
             .expect("a static definition");
         entry.def.outputs = outputs;
         entry
@@ -770,6 +731,13 @@ mod tests {
         assert!(record(&table, "command").is_none());
     }
 
+    fn insert_all(
+        table: &mut SystemTable,
+        entries: Vec<(String, TableEntry)>,
+    ) -> Result<(), BuildError> {
+        entries.into_iter().try_for_each(|(ty, e)| table.insert(&ty, e))
+    }
+
     #[test]
     fn test_pack_stops_at_conflict() {
         let mut table = SystemTable::new();
@@ -792,7 +760,7 @@ mod tests {
             ),
         ];
         assert!(matches!(
-            table.insert_all(pack),
+            insert_all(&mut table, pack),
             Err(BuildError::RecordConflict { .. })
         ));
         assert!(table.get("new").is_some());
@@ -815,7 +783,7 @@ mod tests {
                 declared(vec![message("second", MsgCodec::Bytes)]),
             ),
         ];
-        table.insert_all(pack).expect("compatible replacement");
+        insert_all(&mut table, pack).expect("compatible replacement");
         assert_eq!(table.entries().count(), 1);
         assert!(record(&table, "first").is_none());
         assert!(record(&table, "second").is_some());
@@ -836,7 +804,7 @@ mod tests {
             .map(|name| (name.to_string(), declared(vec![new.clone()])))
             .collect();
         assert!(matches!(
-            table.insert_all(pack),
+            insert_all(&mut table, pack),
             Err(BuildError::RecordConflict { .. })
         ));
         assert_eq!(record(&table, "command"), Some(old.clone()));

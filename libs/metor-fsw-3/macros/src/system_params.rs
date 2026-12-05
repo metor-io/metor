@@ -244,7 +244,7 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
 const ARGUMENT_ONLY: [&str; 3] = ["Seq", "Timestamp", "Abort"];
 
 /// Params a struct flattens into nothing: each would take its parent's path.
-const LEAVES: [&str; 13] = [
+const LEAVES: [&str; 10] = [
     "Input",
     "Output",
     "Sample",
@@ -255,9 +255,6 @@ const LEAVES: [&str; 13] = [
     "Records",
     "DynInputs",
     "DynOutputs",
-    "Timestamp",
-    "Abort",
-    "Seq",
 ];
 
 /// Refuses a field type that a `SystemParams` struct cannot hold.

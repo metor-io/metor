@@ -49,7 +49,7 @@ class Record:
     """The class of a port that carries this record."""
 
     def __init__(
-        self, **fields: Field[Any] | Calibrated | Mapping[int, Field[Any] | Calibrated]
+        self, **fields: Field[Any] | Calibrated | Mapping[int, Field[Any] | Calibrated] | None
     ) -> None:
         """Maps each destination path to a source `Field`, for a `Mux` output.
 
@@ -62,7 +62,12 @@ class Record:
         cls = type(self)
         if cls._kind != "frame":
             raise ConfigError(f"`{cls.__name__}` is a message; only a frame maps fields")
-        pairs = [pair for path, value in fields.items() for pair in _expand(cls, path, value)]
+        pairs = [
+            pair
+            for path, value in fields.items()
+            if value is not None
+            for pair in _expand(cls, path, value)
+        ]
         for path, source in pairs:
             _check_mapping(cls, path, source)
         _check_overlap(cls, [path for path, _ in pairs])
@@ -271,8 +276,7 @@ class System:
     a group gives an `OutGroup`.
 
     Some system types take a list of ports from their config instead of
-    declaring them. Those set `_takes_inputs` or `_takes_outputs`, and pass
-    `items` or `records` through.
+    declaring them, and pass `items` or `records` through.
     """
 
     _pack: Pack
@@ -283,15 +287,6 @@ class System:
     _caps: tuple[str, ...] = ()
     """The name of each `Cap` parameter."""
     _record_packs: tuple[Pack, ...] = ()
-    _takes_inputs: bool = False
-    """Whether this type takes an `items` list of input ports."""
-    _takes_outputs: bool = False
-    """Whether this type takes a `records` list, with one output port per
-    record."""
-    _name: str = ""
-    """The name this system was given in `Target.add`."""
-    _target: Any = None
-    """The `Target` this system was added to."""
     _location: dict[str, Any] | None = None
     """The file and line of the code that created this system."""
 

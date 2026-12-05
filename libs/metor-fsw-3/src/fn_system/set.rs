@@ -4,7 +4,6 @@ use core::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
 use metor_proto::types::Timestamp;
-use metor_proto_wkt::LogEvent;
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
@@ -48,33 +47,51 @@ impl<S: FnSignature> core::fmt::Debug for OutSet<S> {
     }
 }
 
-impl<S: FnSignature> InSet<S> {
-    /// Hands `views` to the parameters, in order.
-    pub(crate) fn from_views(mut views: Views<S::Wake>) -> Self {
-        let ins = S::Params::bind_in(&mut views);
-        // PANIC Safety: the coordinator binds one list per port of the
-        // definition these parameters produced.
-        assert!(views.bindings.is_empty(), "more bindings than input params");
-        Self { ins }
+impl<S: FnSignature> OutSet<S> {
+    /// Reports the writes that failed since the last report.
+    ///
+    /// Writes at most one fault on `log`.
+    pub(crate) fn report_failed_writes(&mut self, now: Timestamp) {
+        self.log.report_failed_writes(&self.dropped, now);
     }
 }
 
-impl<S: FnSignature> OutSet<S> {
-    /// The parameters' output defs with `log` appended, and the index of
-    /// `log`.
-    pub(crate) fn defs_with_log(cx: &DefCx<'_>) -> Result<(Vec<PortDef>, usize), DefError> {
-        let mut outputs = Defs::of::<S>(cx)?.outputs;
-        let log = outputs.len();
-        outputs.push(Output::<LogEvent>::def(cx, LOG_PORT));
-        Ok((outputs, log))
+impl<S: FnSignature> Ports<InputBinding<S::Wake>> for InSet<S> {
+    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
+        Ok(Defs::of::<S>(cx)?.inputs)
     }
 
-    /// Hands `writers` to the parameters, in order, and the last one to the
-    /// log.
-    ///
-    /// # Errors
-    /// Fails if a parameter's output does not bind.
-    pub(crate) fn from_writers(mut writers: Writers) -> Result<Self, MakeError> {
+    fn bind(inputs: Vec<InputBinding<S::Wake>>, _cx: &BindCx) -> Result<Self, MakeError> {
+        let defs = Defs::declared::<S>();
+        let mut views = Views::new(inputs, defs.param_inputs());
+        let ins = S::Params::bind_in(&mut views);
+        // PANIC Safety: the coordinator binds one list per port of the
+        // definition these parameters produced.
+        assert!(views.is_empty(), "more bindings than input params");
+        Ok(Self { ins })
+    }
+
+    fn takes_config_ports() -> bool {
+        Defs::declared::<S>().takes_inputs
+    }
+}
+
+impl<S: FnSignature> Ports<OutputBinding> for OutSet<S> {
+    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
+        let mut defs = Defs::of::<S>(cx)?;
+        defs.push_log(cx);
+        Ok(defs.outputs)
+    }
+
+    /// Binds the outputs, then `log`, handing `cx`'s queue to the `Cap`s.
+    fn bind(outputs: Vec<OutputBinding>, cx: &BindCx) -> Result<Self, MakeError> {
+        let defs = Defs::declared::<S>();
+        let mut writers = Writers::new(
+            outputs,
+            defs.param_outputs() + 1,
+            cx.instance.clone(),
+            cx.io.clone(),
+        );
         let outs = S::Params::bind_out(&ParamPath::Args(S::NAMES), &mut writers)?;
         // PANIC Safety: `defs` always appends the log as the last output.
         let log = writers
@@ -92,46 +109,6 @@ impl<S: FnSignature> OutSet<S> {
         })
     }
 
-    /// Reports the writes that failed since the last report.
-    ///
-    /// Writes at most one fault on `log`.
-    pub(crate) fn report_failed_writes(&mut self, now: Timestamp) {
-        self.log.report_failed_writes(&self.dropped, now);
-    }
-}
-
-impl<S: FnSignature> Ports<InputBinding<S::Wake>> for InSet<S> {
-    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
-        Ok(Defs::of::<S>(cx)?.inputs)
-    }
-
-    fn bind(inputs: Vec<InputBinding<S::Wake>>, _cx: &BindCx) -> Result<Self, MakeError> {
-        let defs = Defs::declared::<S>();
-        Ok(Self::from_views(Views::new(inputs, defs.param_inputs())))
-    }
-
-    fn takes_config_ports() -> bool {
-        Defs::declared::<S>().takes_inputs
-    }
-}
-
-impl<S: FnSignature> Ports<OutputBinding> for OutSet<S> {
-    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
-        Ok(OutSet::<S>::defs_with_log(cx)?.0)
-    }
-
-    /// Binds the outputs, then `log`, handing `cx`'s queue to the `Cap`s.
-    fn bind(outputs: Vec<OutputBinding>, cx: &BindCx) -> Result<Self, MakeError> {
-        let defs = Defs::declared::<S>();
-        let declared = defs.param_outputs() + 1;
-        Self::from_writers(Writers::new(
-            outputs,
-            declared,
-            cx.instance.clone(),
-            cx.io.clone(),
-        ))
-    }
-
     fn takes_config_ports() -> bool {
         Defs::declared::<S>().takes_outputs
     }
@@ -140,12 +117,12 @@ impl<S: FnSignature> Ports<OutputBinding> for OutSet<S> {
 /// Returns fn system `S`'s definition, which records its `log` output and
 /// its queue pair's ports.
 pub(crate) fn system_def<S: FnSignature>(cx: &DefCx<'_>) -> Result<SystemDef, DefError> {
-    let defs = Defs::of::<S>(cx)?;
-    let (outputs, log) = OutSet::<S>::defs_with_log(cx)?;
+    let mut defs = Defs::of::<S>(cx)?;
+    let log = defs.push_log(cx);
     Ok(SystemDef {
         name: S::NAME.into(),
         inputs: defs.inputs,
-        outputs,
+        outputs: defs.outputs,
         log: Some(log),
         grants: defs.grants,
         io: defs.io,

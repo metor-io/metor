@@ -106,21 +106,26 @@ impl<R: Readiness> Drop for Waiting<'_, R> {
     }
 }
 
-impl<T: Payload + ?Sized> Readiness for Input<T, Notifier> {
-    type Output = Result<usize, ReadError>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
-        match self.ready() {
-            Ok(Some(index)) => return Poll::Ready(Ok(index)),
-            Err(err) => return Poll::Ready(Err(err)),
-            Ok(None) => {}
-        }
+impl<T: Payload + ?Sized> Input<T, Notifier> {
+    fn arm_and_check(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
         self.waiters.poll(cx);
         // Writers may publish while notification waits are being armed.
         match self.ready() {
             Ok(Some(index)) => Poll::Ready(Ok(index)),
             Err(err) => Poll::Ready(Err(err)),
             Ok(None) => Poll::Pending,
+        }
+    }
+}
+
+impl<T: Payload + ?Sized> Readiness for Input<T, Notifier> {
+    type Output = Result<usize, ReadError>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
+        match self.ready() {
+            Ok(Some(index)) => Poll::Ready(Ok(index)),
+            Err(err) => Poll::Ready(Err(err)),
+            Ok(None) => self.arm_and_check(cx),
         }
     }
 
@@ -139,7 +144,7 @@ impl Readiness for DynInputs<Notifier> {
             }
         }
         for (_, input) in &mut self.ports {
-            if input.poll_ready(cx).is_ready() {
+            if input.arm_and_check(cx).is_ready() {
                 return Poll::Ready(());
             }
         }
