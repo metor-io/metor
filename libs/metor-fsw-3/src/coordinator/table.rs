@@ -538,6 +538,17 @@ impl TableEntry {
             Ok(def)
         });
     }
+
+    /// Runs `check` after building each instance's definition.
+    #[cfg(feature = "host")]
+    pub(crate) fn check_def(&mut self, check: fn(&DefCx<'_>, &SystemDef) -> Result<(), DefError>) {
+        let def_fn = core::mem::replace(&mut self.def_fn, Box::new(|_| Err(DefError::NoIo)));
+        self.def_fn = Box::new(move |cx| {
+            let def = def_fn(cx)?;
+            check(cx, &def)?;
+            Ok(def)
+        });
+    }
 }
 
 #[cfg(all(test, feature = "host"))]

@@ -9,7 +9,7 @@ use crate::frame_fields::{ElementError, FieldError, FieldTable, Leaf};
 use crate::system::PortDef;
 
 use super::cal::{Cal, F64_LEN, byte_range, f64_at, read_f64};
-use super::params::{CalParam, FieldMap, MuxParams, OutParam, StampParam, TriggerParam};
+use super::params::{CalParam, FieldMap, MuxParams, OutParam, Stamp, Trigger};
 
 /// The most inputs a mux takes; each is one bit of a `u64` mask.
 pub const MAX_INPUTS: usize = 64;
@@ -27,22 +27,6 @@ pub struct Copy {
     pub cal: Option<u16>,
 }
 
-/// When an output emits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
-    Input(u16),
-    Any,
-    All,
-    Cycle,
-}
-
-/// Where an output's stamp comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stamp {
-    Input(u16),
-    Now,
-}
-
 /// One input: its index in `DynInputs`, its record size, and its stamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InSpec {
@@ -58,8 +42,8 @@ pub struct OutSpec {
     pub copies: Vec<Copy>,
     /// The inputs this output maps, one bit each.
     pub deps: u64,
-    pub on: Trigger,
-    pub stamp: Stamp,
+    pub on: Trigger<u16>,
+    pub stamp: Stamp<u16>,
     pub stamp_at: Option<u32>,
     /// Microseconds.
     pub max_age: Option<i64>,
@@ -273,19 +257,19 @@ fn input_index(names: &[String], port: &str) -> Result<u16, MuxError> {
     Ok(u16::try_from(index).unwrap_or(u16::MAX))
 }
 
-fn trigger(on: &TriggerParam, names: &[String]) -> Result<Trigger, MuxError> {
+fn trigger(on: &Trigger, names: &[String]) -> Result<Trigger<u16>, MuxError> {
     Ok(match on {
-        TriggerParam::Input(port) => Trigger::Input(input_index(names, port)?),
-        TriggerParam::Any => Trigger::Any,
-        TriggerParam::All => Trigger::All,
-        TriggerParam::Cycle => Trigger::Cycle,
+        Trigger::Input(port) => Trigger::Input(input_index(names, port)?),
+        Trigger::Any => Trigger::Any,
+        Trigger::All => Trigger::All,
+        Trigger::Cycle => Trigger::Cycle,
     })
 }
 
-fn stamp(stamp: &StampParam, names: &[String]) -> Result<Stamp, MuxError> {
+fn stamp(stamp: &Stamp, names: &[String]) -> Result<Stamp<u16>, MuxError> {
     Ok(match stamp {
-        StampParam::Input(port) => Stamp::Input(input_index(names, port)?),
-        StampParam::Now => Stamp::Now,
+        Stamp::Input(port) => Stamp::Input(input_index(names, port)?),
+        Stamp::Now => Stamp::Now,
     })
 }
 

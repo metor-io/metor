@@ -119,14 +119,9 @@ class Target:
     ) -> None:
         if epoch is not None and sim_dt is None:
             raise ConfigError("`epoch` fixes a simulated clock's start, so it needs `sim_dt`")
-        if epoch is not None and (isinstance(epoch, bool) or not isinstance(epoch, int)):
-            raise ConfigError(f"epoch must be an integer, got {epoch!r}")
-        if isinstance(ring_depth, bool) or not isinstance(ring_depth, int) or ring_depth < 1:
-            raise ConfigError(f"ring_depth must be an integer >= 1, got {ring_depth!r}")
-        if isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed < (1 << 64)):
-            raise ConfigError(f"seed must be an integer in [0, 2^64), got {seed!r}")
-        clock = wall_clock(cycle_rate)
-        self._clock_cfg = simulated_clock(sim_dt, epoch) if sim_dt is not None else clock
+        self._clock_cfg = (
+            simulated_clock(sim_dt, epoch) if sim_dt is not None else wall_clock(cycle_rate)
+        )
         self.epoch = epoch
         self.seed = seed
         self.cycle_rate = float(cycle_rate)

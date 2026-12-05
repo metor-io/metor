@@ -1,19 +1,17 @@
 //! `Subscribe`, the link that receives records from peers and writes them
 //! onto the target's output ports.
 
-use core::ops::{Deref, DerefMut};
 use std::collections::HashMap;
 
 use metor_proto::types::{PacketId, PacketTy};
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
-use crate::fn_system::{Cycle, Defs, Param, ParamPath, Views, Writers};
 use crate::io::{Cap, Endpoint, IoInit};
 use crate::log::Log;
-use crate::port::{DynOutputs, InputWake, Output};
+use crate::port::{DynOutputs, Output};
 use crate::record::{Bytes, RecordSchema};
-use crate::system::PortDef;
+use crate::system::{PortDef, SystemDef};
 use crate::{Seq, SeqError, sequence};
 
 use super::conns::{Conns, ConnsMem};
@@ -59,10 +57,12 @@ pub async fn subscribe(
     #[state] s: &mut Subscribe,
     seq: &Seq,
     ep: &Cap<Endpoint>,
-    outputs: &mut SubscribeOutputs,
+    outputs: &mut DynOutputs,
     link_status: &mut Output<LinkStatus>,
     log: &mut Log,
 ) -> Result<(), SeqError> {
+    // Subscribe reports failed deliveries as `inbound_dropped`, not `publish_dropped`.
+    outputs.detach_dropped();
     let LinkParams {
         namespace,
         link,
@@ -107,56 +107,17 @@ fn report_missing(missing: PacketId, tables: &[(PacketId, String)], log: &mut Lo
     );
 }
 
-/// A `Subscribe`'s outputs: one dynamic port per record it receives.
-///
-/// A record is routed by its packet type and id, so the definition rejects
-/// two ports that carry the same one.
-pub struct SubscribeOutputs(DynOutputs);
-
-impl Deref for SubscribeOutputs {
-    type Target = DynOutputs;
-    fn deref(&self) -> &DynOutputs {
-        &self.0
-    }
-}
-
-impl DerefMut for SubscribeOutputs {
-    fn deref_mut(&mut self) -> &mut DynOutputs {
-        &mut self.0
-    }
-}
-
-impl<W: InputWake> Param<W> for SubscribeOutputs {
-    type In = ();
-    type Out = SubscribeOutputs;
-    type Item<'a> = &'a mut SubscribeOutputs;
-
-    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
-        let first = defs.outputs.len();
-        <DynOutputs as Param<W>>::append_defs(at, cx, defs)?;
-        check_route_keys(&defs.outputs[first..])?;
-        check_conn_cap(cx, &defs.outputs[first..])
-    }
-
-    fn bind_in(_views: &mut Views<W>) {}
-
-    fn bind_out(_at: &ParamPath<'_>, writers: &mut Writers) -> Result<SubscribeOutputs, MakeError> {
-        // Subscribe tracks and reports failed deliveries as `inbound_dropped`;
-        // use an unshared counter so the same drop is not also reported as
-        // `publish_dropped`.
-        Ok(SubscribeOutputs(DynOutputs::new(
-            writers.bindings.take(),
-            &std::sync::Arc::default(),
-        )))
-    }
-
-    fn get<'a>(
-        _input: &'a mut (),
-        output: &'a mut SubscribeOutputs,
-        _cx: &mut Cycle<'a>,
-    ) -> &'a mut SubscribeOutputs {
-        output
-    }
+/// Validates a `Subscribe`'s dynamic outputs: route keys must be unique and
+/// every port's records must fit `conn_cap`.
+pub(super) fn check_def(cx: &DefCx<'_>, def: &SystemDef) -> Result<(), DefError> {
+    let end = def
+        .outputs
+        .iter()
+        .position(|p| p.name == "link_status")
+        .unwrap_or(def.outputs.len());
+    let ports = &def.outputs[..end];
+    check_route_keys(ports)?;
+    check_conn_cap(cx, ports)
 }
 
 /// Rejects two ports that carry the same packet type and id, since no peer

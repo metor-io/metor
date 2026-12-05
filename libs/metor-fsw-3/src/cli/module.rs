@@ -153,6 +153,7 @@ fn leaf_signatures(def: &PortDef) -> Vec<(String, String)> {
 #[derive(Serialize)]
 struct BuiltinModule {
     pack_id: &'static str,
+    abi_version: u32,
     config_version: u32,
     /// One class per record the framework or a built-in system uses, sorted
     /// by class name.
@@ -309,6 +310,7 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
         .collect();
     BuiltinModule {
         pack_id: BUILTIN_PACK,
+        abi_version: crate::pack::ABI_VERSION,
         config_version: crate::deploy::CONFIG_VERSION,
         records,
         channel_ports: channel_ports().into_iter().map(Port::of).collect(),

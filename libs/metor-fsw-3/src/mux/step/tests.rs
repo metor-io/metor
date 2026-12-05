@@ -7,7 +7,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::*;
 use crate::log::{LogPort, with_log_port};
-use crate::mux::params::{OutParam, StampParam, TriggerParam};
+use crate::mux::params::OutParam;
 use crate::mux::plan::tests::{def, map, output, records, split, system};
 use crate::port::{Input, Output};
 use crate::record::Bytes;
@@ -137,19 +137,19 @@ fn pair_b(stamp: i64, b: [f64; 3]) -> PairB {
 fn split_rig() -> Rig {
     let (mut params, def) = split();
     for out in &mut params.outputs {
-        out.on = TriggerParam::Input("src.pair".into());
-        out.stamp = StampParam::Input("src.pair".into());
+        out.on = Trigger::Input("src.pair".into());
+        out.stamp = Stamp::Input("src.pair".into());
     }
     Rig::new(params, def)
 }
 
 /// `pa.a` and `pb.b` combined into a `Pair`, on `on`.
-fn combine(on: TriggerParam, stamp: StampParam, max_age: Option<u64>) -> Rig {
+fn combine(on: Trigger, stamp: Stamp, max_age: Option<u64>) -> Rig {
     let (params, def) = combined(on, stamp, max_age);
     Rig::new(params, def)
 }
 
-fn combined(on: TriggerParam, stamp: StampParam, max_age: Option<u64>) -> (MuxParams, SystemDef) {
+fn combined(on: Trigger, stamp: Stamp, max_age: Option<u64>) -> (MuxParams, SystemDef) {
     let params = MuxParams {
         inputs: vec!["pa".into(), "pb".into()],
         outputs: vec![OutParam {
@@ -168,8 +168,8 @@ fn combined(on: TriggerParam, stamp: StampParam, max_age: Option<u64>) -> (MuxPa
 
 fn on_pb() -> Rig {
     combine(
-        TriggerParam::Input("pb".into()),
-        StampParam::Input("pb".into()),
+        Trigger::Input("pb".into()),
+        Stamp::Input("pb".into()),
         None,
     )
 }
@@ -215,9 +215,9 @@ fn test_combine_holds_the_latest_of_the_other_input() {
 
 #[test]
 fn test_any_all_cycle() {
-    let mut any = combine(TriggerParam::Any, StampParam::Now, None);
-    let mut all = combine(TriggerParam::All, StampParam::Now, None);
-    let mut cycle = combine(TriggerParam::Cycle, StampParam::Now, None);
+    let mut any = combine(Trigger::Any, Stamp::Now, None);
+    let mut all = combine(Trigger::All, Stamp::Now, None);
+    let mut cycle = combine(Trigger::Cycle, Stamp::Now, None);
     for rig in [&mut any, &mut all, &mut cycle] {
         rig.send(0, pair_a(1, 1.0).as_bytes());
         rig.step(10);
@@ -236,8 +236,8 @@ fn test_any_all_cycle() {
 #[test]
 fn test_unstamped_input_ages_from_arrival() {
     let mut rig = combine(
-        TriggerParam::Input("pb".into()),
-        StampParam::Input("pa".into()),
+        Trigger::Input("pb".into()),
+        Stamp::Input("pa".into()),
         Some(5),
     );
     rig.mux.plan.ins[0].stamp_at = None;
@@ -255,7 +255,7 @@ fn test_unstamped_input_ages_from_arrival() {
 
 #[test]
 fn test_now_stamp_on_a_port_trigger() {
-    let mut rig = combine(TriggerParam::Input("pb".into()), StampParam::Now, None);
+    let mut rig = combine(Trigger::Input("pb".into()), Stamp::Now, None);
     rig.send(0, pair_a(1, 1.0).as_bytes());
     rig.send(1, pair_b(2, [0.0; 3]).as_bytes());
     rig.step(50);
@@ -273,7 +273,7 @@ fn test_short_record_skipped_with_a_fault() {
 
 #[test]
 fn test_full_output_ring_counts_a_drop() {
-    let (params, def) = combined(TriggerParam::Cycle, StampParam::Now, None);
+    let (params, def) = combined(Trigger::Cycle, Stamp::Now, None);
     let mut rig = Rig::with_depth(params, def, 2);
     rig.send(0, pair_a(1, 1.0).as_bytes());
     rig.send(1, pair_b(1, [0.0; 3]).as_bytes());
@@ -294,7 +294,7 @@ fn test_full_output_ring_counts_a_drop() {
 
 #[test]
 fn test_max_age_withholds_until_fresh() {
-    let mut rig = combine(TriggerParam::Cycle, StampParam::Now, Some(10));
+    let mut rig = combine(Trigger::Cycle, Stamp::Now, Some(10));
     rig.send(0, pair_a(100, 1.0).as_bytes());
     rig.send(1, pair_b(100, [0.0; 3]).as_bytes());
     rig.step(105);
@@ -311,8 +311,8 @@ fn test_max_age_withholds_until_fresh() {
 #[test]
 fn test_held_input_drains_before_its_trigger() {
     let mut rig = combine(
-        TriggerParam::Input("pa".into()),
-        StampParam::Input("pa".into()),
+        Trigger::Input("pa".into()),
+        Stamp::Input("pa".into()),
         None,
     );
     rig.send(0, pair_a(1, 1.0).as_bytes());
@@ -332,7 +332,7 @@ fn corrupt_first_record(ring: &RingBuffer) {
 
 #[test]
 fn test_unreadable_records_fault_once_a_cycle() {
-    let mut rig = combine(TriggerParam::Any, StampParam::Now, None);
+    let mut rig = combine(Trigger::Any, Stamp::Now, None);
     rig.send(0, pair_a(1, 1.0).as_bytes());
     rig.send(1, pair_b(1, [1.0; 3]).as_bytes());
     corrupt_first_record(&rig._rings[0]);

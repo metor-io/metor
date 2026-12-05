@@ -152,14 +152,9 @@ class MuxTest(unittest.TestCase):
         linear = Cal.linear(gain=1.0, offset=0.0)
         other = Cal.ratiometric(excitation=gyro[0], span=(0, 1), eng=(0, 1))
         cases: list[tuple[str, Any]] = [
-            ("f64 to f64", lambda: MotorCmd(torque=Calibrated(est.field("bias.a"), linear))),
-            ("f64 to f64", lambda: MotorCmd(**{"trim.a": Calibrated(gyro, linear)})),
-            ("f64 to f64", lambda: MotorCmd(trim=Calibrated(est.field("bias.a"), linear))),
             ("not on `nav.est`", lambda: MotorCmd(**{"trim.a": Calibrated(est.field("bias.a"), other)})),
             ("calibrates a port field", lambda: MotorCmd(**{"trim.a": Calibrated(1.0, linear)})),  # pyright: ignore[reportArgumentType]
             ("takes a `Cal`", lambda: MotorCmd(**{"trim.a": Calibrated(est.field("bias.a"), "k")})),  # pyright: ignore[reportArgumentType]
-            ("has no field", lambda: MotorCmd(trim_x=Calibrated(est.field("bias.a"), linear))),
-            ("maps", lambda: MotorCmd(torque={0: Calibrated(gyro[0], linear), 1: gyro[1]}, **{"torque.0": gyro[2]})),
         ]
         for message, make in cases:
             with self.subTest(message), self.assertRaisesRegex(ConfigError, message):

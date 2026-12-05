@@ -10,6 +10,9 @@ from ._cal import Calibrated
 from ._fields import ArrayField, Field
 from ._model import OutPort, Pack, Record, System
 
+ABI_VERSION = {{ abi_version }}
+"""The host ABI version the built-in systems are compiled against."""
+
 CONFIG_VERSION = {{ config_version }}
 """The config file format version this host reads."""
 

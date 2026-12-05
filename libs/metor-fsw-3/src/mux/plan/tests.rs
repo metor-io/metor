@@ -85,8 +85,8 @@ pub(crate) fn map(dst: &str, input: &str, src: &str) -> FieldMap {
 pub(crate) fn output(port: &str, fields: Vec<FieldMap>) -> OutParam {
     OutParam {
         port: port.into(),
-        on: TriggerParam::Cycle,
-        stamp: StampParam::Now,
+        on: Trigger::Cycle,
+        stamp: Stamp::Now,
         max_age: None,
         fields,
     }
@@ -275,10 +275,10 @@ fn test_triggers_drain_last() {
     let (mut params, mut bound) = split();
     params.inputs.insert(0, "idle".into());
     bound.inputs.insert(0, def::<PairA>("idle"));
-    params.outputs[0].on = TriggerParam::Input("src.pair".into());
+    params.outputs[0].on = Trigger::Input("src.pair".into());
     let plan = resolve(&params, &bound).expect("resolves");
     assert_eq!(plan.order, [0, 1]);
-    params.outputs[0].on = TriggerParam::Input("idle".into());
+    params.outputs[0].on = Trigger::Input("idle".into());
     let plan = resolve(&params, &bound).expect("resolves");
     assert_eq!(plan.order, [1, 0]);
 }

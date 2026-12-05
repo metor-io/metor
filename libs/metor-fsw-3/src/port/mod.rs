@@ -431,6 +431,16 @@ impl<W: WakeSource> DynOutputs<W> {
             .get_mut(index)
             .map(|(def, output)| (&*def, output))
     }
+
+    /// Detaches every output from the system's shared dropped-write counter,
+    /// for systems that report write drops through their own status port.
+    #[cfg(feature = "host")]
+    pub(crate) fn detach_dropped(&mut self) {
+        let unshared = Arc::<AtomicU32>::default();
+        for (_, output) in &mut self.ports {
+            output.dropped = unshared.clone();
+        }
+    }
 }
 
 #[cfg(kani)]

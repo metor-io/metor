@@ -25,7 +25,7 @@ use raw::{RawRing, RawSlice};
 /// The ABI version of the exports in this module.
 ///
 /// The host refuses to load a pack whose version does not match its own.
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = 16;
 
 /// The status word [`execute`] returns.
 ///
@@ -248,8 +248,6 @@ pub struct CreateArgs {
     /// empty on first construction); on output, the region in use (or empty if
     /// the system uses no IO).
     pub table: *mut RawRing,
-    /// The target seed every `Rng` parameter draws from.
-    pub seed: u64,
 }
 
 /// Creates a system instance bound to the host's rings and writes its handle to
@@ -310,17 +308,14 @@ unsafe fn make(build: fn() -> SystemTable, args: CreateArgs) -> Result<Box<dyn S
         inputs,
         outputs,
         table,
-        seed,
     } = args;
     // SAFETY: the caller's contract.
     let (ty, params, def) = unsafe { (ty.as_bytes(), params.as_bytes(), def.as_bytes()) };
     let ty = core::str::from_utf8(ty).map_err(|e| ParamError::Decode(e.to_string()))?;
 
     let value = decode_params(params)?;
-    let instance = Instance {
-        seed,
-        ..serde_json::from_slice(def).map_err(|e| ParamError::Decode(e.to_string()))?
-    };
+    let instance: Instance =
+        serde_json::from_slice(def).map_err(|e| ParamError::Decode(e.to_string()))?;
     // SAFETY: the caller's contract.
     let (ports, out_rings) =
         unsafe { (inputs.as_slice::<RawSlice>(), outputs.as_slice::<RawRing>()) };
@@ -539,7 +534,6 @@ macro_rules! export_pack {
             inputs: $crate::pack::raw::RawSlice,
             outputs: $crate::pack::raw::RawSlice,
             table: *mut $crate::pack::raw::RawRing,
-            seed: u64,
             instance: *mut *mut ::core::ffi::c_void,
             dst: *mut u8,
             capacity: usize,
@@ -552,7 +546,6 @@ macro_rules! export_pack {
                 inputs,
                 outputs,
                 table,
-                seed,
             };
             unsafe { $crate::pack::create($build, args, instance, dst, capacity, written) }
         }

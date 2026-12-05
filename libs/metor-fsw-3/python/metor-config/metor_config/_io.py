@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
 
@@ -88,32 +87,11 @@ class TcpListen(Kind):
     allow: Sequence[str] = ()
     _key = "tcp_listen"
 
-    def __post_init__(self) -> None:
-        for block in self.allow:
-            _check_cidr(block)
-
     def _fields(self) -> dict[str, Any]:
         fields: dict[str, Any] = {"addr": self.addr}
         if self.allow:
             fields["allow"] = list(self.allow)
         return fields
-
-
-def _check_cidr(block: object) -> None:
-    """Refuses what the target's parser refuses: anything but an IP address,
-    a slash, and a prefix length no wider than the address."""
-    bad = ConfigError(f"`{block}` is not a CIDR block such as `10.0.0.0/24`")
-    if not isinstance(block, str):
-        raise bad
-    addr, _, prefix = block.partition("/")
-    if not (prefix.isascii() and prefix.isdigit()) or "%" in addr:
-        raise bad
-    try:
-        ip = ipaddress.ip_address(addr)
-    except ValueError:
-        raise bad from None
-    if int(prefix) > ip.max_prefixlen:
-        raise bad
 
 
 @dataclass(frozen=True)

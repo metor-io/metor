@@ -235,9 +235,13 @@ fn log_event(event: Event, log: &mut Log) {
 pub(crate) fn register(table: &mut SystemTable) -> Result<(), BuildError> {
     table.register_sequence(PUBLISH_TYPE, publish::publish(), Publish::new)?;
     table.register_sequence(SUBSCRIBE_TYPE, subscribe::subscribe(), Subscribe::new)?;
-    for ty in [PUBLISH_TYPE, SUBSCRIBE_TYPE] {
+    for (ty, check) in [
+        (PUBLISH_TYPE, publish::check_def as fn(&DefCx<'_>, &crate::SystemDef) -> Result<(), DefError>),
+        (SUBSCRIBE_TYPE, subscribe::check_def),
+    ] {
         if let Some(entry) = table.get_mut(ty) {
             entry.set_ops(link_ops);
+            entry.check_def(check);
         }
     }
     #[cfg(feature = "db")]

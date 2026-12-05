@@ -1,18 +1,14 @@
 //! `Publish`, the link that sends a target's records to its peers.
 
-use core::ops::{Deref, DerefMut};
-
-use metor_fsw_3_ring::NoWake;
 use metor_proto::types::{PacketId, table_id};
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
-use crate::fn_system::{Cycle, Defs, Param, ParamPath, Views, Writers};
 use crate::io::{Buf, Cap, Endpoint, IoInit};
 use crate::log::Log;
-use crate::port::{DynInputs, InputWake, Output};
+use crate::port::{DynInputs, Output};
 use crate::record::RecordSchema;
-use crate::system::PortDef;
+use crate::system::{PortDef, SystemDef};
 use crate::{Seq, SeqError, sequence};
 
 use super::batch::Batcher;
@@ -57,7 +53,7 @@ pub async fn publish(
     #[state] s: &mut Publish,
     seq: &Seq,
     ep: &Cap<Endpoint>,
-    inputs: &mut PublishInputs,
+    inputs: &mut DynInputs,
     link_status: &mut Output<LinkStatus>,
     log: &mut Log,
 ) -> Result<(), SeqError> {
@@ -80,52 +76,18 @@ pub async fn publish(
     }
 }
 
-/// A `Publish`'s inputs: one dynamic port per wired output.
-///
-/// A record is sent under its frame's table id, so the definition rejects two
-/// frame ports whose tables share an id.
-pub struct PublishInputs<W: InputWake = NoWake>(DynInputs<W>);
-
-impl<W: InputWake> Deref for PublishInputs<W> {
-    type Target = DynInputs<W>;
-    fn deref(&self) -> &DynInputs<W> {
-        &self.0
-    }
-}
-
-impl<W: InputWake> DerefMut for PublishInputs<W> {
-    fn deref_mut(&mut self) -> &mut DynInputs<W> {
-        &mut self.0
-    }
-}
-
-impl<W: InputWake> Param<W> for PublishInputs<W> {
-    type In = PublishInputs<W>;
-    type Out = ();
-    type Item<'a> = &'a mut PublishInputs<W>;
-
-    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
-        let first = defs.inputs.len();
-        <DynInputs<W> as Param<W>>::append_defs(at, cx, defs)?;
-        check_table_ids(&defs.inputs[first..])?;
-        check_conn_cap(cx, &defs.inputs[first..])
-    }
-
-    fn bind_in(views: &mut Views<W>) -> PublishInputs<W> {
-        PublishInputs(<DynInputs<W> as Param<W>>::bind_in(views))
-    }
-
-    fn bind_out(at: &ParamPath<'_>, writers: &mut Writers) -> Result<(), MakeError> {
-        <DynInputs<W> as Param<W>>::bind_out(at, writers)
-    }
-
-    fn get<'a>(
-        input: &'a mut PublishInputs<W>,
-        _output: &'a mut (),
-        _cx: &mut Cycle<'a>,
-    ) -> &'a mut PublishInputs<W> {
-        input
-    }
+/// Validates a `Publish`'s dynamic inputs: frame table ids must be unique and
+/// every port's records must fit `conn_cap`.
+pub(super) fn check_def(cx: &DefCx<'_>, def: &SystemDef) -> Result<(), DefError> {
+    let start = usize::from(def.inputs.first().is_some_and(|p| p.name == "abort"));
+    let end = def
+        .inputs
+        .iter()
+        .position(PortDef::is_io)
+        .unwrap_or(def.inputs.len());
+    let ports = &def.inputs[start..end];
+    check_table_ids(ports)?;
+    check_conn_cap(cx, ports)
 }
 
 /// Rejects two frame ports whose tables share an id.

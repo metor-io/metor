@@ -130,7 +130,6 @@ impl WasmPack {
             &ins.rings,
             &outs.rings,
             given,
-            instance.seed,
         )?;
         let copy = io_views
             .filter(|_| region.len > 0)
@@ -269,7 +268,6 @@ fn attach(
 }
 
 /// Copies the `create` arguments into guest memory and calls `metor_fsw_create`.
-#[allow(clippy::too_many_arguments)]
 fn call_create(
     guest: &mut Guest,
     ty: &[u8],
@@ -278,7 +276,6 @@ fn call_create(
     inputs: &[Vec<GuestRing>],
     outputs: &[GuestRing],
     io_arena: Option<GuestRing>,
-    seed: u64,
 ) -> Result<(u32, GuestRing), MakeError> {
     let mut args = Args::new(guest);
     let ty = args.byte_slice(ty)?;
@@ -300,7 +297,6 @@ fn call_create(
         inputs,
         outputs,
         io_arena,
-        seed,
         handle,
         out.dst,
         out.capacity,

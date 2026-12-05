@@ -85,7 +85,6 @@ fn create_with(
             inputs: RawSlice::of(inputs),
             outputs: RawSlice::of(outputs),
             table: &raw mut table,
-            seed: 0,
         };
         create(
             build,

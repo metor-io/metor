@@ -18,8 +18,8 @@ pub struct MuxParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OutParam {
     pub port: String,
-    pub on: TriggerParam,
-    pub stamp: StampParam,
+    pub on: Trigger,
+    pub stamp: Stamp,
     /// The output is withheld while a mapped input is older than this, by
     /// this target's clock.
     #[serde(default)]
@@ -28,11 +28,11 @@ pub struct OutParam {
 }
 
 /// When an output emits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum TriggerParam {
+pub enum Trigger<I = String> {
     /// Once per record drained from this input.
-    Input(String),
+    Input(I),
     /// Once per cycle in which any mapped input has a new record.
     Any,
     /// Once every mapped input has a record newer than the last emit.
@@ -42,11 +42,11 @@ pub enum TriggerParam {
 }
 
 /// Where an output's stamp comes from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum StampParam {
+pub enum Stamp<I = String> {
     /// The latest stamp of this input.
-    Input(String),
+    Input(I),
     /// The cycle time.
     Now,
 }

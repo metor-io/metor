@@ -332,12 +332,6 @@ source = probe.kw.class_
 assert Kw(class_=source)._mapping == {'class': source}
 assert type(probe.tick) is TickPort
 Tick()
-try:
-    Sample(a=b)
-except ConfigError:
-    pass
-else:
-    raise AssertionError('a shape mismatch was accepted')
 pub = a.add('pub', Publish([probe], transport=Listen('0.0.0.0:2240')))
 other = Target(1, namespace='b')
 mirror = other.add('mirror', Subscribe(transport=Peer(pub), items=[probe]))

@@ -21,8 +21,8 @@ pub struct Instance {
     pub id: String,
     pub def: SystemDef,
     pub adapter: Option<Adapter>,
-    /// The target seed, which `create` takes as its own argument.
-    #[serde(skip)]
+    /// The target seed every `Rng` parameter draws from.
+    #[serde(default)]
     pub seed: u64,
     /// Whether the host turns async systems on its own thread, which the pack
     /// then does for its own async systems.

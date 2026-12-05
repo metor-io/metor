@@ -8,8 +8,8 @@ use crate::log::Log;
 use crate::port::{DynInputs, DynOutputs};
 
 use super::cal::f64_at;
-use super::params::MuxParams;
-use super::plan::{Plan, Stamp, Trigger, apply};
+use super::params::{MuxParams, Stamp, Trigger};
+use super::plan::{Plan, apply};
 
 /// A mux's plan and what it has seen.
 ///

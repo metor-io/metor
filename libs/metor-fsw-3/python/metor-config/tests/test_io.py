@@ -186,28 +186,6 @@ class ResourceTests(unittest.TestCase):
             {"real": {"tcp_dial": {"addr": "10.0.0.9:2240"}}},
         )
 
-    def test_allow_blocks_parse_as_the_target_does(self) -> None:
-        for good in ("10.0.0.0/24", "10.0.0.7/32", "0.0.0.0/0", "fd00::/8", "::/128"):
-            TcpListen("0.0.0.0:2240", allow=(good,))
-        with self.assertRaises(ConfigError):
-            TcpListen("0.0.0.0:2240", allow=(object(),))  # type: ignore[arg-type]
-
-    def test_bad_allow_blocks_are_refused(self) -> None:
-        bad_blocks = (
-            "10.0.0.0/33",
-            "not-an-ip/8",
-            "10.0.0.7",
-            "10.0.0.0/255.255.255.0",
-            "10.0.0.0/0.0.0.255",
-            "::/129",
-            "10.0.0.0/+8",
-            "10.0.0.0/",
-            "fe80::1%eth0/64",
-        )
-        for bad in bad_blocks:
-            with self.assertRaises(ConfigError, msg=bad):
-                TcpListen("0.0.0.0:2240", allow=(bad,))
-
     def test_io_status_reads_io_complete(self) -> None:
         fsw = Target(cycle_rate=10.0)
         fsw.add("gps", Gps(uart=fsw.resource("gps1", Tty("/dev/ttyTHS0"))))

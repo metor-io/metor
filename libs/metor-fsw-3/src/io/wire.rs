@@ -134,22 +134,22 @@ impl<Tag> core::fmt::Debug for Generational<Tag> {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TryFromBytes, KnownLayout, Immutable)]
 pub enum OpKind {
-    Read = 0,
-    Write = 1,
-    Recv = 2,
-    Send = 3,
-    Open = 5,
-    Close = 6,
-    Fsync = 7,
-    Accept = 8,
-    TtyConfigure = 9,
-    TtyFlush = 10,
-    GpioGet = 11,
-    GpioSet = 12,
-    Cancel = 13,
-    Timeout = 14,
-    Connect = 15,
-    Listen = 16,
+    Read,
+    Write,
+    Recv,
+    Send,
+    Open,
+    Close,
+    Fsync,
+    Accept,
+    TtyConfigure,
+    TtyFlush,
+    GpioGet,
+    GpioSet,
+    Cancel,
+    Timeout,
+    Connect,
+    Listen,
 }
 
 /// `TryFrom<u8>` for a one-byte code, failing with `Unsupported`.
@@ -563,8 +563,8 @@ pub struct Sqe {
     pub buf: Span,
     /// The file offset, or [`CURRENT_POSITION`]; a timeout's microseconds.
     pub offset: U64,
-    /// A `TtyConfig`, `OpenFlags`, or `RawAddr`.
-    pub arg: [u8; 28],
+    /// A `TtyConfig` or `OpenFlags`.
+    pub arg: [u8; 8],
 }
 
 impl Sqe {
@@ -583,7 +583,7 @@ impl Sqe {
             _p: [0; 2],
             buf,
             offset: U64::new(CURRENT_POSITION),
-            arg: [0; 28],
+            arg: [0; 8],
         };
         match *op {
             Op::Read { offset } | Op::Write { offset } => {
@@ -728,9 +728,8 @@ fn decode<T: FromBytes>(bytes: &[u8]) -> Result<T, DecodeError> {
 }
 
 const _: () = {
-    assert!(size_of::<Sqe>() == 56);
+    assert!(size_of::<Sqe>() == 36);
     assert!(size_of::<Cqe>() == 12);
-    assert!(size_of::<RawAddr>() <= 28);
-    assert!(size_of::<OpenFlags>() <= 28);
-    assert!(size_of::<TtyConfig>() <= 28);
+    assert!(size_of::<OpenFlags>() <= 8);
+    assert!(size_of::<TtyConfig>() <= 8);
 };

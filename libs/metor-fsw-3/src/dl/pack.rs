@@ -29,7 +29,6 @@ type CreateFn = unsafe extern "C" fn(
     RawSlice,
     RawSlice,
     *mut RawRing,
-    u64,
     *mut *mut c_void,
     *mut u8,
     usize,
@@ -222,7 +221,6 @@ impl DlPack {
             .collect();
         let ports: Vec<RawSlice> = edges.iter().map(|rings| RawSlice::of(rings)).collect();
         let outs: Vec<RawRing> = output_owners.iter().map(RawRing::of).collect();
-        let seed = instance.seed;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the arrays and the exported ring handles outlive the call,
         // `table` came from `io`'s arena (or EMPTY), and the export writes only
@@ -236,7 +234,6 @@ impl DlPack {
                 RawSlice::of(&ports),
                 RawSlice::of(&outs),
                 &mut table,
-                seed,
                 &raw mut handle,
                 dst,
                 cap,
