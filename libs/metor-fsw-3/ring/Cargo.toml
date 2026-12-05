@@ -26,7 +26,6 @@ zerocopy = { version = "0.8.2", features = ["derive"] }
 libc = "0.2"
 
 [dev-dependencies]
-stellarator = { path = "../../stellarator" }
 tempfile = "3.13"
 
 [target.'cfg(ring_loom)'.dev-dependencies]

@@ -6,13 +6,11 @@
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::SEQUENCE_CHANNEL_NAME_CAP;
-use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -213,16 +211,6 @@ impl From<ChannelName> for String {
 impl core::fmt::Display for ChannelName {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl JsonSchema for ChannelName {
-    fn schema_name() -> Cow<'static, str> {
-        String::schema_name()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        String::json_schema(generator)
     }
 }
 

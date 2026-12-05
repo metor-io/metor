@@ -239,7 +239,6 @@ class Pack:
     id: str
     lib: str
     libs: str
-    abi_version: int
     wasm: bool = False
 
     def to_json(self) -> dict[str, Any]:

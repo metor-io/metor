@@ -14,7 +14,7 @@ use metor_fsw_3::deploy::DeploymentConfig;
 use metor_fsw_3::dl::PackRef;
 use metor_fsw_3::pack::def::PackDef;
 use metor_fsw_3::zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
-use metor_fsw_3::{ABI_VERSION, Frame, Input, Timestamp, system};
+use metor_fsw_3::{Frame, Input, Timestamp, system};
 
 /// The split's output: `pair.a`.
 #[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
@@ -77,7 +77,7 @@ fn config() -> CoordinatorConfig {
     let dir = tempfile::tempdir().expect("a temp dir");
     let def = PackDef::from_table(&table("", &Sink::default()));
     let reference = PackRef::dylib("test".into(), "test".into(), "unused".into());
-    let module = render(&reference, ABI_VERSION, &def).expect("renders");
+    let module = render(&reference, &def).expect("renders");
     std::fs::write(dir.path().join("test_pack.py"), module).expect("writes");
     std::fs::write(dir.path().join("target.py"), TARGET).expect("writes");
     let out = dir.path().join("config.json");

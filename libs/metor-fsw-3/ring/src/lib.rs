@@ -220,31 +220,14 @@ pub trait WakeSource {
     fn notify(&self);
 }
 
-/// Lets a reader wait until new data may be ready.
+/// A wake source that does nothing.
 ///
-/// `wait_until` must check `ready` after it registers for wakeups. Otherwise a
-/// wakeup that arrives in between is lost. It may return while `ready` is still
-/// false, so callers check again after every return.
-#[allow(async_fn_in_trait)]
-pub trait WakeSink {
-    async fn wait_until<F: FnMut() -> bool>(&self, ready: F);
-}
-
-/// A wake source and sink that does nothing.
-///
-/// Waiting on it returns immediately, so use it when readers poll.
+/// Use it when readers poll instead of waiting.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoWake;
 
 impl WakeSource for NoWake {
     fn notify(&self) {}
-}
-
-impl WakeSink for NoWake {
-    async fn wait_until<F: FnMut() -> bool>(&self, mut ready: F) {
-        // Resolve immediately; the caller's loop re-polls.
-        let _ = ready();
-    }
 }
 
 /// Wakes async readers in the same process.
@@ -277,13 +260,6 @@ impl Notifier {
 impl WakeSource for Notifier {
     fn notify(&self) {
         self.0.wake_all();
-    }
-}
-
-#[cfg(feature = "notify")]
-impl WakeSink for Notifier {
-    async fn wait_until<F: FnMut() -> bool>(&self, ready: F) {
-        let _ = self.0.wait_for(ready).await;
     }
 }
 
@@ -781,9 +757,9 @@ impl RingBuffer {
     /// Registers a new reader at the current published position.
     ///
     /// The view does not see records published before this call. Returns
-    /// [`FullReaderTable`] if every reader slot is taken. The view waits for new
-    /// data through `wake`.
-    pub fn view<RD: WakeSink>(&self, wake: RD) -> Result<View<RD>, FullReaderTable> {
+    /// [`FullReaderTable`] if every reader slot is taken. The view holds
+    /// `wake` for callers that wait on new data.
+    pub fn view<RD>(&self, wake: RD) -> Result<View<RD>, FullReaderTable> {
         Ok(View {
             slot: ClaimedSlot::claim(&self.inner)?,
             wake,
@@ -923,7 +899,7 @@ impl Located {
 ///
 /// Views never consume records for each other. Dropping a view frees its
 /// reader slot, so the writer stops waiting on it.
-pub struct View<RD: WakeSink> {
+pub struct View<RD> {
     slot: ClaimedSlot,
     wake: RD,
     /// The position a drain has read up to.
@@ -932,7 +908,7 @@ pub struct View<RD: WakeSink> {
     pending: Option<u64>,
 }
 
-impl<RD: WakeSink> std::fmt::Debug for View<RD> {
+impl<RD> std::fmt::Debug for View<RD> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("View")
             .field("cursor", &self.slot.cursor)
@@ -941,7 +917,7 @@ impl<RD: WakeSink> std::fmt::Debug for View<RD> {
     }
 }
 
-impl<RD: WakeSink> View<RD> {
+impl<RD> View<RD> {
     /// Returns the absolute read position.
     ///
     /// Records a drain has yielded are not counted until the view settles.
@@ -961,13 +937,6 @@ impl<RD: WakeSink> View<RD> {
     /// Use it when one caller waits on several views.
     pub fn wake(&self) -> &RD {
         &self.wake
-    }
-
-    /// Returns whether an unread record is waiting.
-    ///
-    /// Wrap padding does not count, and the view moves past any it finds.
-    pub fn has_record(&mut self) -> bool {
-        matches!(self.skip_gap_and_locate(), Ok(Some(_)))
     }
 
     /// Settles any deferred drain and returns whether an unread record is waiting.
@@ -1031,26 +1000,6 @@ impl<RD: WakeSink> View<RD> {
             }
             self.slot.advance(end);
         }
-    }
-
-    /// Takes the next unread record as a grant that owns this view.
-    ///
-    /// Unlike a [`ReadGrant`], the grant borrows nothing, so it can be held
-    /// by an op that completes later. Returns the view back when it has
-    /// caught up.
-    pub fn try_read_owned(mut self) -> Result<Result<OwnedGrant<RD>, Self>, ReadError> {
-        self.settle();
-        let Some(loc) = self.skip_gap_and_locate()? else {
-            return Ok(Err(self));
-        };
-        let View { slot, wake, .. } = self;
-        Ok(Ok(OwnedGrant {
-            slot,
-            offset: loc.offset + RECORD_HEADER_SIZE,
-            len: loc.payload_len,
-            end: loc.end(),
-            wake,
-        }))
     }
 
     /// Borrows every record published before this call.
@@ -1132,62 +1081,6 @@ impl Drop for ReadGrant<'_> {
     fn drop(&mut self) {
         *self.cursor = self.end;
         self.shared_cursor.store(self.end, Release);
-    }
-}
-
-/// A record taken with [`View::try_read_owned`], holding the view it came
-/// from.
-///
-/// It derefs to the payload bytes not yet [`skip`](Self::skip)ped. The
-/// record stays pinned until the grant is consumed: [`into_view`](Self::into_view)
-/// consumes the record and returns the view, and dropping the grant releases
-/// the view's reader slot.
-pub struct OwnedGrant<RD: WakeSink> {
-    slot: ClaimedSlot,
-    /// Data-region offset of the first unskipped payload byte.
-    offset: usize,
-    /// Payload bytes not yet skipped.
-    len: usize,
-    /// Absolute end of the record.
-    end: u64,
-    wake: RD,
-}
-
-impl<RD: WakeSink> std::fmt::Debug for OwnedGrant<RD> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnedGrant")
-            .field("len", &self.len)
-            .field("end", &self.end)
-            .finish()
-    }
-}
-
-impl<RD: WakeSink> OwnedGrant<RD> {
-    /// Drops the first `n` payload bytes from what the grant derefs to.
-    pub fn skip(&mut self, n: usize) {
-        let n = n.min(self.len);
-        self.offset += n;
-        self.len -= n;
-    }
-
-    /// Consumes the record and returns the view.
-    pub fn into_view(mut self) -> View<RD> {
-        self.slot.advance(self.end);
-        View {
-            slot: self.slot,
-            wake: self.wake,
-            pending: None,
-        }
-    }
-}
-
-impl<RD: WakeSink> std::ops::Deref for OwnedGrant<RD> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        // SAFETY: lookup validated the record, and the grant's slot cursor
-        // still sits at its start, so the writer cannot reuse these bytes
-        // while the grant lives. `offset + len` stays within the record.
-        unsafe { std::slice::from_raw_parts(self.slot.inner.data_ptr(self.offset), self.len) }
     }
 }
 

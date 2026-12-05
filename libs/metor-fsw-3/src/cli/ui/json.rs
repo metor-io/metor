@@ -18,12 +18,6 @@ pub struct Json<W> {
     out: W,
 }
 
-impl<W> core::fmt::Debug for Json<W> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Json").finish()
-    }
-}
-
 impl<W: Write> Json<W> {
     pub fn new(out: W) -> Self {
         Self { out }

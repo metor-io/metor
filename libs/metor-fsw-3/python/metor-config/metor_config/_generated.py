@@ -10,13 +10,10 @@ from ._cal import Calibrated
 from ._fields import ArrayField, Field
 from ._model import OutPort, Pack, Record, System
 
-ABI_VERSION = 15
-"""The host ABI version the built-in systems are compiled against."""
-
 CONFIG_VERSION = 2
 """The config file format version this host reads."""
 
-PACK = Pack(id="fsw", lib="", libs="", abi_version=ABI_VERSION)
+PACK = Pack(id="fsw", lib="", libs="")
 """The built-in systems' pack. It has no library, so no config lists it."""
 
 

@@ -196,35 +196,6 @@ pub fn with_log_port<R>(port: &mut LogPort, now: Timestamp, f: impl FnOnce() -> 
     result
 }
 
-/// Wraps a future so its logs go to `port`.
-///
-/// `port` is the thread's log port during each poll of `inner`. Lines are
-/// stamped with the wall time of that poll.
-pub fn with_logs<F: core::future::Future + Unpin>(port: &mut LogPort, inner: F) -> LogScope<'_, F> {
-    LogScope { port, inner }
-}
-
-/// The future [`with_logs`] returns.
-#[derive(Debug)]
-pub struct LogScope<'a, F> {
-    port: &'a mut LogPort,
-    inner: F,
-}
-
-impl<F: core::future::Future + Unpin> core::future::Future for LogScope<'_, F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<F::Output> {
-        let this = self.get_mut();
-        with_log_port(this.port, Timestamp::now(), || {
-            core::pin::Pin::new(&mut this.inner).poll(cx)
-        })
-    }
-}
-
 struct RestorePort(Option<NonNull<LogPort>>);
 
 impl Drop for RestorePort {

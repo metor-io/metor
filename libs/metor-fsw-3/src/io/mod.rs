@@ -129,10 +129,6 @@ pub enum ResourceEnd {
 }
 
 impl ResourceEnd {
-    pub fn is_host(&self) -> bool {
-        *self == Self::Host
-    }
-
     /// The end's position in a pair indexed by end.
     pub fn index(self) -> usize {
         match self {

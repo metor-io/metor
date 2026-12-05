@@ -14,7 +14,7 @@ use metor_proto::types::Timestamp;
 use super::arena::Arena;
 use super::cap::{Cap, Handle, Interface};
 use super::{
-    Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token, TtyConfig,
+    Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token,
 };
 use crate::coordinator::MakeError;
 use crate::port::{Input, Output, ring_capacity};
@@ -48,8 +48,6 @@ pub struct TestIo {
     io: Io,
     port: TestPort,
     now: Timestamp,
-    sq: Input<Sqe>,
-    submitted: Vec<Sqe>,
     _rings: [RingBuffer; 2],
 }
 
@@ -61,7 +59,7 @@ pub fn cap<K: Interface>() -> (Cap<K>, TestIo) {
 
 /// A [`cap`] whose system may have `ops` ops in flight.
 pub fn cap_with_ops<K: Interface>(ops: u16) -> (Cap<K>, TestIo) {
-    let (sq_ring, cq_ring) = (ring::<Sqe>(2, ops), ring::<Cqe>(1, ops));
+    let (sq_ring, cq_ring) = (ring::<Sqe>(1, ops), ring::<Cqe>(1, ops));
     let arena = Rc::new(Arena::new());
     let io = Io::new(writer(&sq_ring), reader(&cq_ring), arena.clone(), ops);
     let port = TestPort {
@@ -76,11 +74,9 @@ pub fn cap_with_ops<K: Interface>(ops: u16) -> (Cap<K>, TestIo) {
     };
     let cap = Cap::new(Handle::new(io.next_grant(), io.clone()));
     let test = TestIo {
-        sq: reader(&sq_ring),
         io,
         port,
         now: Timestamp(0),
-        submitted: Vec::new(),
         _rings: [sq_ring, cq_ring],
     };
     (cap, test)
@@ -105,18 +101,8 @@ impl TestIo {
     /// test can answer pending requests.
     pub fn turn(&mut self) -> &mut TestPort {
         self.now = Timestamp(self.now.0 + TURN_MICROS);
-        self.submitted = self.sq.drain().flatten().collect();
         self.port.tick(self.now);
         &mut self.port
-    }
-
-    /// Returns the operations submitted during the last turn.
-    pub fn submitted(&self) -> &[Sqe] {
-        &self.submitted
-    }
-
-    pub fn now(&self) -> Timestamp {
-        self.now
     }
 }
 
@@ -321,7 +307,6 @@ pub struct ScriptedUart {
     written: Vec<Vec<u8>>,
     fail_write: Option<Errno>,
     short_write: Option<usize>,
-    config: Option<TtyConfig>,
     connects: usize,
 }
 
@@ -360,10 +345,6 @@ impl ScriptedUart {
         &self.written
     }
 
-    pub fn config(&self) -> Option<TtyConfig> {
-        self.config
-    }
-
     /// How many connects it has answered.
     pub fn connects(&self) -> usize {
         self.connects
@@ -393,11 +374,7 @@ impl ScriptedUart {
                     None => continue,
                 },
                 Op::Write { .. } => self.tx(req.buf()),
-                Op::TtyConfigure(cfg) => {
-                    self.config = Some(cfg);
-                    Ok(0)
-                }
-                Op::TtyFlush(_) | Op::Close => Ok(0),
+                Op::TtyConfigure(_) | Op::TtyFlush(_) | Op::Close => Ok(0),
                 _ => Err(IoError::Unsupported),
             };
             req.done(result);

@@ -9,14 +9,14 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use maitake_sync::wait_queue::WaitOwned;
-use metor_fsw_3_ring::{NoWake, Notifier, ReadError, View, WakeSink};
+use metor_fsw_3_ring::{NoWake, Notifier, ReadError, View};
 
 use super::{DynInputs, Input};
 use crate::record::Payload;
 
 /// The wake sink of an [`Input`]'s views. Only a [`Notifier`] input carries
 /// waiter slots.
-pub trait InputWake: WakeSink + Clone + 'static {
+pub trait InputWake: Clone + 'static {
     /// What the input keeps to wait on its views.
     type Waiters;
 

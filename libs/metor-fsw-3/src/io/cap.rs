@@ -101,11 +101,6 @@ impl<K> Handle<K> {
         self.raw
     }
 
-    /// How many ops this handle's system may have in flight at once.
-    pub fn budget(&self) -> usize {
-        self.io.ops()
-    }
-
     fn submit<O: IoOp>(&self, op: Op, lent: O::Lent) -> Pending<O> {
         self.io.submit(self.raw, op, lent)
     }
@@ -114,12 +109,6 @@ impl<K> Handle<K> {
     /// with `Stale`.
     pub fn close(&self) -> Pending<CloseOp> {
         self.submit(Op::Close, ())
-    }
-
-    /// Lands `Ok` once `after`, rounded up to a microsecond, has passed on
-    /// the cycle's clock, or `Canceled`. A wall clock's steps move it.
-    pub fn timeout(&self, after: core::time::Duration) -> Pending<TimeoutOp> {
-        self.submit(Op::Timeout(after), ())
     }
 }
 
@@ -220,25 +209,15 @@ impl<K: Interface> Cap<K> {
         Self(handle)
     }
 
-    pub fn raw(&self) -> RawHandle {
-        self.0.raw
-    }
-
     /// How many ops this capability's system may have in flight at once.
     pub fn budget(&self) -> usize {
-        self.0.budget()
+        self.0.io.ops()
     }
 
-    /// Ends this capability until its system's next make. Later ops on it
-    /// fail with `Stale`; handles it opened stay open.
-    pub fn close(&self) -> Pending<CloseOp> {
-        self.0.close()
-    }
-
-    /// Lands `Ok` once `after` has passed on the cycle's clock, as
-    /// [`Handle::timeout`] does.
+    /// Lands `Ok` once `after`, rounded up to a microsecond, has passed on
+    /// the cycle's clock, or `Canceled`. A wall clock's steps move it.
     pub fn timeout(&self, after: core::time::Duration) -> Pending<TimeoutOp> {
-        self.0.timeout(after)
+        self.0.submit(Op::Timeout(after), ())
     }
 }
 

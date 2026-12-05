@@ -18,13 +18,11 @@ use crate::io::{CURRENT_POSITION, Errno, IoError, Op};
 /// Set in the `user_data` of a cancel, whose completion is dropped.
 const CANCEL: u64 = 1 << 40;
 
-/// What the kernel reads or writes for an op after `push` returns: a
-/// `SendTo`'s message, an accept's peer, or a dial's address.
+/// What the kernel reads or writes for an op after `push` returns: an
+/// accept's peer or a dial's address.
 struct Msg {
     addr: libc::sockaddr_storage,
     addr_len: libc::socklen_t,
-    iov: libc::iovec,
-    hdr: libc::msghdr,
 }
 
 /// An op whose success is a new descriptor.
@@ -102,21 +100,6 @@ impl UringOs {
             (Op::Send, ..) => opcode::Send::new(fd, ptr, len)
                 .flags(sys::SEND_FLAGS)
                 .build(),
-            (Op::SendTo(addr), ..) => {
-                let (ss, sl) = sys::sockaddr(addr);
-                msg.addr = ss;
-                msg.iov = libc::iovec {
-                    iov_base: ptr.cast(),
-                    iov_len: len as usize,
-                };
-                msg.hdr.msg_name = (&raw mut msg.addr).cast();
-                msg.hdr.msg_namelen = sl;
-                msg.hdr.msg_iov = &raw mut msg.iov;
-                msg.hdr.msg_iovlen = 1;
-                opcode::SendMsg::new(fd, &raw const msg.hdr)
-                    .flags(sys::SEND_FLAGS as u32)
-                    .build()
-            }
             (Op::Accept, Class::Listener, _) => {
                 let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
                 // SAFETY: an all-zero `sockaddr_storage` is valid.

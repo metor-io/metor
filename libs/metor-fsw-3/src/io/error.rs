@@ -80,12 +80,6 @@ impl TryFrom<u32> for FrameworkError {
     }
 }
 
-impl From<Result<(), IoError>> for IoStatus {
-    fn from(r: Result<(), IoError>) -> Self {
-        r.map_or_else(Self::err, |()| Self::OK)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IoError {
     #[error("{0}")]
@@ -195,14 +189,6 @@ impl Errno {
             .iter()
             .find(|(e, _)| *e == self)
             .map(|(_, n)| *n)
-    }
-
-    /// Parses a name such as `"EIO"`.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::NAMED
-            .iter()
-            .find(|(_, n)| *n == name)
-            .map(|(e, _)| *e)
     }
 }
 

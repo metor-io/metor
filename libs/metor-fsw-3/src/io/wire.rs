@@ -97,11 +97,6 @@ impl<Tag> Generational<Tag> {
     pub fn get(self) -> u32 {
         self.0.get()
     }
-
-    /// The same index and generation, naming another table.
-    pub fn retag<Other>(self) -> Generational<Other> {
-        Generational::from_raw(self.get())
-    }
 }
 
 impl<Tag> Clone for Generational<Tag> {
@@ -139,23 +134,22 @@ impl<Tag> core::fmt::Debug for Generational<Tag> {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TryFromBytes, KnownLayout, Immutable)]
 pub enum OpKind {
-    Read,
-    Write,
-    Recv,
-    Send,
-    SendTo,
-    Open,
-    Close,
-    Fsync,
-    Accept,
-    TtyConfigure,
-    TtyFlush,
-    GpioGet,
-    GpioSet,
-    Cancel,
-    Timeout,
-    Connect,
-    Listen,
+    Read = 0,
+    Write = 1,
+    Recv = 2,
+    Send = 3,
+    Open = 5,
+    Close = 6,
+    Fsync = 7,
+    Accept = 8,
+    TtyConfigure = 9,
+    TtyFlush = 10,
+    GpioGet = 11,
+    GpioSet = 12,
+    Cancel = 13,
+    Timeout = 14,
+    Connect = 15,
+    Listen = 16,
 }
 
 /// `TryFrom<u8>` for a one-byte code, failing with `Unsupported`.
@@ -468,7 +462,6 @@ pub enum Op {
     },
     Recv,
     Send,
-    SendTo(SocketAddr),
     /// Opens the path in the op's buffer, under a directory.
     Open(OpenFlags),
     Close,
@@ -498,7 +491,6 @@ impl Op {
             Self::Write { .. } => OpKind::Write,
             Self::Recv => OpKind::Recv,
             Self::Send => OpKind::Send,
-            Self::SendTo(_) => OpKind::SendTo,
             Self::Open(_) => OpKind::Open,
             Self::Close => OpKind::Close,
             Self::Fsync => OpKind::Fsync,
@@ -538,15 +530,12 @@ impl Op {
 
     /// Whether the op reads its buffer's filled bytes.
     pub fn drains(&self) -> bool {
-        matches!(
-            self,
-            Self::Write { .. } | Self::Send | Self::SendTo(_) | Self::Open(_)
-        )
+        matches!(self, Self::Write { .. } | Self::Send | Self::Open(_))
     }
 
     /// Whether the op sends bytes out of its descriptor.
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Write { .. } | Self::Send | Self::SendTo(_))
+        matches!(self, Self::Write { .. } | Self::Send)
     }
 
     /// Whether a success completes with a new handle.
@@ -600,7 +589,6 @@ impl Sqe {
             Op::Read { offset } | Op::Write { offset } => {
                 sqe.offset = U64::new(offset.unwrap_or(CURRENT_POSITION));
             }
-            Op::SendTo(addr) => sqe.set_arg(&RawAddr::from(addr)),
             Op::Open(flags) => sqe.set_arg(&flags),
             Op::TtyConfigure(cfg) => sqe.set_arg(&cfg),
             Op::TtyFlush(queue) => sqe.aux = queue as u8,
@@ -622,7 +610,6 @@ impl Sqe {
             OpKind::Write => Op::Write { offset },
             OpKind::Recv => Op::Recv,
             OpKind::Send => Op::Send,
-            OpKind::SendTo => Op::SendTo(self.arg::<RawAddr>().try_into()?),
             OpKind::Open => Op::Open(self.arg()),
             OpKind::Close => Op::Close,
             OpKind::Fsync => Op::Fsync,

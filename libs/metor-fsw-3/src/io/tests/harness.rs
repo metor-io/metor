@@ -153,7 +153,7 @@ fn cap_with_ops_holds_its_budget_in_flight() {
     let (last, _) = reads.pop().unwrap().poll().unwrap();
     assert_eq!(last, Err(IoError::QueueFull));
     io.turn();
-    assert_eq!(io.submitted().len(), 40);
+    assert_eq!(io.in_flight(), 40);
 }
 
 #[test]

@@ -252,7 +252,7 @@ pub use metor_fsw_3_ring::{ReadError, WriteError};
 pub use pack::def::{PackDef, PackSystemDef};
 pub use pack::{ABI_VERSION, Status};
 pub use port::{
-    DynInputs, DynOutputs, Input, InputWake, Latest, Output, RecvError, Sample, SendError,
+    DynInputs, DynOutputs, Input, InputWake, Output, RecvError, Sample, SendError,
     ring_capacity,
 };
 pub use record::{

@@ -1040,7 +1040,7 @@ mod tests {
         config.systems[1].inputs[0].from = vec![PortRef::new("imu", "imu")];
         let coordinator = build(config).expect("valid config");
         // imu + nav outputs and logs, plus one status ring each.
-        assert_eq!(coordinator.ring_count(), 6);
+        assert_eq!(coordinator.rings.len(), 6);
     }
 
     #[test]

@@ -66,10 +66,6 @@ pub(super) fn run(op: &OsOp) -> Result<Out, IoError> {
             Op::Read { .. } | Op::Recv => libc::read(fd, ptr, len),
             Op::Send if socket => libc::send(fd, ptr, len, SEND_FLAGS),
             Op::Write { .. } | Op::Send => libc::write(fd, ptr, len),
-            Op::SendTo(addr) => {
-                let (ss, sl) = sockaddr(addr);
-                libc::sendto(fd, ptr, len, SEND_FLAGS, (&raw const ss).cast(), sl)
-            }
             Op::Fsync => libc::fsync(fd) as isize,
             Op::Accept if op.class == Class::Listener => return accept(fd),
             Op::Connect => return open_path(op),

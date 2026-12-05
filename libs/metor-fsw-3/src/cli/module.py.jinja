@@ -15,7 +15,6 @@ PACK = Pack(
     id={{ pack_id | python_string }},
     lib={{ lib | python_string }},
     libs=str(Path(__file__).resolve().parent / "_libs"),
-    abi_version={{ abi_version }},
 {% if wasm %}    wasm=True,
 {% endif %})
 {% for record in records %}{% include "record" %}{% endfor %}

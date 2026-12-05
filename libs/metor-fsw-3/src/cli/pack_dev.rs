@@ -17,7 +17,6 @@ use super::ui::caps::Depth;
 use super::ui::event::{Event, Phase, PhaseState, Verb};
 use crate::dl::store::{copy_atomic, write_atomic};
 use crate::dl::{DlPack, Pack, PackError, PackKind, PackRef, cdylib_name, triple};
-use crate::pack::ABI_VERSION;
 use crate::pack::def::PackDef;
 
 /// Serializes `pack_dev` calls, which would race on the same `.metor` output
@@ -185,7 +184,7 @@ fn build(
             watch,
         )?);
     }
-    let text = render(&reference, ABI_VERSION, pack.descriptor())?;
+    let text = render(&reference, pack.descriptor())?;
     let init = module.join("__init__.py");
     write_atomic(&init, text.as_bytes()).map_err(PackDevError::write(&init))?;
     let typed = module.join("py.typed");

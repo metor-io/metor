@@ -3,27 +3,27 @@
 //! It builds a pack's editable Python module, resolves a deployment, and runs
 //! targets.
 
-pub mod build;
+mod build;
 pub mod cargo;
-pub mod check;
-pub mod children;
-pub mod completions;
-pub mod console;
-pub mod diagnostic;
-pub mod doctor;
-pub mod graph;
+mod check;
+mod children;
+mod completions;
+mod console;
+pub(crate) mod diagnostic;
+mod doctor;
+mod graph;
 pub mod module;
-pub mod new;
+mod new;
 pub mod pack_dev;
 mod port_class;
 mod port_stub;
 mod port_tree;
-pub mod relay;
+mod relay;
 pub mod run;
-pub mod show;
+mod show;
 pub mod ui;
-pub mod units;
-pub mod watch;
+mod units;
+mod watch;
 
 use anstyle::Style;
 use std::path::PathBuf;

@@ -240,33 +240,6 @@ impl SystemTable {
         self.register_entry(ty, TableEntry::sequence::<S, M, C>(ctor))
     }
 
-    /// Registers an `AsyncSystem` under the name `ty`.
-    ///
-    /// The system is constructed on the thread it runs on.
-    pub fn register_async_system<A: AsyncSystem + 'static>(
-        &mut self,
-        ty: &str,
-        make: impl Fn(Params<'_>) -> Result<(A, A::State), MakeError> + Send + Sync + 'static,
-    ) -> Result<(), BuildError> {
-        let make = move |cx: LaunchCx<'_>| {
-            let (system, state) = make(cx.params)?;
-            let bind = BindCx {
-                instance: cx.instance,
-                io: None,
-            };
-            Ok(Launched::<A> {
-                system,
-                state,
-                inputs: A::Inputs::bind(cx.inputs, &bind)?,
-                outputs: A::Outputs::bind(cx.outputs, &bind)?,
-            })
-        };
-        self.register_entry(
-            ty,
-            TableEntry::async_system::<A, _>(make, Cow::Borrowed(""), None),
-        )
-    }
-
     /// Registers an async `#[system]` fn under the name `ty`.
     ///
     /// `ctor` builds its state.
@@ -578,7 +551,7 @@ mod tests {
 
     /// Looks up the record `name` in the table and returns it on a port named `out`.
     fn record(table: &SystemTable, name: &str) -> Option<PortDef> {
-        table.records().port_def("out", name).ok()
+        table.records().get(name).map(out)
     }
 
     fn out(port: &PortDef) -> PortDef {
@@ -940,20 +913,9 @@ mod tests {
     }
 
     /// An async system with no ports. It returns once it is told to stop.
-    struct Idle;
-
-    impl AsyncSystem for Idle {
-        type State = ();
-        type Inputs = ();
-        type Outputs = ();
-
-        fn def(cx: &DefCx<'_>) -> Result<SystemDef, DefError> {
-            SystemDef::new::<(), (), metor_fsw_3_ring::Notifier>("idle", cx)
-        }
-
-        async fn run(&self, _state: &mut (), _in: &mut (), _out: &mut (), stop: Stop) {
-            stop.wait().await;
-        }
+    #[crate::system]
+    async fn idle(stop: Stop) {
+        stop.wait().await;
     }
 
     #[cfg(all(feature = "threads", not(target_family = "wasm")))]
@@ -961,20 +923,27 @@ mod tests {
     fn test_async_registration_and_launch() {
         let mut table = SystemTable::new();
         table
-            .register_async_system("idle", |_| Ok((Idle, ())))
+            .register_async("idle", idle(), || ())
             .expect("valid records");
         let entry = table.get("idle").expect("registered");
         assert_eq!(entry.def.name, "idle");
-        assert!(entry.def.inputs.is_empty() && entry.def.outputs.is_empty());
+        assert!(entry.def.inputs.is_empty());
+        assert_eq!(entry.def.outputs.len(), 1);
+        assert_eq!(entry.def.outputs[0].name, "log");
         let mut threads = Threads::default();
         let def = entry.def.clone();
+        let log_ring = metor_fsw_3_ring::RingBuffer::create_in_memory(metor_fsw_3_ring::Config {
+            capacity: 4096,
+            max_readers: 1,
+        })
+        .expect("a small ring");
         let step = (entry.make)(MakeCx {
             id: "idle",
             adapter: None,
             def: &def,
             params: Params(&serde_json::Value::Null),
             inputs: Vec::new(),
-            outputs: Vec::new(),
+            outputs: vec![&log_ring],
             threads: &mut threads,
             io: &mut IoState::default(),
             seed: 0,

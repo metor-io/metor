@@ -110,7 +110,7 @@ struct Probe<T>(Rc<RefCell<Option<T>>>);
 #[crate::system]
 fn probe<T: Frame + Clone>(#[state] s: &mut Probe<T>, input: &mut Input<T>) {
     if let Ok(Some(frame)) = input.latest() {
-        *s.0.borrow_mut() = Some(frame.clone());
+        *s.0.borrow_mut() = Some(core::borrow::Borrow::<T>::borrow(&frame).clone());
     }
 }
 
@@ -994,7 +994,7 @@ type Found = Rc<RefCell<Vec<bool>>>;
 /// Records whether the host knows the `imu` and `nav` records.
 #[crate::system]
 fn lookup(#[state] found: &mut Found, records: &crate::Records) {
-    let known = |name| records.port_def("x", name).is_ok();
+    let known = |name| records.get(name).is_some();
     found
         .borrow_mut()
         .extend([known(Imu::NAME), known(Nav::NAME)]);
@@ -1003,7 +1003,7 @@ fn lookup(#[state] found: &mut Found, records: &crate::Records) {
 /// Writes one `nav` whose estimate says whether the host knows `imu`.
 #[crate::system]
 async fn async_lookup(records: &crate::Records, nav: &mut Output<Nav>, stop: Stop) {
-    let known = records.port_def("x", Imu::NAME).is_ok();
+    let known = records.get(Imu::NAME).is_some();
     let _ = nav.write(&Nav {
         timestamp: Timestamp(1),
         estimate: f64::from(u8::from(known)),

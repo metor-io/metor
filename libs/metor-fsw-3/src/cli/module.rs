@@ -23,7 +23,6 @@ use crate::dl::{PackKind, PackRef};
 use crate::fn_system::LOG_PORT;
 use crate::frame_fields::FieldTable;
 use crate::io::{Cqe, IO_CQ, IO_SQ, ResourceStatus, Sqe};
-use crate::pack::ABI_VERSION;
 use crate::pack::def::{PackDef, PackSystemDef};
 use crate::port::Output;
 use crate::record::{Record, RecordSchema};
@@ -74,7 +73,6 @@ fn named_records() -> [RecordClass; 3] {
 struct Module {
     pack_id: String,
     lib: String,
-    abi_version: u32,
     /// Whether the pack also ships as a wasm module.
     wasm: bool,
     /// One class per record the pack uses, sorted by class name.
@@ -155,7 +153,6 @@ fn leaf_signatures(def: &PortDef) -> Vec<(String, String)> {
 #[derive(Serialize)]
 struct BuiltinModule {
     pack_id: &'static str,
-    abi_version: u32,
     config_version: u32,
     /// One class per record the framework or a built-in system uses, sorted
     /// by class name.
@@ -312,7 +309,6 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
         .collect();
     BuiltinModule {
         pack_id: BUILTIN_PACK,
-        abi_version: ABI_VERSION,
         config_version: crate::deploy::CONFIG_VERSION,
         records,
         channel_ports: channel_ports().into_iter().map(Port::of).collect(),
@@ -323,11 +319,11 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
 }
 
 /// Renders `<module>/__init__.py` for `def`.
-pub fn render(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<String, PackDevError> {
-    render_template("module", TEMPLATE, view(pack, abi_version, def)?)
+pub fn render(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
+    render_template("module", TEMPLATE, view(pack, def)?)
 }
 
-fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackDevError> {
+fn view(pack: &PackRef, def: &PackDef) -> Result<Module, PackDevError> {
     let schemas: Vec<Value> = def
         .systems
         .iter()
@@ -355,7 +351,6 @@ fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackD
         takes_groups: systems.iter().any(|entry| !entry.groups.is_empty()),
         pack_id: pack.id.clone(),
         lib: pack.lib.clone(),
-        abi_version,
         wasm: matches!(pack.kind, PackKind::Wasm(_)),
         records: records(def),
         dataclasses: defs
@@ -834,7 +829,7 @@ mod tests {
 
     fn rendered(systems: Vec<PackSystemDef>) -> Result<String, PackDevError> {
         let reference = PackRef::dylib("test".into(), "test_pack".into(), "unused".into());
-        render(&reference, 1, &PackDef { systems })
+        render(&reference, &PackDef { systems })
     }
 
     #[test]
@@ -1047,7 +1042,7 @@ mod tests {
         crate::builtins::register_builtins(&mut table).expect("the builtins register");
         let text = render_builtins(&table).expect("renders");
         assert!(
-            text.contains(&format!("ABI_VERSION = {ABI_VERSION}\n")),
+            text.contains(&format!("CONFIG_VERSION = {}\n", crate::deploy::CONFIG_VERSION)),
             "{text}"
         );
         assert!(
@@ -1082,12 +1077,12 @@ mod tests {
         let def = PackDef {
             systems: Vec::new(),
         };
-        let dylib = render(&reference, 1, &def).expect("renders");
+        let dylib = render(&reference, &def).expect("renders");
         assert!(!dylib.contains("wasm"), "{dylib}");
         reference.kind = PackKind::Wasm(Default::default());
-        let wasm = render(&reference, 1, &def).expect("renders");
+        let wasm = render(&reference, &def).expect("renders");
         assert!(
-            wasm.contains("    abi_version=1,\n    wasm=True,\n)"),
+            wasm.contains("    wasm=True,\n)"),
             "{wasm}"
         );
     }

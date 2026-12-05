@@ -22,8 +22,7 @@ pub trait IoOp: sealed::Sealed {
     fn finish(io: &Io, status: IoStatus, value: u32, lent: Self::Lent) -> Self::Output;
 }
 
-/// What an op holds while it runs: a `Buf`, nothing, or, for a raw op,
-/// either.
+/// What an op holds while it runs: a `Buf` or nothing.
 pub trait Lent: sealed::Sealed + Unpin {
     /// The buffer the op names, if any.
     fn buf(&self) -> Option<&Buf>;
@@ -42,14 +41,6 @@ impl sealed::Sealed for () {}
 impl Lent for () {
     fn buf(&self) -> Option<&Buf> {
         None
-    }
-}
-
-impl sealed::Sealed for Option<Buf> {}
-
-impl Lent for Option<Buf> {
-    fn buf(&self) -> Option<&Buf> {
-        self.as_ref()
     }
 }
 
@@ -97,9 +88,6 @@ pub struct GpioOp;
 /// Completes once its deadline has passed.
 #[derive(Debug)]
 pub struct TimeoutOp;
-/// Any op, with its raw result.
-#[derive(Debug)]
-pub struct RawOp;
 
 /// Returns `buf` with the completed length. When `fill` is true, marks the
 /// first `value` bytes of `buf` as filled.
@@ -206,16 +194,5 @@ impl IoOp for GpioOp {
 
     fn finish(_io: &Io, status: IoStatus, value: u32, (): ()) -> Self::Output {
         status.result().map(|()| value)
-    }
-}
-
-impl sealed::Sealed for RawOp {}
-
-impl IoOp for RawOp {
-    type Lent = Option<Buf>;
-    type Output = (Result<u32, IoError>, Option<Buf>);
-
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Option<Buf>) -> Self::Output {
-        (status.result().map(|()| value), buf)
     }
 }

@@ -41,7 +41,11 @@ fn rig_with(ops: u16, sq_depth: usize, cq_depth: usize) -> Rig {
     };
     let dispatch = Dispatch::new(vec![member], vec![line], vec![wire]).unwrap();
     let sq_ring = ring::<Sqe>(sq_depth, 1);
-    let sq = Output::with_max_len(sq_ring.writer(NoWake).unwrap(), Sqe::MAX_LEN);
+    let sq = Output::with_dropped_counter(
+        sq_ring.writer(NoWake).unwrap(),
+        Sqe::MAX_LEN,
+        std::sync::Arc::default(),
+    );
     let (cq_ring, cq_out, cq) = pair::<Cqe>(cq_depth);
     let held = dispatch.held_for(&[0]);
     io.host = Some(Host {

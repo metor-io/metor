@@ -222,20 +222,17 @@ mod tests {
     use super::*;
 
     /// A record encoded as JSON, so its metadata names a codec.
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Telecommand {
-        arm: bool,
-    }
+    struct Telecommand;
 
     impl Payload for Telecommand {
         type Read<'a> = Self;
 
-        fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::EncodeError> {
-            crate::record::json::encode(self, buf)
+        fn encode<'a>(&'a self, _buf: &'a mut [u8]) -> Result<&'a [u8], crate::EncodeError> {
+            Ok(&[])
         }
 
-        fn decode(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
-            crate::record::json::decode(bytes)
+        fn decode(_bytes: &[u8]) -> Result<Self, crate::DecodeError> {
+            Ok(Self)
         }
     }
 

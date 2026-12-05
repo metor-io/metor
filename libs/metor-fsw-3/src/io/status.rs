@@ -55,7 +55,7 @@ impl Counters {
         };
         match kind {
             OpKind::Read | OpKind::Recv => self.bytes_in += byte_count,
-            OpKind::Write | OpKind::Send | OpKind::SendTo => self.bytes_out += byte_count,
+            OpKind::Write | OpKind::Send => self.bytes_out += byte_count,
             _ => {}
         }
     }

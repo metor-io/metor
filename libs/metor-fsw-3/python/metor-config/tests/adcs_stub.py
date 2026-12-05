@@ -11,7 +11,7 @@ from typing import Sequence  # noqa: E402
 
 from metor_config import Item, OutPort, Pack, Record, Sources, System  # noqa: E402
 
-PACK = Pack(id="adcs", lib="adcs_systems", libs="/abs/.metor/adcs_pack/_libs", abi_version=1)
+PACK = Pack(id="adcs", lib="adcs_systems", libs="/abs/.metor/adcs_pack/_libs")
 
 
 class Imu(Record):

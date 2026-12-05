@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::arena::{Arena, Buf};
 use super::op_slot::{Event, OpSlot, Write};
-use super::ops::{BufOp, IoOp, Lent, RawOp};
+use super::ops::{BufOp, IoOp, Lent};
 use super::{Cqe, IoError, IoStatus, Op, RawHandle, Span, Sqe, Token};
 use crate::port::{Input, Output};
 
@@ -75,11 +75,6 @@ impl Io {
             state,
             io: self.clone(),
         }
-    }
-
-    /// Submits any op on any handle. Most systems use a `Handle` instead.
-    pub fn submit_raw(&self, handle: RawHandle, op: Op, buf: Option<Buf>) -> Pending<RawOp> {
-        self.submit(handle, op, buf)
     }
 
     /// Writes `op` to the SQ under a free slot's token.
@@ -237,11 +232,6 @@ impl<O: IoOp> Pending<O> {
             return None;
         };
         Some(O::finish(&self.io, status, value, lent))
-    }
-
-    /// Takes the result if the operation has completed, otherwise returns `self`.
-    pub fn try_take(mut self) -> Result<O::Output, Self> {
-        self.poll().ok_or(self)
     }
 
     /// Cancels the operation. Its completion still arrives (typically

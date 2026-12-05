@@ -65,16 +65,6 @@ impl Alarms {
         self.track(*spec, edge);
     }
 
-    /// Disarms `cell`, publishing a clear and removing it from drop tracking
-    /// if it was active.
-    pub fn disarm(&mut self, cell: &mut AlarmCell, spec: &AlarmSpec) {
-        let Some(edge) = cell.disarm() else {
-            return;
-        };
-        self.ports.publish_alarm(spec, edge, |_| Ok(()));
-        self.track(*spec, edge);
-    }
-
     /// Adds a new raise to `active`, or removes a cleared one. A raise past
     /// `MAX_TRACKED` is not tracked.
     fn track(&mut self, spec: AlarmSpec, edge: Edge) {

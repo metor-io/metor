@@ -518,7 +518,7 @@ mod region {
             "{:?}",
             String::from_utf8_lossy(made.error())
         );
-        assert!(made.table.len > 0 && made.table.owner.is_some());
+        assert!(made.table.len > 0 && made.table.owner.into_owner().is_some());
         let region = bytes(&made.table);
         assert!(region.windows(3).any(|w| w == b"cmd"), "the ctor's buffer");
     }

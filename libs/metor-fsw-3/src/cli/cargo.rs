@@ -248,8 +248,6 @@ fn cargo(
 /// A pack's names and build settings, read from its `pyproject.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackConfig {
-    /// The distribution name, from `[project] name`.
-    pub dist: String,
     /// The pack id. Every system type in the pack starts with it.
     pub id: String,
     /// The cargo package to build.
@@ -277,7 +275,6 @@ impl PackConfig {
         Ok(PackConfig {
             id: pack.id.unwrap_or_else(|| module.clone()),
             wasm: pack.wasm,
-            dist: project.name,
             krate,
             lib,
             module,
@@ -468,7 +465,6 @@ mod tests {
         assert_eq!(
             PackConfig::read(dir.path()).expect("reads"),
             PackConfig {
-                dist: "adcs-pack".into(),
                 id: "adcs_pack".into(),
                 krate: "adcs-systems".into(),
                 lib: "adcs_systems".into(),
@@ -489,7 +485,6 @@ mod tests {
         assert_eq!(
             PackConfig::read(dir.path()).expect("reads"),
             PackConfig {
-                dist: "adcs-pack".into(),
                 id: "adcs".into(),
                 krate: "adcs".into(),
                 lib: "adcs_dylib".into(),

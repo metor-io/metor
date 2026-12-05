@@ -96,10 +96,6 @@ impl RawOwnerOpt {
         }
     }
 
-    pub const fn is_some(&self) -> bool {
-        self.retain.is_some() && self.release.is_some()
-    }
-
     pub const fn into_owner(self) -> Option<RawOwner> {
         match (self.retain, self.release) {
             (Some(retain), Some(release)) => Some(RawOwner {

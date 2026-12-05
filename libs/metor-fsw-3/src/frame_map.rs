@@ -375,11 +375,6 @@ impl<'a, T> FrameRef<'a, T> {
             _kv: PhantomData,
         }
     }
-
-    /// The whole record, fixed region first.
-    pub fn table(&self) -> &'a [u8] {
-        self.table
-    }
 }
 
 impl<T> Deref for FrameRef<'_, T> {

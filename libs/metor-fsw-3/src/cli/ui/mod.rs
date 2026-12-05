@@ -1,13 +1,13 @@
 //! The CLI's output: what the terminal can show, the theme, and the
 //! renderers commands report events through.
 
-pub mod caps;
-pub mod event;
-pub mod glyph;
-pub mod human;
-pub mod json;
-pub mod table;
-pub mod theme;
+pub(super) mod caps;
+pub(super) mod event;
+pub(super) mod glyph;
+pub(super) mod human;
+mod json;
+pub(super) mod table;
+pub(super) mod theme;
 
 use std::sync::{Arc, Mutex};
 

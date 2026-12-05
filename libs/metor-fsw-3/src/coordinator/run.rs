@@ -55,13 +55,6 @@ impl core::fmt::Debug for Coordinator {
 }
 
 impl Coordinator {
-    /// Returns the number of rings allocated.
-    ///
-    /// There is one ring per output port, plus one status ring per system.
-    pub fn ring_count(&self) -> usize {
-        self.rings.len()
-    }
-
     /// Returns each system's id and why it ended, or `None` while it runs, in
     /// step order.
     pub fn systems(&self) -> impl Iterator<Item = (&str, Option<&EndReason>)> {

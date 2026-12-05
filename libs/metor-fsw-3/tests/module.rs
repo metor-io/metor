@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use metor_fsw_3::ABI_VERSION;
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::module::{render, render_builtins};
 use metor_fsw_3::coordinator::SystemTable;
@@ -125,7 +124,7 @@ fn execute(schema: Value, text: &str, script: &str) {
 /// Renders `descriptor` to `generated.py` and runs `script` beside it.
 fn run(descriptor: &PackDef, text: &str, script: &str) {
     let reference = PackRef::dylib(text.into(), text.into(), "unused".into());
-    let module = render(&reference, ABI_VERSION, descriptor).expect("renders");
+    let module = render(&reference, descriptor).expect("renders");
     let dir = tempfile::tempdir().expect("temporary directory");
     std::fs::write(dir.path().join("generated.py"), module).expect("module");
     std::fs::write(dir.path().join("expected.json"), json!(text).to_string()).expect("expected");
@@ -379,7 +378,7 @@ fn sensors_stub() -> String {
     descriptor.systems[0].ty = "plant".into();
     descriptor.systems[0].def.inputs = vec![Input::<Body>::def(&DefCx::empty(), "body")];
     let reference = PackRef::dylib("sensors".into(), "sensors".into(), "unused".into());
-    render(&reference, ABI_VERSION, &descriptor).expect("renders")
+    render(&reference, &descriptor).expect("renders")
 }
 
 /// Pyright reports an error on each `# expect-error` line of
