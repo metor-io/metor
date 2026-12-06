@@ -350,7 +350,8 @@ pub enum GraphEvent {
 /// A graph laid out left to right, with drag to pan, wheel or pinch to zoom around the cursor,
 /// and arrow keys to move the selection along edges.
 ///
-/// It fits the whole graph into view the first time it is drawn, and again on [`fit`].
+/// It fits the whole graph into view the first time it is drawn, whenever its view changes
+/// size until the user pans or zooms, and again on [`fit`].
 ///
 /// [`fit`]: GraphView::fit
 pub struct GraphView {
@@ -361,6 +362,8 @@ pub struct GraphView {
     /// The view's bounds from the last paint, in window coordinates.
     bounds: Option<Bounds<Pixels>>,
     needs_fit: bool,
+    /// The user has panned or zoomed since the last fit, so resizing keeps their view.
+    moved: bool,
     selected: Option<u64>,
     hovered: Option<u64>,
     highlighted: Option<u64>,
@@ -387,6 +390,7 @@ impl GraphView {
             viewport: Viewport::with_zoom_range(MIN_ZOOM, MAX_ZOOM),
             bounds: None,
             needs_fit: true,
+            moved: false,
             selected: None,
             hovered: None,
             highlighted: None,
@@ -455,6 +459,7 @@ impl GraphView {
     /// Zooms and scrolls so the whole graph shows.
     pub fn fit(&mut self, cx: &mut Context<Self>) {
         self.needs_fit = true;
+        self.moved = false;
         cx.notify();
     }
 
@@ -476,7 +481,9 @@ impl GraphView {
     /// What is under `position`, in window coordinates.
     fn hit_at(&self, position: Point<Pixels>) -> Option<Hit> {
         let local = position - self.bounds?.origin;
-        let canvas = self.viewport.to_canvas(point(local.x.into(), local.y.into()));
+        let canvas = self
+            .viewport
+            .to_canvas(point(local.x.into(), local.y.into()));
         self.drawing.hit(&self.model, (canvas.x, canvas.y))
     }
 
@@ -530,6 +537,7 @@ impl GraphView {
             let delta = event.position - last;
             self.viewport.scroll.x += f32::from(delta.x);
             self.viewport.scroll.y += f32::from(delta.y);
+            self.moved |= delta != Point::default();
             self.pan = Some(event.position);
             cx.notify();
             return;
@@ -549,6 +557,7 @@ impl GraphView {
             return;
         };
         let anchor = position - bounds.origin;
+        self.moved = true;
         self.viewport.zoom_around(
             self.viewport.zoom * factor,
             point(anchor.x.into(), anchor.y.into()),
@@ -724,9 +733,9 @@ impl GraphView {
     /// The border color of an item, by focus and then by `state`.
     fn border(&self, id: u64, state: Option<StateTone>, theme: &Theme) -> Hsla {
         if self.highlighted == Some(id) {
-            theme.line_color
+            theme.focus_ring()
         } else if self.selected == Some(id) {
-            theme.text_secondary
+            theme.text_tertiary
         } else if let Some(tone) = state {
             theme.state_color(tone)
         } else {
@@ -1031,7 +1040,12 @@ impl Render for GraphView {
                 .into_iter()
                 .filter_map(|(node, rect)| self.render_node(node, rect, &theme))
                 .collect();
-            (self.strokes(&theme), self.group_fills(&theme), groups, nodes)
+            (
+                self.strokes(&theme),
+                self.group_fills(&theme),
+                groups,
+                nodes,
+            )
         };
         let view = cx.entity().downgrade();
         div()
@@ -1060,6 +1074,11 @@ impl Render for GraphView {
                                     size(bounds.size.width.into(), bounds.size.height.into());
                                 let resized = view.bounds.map(|b| b.size) != Some(bounds.size);
                                 view.bounds = Some(bounds);
+                                // A window resize or a panel opening beside the graph fits it
+                                // again, unless the user has moved the view since.
+                                if resized && !view.moved {
+                                    view.needs_fit = true;
+                                }
                                 if view.needs_fit && size.width > 0.0 {
                                     view.apply_fit(size);
                                     return true;
@@ -1194,10 +1213,7 @@ mod tests {
             Some(Hit::Header(2))
         );
         // Empty room inside the box is background, so a drag there pans.
-        assert_eq!(
-            d.hit(&model, (job.x + 2.0, job.y + job.height - 2.0)),
-            None
-        );
+        assert_eq!(d.hit(&model, (job.x + 2.0, job.y + job.height - 2.0)), None);
         assert_eq!(
             d.hit(&model, center(Rect::from(d.outer.nodes[0]))),
             Some(Hit::Node(1))
@@ -1220,7 +1236,10 @@ mod tests {
         let mut collapsed = model.clone();
         collapsed.groups[0].collapsed = true;
         assert_ne!(model.structure_hash(), collapsed.structure_hash());
-        assert!(collapsed.contains(11), "a collapsed group's nodes still belong to it");
+        assert!(
+            collapsed.contains(11),
+            "a collapsed group's nodes still belong to it"
+        );
     }
 
     #[test]

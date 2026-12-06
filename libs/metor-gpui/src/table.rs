@@ -518,21 +518,35 @@ impl<D: TableDelegate> Render for Table<D> {
         let scale = ui_scale(window);
         self.scale = scale;
         self.fit_headers(&columns, window);
-        let any_flex = columns.iter().any(|c| c.flex);
-        let total_width: f32 = self
+        // Flex columns share what the fixed ones leave, but never go below their minimum
+        // width: on a narrow page the table scrolls sideways rather than squeezing the name
+        // column out of sight.
+        let fixed_width: f32 = self
             .col_states
             .iter()
             .zip(columns.iter())
             .filter(|(_, c)| !c.flex)
             .map(|(s, _)| f32::from(s.width))
             .sum();
+        let flex_count = columns.iter().filter(|c| c.flex).count();
+        let flex_share = match flex_count {
+            0 => px(0.0),
+            n => (self.viewport - px(fixed_width * scale)).max(px(0.0)) / n as f32,
+        };
+        let flex_widths: Vec<Pixels> = columns
+            .iter()
+            .map(|c| flex_share.max(c.min_width * scale))
+            .collect();
+        let total_width = px(fixed_width * scale)
+            + columns
+                .iter()
+                .zip(&flex_widths)
+                .filter(|(c, _)| c.flex)
+                .map(|(_, w)| *w)
+                .fold(px(0.0), |a, b| a + b);
         // Fixed columns narrower than the table leave the slack to the last
         // one, so the grid reaches the edge instead of stopping short.
-        let slack = if any_flex {
-            px(0.0)
-        } else {
-            (self.viewport - px(total_width * scale)).max(px(0.0))
-        };
+        let slack = (self.viewport - total_width).max(px(0.0));
         let row_height = self.delegate.row_height() * scale;
 
         let mut header = div()
@@ -578,11 +592,13 @@ impl<D: TableDelegate> Render for Table<D> {
                 col_div = col_div.border_r_1().border_color(theme.border_primary);
             }
             if is_flex {
-                col_div = col_div.flex_1();
-            } else {
-                col_div = col_div.w(width);
-                col_div.style().flex_shrink = Some(0.0);
+                width = flex_widths[ix];
+                if ix == last_col {
+                    width += slack;
+                }
             }
+            col_div = col_div.w(width);
+            col_div.style().flex_shrink = Some(0.0);
 
             let cell = self.render_header_cell(ix, col, window, cx);
             col_div = col_div.child(bounds_canvas).child(cell);
@@ -596,6 +612,7 @@ impl<D: TableDelegate> Render for Table<D> {
 
         let col_count = columns.len();
         let col_flex: Vec<bool> = columns.iter().map(|c| c.flex).collect();
+        let body_flex_widths = flex_widths.clone();
         let col_resizable: Vec<bool> = columns.iter().map(|c| c.resizable).collect();
 
         let border_color = theme.border_primary;
@@ -637,20 +654,19 @@ impl<D: TableDelegate> Render for Table<D> {
                             if col_ix + 1 < col_count {
                                 cell_div = cell_div.border_r_1().border_color(border_color);
                             }
-                            if col_flex[col_ix] {
-                                cell_div = cell_div.flex_1().h(row_height);
-                            } else {
-                                // Without explicit flex_shrink=0 the cell
-                                // collapses below its column width and
-                                // the strip's flex_wrap breaks element
-                                // boxes onto a new line.
-                                let mut width = this.col_states[col_ix].width * scale;
-                                if col_ix + 1 == col_count {
-                                    width += slack;
-                                }
-                                cell_div = cell_div.w(width).h(row_height);
-                                cell_div.style().flex_shrink = Some(0.0);
+                            // Without explicit flex_shrink=0 the cell
+                            // collapses below its column width and the
+                            // strip's flex_wrap breaks element boxes onto a
+                            // new line.
+                            let mut width = match col_flex[col_ix] {
+                                true => body_flex_widths[col_ix],
+                                false => this.col_states[col_ix].width * scale,
+                            };
+                            if col_ix + 1 == col_count {
+                                width += slack;
                             }
+                            cell_div = cell_div.w(width).h(row_height);
+                            cell_div.style().flex_shrink = Some(0.0);
 
                             cell_div = cell_div.child(cell);
                             if col_resizable[col_ix] && !col_flex[col_ix] {
@@ -673,23 +689,21 @@ impl<D: TableDelegate> Render for Table<D> {
         .track_scroll(&scroll_handle)
         .flex_1();
 
-        let mut inner = div()
+        let inner = div()
             .flex()
             .flex_col()
             .size_full()
+            .w(total_width + slack)
             .child(header)
             .child(body);
-        if !any_flex {
-            inner = inner.w(px(total_width * scale) + slack);
-        }
 
-        let mut scroll_wrap = div().id("table-hscroll").size_full().child(inner);
-        if !any_flex {
-            scroll_wrap = scroll_wrap
-                .overflow_x_scroll()
-                .track_scroll(&hscroll_handle);
-            scroll_wrap.style().restrict_scroll_to_axis = Some(true);
-        }
+        let mut scroll_wrap = div()
+            .id("table-hscroll")
+            .size_full()
+            .child(inner)
+            .overflow_x_scroll()
+            .track_scroll(&hscroll_handle);
+        scroll_wrap.style().restrict_scroll_to_axis = Some(true);
 
         let vertical_scrollbar = {
             let state = scrollbar_handle.0.borrow();
@@ -712,9 +726,7 @@ impl<D: TableDelegate> Render for Table<D> {
                 .child(Scrollbar::new(Axis::Vertical, vp, vp + max_y, scroll_y))
         };
 
-        let horizontal_scrollbar = if any_flex {
-            None
-        } else {
+        let horizontal_scrollbar = {
             let offset = hscroll_indicator.offset();
             let max_off = hscroll_indicator.max_offset();
             let vp = f32::from(hscroll_indicator.bounds().size.width);

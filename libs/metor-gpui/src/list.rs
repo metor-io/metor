@@ -6,9 +6,9 @@
 //! scrolling column rather than a uniform list; hosts page long lists.
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
-    Window, div, prelude::*,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Window, div,
+    prelude::*,
 };
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
@@ -34,7 +34,7 @@ pub struct ListRow {
     pub args: Vec<(SharedString, SharedString)>,
     /// Labels drawn as pills after the arguments, such as a commit or a coverage figure; they
     /// clip with the arguments.
-    pub tags: Vec<MetaPill>,
+    pub tags: Vec<crate::Pill>,
     /// How far the row's work has got, drawn before the meta with its `finished/total`.
     pub progress: Option<crate::ProgressBar>,
     /// Right-aligned values, such as a runner, a duration and an age.
@@ -63,15 +63,10 @@ pub fn state_icon(tone: StateTone) -> Icon {
         StateTone::Queued => Icon::Pause,
         StateTone::Cancelled => Icon::Cancel,
         StateTone::Skipped => Icon::SkipForward,
+        StateTone::Allowed => Icon::Close,
         StateTone::Idle => Icon::Dot,
     }
 }
-
-/// How strongly a row card is tinted in its state's color: lighter than a pill's
-/// [`ACCENT_FILL`](crate::row::ACCENT_FILL), since a card covers far more area.
-const CARD_FILL: f32 = 0.10;
-/// How strongly a row card's border shows its state's color.
-const CARD_BORDER: f32 = 0.45;
 
 /// A state as a square badge `size` tall: the state's icon on a dimmed fill of its color, like
 /// the alarm panel's acknowledge button.
@@ -86,100 +81,6 @@ pub fn state_badge(tone: StateTone, size: f32, theme: &Theme) -> gpui::Div {
         .rounded(ui_px(crate::CONTROL_RADIUS))
         .bg(Theme::dim(color, 0.25))
         .child(state_icon(tone).svg(size * 0.55, color))
-}
-
-/// A named value as a pill: the name muted, the value in full text color, on the tag pills'
-/// A labelled value drawn as a pill: a glyph, text, and maybe a tone and a link. Metadata such
-/// as a commit, a branch or a status value looks like this wherever it is shown.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MetaPill {
-    /// A glyph in the bundled Nerd Font, such as a branch or the GitHub mark.
-    pub glyph: Option<SharedString>,
-    pub text: SharedString,
-    /// Tints the pill in a theme color, like a state pill: a state's color, or a palette
-    /// color such as yellow for a warning.
-    pub accent: Option<Hsla>,
-    /// Where a click goes, in a new tab.
-    pub href: Option<SharedString>,
-    /// Hover text, such as the full key and value.
-    pub tooltip: Option<SharedString>,
-}
-
-impl MetaPill {
-    pub fn new(text: impl Into<SharedString>) -> Self {
-        Self {
-            text: text.into(),
-            ..Self::default()
-        }
-    }
-
-    /// The pill as an element with `id`: an accent pill when it has a tone, a tag pill
-    /// otherwise. A link opens on click without the click reaching the row under it.
-    pub fn render(&self, id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-        let (bg, border, glyph_color) = match self.accent {
-            Some(c) => (Theme::dim(c, crate::row::ACCENT_FILL), c, c),
-            None => (theme.pill_bg, theme.pill_border, theme.text_secondary),
-        };
-        let text = theme.text_primary;
-        let mut pill = div()
-            .id(id)
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(ui_px(4.0))
-            .px(ui_px(6.0))
-            .rounded(ui_px(crate::row::PILL_RADIUS))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .text_size(ui_px(11.0))
-            .line_height(gpui::relative(1.4))
-            .whitespace_nowrap()
-            .children(
-                self.glyph
-                    .clone()
-                    .map(|g| div().text_color(glyph_color).child(g)),
-            )
-            .child(div().text_color(text).child(self.text.clone()));
-        if let Some(tip) = self.tooltip.clone() {
-            pill = pill.tooltip(move |_, cx| crate::TooltipText::build(tip.clone(), cx));
-        }
-        if let Some(href) = self.href.clone() {
-            pill = pill
-                .cursor_pointer()
-                .hover(move |s| s.border_color(text))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    cx.open_url(&href);
-                });
-        }
-        pill
-    }
-}
-
-/// fill. A run's arguments look like this wherever they are shown.
-pub fn arg_pill(
-    key: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    theme: &Theme,
-) -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(ui_px(4.0))
-        .px(ui_px(6.0))
-        .rounded(ui_px(crate::row::PILL_RADIUS))
-        .bg(theme.pill_bg)
-        .border_1()
-        .border_color(theme.pill_border)
-        .text_size(ui_px(11.0))
-        .line_height(gpui::relative(1.4))
-        .whitespace_nowrap()
-        .child(div().text_color(theme.text_tertiary).child(key.into()))
-        .child(div().text_color(theme.text_primary).child(value.into()))
 }
 
 /// The data behind a [`List`].
@@ -359,7 +260,12 @@ impl<D: ListDelegate> List<D> {
         };
         let section = row.section.take();
         let card = row
-            .card(("list-row", ix), self.selected == Some(ix), trailing, &theme)
+            .card(
+                ("list-row", ix),
+                self.selected == Some(ix),
+                trailing,
+                &theme,
+            )
             .group(ROW_GROUP)
             .on_mouse_down(
                 MouseButton::Right,
@@ -406,12 +312,9 @@ impl ListRow {
         trailing: Option<AnyElement>,
         theme: &Theme,
     ) -> Stateful<Div> {
-        // A row with a state is tinted in its color, a pill's look at a card's scale.
-        let accent = self.state.map(|tone| theme.state_color(tone));
-        let (fill, rest, strong): (Hsla, Hsla, Hsla) = match accent {
-            Some(c) => (Theme::dim(c, CARD_FILL), Theme::dim(c, CARD_BORDER), c),
-            None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
-        };
+        // Rows stay neutral: only the state badge carries color, so the few rows that need
+        // attention aren't lost among tinted ones.
+        let (fill, rest, strong) = (theme.bg_elevated, theme.border_primary, theme.text_tertiary);
         let glyph = self.state.map(|tone| state_badge(tone, 20.0, theme));
         let progress = self.progress.filter(|p| p.total() > 0).map(|p| {
             div()
@@ -430,6 +333,8 @@ impl ListRow {
         });
         let meta = self.meta.into_iter().fold(
             div()
+                .flex_none()
+                .ml_auto()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -447,7 +352,7 @@ impl ListRow {
         );
         // One line, like the job page's task rows: the title and badge keep their room, the
         // subtitle and then the arguments give way, clipped, when the line runs short.
-        let args = self.args.into_iter().fold(
+        let args = self.args.into_iter().enumerate().fold(
             div()
                 .flex_1()
                 .min_w_0()
@@ -456,37 +361,42 @@ impl ListRow {
                 .flex_row()
                 .items_center()
                 .gap(ui_px(4.0)),
-            |line, (key, value)| line.child(arg_pill(key, value, theme)),
+            |line, (ix, (key, value))| {
+                line.child(
+                    crate::Pill::new(value)
+                        .key(key)
+                        .render(("meta-arg", ix), theme),
+                )
+            },
         );
         let args = self.tags.iter().enumerate().fold(args, |line, (ix, tag)| {
             line.child(tag.render(("meta-tag", ix), theme))
         });
+        // The line wraps when it can't hold the title and the meta together, as on a phone:
+        // the meta and chevron move under the title instead of running past the card.
         let head = div()
-            .h(ui_px(ROW_HEIGHT - 2.0))
+            .min_h(ui_px(ROW_HEIGHT - 2.0))
+            .py(ui_px(5.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap(ui_px(10.0))
+            .gap_x(ui_px(10.0))
+            .gap_y(ui_px(4.0))
             .children(glyph)
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink(1.0)
+                    .min_w(ui_px(48.0))
                     .max_w(ui_px(320.0))
                     .truncate()
                     .text_color(theme.text_primary)
                     .child(self.title),
             )
-            .children(self.badge.map(|b| {
-                div()
-                    .flex_none()
-                    .px(ui_px(6.0))
-                    .rounded(ui_px(crate::row::PILL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border_primary)
-                    .text_size(ui_px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(b)
-            }))
+            .children(
+                self.badge
+                    .map(|b| crate::Pill::new(b).render("meta-badge", theme)),
+            )
             .children(self.subtitle.map(|s| {
                 div()
                     .flex_shrink(1.0)
