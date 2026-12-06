@@ -58,12 +58,15 @@ impl ProgressBar {
         format!("{}/{}", self.finished(), self.total()).into()
     }
 
-    /// The bar, `width` wide: a pill-colored track with a segment per state. Waiting states
+    /// The bar, `width` wide: a bordered track in the control look (D231) with a segment per
+    /// state. Waiting states
     /// are drawn faintly and running ones at half strength, pulsing if [`pulse`](Self::pulse)
     /// is set, so only finished work reads as filled. Allowed failures are hatched.
     pub fn render(&self, width: f32, theme: &Theme) -> Div {
-        let height = 6.0;
+        let height = 8.0;
         let total = self.total().max(1) as f32;
+        // Inside the 1 px border on each side.
+        let inner = width - 2.0;
         let pulse = self.pulse;
         self.segments
             .iter()
@@ -77,14 +80,16 @@ impl ProgressBar {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .rounded(ui_px(height / 2.0))
-                    .bg(theme.pill_bg),
+                    .rounded(ui_px(crate::row::PILL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .bg(theme.bg_elevated),
                 |bar, (ix, (tone, n))| {
                     let color = theme.state_color(*tone);
                     let segment = div()
                         .flex_none()
                         .h_full()
-                        .w(ui_px(width * *n as f32 / total));
+                        .w(ui_px(inner * *n as f32 / total));
                     let segment = match tone {
                         StateTone::Queued | StateTone::Idle => {
                             segment.bg(Theme::dim(color, 0.35)).into_any_element()

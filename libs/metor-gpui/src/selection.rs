@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Global, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, Window, fill,
-    point, px, size,
+    App, BorderStyle, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Global,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
+    StyledText, TextAlign, Window, fill, point, px, quad, size,
 };
 
 use crate::theme;
@@ -160,7 +160,13 @@ pub struct SelectableText {
     grouped: bool,
     text: SharedString,
     styled: StyledText,
+    /// Byte ranges drawn on a rounded box, with its fill and border.
+    boxes: Vec<Range<usize>>,
+    box_colors: (Hsla, Hsla),
 }
+
+/// How far a [`SelectableText::with_boxes`] box sits inside its line, top and bottom.
+const BOX_INSET: f32 = 1.0;
 
 impl SelectableText {
     /// A text that is selected on its own; `id` must be unique in the window.
@@ -172,6 +178,8 @@ impl SelectableText {
             grouped: false,
             styled: StyledText::new(text.clone()),
             text,
+            boxes: Vec::new(),
+            box_colors: (Hsla::transparent_black(), Hsla::transparent_black()),
         }
     }
 
@@ -204,6 +212,139 @@ impl SelectableText {
         self
     }
 
+    /// Draws each byte range on a box with `fill` and a 1 px `border`, rounded like a pill,
+    /// such as inline code. A range that wraps gets a box on each of its lines. The box covers
+    /// only the range, so callers pad it with spaces inside the range.
+    pub fn with_boxes(
+        mut self,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+        fill: Hsla,
+        border: Hsla,
+    ) -> Self {
+        self.boxes = ranges.into_iter().collect();
+        self.box_colors = (fill, border);
+        self
+    }
+
+    /// How far each wrapped row is drawn right of where the layout places it, top row first.
+    ///
+    /// [`TextLayout::position_for_index`](gpui::TextLayout::position_for_index) ignores the
+    /// text's alignment, but painting shifts each row by it, so centered or right-aligned text
+    /// needs the shift added back.
+    fn row_shifts(&self, bounds: Bounds<Pixels>, window: &Window) -> Vec<Pixels> {
+        let align = window.text_style().text_align;
+        let mut shifts = Vec::new();
+        for line in self.styled.layout().line_layouts() {
+            let layout = &line.unwrapped_layout;
+            let x_at = |b: &gpui::WrapBoundary| layout.runs[b.run_ix].glyphs[b.glyph_ix].position.x;
+            let bounds_x = line.wrap_boundaries.iter().map(x_at);
+            let starts = std::iter::once(px(0.0)).chain(bounds_x.clone());
+            let ends = bounds_x.chain(std::iter::once(layout.width));
+            for (start, end) in starts.zip(ends) {
+                let width = end - start;
+                shifts.push(match align {
+                    TextAlign::Left => px(0.0),
+                    TextAlign::Center => (bounds.size.width - width) / 2.0,
+                    TextAlign::Right => bounds.size.width - width,
+                });
+            }
+        }
+        shifts
+    }
+
+    /// The shift from [`row_shifts`](Self::row_shifts) of the row at `y`.
+    fn shift_at(
+        shifts: &[Pixels],
+        bounds: Bounds<Pixels>,
+        line_height: Pixels,
+        y: Pixels,
+    ) -> Pixels {
+        let row = ((y - bounds.top()) / line_height).round().max(0.0) as usize;
+        shifts.get(row).copied().unwrap_or_default()
+    }
+
+    /// Byte `index`'s wrapped row, counted from the text's top, its x from that row's start,
+    /// and its x in its unwrapped line.
+    ///
+    /// Unlike [`TextLayout::position_for_index`](gpui::TextLayout::position_for_index), which
+    /// puts the first character of a wrapped row at the end of the row before, a character at
+    /// a wrap starts the next row, where it is drawn.
+    fn place(&self, index: usize) -> Option<(usize, Pixels, Pixels)> {
+        let mut first_row = 0;
+        let mut start = 0;
+        for line in self.styled.layout().line_layouts() {
+            let end = start + line.len();
+            if index <= end {
+                let local = index - start;
+                let layout = &line.unwrapped_layout;
+                let at = |b: &gpui::WrapBoundary| layout.runs[b.run_ix].glyphs[b.glyph_ix].index;
+                let row = line
+                    .wrap_boundaries
+                    .iter()
+                    .take_while(|b| at(b) <= local)
+                    .count();
+                let row_start = row
+                    .checked_sub(1)
+                    .map_or(0, |r| at(&line.wrap_boundaries[r]));
+                let x = layout.x_for_index(local);
+                return Some((first_row + row, x - layout.x_for_index(row_start), x));
+            }
+            first_row += line.wrap_boundaries.len() + 1;
+            start = end + 1;
+        }
+        None
+    }
+
+    /// Paints the boxes of [`with_boxes`](Self::with_boxes), one per row each range covers.
+    fn paint_boxes(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        let shifts = self.row_shifts(bounds, window);
+        let line_height = self.styled.layout().line_height();
+        let (background, border) = self.box_colors;
+        for range in &self.boxes {
+            // Each row's span of the range: a character's width is how far the next one
+            // starts after it in the unwrapped line.
+            let mut rows: Vec<(usize, Pixels, Pixels)> = Vec::new();
+            let mut chars = self.text[range.clone()].char_indices().peekable();
+            while let Some((at, _)) = chars.next() {
+                let next = chars.peek().map_or(range.end, |(n, _)| range.start + n);
+                let (Some((row, left, x)), Some((_, _, next_x))) =
+                    (self.place(range.start + at), self.place(next))
+                else {
+                    continue;
+                };
+                let right = left + (next_x - x).max(px(0.0));
+                match rows.last_mut() {
+                    Some((r, _, end)) if *r == row => *end = right.max(*end),
+                    _ => rows.push((row, left, right)),
+                }
+            }
+            for (row, left, right) in rows {
+                if right <= left {
+                    continue;
+                }
+                let shift = shifts.get(row).copied().unwrap_or_default();
+                let origin = point(
+                    bounds.left() + shift + left,
+                    bounds.top() + line_height * row as f32 + px(BOX_INSET),
+                );
+                window.paint_quad(quad(
+                    Bounds::new(
+                        origin,
+                        size(right - left, line_height - px(2.0 * BOX_INSET)),
+                    ),
+                    px(crate::row::PILL_RADIUS),
+                    background,
+                    px(1.0),
+                    border,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+    }
+
     /// Paints the selection behind the bytes `range`, continuing to the right edge when
     /// `continues`.
     fn paint_selection(
@@ -217,12 +358,15 @@ impl SelectableText {
         let layout = self.styled.layout();
         let line_height = layout.line_height();
         let color = theme(cx).text_selection;
-        let (Some(from), Some(to)) = (
+        let (Some(mut from), Some(mut to)) = (
             layout.position_for_index(range.start),
             layout.position_for_index(range.end),
         ) else {
             return;
         };
+        let shifts = self.row_shifts(bounds, window);
+        from.x += Self::shift_at(&shifts, bounds, line_height, from.y);
+        to.x += Self::shift_at(&shifts, bounds, line_height, to.y);
         let to_x = if continues {
             layout
                 .line_layouts()
@@ -312,6 +456,7 @@ impl Element for SelectableText {
         {
             selection.texts.insert(self.index, self.text.clone());
         }
+        self.paint_boxes(bounds, window);
         if let Some((range, continues)) = selected
             && (!range.is_empty() || continues)
         {

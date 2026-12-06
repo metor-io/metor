@@ -228,8 +228,11 @@ impl Builder {
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
                 let inline = self.inline_mut();
+                // A no-break space each side pads the code's box (D230).
                 let start = inline.text.len();
+                inline.text.push('\u{a0}');
                 inline.text.push_str(&t);
+                inline.text.push('\u{a0}');
                 let end = inline.text.len();
                 inline.spans.push((start..end, Span::Code));
             }
@@ -535,6 +538,7 @@ impl Render {
     fn inline(&mut self, inline: &Inline, cx: &App) -> gpui::AnyElement {
         let theme = theme(cx);
         let link = theme.state_color(crate::StateTone::Active);
+        let has_links = !inline.links.is_empty();
         let style_of = |span: &Span| -> HighlightStyle {
             match span {
                 Span::Strong => HighlightStyle {
@@ -552,10 +556,12 @@ impl Render {
                     }),
                     ..HighlightStyle::default()
                 },
-                Span::Code => HighlightStyle {
-                    background_color: Some(theme.pill_bg),
+                // Selectable text draws code on a box; linked text, which can't, fills it.
+                Span::Code if has_links => HighlightStyle {
+                    background_color: Some(theme.bg_elevated),
                     ..HighlightStyle::default()
                 },
+                Span::Code => HighlightStyle::default(),
                 Span::Link => HighlightStyle {
                     color: Some(link),
                     underline: Some(UnderlineStyle {
@@ -575,9 +581,11 @@ impl Render {
             .map(|(r, _)| (r.clone(), SharedString::from(BUNDLED_FAMILY)))
             .collect();
         let id = self.next_id();
-        if inline.links.is_empty() {
+        if !has_links {
+            let boxes = code.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
             return SelectableText::new(id, inline.text.clone())
                 .with_highlights(highlights)
+                .with_boxes(boxes, theme.bg_elevated, theme.border_primary)
                 .with_font_family_overrides(code)
                 .into_any_element();
         }
@@ -649,7 +657,10 @@ mod tests {
              [bad](javascript:alert(1)) ~~old~~",
         );
         let p = para(&md, 0);
-        assert_eq!(p.text, "Deployed staging to eu-1: link and bad old");
+        assert_eq!(
+            p.text,
+            "Deployed staging to \u{a0}eu-1\u{a0}: link and bad old"
+        );
         let span = |s: Span| {
             p.spans
                 .iter()
@@ -657,7 +668,11 @@ mod tests {
                 .map(|(r, _)| &p.text[r.clone()])
         };
         assert_eq!(span(Span::Strong), Some("staging"));
-        assert_eq!(span(Span::Code), Some("eu-1"));
+        assert_eq!(
+            span(Span::Code),
+            Some("\u{a0}eu-1\u{a0}"),
+            "padded for its box"
+        );
         assert_eq!(span(Span::Strike), Some("old"));
         assert_eq!(p.links.len(), 1, "only the https link opens");
         assert_eq!(&p.text[p.links[0].0.clone()], "link");

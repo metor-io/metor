@@ -11,12 +11,12 @@ use crate::{StateTone, Theme, ui_px};
 pub enum PillKind {
     /// A lifecycle state: a dot and the label, the state's border around a dimmed fill.
     State(StateTone),
-    /// A piece of metadata, such as a branch, a commit, an arguments hash or a run: a neutral
-    /// fill with no border.
+    /// A piece of metadata, such as a branch, a commit, an arguments hash or a run: the
+    /// control fill and border.
     #[default]
     Meta,
-    /// A count in a color, such as warnings or test results: the text in the color on a
-    /// neutral fill, with no dot.
+    /// A count in a color, such as coverage or warnings: the color's border around a dimmed
+    /// fill, with no dot.
     Count(Hsla),
     /// A choice that can be turned on and off, such as a filter or one of several inputs:
     /// button-like, filled in the accent with a check mark when on.
@@ -90,19 +90,24 @@ impl Pill {
     /// The pill as an element with `id`. A link opens on click without the click reaching the
     /// row under it; a toggle's click is the caller's to add.
     pub fn render(&self, id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-        let transparent = Hsla::transparent_black();
         let (bg, border, text, glyph) = match self.kind {
             PillKind::State(tone) => {
                 let c = theme.state_color(tone);
                 (Theme::dim(c, ACCENT_FILL), c, theme.text_primary, c)
             }
+            // The control look, so neutral pills add no grey of their own (D230).
             PillKind::Meta => (
-                theme.pill_bg,
-                transparent,
+                theme.bg_elevated,
+                theme.border_primary,
                 theme.text_primary,
                 theme.text_secondary,
             ),
-            PillKind::Count(c) => (theme.pill_bg, transparent, c, c),
+            PillKind::Count(c) => (
+                Theme::dim(c, ACCENT_FILL),
+                Theme::dim(c, 0.6),
+                theme.text_primary,
+                c,
+            ),
             PillKind::Toggle(true) => {
                 let c = theme.state_color(StateTone::Active);
                 (Theme::dim(c, 0.25), c, theme.text_primary, c)

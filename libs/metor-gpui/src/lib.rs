@@ -34,6 +34,7 @@ pub mod table;
 mod text_field;
 mod theme;
 pub mod timeline;
+pub mod toast;
 mod tooltip;
 mod tree;
 pub mod viewport;
@@ -59,6 +60,7 @@ pub use switch::{OnPick, Switch};
 pub use table::{Column, ColumnSort, Table, TableDelegate};
 pub use text_field::{TextAlign, TextField, TextFieldHost, TextFieldStyle};
 pub use theme::*;
+pub use toast::Toasts;
 pub use tooltip::TooltipText;
 pub use tree::JsonTree;
 
