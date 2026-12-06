@@ -49,6 +49,7 @@ pub trait Step {
 
 /// What the coordinator lends a step while it executes.
 #[non_exhaustive]
+#[derive(Debug)]
 pub struct StepCx<'a> {
     pub io: &'a mut IoState,
 }
@@ -99,7 +100,7 @@ pub enum LoadError {
     #[error("opening the pack: {0}")]
     Open(String),
     #[error("creating the system: {0}")]
-    Create(MakeError),
+    Create(#[source] MakeError),
 }
 
 pub(crate) struct Runner<S: System> {

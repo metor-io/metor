@@ -20,11 +20,10 @@ use crate::def::{DefCx, DefError};
 use crate::io::IoState;
 use crate::pack::ABI_VERSION;
 use crate::pack::def::{Instance, PackDef, PackSystemDef};
-use crate::pack::raw::RawRing;
 use crate::system::SystemDef;
 use crate::wasm::{Trap, WasmError, WasmPack};
 
-pub(crate) use pack::is_loaded;
+pub(crate) use pack::{is_loaded, is_verified, mark_verified};
 pub use pack::{DlPack, DlStep};
 pub use pack_ref::{PackKind, PackRef, WASM_TRIPLE, cdylib_name, triple, wasm_name};
 
@@ -33,11 +32,11 @@ pub use pack_ref::{PackKind, PackRef, WASM_TRIPLE, cdylib_name, triple, wasm_nam
 pub enum PackError {
     #[error("loading the pack: {0}")]
     #[diagnostic(code(M0420))]
-    Open(libloading::Error),
-    #[error("the pack exports no `{0}`")]
+    Open(#[source] libloading::Error),
+    #[error("pack does not export `{0}`")]
     #[diagnostic(code(M0421))]
     MissingSymbol(&'static str),
-    #[error("the pack is built against ABI {found}, this host speaks {expected}")]
+    #[error("pack is built against ABI {found}, host expects ABI {expected}")]
     #[diagnostic(code(M0422), help("rebuild the pack against this metor"))]
     AbiMismatch { found: u32, expected: u32 },
     #[error("the pack's descriptor did not decode")]
@@ -51,7 +50,7 @@ pub enum PackError {
     DescriptorStatus(u32),
     #[error("reading the module: {0}")]
     #[diagnostic(code(M0426))]
-    Read(std::io::Error),
+    Read(#[source] std::io::Error),
     #[error("the module: {0}")]
     #[diagnostic(code(M0427))]
     Wasm(#[from] WasmError),
@@ -77,12 +76,29 @@ impl PackError {
 pub const SLOT_TYPE: &str = "fsw.dl_slot";
 
 /// An opened pack of either kind.
+#[derive(Debug)]
 pub enum Pack {
     Dl(DlPack),
     Wasm(WasmPack),
 }
 
 impl Pack {
+    /// Opens a pack artifact at `path` according to `kind`.
+    ///
+    /// # Safety
+    /// When `kind` is [`PackKind::Dylib`], `path` must point to a trusted
+    /// shared library built for this ABI.
+    pub(crate) unsafe fn open(path: &std::path::Path, kind: PackKind) -> Result<Self, PackError> {
+        match kind {
+            // SAFETY: caller's contract.
+            PackKind::Dylib => unsafe { DlPack::open(path) }.map(Pack::Dl),
+            PackKind::Wasm(limits) => {
+                let bytes = std::fs::read(path).map_err(PackError::Read)?;
+                WasmPack::open(&bytes, &limits).map(Pack::Wasm)
+            }
+        }
+    }
+
     /// Returns the descriptor this pack exported.
     pub fn descriptor(&self) -> &PackDef {
         match self {
@@ -112,24 +128,15 @@ impl Pack {
         rings: InstanceRings<'_>,
         io: &mut IoState,
     ) -> Result<Box<dyn Step>, MakeError> {
-        let arena = io.arena(&instance.id);
-        let mut table = arena.as_deref().map_or(RawRing::EMPTY, RawRing::from_arena);
-        let step: Box<dyn Step> = match self {
-            Pack::Dl(pack) => Box::new(pack.create(ty, params, instance, rings, &mut table)?),
-            Pack::Wasm(pack) => Box::new(pack.create(ty, params, instance, rings, io)?),
-        };
-        if !instance.def.grants.is_empty() {
-            let arena = io.get_or_add_member(&instance.id);
-            // SAFETY: a pack writes back a live region with an owner that
-            // meets `RawOwner`'s contract, or an empty one.
-            unsafe { arena.adopt(table) };
+        match self {
+            Pack::Dl(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
+            Pack::Wasm(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
         }
-        Ok(step)
     }
 }
 
 /// An instance's input and output rings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct InstanceRings<'a> {
     pub inputs: &'a [Vec<&'a RingBuffer>],
     pub outputs: &'a [&'a RingBuffer],
@@ -141,16 +148,11 @@ impl SystemTable {
     /// Stops at the first conflict. Systems registered before the conflict stay
     /// in the table.
     pub fn register_pack(&mut self, id: &str, pack: Arc<Pack>) -> Result<(), BuildError> {
-        let entries = pack
-            .descriptor()
-            .systems
-            .iter()
-            .map(|system| {
-                let entry = TableEntry::from_pack(&pack, system);
-                (format!("{id}.{}", system.ty), entry)
-            })
-            .collect();
-        self.insert_all(entries)
+        for system in &pack.descriptor().systems {
+            let entry = TableEntry::from_pack(&pack, system);
+            self.insert(&format!("{id}.{}", system.ty), entry)?;
+        }
+        Ok(())
     }
 }
 
@@ -163,7 +165,7 @@ impl TableEntry {
         let (make_pack, make_ty) = (pack.clone(), system.ty.clone());
         Self {
             kind: system.kind,
-            adapters: system.kind.adapters(),
+            requires_channel: false,
             def: system.def.clone(),
             takes_inputs: system.takes_inputs,
             takes_outputs: system.takes_outputs,
@@ -171,13 +173,7 @@ impl TableEntry {
             doc: system.doc.clone(),
             schema: system.params.clone(),
             make: Arc::new(move |cx| {
-                let instance = Instance {
-                    id: cx.id.to_string(),
-                    def: cx.def.clone(),
-                    adapter: cx.adapter.cloned(),
-                    seed: cx.seed,
-                    deterministic: cx.threads.is_deterministic(),
-                };
+                let instance = Instance::from_make(&cx);
                 let rings = InstanceRings {
                     inputs: &cx.inputs,
                     outputs: &cx.outputs,

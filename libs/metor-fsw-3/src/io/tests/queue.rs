@@ -307,3 +307,16 @@ fn a_listen_resolves_to_a_listener_or_its_error() {
         Some(IoError::Os(Errno::EADDRINUSE))
     );
 }
+
+#[test]
+fn cross_arena_buffer_is_rejected_as_bad_buf() {
+    let a = Loopback::new();
+    let mut b = Loopback::new();
+    let buf_from_a = a.make(|init| init.alloc(16));
+    b.make(|init| init.alloc(16));
+    let handle_b: Handle<Uart> = Handle::new(b.io.next_grant(), b.io.clone());
+    let mut pending = handle_b.read(buf_from_a);
+    let (result, _buf) = pending.poll().unwrap();
+    assert_eq!(result, Err(IoError::BadBuf));
+    assert!(b.submitted().is_empty());
+}

@@ -48,15 +48,15 @@ pub enum RealKind {
     Dir {
         path: PathBuf,
     },
-    /// Accepts streams on `addr` from the peers `allow` names, or from any
-    /// peer when it is empty.
+    /// Accepts streams on `addr` from peers matching `allow`, or from any
+    /// peer when `allow` is empty.
     TcpListen {
         addr: SocketAddr,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allow: Vec<Cidr>,
     },
-    /// Dials `addr`, a `host:port`, for each stream. A host name resolves
-    /// when the resource opens.
+    /// Dials `addr` (`host:port`) for each stream. Hostnames are resolved
+    /// when the coordinator is built.
     TcpDial {
         addr: String,
     },
@@ -71,8 +71,8 @@ pub struct Cidr {
 }
 
 impl Cidr {
-    /// The block, or `None` if `prefix` is wider than `addr`'s family. A
-    /// block inside the IPv4-mapped range is kept as its IPv4 block.
+    /// Creates a CIDR block, or returns `None` if `prefix` exceeds `addr`'s
+    /// bit width. IPv4-mapped IPv6 blocks are normalized to IPv4.
     pub fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
         if u32::from(prefix) > width(addr) {
             return None;
@@ -142,9 +142,15 @@ impl TryFrom<String> for Cidr {
     }
 }
 
+impl core::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 impl From<Cidr> for String {
     fn from(cidr: Cidr) -> Self {
-        format!("{}/{}", cidr.addr, cidr.prefix)
+        cidr.to_string()
     }
 }
 
@@ -174,10 +180,17 @@ impl TryFrom<String> for CanIface {
 
     fn try_from(name: String) -> Result<Self, BadCanIface> {
         let fits = (1..=Self::MAX_LEN).contains(&name.len());
-        match fits && !name.contains('\0') {
-            true => Ok(Self(name)),
-            false => Err(BadCanIface(name)),
+        if fits && !name.contains('\0') {
+            Ok(Self(name))
+        } else {
+            Err(BadCanIface(name))
         }
+    }
+}
+
+impl core::fmt::Display for CanIface {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

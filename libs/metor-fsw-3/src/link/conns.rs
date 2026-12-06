@@ -19,8 +19,11 @@ use super::peer::ConnectionState;
 /// The ops `slots` connections have in flight at most: the stream op, a
 /// backoff timer, a refused stream's close, a lost listener's close, and
 /// per slot a recv, a send, a write timer, and a close.
-pub(crate) const fn ops_for(slots: usize) -> usize {
-    4 + 4 * slots
+pub(crate) const fn ops_for(slots: usize) -> Option<usize> {
+    match slots.checked_mul(4) {
+        Some(n) => n.checked_add(4),
+        None => None,
+    }
 }
 
 /// How a link's connections are sized and run.
@@ -84,7 +87,6 @@ impl Turn {
 struct Conn {
     stream: Option<Handle<Stream>>,
     closing: Option<Closing<Stream>>,
-    open: bool,
     rx: Option<Pending<RecvOp>>,
     deframe: Deframer,
     state: ConnectionState,
@@ -105,20 +107,20 @@ enum Listening {
     Down,
     Asked(Pending<ListenOp>),
     Up(Handle<Listener>),
-    /// Lost, until its close lands.
+    /// Lost until its close completes.
     Closing(Closing<Listener>),
 }
 
-/// A handle's close, from the handle to the op landing.
+/// Tracks closing a handle until the close operation completes.
 enum Closing<K> {
-    /// Waiting for room on the queue.
+    /// Waiting for room in the submission queue.
     Waiting(Handle<K>),
     Sent(Pending<CloseOp>),
 }
 
-/// The arena buffers of a link's connections, allocated at make: per slot
-/// a receive buffer and two send buffers, and the peer address the stream
-/// op fills.
+/// Arena buffers for a link's connections, allocated during construction: per
+/// slot a receive buffer and two send buffers, plus a peer-address buffer for
+/// the stream operation.
 pub(crate) struct ConnsMem {
     config: ConnsConfig,
     slots: Vec<[Buf; 3]>,
@@ -132,7 +134,7 @@ pub(crate) struct Conns {
     listener: Listening,
     next: Slot<StreamOp>,
     pause: Pause,
-    /// A stream with no free slot, until its close lands.
+    /// An accepted stream with no free slot, waiting for its close to complete.
     refused: Option<Closing<Stream>>,
     seed: Box<[u8]>,
     slots: Box<[Conn]>,
@@ -178,7 +180,13 @@ impl Conns {
             slots,
             peer,
         } = mem;
-        let (needed, budget) = (ops_for(slots.len()), ep.budget());
+        let budget = ep.budget();
+        let Some(needed) = ops_for(slots.len()) else {
+            return Err(MakeError::IoOps {
+                needed: usize::MAX,
+                budget,
+            });
+        };
         if needed > budget {
             return Err(MakeError::IoOps { needed, budget });
         }
@@ -190,10 +198,7 @@ impl Conns {
             ep: ep.clone(),
             listener: Listening::Down,
             next: Slot::Idle(peer),
-            pause: Pause::new(match config.dialing {
-                true => Backoff::doubling(),
-                false => Backoff::fixed(),
-            }),
+            pause: Pause::new(if config.dialing { Backoff::doubling() } else { Backoff::fixed() }),
             refused: None,
             seed: seed.into(),
             slots: slots.into_iter().map(|b| Conn::new(b, tables)).collect(),
@@ -214,7 +219,9 @@ impl Conns {
         if closed > 0 && self.config.dialing {
             self.pause.start();
         }
-        let stream = self.take_stream().or_else(|| self.step_listener());
+        let stream_event = self.take_stream();
+        let listener_event = self.step_listener();
+        let stream = stream_event.or(listener_event);
         step(&mut self.refused);
         self.ask_stream();
         Turn { closed, stream }
@@ -224,7 +231,7 @@ impl Conns {
     /// its send. A connection without room counts one dropped batch.
     pub(crate) fn broadcast(&mut self, batch: &[u8]) {
         let (ep, after) = (&self.ep, self.config.write_timeout);
-        for conn in self.slots.iter_mut().filter(|c| c.open) {
+        for conn in self.slots.iter_mut().filter(|c| c.is_open()) {
             if conn.tx.filling.spare() < batch.len() {
                 self.batches_dropped += 1;
                 continue;
@@ -236,16 +243,16 @@ impl Conns {
 
     pub(crate) fn stats(&self) -> Stats {
         Stats {
-            connections: self.slots.iter().filter(|c| c.open).count() as u32,
+            connections: self.slots.iter().filter(|c| c.is_open()).count() as u32,
             bytes_out: self.bytes_out,
             batches_dropped: self.batches_dropped,
         }
     }
 
-    /// Reaps the stream op: a new stream takes a free slot, or is refused;
-    /// a failure waits out the backoff, and one that loses the listener
-    /// closes it. One the full queue refused, or a listener's peer the
-    /// endpoint turned away, is asked for again.
+    /// Reaps the stream operation. A new stream takes a free slot or is
+    /// closed; a failure triggers backoff (and closes a lost listener). Retries
+    /// immediately if the queue was full or if a listener's endpoint rejected a
+    /// peer.
     fn take_stream(&mut self) -> Option<Event> {
         let stream = match self.next.poll()? {
             Err(IoError::QueueFull) => return None,
@@ -264,9 +271,12 @@ impl Conns {
             .ok()
             .and_then(|addr| SocketAddr::try_from(addr).ok());
         let watch = self.config.dialing;
+        let ep = &self.ep;
+        let after = self.config.write_timeout;
         match self.slots.iter_mut().find(|c| c.is_free()) {
             Some(conn) => {
                 conn.open(stream, &self.seed, watch);
+                conn.send(ep, after);
                 Some(Event::Opened(peer))
             }
             None => {
@@ -335,7 +345,6 @@ impl Conn {
         Self {
             stream: None,
             closing: None,
-            open: false,
             rx: None,
             deframe: Deframer::new(rx),
             state: ConnectionState::new(tables),
@@ -347,11 +356,14 @@ impl Conn {
         }
     }
 
-    /// Whether the slot is closed, every op has landed, and every buffer
-    /// is back.
+    fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Returns `true` if the slot is closed, every operation has completed, and
+    /// all buffers have been returned.
     fn is_free(&self) -> bool {
-        !self.open
-            && self.stream.is_none()
+        self.stream.is_none()
             && self.closing.is_none()
             && !self.deframe.lent()
             && self.rx.is_none()
@@ -368,7 +380,6 @@ impl Conn {
             buf.clear();
         }
         self.stream = Some(stream);
-        self.open = true;
     }
 
     /// One pass over the slot. True if the connection closed in it.
@@ -379,7 +390,7 @@ impl Conn {
         bytes_out: &mut u64,
         on_body: &mut impl FnMut(&mut ConnectionState, &[u8]),
     ) -> bool {
-        if !self.open {
+        if !self.is_open() {
             self.drain();
             return false;
         }
@@ -394,8 +405,8 @@ impl Conn {
         false
     }
 
-    /// Reaps the recv and asks for more. True if the peer hung up, failed,
-    /// or sent a body past the buffer.
+    /// Reaps the receive operation and submits the next one. Returns `true` if
+    /// the peer hung up, failed, or sent a frame exceeding the buffer capacity.
     fn recv(&mut self, on_body: &mut impl FnMut(&mut ConnectionState, &[u8])) -> bool {
         if let Some(pending) = &mut self.rx {
             let Some((result, tail)) = pending.poll() else {
@@ -433,10 +444,9 @@ impl Conn {
         }
     }
 
-    /// Cancels the ops in flight and closes the stream. The slot stays
-    /// taken until every op has landed.
+    /// Cancels in-flight operations and closes the stream. The slot remains
+    /// occupied until every operation completes.
     fn close(&mut self) {
-        self.open = false;
         self.closing = self.stream.take().map(Closing::Waiting);
         if let Some(rx) = &self.rx {
             rx.cancel();
@@ -469,9 +479,9 @@ impl Conn {
 }
 
 impl Tx {
-    /// Reaps a finished send, dropping the bytes it sent. `Some(false)` if
-    /// it failed or sent nothing; `None` if none landed, or the full queue
-    /// refused it and it is sent again.
+    /// Reaps a completed send and advances past the sent bytes. Returns
+    /// `Some(false)` if the send failed or wrote zero bytes, or `None` if no
+    /// send completed (or the queue was full and will be retried).
     fn reap(&mut self, bytes_out: &mut u64) -> Option<bool> {
         match (self.sending.poll()?, &mut self.sending) {
             (Ok(n @ 1..), Slot::Idle(buf)) => {
@@ -484,22 +494,22 @@ impl Tx {
         }
     }
 
-    /// Whether the write timer landed with no send finished since it was
-    /// set. A send that finishes cancels it, so the next one gets a new
-    /// timer.
+    /// Returns `true` if the write timer expired with no send completing since
+    /// it was armed. Completing a send cancels the timer so the next send arms
+    /// a fresh one.
     fn stuck(&mut self, sent: bool) -> bool {
         let Some((deadline, canceled)) = &mut self.deadline else {
             return false;
         };
         let canceled = *canceled;
-        let Some(landed) = deadline.poll() else {
+        let Some(expired) = deadline.poll() else {
             if sent {
                 self.cancel_deadline();
             }
             return false;
         };
         self.deadline = None;
-        landed.is_ok() && !canceled && !sent && matches!(self.sending, Slot::Busy(_))
+        expired.is_ok() && !canceled && !sent && matches!(self.sending, Slot::Busy(_))
     }
 
     fn cancel_deadline(&mut self) {
@@ -509,26 +519,25 @@ impl Tx {
         }
     }
 
-    /// Sends the rest of the last send, else everything filled since.
+    /// Sends the remainder of the previous buffer, or any data queued since.
     fn start(&mut self, stream: &Handle<Stream>) {
-        let Slot::Idle(buf) = &mut self.sending else {
+        let Some(mut buf) = self.sending.take_idle() else {
             return;
         };
         if buf.is_empty() {
             buf.clear();
-            core::mem::swap(buf, &mut self.filling);
+            core::mem::swap(&mut buf, &mut self.filling);
         }
-        if buf.is_empty() {
-            return;
-        }
-        if let Some(buf) = self.sending.take_idle() {
-            self.sending = Slot::Busy(stream.send(buf));
-        }
+        self.sending = if buf.is_empty() {
+            Slot::Idle(buf)
+        } else {
+            Slot::Busy(stream.send(buf))
+        };
     }
 }
 
 impl<K> Closing<K> {
-    /// Queues the close, or reaps it. `None` once it has landed.
+    /// Queues or polls the close operation, returning `None` once it completes.
     fn step(self) -> Option<Self> {
         match self {
             Self::Waiting(stream) => {
@@ -544,7 +553,7 @@ impl<K> Closing<K> {
     }
 }
 
-/// Moves `closing` along, emptying it once the close has landed.
+/// Advances `closing`, clearing it to `None` once the close completes.
 fn step<K>(closing: &mut Option<Closing<K>>) {
     *closing = closing.take().and_then(Closing::step);
 }

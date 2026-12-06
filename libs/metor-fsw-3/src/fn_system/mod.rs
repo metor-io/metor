@@ -78,6 +78,12 @@ pub fn assert_param<P: Param<W>, W: InputWake>() {}
 /// `AsyncSystem`.
 pub struct FnSystem<S>(PhantomData<S>);
 
+impl<S> core::fmt::Debug for FnSystem<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FnSystem").finish()
+    }
+}
+
 impl<S> Default for FnSystem<S> {
     fn default() -> Self {
         Self(PhantomData)
@@ -101,10 +107,18 @@ impl<S: AsyncSystemFn> AsyncSystem for FnSystem<S> {
         outputs: &mut OutSet<S>,
         stop: Stop,
     ) {
-        let mut cx = Cycle::new(Timestamp::now());
+        let mut cx = Cycle::new(Timestamp(0));
         let items = S::Params::get(&mut inputs.ins, &mut outputs.outs, &mut cx);
-        let call = core::pin::pin!(S::call(state, items, stop));
-        log::with_logs(&mut outputs.log, call).await;
+        let mut call = core::pin::pin!(S::call(state, items, stop));
+        let log = &mut outputs.log;
+        let dropped = &outputs.dropped;
+        core::future::poll_fn(|cx| {
+            let now = Timestamp::now();
+            let poll = log::with_log_port(log, now, || call.as_mut().poll(cx));
+            log.report_failed_writes(dropped, now);
+            poll
+        })
+        .await;
     }
 }
 

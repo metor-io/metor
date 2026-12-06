@@ -10,7 +10,7 @@ use crate::io::{Io, IoInit};
 use crate::system::SystemDef;
 
 /// What a ctor may read about the instance it builds.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     /// The instance's ports, as bound.
     pub def: &'a SystemDef,
@@ -40,7 +40,9 @@ pub trait Ctor<S, Marker> {
     /// Returns the JSON Schema of the params type.
     ///
     /// Returns `None` if the constructor takes no params.
-    fn schema() -> Option<Box<RawValue>>;
+    fn schema() -> Option<Box<RawValue>> {
+        None
+    }
 
     /// Builds the state of system `id` with an `IoInit` over `io`'s arena,
     /// or one that refuses every allocation when the system has no queue.
@@ -79,90 +81,46 @@ impl Bound<'static> {
 }
 
 /// Marks the constructor forms that take an `&mut IoInit`.
+#[derive(Debug)]
 pub struct WithIo;
 
 fn schema_of<P: JsonSchema>() -> Option<Box<RawValue>> {
     serde_json::value::to_raw_value(&schemars::schema_for!(P)).ok()
 }
 
-impl<S, F: Fn() -> S> Ctor<S, ()> for F {
-    fn make(&self, _: Params<'_>, _: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
-        Ok(self())
-    }
-
-    fn schema() -> Option<Box<RawValue>> {
-        None
-    }
-}
-
-impl<S, P: DeserializeOwned + JsonSchema, F: Fn(P) -> S> Ctor<S, (P,)> for F {
-    fn make(&self, params: Params<'_>, _: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
-        Ok(self(params.decode()?))
-    }
-
-    fn schema() -> Option<Box<RawValue>> {
-        schema_of::<P>()
-    }
-}
-
-/// A constructor that can reject its params, such as one that binds a socket.
-impl<S, P: DeserializeOwned + JsonSchema, F: Fn(P) -> Result<S, MakeError>> Ctor<S, (P, MakeError)>
-    for F
-{
-    fn make(&self, params: Params<'_>, _: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
-        self(params.decode()?)
-    }
-
-    fn schema() -> Option<Box<RawValue>> {
-        schema_of::<P>()
-    }
-}
-
-impl<S, F: Fn(&mut IoInit<'_>) -> Result<S, MakeError>> Ctor<S, (WithIo,)> for F {
-    fn make(&self, _: Params<'_>, io: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
-        self(io)
-    }
-
-    fn schema() -> Option<Box<RawValue>> {
-        None
-    }
-}
-
-impl<S, P, F> Ctor<S, (P, WithIo)> for F
-where
-    P: DeserializeOwned + JsonSchema,
-    F: Fn(P, &mut IoInit<'_>) -> Result<S, MakeError>,
-{
-    fn make(&self, params: Params<'_>, io: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
-        self(params.decode()?, io)
-    }
-
-    fn schema() -> Option<Box<RawValue>> {
-        schema_of::<P>()
-    }
-}
-
 /// Marks the constructor form that takes the instance's [`Bound`] ports.
+#[derive(Debug)]
 pub struct WithDef;
 
-impl<S, P, F> Ctor<S, (P, WithDef)> for F
-where
-    P: DeserializeOwned + JsonSchema,
-    F: Fn(P, &Bound<'_>) -> Result<S, MakeError>,
-{
-    fn make(
-        &self,
-        params: Params<'_>,
-        _: &mut IoInit<'_>,
-        bound: &Bound<'_>,
-    ) -> Result<S, MakeError> {
-        self(params.decode()?, bound)
-    }
+macro_rules! impl_ctor {
+    (no_params $marker:ty, Fn($($arg:ty),*) -> $ret:ty, |$f:ident, $io:ident| $body:expr) => {
+        impl<S, F: Fn($($arg),*) -> $ret> Ctor<S, $marker> for F {
+            fn make(&self, _: Params<'_>, $io: &mut IoInit<'_>, _: &Bound<'_>) -> Result<S, MakeError> {
+                let $f = self;
+                $body
+            }
+        }
+    };
+    (params $marker:ty, Fn($($arg:ty),*) -> $ret:ty, |$f:ident, $p:ident, $io:ident, $b:ident| $body:expr) => {
+        impl<S, P: DeserializeOwned + JsonSchema, F: Fn($($arg),*) -> $ret> Ctor<S, $marker> for F {
+            fn make(&self, params: Params<'_>, $io: &mut IoInit<'_>, $b: &Bound<'_>) -> Result<S, MakeError> {
+                let ($f, $p) = (self, params.decode()?);
+                $body
+            }
 
-    fn schema() -> Option<Box<RawValue>> {
-        schema_of::<P>()
-    }
+            fn schema() -> Option<Box<RawValue>> {
+                schema_of::<P>()
+            }
+        }
+    };
 }
+
+impl_ctor!(no_params (), Fn() -> S, |f, _io| Ok(f()));
+impl_ctor!(no_params (WithIo,), Fn(&mut IoInit<'_>) -> Result<S, MakeError>, |f, io| f(io));
+impl_ctor!(params (P,), Fn(P) -> S, |f, p, _io, _b| Ok(f(p)));
+impl_ctor!(params (P, MakeError), Fn(P) -> Result<S, MakeError>, |f, p, _io, _b| f(p));
+impl_ctor!(params (P, WithIo), Fn(P, &mut IoInit<'_>) -> Result<S, MakeError>, |f, p, io, _b| f(p, io));
+impl_ctor!(params (P, WithDef), Fn(P, &Bound<'_>) -> Result<S, MakeError>, |f, p, _io, b| f(p, b));
 
 #[cfg(test)]
 mod tests {

@@ -1,14 +1,15 @@
-//! `Dispatch`: every system's handles and ops in flight, in tables sized at
-//! build.
+//! `Dispatch`: tracks each system's handles and in-flight operations in tables
+//! sized at build time.
 //!
-//! Each system owns a run of the op table as long as its op budget, so a
-//! completion finds its system and token by arithmetic. `lower` turns an
-//! `Sqe` into a `Route` for the io steps to carry out, and `raise` turns a
-//! finished op back into a `Cqe`. A timeout never leaves the dispatch: it
-//! lands when `expire` passes its deadline. Nothing here does IO.
+//! Each system owns a contiguous slice of the operation table matching its
+//! budget, so completions map back to a system and token by arithmetic.
+//! `lower` turns an `Sqe` into a `Route` for the IO steps to execute, and
+//! `raise` turns a completed operation back into a `Cqe`. Timeouts never leave
+//! dispatch; they complete when `expire` passes their deadline. This module
+//! performs no OS IO.
 //!
-//! A grant's capability holds no descriptor. `Connect` and `Listen` on it
-//! open one, which a derived handle maps to.
+//! Granted capabilities hold no descriptor. `Connect` and `Listen` open one
+//! and return a derived handle mapped to it.
 
 use core::net::SocketAddr;
 use core::ptr::NonNull;
@@ -31,19 +32,19 @@ use crate::io::{
 };
 use crate::port::Output;
 
-/// The most `io_status` records written in one cycle.
+/// Maximum number of `io_status` records written in one cycle.
 const STATUS_PER_CYCLE: usize = 16;
-/// The SQ records one op slot may have lowered in one pass.
+/// Maximum SQ records lowered per operation slot in one pass.
 const LOWERED_PER_SLOT: usize = 2;
 const QUIESCE_CANCEL: usize = 1;
 const CLOSE_OPENED: usize = 1;
 const CLOSE_ON_DRAIN: usize = 1;
 const OWN_COMPLETION: usize = 1;
-/// The most routes one op slot queues between drains.
+/// Maximum routes queued per operation slot between drains.
 const ROUTES_PER_SLOT: usize = LOWERED_PER_SLOT + QUIESCE_CANCEL + CLOSE_OPENED + CLOSE_ON_DRAIN;
-/// The completions of one op slot a full CQ may hold back.
+/// Maximum completions held back per operation slot when a CQ is full.
 const HELD_PER_SLOT: usize = 2;
-/// The most completions one op slot queues before an io step posts them.
+/// Maximum completions queued per operation slot before an IO step posts them.
 const READY_PER_SLOT: usize = LOWERED_PER_SLOT + OWN_COMPLETION + HELD_PER_SLOT;
 
 /// What backs a resource.
@@ -76,7 +77,7 @@ struct Grant {
     res: u16,
     /// The end of a sim resource the grant holds.
     end: ResourceEnd,
-    /// False once the system closes the capability, until its next make.
+    /// Cleared when the system closes the capability, and reset on rebuild.
     open: bool,
 }
 
@@ -289,10 +290,7 @@ impl Dispatch {
 
     /// `ops`, if an `OpId` can name each of that many ops.
     pub(crate) fn check_ops(ops: usize) -> Result<usize, BuildError> {
-        match ops <= usize::from(u16::MAX) + 1 {
-            true => Ok(ops),
-            false => Err(BuildError::TooManyIoOps { ops }),
-        }
+        if ops <= usize::from(u16::MAX) + 1 { Ok(ops) } else { Err(BuildError::TooManyIoOps { ops }) }
     }
 
     /// Lowers one op from member `m`'s queue at cycle time `now`, whose
@@ -444,7 +442,7 @@ impl Dispatch {
         })
     }
 
-    /// Connects member `m` to end `end` of wire `w`, landing at once.
+    /// Connects member `m` to end `end` of wire `w`, completing immediately.
     fn connect_wire(
         &mut self,
         m: usize,
@@ -485,7 +483,7 @@ impl Dispatch {
         }
     }
 
-    /// Puts a timeout in flight at op `index`, landing at `at`.
+    /// Records an in-flight timeout at `index` expiring at `at`.
     fn start_timer(&mut self, index: usize, res: u16, generation: u16, at: Timestamp) {
         self.ops[index] = Some(InFlight {
             generation,
@@ -500,7 +498,7 @@ impl Dispatch {
         self.counters[usize::from(res)].submitted += 1;
     }
 
-    /// Lands every timeout whose deadline is at or before `now`.
+    /// Completes every timeout whose deadline is at or before `now`.
     pub(crate) fn expire(&mut self, now: Timestamp) {
         for index in 0..self.ops.len() {
             if self.timers == 0 {
@@ -611,6 +609,12 @@ impl Dispatch {
             return;
         };
         let (m, slot) = self.ranges.owner(index);
+        if self.members[m].state != MemberState::Running {
+            if let Ok(Out::Opened { fd, .. }) = done.result {
+                self.routes.push(Route::Close(fd));
+            }
+            return;
+        }
         let token = Token::new(slot, op.generation);
         let result = match done.result {
             Ok(Out::Len(n)) => Ok(n),
@@ -625,9 +629,6 @@ impl Dispatch {
             }
             Err(e) => Err(e),
         };
-        if self.members[m].state != MemberState::Running {
-            return;
-        }
         self.counters[usize::from(op.res)].record_completion(op.kind, &result);
         let cqe = result.map_or_else(|e| Cqe::err(token, e), |n| Cqe::ok(token, n));
         self.ready.push((m, cqe));
@@ -699,8 +700,18 @@ impl Dispatch {
     /// closes it when none is free or the member is quiescing.
     fn derive(&mut self, m: usize, res: u16, conn: Conn) -> Result<u32, IoError> {
         let member = &mut self.members[m];
-        let free = member.derived.iter().position(|d| d.derived.is_none());
-        let (Some(free), MemberState::Running) = (free, member.state) else {
+        let found = (member.state == MemberState::Running)
+            .then(|| member.derived.iter().position(|d| d.derived.is_none()))
+            .flatten()
+            .and_then(|free| {
+                let index = member
+                    .grants
+                    .len()
+                    .checked_add(free)
+                    .and_then(|n| u16::try_from(n).ok())?;
+                Some((free, index))
+            });
+        let Some((free, index)) = found else {
             if let Conn::Fd(fd, _) = conn {
                 self.routes.push(Route::Close(fd));
             }
@@ -709,14 +720,14 @@ impl Dispatch {
         let slot = &mut member.derived[free];
         slot.generation = slot.generation.wrapping_add(1);
         slot.derived = Some(Derived { res, conn });
-        let index = member.grants.len() + free;
-        Ok(RawHandle::new(index as u16, slot.generation).get())
+        Ok(RawHandle::new(index, slot.generation).get())
     }
 
     /// Starts quiescing member `m`: drops its new ops and cancels those in
     /// flight.
     pub(crate) fn quiesce_member(&mut self, m: usize) {
         self.members[m].state = MemberState::Quiescing;
+        self.ready.retain(|(member, _)| *member != m);
         for index in self.ranges.range(m) {
             if let Some(op) = self.ops[index] {
                 let (_, slot) = self.ranges.owner(index);
@@ -728,10 +739,11 @@ impl Dispatch {
     /// Notes that a quiescing member's queue is drained. The first time,
     /// closes its derived handles and revives its grants for the next make.
     pub(crate) fn member_drained(&mut self, m: usize) {
-        let member = &mut self.members[m];
-        if member.state != MemberState::Quiescing {
+        if self.members[m].state != MemberState::Quiescing {
             return;
         }
+        self.ready.retain(|(member, _)| *member != m);
+        let member = &mut self.members[m];
         member.state = MemberState::Drained;
         member.grants.iter_mut().for_each(|g| g.open = true);
         let closed = member.derived.iter_mut().filter_map(|d| d.derived.take());
@@ -757,6 +769,7 @@ impl Dispatch {
     }
 
     /// The routes queued since the last call.
+    #[cfg(test)]
     pub(crate) fn drain_routes(&mut self) -> std::vec::Drain<'_, Route> {
         self.routes.drain(..)
     }
@@ -816,10 +829,7 @@ fn lent(op: &Op, span: Span, arena: &Arena) -> Result<Option<NonNull<[u8]>>, IoE
         return Ok(None);
     }
     let buf = arena.get_slice(span).ok_or(IoError::BadBuf)?;
-    match buf.len() < op.min_buf() {
-        true => Err(IoError::BadBuf),
-        false => Ok(Some(buf)),
-    }
+    if buf.len() < op.min_buf() { Err(IoError::BadBuf) } else { Ok(Some(buf)) }
 }
 
 /// `after` past `now`, saturating.

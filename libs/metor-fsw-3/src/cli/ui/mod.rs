@@ -1,13 +1,13 @@
 //! The CLI's output: what the terminal can show, the theme, and the
 //! renderers commands report events through.
 
-pub mod caps;
-pub mod event;
-pub mod glyph;
-pub mod human;
-pub mod json;
-pub mod table;
-pub mod theme;
+pub(super) mod caps;
+pub(super) mod event;
+pub(super) mod glyph;
+pub(super) mod human;
+mod json;
+pub(super) mod table;
+pub(super) mod theme;
 
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,7 @@ pub enum Format {
 /// The output flags every command takes.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct OutputArgs {
-    /// When to use colour.
+    /// When to use color.
     #[arg(
         long,
         value_enum,
@@ -85,6 +85,18 @@ pub struct Ui {
     /// Drop the deployment's phases and `Running`, which the parent of a
     /// multi-target run shows once.
     child: bool,
+}
+
+impl core::fmt::Debug for Ui {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ui")
+            .field("caps", &self.caps)
+            .field("color", &self.color)
+            .field("format", &self.format)
+            .field("verbose", &self.verbose)
+            .field("child", &self.child)
+            .finish()
+    }
 }
 
 impl Ui {

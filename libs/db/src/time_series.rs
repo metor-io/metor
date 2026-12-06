@@ -3,6 +3,7 @@ mod coverage;
 mod coverage_tests;
 
 use std::{
+    cell::UnsafeCell,
     fmt::Debug,
     num::NonZeroU64,
     ops::{Range, RangeInclusive},
@@ -25,7 +26,7 @@ use zerocopy::FromBytes;
 
 use crate::{
     Error,
-    append_log::AppendLog,
+    append_log::{AppendLog, AppendLogWriter},
     arc_ring::{AtomicNode, AtomicStack, AtomicStackIter},
     disruptor::ArcAtomic,
     evict::LastAccess,
@@ -33,42 +34,90 @@ use crate::{
         ComponentManifest, Coverage, Fragment, GapVec, ManifestCell, NodeSpan, RangeVec,
         SpanSource, SpanState,
     },
-    seal::{SealRecord, SealRecordExt, seal_node},
+    seal::{SealRecord, SealRecordExt, seal_node, sync_dir},
 };
 
 use coverage::{Draft, Extent, RemoteSeal, extents, remote_holds};
 
+/// Lock-free single-claim slot holding the unsealed head's writer handle.
+///
+/// `claimed` establishes exclusive access to `slot` across threads via
+/// acquire-release synchronization.
+struct WriterSlot<T> {
+    claimed: AtomicBool,
+    slot: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: `T: Send` and `claimed` enforces exclusive access to `slot` across threads.
+unsafe impl<T: Send> Sync for WriterSlot<T> {}
+
+impl<T> WriterSlot<T> {
+    fn new(value: Option<T>) -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            slot: UnsafeCell::new(value),
+        }
+    }
+
+    fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    fn try_claim(&self) -> Option<Option<T>> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: `claimed` transitioned `false -> true` with Acquire ordering,
+        // synchronizing with the prior owner's Release store in `release`.
+        Some(unsafe { (*self.slot.get()).take() })
+    }
+
+    /// Releases the claim and stashes `value` for the next claimant.
+    ///
+    /// # Safety
+    /// Caller must currently hold the claim acquired via [`Self::try_claim`].
+    unsafe fn release(&self, value: Option<T>) {
+        // SAFETY: Caller holds exclusive access to `slot`.
+        unsafe { *self.slot.get() = value };
+        self.claimed.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct TimeSeries {
-    pub list: Arc<AtomicStack<TimeSeriesNode>>,
-    path: Arc<Path>,
+    inner: Arc<TimeSeriesInner>,
+}
+
+struct TimeSeriesInner {
+    list: AtomicStack<TimeSeriesNode>,
+    path: Box<Path>,
     data_waker: Arc<WaitQueue>,
-    has_writer: Arc<AtomicBool>,
-    manifest: Arc<ManifestCell>,
-    structural: Arc<Mutex<()>>,
-    lifecycle_waker: Arc<WaitQueue>,
+    /// Exclusive claim bit plus stashed writer handle for the unsealed head node.
+    writer: WriterSlot<TimeSeriesNodeWriter>,
+    manifest: ManifestCell,
+    /// Serializes structural mutations (sealing, purging, installing, re-listing)
+    /// and holds the unsealed head reported by the peer's last complete listing.
+    structural: Mutex<Option<UnsealedHead>>,
+    lifecycle_waker: WaitQueue,
     seal_waker: Arc<WaitQueue>,
-    /// The longest data-time span the head node covers, in microseconds,
-    /// before a write rolls it. Zero means unbounded.
-    max_node_age: Arc<AtomicI64>,
-    /// The [`MirrorRun`] that last wrote here, or zero if no mirror ever
-    /// has. Any run at all tags the nodes the writer creates as
-    /// [`SpanSource::Mirrored`].
-    mirror_run: Arc<AtomicU64>,
-    /// A new mirror run began; the writer starts a fresh node on its next
-    /// sample, so no node spans the time a mirror was disconnected.
-    roll_pending: Arc<AtomicBool>,
-    /// The first sample the latest mirror run wrote, or `i64::MIN` before
-    /// any has. A peer's listed head reaches up to it, so the backfill a
-    /// head offers meets the live stream (see [`Self::head_seal`]).
-    run_start: Arc<AtomicI64>,
-    /// The head the peer's last complete listing reported, kept to be cut
-    /// again when a mirror run starts. Changed under `structural`.
-    peer_head: Arc<Mutex<Option<UnsealedHead>>>,
-    /// Bumped whenever the readable data changes (a write, nodes linked in
-    /// or out), so readers can tell cheaply whether anything they drew from
-    /// has moved. See [`TimeSeries::generation`].
-    generation: Arc<AtomicU64>,
+    /// Maximum data-time span in microseconds before a write rolls the head node. Zero is unbounded.
+    max_node_age: AtomicI64,
+    /// Last [`MirrorRun`] that wrote to this series, or zero if never mirrored.
+    mirror_run: AtomicU64,
+    /// Set when a new mirror run begins so the next write rolls to a fresh node.
+    roll_pending: AtomicBool,
+    /// First timestamp written by the latest mirror run, or `i64::MIN` before any write.
+    run_start: AtomicI64,
+    /// Incremented whenever readable data changes (writes, installs, or purges).
+    generation: AtomicU64,
+}
+
+impl Debug for TimeSeries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimeSeries")
+            .field("path", &self.inner.path)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One mirror connection's lifetime.
@@ -126,21 +175,45 @@ pub fn node_data_size(element_size: u64) -> u64 {
     )
 }
 
+/// Exclusive writer handle for a [`TimeSeriesNode`].
+pub struct TimeSeriesNodeWriter {
+    pub index: AppendLogWriter<Timestamp>,
+    pub data: AppendLogWriter<u64>,
+}
+
+impl TimeSeriesNodeWriter {
+    /// Appends one sample (`buf` followed by `timestamp`) to this node.
+    pub fn push(&mut self, timestamp: Timestamp, buf: &[u8]) -> Result<(), Error> {
+        if self.index.len() as usize + size_of::<Timestamp>() > self.index.capacity() {
+            return Err(Error::MapOverflow);
+        }
+        self.data.write(buf)?;
+        self.index.write(&timestamp.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn matches(&self, node: &TimeSeriesNode) -> bool {
+        Arc::ptr_eq(self.index.raw_mmap(), node.index.raw_mmap())
+    }
+}
+
 impl TimeSeriesNode {
     pub fn create(
         path: impl AsRef<Path>,
         start_timestamp: Timestamp,
         element_size: u64,
-    ) -> Result<Self, Error> {
+    ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
         let path = path.as_ref();
         std::fs::create_dir_all(path)?;
-        let index = AppendLog::with_size(NODE_SIZE, path.join("index"), start_timestamp)?;
-        let data = AppendLog::with_size(
+        let index = AppendLogWriter::with_size(NODE_SIZE, path.join("index"), start_timestamp)?;
+        let data = AppendLogWriter::with_size(
             node_data_size(element_size),
             path.join("data"),
             element_size,
         )?;
-        Ok(Self::from_logs(index, data))
+        let node = Self::from_logs(index.log(), data.log());
+        let writer = TimeSeriesNodeWriter { index, data };
+        Ok((node, writer))
     }
 
     pub(crate) fn from_logs(index: AppendLog<Timestamp>, data: AppendLog<u64>) -> Self {
@@ -159,9 +232,17 @@ impl TimeSeriesNode {
         Ok(Self::from_logs(index, data))
     }
 
+    pub(crate) fn open_writable(path: impl AsRef<Path>) -> Result<(Self, TimeSeriesNodeWriter), Error> {
+        let path = path.as_ref();
+        let index = AppendLogWriter::open(path.join("index"))?;
+        let data = AppendLogWriter::open(path.join("data"))?;
+        let node = Self::from_logs(index.log(), data.log());
+        let writer = TimeSeriesNodeWriter { index, data };
+        Ok((node, writer))
+    }
+
     pub fn timestamps(&self) -> &[Timestamp] {
-        <[Timestamp]>::ref_from_bytes(self.index.get(..).expect("couldn't get full range"))
-            .expect("mmep unaligned")
+        <[Timestamp]>::ref_from_bytes(self.index.data()).expect("timestamps mmap unaligned")
     }
 
     pub fn element_size(&self) -> usize {
@@ -210,9 +291,10 @@ fn around_nodes(start: i64, end: i64, resident: &[Extent]) -> SmallVec<[(i64, i6
         if cursor <= e.start {
             out.push((cursor, e.start));
         }
-        let after = match e.end > e.start {
-            true => e.end,
-            false => e.end.saturating_add(1),
+        let after = if e.end > e.start {
+            e.end
+        } else {
+            e.end.saturating_add(1)
         };
         cursor = cursor.max(after);
         if cursor > end {
@@ -343,27 +425,32 @@ fn reconcile_manifest(path: &Path, list: &AtomicStack<TimeSeriesNode>) -> Compon
     draft.into_manifest()
 }
 
-/// Timestamp-named node directories under `path`, oldest first. The stack
-/// makes the last-pushed node its head, so pushing in this order restores
-/// the newest-first iteration invariant that queries and the writer rely
-/// on; `read_dir` alone yields filesystem order, not time order.
+/// Timestamp-named node directories under `path`, oldest first.
+///
+/// Accepts both `<ts>` and `<ts>.<seq>` (used when a message log rolls over
+/// without advancing its timestamp) and ignores staging/fragment directories.
 pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut dirs: Vec<(i64, PathBuf)> = Vec::new();
+    let mut dirs: Vec<((i64, u64), PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let node_path = entry?.path();
         if !node_path.is_dir() {
             continue;
         }
-        let Some(start_ts) = node_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.parse::<i64>().ok())
-        else {
+        let Some(name) = node_path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        dirs.push((start_ts, node_path));
+        let key = match name.split_once('.') {
+            None => name.parse::<i64>().ok().map(|ts| (ts, 0u64)),
+            Some((ts, seq)) => ts
+                .parse::<i64>()
+                .ok()
+                .zip(seq.parse::<u64>().ok()),
+        };
+        if let Some(key) = key {
+            dirs.push((key, node_path));
+        }
     }
-    dirs.sort_unstable_by_key(|(start_ts, _)| *start_ts);
+    dirs.sort_unstable_by_key(|(key, _)| *key);
     Ok(dirs.into_iter().map(|(_, path)| path).collect())
 }
 
@@ -403,16 +490,14 @@ pub struct TimeSeriesNodeSlice {
 
 impl TimeSeriesNodeSlice {
     pub fn timestamps(&self) -> &[Timestamp] {
-        let start: usize = *self.range.start();
-        let mut end = *self.range.end();
-        if end >= self.node.timestamps().len() {
-            println!(
-                "End index out of bounds {end:?} >= {}",
-                self.node.timestamps().len()
-            );
-            end = self.node.timestamps().len().saturating_sub(1);
+        let timestamps = self.node.timestamps();
+        let start = *self.range.start();
+        let end = *self.range.end();
+        if start > end || timestamps.is_empty() {
+            return &[];
         }
-        &self.node.timestamps()[start..=end]
+        let end = end.min(timestamps.len() - 1);
+        &timestamps[start..=end]
     }
 
     pub fn data(&self) -> &[u8] {
@@ -525,59 +610,84 @@ impl TimestampRef {
 }
 
 impl TimeSeries {
+    /// Returns the newest-first stack of resident nodes in this series.
+    pub fn list(&self) -> &AtomicStack<TimeSeriesNode> {
+        &self.inner.list
+    }
+
     pub fn create(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self {
-            list: Arc::new(AtomicStack::new()),
-            path: Arc::from(path.as_ref()),
-            data_waker: Arc::new(WaitQueue::new()),
-            has_writer: Arc::new(AtomicBool::new(false)),
-            manifest: Arc::new(ManifestCell::default()),
-            structural: Arc::new(Mutex::new(())),
-            lifecycle_waker: Arc::new(WaitQueue::new()),
-            seal_waker: Arc::new(WaitQueue::new()),
-            max_node_age: Arc::new(AtomicI64::new(0)),
-            mirror_run: Arc::new(AtomicU64::new(0)),
-            roll_pending: Arc::new(AtomicBool::new(false)),
-            run_start: Arc::new(AtomicI64::new(i64::MIN)),
-            peer_head: Arc::new(Mutex::new(None)),
-            generation: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(TimeSeriesInner {
+                list: AtomicStack::new(),
+                path: path.as_ref().into(),
+                data_waker: Arc::new(WaitQueue::new()),
+                writer: WriterSlot::new(None),
+                manifest: ManifestCell::default(),
+                structural: Mutex::new(None),
+                lifecycle_waker: WaitQueue::new(),
+                seal_waker: Arc::new(WaitQueue::new()),
+                max_node_age: AtomicI64::new(0),
+                mirror_run: AtomicU64::new(0),
+                roll_pending: AtomicBool::new(false),
+                run_start: AtomicI64::new(i64::MIN),
+                generation: AtomicU64::new(0),
+            }),
         })
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        let list = Arc::new(AtomicStack::new());
+        let list = AtomicStack::new();
+        let mut head_writer = None;
 
         if path.exists() {
             remove_stale_staging_dirs(path);
-            for node_path in node_dirs_oldest_first(path)? {
-                match TimeSeriesNode::open(&node_path) {
-                    Ok(node) => {
-                        list.push(node);
+            let dirs = node_dirs_oldest_first(path)?;
+            let last_idx = dirs.len().saturating_sub(1);
+            for (i, node_path) in dirs.into_iter().enumerate() {
+                if i == last_idx {
+                    match TimeSeriesNode::open_writable(&node_path) {
+                        Ok((node, writer)) => {
+                            list.push(node);
+                            head_writer = Some(writer);
+                        }
+                        Err(e) => {
+                            warn!(?node_path, ?e, "failed to open time series node");
+                        }
                     }
-                    Err(e) => {
-                        warn!(?node_path, ?e, "failed to open time series node");
+                } else {
+                    match TimeSeriesNode::open(&node_path) {
+                        Ok(node) => {
+                            list.push(node);
+                        }
+                        Err(e) => {
+                            warn!(?node_path, ?e, "failed to open time series node");
+                        }
                     }
                 }
             }
         }
 
         let manifest = reconcile_manifest(path, &list);
+        if list.head().is_some_and(|head| is_sealed(&manifest, &head)) {
+            head_writer = None;
+        }
         Ok(Self {
-            list,
-            path: Arc::from(path),
-            data_waker: Arc::new(WaitQueue::new()),
-            has_writer: Arc::new(AtomicBool::new(false)),
-            manifest: Arc::new(ManifestCell::new(manifest)),
-            structural: Arc::new(Mutex::new(())),
-            lifecycle_waker: Arc::new(WaitQueue::new()),
-            seal_waker: Arc::new(WaitQueue::new()),
-            max_node_age: Arc::new(AtomicI64::new(0)),
-            mirror_run: Arc::new(AtomicU64::new(0)),
-            roll_pending: Arc::new(AtomicBool::new(false)),
-            run_start: Arc::new(AtomicI64::new(i64::MIN)),
-            peer_head: Arc::new(Mutex::new(None)),
-            generation: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(TimeSeriesInner {
+                list,
+                path: path.into(),
+                data_waker: Arc::new(WaitQueue::new()),
+                writer: WriterSlot::new(head_writer),
+                manifest: ManifestCell::new(manifest),
+                structural: Mutex::new(None),
+                lifecycle_waker: WaitQueue::new(),
+                seal_waker: Arc::new(WaitQueue::new()),
+                max_node_age: AtomicI64::new(0),
+                mirror_run: AtomicU64::new(0),
+                roll_pending: AtomicBool::new(false),
+                run_start: AtomicI64::new(i64::MIN),
+                generation: AtomicU64::new(0),
+            }),
         })
     }
 
@@ -587,27 +697,27 @@ impl TimeSeries {
     pub(crate) fn snapshot_nodes(
         &self,
     ) -> (Arc<ComponentManifest>, Vec<Arc<AtomicNode<TimeSeriesNode>>>) {
-        let _guard = self.structural.lock().unwrap();
+        let _guard = self.inner.structural.lock().unwrap();
         (
-            self.manifest.load(),
-            self.list.iter().filter(|node| !node.fragment).collect(),
+            self.inner.manifest.load(),
+            self.inner.list.iter().filter(|node| !node.fragment).collect(),
         )
     }
 
     /// The current sealed-span snapshot.
     pub fn manifest(&self) -> Arc<ComponentManifest> {
-        self.manifest.load()
+        self.inner.manifest.load()
     }
 
     /// Classify how much of `range` is locally answerable, appending the
     /// remote-only sub-ranges to `gaps`. Never blocks and never allocates
     /// beyond `gaps`' spill; safe to call from a render loop.
     pub fn coverage(&self, range: Range<Timestamp>, gaps: &mut GapVec) -> Coverage {
-        self.manifest.load().gaps(&range, gaps);
+        self.inner.manifest.load().gaps(&range, gaps);
         if gaps.is_empty() {
             return Coverage::Complete;
         }
-        let any_resident = self.list.iter().any(|node| {
+        let any_resident = self.inner.list.iter().any(|node| {
             let timestamps = node.timestamps();
             match (timestamps.first(), timestamps.last()) {
                 (Some(start), Some(end)) => start.0 < range.end.0 && range.start.0 <= end.0,
@@ -632,7 +742,7 @@ impl TimeSeries {
     /// a backfill asks ("what must I compute?") where hydration asks
     /// [`Self::coverage`] ("what must I fetch?").
     pub fn uncovered(&self, range: Range<Timestamp>, out: &mut RangeVec) {
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         // Inclusive `(start, end)` pairs; residency and state are
         // irrelevant here, only whether anything claims the time. A seal
         // claims its whole range even where local data shadows it.
@@ -643,7 +753,7 @@ impl TimeSeries {
             .chain(manifest.shadowed.iter())
             .map(|seal| (seal.start_ts.0, seal.end_ts.0))
             .collect();
-        claimed.extend(self.list.iter().filter_map(|node| {
+        claimed.extend(self.inner.list.iter().filter_map(|node| {
             let timestamps = node.timestamps();
             Some((timestamps.first()?.0, timestamps.last()?.0))
         }));
@@ -684,7 +794,7 @@ impl TimeSeries {
     pub fn touch(&self, range: Range<Timestamp>, now: Instant) {
         let stamp = LastAccess::stamp(now);
         let end = range.end.0.max(range.start.0.saturating_add(1));
-        for node in self.list.iter() {
+        for node in self.inner.list.iter() {
             let Some(first) = node.timestamps().first() else {
                 continue;
             };
@@ -697,7 +807,7 @@ impl TimeSeries {
             }
         }
         // A fragment that held no samples has no node to touch.
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         for fragment in manifest.fragments_in(range.start.0, end) {
             fragment.access.touch(stamp);
         }
@@ -708,17 +818,17 @@ impl TimeSeries {
     /// when the run is unchanged.
     pub fn enter_mirror_run(&self, run: MirrorRun) {
         let run = run.0.get();
-        if self.mirror_run.load(Ordering::Relaxed) != run
-            && self.mirror_run.swap(run, Ordering::AcqRel) != run
+        if self.inner.mirror_run.load(Ordering::Relaxed) != run
+            && self.inner.mirror_run.swap(run, Ordering::AcqRel) != run
         {
-            self.roll_pending.store(true, Ordering::Release);
+            self.inner.roll_pending.store(true, Ordering::Release);
         }
     }
 
     /// Whether a mirror run has written here.
     #[cfg(test)]
     pub(crate) fn is_mirrored(&self) -> bool {
-        self.mirror_run.load(Ordering::Acquire) != 0
+        self.inner.mirror_run.load(Ordering::Acquire) != 0
     }
 
     /// Seal every resident node the writer has rolled past, summarize it,
@@ -726,12 +836,12 @@ impl TimeSeries {
     /// Runs on the lifecycle task; checksums and fsyncs
     /// make it unsuitable for hot paths.
     pub fn seal_rolled_nodes(&self) -> Result<bool, Error> {
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let _guard = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let mut sealed: Vec<NodeSpan> = Vec::new();
         // Newest-first; the first node is the live head and must not be
         // sealed — the writer may still be appending to it.
-        for node in self.list.iter().skip(1) {
+        for node in self.inner.list.iter().skip(1) {
             if node.fragment {
                 continue;
             }
@@ -744,7 +854,7 @@ impl TimeSeries {
             {
                 continue;
             }
-            let node_dir = self.path.join(start_ts.0.to_string());
+            let node_dir = self.inner.path.join(start_ts.0.to_string());
             let seal = match SealRecord::read(&node_dir)? {
                 Some(seal) => seal,
                 None => match seal_node(&node, &node_dir)? {
@@ -762,12 +872,12 @@ impl TimeSeries {
         else {
             return Ok(false);
         };
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         self.publish_manifest(true, |draft| {
             draft.spans.extend(sealed);
             draft.derive(&resident, Some(touched), []);
         })?;
-        self.seal_waker.wake_all();
+        self.inner.seal_waker.wake_all();
         Ok(true)
     }
 
@@ -776,7 +886,7 @@ impl TimeSeries {
     /// splicing one in. Either way new history has become final and
     /// derivations over sealed data can advance.
     pub fn seal_waiter(&self) -> Arc<WaitQueue> {
-        self.seal_waker.clone()
+        self.inner.seal_waker.clone()
     }
 
     /// Bound the head node's data-time age; the writer rolls (and so the
@@ -785,12 +895,12 @@ impl TimeSeries {
     /// 32 MB head would otherwise never fill — sealed spans are the only
     /// thing manifest seeding ships to mirrors.
     pub fn set_max_node_age(&self, age: Duration) {
-        self.max_node_age
-            .store(age.as_micros() as i64, Ordering::Relaxed);
+        let micros = i64::try_from(age.as_micros()).unwrap_or(i64::MAX);
+        self.inner.max_node_age.store(micros, Ordering::Relaxed);
     }
 
     fn max_node_age_us(&self) -> Option<i64> {
-        match self.max_node_age.load(Ordering::Relaxed) {
+        match self.inner.max_node_age.load(Ordering::Relaxed) {
             0 => None,
             age => Some(age),
         }
@@ -803,21 +913,21 @@ impl TimeSeries {
         let mut run_start = i64::MIN;
         loop {
             if let Err(err) = self.seal_rolled_nodes() {
-                warn!(?err, path = ?self.path, "failed to seal rolled nodes");
+                warn!(?err, path = ?self.inner.path, "failed to seal rolled nodes");
             }
-            let started = self.run_start.load(Ordering::Acquire);
+            let started = self.inner.run_start.load(Ordering::Acquire);
             if started != run_start {
                 run_start = started;
                 if let Err(err) = self.meet_mirror_run() {
-                    warn!(?err, path = ?self.path, "failed to extend a peer's head");
+                    warn!(?err, path = ?self.inner.path, "failed to extend a peer's head");
                 }
             }
-            let _ = self.lifecycle_waker.wait().await;
+            let _ = self.inner.lifecycle_waker.wait().await;
         }
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// Claim the remote-only span keyed `cover_start` for fetching, along
@@ -831,8 +941,8 @@ impl TimeSeries {
     /// what is left of it lies above an unsealed head, where no install
     /// could land.
     pub fn begin_fetch(&self, cover_start: Timestamp) -> Option<NodeSpan> {
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let _guard = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let span = *manifest.span(cover_start)?;
         let claimed = |s: &NodeSpan| s.seal == span.seal && s.state == SpanState::Fetching;
         if span.state != SpanState::RemoteOnly
@@ -845,7 +955,7 @@ impl TimeSeries {
         if ceiling.is_some_and(|c| span.cover_end >= c) {
             return None;
         }
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         self.publish_manifest(false, |draft| {
             draft
                 .spans
@@ -858,24 +968,25 @@ impl TimeSeries {
             }
         })
         .expect("non-persisted manifest publish cannot fail");
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         manifest.spans.iter().find(|s| claimed(s)).copied()
     }
 
     /// The start of an unsealed head, which nothing may be installed above.
     fn install_ceiling(&self) -> Option<Timestamp> {
-        let head = self.list.head()?;
+        let head = self.inner.list.head()?;
         let start = *head.timestamps().first()?;
-        let sealed = is_sealed(&self.manifest.load(), &head);
-        (!sealed || self.has_writer.load(Ordering::Acquire)).then_some(start)
+        let sealed = is_sealed(&self.inner.manifest.load(), &head);
+        (!sealed || self.inner.writer.is_claimed()).then_some(start)
     }
 
     /// Release a fetch claim after a failed download so a later request
     /// can retry. The seal is re-derived against what is resident now
     /// rather than restored, since residency may have moved meanwhile.
     pub fn abort_fetch(&self, cover_start: Timestamp) {
-        let _guard = self.structural.lock().unwrap();
+        let _guard = self.inner.structural.lock().unwrap();
         let Some(claimed) = self
+            .inner
             .manifest
             .load()
             .span(cover_start)
@@ -884,7 +995,7 @@ impl TimeSeries {
         else {
             return;
         };
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         self.publish_manifest(false, |draft| {
             draft
                 .spans
@@ -898,8 +1009,8 @@ impl TimeSeries {
     /// Persisted — the ack is what licenses a later purge, so it must
     /// survive restarts.
     pub fn mark_acked(&self, start_ts: Timestamp) -> Result<(), Error> {
-        let _guard = self.structural.lock().unwrap();
-        if self.manifest.load().span(start_ts).is_none() {
+        let _guard = self.inner.structural.lock().unwrap();
+        if self.inner.manifest.load().span(start_ts).is_none() {
             return Ok(());
         }
         self.publish_manifest(true, |draft| {
@@ -939,8 +1050,8 @@ impl TimeSeries {
     /// those of any fragments that went with it), or `None` if it purged
     /// nothing.
     pub(crate) fn purge_span_freed(&self, start_ts: Timestamp) -> Result<Option<u64>, Error> {
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let _guard = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let Some(span) = manifest
             .span(start_ts)
             .copied()
@@ -957,6 +1068,7 @@ impl TimeSeries {
             };
         };
         let Some(node) = self
+            .inner
             .list
             .iter()
             .find(|n| !n.fragment && n.timestamps().first() == Some(&start_ts))
@@ -968,10 +1080,11 @@ impl TimeSeries {
             return Ok(None);
         }
         let node_is_head = self
+            .inner
             .list
             .head()
             .is_some_and(|head| Arc::ptr_eq(&head, &node));
-        if node_is_head && self.has_writer.load(Ordering::Acquire) {
+        if node_is_head && self.inner.writer.is_claimed() {
             return Ok(None);
         }
         let (start, end) = (span.seal.start_ts.0, span.seal.end_ts.0);
@@ -986,7 +1099,7 @@ impl TimeSeries {
                 .sum::<u64>();
 
         if mirrored {
-            let resident = extents(self.list.iter(), gone.nodes.last());
+            let resident = extents(self.inner.list.iter(), gone.nodes.last());
             self.unlink_nodes(&gone, start_ts)?;
             self.publish_manifest(true, |draft| {
                 draft.spans.retain(|s| s.cover_start != start_ts);
@@ -1014,8 +1127,8 @@ impl TimeSeries {
     fn unlink_nodes(&self, gone: &Superseded, start_ts: Timestamp) -> Result<(), Error> {
         self.link(Vec::new(), &gone.nodes)?;
         gone.delete();
-        std::fs::remove_dir_all(self.path.join(start_ts.0.to_string()))?;
-        std::fs::File::open(&self.path)?.sync_all()?;
+        std::fs::remove_dir_all(self.inner.path.join(start_ts.0.to_string()))?;
+        sync_dir(&self.inner.path)?;
         Ok(())
     }
 
@@ -1028,8 +1141,8 @@ impl TimeSeries {
     /// The claim leaves the manifest before the node leaves the list, so a
     /// reader never sees the stretch reported held with its samples gone.
     pub fn purge_fragment(&self, start: Timestamp) -> Result<bool, Error> {
-        let _guard = self.structural.lock().unwrap();
-        self.purge_fragment_locked(&self.manifest.load(), start)
+        let _guard = self.inner.structural.lock().unwrap();
+        self.purge_fragment_locked(&self.inner.manifest.load(), start)
     }
 
     fn purge_fragment_locked(
@@ -1085,7 +1198,7 @@ impl TimeSeries {
         timestamps: &[Timestamp],
         data: &[u8],
     ) -> Result<SmallVec<[Range<Timestamp>; 2]>, Error> {
-        if data.len() != timestamps.len() * element_size || element_size == 0 {
+        if element_size == 0 || timestamps.len().checked_mul(element_size) != Some(data.len()) {
             return Err(Error::SchemaMismatch);
         }
         if timestamps.windows(2).any(|w| w[1].0 < w[0].0) {
@@ -1101,8 +1214,8 @@ impl TimeSeries {
         if covered.end.0 <= covered.start.0 {
             return Ok(claimed);
         }
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let _guard = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let mut gaps = GapVec::new();
         manifest.gaps(&covered, &mut gaps);
         let mut runs: Vec<(i64, i64)> = gaps
@@ -1112,7 +1225,7 @@ impl TimeSeries {
             .collect();
         runs.sort_unstable();
         let ceiling = self.install_ceiling().map(|c| c.0);
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         let mut stretches: Vec<(i64, i64)> = Vec::new();
         for (start, end) in runs {
             let end = ceiling.map_or(end, |c| end.min(c - 1));
@@ -1134,7 +1247,7 @@ impl TimeSeries {
             if !held(t) {
                 return 0;
             }
-            self.list
+            self.inner.list
                 .iter()
                 .filter(|node| !node.fragment)
                 .map(|node| {
@@ -1166,7 +1279,7 @@ impl TimeSeries {
                 };
                 if lo < hi {
                     let (staging, seal) = crate::store::NodeStaging::of_samples(
-                        &self.path,
+                        &self.inner.path,
                         &timestamps[lo..hi],
                         element_size,
                         &data[lo * element_size..hi * element_size],
@@ -1191,7 +1304,7 @@ impl TimeSeries {
             return Err(err);
         }
         self.publish_manifest(false, |draft| draft.fragments.extend(fragments))?;
-        self.data_waker.wake_all();
+        self.inner.data_waker.wake_all();
         Ok(claimed)
     }
 
@@ -1201,13 +1314,13 @@ impl TimeSeries {
     /// never reveals state the disk does not back. Caller holds the
     /// structural mutex.
     fn publish_manifest(&self, persist: bool, f: impl FnOnce(&mut Draft)) -> Result<(), Error> {
-        let mut draft = Draft::of(&self.manifest.load());
+        let mut draft = Draft::of(&self.inner.manifest.load());
         f(&mut draft);
         let next = draft.into_manifest();
         if persist {
-            next.write_to(&self.path)?;
+            next.write_to(&self.inner.path)?;
         }
-        self.manifest.store(next);
+        self.inner.manifest.store(next);
         Ok(())
     }
 
@@ -1223,7 +1336,7 @@ impl TimeSeries {
         seal: &SealRecord,
         source: SpanSource,
     ) -> Result<(), Error> {
-        let _guard = self.structural.lock().unwrap();
+        let _guard = self.inner.structural.lock().unwrap();
         self.install_node_locked(staging, seal, source, false)
     }
 
@@ -1240,7 +1353,7 @@ impl TimeSeries {
         source: SpanSource,
         tie: bool,
     ) -> Result<(), Error> {
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         if let Some(span) = manifest.span(seal.start_ts)
             && span.state == SpanState::Resident
         {
@@ -1255,9 +1368,9 @@ impl TimeSeries {
         tag_source(staging.dir(), source)?;
         let (_node_dir, node) = staging.commit(seal)?;
         self.link(vec![node], &superseded.nodes)?;
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         self.publish_manifest(true, |draft| {
-            // A whole remote span this node fulfils gives way to it.
+            // Replace any whole remote span superseded by this installed node.
             draft
                 .spans
                 .retain(|s| !(s.cover_start == seal.start_ts && s.seal == *seal));
@@ -1287,10 +1400,10 @@ impl TimeSeries {
             draft.derive(&resident, Some(seal.start_ts.0..=seal.end_ts.0), []);
         })?;
         superseded.delete();
-        self.data_waker.wake_all();
+        self.inner.data_waker.wake_all();
         // A span that arrives whole is as final as one the lifecycle task
         // seals, and the LoD engine sleeps on this queue.
-        self.seal_waker.wake_all();
+        self.inner.seal_waker.wake_all();
         Ok(())
     }
 
@@ -1321,9 +1434,9 @@ impl TimeSeries {
         replaced: &[Arc<AtomicNode<TimeSeriesNode>>],
     ) -> Result<(), Error> {
         use crate::store::StoreError;
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         let mut newer = false;
-        for node in self.list.iter() {
+        for node in self.inner.list.iter() {
             if replaced.iter().any(|r| Arc::ptr_eq(r, &node)) {
                 continue;
             }
@@ -1338,14 +1451,14 @@ impl TimeSeries {
             }
             newer |= start.0 > seal.start_ts.0;
         }
-        if !newer && let Some(head) = self.list.head() {
+        if !newer && let Some(head) = self.inner.list.head() {
             // The head is the live writer's working node iff it is
             // unsealed; an archive's head is always sealed. Reject above an
             // unsealed head (the window after reopen, before the first live
             // sample, that a `has_writer`-only guard misses) or whenever a
             // writer is live (covers an empty-timestamp head).
             let head_unsealed = !head.timestamps().is_empty() && !is_sealed(&manifest, &head);
-            if head_unsealed || self.has_writer.load(Ordering::Acquire) {
+            if head_unsealed || self.inner.writer.is_claimed() {
                 return Err(
                     StoreError::Other("span is newer than the live head".to_string()).into(),
                 );
@@ -1376,7 +1489,7 @@ impl TimeSeries {
                 _ => (i64::MAX, i64::MAX),
             }
         };
-        if self.list.replace(replaced, nodes, |a, b| key(a) > key(b)) {
+        if self.inner.list.replace(replaced, nodes, |a, b| key(a) > key(b)) {
             self.bump_generation();
             Ok(())
         } else {
@@ -1419,7 +1532,7 @@ impl TimeSeries {
         if starts.is_empty() {
             return Vec::new();
         }
-        self.list
+        self.inner.list
             .iter()
             .filter(|node| {
                 node.fragment
@@ -1448,8 +1561,8 @@ impl TimeSeries {
         staging: crate::store::NodeStaging,
         seal: &SealRecord,
     ) -> Result<(), Error> {
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let _guard = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let pieces: SmallVec<[NodeSpan; 2]> = manifest
             .spans
             .iter()
@@ -1504,13 +1617,13 @@ impl TimeSeries {
         if let Err(err) = self.link(nodes, &superseded.nodes) {
             for (_, piece_seal) in &landed {
                 if let Some(piece_seal) = piece_seal {
-                    let dir = self.path.join(piece_seal.start_ts.0.to_string());
+                    let dir = self.inner.path.join(piece_seal.start_ts.0.to_string());
                     let _ = std::fs::remove_dir_all(dir);
                 }
             }
             return Err(err);
         }
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         let remote = RemoteSeal::of(&pieces[0]);
         self.publish_manifest(true, |draft| {
             // Pieces left above an unsealed head re-derive with the rest.
@@ -1533,14 +1646,14 @@ impl TimeSeries {
         })?;
         superseded.delete();
         if landed.iter().any(|(_, piece_seal)| piece_seal.is_some()) {
-            self.data_waker.wake_all();
-            self.seal_waker.wake_all();
+            self.inner.data_waker.wake_all();
+            self.inner.seal_waker.wake_all();
         }
         installed
     }
 
     /// Stage `samples` as one sealed node and splice it in behind the live
-    /// head. Backfill's counterpart to the writer: [`TimerSeriesWriter`]
+    /// head. Backfill's counterpart to the writer: [`TimeSeriesWriter`]
     /// only ever appends forward, so history computed after the fact has
     /// to arrive as a node of its own. Returns the installed seal so the
     /// caller can refresh bookkeeping derived from it (the DB's earliest
@@ -1560,8 +1673,8 @@ impl TimeSeries {
         let Some(&(start_ts, _)) = samples.peek() else {
             return Ok(None);
         };
-        let staging = crate::store::NodeStaging::with_capacity(
-            &self.path,
+        let mut staging = crate::store::NodeStaging::with_capacity(
+            &self.inner.path,
             start_ts,
             element_size as u64,
             samples.size_hint().0,
@@ -1589,13 +1702,13 @@ impl TimeSeries {
     /// One snapshot publish regardless of input size, so seeding a year
     /// of spans costs a single sort and fsync.
     ///
-    /// Every seal is recorded, whatever it overlaps. Its coverage is its
-    /// range minus what this side already holds: pieces before, after or
-    /// between local data (the peer sealed across a mirror's connect, or
-    /// while it was disconnected), or nothing at all, in which case the
-    /// seal is kept shadowed until that local data goes away. Idempotent:
-    /// re-merging known seals adds nothing. Returns the number of seals
-    /// recorded.
+    /// Records remote seals as fetchable [`SpanState::RemoteOnly`] coverage
+    /// where not already overlapped by local data.
+    ///
+    /// Seals fully overlapped by local data are kept in
+    /// [`ComponentManifest::shadowed`] until overlapping local data is purged.
+    /// Idempotent: already-recorded seals are ignored. Returns the number of
+    /// newly recorded seals.
     pub fn merge_remote_spans(
         &self,
         seals: impl IntoIterator<Item = SealRecord>,
@@ -1660,7 +1773,7 @@ impl TimeSeries {
         if head.count == 0 || listed_end < start {
             return None;
         }
-        let run_start = self.run_start.load(Ordering::Acquire);
+        let run_start = self.inner.run_start.load(Ordering::Acquire);
         let reach = match run_start {
             i64::MIN => listed_end,
             run_start => listed_end.max(run_start - 1),
@@ -1692,7 +1805,7 @@ impl TimeSeries {
     /// counts here, where a listing taken from the same snapshot omits it.
     pub fn unsealed_head(&self, manifest: &ComponentManifest) -> Option<UnsealedHead> {
         let mut head: Option<UnsealedHead> = None;
-        for node in self.list.iter() {
+        for node in self.inner.list.iter() {
             if is_sealed(manifest, &node) {
                 continue;
             }
@@ -1722,20 +1835,17 @@ impl TimeSeries {
         complete: bool,
         head: Option<UnsealedHead>,
     ) -> Result<usize, Error> {
-        let _guard = self.structural.lock().unwrap();
-        let manifest = self.manifest.load();
+        let mut listed = self.inner.structural.lock().unwrap();
+        let manifest = self.inner.manifest.load();
         let old_head = manifest
             .spans
             .iter()
             .find(|s| s.source == SpanSource::PeerHead)
             .map(|s| s.seal);
-        let head = {
-            let mut listed = self.peer_head.lock().unwrap();
-            if complete {
-                *listed = head;
-            }
-            *listed
-        };
+        if complete {
+            *listed = head;
+        }
+        let head = *listed;
         let new_head = head.and_then(|head| self.head_seal(head));
         let head_moved = old_head != new_head;
         seals.retain(|seal| seal.count > 0 && seal.start_ts.0 <= seal.end_ts.0);
@@ -1819,7 +1929,7 @@ impl TimeSeries {
             .chain(old_head.iter().filter(|_| head_moved))
             .map(|s| s.start_ts.0..=s.end_ts.0)
             .reduce(|a, b| *a.start().min(b.start())..=*a.end().max(b.end()));
-        let resident = extents(self.list.iter(), None);
+        let resident = extents(self.inner.list.iter(), None);
         let head = new_head.filter(|_| head_moved).map(|seal| RemoteSeal {
             seal,
             source: SpanSource::PeerHead,
@@ -1839,7 +1949,9 @@ impl TimeSeries {
                 }
             }
             if complete {
-                draft.settled.retain(|s| listed_at(s.seal_start, s.checksum));
+                draft
+                    .settled
+                    .retain(|s| listed_at(s.seal_start, s.checksum));
             }
             draft.derive(
                 &resident,
@@ -1850,18 +1962,14 @@ impl TimeSeries {
         Ok(count)
     }
 
-    /// Estimate how many samples fall inside `range`, counting sealed
-    /// spans from the manifest and the live head from its index — no
-    /// payload access. This is the cost signal plots use to decide
-    /// whether a window is renderable raw or needs the envelope.
+    /// Estimates the number of samples within `range` using sealed manifest
+    /// counts and unsealed node indices without reading payload data.
     pub fn estimate_samples(&self, range: Range<Timestamp>) -> u64 {
-        let manifest = self.manifest.load();
+        let manifest = self.inner.manifest.load();
         let mut total = manifest.count_in(&range);
-        // Add every resident node the manifest hasn't sealed yet — the
-        // live head plus any nodes rolled off the writer but not yet
-        // sealed. Counting only the head left those rolled-but-unsealed
-        // nodes invisible, skewing the panel's raw/LoD switchover.
-        for node in self.list.iter() {
+        // Include every resident node not yet recorded in the manifest (the
+        // live head and any rolled nodes awaiting sealing).
+        for node in self.inner.list.iter() {
             let timestamps = node.timestamps();
             if timestamps.is_empty() {
                 continue;
@@ -1879,7 +1987,7 @@ impl TimeSeries {
     }
 
     pub fn start_timestamp(&self) -> Option<Timestamp> {
-        self.list
+        self.inner.list
             .iter()
             .filter_map(|node| node.timestamps().first().copied())
             .min()
@@ -1890,7 +1998,7 @@ impl TimeSeries {
     /// are skipped. Use this when consumers want to walk the entire
     /// component (e.g., XY plot pairing) without a time-range cull.
     pub fn iter_node_slices(&self) -> impl Iterator<Item = TimeSeriesNodeSlice> + '_ {
-        self.list.iter().filter_map(|node| {
+        self.inner.list.iter().filter_map(|node| {
             let len = node.timestamps().len();
             if len == 0 {
                 return None;
@@ -1903,7 +2011,7 @@ impl TimeSeries {
     }
 
     pub fn get(&self, timestamp: Timestamp) -> Option<TimestampRef> {
-        for node in self.list.iter() {
+        for node in self.inner.list.iter() {
             let timestamps = node.timestamps();
             let Ok(index) = timestamps.binary_search(&timestamp) else {
                 continue;
@@ -1927,7 +2035,7 @@ impl TimeSeries {
         timestamp: Timestamp,
         inclusive: bool,
     ) -> Option<TimestampRef> {
-        let head = self.list.head()?;
+        let head = self.inner.list.head()?;
         Self::binary_search_nearest_from(head, timestamp, inclusive)
     }
 
@@ -1943,15 +2051,6 @@ impl TimeSeries {
         timestamp: Timestamp,
         inclusive: bool,
     ) -> Option<TimestampRef> {
-        // three different cases per node
-        // 1. Timestamp > node.end
-        //   a. prev_node.end.dist(timestamp) < node.start.dist(timestamp) then prev_node.end
-        //   b. prev_node.end.dist(timestamp) > node.start.dist(timestamp) then node.start
-        // 2. Timestamp < node.start
-        //  set prev_node  and skip node
-        // 3. Timestamp is within node.start..node.end
-        //  node.timestamps.bst(timestamp)
-
         let mut prev_node: Option<TimestampRef> = None;
         for node in AtomicStackIter::new(ArcAtomic::from(head)) {
             let timestamps = node.timestamps();
@@ -1960,40 +2059,40 @@ impl TimeSeries {
             };
             if timestamp.0 > end.0 {
                 if let Some(prev) = &prev_node
-                    && prev.timestamp.0.abs_diff(timestamp.0) < start.0.abs_diff(timestamp.0)
+                    && prev.timestamp.0.abs_diff(timestamp.0) < end.0.abs_diff(timestamp.0)
                 {
                     return prev_node;
                 }
+                let index = timestamps.len() - 1;
                 return Some(TimestampRef {
-                    timestamp: *start,
-                    index: node.timestamps().len().saturating_sub(inclusive as usize),
+                    timestamp: *end,
+                    index,
                     node,
                 });
             }
             if timestamp.0 < start.0 {
                 prev_node = Some(TimestampRef {
-                    timestamp: *end,
+                    timestamp: *start,
                     index: 0,
                     node,
                 });
                 continue;
             }
-            if timestamp.0 >= start.0 && timestamp.0 <= end.0 {
-                // Within a node, ties resolve to the first equal sample
-                // before `timestamp` and the last after it.
-                let index = match inclusive {
-                    false => timestamps.partition_point(|t| t.0 < timestamp.0),
-                    true => timestamps
-                        .partition_point(|t| t.0 <= timestamp.0)
-                        .saturating_sub(1),
-                };
-                let timestamp = timestamps[index];
-                return Some(TimestampRef {
-                    timestamp,
-                    node,
-                    index,
-                });
-            }
+            // Within a node, ties resolve to the first equal sample when
+            // `inclusive` is false and the last when `inclusive` is true.
+            let index = if inclusive {
+                timestamps
+                    .partition_point(|t| t.0 <= timestamp.0)
+                    .saturating_sub(1)
+            } else {
+                timestamps.partition_point(|t| t.0 < timestamp.0)
+            };
+            let timestamp = timestamps[index];
+            return Some(TimestampRef {
+                timestamp,
+                node,
+                index,
+            });
         }
 
         prev_node
@@ -2003,7 +2102,7 @@ impl TimeSeries {
         // Capture the head once so both endpoint searches run over the
         // same immutable spine; nodes and `prev` links never mutate once
         // published, so the snapshot stays consistent for the query.
-        let head = self.list.head()?;
+        let head = self.inner.list.head()?;
         let start = Self::first_at_or_after(head.clone(), range.start);
         let end = Self::last_at_or_before(head.clone(), range.end);
         match (start, end) {
@@ -2081,25 +2180,25 @@ impl TimeSeries {
     }
 
     pub async fn wait(&self) {
-        let _ = self.data_waker.wait().await;
+        let _ = self.inner.data_waker.wait().await;
     }
 
     /// A counter that changes whenever the readable data does. Equal values
     /// mean nothing was written, linked in or unlinked in between.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn waiter(&self) -> Arc<WaitQueue> {
-        self.data_waker.clone()
+        self.inner.data_waker.clone()
     }
 
     pub fn latest(&self) -> Option<TimestampRef> {
-        let head = self.list.head()?;
+        let head = self.inner.list.head()?;
         let index = head.timestamps().len().checked_sub(1)?;
         Some(TimestampRef {
             timestamp: head.timestamps()[index],
@@ -2109,34 +2208,43 @@ impl TimeSeries {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.list.head().is_none()
+        self.latest().is_none()
     }
 
-    pub fn writer(&self) -> Option<TimerSeriesWriter> {
-        if self.has_writer.swap(true, Ordering::Acquire) {
-            None
-        } else {
-            Some(TimerSeriesWriter {
-                time_series: self.clone(),
-                current: None,
-                run: 0,
-            })
-        }
+    pub fn writer(&self) -> Option<TimeSeriesWriter> {
+        let stashed = self.inner.writer.try_claim()?;
+        let current = match (self.inner.list.head(), stashed) {
+            (Some(head), Some(writer)) if writer.matches(&head) => Some((head, writer)),
+            _ => None,
+        };
+        Some(TimeSeriesWriter {
+            time_series: self.clone(),
+            current,
+            run: 0,
+        })
     }
 }
 
-pub struct TimerSeriesWriter {
+pub struct TimeSeriesWriter {
     time_series: TimeSeries,
-    /// The node this writer last appended to. When the head is a node we
-    /// have not written (first write, reopen, a structural splice, or an
+    /// The node and exclusive writer handle this writer last appended to.
+    /// When the head changes (first write, reopen, a structural splice, or an
     /// installed node), we re-check that it is safe to append.
-    current: Option<Arc<AtomicNode<TimeSeriesNode>>>,
+    current: Option<(Arc<AtomicNode<TimeSeriesNode>>, TimeSeriesNodeWriter)>,
     /// The mirror run this writer last pushed for, so it notices the
     /// first sample of the next one.
     run: u64,
 }
 
-impl TimerSeriesWriter {
+impl Drop for TimeSeriesWriter {
+    fn drop(&mut self) {
+        let writer = self.current.take().map(|(_, writer)| writer);
+        // SAFETY: `TimeSeriesWriter` holds the sole claim from `WriterSlot::try_claim`.
+        unsafe { self.time_series.inner.writer.release(writer) };
+    }
+}
+
+impl TimeSeriesWriter {
     pub fn push_buf(&mut self, timestamp: Timestamp, buf: &[u8]) -> Result<(), Error> {
         self.push_bufs([(timestamp, buf)])
     }
@@ -2159,63 +2267,92 @@ impl TimerSeriesWriter {
             // The previous head is now immutable, or a mirror run started;
             // let the lifecycle task seal and re-cut off the hot path. A
             // stored wakeup reaches it even while it is busy.
-            self.time_series.lifecycle_waker.wake();
+            self.time_series.inner.lifecycle_waker.wake();
         }
         if pushed {
             self.time_series.bump_generation();
-            self.time_series.data_waker.wake_all();
+            self.time_series.inner.data_waker.wake_all();
         }
         result
     }
 
     /// Appends one sample, returning whether it rolled a new head node.
     fn append(&mut self, timestamp: Timestamp, buf: &[u8]) -> Result<bool, Error> {
-        let mut rolled = false;
-        while !self.try_push_buf(timestamp, buf)? {
-            let node_dir = self.time_series.path.join(timestamp.0.to_string());
-            let node = TimeSeriesNode::create(&node_dir, timestamp, buf.len() as u64)?;
-            if self.time_series.mirror_run.load(Ordering::Acquire) != 0 {
-                tag_source(&node_dir, SpanSource::Mirrored)?;
-            }
-            let _ = self.time_series.list.try_push(node);
-            rolled = true;
+        if self.try_push_buf(timestamp, buf)? {
+            return Ok(false);
         }
-        Ok(rolled)
+        // Clear any pending roll triggered before the first sample arrived.
+        self.time_series
+            .inner
+            .roll_pending
+            .store(false, Ordering::Release);
+        let node_dir = self.time_series.inner.path.join(timestamp.0.to_string());
+        let (node, mut writer) = TimeSeriesNode::create(&node_dir, timestamp, buf.len() as u64)?;
+        if self.time_series.inner.mirror_run.load(Ordering::Acquire) != 0 {
+            tag_source(&node_dir, SpanSource::Mirrored)?;
+        }
+        writer.push(timestamp, buf)?;
+        self.time_series.inner.list.push(node);
+        let head = self
+            .time_series
+            .inner
+            .list
+            .head()
+            .filter(|head| writer.matches(head));
+        self.current = head.map(|head| (head, writer));
+        Ok(true)
     }
 
     /// Records the start of a mirror run at its first sample, returning
     /// whether `timestamp` began one.
     fn note_run(&mut self, timestamp: Timestamp) -> bool {
-        let run = self.time_series.mirror_run.load(Ordering::Relaxed);
+        let run = self.time_series.inner.mirror_run.load(Ordering::Relaxed);
         if run == self.run {
             return false;
         }
         self.run = run;
         self.time_series
+            .inner
             .run_start
             .store(timestamp.0, Ordering::Release);
         true
     }
 
     fn try_push_buf(&mut self, timestamp: Timestamp, buf: &[u8]) -> Result<bool, Error> {
-        // The node this writer last appended to was checked then, so while
-        // it stays the head it needs neither a fresh reference nor a check.
-        let head = match self.current.take() {
-            Some(current) if self.time_series.list.is_head(&current) => current,
-            _ => {
-                let Some(head) = self.time_series.list.head() else {
+        // Resolve the active head node and matching writer. If a splice rebuilt
+        // the head's `AtomicNode` shell while keeping the same underlying
+        // mapping, adopt the new shell without rolling a new node.
+        let (head, mut writer) = match self.current.take() {
+            Some((current, writer)) if self.time_series.inner.list.is_head(&current) => {
+                (current, writer)
+            }
+            Some((_, writer)) => {
+                let Some(head) = self.time_series.inner.list.head() else {
                     return Ok(false);
                 };
-                if self.head_is_sealed(&head) {
-                    // Never append into a sealed node (e.g. one installed
-                    // from a store); roll a fresh node above it instead.
+                if self.head_is_sealed(&head) || !writer.matches(&head) {
                     return Ok(false);
                 }
-                head
+                (head, writer)
+            }
+            None => {
+                if let Some(head) = self.time_series.inner.list.head()
+                    && let Some(last) = head.timestamps().last()
+                    && timestamp.0 < last.0
+                {
+                    return Err(Error::TimeTravel);
+                }
+                return Ok(false);
             }
         };
-        if self.time_series.roll_pending.load(Ordering::Relaxed)
-            && self.time_series.roll_pending.swap(false, Ordering::AcqRel)
+        if let Some(last) = head.timestamps().last()
+            && timestamp.0 < last.0
+        {
+            self.current = Some((head, writer));
+            return Err(Error::TimeTravel);
+        }
+        if self.time_series.inner.roll_pending.load(Ordering::Relaxed)
+            && self.time_series.inner.roll_pending.swap(false, Ordering::AcqRel)
             && !head.timestamps().is_empty()
         {
             return Ok(false);
@@ -2226,24 +2363,21 @@ impl TimerSeriesWriter {
         {
             return Ok(false);
         }
-        if head.index.len() as usize + size_of::<Timestamp>() > head.index.capacity() {
-            return Ok(false);
-        }
-        match head.data.write(buf) {
-            Ok(_) => {}
-            Err(Error::MapOverflow) => return Ok(false),
-            Err(err) => {
-                println!("{err:?}");
-                return Err(err);
+        match writer.push(timestamp, buf) {
+            Ok(()) => {
+                self.current = Some((head, writer));
+                Ok(true)
             }
-        };
-        head.index.write(&timestamp.to_le_bytes())?;
-        self.current = Some(head);
-        Ok(true)
+            Err(Error::MapOverflow) => Ok(false),
+            Err(err) => {
+                self.current = Some((head, writer));
+                Err(err)
+            }
+        }
     }
 
     fn head_is_sealed(&self, head: &Arc<AtomicNode<TimeSeriesNode>>) -> bool {
-        is_sealed(&self.time_series.manifest.load(), head)
+        is_sealed(&self.time_series.inner.manifest.load(), head)
     }
 }
 
@@ -2346,10 +2480,10 @@ mod tests {
     #[test]
     fn merge_remote_spans_fills_around_resident_data() {
         let dir = tempfile::tempdir().unwrap();
-        let node = TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
+        let (_node, mut writer) =
+            TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
         for ts in [100i64, 199] {
-            node.data.write(&ts.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
         }
         let series = TimeSeries::open(dir.path()).unwrap();
 
@@ -2466,10 +2600,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let series = TimeSeries::create(dir.path()).unwrap();
         let src_dir = tempfile::tempdir().unwrap();
-        let src = TimeSeriesNode::create(src_dir.path().join("0"), Timestamp(0), 8).unwrap();
+        let (src, mut writer) =
+            TimeSeriesNode::create(src_dir.path().join("0"), Timestamp(0), 8).unwrap();
         for ts in [0i64, 10, 20] {
-            src.data.write(&ts.to_le_bytes()).unwrap();
-            src.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
         }
         let peer = SealRecord::compute(&src).unwrap();
         series.merge_remote_spans([peer]).unwrap();
@@ -2701,10 +2835,10 @@ mod tests {
     #[test]
     fn estimate_samples_counts_manifest_and_live_head() {
         let dir = tempfile::tempdir().unwrap();
-        let node = TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
+        let (_node, mut writer) =
+            TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
         for ts in [100i64, 110, 120, 130] {
-            node.data.write(&ts.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
         }
         let series = TimeSeries::open(dir.path()).unwrap();
         // 100 sealed samples of remote-only coverage behind the head.
@@ -2740,16 +2874,15 @@ mod tests {
         // ordering.
         let starts = [9i64, 100, 20, 3];
         for start in starts {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
-            node.data.write(&start.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(start).to_le_bytes()).unwrap();
+            writer.push(Timestamp(start), &start.to_le_bytes()).unwrap();
         }
 
         let series = TimeSeries::open(dir.path()).unwrap();
         let starts_newest_first: Vec<i64> = series
-            .list
+            .list()
             .iter()
             .map(|node| node.timestamps()[0].0)
             .collect();
@@ -2761,11 +2894,10 @@ mod tests {
     fn seal_rolled_nodes_skips_head_and_persists() {
         let dir = tempfile::tempdir().unwrap();
         for start in [10i64, 20, 30] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
-            node.data.write(&start.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(start).to_le_bytes()).unwrap();
+            writer.push(Timestamp(start), &start.to_le_bytes()).unwrap();
         }
 
         let series = TimeSeries::open(dir.path()).unwrap();
@@ -2802,13 +2934,12 @@ mod tests {
     fn get_range_spans_multiple_nodes() {
         let dir = tempfile::tempdir().unwrap();
         for start in [0i64, 100, 200] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
             for i in 0..10i64 {
                 let ts = start + i * 10;
-                node.data.write(&ts.to_le_bytes()).unwrap();
-                node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+                writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
             }
         }
         let series = TimeSeries::open(dir.path()).unwrap();
@@ -2844,14 +2975,14 @@ mod tests {
 
         writer.push_buf(Timestamp(0), &0u64.to_le_bytes()).unwrap();
         writer.push_buf(Timestamp(50), &1u64.to_le_bytes()).unwrap();
-        assert_eq!(series.list.iter().count(), 1);
+        assert_eq!(series.list().iter().count(), 1);
 
         // A write more than the age past the head's first sample rolls,
         // and the rolled node seals like any full one.
         writer
             .push_buf(Timestamp(150), &2u64.to_le_bytes())
             .unwrap();
-        assert_eq!(series.list.iter().count(), 2);
+        assert_eq!(series.list().iter().count(), 2);
         assert!(series.seal_rolled_nodes().unwrap());
         let manifest = series.manifest();
         assert_eq!(manifest.spans.len(), 1);
@@ -2863,11 +2994,10 @@ mod tests {
     fn purged_span_survives_reopen_as_remote_only() {
         let dir = tempfile::tempdir().unwrap();
         for start in [10i64, 20] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
-            node.data.write(&start.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(start).to_le_bytes()).unwrap();
+            writer.push(Timestamp(start), &start.to_le_bytes()).unwrap();
         }
         let series = TimeSeries::open(dir.path()).unwrap();
         series.seal_rolled_nodes().unwrap();
@@ -2893,9 +3023,11 @@ mod tests {
         use crate::store::{NodeFile, NodeStaging, SealedChunk};
 
         let dir = tempfile::tempdir().unwrap();
-        let head = TimeSeriesNode::create(dir.path().join("10"), Timestamp(10), 8).unwrap();
-        head.data.write(&10i64.to_le_bytes()).unwrap();
-        head.index.write(&Timestamp(10).to_le_bytes()).unwrap();
+        let (_head, mut head_writer) =
+            TimeSeriesNode::create(dir.path().join("10"), Timestamp(10), 8).unwrap();
+        head_writer
+            .push(Timestamp(10), &10i64.to_le_bytes())
+            .unwrap();
         let series = TimeSeries::open(dir.path()).unwrap();
         // The guard protects the head of a live feed; without a writer the
         // install would be a legitimate archive append.
@@ -2903,12 +3035,14 @@ mod tests {
 
         // A sealed node newer than the head, as a peer push would stage it.
         let src_dir = tempfile::tempdir().unwrap();
-        let src = TimeSeriesNode::create(src_dir.path().join("20"), Timestamp(20), 8).unwrap();
-        src.data.write(&20i64.to_le_bytes()).unwrap();
-        src.index.write(&Timestamp(20).to_le_bytes()).unwrap();
+        let (src, mut src_writer) =
+            TimeSeriesNode::create(src_dir.path().join("20"), Timestamp(20), 8).unwrap();
+        src_writer
+            .push(Timestamp(20), &20i64.to_le_bytes())
+            .unwrap();
         let seal = SealRecord::compute(&src).unwrap();
 
-        let staging = NodeStaging::create(dir.path(), &seal).unwrap();
+        let mut staging = NodeStaging::create(dir.path(), &seal).unwrap();
         staging
             .append(&SealedChunk {
                 file: NodeFile::Index,
@@ -2938,11 +3072,10 @@ mod tests {
     fn coverage_empty_when_only_remote_data_overlaps() {
         let dir = tempfile::tempdir().unwrap();
         for start in [10i64, 200] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
-            node.data.write(&start.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(start).to_le_bytes()).unwrap();
+            writer.push(Timestamp(start), &start.to_le_bytes()).unwrap();
         }
         let series = TimeSeries::open(dir.path()).unwrap();
         series.seal_rolled_nodes().unwrap();
@@ -2969,10 +3102,10 @@ mod tests {
     #[test]
     fn uncovered_reports_never_written_stretches() {
         let dir = tempfile::tempdir().unwrap();
-        let node = TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
+        let (_node, mut writer) =
+            TimeSeriesNode::create(dir.path().join("100"), Timestamp(100), 8).unwrap();
         for ts in [100i64, 101] {
-            node.data.write(&ts.to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
         }
         let series = TimeSeries::open(dir.path()).unwrap();
         series.merge_remote_spans([remote_seal(200, 299)]).unwrap();
@@ -3067,7 +3200,7 @@ mod tests {
             .push_buf(Timestamp(502), &502i64.to_le_bytes())
             .unwrap();
         assert_eq!(series.latest().unwrap().timestamp(), Timestamp(502));
-        assert_eq!(series.list.iter().count(), 2);
+        assert_eq!(series.list().iter().count(), 2);
     }
 
     #[test]
@@ -3087,7 +3220,7 @@ mod tests {
 
         // The installed node is sealed, so the writer rolls above it
         // rather than appending into it.
-        assert_eq!(series.list.iter().count(), 2);
+        assert_eq!(series.list().iter().count(), 2);
         let manifest = series.manifest();
         assert_eq!(manifest.spans.len(), 1);
         assert_eq!(manifest.spans[0].seal.start_ts, Timestamp(0));
@@ -3160,7 +3293,7 @@ mod tests {
 
     const IMAGE_SIZE: usize = 2 * 1024 * 1024;
 
-    fn push_patterns(writer: &mut TimerSeriesWriter, range: Range<i64>, size: usize) {
+    fn push_patterns(writer: &mut TimeSeriesWriter, range: Range<i64>, size: usize) {
         let mut buf = vec![0u8; size];
         for ts in range {
             buf.fill(ts as u8);
@@ -3221,18 +3354,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("0");
         std::fs::create_dir_all(&node_dir).unwrap();
-        let old = TimeSeriesNode::from_logs(
-            AppendLog::with_size(NODE_SIZE, node_dir.join("index"), Timestamp(0)).unwrap(),
-            AppendLog::with_size(NODE_SIZE, node_dir.join("data"), IMAGE_SIZE as u64).unwrap(),
-        );
+        let mut old_index =
+            AppendLogWriter::with_size(NODE_SIZE, node_dir.join("index"), Timestamp(0)).unwrap();
+        let mut old_data =
+            AppendLogWriter::with_size(NODE_SIZE, node_dir.join("data"), IMAGE_SIZE as u64)
+                .unwrap();
         let mut buf = vec![0u8; IMAGE_SIZE];
         for ts in 0..4i64 {
             buf.fill(ts as u8);
             buf[0] = !(ts as u8);
-            old.data.write(&buf).unwrap();
-            old.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            old_data.write(&buf).unwrap();
+            old_index.write(&Timestamp(ts).to_le_bytes()).unwrap();
         }
-        drop(old);
+        drop((old_index, old_data));
 
         let series = TimeSeries::open(dir.path()).unwrap();
         let mut writer = series.writer().unwrap();
@@ -3253,9 +3387,10 @@ mod tests {
         let node_dir = dir.path().join("0");
         std::fs::create_dir_all(&node_dir).unwrap();
         // A 24-byte header plus room for four timestamps.
-        let index = AppendLog::with_size(24 + 4 * 8, node_dir.join("index"), Timestamp(0)).unwrap();
+        let mut index =
+            AppendLogWriter::with_size(24 + 4 * 8, node_dir.join("index"), Timestamp(0)).unwrap();
         index.write(&Timestamp(0).to_le_bytes()).unwrap();
-        let data = AppendLog::with_size(NODE_SIZE, node_dir.join("data"), 1u64).unwrap();
+        let mut data = AppendLogWriter::with_size(NODE_SIZE, node_dir.join("data"), 1u64).unwrap();
         data.write(&[0]).unwrap();
         drop((index, data));
 
@@ -3271,5 +3406,99 @@ mod tests {
         for ts in 0..10i64 {
             assert_eq!(series.get(Timestamp(ts)).unwrap().data(), &[ts as u8]);
         }
+    }
+
+    #[test]
+    fn writer_drop_releases_ownership_and_resumes_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = TimeSeries::create(dir.path()).unwrap();
+        {
+            let mut writer = series.writer().unwrap();
+            assert!(series.writer().is_none());
+            writer.push_buf(Timestamp(10), &10u64.to_le_bytes()).unwrap();
+        }
+        // Dropping the writer releases the writer slot and preserves the head writer.
+        let mut writer = series.writer().expect("writer reacquired after drop");
+        writer.push_buf(Timestamp(20), &20u64.to_le_bytes()).unwrap();
+        assert_eq!(series.list().iter().count(), 1);
+        assert_eq!(series.latest().unwrap().timestamp(), Timestamp(20));
+
+        // Out-of-order writes are rejected with TimeTravel.
+        assert!(matches!(
+            writer.push_buf(Timestamp(15), &15u64.to_le_bytes()),
+            Err(Error::TimeTravel)
+        ));
+    }
+
+    #[test]
+    fn writer_slot_enforces_exclusive_claim_and_handoff() {
+        let slot = Arc::new(WriterSlot::new(Some(0u64)));
+        assert!(!slot.is_claimed());
+
+        // Nominal claim takes the stashed value and blocks a second claimant.
+        assert_eq!(slot.try_claim(), Some(Some(0)));
+        assert!(slot.is_claimed());
+        assert_eq!(slot.try_claim(), None);
+
+        // Releasing restores the value for the next claimant.
+        unsafe { slot.release(Some(1)) };
+        assert!(!slot.is_claimed());
+        assert_eq!(slot.try_claim(), Some(Some(1)));
+        unsafe { slot.release(Some(0)) };
+
+        // Concurrent threads contend without lost updates or aliasing.
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let slot = Arc::clone(&slot);
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        loop {
+                            if let Some(val) = slot.try_claim() {
+                                let next = val.unwrap_or(0) + 1;
+                                unsafe { slot.release(Some(next)) };
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(slot.try_claim(), Some(Some(2000)));
+        unsafe { slot.release(None) };
+        assert_eq!(slot.try_claim(), Some(None));
+    }
+
+    #[test]
+    fn binary_search_nearest_across_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (start, stamps) in [(10i64, &[10i64, 20][..]), (40, &[40, 50])] {
+            let (_node, mut writer) =
+                TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
+                    .unwrap();
+            for &ts in stamps {
+                writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
+            }
+        }
+        let series = TimeSeries::open(dir.path()).unwrap();
+
+        let r25 = series.binary_search_nearest(Timestamp(25), true).unwrap();
+        assert_eq!(r25.timestamp(), Timestamp(20));
+        assert_eq!(r25.data(), 20i64.to_le_bytes());
+
+        let r35 = series.binary_search_nearest(Timestamp(35), true).unwrap();
+        assert_eq!(r35.timestamp(), Timestamp(40));
+        assert_eq!(r35.data(), 40i64.to_le_bytes());
+
+        let r5 = series.binary_search_nearest(Timestamp(5), true).unwrap();
+        assert_eq!(r5.timestamp(), Timestamp(10));
+        assert_eq!(r5.data(), 10i64.to_le_bytes());
+
+        let r60 = series.binary_search_nearest(Timestamp(60), false).unwrap();
+        assert_eq!(r60.timestamp(), Timestamp(50));
+        assert_eq!(r60.data(), 50i64.to_le_bytes());
     }
 }

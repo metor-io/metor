@@ -1,6 +1,6 @@
 //! Writes the ABI's arguments into a guest's memory, in wasm32 layout.
 
-use zerocopy::{FromZeros, IntoBytes};
+use zerocopy::{FromZeros, Immutable, IntoBytes};
 
 use crate::dl::PackError;
 use crate::dl::codec::DESCRIPTOR_CAPACITY;
@@ -32,7 +32,7 @@ struct Allocation {
 /// Arguments are allocated with the guest's own allocator, using setup fuel.
 /// They are all freed when `Args` drops.
 pub(super) struct Args<'g> {
-    guest: &'g mut Guest,
+    pub(super) guest: &'g mut Guest,
     held: Vec<Allocation>,
 }
 
@@ -42,11 +42,6 @@ impl<'g> Args<'g> {
             guest,
             held: Vec::new(),
         }
-    }
-
-    /// Returns the guest, so the caller can make the call.
-    pub(super) fn guest(&mut self) -> &mut Guest {
-        self.guest
     }
 
     /// Allocates `len` zeroed bytes aligned to `align`, freed on drop.
@@ -68,35 +63,56 @@ impl<'g> Args<'g> {
         Ok(offset)
     }
 
-    /// Writes a `RawSlice` of `len` elements at `ptr` and returns its offset.
-    pub(super) fn slice(&mut self, ptr: u32, len: u32) -> Result<u32, PackError> {
-        self.copy(Wasm32RawSlice::new(ptr, len).as_bytes(), WASM32_USIZE)
+    /// Copies `items` into guest memory and returns a `RawSlice` over them.
+    fn raw_slice<T: IntoBytes + Immutable>(
+        &mut self,
+        items: &[T],
+        align: u32,
+    ) -> Result<Wasm32RawSlice, PackError> {
+        let ptr = self.copy(items.as_bytes(), align)?;
+        Ok(Wasm32RawSlice::new(ptr, guest_usize(items.len())?))
     }
 
-    /// Copies `bytes` into guest memory and returns the offset of a `RawSlice`
-    /// over them.
+    /// Copies `items` into guest memory and returns the offset of a `RawSlice` over them.
+    fn slice_of<T: IntoBytes + Immutable>(
+        &mut self,
+        items: &[T],
+        align: u32,
+    ) -> Result<u32, PackError> {
+        let slice = self.raw_slice(items, align)?;
+        self.copy(slice.as_bytes(), WASM32_USIZE)
+    }
+
+    /// Copies `bytes` into guest memory and returns the offset of a `RawSlice` over them.
     pub(super) fn byte_slice(&mut self, bytes: &[u8]) -> Result<u32, PackError> {
-        let ptr = self.copy(bytes, 1)?;
-        self.slice(ptr, guest_usize(bytes.len())?)
+        self.slice_of(bytes, 1)
     }
 
-    /// Writes an array of `RawRing`s with no owner.
-    ///
-    /// Returns the array's offset and length.
-    pub(super) fn rings(&mut self, rings: &[GuestRing]) -> Result<(u32, u32), PackError> {
+    /// Writes an array of `RawRing`s with no owner and returns its `RawSlice`.
+    pub(super) fn rings(&mut self, rings: &[GuestRing]) -> Result<Wasm32RawSlice, PackError> {
         let encoded: Vec<Wasm32RawRing> = rings
             .iter()
-            .map(|ring| Wasm32RawRing::new(ring.offset, ring.len))
+            .map(|r| Wasm32RawRing::new(r.offset, r.len))
             .collect();
-        let ptr = self.copy(encoded.as_bytes(), WASM32_USIZE)?;
-        Ok((ptr, guest_usize(rings.len())?))
+        self.raw_slice(&encoded, WASM32_USIZE)
+    }
+
+    /// Writes a `RawSlice` over `rings` and returns its offset.
+    pub(super) fn ring_slice(&mut self, rings: &[GuestRing]) -> Result<u32, PackError> {
+        let slice = self.rings(rings)?;
+        self.copy(slice.as_bytes(), WASM32_USIZE)
+    }
+
+    /// Writes a `RawSlice` over `ports` and returns its offset.
+    pub(super) fn ports(&mut self, ports: &[Wasm32RawSlice]) -> Result<u32, PackError> {
+        self.slice_of(ports, WASM32_USIZE)
     }
 
     /// Writes a `RawRing` over `region`, or an empty one, and returns its
     /// offset, for an export to write the system's IO arena back into.
     pub(super) fn io_arena(&mut self, region: Option<GuestRing>) -> Result<u32, PackError> {
-        let ring = region.map_or_else(Wasm32RawRing::new_zeroed, |region| {
-            Wasm32RawRing::new(region.offset, region.len)
+        let ring = region.map_or_else(Wasm32RawRing::new_zeroed, |r| {
+            Wasm32RawRing::new(r.offset, r.len)
         });
         self.copy(ring.as_bytes(), WASM32_USIZE)
     }
@@ -111,39 +127,24 @@ impl<'g> Args<'g> {
         })
     }
 
-    /// Writes an array of `RawSlice`s, one per `(ptr, len)` pair.
-    ///
-    /// Returns the offset of a `RawSlice` over that array.
-    pub(super) fn ports(&mut self, ports: &[(u32, u32)]) -> Result<u32, PackError> {
-        let encoded: Vec<Wasm32RawSlice> = ports
-            .iter()
-            .map(|&(ptr, len)| Wasm32RawSlice::new(ptr, len))
-            .collect();
-        let ptr = self.copy(encoded.as_bytes(), WASM32_USIZE)?;
-        self.slice(ptr, guest_usize(ports.len())?)
-    }
-
     /// Allocates a zeroed guest `usize`, for an export to write a handle into.
     pub(super) fn word(&mut self) -> Result<u32, PackError> {
         self.alloc(WASM32_USIZE, WASM32_USIZE)
     }
 
-    /// Reads the guest `usize` at `offset`.
-    pub(super) fn read_word(&self, offset: u32) -> Result<u32, PackError> {
-        Ok(self.guest.read_u32(offset)?)
-    }
-
-    /// Allocates an output buffer for an export to write into.
-    ///
-    /// The buffer holds [`DESCRIPTOR_CAPACITY`] bytes, plus a slot for the
-    /// length the export wrote.
-    pub(super) fn out(&mut self) -> Result<Out, PackError> {
-        let capacity = guest_usize(DESCRIPTOR_CAPACITY)?;
+    /// Allocates an output buffer of `capacity` bytes plus a length slot.
+    pub(super) fn out(&mut self, capacity: usize) -> Result<Out, PackError> {
+        let capacity = guest_usize(capacity)?;
         Ok(Out {
             dst: self.alloc(capacity, 1)?,
             capacity,
-            written: self.alloc(WASM32_USIZE, WASM32_USIZE)?,
+            written: self.word()?,
         })
+    }
+
+    /// Allocates an output buffer of [`DESCRIPTOR_CAPACITY`] bytes plus a length slot.
+    pub(super) fn descriptor_out(&mut self) -> Result<Out, PackError> {
+        self.out(DESCRIPTOR_CAPACITY)
     }
 
     /// Reads back the bytes an export wrote into `out`.

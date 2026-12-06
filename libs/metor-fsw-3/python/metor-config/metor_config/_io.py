@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import ipaddress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
 
 from ._config import ConfigError
@@ -15,7 +14,7 @@ class Kind:
     _key: str = ""
 
     def _fields(self) -> dict[str, Any]:
-        raise NotImplementedError
+        return asdict(self)  # type: ignore[call-overload]
 
     def to_json(self) -> dict[str, Any]:
         return {"real": {self._key: self._fields()}}
@@ -28,9 +27,6 @@ class Tty(Kind):
     path: str
     baud: int = 9600
     _key = "tty"
-
-    def _fields(self) -> dict[str, Any]:
-        return {"path": self.path, "baud": self.baud}
 
 
 @dataclass(frozen=True)
@@ -55,9 +51,6 @@ class GpioLine(Kind):
     direction: str = "input"
     _key = "gpio_line"
 
-    def _fields(self) -> dict[str, Any]:
-        return {"chip": self.chip, "line": self.line, "direction": self.direction}
-
 
 @dataclass(frozen=True)
 class Udp(Kind):
@@ -66,9 +59,6 @@ class Udp(Kind):
     bind: str
     connect: str | None = None
     _key = "udp"
-
-    def _fields(self) -> dict[str, Any]:
-        return {"bind": self.bind, "connect": self.connect}
 
 
 @dataclass(frozen=True)
@@ -79,9 +69,6 @@ class File(Kind):
     access: str = "read_write"
     _key = "file"
 
-    def _fields(self) -> dict[str, Any]:
-        return {"path": self.path, "access": self.access}
-
 
 @dataclass(frozen=True)
 class Dir(Kind):
@@ -89,9 +76,6 @@ class Dir(Kind):
 
     path: str
     _key = "dir"
-
-    def _fields(self) -> dict[str, Any]:
-        return {"path": self.path}
 
 
 @dataclass(frozen=True)
@@ -103,32 +87,11 @@ class TcpListen(Kind):
     allow: Sequence[str] = ()
     _key = "tcp_listen"
 
-    def __post_init__(self) -> None:
-        for block in self.allow:
-            _check_cidr(block)
-
     def _fields(self) -> dict[str, Any]:
         fields: dict[str, Any] = {"addr": self.addr}
         if self.allow:
             fields["allow"] = list(self.allow)
         return fields
-
-
-def _check_cidr(block: object) -> None:
-    """Refuses what the target's parser refuses: anything but an IP address,
-    a slash, and a prefix length no wider than the address."""
-    bad = ConfigError(f"`{block}` is not a CIDR block such as `10.0.0.0/24`")
-    if not isinstance(block, str):
-        raise bad
-    addr, _, prefix = block.partition("/")
-    if not (prefix.isascii() and prefix.isdigit()) or "%" in addr:
-        raise bad
-    try:
-        ip = ipaddress.ip_address(addr)
-    except ValueError:
-        raise bad from None
-    if int(prefix) > ip.max_prefixlen:
-        raise bad
 
 
 @dataclass(frozen=True)
@@ -137,9 +100,6 @@ class TcpDial(Kind):
 
     addr: str
     _key = "tcp_dial"
-
-    def _fields(self) -> dict[str, Any]:
-        return {"addr": self.addr}
 
 
 @dataclass(frozen=True)
@@ -194,7 +154,3 @@ class ResourceHandle:
         if not isinstance(self.kind, SimKind):
             raise ConfigError(f"`{self.name}` is real, so it has no device end")
         return ResourceHandle(self.name, self.kind, self.target, "device")
-
-    def to_json(self) -> dict[str, Any]:
-        """The resource's backing, as the target's `resources` map holds it."""
-        return self.kind.to_json()

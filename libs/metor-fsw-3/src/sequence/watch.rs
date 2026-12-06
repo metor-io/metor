@@ -31,6 +31,15 @@ pub struct Watch<C, F> {
     fmt: F,
 }
 
+impl<C, F> fmt::Debug for Watch<C, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Watch")
+            .field("id", &self.node.spec.id)
+            .field("cell", &self.node.cell.get())
+            .finish()
+    }
+}
+
 /// The type-erased part of a [`Watch`] that a `Seq` links.
 pub(crate) struct Node {
     links: Links<Node>,
@@ -65,6 +74,7 @@ pub fn formatter<F: Fn(&mut Msg) -> fmt::Result>(f: F) -> F {
 }
 
 /// The message is the spec's name.
+#[derive(Clone, Copy, Debug)]
 pub struct SpecName;
 
 impl Format for SpecName {
@@ -166,6 +176,7 @@ impl Node {
         // SAFETY: the caller guarantees `node` is live and points to a whole
         // watch.
         let this = unsafe { node.as_ref() };
+        // SAFETY: `node` points to the live `Watch` this function pointer came from.
         let breached = unsafe { (this.breached)(node) };
         let mut cell = this.cell.get();
         let edge = cell.step(&this.spec, breached, now);

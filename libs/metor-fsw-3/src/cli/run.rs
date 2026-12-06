@@ -4,7 +4,8 @@
 //! target's packs, and cycles its systems until stopped. A deployment with
 //! several targets runs each one as a child process.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::env::JoinPathsError;
@@ -62,7 +63,7 @@ pub struct Run {
     pub except: Vec<String>,
     /// Stop after this many cycles instead of on SIGINT.
     #[arg(long)]
-    pub cycles: Option<u64>,
+    pub cycles: Option<NonZeroU64>,
     /// Stop after this much clock time, such as `30s`, instead of on SIGINT.
     #[arg(long = "for", value_name = "TIME", conflicts_with = "cycles", value_parser = units::nonzero_duration)]
     pub run_for: Option<Duration>,
@@ -77,7 +78,12 @@ pub struct Run {
     /// Start the simulated clock at this UTC time, such as
     /// `2026-10-29T00:00Z`. A bare number is microseconds since the Unix
     /// epoch.
-    #[arg(long, value_name = "TIME", value_parser = units::epoch)]
+    #[arg(
+        long,
+        value_name = "TIME",
+        allow_hyphen_values = true,
+        value_parser = units::epoch
+    )]
     pub epoch: Option<i64>,
     /// Turn every thread group on the coordinator thread, so a sim run gives
     /// the same results every time. Needs a simulated clock with an epoch.
@@ -107,7 +113,7 @@ pub enum RunError {
     #[diagnostic(code(M0105), help("each fix is listed under its check"))]
     Doctor(String),
     #[error("nothing in the deployment is named `{name}`")]
-    #[diagnostic(code(M0104), help("{}", crate::cli::diagnostic::suggest(.name, .known, crate::cli::diagnostic::SHOW_NAMES)))]
+    #[diagnostic(code(M0104), help("{}", crate::cli::diagnostic::suggest(.name, .known, "names")))]
     NoSuchName { name: String, known: Vec<String> },
     #[error("`{name}` cannot name a project: {why}")]
     #[diagnostic(
@@ -201,6 +207,7 @@ pub(super) fn print(
 /// until it is stopped. A child of a multi-target run catches SIGINT from
 /// the start, so a stop during its build still reports.
 pub fn run(args: Run, ui: &Ui) -> Result<(), RunError> {
+    INTERRUPTED.store(false, Ordering::Relaxed);
     if super::children::is_child() {
         watch_sigint();
     }
@@ -296,11 +303,15 @@ fn cycle(
     lock(route).tx = Some(tx);
 
     watch_sigint();
-    let coordinator = stellarator::run(move || async move {
-        let mut coordinator = coordinator;
-        coordinator.run(stop(limit)).await;
+    let coordinator = if interrupted() {
         coordinator
-    });
+    } else {
+        stellarator::run(move || async move {
+            let mut coordinator = coordinator;
+            coordinator.run(stop(limit)).await;
+            coordinator
+        })
+    };
 
     let latched = coordinator
         .systems()
@@ -342,6 +353,36 @@ fn source_width(config: &ResolvedDeployment, namespaces: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
+/// An exclusively created temporary `.json` file removed on drop.
+struct TempJson(PathBuf);
+
+impl TempJson {
+    fn create(prefix: &str) -> Result<(Self, std::fs::File), RunError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{prefix}-{pid}-{seq}.json"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(err) if err.kind() == stdio::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io(&path)(err)),
+            }
+        }
+    }
+}
+
+impl Drop for TempJson {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Runs the targets `namespaces` of `config`, each as a child process.
 ///
 /// The resolved config is written to a temp file for the children to read.
@@ -352,17 +393,18 @@ fn run_children(
     args: &Run,
     ui: &Ui,
 ) -> Result<(), RunError> {
-    let path = std::env::temp_dir().join(format!("metor-deploy-{}.json", std::process::id()));
+    let (temp, mut file) = TempJson::create("metor-deploy")?;
     let bytes = serde_json::to_vec(config).map_err(ConfigError::Decode)?;
-    std::fs::write(&path, bytes).map_err(io(&path))?;
+    file.write_all(&bytes).map_err(io(&temp.0))?;
+    drop(file);
     watch_sigint();
     let started = Instant::now();
     let relay = Relay::new(ui.clone(), namespaces);
     ui.emit(Event::SourceWidth(source_width(config, namespaces)));
-    let waited = super::children::spawn_all(&path, namespaces, args, &relay)
+    let waited = super::children::spawn_all(&temp.0, namespaces, args, &relay)
         .map(super::children::wait_all)
         .map_err(RunError::Spawn);
-    let _ = std::fs::remove_file(&path);
+    drop(temp);
     end(ui, started, relay.rows());
     let failed = waited?;
     if interrupted() {
@@ -410,13 +452,13 @@ pub fn prepare(target: Option<&Path>, ui: &Ui) -> Result<ResolvedDeployment, Run
     if !target.is_file() {
         return Err(RunError::NoTargetFile(target.clone()));
     }
-    let packs = dev_packs(dir_of(target));
-    for pack in &packs {
-        pack_dev(pack, ui)?;
-    }
     let config = if target.extension().is_some_and(|ext| ext == "json") {
         DeploymentConfig::from_slice(&std::fs::read(target).map_err(io(target))?)?
     } else {
+        let packs = dev_packs(dir_of(target));
+        for pack in &packs {
+            pack_dev(pack, ui)?;
+        }
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         phased(ui, Verb::EVALUATE, &name, || {
             eval_target(target, &packs, ui)
@@ -561,11 +603,12 @@ pub fn eval_target(
     dev_packs: &[PathBuf],
     ui: &Ui,
 ) -> Result<DeploymentConfig, RunError> {
-    let out = std::env::temp_dir().join(format!("metor-config-{}.json", std::process::id()));
+    let (out, file) = TempJson::create("metor-config")?;
+    drop(file);
     let result = Command::new(interpreter())
         .arg(path)
         .env("PYTHONPATH", python_path(dev_packs)?)
-        .env("METOR_CONFIG_OUT", &out)
+        .env("METOR_CONFIG_OUT", &out.0)
         .stdin(Stdio::null())
         .output()
         .map_err(RunError::Spawn)?;
@@ -580,8 +623,10 @@ pub fn eval_target(
     if !output.is_empty() {
         ui.emit(Event::Output(&output));
     }
-    let bytes = std::fs::read(&out).map_err(|_| RunError::NoDeployment)?;
-    let _ = std::fs::remove_file(&out);
+    let bytes = std::fs::read(&out.0).map_err(|_| RunError::NoDeployment)?;
+    if bytes.is_empty() {
+        return Err(RunError::NoDeployment);
+    }
     Ok(DeploymentConfig::from_slice(&bytes)?)
 }
 
@@ -647,7 +692,7 @@ pub fn load(
 /// clock after the overrides, or `None` to run until SIGINT.
 fn cycle_limit(config: &TargetConfig, args: &Run) -> Result<Option<u64>, RunError> {
     let Some(span) = args.run_for else {
-        return Ok(args.cycles);
+        return Ok(args.cycles.map(NonZeroU64::get));
     };
     let cycles = match apply_overrides(config, args)?.coordinator.clock {
         Clock::Wall { rate } => units::cycles_at(span, rate.get()),
@@ -878,7 +923,7 @@ mod tests {
             );
         }
         let counted = Run {
-            cycles: Some(7),
+            cycles: NonZeroU64::new(7),
             ..Default::default()
         };
         assert_eq!(cycle_limit(&config, &counted).ok(), Some(Some(7)));

@@ -10,17 +10,16 @@ use super::{LaunchCx, Launched};
 
 /// A stand-in for the thread registry. Builds without OS threads run no
 /// threads.
-#[derive(Default)]
-pub struct Threads;
+#[derive(Debug, Default)]
+pub struct Threads(bool);
 
 impl Threads {
     pub fn deterministic() -> Self {
-        Self
+        Self(true)
     }
 
-    /// Returns `false`: there are no groups to turn.
     pub fn is_deterministic(&self) -> bool {
-        false
+        self.0
     }
 
     /// Hands over the turned groups, of which there are none.

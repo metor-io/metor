@@ -29,7 +29,6 @@ type CreateFn = unsafe extern "C" fn(
     RawSlice,
     RawSlice,
     *mut RawRing,
-    u64,
     *mut *mut c_void,
     *mut u8,
     usize,
@@ -38,30 +37,53 @@ type CreateFn = unsafe extern "C" fn(
 type ExecuteFn = unsafe extern "C" fn(*mut c_void, i64) -> u32;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 
+struct LoadedLib {
+    lib: Arc<Library>,
+    verified_hash: Option<blake3::Hash>,
+}
+
 // Libraries are never unloaded, because guest threads and TLS destructors may
 // still run their code.
-static LIBRARIES: Mutex<BTreeMap<PathBuf, Arc<Library>>> = Mutex::new(BTreeMap::new());
+static LIBRARIES: Mutex<BTreeMap<PathBuf, LoadedLib>> = Mutex::new(BTreeMap::new());
 
 fn library_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn lock_libraries() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, LoadedLib>> {
+    LIBRARIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn is_loaded(path: &Path) -> bool {
-    let key = library_key(path);
-    LIBRARIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&key)
+    lock_libraries().contains_key(&library_key(path))
+}
+
+pub(crate) fn is_verified(path: &Path, expected: blake3::Hash) -> bool {
+    lock_libraries()
+        .get(&library_key(path))
+        .is_some_and(|loaded| loaded.verified_hash == Some(expected))
+}
+
+pub(crate) fn mark_verified(path: &Path, hash: blake3::Hash) {
+    if let Some(loaded) = lock_libraries().get_mut(&library_key(path)) {
+        loaded.verified_hash = Some(hash);
+    }
 }
 
 unsafe fn resident_library(path: &Path) -> Result<Arc<Library>, PackError> {
-    let mut libraries = LIBRARIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut libraries = lock_libraries();
     match libraries.entry(library_key(path)) {
-        Entry::Occupied(entry) => Ok(entry.get().clone()),
+        Entry::Occupied(entry) => Ok(entry.get().lib.clone()),
         Entry::Vacant(entry) => {
             // SAFETY: DlPack::open's caller authorizes library initialization.
             let lib = unsafe { Library::new(path) }.map_err(PackError::Open)?;
-            Ok(entry.insert(Arc::new(lib)).clone())
+            Ok(entry
+                .insert(LoadedLib {
+                    lib: Arc::new(lib),
+                    verified_hash: None,
+                })
+                .lib
+                .clone())
         }
     }
 }
@@ -103,6 +125,14 @@ pub struct DlPack {
     def: PackDef,
 }
 
+impl core::fmt::Debug for DlPack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DlPack")
+            .field("systems", &self.def.systems.len())
+            .finish()
+    }
+}
+
 impl DlPack {
     /// Loads the pack at `path`.
     ///
@@ -119,13 +149,17 @@ impl DlPack {
         // every ABI version. That is why it is resolved and called first.
         let found = unsafe { symbol::<VersionFn>(&lib, "metor_fsw_abi_version")?() };
         PackError::check_abi(found)?;
-        let fns = PackFns {
-            def: symbol(&lib, "metor_fsw_def")?,
-            create: symbol(&lib, "metor_fsw_create")?,
-            execute: symbol(&lib, "metor_fsw_execute")?,
-            destroy: symbol(&lib, "metor_fsw_destroy")?,
+        // SAFETY: ABI version matched above, so each symbol has the expected signature.
+        let fns = unsafe {
+            PackFns {
+                def: symbol(&lib, "metor_fsw_def")?,
+                create: symbol(&lib, "metor_fsw_create")?,
+                execute: symbol(&lib, "metor_fsw_execute")?,
+                destroy: symbol(&lib, "metor_fsw_destroy")?,
+            }
         };
-        let def_fn: PackDefFn = symbol(&lib, "metor_fsw_pack_def")?;
+        // SAFETY: ABI version matched above.
+        let def_fn: PackDefFn = unsafe { symbol(&lib, "metor_fsw_pack_def")? };
         // SAFETY: the descriptor function belongs to the checked ABI.
         let def = unsafe { descriptor(def_fn) }?;
         Ok(DlPack { lib, fns, def })
@@ -163,16 +197,18 @@ impl DlPack {
     /// Creates one instance of type `ty` on the given rings.
     ///
     /// `instance` has the definition the host resolved, including any ports the
-    /// config added, and the instance's adapter. `table` is the system's IO
-    /// region in, and the region the pack uses out; see `pack::create`.
+    /// config added, and the instance's adapter. For a system with a `Cap`,
+    /// its IO arena is shared with `io`.
     pub fn create(
         &self,
         ty: &str,
         params: &serde_json::Value,
         instance: &Instance,
         InstanceRings { inputs, outputs }: InstanceRings<'_>,
-        table: &mut RawRing,
+        io: &mut crate::io::IoState,
     ) -> Result<DlStep, MakeError> {
+        let arena = io.arena(&instance.id);
+        let mut table = arena.as_deref().map_or(RawRing::EMPTY, RawRing::from_arena);
         let (params, def) = instance.encode(params)?;
         let input_owners: Vec<Vec<_>> = inputs
             .iter()
@@ -185,12 +221,11 @@ impl DlPack {
             .collect();
         let ports: Vec<RawSlice> = edges.iter().map(|rings| RawSlice::of(rings)).collect();
         let outs: Vec<RawRing> = output_owners.iter().map(RawRing::of).collect();
-        let seed = instance.seed;
-        let mut instance = core::ptr::null_mut();
+        let mut handle = core::ptr::null_mut();
         // SAFETY: the arrays and the exported ring handles outlive the call,
-        // and the export writes only inside this buffer and the result slots.
-        // The pack keeps its own references to the ring memory through host
-        // callbacks.
+        // `table` came from `io`'s arena (or EMPTY), and the export writes only
+        // inside this buffer and the result slots. The pack keeps its own
+        // references to the ring memory through host callbacks.
         let (status, bytes) = call_export(|dst, cap, written| unsafe {
             (self.fns.create)(
                 RawSlice::of(ty.as_bytes()),
@@ -198,17 +233,25 @@ impl DlPack {
                 RawSlice::of(&def),
                 RawSlice::of(&ports),
                 RawSlice::of(&outs),
-                table,
-                seed,
-                &raw mut instance,
+                &mut table,
+                &raw mut handle,
                 dst,
                 cap,
                 written,
             )
         });
         MakeError::check_create(status, bytes.as_deref())?;
+        if handle.is_null() {
+            return Err(MakeError::Pack("returned a null instance handle".into()));
+        }
+        if !instance.def.grants.is_empty() {
+            let arena = io.get_or_add_member(&instance.id);
+            // SAFETY: the pack wrote back a live region with a valid `RawOwner`
+            // (or `RawRing::EMPTY`).
+            unsafe { arena.adopt(table) };
+        }
         Ok(DlStep {
-            instance,
+            instance: handle,
             fns: self.fns,
             _lib: self.lib.clone(),
             end: None,
@@ -218,10 +261,10 @@ impl DlPack {
 
 /// Looks up one exported symbol.
 ///
-/// If the symbol is missing, the error includes its name.
-fn symbol<T: Copy>(lib: &Library, name: &'static str) -> Result<T, PackError> {
-    // SAFETY: the name is one of the exports the ABI defines, and `T` is the
-    // signature this ABI version gives it.
+/// # Safety
+/// `T` must match the symbol's actual C ABI signature.
+unsafe fn symbol<T: Copy>(lib: &Library, name: &'static str) -> Result<T, PackError> {
+    // SAFETY: caller guarantees `T` matches the symbol's signature.
     let symbol = unsafe { lib.get::<T>(name.as_bytes()) };
     Ok(*symbol.map_err(|_| PackError::MissingSymbol(name))?)
 }
@@ -233,6 +276,15 @@ pub struct DlStep {
     /// Keeps the library loaded for as long as the instance lives.
     _lib: Arc<Library>,
     end: Option<EndReason>,
+}
+
+impl core::fmt::Debug for DlStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DlStep")
+            .field("instance", &self.instance)
+            .field("end", &self.end)
+            .finish()
+    }
 }
 
 impl Step for DlStep {

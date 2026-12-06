@@ -13,8 +13,7 @@ use metor_proto::types::Timestamp;
 use tracing_subscriber::layer::SubscriberExt;
 
 use crate::coordinator::{
-    EndReason, LoadError, MakeCx, MakeError, Occupant, ParamError, Params, Step, StepCx, StepState,
-    SystemTable,
+    EndReason, MakeCx, MakeError, ParamError, Params, Step, StepCx, StepState, SystemTable,
 };
 use crate::def::DefError;
 use crate::io::IoState;
@@ -26,7 +25,7 @@ use raw::{RawRing, RawSlice};
 /// The ABI version of the exports in this module.
 ///
 /// The host refuses to load a pack whose version does not match its own.
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = 16;
 
 /// The status word [`execute`] returns.
 ///
@@ -151,15 +150,9 @@ pub unsafe fn def(
     // SAFETY: the caller supplies a writable result pointer.
     unsafe { written.write(0) };
     crate::panic::catch(|| {
-        // SAFETY: the caller's contract.
-        let mut out = unsafe { out_buf(dst, capacity) };
         with_table(build, |table| {
-            write_json(
-                &mut out,
-                &PackDef::from_table(table),
-                written,
-                DefStatus::Ok,
-            )
+            // SAFETY: the caller's contract.
+            unsafe { write_json(dst, capacity, written, &PackDef::from_table(table), DefStatus::Ok) }
         })
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -189,11 +182,11 @@ pub unsafe fn system_def(
     crate::panic::catch(|| {
         // SAFETY: the caller's contract.
         let (ty, cx) = unsafe { (ty.as_bytes(), cx.as_bytes()) };
-        // SAFETY: the caller's contract.
-        let mut out = unsafe { out_buf(dst, capacity) };
         match with_table(build, |table| resolve_def(table, ty, cx)) {
-            Ok(def) => write_json(&mut out, &def, written, DefStatus::Ok),
-            Err(source) => write_json(&mut out, &source, written, DefStatus::Refused),
+            // SAFETY: the caller's contract.
+            Ok(def) => unsafe { write_json(dst, capacity, written, &def, DefStatus::Ok) },
+            // SAFETY: the caller's contract.
+            Err(source) => unsafe { write_json(dst, capacity, written, &source, DefStatus::Refused) },
         }
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -211,29 +204,26 @@ fn resolve_def(table: &SystemTable, ty: &[u8], cx: &[u8]) -> Result<SystemDef, D
     (entry.def_fn)(&owned.borrow(&edges))
 }
 
-/// Wraps the caller's output buffer in a cursor.
+/// Writes one value as JSON into `dst[..capacity]` and returns `ok` if it fit.
 ///
 /// # Safety
 /// `dst` must point to `capacity` writable bytes that nothing else touches
-/// while the cursor lives, or `capacity` must be zero.
-unsafe fn out_buf<'a>(dst: *mut u8, capacity: usize) -> std::io::Cursor<&'a mut [u8]> {
+/// during the call, or `capacity` must be zero. `written` must be writable.
+unsafe fn write_json<T: serde::Serialize>(
+    dst: *mut u8,
+    capacity: usize,
+    written: *mut usize,
+    value: &T,
+    ok: DefStatus,
+) -> DefStatus {
     let buffer = if capacity == 0 {
         &mut []
     } else {
         // SAFETY: the caller's contract.
         unsafe { core::slice::from_raw_parts_mut(dst, capacity) }
     };
-    std::io::Cursor::new(buffer)
-}
-
-/// Writes one value as JSON and returns `ok` if it fit.
-fn write_json<T: serde::Serialize>(
-    out: &mut std::io::Cursor<&mut [u8]>,
-    value: &T,
-    written: *mut usize,
-    ok: DefStatus,
-) -> DefStatus {
-    match serde_json::to_writer(&mut *out, value) {
+    let mut out = std::io::Cursor::new(buffer);
+    match serde_json::to_writer(&mut out, value) {
         Ok(()) => {
             // SAFETY: the cursor wrote at most `capacity` bytes.
             unsafe { written.write(out.position() as usize) };
@@ -244,7 +234,8 @@ fn write_json<T: serde::Serialize>(
     }
 }
 
-/// The arguments of `metor_fsw_create`, but its result slots.
+/// Arguments to `metor_fsw_create`, excluding output pointers.
+#[derive(Debug)]
 pub struct CreateArgs {
     pub ty: RawSlice,
     pub params: RawSlice,
@@ -253,20 +244,18 @@ pub struct CreateArgs {
     pub inputs: RawSlice,
     /// A slice of [`RawRing`]s.
     pub outputs: RawSlice,
-    /// Read and written. In, the host's copy of the system's IO region, or
-    /// empty on its first make; out, the region in use, or empty for a
-    /// system with no IO.
+    /// In/out IO arena region: on input, the host's existing IO region (or
+    /// empty on first construction); on output, the region in use (or empty if
+    /// the system uses no IO).
     pub table: *mut RawRing,
-    /// The target seed every `Rng` parameter draws from.
-    pub seed: u64,
 }
 
-/// Creates one system instance on the rings the host passed in, and writes
-/// it through `instance`.
+/// Creates a system instance bound to the host's rings and writes its handle to
+/// `instance`.
 ///
-/// Returns the status. If the type refuses to make, the [`MakeError`] is
-/// written into `dst` as JSON and the status is `Refused`. On any failure,
-/// `instance` is null.
+/// Returns the creation status. If construction fails, writes the serialized
+/// [`MakeError`] as JSON into `dst` and returns `Refused`. On any failure,
+/// `instance` is set to null.
 ///
 /// # Safety
 /// Each slice in `args` meets the contract of [`RawSlice::as_slice`]. Every
@@ -300,8 +289,7 @@ pub unsafe fn create(
             }
             Err(source) => {
                 // SAFETY: the caller's contract.
-                let mut out = unsafe { out_buf(dst, capacity) };
-                write_json(&mut out, &source, written, DefStatus::Refused)
+                unsafe { write_json(dst, capacity, written, &source, DefStatus::Refused) }
             }
         }
     })
@@ -320,17 +308,14 @@ unsafe fn make(build: fn() -> SystemTable, args: CreateArgs) -> Result<Box<dyn S
         inputs,
         outputs,
         table,
-        seed,
     } = args;
     // SAFETY: the caller's contract.
     let (ty, params, def) = unsafe { (ty.as_bytes(), params.as_bytes(), def.as_bytes()) };
     let ty = core::str::from_utf8(ty).map_err(|e| ParamError::Decode(e.to_string()))?;
 
     let value = decode_params(params)?;
-    let instance = Instance {
-        seed,
-        ..serde_json::from_slice(def).map_err(|e| ParamError::Decode(e.to_string()))?
-    };
+    let instance: Instance =
+        serde_json::from_slice(def).map_err(|e| ParamError::Decode(e.to_string()))?;
     // SAFETY: the caller's contract.
     let (ports, out_rings) =
         unsafe { (inputs.as_slice::<RawSlice>(), outputs.as_slice::<RawRing>()) };
@@ -410,10 +395,7 @@ fn make_step(
         let mut threads = Threads::deterministic();
         let step = make(&mut threads)?;
         let groups: Vec<TurnedGroup> = threads.into_turned().collect();
-        match groups.is_empty() {
-            true => Ok(step),
-            false => Ok(Box::new(Turning { groups, step })),
-        }
+        if groups.is_empty() { Ok(step) } else { Ok(Box::new(Turning { groups, step })) }
     })
 }
 
@@ -437,18 +419,6 @@ impl Step for Turning {
 
     fn ended(&self) -> Option<&EndReason> {
         self.step.ended()
-    }
-
-    fn loads(&self) -> bool {
-        self.step.loads()
-    }
-
-    fn load(&mut self, name: &str, cx: &mut StepCx<'_>) -> Result<(), LoadError> {
-        self.step.load(name, cx)
-    }
-
-    fn occupant(&self) -> Option<&Occupant> {
-        self.step.occupant()
     }
 }
 
@@ -564,7 +534,6 @@ macro_rules! export_pack {
             inputs: $crate::pack::raw::RawSlice,
             outputs: $crate::pack::raw::RawSlice,
             table: *mut $crate::pack::raw::RawRing,
-            seed: u64,
             instance: *mut *mut ::core::ffi::c_void,
             dst: *mut u8,
             capacity: usize,
@@ -577,7 +546,6 @@ macro_rules! export_pack {
                 inputs,
                 outputs,
                 table,
-                seed,
             };
             unsafe { $crate::pack::create($build, args, instance, dst, capacity, written) }
         }

@@ -10,7 +10,8 @@ use super::{AlarmCell, AlarmPorts, AlarmSpec, Edge, Msg};
 pub const MAX_TRACKED: usize = 32;
 
 /// A system's alarm outputs, the cycle time its checks stamp, and up to
-/// [`MAX_TRACKED`] active alarms, which it clears when dropped.
+/// `MAX_TRACKED` (32) active alarms, which it clears when dropped.
+#[derive(Debug)]
 pub struct Alarms {
     ports: AlarmPorts,
     now: Timestamp,
@@ -18,7 +19,7 @@ pub struct Alarms {
 }
 
 /// An alarm this system has raised and not cleared.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveAlarm {
     spec: AlarmSpec,
     raised_at: Timestamp,

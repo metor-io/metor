@@ -17,63 +17,69 @@ pub trait Interface: 'static {
 }
 
 /// A serial port.
+#[derive(Debug)]
 pub struct Uart;
 /// A CAN bus.
+#[derive(Debug)]
 pub struct Can;
 /// A UDP socket.
+#[derive(Debug)]
 pub struct Udp;
 /// A directory files are opened under.
+#[derive(Debug)]
 pub struct Dir;
 /// A file, granted directly or opened under a `Dir`.
+#[derive(Debug)]
 pub struct RegularFile;
 /// Where streams come from: a TCP listener or a TCP dialer.
+#[derive(Debug)]
 pub struct Endpoint;
 /// A GPIO line.
+#[derive(Debug)]
 pub struct GpioLine;
 /// A connected stream, dialed or accepted.
+#[derive(Debug)]
 pub struct Stream;
 /// A TCP listener, from `Cap<Endpoint>::listen`.
+#[derive(Debug)]
 pub struct Listener;
-
-impl Interface for Uart {
-    const NAME: &'static str = "uart";
-}
-impl Interface for Can {
-    const NAME: &'static str = "can";
-}
-impl Interface for Udp {
-    const NAME: &'static str = "udp";
-}
-impl Interface for Dir {
-    const NAME: &'static str = "dir";
-}
-impl Interface for RegularFile {
-    const NAME: &'static str = "file";
-}
-impl Interface for Endpoint {
-    const NAME: &'static str = "endpoint";
-}
-impl Interface for GpioLine {
-    const NAME: &'static str = "gpio_line";
-}
-impl Interface for Stream {
-    const NAME: &'static str = "stream";
-}
 
 /// An interface whose `connect` gives a handle of the same interface.
 pub trait Device: Interface {}
-impl Device for Uart {}
-impl Device for Can {}
-impl Device for Udp {}
-impl Device for Dir {}
-impl Device for RegularFile {}
-impl Device for GpioLine {}
+
+macro_rules! impl_interfaces {
+    ($($ty:ident = $name:expr $(=> $dev:ident)?),* $(,)?) => {
+        $(
+            impl Interface for $ty {
+                const NAME: &'static str = $name;
+            }
+            $(impl $dev for $ty {})?
+        )*
+    };
+}
+
+impl_interfaces!(
+    Uart = "uart" => Device,
+    Can = "can" => Device,
+    Udp = "udp" => Device,
+    Dir = "dir" => Device,
+    RegularFile = "file" => Device,
+    Endpoint = "endpoint",
+    GpioLine = "gpio_line" => Device,
+    Stream = "stream",
+);
 
 /// A handle to a resource. Its methods submit ops on its system's queue.
 pub struct Handle<K> {
     raw: RawHandle,
     io: Io,
     _k: PhantomData<K>,
+}
+
+impl<K> core::fmt::Debug for Handle<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Handle").field("raw", &self.raw).finish()
+    }
 }
 
 impl<K> Clone for Handle<K> {
@@ -95,11 +101,6 @@ impl<K> Handle<K> {
         self.raw
     }
 
-    /// How many ops this handle's system may have in flight at once.
-    pub fn budget(&self) -> usize {
-        self.io.ops()
-    }
-
     fn submit<O: IoOp>(&self, op: Op, lent: O::Lent) -> Pending<O> {
         self.io.submit(self.raw, op, lent)
     }
@@ -108,12 +109,6 @@ impl<K> Handle<K> {
     /// with `Stale`.
     pub fn close(&self) -> Pending<CloseOp> {
         self.submit(Op::Close, ())
-    }
-
-    /// Lands `Ok` once `after`, rounded up to a microsecond, has passed on
-    /// the cycle's clock, or `Canceled`. A wall clock's steps move it.
-    pub fn timeout(&self, after: core::time::Duration) -> Pending<TimeoutOp> {
-        self.submit(Op::Timeout(after), ())
     }
 }
 
@@ -197,6 +192,12 @@ impl Handle<GpioLine> {
 /// `connect` or `listen` opens a new handle to it.
 pub struct Cap<K: Interface>(Handle<K>);
 
+impl<K: Interface> core::fmt::Debug for Cap<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Cap").field(&self.0).finish()
+    }
+}
+
 impl<K: Interface> Clone for Cap<K> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -208,25 +209,15 @@ impl<K: Interface> Cap<K> {
         Self(handle)
     }
 
-    pub fn raw(&self) -> RawHandle {
-        self.0.raw
-    }
-
     /// How many ops this capability's system may have in flight at once.
     pub fn budget(&self) -> usize {
-        self.0.budget()
+        self.0.io.ops()
     }
 
-    /// Ends this capability until its system's next make. Later ops on it
-    /// fail with `Stale`; handles it opened stay open.
-    pub fn close(&self) -> Pending<CloseOp> {
-        self.0.close()
-    }
-
-    /// Lands `Ok` once `after` has passed on the cycle's clock, as
-    /// [`Handle::timeout`] does.
+    /// Lands `Ok` once `after`, rounded up to a microsecond, has passed on
+    /// the cycle's clock, or `Canceled`. A wall clock's steps move it.
     pub fn timeout(&self, after: core::time::Duration) -> Pending<TimeoutOp> {
-        self.0.timeout(after)
+        self.0.submit(Op::Timeout(after), ())
     }
 }
 

@@ -1,6 +1,8 @@
 use std::{
+    cell::RefCell,
     mem::size_of,
     ops::Range,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -51,6 +53,7 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
         .max();
     let table_len = table_len.unwrap_or(0);
     let table = FieldTable::new(vtable.fields.len(), table_len, id);
+    let mut _plans: Vec<stellarator::JoinHandleDropGuard<()>> = Vec::with_capacity(vtable.fields.len());
     for (i, field) in vtable.fields.iter().enumerate() {
         let mut realized_op = vtable.realize(field.arg, None)?;
         let mut plan = vec![];
@@ -62,12 +65,13 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
                 RealizedOp::Component(RealizedComponent { component_id }) => {
                     let component = db
                         .with_state(|s| s.get_component(component_id).cloned())
-                        .ok_or(Error::ComponentNotFound(component_id))?
-                        .clone();
+                        .ok_or(Error::ComponentNotFound(component_id))?;
                     plan.insert(
                         0,
                         StreamStage::RealTime(RealTimeStage {
                             reader: component.wal.reader(),
+                            pending: Vec::new(),
+                            offset: 0,
                             component,
                         }),
                     );
@@ -101,8 +105,7 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
                     };
                     let component = db
                         .with_state(|s| s.get_component(component_id).cloned())
-                        .ok_or(Error::ComponentNotFound(component_id))?
-                        .clone();
+                        .ok_or(Error::ComponentNotFound(component_id))?;
 
                     let state = db.get_or_insert_fixed_rate_state(stream_id, behavior);
                     plan.insert(
@@ -120,21 +123,23 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
                     // it directly, so continue resolving the wrapped chain.
                     realized_op = vtable.realize(frame.arg, None)?;
                 }
-                RealizedOp::List(_) | RealizedOp::Map(_) | RealizedOp::PathComponent(_) => {
-                    // TODO(streaming): DynamicFrameTable, WP2b after frames exist.
-                    // Dynamic frames (vtable-dynamic.md §8.6) need a per-tick packet
-                    // rebuild that the fixed-shard FieldTable here cannot express. This
-                    // is the sequenced follow-up, NOT a silent drop: reject for now so
-                    // callers get a clear error instead of a malformed stream.
-                    warn!("dynamic frame streaming not yet supported (WP2b)");
-                    return Err(Error::Impeller(metor_proto::error::Error::InvalidOp));
-                }
                 _ => return Err(Error::Impeller(metor_proto::error::Error::InvalidOp)),
             }
         }
         let field_range = field.offset.to_index()..field.offset.to_index() + field.len as usize;
+        if field_range.end > table_len {
+            return Err(Error::Impeller(metor_proto::error::Error::InvalidOp));
+        }
         let shard = table.field(field_range, i);
-        let timestamp = timestamp.map(|r| table.field(r, i));
+        let timestamp = match timestamp {
+            Some(r) => {
+                if r.end > table_len || r.len() != size_of::<Timestamp>() {
+                    return Err(Error::Impeller(metor_proto::error::Error::InvalidOp));
+                }
+                Some(table.field(r, i))
+            }
+            None => None,
+        };
         let component = plan
             .first()
             .and_then(|s| s.as_component())
@@ -159,7 +164,7 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
             return Err(Error::Impeller(metor_proto::error::Error::InvalidOp));
         }
         let prim_type = component.schema.prim_type;
-        stellarator::spawn(handle_plan(plan, shard, timestamp, prim_type));
+        _plans.push(stellarator::spawn(handle_plan(plan, shard, timestamp, prim_type)).drop_guard());
     }
     // Send vtable before streaming
     {
@@ -173,24 +178,20 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
     }
     loop {
         table.wait_ready().await;
-        let mut pkt = table.take().await;
+        let mut pkt = table.take();
         let tx = tx.lock().await;
         rent!(tx.send(pkt.with_request_id(req_id)).await, pkt)?;
-        table.replace_pkt(pkt).await;
+        table.replace_pkt(pkt);
         table.notify_writers();
     }
 }
 
 /// Streams a dynamic-frame ([`Op::List`]/[`Op::Map`]) subscription.
+/// Streams a dynamic vtable by forwarding the latest cached raw table bytes on
+/// each tick and re-announcing the vtable whenever `vtable_gen` advances.
 ///
-/// Mirrors [`crate::handle_fixed_stream`]: a single per-tick loop that resends
-/// the (structurally fixed) VTable whenever the global `vtable_gen` bumps — a
-/// lazily-created keyed component bumps it like any new series — and each tick
-/// forwards the producer's cached latest table for this frame, re-headed with
-/// the subscriber's stream id. Because the trailer's live element count is
-/// parsed from the slot's `byte_len`, authoritative-latest liveness falls out
-/// for free: a key absent from the newest ingested table is simply absent from
-/// the next forwarded packet (vtable-dynamic.md §8.6).
+/// Keys absent from the latest ingested table are omitted from subsequent
+/// forwarded packets.
 async fn handle_dynamic_vtable_stream<A: AsyncWrite + 'static>(
     id: PacketId,
     vtable: VTable,
@@ -237,11 +238,11 @@ struct FieldTableInner {
     ready_wait_cell: WaitCell,
     writeable_wait_cell: WaitQueue,
     filled_fields: AtomicBitVec,
-    table: Mutex<Option<LenPacket>>,
+    table: RefCell<Option<LenPacket>>,
 }
 
 struct FieldTable {
-    inner: Arc<FieldTableInner>,
+    inner: Rc<FieldTableInner>,
 }
 
 impl FieldTable {
@@ -251,8 +252,8 @@ impl FieldTable {
             table.push(0);
         }
         Self {
-            inner: Arc::new(FieldTableInner {
-                table: Mutex::new(Some(table)),
+            inner: Rc::new(FieldTableInner {
+                table: RefCell::new(Some(table)),
                 ready_wait_cell: WaitCell::new(),
                 writeable_wait_cell: WaitQueue::new(),
                 filled_fields: AtomicBitVec::new(total_field_count),
@@ -278,14 +279,16 @@ impl FieldTable {
             .await;
     }
 
-    pub async fn take(&self) -> LenPacket {
-        let mut table = self.inner.table.lock().await;
-        table.take().expect("missing inner table")
+    pub fn take(&self) -> LenPacket {
+        self.inner
+            .table
+            .borrow_mut()
+            .take()
+            .expect("missing inner table")
     }
 
-    pub async fn replace_pkt(&self, pkt: LenPacket) {
-        let mut table = self.inner.table.lock().await;
-        *table = Some(pkt);
+    pub fn replace_pkt(&self, pkt: LenPacket) {
+        *self.inner.table.borrow_mut() = Some(pkt);
     }
 
     pub fn notify_writers(&self) {
@@ -295,7 +298,7 @@ impl FieldTable {
 }
 
 struct Field {
-    table: Arc<FieldTableInner>,
+    table: Rc<FieldTableInner>,
     index: usize,
     range: Range<usize>,
 }
@@ -314,8 +317,8 @@ impl Field {
         self.table.ready_wait_cell.wake();
     }
 
-    pub async fn with_buf(&self, mut f: impl FnMut(&mut [u8])) {
-        let mut buf = self.table.table.lock().await;
+    pub fn with_buf(&self, mut f: impl FnMut(&mut [u8])) {
+        let mut buf = self.table.table.borrow_mut();
         let buf = buf.as_mut().expect("missing inner table");
         f(&mut buf.inner[self.range.clone()])
     }
@@ -363,17 +366,13 @@ impl FixedRateStage {
             return Ok(true);
         };
         let timestamp = nearest.timestamp();
-        shard
-            .with_buf(|shard| {
-                shard.copy_from_slice(nearest.data());
-            })
-            .await;
+        shard.with_buf(|shard| {
+            shard.copy_from_slice(nearest.data());
+        });
         if let Some(timestamp_shard) = timestamp_shard {
-            timestamp_shard
-                .with_buf(|shard| {
-                    shard.copy_from_slice(&timestamp.to_le_bytes());
-                })
-                .await;
+            timestamp_shard.with_buf(|shard| {
+                shard.copy_from_slice(&timestamp.to_le_bytes());
+            });
         }
         self.state.try_increment_tick(current_timestamp);
         self.last_tick = Instant::now();
@@ -384,6 +383,9 @@ impl FixedRateStage {
 struct RealTimeStage {
     component: Component,
     reader: Reader,
+    /// Leftover messages when a single disruptor grant coalesced multiple writes.
+    pending: Vec<u8>,
+    offset: usize,
 }
 
 impl RealTimeStage {
@@ -396,31 +398,33 @@ impl RealTimeStage {
             component.id = ?self.component.component_id,
             "real time stage waiting"
         );
-        let buf = self.reader.next().await;
         let msg_size = self.component.schema.size() + size_of::<Timestamp>();
-        let Some(msg) = buf.get(..msg_size) else {
-            return Ok(false);
-        };
-        let Some(timestamp) = msg.get(..size_of::<Timestamp>()) else {
-            return Err(Error::BadMessage);
-        };
+        if self.offset + msg_size > self.pending.len() {
+            self.pending.clear();
+            self.offset = 0;
+            let buf = self.reader.next().await;
+            if buf.len() < msg_size {
+                return Ok(false);
+            }
+            self.pending.extend_from_slice(&buf);
+        }
+        let msg = &self.pending[self.offset..self.offset + msg_size];
+        self.offset += msg_size;
         let timestamp = Timestamp(i64::from_le_bytes(
-            timestamp.try_into().expect("wrong size"),
+            msg[..size_of::<Timestamp>()].try_into().expect("wrong size"),
         ));
-        let Some(data) = msg.get(size_of::<Timestamp>()..) else {
-            return Err(Error::BadMessage);
-        };
-        shard
-            .with_buf(|shard| {
-                shard.copy_from_slice(data);
-            })
-            .await;
+        let data = &msg[size_of::<Timestamp>()..];
+        shard.with_buf(|shard| {
+            shard.copy_from_slice(data);
+        });
         if let Some(timestamp_shard) = timestamp_shard {
-            timestamp_shard
-                .with_buf(|shard| {
-                    shard.copy_from_slice(&timestamp.to_le_bytes());
-                })
-                .await;
+            timestamp_shard.with_buf(|shard| {
+                shard.copy_from_slice(&timestamp.to_le_bytes());
+            });
+        }
+        if self.offset >= self.pending.len() {
+            self.pending.clear();
+            self.offset = 0;
         }
         trace!("real time stage completed");
         Ok(true)
@@ -442,31 +446,29 @@ impl MeanStage {
         }
     }
 
-    async fn next(
+    fn next(
         &mut self,
         field: &Field,
         _timestamp_shard: Option<&Field>, // TODO: maybe mean this as well?
         ty: PrimType,
     ) -> Result<bool, Error> {
         trace!("handling mean stage");
-        field
-            .with_buf(|f| {
-                let len = f.len() / ty.size();
-                let shape = [len];
-                let view = ComponentView::try_from_bytes_shape(f, &shape, ty).unwrap();
-                let acc = self
-                    .acc
-                    .get_or_insert_with(|| ComponentValue::zeros(&[len], ty));
-                acc.add_view(view);
-                self.count += 1;
-                if self.count >= self.window {
-                    acc.div(self.count as f64);
-                    f.copy_from_slice(acc.as_bytes());
-                    acc.fill_zeros();
-                    self.count = 0;
-                }
-            })
-            .await;
+        field.with_buf(|f| {
+            let len = f.len() / ty.size();
+            let shape = [len];
+            let view = ComponentView::try_from_bytes_shape(f, &shape, ty).unwrap();
+            let acc = self
+                .acc
+                .get_or_insert_with(|| ComponentValue::zeros(&[len], ty));
+            acc.add_view(view);
+            self.count += 1;
+            if self.count >= self.window {
+                acc.div(self.count as f64);
+                f.copy_from_slice(acc.as_bytes());
+                acc.fill_zeros();
+                self.count = 0;
+            }
+        });
         Ok(self.count == 0)
     }
 }
@@ -500,9 +502,7 @@ impl StreamStage {
             StreamStage::FixedRate(fixed_rate_stage) => {
                 fixed_rate_stage.next(shard, timestamp_shard).await
             }
-            StreamStage::Mean(mean_stage) => {
-                mean_stage.next(shard, timestamp_shard, prim_type).await
-            }
+            StreamStage::Mean(mean_stage) => mean_stage.next(shard, timestamp_shard, prim_type),
         }
     }
 }
@@ -522,8 +522,10 @@ async fn handle_plan(
                 .next(&shard, timestamp_shard.as_ref(), prim_type)
                 .await
             {
-                Ok(stage_finished) => {
-                    finished &= stage_finished;
+                Ok(true) => {}
+                Ok(false) => {
+                    finished = false;
+                    break;
                 }
                 Err(err) => {
                     warn!(?err, "error in stream stage");
@@ -544,8 +546,10 @@ struct AtomicBitVec {
 }
 
 impl AtomicBitVec {
+    const WORD_BITS: usize = usize::BITS as usize;
+
     pub fn new(size: usize) -> Self {
-        let words = size.div_ceil(64);
+        let words = size.div_ceil(Self::WORD_BITS);
         let store = (0..words).map(|_| AtomicUsize::new(0)).collect();
         AtomicBitVec { store, size }
     }
@@ -554,10 +558,15 @@ impl AtomicBitVec {
         if index >= self.size {
             return None;
         }
-        let bit = index % 64;
-        let word = index / 64;
-        let value = (value as usize) << bit;
-        self.store.get(word)?.fetch_or(value, Ordering::SeqCst);
+        let bit = index % Self::WORD_BITS;
+        let word = index / Self::WORD_BITS;
+        let mask = 1usize << bit;
+        let slot = self.store.get(word)?;
+        if value {
+            slot.fetch_or(mask, Ordering::SeqCst);
+        } else {
+            slot.fetch_and(!mask, Ordering::SeqCst);
+        }
         Some(())
     }
 
@@ -565,8 +574,8 @@ impl AtomicBitVec {
         if index >= self.size {
             return None;
         }
-        let bit = index % 64;
-        let word = index / 64;
+        let bit = index % Self::WORD_BITS;
+        let word = index / Self::WORD_BITS;
         let value = self.store.get(word)?.load(Ordering::SeqCst);
         Some(value & (1 << bit) != 0)
     }
@@ -602,6 +611,8 @@ mod tests {
         bitvec.set(1, true).unwrap();
         assert!(!bitvec.get(0).unwrap());
         assert!(bitvec.get(1).unwrap());
+        bitvec.set(1, false).unwrap();
+        assert!(!bitvec.get(1).unwrap());
         bitvec.set(50, true);
         assert!(bitvec.get(50).unwrap())
     }

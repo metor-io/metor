@@ -188,7 +188,13 @@ impl RecordSchema {
         let Self::Frame { vtable, metadata } = self else {
             return Ok(self.clone());
         };
-        let moved: Vec<ComponentMetadata> = metadata.iter().map(|m| renamed(m, from, to)).collect();
+        if from.is_empty() || to.is_empty() {
+            return Err(RerootError::Malformed);
+        }
+        let moved: Vec<ComponentMetadata> = metadata
+            .iter()
+            .map(|m| renamed(m, from, to).ok_or(RerootError::Malformed))
+            .collect::<Result<_, _>>()?;
         let mut vtable = vtable.clone();
         for (range, id) in reroot_ids(&vtable, metadata, &moved)? {
             vtable.data[range].copy_from_slice(&id.0.to_le_bytes());
@@ -223,10 +229,8 @@ pub enum RerootError {
 
 /// `meta` with its name moved from under `from` to under `to`, and the
 /// paths its frame tags name moved with it.
-fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> ComponentMetadata {
-    let Some(name) = moved(&meta.name, from, to) else {
-        return meta.clone();
-    };
+fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> Option<ComponentMetadata> {
+    let name = moved(&meta.name, from, to)?;
     let mut metadata = meta.metadata.clone();
     if let Some(root) = metadata.get_mut(FRAME_ROOT_KEY)
         && let Some(root_moved) = moved(root, from, to)
@@ -240,11 +244,11 @@ fn renamed(meta: &ComponentMetadata, from: &str, to: &str) -> ComponentMetadata 
             .collect::<Vec<_>>()
             .join(",");
     }
-    ComponentMetadata {
+    Some(ComponentMetadata {
         component_id: ComponentId::new(&name),
         name,
         metadata,
-    }
+    })
 }
 
 /// `path` moved from under `from` to under `to`, when it is under `from`.
@@ -372,7 +376,12 @@ pub mod fixed {
     pub fn decode<T: FromBytes + KnownLayout + Immutable>(bytes: &[u8]) -> Result<&T, DecodeError> {
         T::ref_from_prefix(bytes)
             .map(|(value, _)| value)
-            .map_err(|_| DecodeError::Truncated)
+            .map_err(|err| match err {
+                zerocopy::ConvertError::Alignment(_) => DecodeError::Codec,
+                zerocopy::ConvertError::Size(_) | zerocopy::ConvertError::Validity(_) => {
+                    DecodeError::Truncated
+                }
+            })
     }
 }
 
@@ -405,54 +414,6 @@ pub mod postcard {
     }
 }
 
-/// Encoding for records stored as JSON.
-pub mod json {
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-
-    use super::{DecodeError, EncodeError};
-
-    /// Serializes `value` into `buf` and returns the bytes it wrote.
-    pub fn encode<'a, T: Serialize + ?Sized>(
-        value: &T,
-        buf: &'a mut [u8],
-    ) -> Result<&'a [u8], EncodeError> {
-        let max = buf.len();
-        let mut out = Buffer { bytes: buf, len: 0 };
-        serde_json::to_writer(&mut out, value).map_err(|_| EncodeError::Codec)?;
-        let len = out.len;
-        if len > max {
-            return Err(EncodeError::Oversize { len, max });
-        }
-        Ok(&buf[..len])
-    }
-
-    /// A writer that measures the full encoding but keeps only what fits.
-    struct Buffer<'a> {
-        bytes: &'a mut [u8],
-        len: usize,
-    }
-
-    impl std::io::Write for Buffer<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let start = self.len.min(self.bytes.len());
-            let copied = bytes.len().min(self.bytes.len() - start);
-            self.bytes[start..start + copied].copy_from_slice(&bytes[..copied]);
-            self.len = self.len.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Deserializes one value from `bytes`.
-    pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
-        serde_json::from_slice(bytes).map_err(|_| DecodeError::Codec)
-    }
-}
-
 /// The payload of a dynamic port: raw bytes, passed through undecoded.
 ///
 /// A dynamic port announces the schema of whatever record the config connects
@@ -471,42 +432,60 @@ impl Payload for Bytes {
     }
 }
 
+/// Implements [`Payload`] and [`Record`] for a postcard-encoded message type.
+macro_rules! postcard_record {
+    (
+        $ty:ty,
+        name = $name:expr,
+        max_len = $max_len:expr
+        $(, depth = $depth:expr)?
+        $(, schema = $schema:ty)?
+        $(, timestamp = |$s:ident| $ts:expr)?
+        $(,)?
+    ) => {
+        impl $crate::record::Payload for $ty {
+            type Read<'a> = Self;
+
+            $(
+                fn timestamp(&self) -> Option<$crate::Timestamp> {
+                    let $s = self;
+                    $ts
+                }
+            )?
+
+            fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], $crate::record::EncodeError> {
+                $crate::record::postcard::encode(self, buf)
+            }
+
+            fn decode(bytes: &[u8]) -> Result<Self, $crate::record::DecodeError> {
+                $crate::record::postcard::decode(bytes)
+            }
+        }
+
+        impl $crate::record::Record for $ty {
+            const NAME: &'static str = $name;
+            const MAX_LEN: usize = $max_len;
+            $(const DEPTH: usize = $depth;)?
+
+            fn schema_with_root(_root: &str) -> $crate::record::RecordSchema {
+                $crate::record::RecordSchema::postcard::<$crate::record::postcard_record!(@schema $ty $(, $schema)?)>(Self::NAME)
+            }
+        }
+    };
+    (@schema $ty:ty) => { $ty };
+    (@schema $ty:ty, $schema:ty) => { $schema };
+}
+
+pub(crate) use postcard_record;
+
 #[cfg(test)]
 mod tests {
     use metor_proto::types::ComponentId;
-    use serde::{Deserialize, Serialize};
     use zerocopy::IntoBytes;
 
     use super::*;
     use crate::MaxSize;
     use crate::tests::utils::{BareName, Fixed, Imu, Nested, Note};
-
-    /// A message whose codec is JSON, written by hand as a pack author would.
-    #[derive(Serialize, Deserialize, Debug, PartialEq)]
-    struct NoteJson {
-        text: String,
-    }
-
-    impl Payload for NoteJson {
-        type Read<'a> = Self;
-
-        fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
-            json::encode(self, buf)
-        }
-
-        fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-            json::decode(bytes)
-        }
-    }
-
-    impl Record for NoteJson {
-        const NAME: &'static str = "note_json";
-        const MAX_LEN: usize = 64;
-
-        fn schema_with_root(_root: &str) -> RecordSchema {
-            RecordSchema::msg(Self::NAME, MsgCodec::Json)
-        }
-    }
 
     fn component_names(schema: &RecordSchema) -> Vec<&str> {
         let RecordSchema::Frame { metadata, .. } = schema else {
@@ -586,7 +565,6 @@ mod tests {
         assert!(Imu::layout().is_some());
         assert_ne!(Imu::layout(), BareName::layout());
         assert_eq!(Note::layout(), None);
-        assert_eq!(NoteJson::layout(), None);
     }
 
     #[test]
@@ -631,50 +609,6 @@ mod tests {
         assert!(matches!(codec, MsgCodec::Postcard(ty) if ty.name == "Fixed"));
         assert_eq!(schema.packet_id(), *id);
         assert_ne!(schema, Note::schema());
-    }
-
-    #[test]
-    fn test_json_record_roundtrip_and_schema() {
-        let mut buf = [0u8; 64];
-        let note = NoteJson { text: "hi".into() };
-        let bytes = note.encode(&mut buf).expect("fits");
-        assert_eq!(bytes, br#"{"text":"hi"}"#);
-        assert_eq!(NoteJson::decode(bytes), Ok(note));
-        assert_eq!(
-            NoteJson::schema(),
-            RecordSchema::Msg {
-                id: msg_id("note_json"),
-                name: "note_json".into(),
-                codec: MsgCodec::Json,
-            }
-        );
-    }
-
-    #[test]
-    fn test_json_oversize_error() {
-        let mut buf = [0u8; 8];
-        let note = NoteJson {
-            text: "0123456789".into(),
-        };
-        assert_eq!(
-            note.encode(&mut buf),
-            Err(EncodeError::Oversize { len: 21, max: 8 })
-        );
-        assert_eq!(NoteJson::decode(b"not json"), Err(DecodeError::Codec));
-    }
-
-    #[test]
-    fn test_json_escape_lengths() {
-        let text = "\"\n";
-        let mut exact = [0; 6];
-        assert_eq!(
-            json::encode(&text, &mut exact),
-            Ok(b"\"\\\"\\n\"".as_slice())
-        );
-        assert_eq!(
-            json::encode(&text, &mut []),
-            Err(EncodeError::Oversize { len: 6, max: 0 })
-        );
     }
 
     #[test]

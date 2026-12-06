@@ -105,6 +105,10 @@ fn impl_body(
     let get =
         parts.build(|key, i| quote!(<#key as #param>::get(&mut input.#i, &mut output.#i, cx)));
     let sampled = parts.build(|_, i| quote!(parts.#i.0));
+    let refresh = index
+        .iter()
+        .rev()
+        .fold(quote!(()), |acc, i| quote!((parts.#i.1, #acc)));
     quote! {
         type In = (#(<#keys as #param>::In,)*);
         type Out = (#(<#keys as #param>::Out,)*);
@@ -155,7 +159,7 @@ fn impl_body(
             cx: &mut #fsw::Cycle<'__p>,
         ) -> (#item, impl #fsw::fn_system::Refresh + use<'__p>) {
             let parts = (#(<#keys as #param>::get_sampled(&mut input.#index, &mut output.#index, cx),)*);
-            (#sampled, (#(parts.#index.1,)*))
+            (#sampled, #refresh)
         }
     }
 }
@@ -185,17 +189,19 @@ fn wake(input: &DeriveInput, fsw: &TokenStream2) -> syn::Result<TokenStream2> {
         .iter()
         .filter(|a| a.path().is_ident("system_params"))
     {
-        attr.parse_nested_meta(|meta| match meta.path.is_ident("async") {
-            true => {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("async") {
                 is_async = true;
                 Ok(())
+            } else {
+                Err(meta.error("expected `async`"))
             }
-            false => Err(meta.error("expected `async`")),
         })?;
     }
-    Ok(match is_async {
-        true => quote!(#fsw::ring::Notifier),
-        false => quote!(#fsw::ring::NoWake),
+    Ok(if is_async {
+        quote!(#fsw::ring::Notifier)
+    } else {
+        quote!(#fsw::ring::NoWake)
     })
 }
 
@@ -220,7 +226,10 @@ fn fields(input: &DeriveInput) -> syn::Result<Vec<Field>> {
 /// `#[derive(Fields)]` but take only `flatten`, `rename`, and `skip`.
 fn field(field: &syn::Field) -> syn::Result<Field> {
     let parsed = Field::from_field(field)?;
-    let component = parsed.unit.is_some() || !parsed.metadata.is_empty() || parsed.max.is_some();
+    let component = parsed.unit.is_some()
+        || !parsed.metadata.is_empty()
+        || parsed.max.is_some()
+        || parsed.component_id.is_some();
     if parsed.timestamp || parsed.nest || component {
         let message = "a `SystemParams` field takes only `flatten`, `rename`, and `skip`";
         return Err(syn::Error::new_spanned(field, message));
@@ -235,7 +244,7 @@ fn field(field: &syn::Field) -> syn::Result<Field> {
 const ARGUMENT_ONLY: [&str; 3] = ["Seq", "Timestamp", "Abort"];
 
 /// Params a struct flattens into nothing: each would take its parent's path.
-const LEAVES: [&str; 13] = [
+const LEAVES: [&str; 10] = [
     "Input",
     "Output",
     "Sample",
@@ -246,9 +255,6 @@ const LEAVES: [&str; 13] = [
     "Records",
     "DynInputs",
     "DynOutputs",
-    "Timestamp",
-    "Abort",
-    "Seq",
 ];
 
 /// Refuses a field type that a `SystemParams` struct cannot hold.
@@ -274,9 +280,10 @@ fn check_field(field: &syn::Field, flatten: bool) -> syn::Result<()> {
 /// `name<'lt>`, or `name` for a struct without a lifetime.
 fn with_lifetime(name: &Ident, has_lifetime: bool, lt: &str) -> TokenStream2 {
     let lt = Lifetime::new(lt, Span::call_site());
-    match has_lifetime {
-        true => quote!(#name<#lt>),
-        false => quote!(#name),
+    if has_lifetime {
+        quote!(#name<#lt>)
+    } else {
+        quote!(#name)
     }
 }
 

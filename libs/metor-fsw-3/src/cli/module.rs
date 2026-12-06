@@ -14,7 +14,7 @@ use metor_proto_wkt::{LogEvent, SequenceCommand};
 
 use super::pack_dev::PackDevError;
 use super::port_class::Accessors;
-use super::port_stub::{Attr, GroupClass, Keyword, Leaf, Stubs};
+use super::port_stub::{Attr, GroupClass, Keyword, Leaf, Stubs, is_python_identifier};
 use super::port_tree::{ShapeError, port_tree};
 use crate::channel::{ABORT_PORT, COMMANDS_PORT, ChannelMessage, ChannelStatus};
 use crate::coordinator::{STATUS_PORT, SystemStatus, SystemTable};
@@ -23,7 +23,6 @@ use crate::dl::{PackKind, PackRef};
 use crate::fn_system::LOG_PORT;
 use crate::frame_fields::FieldTable;
 use crate::io::{Cqe, IO_CQ, IO_SQ, ResourceStatus, Sqe};
-use crate::pack::ABI_VERSION;
 use crate::pack::def::{PackDef, PackSystemDef};
 use crate::port::Output;
 use crate::record::{Record, RecordSchema};
@@ -74,7 +73,6 @@ fn named_records() -> [RecordClass; 3] {
 struct Module {
     pack_id: String,
     lib: String,
-    abi_version: u32,
     /// Whether the pack also ships as a wasm module.
     wasm: bool,
     /// One class per record the pack uses, sorted by class name.
@@ -90,6 +88,8 @@ struct Module {
     takes_groups: bool,
     /// Whether any system takes a `Cap`, so the module imports `ResourceHandle`.
     takes_caps: bool,
+    /// Whether any system `__init__` has a mutable default needing `_UNSET`.
+    has_mutable_defaults: bool,
 }
 
 /// A record class in the generated module.
@@ -105,8 +105,6 @@ struct RecordClass {
     fields: Vec<(String, String)>,
     /// A frame's `__init__` keywords and port classes.
     accessors: Accessors,
-    /// The frame's port class name.
-    port: String,
 }
 
 impl RecordClass {
@@ -124,10 +122,14 @@ impl RecordClass {
         } else {
             Vec::new()
         };
+        let accessors = if frame {
+            Accessors::of(&class, &fields)
+        } else {
+            Accessors::default()
+        };
         Self {
             name: def.record.to_string(),
-            accessors: Accessors::of(&class, &fields),
-            port: annotation(&class, true),
+            accessors,
             class,
             kind: kind(frame),
             fields,
@@ -156,7 +158,6 @@ struct BuiltinModule {
     /// One class per record the framework or a built-in system uses, sorted
     /// by class name.
     records: Vec<RecordClass>,
-    framework_ports: Vec<Port>,
     channel_ports: Vec<Port>,
     commands_port: &'static str,
     /// The records on the IO ports, which the build wires.
@@ -169,8 +170,6 @@ struct BuiltinModule {
 struct BuiltinClass {
     name: String,
     ty: String,
-    takes_inputs: bool,
-    takes_outputs: bool,
     ports: Vec<Port>,
 }
 
@@ -189,6 +188,9 @@ struct Field {
     annotation: String,
     /// The default, rendered as ` = <literal>`. Empty for a required field.
     default: String,
+    /// Literal for a mutable `__init__` default (`list`/`dict`), rendered as
+    /// `None` in the signature and materialized per call.
+    mutable_default: Option<String>,
     /// The property's description, or empty.
     doc: String,
 }
@@ -236,26 +238,20 @@ impl Entry {
 struct Port {
     name: String,
     record: String,
-    /// The type of the port on a handle: the frame's port class, or
-    /// `OutPort[...]` for a message.
-    annotation: String,
 }
 
 impl Port {
     fn of((name, record): (&str, RecordClass)) -> Self {
         Self {
             name: name.to_string(),
-            annotation: annotation(&record.class, record.kind == "frame"),
             record: record.class,
         }
     }
 
     fn from_def(port: &PortDef) -> Self {
-        let record = class_of(&port.record);
         Self {
             name: port.name.to_string(),
-            annotation: annotation(&record, is_frame(port)),
-            record,
+            record: class_of(&port.record),
         }
     }
 }
@@ -272,14 +268,22 @@ fn is_frame(port: &PortDef) -> bool {
     matches!(port.schema, RecordSchema::Frame { .. })
 }
 
-/// Renders `metor_config/_generated.py` from the built-in systems in `table`.
-pub fn render_builtins(table: &SystemTable) -> Result<String, PackDevError> {
-    let def = PackDef::from_table(table);
+fn render_template(
+    name: &'static str,
+    source: &'static str,
+    ctx: impl Serialize,
+) -> Result<String, PackDevError> {
     let mut env = minijinja::Environment::new();
     env.add_filter("python_string", python_string);
+    env.add_filter("docstring", docstring);
     env.add_template("record", RECORD_TEMPLATE)?;
-    env.add_template("builtins", BUILTINS_TEMPLATE)?;
-    Ok(env.get_template("builtins")?.render(builtin_view(&def))?)
+    env.add_template(name, source)?;
+    Ok(env.get_template(name)?.render(ctx)?)
+}
+
+/// Renders `metor_config/_generated.py` from the built-in systems in `table`.
+pub fn render_builtins(table: &SystemTable) -> Result<String, PackDevError> {
+    render_template("builtins", BUILTINS_TEMPLATE, builtin_view(&PackDef::from_table(table)))
 }
 
 fn builtin_view(def: &PackDef) -> BuiltinModule {
@@ -300,18 +304,15 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
             BuiltinClass {
                 name: pascal(ty),
                 ty: ty.to_string(),
-                takes_inputs: system.takes_inputs,
-                takes_outputs: system.takes_outputs,
                 ports: output_ports(system),
             }
         })
         .collect();
     BuiltinModule {
         pack_id: BUILTIN_PACK,
-        abi_version: ABI_VERSION,
+        abi_version: crate::pack::ABI_VERSION,
         config_version: crate::deploy::CONFIG_VERSION,
         records,
-        framework_ports: framework_ports().into_iter().map(Port::of).collect(),
         channel_ports: channel_ports().into_iter().map(Port::of).collect(),
         commands_port: COMMANDS_PORT,
         io_records: [Sqe::NAME, Cqe::NAME],
@@ -320,17 +321,11 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
 }
 
 /// Renders `<module>/__init__.py` for `def`.
-pub fn render(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<String, PackDevError> {
-    let module = view(pack, abi_version, def)?;
-    let mut env = minijinja::Environment::new();
-    env.add_filter("python_string", python_string);
-    env.add_filter("docstring", docstring);
-    env.add_template("record", RECORD_TEMPLATE)?;
-    env.add_template("module", TEMPLATE)?;
-    Ok(env.get_template("module")?.render(module)?)
+pub fn render(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
+    render_template("module", TEMPLATE, view(pack, def)?)
 }
 
-fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackDevError> {
+fn view(pack: &PackRef, def: &PackDef) -> Result<Module, PackDevError> {
     let schemas: Vec<Value> = def
         .systems
         .iter()
@@ -351,11 +346,13 @@ fn view(pack: &PackRef, abi_version: u32, def: &PackDef) -> Result<Module, PackD
             .iter()
             .any(|entry| entry.takes_inputs || entry.takes_outputs),
         takes_caps: systems.iter().any(|entry| !entry.caps.is_empty()),
+        has_mutable_defaults: systems
+            .iter()
+            .any(|entry| entry.params.iter().any(|f| f.mutable_default.is_some())),
         takes_sequences: systems.iter().any(Entry::names_sequence),
         takes_groups: systems.iter().any(|entry| !entry.groups.is_empty()),
         pack_id: pack.id.clone(),
         lib: pack.lib.clone(),
-        abi_version,
         wasm: matches!(pack.kind, PackKind::Wasm(_)),
         records: records(def),
         dataclasses: defs
@@ -445,7 +442,7 @@ fn type_name<T>() -> &'static str {
 }
 
 pub(super) fn pascal(name: &str) -> String {
-    name.split('_')
+    name.split(['_', '.', '-'])
         .flat_map(|part| {
             let mut chars = part.chars();
             chars
@@ -495,11 +492,25 @@ fn dataclass(name: &str, object: &Value, defs: &BTreeMap<String, Value>) -> Clas
 fn fields(schema: &Value, defs: &BTreeMap<String, Value>, dataclass: bool) -> Vec<Field> {
     properties(schema)
         .into_iter()
-        .map(|(name, property)| Field {
-            annotation: python_type(&property, defs),
-            default: default_of(&property, is_required(schema, &name), dataclass),
-            doc: description(&property),
-            name,
+        .map(|(name, property)| {
+            let annotation = python_type(&property, defs);
+            let mutable_default = (!dataclass)
+                .then(|| property.get("default"))
+                .flatten()
+                .filter(|v| v.is_array() || v.is_object())
+                .map(literal);
+            let default = if mutable_default.is_some() {
+                " = _UNSET".to_string()
+            } else {
+                default_of(&property, is_required(schema, &name), dataclass)
+            };
+            Field {
+                annotation,
+                default,
+                mutable_default,
+                doc: description(&property),
+                name,
+            }
         })
         .collect()
 }
@@ -528,9 +539,22 @@ fn entry(
     let stubs = port_stubs(system).map_err(shape)?;
     let input = |name: &str| stubs.inputs.iter().any(|keyword| keyword.name == name);
     let param = |name: &str| params.iter().any(|field| field.name == name);
-    let clash = params.iter().map(|f| &f.name).find(|name| input(name));
-    let taken = |name: &str| input(name) || param(name) || RESERVED_KEYWORDS.contains(&name);
-    let clash = clash.or(caps.iter().find(|name| taken(name)));
+    let reserved = |name: &str| RESERVED_KEYWORDS.contains(&name) || !is_python_identifier(name);
+    let clash = params
+        .iter()
+        .map(|f| &f.name)
+        .find(|name| input(name) || reserved(name))
+        .or_else(|| {
+            stubs
+                .inputs
+                .iter()
+                .map(|k| &k.name)
+                .find(|name| reserved(name))
+        })
+        .or_else(|| {
+            caps.iter()
+                .find(|name| input(name) || param(name) || reserved(name))
+        });
     if let Some(name) = clash {
         return Err(PackDevError::NameClash {
             system: system.ty.to_string(),
@@ -565,18 +589,15 @@ struct PortStubs {
 fn port_stubs(system: &PackSystemDef) -> Result<PortStubs, ShapeError> {
     let class = pascal(&system.ty);
     let record = |name: &str| class_of(name);
-    let port = |def: &PortDef| Port::from_def(def).annotation;
+    let port = |def: &PortDef| annotation(&class_of(&def.record), is_frame(def));
     let mut stubs = Stubs::new(&class, &record, &port);
     let inputs = port_tree(wired_inputs(system))?;
     let declared = exposed_outputs(system).filter(|p| !is_framework(&p.name));
     let outputs = port_tree(declared)?;
     let keywords = stubs.keywords(&inputs, "")?;
-    let framework = framework_ports().into_iter().map(|port| {
-        let port = Port::of(port);
-        Attr {
-            name: port.name,
-            annotation: port.annotation,
-        }
+    let framework = framework_ports().into_iter().map(|(name, record)| Attr {
+        name: name.to_string(),
+        annotation: annotation(&record.class, record.kind == "frame"),
     });
     let attrs = stubs
         .attrs(&outputs, "")?
@@ -675,6 +696,22 @@ fn python_type(schema: &Value, defs: &BTreeMap<String, Value>) -> String {
         }
         return "object".to_string();
     }
+    if let Some(variants) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut names = Vec::with_capacity(variants.len());
+        for variant in variants {
+            let name = python_type(variant, defs);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            return names.join(" | ");
+        }
+    }
     match schema.get("type") {
         Some(Value::String(ty)) => python_ty(ty, schema, defs),
         Some(Value::Array(types)) => {
@@ -742,7 +779,7 @@ fn literal(value: &Value) -> String {
     }
 }
 
-fn python_string(text: &str) -> String {
+pub(super) fn python_string(text: &str) -> String {
     Value::String(text.to_string()).to_string()
 }
 
@@ -794,7 +831,7 @@ mod tests {
 
     fn rendered(systems: Vec<PackSystemDef>) -> Result<String, PackDevError> {
         let reference = PackRef::dylib("test".into(), "test_pack".into(), "unused".into());
-        render(&reference, 1, &PackDef { systems })
+        render(&reference, &PackDef { systems })
     }
 
     #[test]
@@ -826,7 +863,8 @@ mod tests {
         );
         assert!(text.contains("armed: bool = False"));
         assert!(text.contains("mode: str = \"nadir\""));
-        assert!(text.contains("gains: list[float] = [1.0, 2.0]"));
+        assert!(text.contains("gains: list[float] = _UNSET"));
+        assert!(text.contains("\"gains\": [1.0, 2.0] if gains is _UNSET else gains"));
         assert!(text.contains("count: int = 3"));
         assert!(
             text.contains("limits: Limits,"),
@@ -1006,14 +1044,13 @@ mod tests {
         crate::builtins::register_builtins(&mut table).expect("the builtins register");
         let text = render_builtins(&table).expect("renders");
         assert!(
-            text.contains(&format!("ABI_VERSION = {ABI_VERSION}\n")),
+            text.contains(&format!("CONFIG_VERSION = {}\n", crate::deploy::CONFIG_VERSION)),
             "{text}"
         );
         assert!(
             text.contains("class ChannelRegistry(System):\n    _pack = PACK\n    _ty = \"channel_registry\"\n    _ports = {\"registry\": SequenceRegistry, \"log\": LogEvent, \"status\": SystemStatus}\n"),
             "{text}"
         );
-        assert!(text.contains("FRAMEWORK_PORTS: dict[str, type[Record]] = {\"log\": LogEvent, \"status\": SystemStatus}\n"));
         assert!(text.contains(
             "CHANNEL_PORTS: dict[str, type[Record]] = {\"channel_status\": ChannelStatus, \"channel_message\": ChannelMessage}\n"
         ));
@@ -1042,12 +1079,12 @@ mod tests {
         let def = PackDef {
             systems: Vec::new(),
         };
-        let dylib = render(&reference, 1, &def).expect("renders");
+        let dylib = render(&reference, &def).expect("renders");
         assert!(!dylib.contains("wasm"), "{dylib}");
         reference.kind = PackKind::Wasm(Default::default());
-        let wasm = render(&reference, 1, &def).expect("renders");
+        let wasm = render(&reference, &def).expect("renders");
         assert!(
-            wasm.contains("    abi_version=1,\n    wasm=True,\n)"),
+            wasm.contains("    wasm=True,\n)"),
             "{wasm}"
         );
     }

@@ -36,7 +36,7 @@ use crate::{Frame, SeqError};
 use conns::{Conns, ConnsConfig, Event, Stats, Turn};
 
 #[cfg(feature = "db")]
-pub use db::{Db, DbParams, DbStatus, OnExit};
+pub use db::{Db, DbCommand, DbParams, DbStatus, OnExit};
 pub use publish::Publish;
 pub use subscribe::Subscribe;
 
@@ -57,19 +57,18 @@ pub struct LinkParams {
     /// The link's name, unique within its target.
     #[serde(default)]
     pub link: String,
-    /// The most peers served at once. A dialing link serves one.
+    /// Maximum number of concurrent peers. A dialing link serves one peer.
     #[serde(default = "max_connections")]
     pub max_connections: NonZeroUsize,
     /// Whether `ep` dials its peer rather than listening.
     #[serde(default)]
     pub dialing: bool,
-    /// The bytes of each connection's receive buffer and of each of its two
-    /// send buffers. It is also the largest batch. Every port's records must
-    /// fit, with their packet overhead.
+    /// Capacity in bytes of each connection's receive buffer, send buffers, and
+    /// maximum batch. Every port's records plus packet overhead must fit.
     #[serde(default = "conn_cap")]
     pub conn_cap: usize,
-    /// How long a send may stay in flight with none finishing before its
-    /// connection closes, in milliseconds.
+    /// Maximum time (in milliseconds) a send may remain in flight with no
+    /// progress before the connection is closed.
     #[serde(default = "write_timeout_ms")]
     pub write_timeout_ms: u64,
 }
@@ -109,15 +108,22 @@ impl LinkParams {
 fn link_ops(cx: &DefCx<'_>) -> Result<u16, DefError> {
     let params = LinkParams::of(cx)?;
     let slots = params.map_or(max_connections().get(), |p| p.conns().slot_count());
-    u16::try_from(conns::ops_for(slots)).map_err(|_| DefError::Params {
-        message: format!("{slots} connections need more ops than a system holds"),
-    })
+    conns::ops_for(slots)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| DefError::Params {
+            message: format!("{slots} connections need more ops than a system holds"),
+        })
 }
 
-/// Rejects the first port whose records, framed as packets, do not fit the
-/// link's `conn_cap`.
+/// Rejects `conn_cap` past `u32::MAX` or the first port whose records, framed
+/// as packets, do not fit the link's `conn_cap`.
 fn check_conn_cap(cx: &DefCx<'_>, ports: &[PortDef]) -> Result<(), DefError> {
     let conn_cap = LinkParams::of(cx)?.map_or(conn_cap(), |p| p.conn_cap);
+    if conn_cap > u32::MAX as usize {
+        return Err(DefError::Params {
+            message: format!("conn_cap {conn_cap} exceeds u32::MAX"),
+        });
+    }
     match ports
         .iter()
         .find(|port| !wire::fits(port.max_len, conn_cap))
@@ -229,9 +235,13 @@ fn log_event(event: Event, log: &mut Log) {
 pub(crate) fn register(table: &mut SystemTable) -> Result<(), BuildError> {
     table.register_sequence(PUBLISH_TYPE, publish::publish(), Publish::new)?;
     table.register_sequence(SUBSCRIBE_TYPE, subscribe::subscribe(), Subscribe::new)?;
-    for ty in [PUBLISH_TYPE, SUBSCRIBE_TYPE] {
+    for (ty, check) in [
+        (PUBLISH_TYPE, publish::check_def as fn(&DefCx<'_>, &crate::SystemDef) -> Result<(), DefError>),
+        (SUBSCRIBE_TYPE, subscribe::check_def),
+    ] {
         if let Some(entry) = table.get_mut(ty) {
             entry.set_ops(link_ops);
+            entry.check_def(check);
         }
     }
     #[cfg(feature = "db")]

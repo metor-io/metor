@@ -329,8 +329,6 @@ class LinkTest(ConfigTest):
         fsw.add("pub", Publish([], transport=Listen("0.0.0.0:2240", allow=["10.0.0.0/24"])))
         resource = fsw.to_config()["coordinator"]["resources"]["pub_ep"]
         self.assertEqual(resource["real"]["tcp_listen"]["allow"], ["10.0.0.0/24"])
-        with self.assertRaisesRegex(ConfigError, "not a CIDR block"):
-            fsw.add("bad", Publish([], transport=Listen("0.0.0.0:2241", allow=["10.0.0.0"])))
 
     def test_connect_keeps_a_host_name(self) -> None:
         fsw = Target(cycle_rate=100.0)

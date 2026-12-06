@@ -21,13 +21,27 @@ pub struct Instance {
     pub id: String,
     pub def: SystemDef,
     pub adapter: Option<Adapter>,
-    /// The target seed, which `create` takes as its own argument.
-    #[serde(skip)]
+    /// The target seed every `Rng` parameter draws from.
+    #[serde(default)]
     pub seed: u64,
     /// Whether the host turns async systems on its own thread, which the pack
     /// then does for its own async systems.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub deterministic: bool,
+}
+
+#[cfg(feature = "host")]
+impl Instance {
+    /// Builds an [`Instance`] describing the system being created in `cx`.
+    pub(crate) fn from_make(cx: &crate::coordinator::MakeCx<'_>) -> Self {
+        Self {
+            id: cx.id.to_string(),
+            def: cx.def.clone(),
+            adapter: cx.adapter.cloned(),
+            seed: cx.seed,
+            deterministic: cx.threads.is_deterministic(),
+        }
+    }
 }
 
 /// Lists the systems a pack exports, in registration order.

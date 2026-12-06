@@ -6,15 +6,12 @@ use crate::io::*;
 use crate::record::{DecodeError, Payload};
 
 fn ops() -> Vec<Op> {
-    let addr: SocketAddr = "[::1]:9000".parse().unwrap();
     vec![
         Op::Read { offset: None },
         Op::Read { offset: Some(7) },
         Op::Write { offset: Some(0) },
         Op::Recv,
         Op::Send,
-        Op::SendTo("10.0.0.2:53".parse().unwrap()),
-        Op::SendTo(addr),
         Op::Open(OpenFlags::READ | OpenFlags::CREATE.with_mode(0o600)),
         Op::Close,
         Op::Fsync,
@@ -91,15 +88,11 @@ fn unknown_opcode_is_unsupported() {
 }
 
 #[test]
-fn bad_send_address_is_bad_addr() {
-    let mut sqe = Sqe::new(
-        Token::new(0, 0),
-        RawHandle::new(0, 0),
-        &Op::SendTo("1.2.3.4:5".parse().unwrap()),
-        Span::default(),
-    );
-    sqe.arg[0] = 77;
-    assert_eq!(sqe.op(), Err(IoError::BadAddr));
+fn bad_raw_addr_is_bad_addr() {
+    let mut bytes = [0u8; RawAddr::LEN];
+    bytes[0] = 77;
+    let raw = RawAddr::read_from_bytes(&bytes).unwrap();
+    assert_eq!(SocketAddr::try_from(raw), Err(IoError::BadAddr));
 }
 
 #[test]
@@ -138,10 +131,9 @@ fn status_codes_round_trip() {
 }
 
 #[test]
-fn errno_names_parse_back() {
-    assert_eq!(Errno::parse("ECONNREFUSED"), Some(Errno::ECONNREFUSED));
+fn errno_debug_formats_known_and_unknown() {
+    assert_eq!(format!("{:?}", Errno::ECONNREFUSED), "ECONNREFUSED");
     assert_eq!(format!("{:?}", Errno::new(4000).unwrap()), "Errno(4000)");
-    assert_eq!(Errno::parse("ENOPE"), None);
 }
 
 #[test]

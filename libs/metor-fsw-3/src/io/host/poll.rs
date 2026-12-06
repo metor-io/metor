@@ -1,13 +1,14 @@
-//! `PollOs`: ops as nonblocking syscalls, with `polling` for readiness.
+//! `PollOs`: nonblocking syscall backend using `polling` for readiness.
 //!
-//! An op runs when it is pushed. One whose descriptor is not ready parks,
-//! and runs again once the descriptor polls ready for the union of its
-//! parked ops' interests. File, directory, and GPIO ops and opens never
-//! park. A dial starts its connect and parks on its new socket until it
-//! takes writes.
+//! Operations execute immediately when pushed. If a descriptor returns
+//! `EAGAIN`, the operation is parked and retried once the descriptor becomes
+//! ready for the union of its parked operations' interests. File, directory,
+//! and GPIO operations never park. Dial operations start `connect` and park on
+//! the new socket until it becomes writable.
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use polling::{Event, Events, Poller};
@@ -29,6 +30,16 @@ pub struct PollOs {
     done: Vec<OsDone>,
 }
 
+impl core::fmt::Debug for PollOs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PollOs")
+            .field("parked", &self.parked.len())
+            .field("dialing", &self.dialing.len())
+            .field("added", &self.added.len())
+            .finish()
+    }
+}
+
 impl PollOs {
     /// A backend for at most `ops` ops in flight.
     pub fn new(ops: usize) -> std::io::Result<Self> {
@@ -46,7 +57,7 @@ impl PollOs {
 
     fn attempt(&mut self, op: OsOp) {
         let result = match op.dials() {
-            Some(_) => self.dialed(&op),
+            Some(to) => self.dialed(&op, to),
             None => sys::run(&op),
         };
         match result {
@@ -60,12 +71,8 @@ impl PollOs {
     }
 
     /// Starts a dial's connect, then parks it on its new socket.
-    fn dial(&mut self, mut op: OsOp) {
-        let socket = op
-            .dials()
-            .ok_or(IoError::Unsupported)
-            .and_then(sys::connect);
-        let socket = match socket {
+    fn dial(&mut self, mut op: OsOp, to: SocketAddr) {
+        let socket = match sys::connect(to) {
             Ok(socket) => socket,
             Err(e) => {
                 return self.done.push(OsDone {
@@ -80,16 +87,15 @@ impl PollOs {
         self.arm(op.fd);
     }
 
-    /// A dial's stream once its connect lands. Its socket closes on an
-    /// error.
-    fn dialed(&mut self, op: &OsOp) -> Result<Out, IoError> {
+    /// Finishes a dial once its `connect` completes. Closes the socket on error.
+    fn dialed(&mut self, op: &OsOp, to: SocketAddr) -> Result<Out, IoError> {
         let result = sys::connected(op.fd);
         self.prune(op.fd);
         let socket = self.end_dial(op.id).ok_or(IoError::Os(Errno::EBADF))?;
         result.map(|()| Out::Opened {
             fd: socket,
             class: Class::Stream,
-            peer: op.dials(),
+            peer: Some(to),
         })
     }
 
@@ -102,22 +108,18 @@ impl PollOs {
     /// Polls `fd` once for every interest its parked ops have.
     fn arm(&mut self, fd: RawFd) {
         let parked = self.parked.iter().filter(|p| p.fd == fd);
-        let (reads, writes) = parked.fold((false, false), |(r, w), p| match p.waits_to_write() {
-            true => (r, true),
-            false => (true, w),
-        });
+        let (reads, writes) = parked.fold((false, false), |(r, w), p| if p.waits_to_write() { (r, true) } else { (true, w) });
         let event = Event::new(fd as usize, reads, writes);
-        let armed = match self.added.contains(&fd) {
-            // SAFETY: `fd` is open: its owner closes it through `close`,
-            // which deletes it first, or after this backend is dropped.
-            true => self
-                .poller
-                .modify(unsafe { BorrowedFd::borrow_raw(fd) }, event),
-            // SAFETY: as above.
-            false => unsafe { self.poller.add(fd, event) }.inspect(|()| self.added.push(fd)),
+        let armed = if self.added.contains(&fd) {
+            // SAFETY: `fd` is owned by `Dispatch` or `self.dialing` while ops are parked on it.
+            self.poller
+                .modify(unsafe { BorrowedFd::borrow_raw(fd) }, event)
+        } else {
+            // SAFETY: `fd` is owned by `Dispatch` or `self.dialing` while ops are parked on it.
+            unsafe { self.poller.add(fd, event) }.inspect(|()| self.added.push(fd))
         };
-        if armed.is_err() {
-            let e = sys::errno();
+        if let Err(err) = armed {
+            let e = sys::os(err);
             self.finish_where(|p| p.fd == fd, e);
             self.prune(fd);
         }
@@ -166,7 +168,7 @@ impl PollOs {
 impl Os for PollOs {
     fn push(&mut self, op: OsOp) {
         match op.dials() {
-            Some(_) => self.dial(op),
+            Some(to) => self.dial(op, to),
             None => self.attempt(op),
         }
     }
@@ -176,7 +178,11 @@ impl Os for PollOs {
             return;
         };
         self.finish_where(|p| p.id == id, IoError::Canceled);
-        self.prune(fd);
+        if self.parked.iter().any(|p| p.fd == fd) {
+            self.arm(fd);
+        } else {
+            self.prune(fd);
+        }
     }
 
     fn submit(&mut self) {

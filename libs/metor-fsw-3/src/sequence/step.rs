@@ -29,15 +29,31 @@ enum Body {
 
 /// Runs one sequence, polling its body once per cycle until it ends.
 pub(crate) struct SequenceStep {
+    /// Declared first so `body` drops while `log` and `seq` are still live.
+    body: Body,
     seq: Rc<Seq<'static>>,
-    abort: Abort,
+    abort: Option<Abort>,
     log: LogPort,
     /// Counts failed writes on the outputs the body owns.
     dropped: Arc<AtomicU32>,
-    body: Body,
+}
+
+impl Drop for SequenceStep {
+    fn drop(&mut self) {
+        if matches!(self.body, Body::Running(_)) {
+            self.finish(self.seq.now(), EndReason::Completed);
+        }
+    }
 }
 
 impl SequenceStep {
+    /// Replaces the running body with `end`, dropping the future with `log` active.
+    fn finish(&mut self, now: Timestamp, end: EndReason) {
+        let done = core::mem::replace(&mut self.body, Body::Ended(end));
+        log::with_log_port(&mut self.log, now, || drop(done));
+        self.abort = None;
+    }
+
     /// Creates the sequence's body over its bound ports.
     ///
     /// The body does not start running until it is first polled.
@@ -54,7 +70,7 @@ impl SequenceStep {
         Self {
             body: Body::Running(Box::pin(run::<S>(state, ins, outs, seq.clone()))),
             seq,
-            abort: Abort::new(abort),
+            abort: Some(Abort::new(abort)),
             log,
             dropped,
         }
@@ -86,10 +102,14 @@ async fn run<S: SequenceFn>(
     let (items, mut samples) = S::Params::get_sampled(&mut ins, &mut outs, &mut cx);
     let mut body = pin!(S::call(&mut state, items));
     poll_fn(|cx| {
-        if !seq.aborted() {
-            samples.refresh();
+        if seq.aborted() {
+            return Poll::Ready(Err(SeqError::Aborted));
         }
-        seq.advance(body.as_mut(), cx)
+        samples.refresh();
+        if let Err(err) = seq.step_watches() {
+            return Poll::Ready(Err(err));
+        }
+        seq.poll_body(body.as_mut(), cx)
     })
     .await
 }
@@ -97,34 +117,38 @@ async fn run<S: SequenceFn>(
 impl Step for SequenceStep {
     fn execute(&mut self, now: Timestamp, _cx: &mut StepCx<'_>) {
         self.seq.set_now(now);
-        if self.abort.requested() {
+        if self.abort.as_mut().is_some_and(Abort::requested) {
             let _ = self.seq.abort();
         }
-        let Self { log, body, .. } = self;
-        let Body::Running(run) = body else {
+        let Body::Running(run) = &mut self.body else {
             return;
         };
-        let polled = log::with_log_port(log, now, || {
+        let polled = log::with_log_port(&mut self.log, now, || {
             run.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         });
-        let finished = polled.is_ready();
-        if let Poll::Ready(result) = polled {
-            let done = core::mem::replace(body, Body::Ended(Self::end_reason(result)));
-            log::with_log_port(log, now, || drop(done));
-        }
-        log.report_failed_writes(&self.dropped, now);
+        let failed = if let Poll::Ready(result) = polled {
+            let end = Self::end_reason(result);
+            let reason = match &end {
+                EndReason::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            };
+            self.finish(now, end);
+            reason
+        } else {
+            None
+        };
+        self.log.report_failed_writes(&self.dropped, now);
         // A failure's reason is logged too, since that line is the only way a
         // pack's host sees it.
-        if finished && let Body::Ended(EndReason::Failed(reason)) = &self.body {
-            self.log.fault(now, "failed", reason.clone());
+        if let Some(reason) = failed {
+            self.log.fault(now, "failed", reason);
         }
     }
 
     fn fault(&mut self, now: Timestamp, message: &str) {
         self.log.fault(now, "panic", message.to_string());
         let _ = self.seq.abort();
-        let done = core::mem::replace(&mut self.body, Body::Ended(EndReason::Panicked));
-        log::with_log_port(&mut self.log, now, || drop(done));
+        self.finish(now, EndReason::Panicked);
         self.log.report_failed_writes(&self.dropped, now);
     }
 

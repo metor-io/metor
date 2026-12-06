@@ -32,7 +32,7 @@ fn wat(memory: &str, extra: &str, execute: &str) -> String {
             (func (export "metor_fsw_pack_def") (param i32 i32 i32) (result i32) i32.const 0)
             (func (export "metor_fsw_def") (param i32 i32 i32 i32 i32) (result i32) i32.const 0)
             (func (export "metor_fsw_create")
-                (param i32 i32 i32 i32 i32 i32 i64 i32 i32 i32 i32) (result i32)
+                (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
                 i32.const 3)
             (func (export "metor_fsw_execute") (param i32 i64) (result i32) {execute})
             (func (export "metor_fsw_destroy") (param i32))
@@ -181,7 +181,7 @@ fn test_calls_reach_each_export() {
     };
     assert_eq!(guest.pack_def(out, 1_000), Ok(0));
     assert_eq!(guest.def(0, 0, out, 1_000), Ok(0));
-    let create = (0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0);
+    let create = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     assert_eq!(guest.create(create, 1_000), Ok(3));
 }
 
@@ -251,12 +251,12 @@ fn step_wat(execute: &str, destroy: &str) -> String {
                 i32.const 0)
             (func (export "metor_fsw_def") (param i32 i32 i32 i32 i32) (result i32) i32.const 2)
             (func (export "metor_fsw_create")
-                (param i32 i32 i32 i32 i32 i32 i64 i32 i32 i32 i32) (result i32)
+                (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
                 (if (i32.load offset=4 (local.get 3))
                     (then (global.set $in (i32.load (i32.load (i32.load (local.get 3)))))))
                 (if (i32.load offset=4 (local.get 4))
                     (then (global.set $out (i32.load (i32.load (local.get 4))))))
-                (i32.store (local.get 7) (i32.const 1))
+                (i32.store (local.get 6) (i32.const 1))
                 i32.const 0)
             (func (export "metor_fsw_execute") (param i32 i64) (result i32) {execute})
             (func (export "metor_fsw_destroy") (param i32) {destroy})
@@ -408,7 +408,7 @@ fn test_each_end() {
         (
             "i32.const 9".into(),
             Some(EndReason::Panicked),
-            &["bad_status: the guest returned no known status"],
+            &["bad_status: guest returned an unknown status"],
         ),
         (
             "unreachable".into(),

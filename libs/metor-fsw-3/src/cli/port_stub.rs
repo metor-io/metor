@@ -90,9 +90,14 @@ impl<'s> Stubs<'s> {
                 let path = join(prefix, name);
                 check_identifier(name, &path)?;
                 let annotation = self.input(node, &path)?;
-                Ok(match node {
-                    PortNode::Leaf(_) => keyword(name, annotation, " = ()"),
-                    _ => keyword(name, format!("{annotation} | None"), " = None"),
+                let (annotation, default) = match node {
+                    PortNode::Leaf(_) => (annotation, " = ()"),
+                    _ => (format!("{annotation} | None"), " = None"),
+                };
+                Ok(Keyword {
+                    name: (*name).to_string(),
+                    annotation,
+                    default,
                 })
             })
             .collect()
@@ -121,7 +126,9 @@ impl<'s> Stubs<'s> {
     fn input(&mut self, node: &PortNode<'_>, path: &str) -> Result<String, ShapeError> {
         match node {
             PortNode::Leaf(port) => Ok(format!("Sources[{}]", (self.record)(&port.record))),
-            PortNode::List(items) => Ok(format!("Sequence[{}]", self.input_element(items, path)?)),
+            PortNode::List(items) => {
+                Ok(format!("Sequence[{}]", self.element(items, path, Self::input)?))
+            }
             PortNode::Group(children) => {
                 let class = GroupClass {
                     keywords: self.keywords(children, path)?,
@@ -141,7 +148,7 @@ impl<'s> Stubs<'s> {
         match node {
             PortNode::Leaf(port) => Ok((self.port)(port)),
             PortNode::List(items) => {
-                Ok(format!("tuple[{}, ...]", self.output_element(items, path)?))
+                Ok(format!("tuple[{}, ...]", self.element(items, path, Self::output)?))
             }
             PortNode::Group(children) => {
                 let class = GroupClass {
@@ -157,18 +164,26 @@ impl<'s> Stubs<'s> {
         }
     }
 
-    fn input_element(&mut self, items: &[PortNode<'_>], path: &str) -> Result<String, ShapeError> {
-        match items.first() {
-            Some(first) => self.input(first, &join(path, "0")),
-            None => Ok("object".into()),
+    fn element(
+        &mut self,
+        items: &[PortNode<'_>],
+        path: &str,
+        visit: fn(&mut Self, &PortNode<'_>, &str) -> Result<String, ShapeError>,
+    ) -> Result<String, ShapeError> {
+        let Some((first, rest)) = items.split_first() else {
+            return Ok("object".into());
+        };
+        let ty = visit(self, first, &join(path, "0"))?;
+        for (i, item) in rest.iter().enumerate() {
+            let elem_path = join(path, &(i + 1).to_string());
+            if visit(self, item, &elem_path)? != ty {
+                return Err(ShapeError {
+                    port: elem_path,
+                    other: Some(join(path, "0")),
+                });
+            }
         }
-    }
-
-    fn output_element(&mut self, items: &[PortNode<'_>], path: &str) -> Result<String, ShapeError> {
-        match items.first() {
-            Some(first) => self.output(first, &join(path, "0")),
-            None => Ok("object".into()),
-        }
+        Ok(ty)
     }
 
     /// Keeps `class` once, and returns how the system's stub names it.
@@ -187,14 +202,6 @@ impl<'s> Stubs<'s> {
             None => self.groups.push(class),
         }
         Ok(named)
-    }
-}
-
-fn keyword(name: &str, annotation: String, default: &'static str) -> Keyword {
-    Keyword {
-        name: name.to_string(),
-        annotation,
-        default,
     }
 }
 
@@ -237,7 +244,7 @@ fn group_name(path: &str) -> String {
         .collect()
 }
 
-fn join(prefix: &str, name: &str) -> String {
+pub(super) fn join(prefix: &str, name: &str) -> String {
     match prefix {
         "" => name.to_string(),
         prefix => format!("{prefix}.{name}"),
@@ -245,20 +252,22 @@ fn join(prefix: &str, name: &str) -> String {
 }
 
 /// Python's keywords, and `self`, which `__init__` takes first.
-const PYTHON_KEYWORDS: [&str; 36] = [
+pub(super) const PYTHON_KEYWORDS: [&str; 36] = [
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
     "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
     "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
     "with", "yield", "self",
 ];
 
-/// Refuses a keyword or attribute that Python cannot spell.
-fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
+/// Returns whether `name` is a valid Python identifier and not a keyword.
+pub(super) fn is_python_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let first = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic());
     let spelled = first && chars.all(|c| c == '_' || c.is_alphanumeric());
-    match spelled && !PYTHON_KEYWORDS.contains(&name) {
-        true => Ok(()),
-        false => Err(ShapeError::at(path)),
-    }
+    spelled && !PYTHON_KEYWORDS.contains(&name)
+}
+
+/// Refuses a keyword or attribute that Python cannot spell.
+fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
+    if is_python_identifier(name) { Ok(()) } else { Err(ShapeError::at(path)) }
 }

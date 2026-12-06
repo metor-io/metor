@@ -27,9 +27,9 @@ pub mod rows;
 pub mod target;
 pub mod trace_picker;
 
-use crate::motion::{self, Fade};
-use crate::theme::theme;
-use rows::text_field::TextAlign;
+use metor_gpui::theme;
+use metor_gpui::{Fade, motion};
+use metor_gpui::{TextAlign, TextFieldHost};
 use rows::{InspectorRow, PreviewSpec, ROW_HEIGHT, RowAction, TextField, tag_pill};
 
 /// Horizontal padding inside a row, both sides together.
@@ -175,6 +175,22 @@ pub struct Inspector {
     /// click-outside dismissal — together those keep the underlying
     /// surface fully interactive while the preview is up.
     dismiss_on_outside_click: bool,
+}
+
+impl TextFieldHost for Inspector {
+    fn text_field(&mut self) -> Option<&mut TextField> {
+        match &mut self.editing {
+            Some(edit) => Some(&mut edit.field),
+            None => Some(&mut self.search),
+        }
+    }
+
+    fn text_field_changed(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_none() {
+            self.query_edited(cx);
+            self.selected_index = self.first_selectable_index();
+        }
+    }
 }
 
 struct EditState {
@@ -919,7 +935,14 @@ impl Inspector {
             });
         }
 
-        bar = bar.child(div().flex_1().min_w(px(60.0)).child(self.search.element()));
+        let search = if self.editing.is_none() {
+            self.search
+                .input_element(&self.focus_handle, cx.entity().downgrade())
+                .into_any_element()
+        } else {
+            self.search.element().into_any_element()
+        };
+        bar = bar.child(div().flex_1().min_w(px(60.0)).child(search));
         if self.accessory.is_some() {
             bar = bar.child(
                 div()
@@ -928,14 +951,14 @@ impl Inspector {
                     .cursor_pointer()
                     .child(
                         if self.accessory_expanded {
-                            crate::icons::Icon::ChevronUp
+                            metor_gpui::Icon::ChevronUp
                         } else {
-                            crate::icons::Icon::ChevronDown
+                            metor_gpui::Icon::ChevronDown
                         }
                         .svg(12.0, theme.text_secondary),
                     )
                     .tooltip(|_, cx| {
-                        crate::views::TooltipText::build(
+                        metor_gpui::TooltipText::build(
                             "Expand/collapse the panel below (Alt-E); focus it (Alt-T)".into(),
                             cx,
                         )
@@ -999,7 +1022,7 @@ impl Inspector {
                 InspectorMode::Inline => frame.bg(theme.bg_elevated),
                 InspectorMode::Anchored(_) | InspectorMode::Centered => frame
                     .bg(theme.surface_bg())
-                    .backdrop_blur(crate::theme::SURFACE_BLUR)
+                    .backdrop_blur(metor_gpui::SURFACE_BLUR)
                     .shadow_sm(),
             })
             .child(bounds_tracker);
@@ -1053,7 +1076,7 @@ impl Inspector {
             .h(px(height))
             .flex_shrink_0()
             .bg(theme.surface_bg())
-            .backdrop_blur(crate::theme::SURFACE_BLUR)
+            .backdrop_blur(metor_gpui::SURFACE_BLUR)
             .border_1()
             .border_color(theme.border_primary)
             .rounded(px(4.0))
@@ -1189,7 +1212,12 @@ impl Inspector {
                                     rows[row_idx].render_editing(
                                         vis_ix,
                                         selected,
-                                        edit.field.element().into_any_element(),
+                                        edit.field
+                                            .input_element(
+                                                &this.focus_handle,
+                                                cx.entity().downgrade(),
+                                            )
+                                            .into_any_element(),
                                         window,
                                         cx,
                                     )
@@ -1475,10 +1503,11 @@ mod temporal_tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
         cx.update(|cx| {
-            crate::theme::set_theme(cx, Arc::new(crate::theme::DARK.clone()));
-            cx.set_global(crate::theme::FontSettings {
-                family: "monospace".into(),
-                config: Default::default(),
+            metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
             });
             temporal::TemporalController::init(db, cx);
             temporal::dispatch(
@@ -1570,7 +1599,7 @@ mod temporal_tests {
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
-            crate::theme::set_theme(cx, Arc::new(crate::theme::DARK.clone()));
+            metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             temporal::TemporalController::init(db, cx);
             for mode in [
                 InspectorMode::Centered,
@@ -1693,10 +1722,11 @@ mod scrubber_tests {
         build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     ) -> (Entity<V>, &mut VisualTestContext) {
         cx.update(|cx| {
-            crate::theme::set_theme(cx, Arc::new(crate::theme::DARK.clone()));
-            cx.set_global(crate::theme::FontSettings {
-                family: "monospace".into(),
-                config: Default::default(),
+            metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
             });
         });
         let (view, cx) = cx.add_window_view(build);

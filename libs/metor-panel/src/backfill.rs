@@ -193,7 +193,7 @@ fn serve(inner: Arc<Inner>) {
 /// its driving input holds — anything the live system publishes later is
 /// newer than that by construction.
 pub fn ceiling(component: &Component, plan: &ReplayPlan) -> Option<Timestamp> {
-    if let Some(head) = component.time_series.list.head() {
+    if let Some(head) = component.time_series.list().head() {
         return head.timestamps().first().copied();
     }
     let desc = &plan.compiled.manifest.systems[plan.system];

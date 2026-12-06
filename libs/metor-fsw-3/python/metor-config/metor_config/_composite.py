@@ -107,6 +107,8 @@ class Scope:
 
     def resource(self, name: str, kind: Kind) -> ResourceHandle:
         """Creates a resource named ``{prefix}_{name}``. See `Target.resource`."""
+        if not name.isidentifier():
+            raise ConfigError(f"a resource name is an identifier, got {name!r}")
         full = f"{self._prefix.replace('.', '_')}_{name}"
         if full in self._target._resources:
             taken = f"resource `{name}` of composite `{self._prefix}` is `{full}`, which is taken"

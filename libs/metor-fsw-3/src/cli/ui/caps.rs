@@ -6,7 +6,7 @@ use clap::ColorChoice;
 use supports_color::Stream;
 use terminal_colorsaurus::ThemeMode;
 
-/// How many colours the terminal shows.
+/// Color depth supported by the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Depth {
     None,
@@ -30,10 +30,11 @@ impl Caps {
     /// The width used when the terminal does not report one.
     pub const DEFAULT_WIDTH: u16 = 100;
 
-    /// Reads stderr and the environment. `supports-color` honours
-    /// `NO_COLOR`, `FORCE_COLOR`, and `CLICOLOR_FORCE`; `--color` wins over
-    /// all of them. `query` allows asking the terminal for its background,
-    /// which costs up to 100 ms on one that does not answer.
+    /// Detects terminal capabilities from stderr and environment variables.
+    ///
+    /// `supports-color` honors `NO_COLOR`, `FORCE_COLOR`, and `CLICOLOR_FORCE`;
+    /// `--color` overrides all of them. When `query` is true, queries the
+    /// terminal for its background color (up to a 100 ms timeout).
     pub fn detect(color: ColorChoice, query: bool) -> Self {
         let tty = std::io::stderr().is_terminal();
         let width = terminal_size::terminal_size_of(std::io::stderr()).map(|(w, _)| w.0);
@@ -62,7 +63,7 @@ impl Caps {
         }
     }
 
-    /// Plain output: no colour and no redraws.
+    /// Plain output: no color and no redraws.
     pub fn plain() -> Self {
         Self {
             live: false,
@@ -98,8 +99,8 @@ fn foreground() -> bool {
     unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) == libc::getpgrp() }
 }
 
-/// The background the terminal reports when `query`, else `COLORFGBG`'s,
-/// else dark.
+/// Returns the terminal background from a query (when `query` is true), falling
+/// back to `COLORFGBG` and then dark.
 fn background(query: bool) -> ThemeMode {
     let mut options = terminal_colorsaurus::QueryOptions::default();
     options.timeout = std::time::Duration::from_millis(100);
@@ -108,8 +109,7 @@ fn background(query: bool) -> ThemeMode {
     asked.flatten().or_else(env).unwrap_or(ThemeMode::Dark)
 }
 
-/// Reads the background from `COLORFGBG`, which is `fg;bg` in ANSI colour
-/// numbers.
+/// Reads the background from `COLORFGBG` (`fg;bg` in ANSI color numbers).
 fn from_colorfgbg(value: &str) -> Option<ThemeMode> {
     let bg: u8 = value.rsplit(';').next()?.parse().ok()?;
     Some(match bg {

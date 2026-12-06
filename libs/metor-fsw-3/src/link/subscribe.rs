@@ -1,19 +1,17 @@
 //! `Subscribe`, the link that receives records from peers and writes them
 //! onto the target's output ports.
 
-use core::ops::{Deref, DerefMut};
 use std::collections::HashMap;
 
 use metor_proto::types::{PacketId, PacketTy};
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
-use crate::fn_system::{Cycle, Defs, Param, ParamPath, Views, Writers};
 use crate::io::{Cap, Endpoint, IoInit};
 use crate::log::Log;
-use crate::port::{DynOutputs, InputWake, Output};
+use crate::port::{DynOutputs, Output};
 use crate::record::{Bytes, RecordSchema};
-use crate::system::PortDef;
+use crate::system::{PortDef, SystemDef};
 use crate::{Seq, SeqError, sequence};
 
 use super::conns::{Conns, ConnsMem};
@@ -25,6 +23,14 @@ pub struct Subscribe {
     params: LinkParams,
     /// The connections' buffers, until the body binds them.
     mem: Option<ConnsMem>,
+}
+
+impl core::fmt::Debug for Subscribe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Subscribe")
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 impl Subscribe {
@@ -51,10 +57,12 @@ pub async fn subscribe(
     #[state] s: &mut Subscribe,
     seq: &Seq,
     ep: &Cap<Endpoint>,
-    outputs: &mut SubscribeOutputs,
+    outputs: &mut DynOutputs,
     link_status: &mut Output<LinkStatus>,
     log: &mut Log,
 ) -> Result<(), SeqError> {
+    // Subscribe reports failed deliveries as `inbound_dropped`, not `publish_dropped`.
+    outputs.detach_dropped();
     let LinkParams {
         namespace,
         link,
@@ -67,7 +75,7 @@ pub async fn subscribe(
         false => wire::command_announce(defs, namespace.as_deref(), link),
     };
     let mut routes = Routes::of(outputs);
-    let tables = routes.ids(PacketTy::Table);
+    let tables = routes.table_ids();
     let mem = s.mem.take().ok_or_else(made_once)?;
     let mut conns = Conns::new(mem, ep, &seed, tables.len()).map_err(failed)?;
     let mut dropped = 0;
@@ -99,50 +107,17 @@ fn report_missing(missing: PacketId, tables: &[(PacketId, String)], log: &mut Lo
     );
 }
 
-/// A `Subscribe`'s outputs: one dynamic port per record it receives.
-///
-/// A record is routed by its packet type and id, so the definition rejects
-/// two ports that carry the same one.
-pub struct SubscribeOutputs(DynOutputs);
-
-impl Deref for SubscribeOutputs {
-    type Target = DynOutputs;
-    fn deref(&self) -> &DynOutputs {
-        &self.0
-    }
-}
-
-impl DerefMut for SubscribeOutputs {
-    fn deref_mut(&mut self) -> &mut DynOutputs {
-        &mut self.0
-    }
-}
-
-impl<W: InputWake> Param<W> for SubscribeOutputs {
-    type In = ();
-    type Out = SubscribeOutputs;
-    type Item<'a> = &'a mut SubscribeOutputs;
-
-    fn append_defs(at: &ParamPath<'_>, cx: &DefCx<'_>, defs: &mut Defs) -> Result<(), DefError> {
-        let first = defs.outputs.len();
-        <DynOutputs as Param<W>>::append_defs(at, cx, defs)?;
-        check_route_keys(&defs.outputs[first..])?;
-        check_conn_cap(cx, &defs.outputs[first..])
-    }
-
-    fn bind_in(_views: &mut Views<W>) {}
-
-    fn bind_out(at: &ParamPath<'_>, writers: &mut Writers) -> Result<SubscribeOutputs, MakeError> {
-        <DynOutputs as Param<W>>::bind_out(at, writers).map(SubscribeOutputs)
-    }
-
-    fn get<'a>(
-        _input: &'a mut (),
-        output: &'a mut SubscribeOutputs,
-        _cx: &mut Cycle<'a>,
-    ) -> &'a mut SubscribeOutputs {
-        output
-    }
+/// Validates a `Subscribe`'s dynamic outputs: route keys must be unique and
+/// every port's records must fit `conn_cap`.
+pub(super) fn check_def(cx: &DefCx<'_>, def: &SystemDef) -> Result<(), DefError> {
+    let end = def
+        .outputs
+        .iter()
+        .position(|p| p.name == "link_status")
+        .unwrap_or(def.outputs.len());
+    let ports = &def.outputs[..end];
+    check_route_keys(ports)?;
+    check_conn_cap(cx, ports)
 }
 
 /// Rejects two ports that carry the same packet type and id, since no peer
@@ -165,9 +140,6 @@ fn check_route_keys(ports: &[PortDef]) -> Result<(), DefError> {
 pub(super) struct Routes<'a> {
     /// Each output port.
     ports: Vec<&'a mut Output<Bytes>>,
-    /// The packet type and id each port's records arrive under, in port
-    /// order.
-    keys: Vec<(PacketTy, PacketId)>,
     /// The index of the port for each packet type and id.
     index: HashMap<(PacketTy, PacketId), usize>,
     /// The table id and name of every frame port.
@@ -183,7 +155,6 @@ impl<'a> Routes<'a> {
     pub(super) fn of(outputs: &'a mut DynOutputs) -> Self {
         let mut routes = Routes {
             ports: Vec::new(),
-            keys: Vec::new(),
             index: HashMap::new(),
             tables: Vec::new(),
         };
@@ -192,20 +163,15 @@ impl<'a> Routes<'a> {
             if let RecordSchema::Frame { .. } = def.schema {
                 routes.tables.push((key.1, def.name.to_string()));
             }
-            routes.keys.push(key);
             routes.index.insert(key, index);
             routes.ports.push(output);
         }
         routes
     }
 
-    /// Returns the ids of the ports with packet type `ty`.
-    pub(super) fn ids(&self, ty: PacketTy) -> Vec<PacketId> {
-        self.keys
-            .iter()
-            .filter(|(t, _)| *t == ty)
-            .map(|(_, id)| *id)
-            .collect()
+    /// Returns the table ids of all frame ports.
+    pub(super) fn table_ids(&self) -> Vec<PacketId> {
+        self.tables.iter().map(|(id, _)| *id).collect()
     }
 
     /// Writes one record onto the port for its type and id. True if that
@@ -273,10 +239,10 @@ mod tests {
         )
     }
 
-    /// Routes `body` the way a connection that checks no announce does.
-    /// True if the port's ring was full.
+    /// Routes `body` without checking announcements. Returns `true` if the
+    /// destination port's ring was full.
     fn route(routes: &mut Routes<'_>, body: &[u8]) -> bool {
-        let tables = routes.ids(PacketTy::Table);
+        let tables = routes.table_ids();
         let mut state = ConnectionState::new(tables.len());
         state
             .route(&tables, body, |_| {})
@@ -309,8 +275,7 @@ mod tests {
             "a table id is the port's, not the record's"
         );
         assert_eq!(routes.tables, vec![(table, "plant.imu".to_string())]);
-        assert_eq!(routes.ids(PacketTy::Msg), vec![id_of::<Fixed>()]);
-        assert_eq!(routes.ids(PacketTy::Table), vec![table]);
+        assert_eq!(routes.table_ids(), vec![table]);
 
         let mut imu = rings[1].view(NoWake).expect("a free slot");
         let frame = Imu::new(3, 4.0);

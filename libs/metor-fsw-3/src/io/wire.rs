@@ -66,8 +66,10 @@ impl Span {
 pub struct Generational<Tag>(U32, PhantomData<Tag>);
 
 /// The table a [`Token`] indexes.
+#[derive(Debug)]
 pub enum OpTable {}
 /// The table a [`RawHandle`] indexes.
+#[derive(Debug)]
 pub enum HandleTable {}
 
 /// A slot in a system's op table. A completion carries its op's token.
@@ -94,11 +96,6 @@ impl<Tag> Generational<Tag> {
 
     pub fn get(self) -> u32 {
         self.0.get()
-    }
-
-    /// The same index and generation, naming another table.
-    pub fn retag<Other>(self) -> Generational<Other> {
-        Generational::from_raw(self.get())
     }
 }
 
@@ -141,7 +138,6 @@ pub enum OpKind {
     Write,
     Recv,
     Send,
-    SendTo,
     Open,
     Close,
     Fsync,
@@ -182,74 +178,58 @@ pub enum TtyQueue {
     Both,
 }
 
-/// A serial line rate, in bits per second.
-#[repr(u8)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    TryFromBytes,
-    IntoBytes,
-    KnownLayout,
-    Immutable,
-    Unaligned,
-    Serialize,
-    Deserialize,
-)]
-#[serde(try_from = "u32", into = "u32")]
-pub enum Baud {
-    B1200,
-    B2400,
-    B4800,
-    B9600,
-    B19200,
-    B38400,
-    B57600,
-    B115200,
-    B230400,
-    B460800,
-    B921600,
-    B1000000,
-}
-
-impl Baud {
-    const ALL: [Self; 12] = [
-        Self::B1200,
-        Self::B2400,
-        Self::B4800,
-        Self::B9600,
-        Self::B19200,
-        Self::B38400,
-        Self::B57600,
-        Self::B115200,
-        Self::B230400,
-        Self::B460800,
-        Self::B921600,
-        Self::B1000000,
-    ];
-
-    pub const fn bits_per_second(self) -> u32 {
-        match self {
-            Self::B1200 => 1200,
-            Self::B2400 => 2400,
-            Self::B4800 => 4800,
-            Self::B9600 => 9600,
-            Self::B19200 => 19200,
-            Self::B38400 => 38400,
-            Self::B57600 => 57600,
-            Self::B115200 => 115_200,
-            Self::B230400 => 230_400,
-            Self::B460800 => 460_800,
-            Self::B921600 => 921_600,
-            Self::B1000000 => 1_000_000,
+macro_rules! bauds {
+    ($($variant:ident = $rate:expr),* $(,)?) => {
+        /// A serial line rate, in bits per second.
+        #[repr(u8)]
+        #[derive(
+            Clone,
+            Copy,
+            Debug,
+            PartialEq,
+            Eq,
+            Hash,
+            TryFromBytes,
+            IntoBytes,
+            KnownLayout,
+            Immutable,
+            Unaligned,
+            Serialize,
+            Deserialize,
+        )]
+        #[serde(try_from = "u32", into = "u32")]
+        pub enum Baud {
+            $($variant,)*
         }
-    }
+
+        impl Baud {
+            const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            pub const fn bits_per_second(self) -> u32 {
+                match self {
+                    $(Self::$variant => $rate,)*
+                }
+            }
+        }
+    };
 }
 
-/// A rate no [`Baud`] has.
+bauds!(
+    B1200 = 1200,
+    B2400 = 2400,
+    B4800 = 4800,
+    B9600 = 9600,
+    B19200 = 19200,
+    B38400 = 38400,
+    B57600 = 57600,
+    B115200 = 115_200,
+    B230400 = 230_400,
+    B460800 = 460_800,
+    B921600 = 921_600,
+    B1000000 = 1_000_000,
+);
+
+/// Error returned when a baud rate is not a supported [`Baud`] variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0} baud is not a supported rate")]
 pub struct UnsupportedBaud(pub u32);
@@ -259,7 +239,8 @@ impl TryFrom<u32> for Baud {
 
     fn try_from(bits_per_second: u32) -> Result<Self, UnsupportedBaud> {
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|b| b.bits_per_second() == bits_per_second)
             .ok_or(UnsupportedBaud(bits_per_second))
     }
@@ -481,7 +462,6 @@ pub enum Op {
     },
     Recv,
     Send,
-    SendTo(SocketAddr),
     /// Opens the path in the op's buffer, under a directory.
     Open(OpenFlags),
     Close,
@@ -511,7 +491,6 @@ impl Op {
             Self::Write { .. } => OpKind::Write,
             Self::Recv => OpKind::Recv,
             Self::Send => OpKind::Send,
-            Self::SendTo(_) => OpKind::SendTo,
             Self::Open(_) => OpKind::Open,
             Self::Close => OpKind::Close,
             Self::Fsync => OpKind::Fsync,
@@ -551,15 +530,12 @@ impl Op {
 
     /// Whether the op reads its buffer's filled bytes.
     pub fn drains(&self) -> bool {
-        matches!(
-            self,
-            Self::Write { .. } | Self::Send | Self::SendTo(_) | Self::Open(_)
-        )
+        matches!(self, Self::Write { .. } | Self::Send | Self::Open(_))
     }
 
     /// Whether the op sends bytes out of its descriptor.
     pub fn writes(&self) -> bool {
-        matches!(self, Self::Write { .. } | Self::Send | Self::SendTo(_))
+        matches!(self, Self::Write { .. } | Self::Send)
     }
 
     /// Whether a success completes with a new handle.
@@ -587,8 +563,8 @@ pub struct Sqe {
     pub buf: Span,
     /// The file offset, or [`CURRENT_POSITION`]; a timeout's microseconds.
     pub offset: U64,
-    /// A `TtyConfig`, `OpenFlags`, or `RawAddr`.
-    pub arg: [u8; 28],
+    /// A `TtyConfig` or `OpenFlags`.
+    pub arg: [u8; 8],
 }
 
 impl Sqe {
@@ -607,13 +583,12 @@ impl Sqe {
             _p: [0; 2],
             buf,
             offset: U64::new(CURRENT_POSITION),
-            arg: [0; 28],
+            arg: [0; 8],
         };
         match *op {
             Op::Read { offset } | Op::Write { offset } => {
                 sqe.offset = U64::new(offset.unwrap_or(CURRENT_POSITION));
             }
-            Op::SendTo(addr) => sqe.set_arg(&RawAddr::from(addr)),
             Op::Open(flags) => sqe.set_arg(&flags),
             Op::TtyConfigure(cfg) => sqe.set_arg(&cfg),
             Op::TtyFlush(queue) => sqe.aux = queue as u8,
@@ -635,7 +610,6 @@ impl Sqe {
             OpKind::Write => Op::Write { offset },
             OpKind::Recv => Op::Recv,
             OpKind::Send => Op::Send,
-            OpKind::SendTo => Op::SendTo(self.arg::<RawAddr>().try_into()?),
             OpKind::Open => Op::Open(self.arg()),
             OpKind::Close => Op::Close,
             OpKind::Fsync => Op::Fsync,
@@ -754,9 +728,8 @@ fn decode<T: FromBytes>(bytes: &[u8]) -> Result<T, DecodeError> {
 }
 
 const _: () = {
-    assert!(size_of::<Sqe>() == 56);
+    assert!(size_of::<Sqe>() == 36);
     assert!(size_of::<Cqe>() == 12);
-    assert!(size_of::<RawAddr>() <= 28);
-    assert!(size_of::<OpenFlags>() <= 28);
-    assert!(size_of::<TtyConfig>() <= 28);
+    assert!(size_of::<OpenFlags>() <= 8);
+    assert!(size_of::<TtyConfig>() <= 8);
 };

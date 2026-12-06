@@ -35,6 +35,14 @@
 //! `Notifier` for async readers in the same process. Pass [`NoWake`] when
 //! readers poll. `DESIGN.md` covers the region layout and memory ordering.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wake;
 
@@ -204,27 +212,17 @@ pub enum AttachError {
     InvalidConfig(#[from] InvalidConfig),
 }
 
-/// Tells readers that the writer published new data.
+/// Notifies readers that the writer published a new record.
 ///
-/// New data is a record or wrap padding. The writer calls `notify` last, once the write is fully published, so
-/// `notify` may itself write to the ring again.
+/// The writer calls `notify` last, after the write is committed, so `notify`
+/// may itself write to the ring again.
 pub trait WakeSource {
     fn notify(&self);
 }
 
-/// Lets a reader wait until new data may be ready.
+/// A wake source that does nothing.
 ///
-/// `wait_until` must check `ready` after it registers for wakeups. Otherwise a
-/// wakeup that arrives in between is lost. It may return while `ready` is still
-/// false, so callers check again after every return.
-#[allow(async_fn_in_trait)]
-pub trait WakeSink {
-    async fn wait_until<F: FnMut() -> bool>(&self, ready: F);
-}
-
-/// A wake source and sink that does nothing.
-///
-/// Waiting on it returns immediately, so use it when readers poll.
+/// Use it when readers poll instead of waiting.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoWake;
 
@@ -232,18 +230,11 @@ impl WakeSource for NoWake {
     fn notify(&self) {}
 }
 
-impl WakeSink for NoWake {
-    async fn wait_until<F: FnMut() -> bool>(&self, mut ready: F) {
-        // Resolve immediately; the caller's loop re-polls.
-        let _ = ready();
-    }
-}
-
 /// Wakes async readers in the same process.
 ///
 /// Notifying it wakes every task waiting on any clone of it.
 #[cfg(feature = "notify")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Notifier(Arc<maitake_sync::WaitQueue>);
 
 #[cfg(feature = "notify")]
@@ -272,13 +263,6 @@ impl WakeSource for Notifier {
     }
 }
 
-#[cfg(feature = "notify")]
-impl WakeSink for Notifier {
-    async fn wait_until<F: FnMut() -> bool>(&self, ready: F) {
-        let _ = self.0.wait_for(ready).await;
-    }
-}
-
 struct Inner {
     backing: Backing,
     geometry: Geometry,
@@ -289,6 +273,8 @@ struct Inner {
 // SAFETY: `region` points into `backing`, which is `Send` and `Sync`, and
 // `Region` documents why sharing it is sound.
 unsafe impl Send for Inner {}
+// SAFETY: `region` points into `backing`, which is `Send` and `Sync`, and
+// `Region` documents why sharing it is sound.
 unsafe impl Sync for Inner {}
 
 impl Inner {
@@ -398,8 +384,8 @@ impl Inner {
         {
             return Err(ReadError);
         }
-        // A gap runs to the end of its lap, so skipping it lands on a lap start,
-        // which is aligned and still within a lap of `committed`.
+        // A gap runs to the end of its lap, so skipping it reaches the next lap
+        // start, which is aligned and still within a lap of `committed`.
         let read_pos = if read_pos == self.control().hwm.load(Acquire) {
             self.next_lap(read_pos).ok_or(ReadError)?
         } else {
@@ -472,7 +458,13 @@ struct ClaimedSlot {
 impl ClaimedSlot {
     /// Claims a free reader slot at the current published position.
     fn claim(inner: &Arc<Inner>) -> Result<Self, FullReaderTable> {
-        let mut start = inner.control().committed.load(Acquire);
+        let committed = inner.control().committed.load(Acquire);
+        // Never store `FREE_SLOT` in a claimed cursor, or a second reader could claim the same slot.
+        let mut start = if committed == FREE_SLOT {
+            FREE_SLOT - 1
+        } else {
+            committed
+        };
         for index in 0..inner.geometry.max_readers {
             let shared_cursor = &inner.slot(index).cursor;
             // Acquire the slot released by its previous owner.
@@ -488,7 +480,7 @@ impl ClaimedSlot {
             loop {
                 fence(SeqCst);
                 let committed = inner.control().committed.load(Acquire);
-                if committed == start {
+                if committed == start || committed == FREE_SLOT {
                     break;
                 }
                 // Publication raced registration; start at the new edge and recheck.
@@ -527,6 +519,15 @@ impl Drop for ClaimedSlot {
 #[derive(Clone)]
 pub struct RingBuffer {
     inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for RingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingBuffer")
+            .field("capacity", &self.inner.geometry.capacity)
+            .field("max_readers", &self.inner.geometry.max_readers)
+            .finish()
+    }
 }
 
 impl RingBuffer {
@@ -717,8 +718,14 @@ impl RingBuffer {
             .writer
             .compare_exchange(0, owner_tag(), Acquire, Relaxed)
             .map_err(|_| WriterClaimed)?;
+        let committed = self.inner.control().committed.load(Relaxed);
+        // Clear a stale wrap marker left if a prior writer crashed after writing `hwm`
+        // but before advancing `committed`.
+        if self.inner.control().hwm.load(Relaxed) == committed {
+            self.inner.control().hwm.store(HWM_NONE, Release);
+        }
         Ok(Writer {
-            committed: self.inner.control().committed.load(Relaxed),
+            committed,
             inner: self.inner.clone(),
             wake,
         })
@@ -750,9 +757,9 @@ impl RingBuffer {
     /// Registers a new reader at the current published position.
     ///
     /// The view does not see records published before this call. Returns
-    /// [`FullReaderTable`] if every reader slot is taken. The view waits for new
-    /// data through `wake`.
-    pub fn view<RD: WakeSink>(&self, wake: RD) -> Result<View<RD>, FullReaderTable> {
+    /// [`FullReaderTable`] if every reader slot is taken. The view holds
+    /// `wake` for callers that wait on new data.
+    pub fn view<RD>(&self, wake: RD) -> Result<View<RD>, FullReaderTable> {
         Ok(View {
             slot: ClaimedSlot::claim(&self.inner)?,
             wake,
@@ -771,6 +778,15 @@ pub struct Writer<WD: WakeSource> {
     ///
     /// The copy in the region exists only for readers.
     committed: u64,
+}
+
+impl<WD: WakeSource> std::fmt::Debug for Writer<WD> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("capacity", &self.inner.geometry.capacity)
+            .field("committed", &self.committed)
+            .finish()
+    }
 }
 
 impl<WD: WakeSource> Writer<WD> {
@@ -883,7 +899,7 @@ impl Located {
 ///
 /// Views never consume records for each other. Dropping a view frees its
 /// reader slot, so the writer stops waiting on it.
-pub struct View<RD: WakeSink> {
+pub struct View<RD> {
     slot: ClaimedSlot,
     wake: RD,
     /// The position a drain has read up to.
@@ -892,7 +908,16 @@ pub struct View<RD: WakeSink> {
     pending: Option<u64>,
 }
 
-impl<RD: WakeSink> View<RD> {
+impl<RD> std::fmt::Debug for View<RD> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View")
+            .field("cursor", &self.slot.cursor)
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
+impl<RD> View<RD> {
     /// Returns the absolute read position.
     ///
     /// Records a drain has yielded are not counted until the view settles.
@@ -914,11 +939,12 @@ impl<RD: WakeSink> View<RD> {
         &self.wake
     }
 
-    /// Returns whether an unread record is waiting.
+    /// Settles any deferred drain and returns whether an unread record is waiting.
     ///
-    /// Wrap padding does not count, and the view moves past any it finds.
-    pub fn has_record(&mut self) -> bool {
-        matches!(self.skip_gap_and_locate(), Ok(Some(_)))
+    /// Returns [`ReadError`] if the ring control state is corrupt.
+    pub fn try_has_record(&mut self) -> Result<bool, ReadError> {
+        self.settle();
+        Ok(self.skip_gap_and_locate()?.is_some())
     }
 
     /// Applies a drain's deferred consumption now.
@@ -961,38 +987,19 @@ impl<RD: WakeSink> View<RD> {
     /// view has no unread record.
     pub fn try_latest(&mut self) -> Result<Option<&[u8]>, ReadError> {
         self.settle();
+        let target = self.data_end();
         loop {
             let Some(loc) = self.skip_gap_and_locate()? else {
                 return Ok(None);
             };
             let end = loc.end();
-            if end >= self.data_end() {
+            if end >= target {
                 // SAFETY: lookup validated the record, and the lookup left the
                 // cursor at its start, pinning it until the next mutable access.
                 return Ok(Some(unsafe { self.slot.inner.payload(&loc) }));
             }
             self.slot.advance(end);
         }
-    }
-
-    /// Takes the next unread record as a grant that owns this view.
-    ///
-    /// Unlike a [`ReadGrant`], the grant borrows nothing, so it can be held
-    /// by an op that completes later. Returns the view back when it has
-    /// caught up.
-    pub fn try_read_owned(mut self) -> Result<Result<OwnedGrant<RD>, Self>, ReadError> {
-        self.settle();
-        let Some(loc) = self.skip_gap_and_locate()? else {
-            return Ok(Err(self));
-        };
-        let View { slot, wake, .. } = self;
-        Ok(Ok(OwnedGrant {
-            slot,
-            offset: loc.offset + RECORD_HEADER_SIZE,
-            len: loc.payload_len,
-            end: loc.end(),
-            wake,
-        }))
     }
 
     /// Borrows every record published before this call.
@@ -1054,6 +1061,15 @@ pub struct ReadGrant<'a> {
     slice: &'a [u8],
 }
 
+impl std::fmt::Debug for ReadGrant<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadGrant")
+            .field("len", &self.slice.len())
+            .field("end", &self.end)
+            .finish()
+    }
+}
+
 impl std::ops::Deref for ReadGrant<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -1068,53 +1084,6 @@ impl Drop for ReadGrant<'_> {
     }
 }
 
-/// A record taken with [`View::try_read_owned`], holding the view it came
-/// from.
-///
-/// It derefs to the payload bytes not yet [`skip`](Self::skip)ped. The
-/// record stays pinned until the grant is consumed: [`into_view`]
-/// (Self::into_view) consumes the record and returns the view, and dropping
-/// the grant releases the view's reader slot.
-pub struct OwnedGrant<RD: WakeSink> {
-    slot: ClaimedSlot,
-    /// Data-region offset of the first unskipped payload byte.
-    offset: usize,
-    /// Payload bytes not yet skipped.
-    len: usize,
-    /// Absolute end of the record.
-    end: u64,
-    wake: RD,
-}
-
-impl<RD: WakeSink> OwnedGrant<RD> {
-    /// Drops the first `n` payload bytes from what the grant derefs to.
-    pub fn skip(&mut self, n: usize) {
-        let n = n.min(self.len);
-        self.offset += n;
-        self.len -= n;
-    }
-
-    /// Consumes the record and returns the view.
-    pub fn into_view(mut self) -> View<RD> {
-        self.slot.advance(self.end);
-        View {
-            slot: self.slot,
-            wake: self.wake,
-            pending: None,
-        }
-    }
-}
-
-impl<RD: WakeSink> std::ops::Deref for OwnedGrant<RD> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        // SAFETY: lookup validated the record, and the grant's slot cursor
-        // still sits at its start, so the writer cannot reuse these bytes
-        // while the grant lives. `offset + len` stays within the record.
-        unsafe { std::slice::from_raw_parts(self.slot.inner.data_ptr(self.offset), self.len) }
-    }
-}
-
 /// An iterator over unread records that defers consuming them.
 ///
 /// See [`View::drain`].
@@ -1124,6 +1093,16 @@ pub struct Drain<'a> {
     committed: u64,
     pending: &'a mut Option<u64>,
     done: bool,
+}
+
+impl std::fmt::Debug for Drain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Drain")
+            .field("pos", &self.pos)
+            .field("committed", &self.committed)
+            .field("done", &self.done)
+            .finish()
+    }
 }
 
 impl<'a> Iterator for Drain<'a> {

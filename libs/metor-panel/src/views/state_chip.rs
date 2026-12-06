@@ -15,6 +15,7 @@
 //! between named states, so the control that makes the choice is the table
 //! that names them.
 
+use crate::theme::PanelThemeExt;
 use std::sync::Arc;
 
 use gpui::{
@@ -26,12 +27,12 @@ use serde::{Deserialize, Serialize};
 
 use super::binding::{self, CodeFeed};
 use super::monitor::{apply_click, behavior_with, edit_click};
-use super::switch::Switch;
 use super::value_strip::{ComponentValueStrip, StateTable, StripClick, StripStyle};
+use metor_gpui::Switch;
 
 use crate::dynamic::tensor::TypedScalar;
 use crate::inspect;
-use crate::theme::{Theme, theme, ui_px};
+use metor_gpui::{Theme, theme, ui_px};
 
 /// How a chip draws its table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, facet::Facet, Serialize, Deserialize)]

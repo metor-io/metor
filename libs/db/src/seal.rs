@@ -9,24 +9,25 @@ use zerocopy::FromBytes;
 
 use crate::{Error, time_series::TimeSeriesNode};
 
-/// The wire-shared seal struct; storage-side behavior lives in
-/// [`SealRecordExt`]. A sealed node's files are immutable from sealing on;
-/// the record is the unit of trust for transfer and tiering.
+/// Metadata summarizing an immutable, sealed time-series node.
+///
+/// Storage operations on [`SealRecord`] are provided by [`SealRecordExt`].
 pub use metor_proto_wkt::SealRecord;
 
 pub const SEAL_FILE: &str = "seal";
 
-/// Storage-side behavior for [`SealRecord`] (the struct itself lives in
-/// `metor-proto-wkt` so manifests can travel over the wire).
+/// Storage-side operations for [`SealRecord`].
 pub trait SealRecordExt: Sized {
-    /// Summarize `node` as it stands. Returns `None` for an empty node —
-    /// there is nothing worth sealing or transferring.
+    /// Computes a seal record for `node`'s currently committed bytes.
+    ///
+    /// Returns `None` if `node` contains no samples.
     fn compute(node: &TimeSeriesNode) -> Option<Self>;
-    /// True when `node`'s committed bytes match this record exactly.
+    /// Returns `true` if `node`'s committed index and data match this record's
+    /// lengths and checksum.
     fn verify(&self, node: &TimeSeriesNode) -> bool;
+    /// Reads the seal sidecar from `node_dir`, returning `Ok(None)` if absent.
     fn read(node_dir: &Path) -> Result<Option<Self>, Error>;
-    /// Persist the record atomically; a crash leaves either no seal or a
-    /// complete one, never a torn record.
+    /// Durably and atomically writes this seal record into `node_dir`.
     fn write(&self, node_dir: &Path) -> Result<(), Error>;
 }
 
@@ -71,17 +72,38 @@ impl SealRecordExt for SealRecord {
     }
 }
 
+/// Flush directory metadata so renames and unlinks inside `dir` are durable.
+///
+/// On Unix this opens the directory and calls `fsync`; on Windows directories
+/// cannot be opened with `File::open` for syncing and NTFS journals metadata
+/// updates separately.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 /// Durably replace `dir/file_name`: tmp file, fsync, rename into place,
 /// fsync the directory. Readers see either the old contents or the new,
 /// never a torn write.
 pub(crate) fn atomic_write(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), Error> {
-    let tmp = dir.join(format!("{file_name}.tmp"));
+    let tmp = dir.join(format!(
+        "{file_name}.{}.{:08x}.tmp",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, dir.join(file_name))?;
-    File::open(dir)?.sync_all()?;
+    sync_dir(dir)?;
     Ok(())
 }
 
@@ -109,23 +131,23 @@ fn checksum(index: &[u8], data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time_series::TimeSeriesNodeWriter;
 
-    fn sample_node(dir: &Path, start: i64, samples: i64) -> TimeSeriesNode {
-        let node = TimeSeriesNode::create(dir, Timestamp(start), 8).unwrap();
+    fn sample_node(dir: &Path, start: i64, samples: i64) -> (TimeSeriesNode, TimeSeriesNodeWriter) {
+        let (node, mut writer) = TimeSeriesNode::create(dir, Timestamp(start), 8).unwrap();
         for i in 0..samples {
-            node.data.write(&(start + i).to_le_bytes()).unwrap();
-            node.index
-                .write(&Timestamp(start + i).to_le_bytes())
+            writer
+                .push(Timestamp(start + i), &(start + i).to_le_bytes())
                 .unwrap();
         }
-        node
+        (node, writer)
     }
 
     #[test]
     fn seal_round_trip_and_verify() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("100");
-        let node = sample_node(&node_dir, 100, 5);
+        let (node, _writer) = sample_node(&node_dir, 100, 5);
 
         let record = seal_node(&node, &node_dir).unwrap().unwrap();
         assert_eq!(record.start_ts, Timestamp(100));
@@ -142,12 +164,11 @@ mod tests {
     fn verify_rejects_modified_node() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("100");
-        let node = sample_node(&node_dir, 100, 5);
+        let (node, mut writer) = sample_node(&node_dir, 100, 5);
         let record = seal_node(&node, &node_dir).unwrap().unwrap();
 
         // Append one more sample after sealing; the record must reject it.
-        node.data.write(&0u64.to_le_bytes()).unwrap();
-        node.index.write(&Timestamp(200).to_le_bytes()).unwrap();
+        writer.push(Timestamp(200), &0u64.to_le_bytes()).unwrap();
         assert!(!record.verify(&node));
     }
 
@@ -155,7 +176,7 @@ mod tests {
     fn missing_seal_reads_none() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("100");
-        sample_node(&node_dir, 100, 1);
+        let _ = sample_node(&node_dir, 100, 1);
         assert!(SealRecord::read(&node_dir).unwrap().is_none());
     }
 
@@ -163,7 +184,7 @@ mod tests {
     fn empty_node_does_not_seal() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("100");
-        let node = TimeSeriesNode::create(&node_dir, Timestamp(100), 8).unwrap();
+        let (node, _writer) = TimeSeriesNode::create(&node_dir, Timestamp(100), 8).unwrap();
         assert!(seal_node(&node, &node_dir).unwrap().is_none());
         assert!(SealRecord::read(&node_dir).unwrap().is_none());
     }

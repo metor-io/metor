@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import unittest
 from typing import Any
 
@@ -64,42 +63,8 @@ class CalTest(unittest.TestCase):
                 hash(value)
 
     def test_refusals(self) -> None:
-        excitation = self.nav.est.field("bias.a")
         cases: list[tuple[str, Any]] = [
-            ("at least one", lambda: Cal.poly([])),
-            ("finite", lambda: Cal.poly([1.0, math.nan])),
-            ("finite", lambda: Cal.poly([math.inf])),
-            ("finite", lambda: Cal.poly(["1"])),
-            ("finite", lambda: Cal.poly([True])),
-            ("list", lambda: Cal.poly(1.0)),
-            ("finite", lambda: Cal.linear(gain=math.nan, offset=0)),
             ("distinct", lambda: Cal.two_point(raw=(1, 1), eng=(0, 1))),
-            ("takes 2 numbers", lambda: Cal.two_point(raw=(0, 1, 2), eng=(0, 1))),
-            (
-                "takes 2 numbers",
-                lambda: Cal.ratiometric(excitation=excitation, span=(0,), eng=(0, 1)),
-            ),
-            ("at least one", lambda: Cal.table([])),
-            ("two points at x = 1.0", lambda: Cal.table([(1, 0), (1, 2)])),
-            ("finite", lambda: Cal.table([(0, math.nan)])),
-            ("takes 2 numbers", lambda: Cal.table([(0, 1, 2)])),
-            ("finite", lambda: Cal.table([(0, "1")])),
-            ("one of", lambda: Cal.thermocouple("k")),
-            ("one of", lambda: Cal.thermocouple("S")),
-            (
-                "nonzero width",
-                lambda: Cal.ratiometric(excitation=excitation, span=(1, 1), eng=(0, 1)),
-            ),
-            (
-                "finite",
-                lambda: Cal.ratiometric(excitation=excitation, span=(0, 1), eng=(0, math.inf)),
-            ),
-            (
-                "f64 excitation",
-                lambda: Cal.ratiometric(
-                    excitation=self.nav.est.field("q"), span=(0, 1), eng=(0, 1)
-                ),
-            ),
             ("f64 excitation", lambda: Cal.ratiometric(excitation=1.0, span=(0, 1), eng=(0, 1))),
         ]
         for message, make in cases:

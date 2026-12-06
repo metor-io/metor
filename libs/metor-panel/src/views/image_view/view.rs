@@ -1,5 +1,6 @@
 //! The image view: one image component at device resolution.
 
+use crate::theme::PanelThemeExt;
 use std::sync::Arc;
 
 use gpui::{
@@ -20,9 +21,9 @@ use super::render::{self, Frames, Job, LutKey, RenderKey, Rendered, Scheduler};
 use super::resample::{MAX_STEP, MIN_STEP, Rect, RenderError, Scratch, Viewport};
 use super::source::{Frame, FrameSource, FrameState, RecordSource};
 use crate::data_binding::Binding;
-use crate::theme::{theme, ui_px, ui_scale};
-use crate::views::popover;
 use crate::views::time_series::cursor::{estimate_readout_size, readout_origin};
+use metor_gpui::popover;
+use metor_gpui::{theme, ui_px, ui_scale};
 
 /// Zoom per wheel notch.
 const ZOOM_PER_NOTCH: f64 = 1.25;
@@ -509,7 +510,7 @@ impl ImageView {
         )
     }
 
-    fn overlay_color(color: OverlayColor, theme: &crate::theme::Theme) -> gpui::Hsla {
+    fn overlay_color(color: OverlayColor, theme: &metor_gpui::Theme) -> gpui::Hsla {
         match color {
             OverlayColor::Detected => theme.image_overlay_detected(),
             OverlayColor::Truth => theme.image_overlay_truth(),
@@ -608,7 +609,7 @@ impl ImageView {
         }
         Some(
             div().absolute().top(px(4.0)).left(px(4.0)).child(
-                popover::readout_card(cx).children(
+                popover::readout_card(crate::views::time_series::LABEL_FONT_SIZE, cx).children(
                     lines
                         .into_iter()
                         .map(|l| div().child(SharedString::from(l))),
@@ -767,7 +768,8 @@ fn readout_card(
         .collect();
     let box_size = estimate_readout_size(header.chars().count(), &lens).map(|l| l * scale);
     let origin = readout_origin(pointer, box_size, bounds, px(READOUT_OFFSET * scale));
-    let mut card = popover::readout_card(cx).child(div().child(SharedString::from(header)));
+    let mut card = popover::readout_card(crate::views::time_series::LABEL_FONT_SIZE, cx)
+        .child(div().child(SharedString::from(header)));
     for (swatch, label, value, value_color) in rows {
         let mut row = div().flex().flex_row().items_center().gap_1();
         if let Some(color) = swatch {
@@ -955,10 +957,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<Host>, Entity<ImageView>, &mut VisualTestContext) {
         cx.update(|cx| {
-            crate::theme::set_theme(cx, Arc::new(crate::theme::DARK.clone()));
-            cx.set_global(crate::theme::FontSettings {
-                family: "monospace".into(),
-                config: Default::default(),
+            metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
             });
         });
         let (host, vcx) = cx.add_window_view(|_, cx| Host {

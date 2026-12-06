@@ -29,7 +29,7 @@ pub enum ConfigError {
     #[diagnostic(code(M0205))]
     Decode(#[from] serde_json::Error),
     #[error("no target is named `{name}` or sits under it")]
-    #[diagnostic(code(M0102), help("{}", crate::cli::diagnostic::suggest(.name, .known, crate::cli::diagnostic::SHOW_TARGETS)))]
+    #[diagnostic(code(M0102), help("{}", crate::cli::diagnostic::suggest(.name, .known, "targets")))]
     NoSuchTarget { name: String, known: Vec<String> },
     #[error("`--except` leaves out every target `--target` selects")]
     #[diagnostic(
@@ -125,7 +125,13 @@ impl DeploymentConfig {
     /// mismatch rather than a confusing decode error.
     pub fn from_slice(bytes: &[u8]) -> Result<DeploymentConfig, ConfigError> {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
-        let found = value["config_version"].as_u64().unwrap_or(0) as u32;
+        if !value.is_object() {
+            return Ok(serde_json::from_value(value)?);
+        }
+        let found = value["config_version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
         if found != CONFIG_VERSION {
             return Err(ConfigError::Version {
                 found,
@@ -219,10 +225,7 @@ impl<S, R> DeploymentConfig<S, R> {
             .filter(|&i| include.is_empty() || include.iter().any(|p| under(namespaces[i], p)))
             .filter(|&i| !exclude.iter().any(|p| under(namespaces[i], p)))
             .collect();
-        match picked.is_empty() {
-            true => Err(ConfigError::NothingSelected),
-            false => Ok(picked),
-        }
+        if picked.is_empty() { Err(ConfigError::NothingSelected) } else { Ok(picked) }
     }
 
     /// Returns every group path above a target, as `flight` above

@@ -6,7 +6,6 @@ import dataclasses
 import os
 import sys
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,7 +21,10 @@ from typing import (
 
 from ._cal import Cal, Calibrated
 from ._config import ConfigError
-from ._fields import ArrayField, Field, _children, _is_index_run, index, indexable, signature
+from ._fields import ArrayField, Field, _children, _is_index_run
+
+if TYPE_CHECKING:
+    from ._target import SystemHandle
 
 T = TypeVar("T", bound="Record")
 
@@ -46,85 +48,54 @@ class Record:
     """The class of a port that carries this record."""
 
     def __init__(
-        self, **fields: Field[Any] | Calibrated | Mapping[int, Field[Any] | Calibrated]
+        self, **fields: Field[Any] | Calibrated | Mapping[int, Field[Any] | Calibrated] | None
     ) -> None:
         """Maps each destination path to a source `Field`, for a `Mux` output.
 
         A `Mapping` from index to `Field` maps elements of the destination. A
         `Calibrated` source maps a scalar ``f64`` through its calibration.
-        Raises `ConfigError` for a message record, an unknown path, a value
-        that is not a `Field` or `Calibrated`, a signature that differs from
-        the source's, or two destinations that overlap.
+        Field paths, shapes, and overlaps are validated by the host at build.
         """
         cls = type(self)
         if cls._kind != "frame":
             raise ConfigError(f"`{cls.__name__}` is a message; only a frame maps fields")
-        pairs = [pair for path, value in fields.items() for pair in _expand(cls, path, value)]
+        pairs = [
+            pair
+            for path, value in fields.items()
+            if value is not None
+            for pair in _expand(path, value)
+        ]
         for path, source in pairs:
             _check_mapping(cls, path, source)
-        _check_overlap(cls, [path for path, _ in pairs])
         self._mapping = dict(pairs)
 
 
-def _expand(record: type[Record], path: str, value: Any) -> list[tuple[str, Any]]:
+def _expand(path: str, value: Any) -> list[tuple[str, Any]]:
     """``value`` by destination path; a `Mapping` gives one path per index."""
     if not isinstance(value, Mapping):
         return [(path, value)]
-    where = f"{record.__name__}.{path}"
-    return [(f"{path}.{index(i, where)}", source) for i, source in value.items()]
-
-
-def _check_overlap(record: type[Record], paths: list[str]) -> None:
-    """Refuses a path twice, or a path and one under it.
-
-    Sorted by segments, the paths under a path follow it directly.
-    """
-    for a, b in pairwise(sorted(paths, key=lambda path: path.split("."))):
-        if a == b or b.startswith(f"{a}."):
-            raise ConfigError(f"`{record.__name__}` maps `{a}` and `{b}`")
+    return [(f"{path}.{i}", source) for i, source in value.items()]
 
 
 def _check_mapping(record: type[Record], path: str, source: Any) -> None:
     if isinstance(source, Calibrated):
-        _check_calibrated(record, path, source)
+        where = f"`{record.__name__}.{path}`"
+        if not isinstance(source.source, Field):
+            raise ConfigError(f"{where} calibrates a port field, got {source.source!r}")
+        if not isinstance(source.cal, Cal):
+            raise ConfigError(f"{where} takes a `Cal`, got {source.cal!r}")
+        excitation = source.cal.excitation
+        if excitation is not None and (
+            excitation.port.name != source.source.port.name
+            or excitation.port.target is not source.source.port.target
+        ):
+            raise ConfigError(
+                f"{where}: the excitation `{excitation.port.name}.{excitation.path}` "
+                f"is not on `{source.source.port.name}`"
+            )
         return
     if not isinstance(source, Field):
         raise ConfigError(f"`{record.__name__}.{path}` takes a port field, got {source!r}")
-    expected = _destination(record, path)
-    if expected != source.signature:
-        raise ConfigError(
-            f"`{record.__name__}.{path}` is `{expected}`, but "
-            f"`{source.port.name}.{source.path}` is `{source.signature}`"
-        )
-
-
-def _destination(record: type[Record], path: str) -> str:
-    found = signature(record._fields, path)
-    if found is None:
-        raise ConfigError(f"`{record.__name__}` has no field `{path}`")
-    return found
-
-
-def _check_calibrated(record: type[Record], path: str, value: Calibrated) -> None:
-    """A scalar ``f64`` to a scalar ``f64``, with any excitation on the source's port."""
-    where = f"`{record.__name__}.{path}`"
-    source = value.source
-    if not isinstance(source, Field):
-        raise ConfigError(f"{where} calibrates a port field, got {source!r}")
-    if not isinstance(value.cal, Cal):
-        raise ConfigError(f"{where} takes a `Cal`, got {value.cal!r}")
-    dst = _destination(record, path)
-    if dst != "f64" or source.signature != "f64":
-        raise ConfigError(
-            f"{where} calibrates f64 to f64, but `{source.port.name}.{source.path}` "
-            f"is `{source.signature}` and {where} is `{dst}`"
-        )
-    excitation = value.cal.excitation
-    if excitation is not None and excitation.port.name != source.port.name:
-        raise ConfigError(
-            f"{where}: the excitation `{excitation.port.name}.{excitation.path}` "
-            f"is not on `{source.port.name}`"
-        )
 
 
 @dataclass(frozen=True)
@@ -164,18 +135,14 @@ class OutPort(Generic[T]):
         return f"{self.ref.system}.{self.ref.port}"
 
     def field(self, path: str) -> Field[Any]:
-        """Returns the leaf, or group of leaves, at ``path`` in this port's frame.
+        """Returns the field at ``path`` in this port's frame.
 
-        Raises `ConfigError` for a message port or an unknown path.
+        Raises `ConfigError` for a message port. Field paths and dimensions
+        are validated by the host at build.
         """
         if self.record is None or self.record._kind != "frame":
             raise ConfigError(f"`{self.name}` carries a message; only a frame has fields")
-        found = signature(self.record._fields, path)
-        if found is None:
-            raise ConfigError(f"`{self.name}` has no field `{path}`")
-        if indexable(self.record._fields, path, found):
-            return ArrayField(self, path, found)
-        return Field(self, path, found)
+        return ArrayField(self, path, self.record._fields.get(path, ""))
 
 
 Record._port = OutPort
@@ -208,7 +175,7 @@ Source: TypeAlias = Union[OutPort[T], Loop[T]]
 Sources: TypeAlias = Union[Source[T], Sequence[Source[T]]]
 """One source, or a sequence of sources for fan-in, in edge order."""
 
-Item: TypeAlias = Union["SystemHandle", OutPort[Any]]
+Item: TypeAlias = Union["System", "SystemHandle", OutPort[Any]]
 """An entry in a port list: a system handle, which stands for all of its
 ports, or a single port."""
 
@@ -226,7 +193,6 @@ class Pack:
     id: str
     lib: str
     libs: str
-    abi_version: int
     wasm: bool = False
 
     def to_json(self) -> dict[str, Any]:
@@ -263,8 +229,7 @@ class System:
     a group gives an `OutGroup`.
 
     Some system types take a list of ports from their config instead of
-    declaring them. Those set `_takes_inputs` or `_takes_outputs`, and pass
-    `items` or `records` through.
+    declaring them, and pass `items` or `records` through.
     """
 
     _pack: Pack
@@ -275,15 +240,6 @@ class System:
     _caps: tuple[str, ...] = ()
     """The name of each `Cap` parameter."""
     _record_packs: tuple[Pack, ...] = ()
-    _takes_inputs: bool = False
-    """Whether this type takes an `items` list of input ports."""
-    _takes_outputs: bool = False
-    """Whether this type takes a `records` list, with one output port per
-    record."""
-    _name: str = ""
-    """The name this system was given in `Target.add`."""
-    _target: Any = None
-    """The `Target` this system was added to."""
     _location: dict[str, Any] | None = None
     """The file and line of the code that created this system."""
 
@@ -364,7 +320,7 @@ def _item_ports(items: Sequence[Item]) -> list[OutPort[Any]]:
     ports: list[OutPort[Any]] = []
     for item in items:
         if isinstance(item, SystemHandle):
-            ports.extend(getattr(item, port) for port in item._port_map())
+            ports.extend(item._out_port(port, record) for port, record in item._port_map().items())
         elif isinstance(item, OutPort):
             ports.append(item)
         else:

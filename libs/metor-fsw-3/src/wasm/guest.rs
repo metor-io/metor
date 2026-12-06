@@ -14,8 +14,8 @@ use wasmi::{
     StoreLimitsBuilder, TrapCode, TypedFunc, WasmParams, WasmResults,
 };
 
-/// The arguments `metor_fsw_create` takes: guest addresses, but the seed.
-pub type CreateArgs = (u32, u32, u32, u32, u32, u32, u64, u32, u32, u32, u32);
+/// The arguments `metor_fsw_create` takes: guest addresses.
+pub type CreateArgs = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 /// The number of bytes in one wasm page.
 pub const PAGE: usize = 64 * 1024;
@@ -48,7 +48,7 @@ pub enum WasmError {
     BadCeiling(usize),
     #[error("no host memory for a {0}-byte guest")]
     OutOfMemory(usize),
-    #[error("the module exports no `{0}`")]
+    #[error("module does not export `{0}`")]
     MissingExport(&'static str),
     #[error("the module's `{0}` has the wrong signature")]
     Signature(&'static str),
@@ -151,6 +151,7 @@ pub struct Out {
 
 /// The ABI's exports, resolved to typed functions once.
 struct Exports {
+    #[cfg(test)]
     abi_version: TypedFunc<(), u32>,
     pack_def: TypedFunc<(u32, u32, u32), u32>,
     def: TypedFunc<(u32, u32, u32, u32, u32), u32>,
@@ -175,11 +176,13 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Instantiates `module` in a new memory of at most `ceiling` bytes.
-    ///
-    /// The ceiling is rounded up to whole pages. Instantiation copies the
-    /// module's data into memory and may use up to `fuel`.
-    pub fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Guest, WasmError> {
+    /// Instantiates `module` in a new memory of at most `ceiling` bytes,
+    /// without resolving exports yet.
+    fn instantiate(
+        module: &Module,
+        ceiling: usize,
+        fuel: u64,
+    ) -> Result<(Store<StoreLimits>, Memory, wasmi::Instance, GuestMemory), WasmError> {
         let backing = GuestMemory::new(ceiling)?;
         let ty = backing.bound(module.memory_import()?)?;
         // A store holds one instance, one table, and the host's memory. That
@@ -204,6 +207,35 @@ impl Guest {
             .define("env", "memory", memory)
             .map_err(wasmi::Error::from)?;
         let instance = linker.instantiate_and_start(&mut store, &module.0)?;
+        Ok((store, memory, instance, backing))
+    }
+
+    /// Instantiates `module`, checks `metor_fsw_abi_version` before resolving
+    /// the remaining exports, and returns the ready guest.
+    pub fn open_checked(
+        module: &Module,
+        ceiling: usize,
+        fuel: u64,
+    ) -> Result<Guest, crate::dl::PackError> {
+        let (mut store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
+        let abi_fn: TypedFunc<(), u32> = typed(&instance, &store, "metor_fsw_abi_version")?;
+        let found = call(&mut store, abi_fn, (), fuel)?;
+        crate::dl::PackError::check_abi(found)?;
+        let exports = Exports::resolve(&instance, &store)?;
+        Ok(Guest {
+            store,
+            memory,
+            exports,
+            backing,
+        })
+    }
+
+    /// Instantiates `module` in a new memory of at most `ceiling` bytes.
+    ///
+    /// The ceiling is rounded up to whole pages. Instantiation copies the
+    /// module's data into memory and may use up to `fuel`.
+    pub fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Guest, WasmError> {
+        let (store, memory, instance, backing) = Self::instantiate(module, ceiling, fuel)?;
         let exports = Exports::resolve(&instance, &store)?;
         Ok(Guest {
             store,
@@ -214,6 +246,7 @@ impl Guest {
     }
 
     /// Calls `metor_fsw_abi_version`.
+    #[cfg(test)]
     pub fn abi_version(&mut self, fuel: u64) -> Result<u32, Trap> {
         call(&mut self.store, self.exports.abi_version, (), fuel)
     }
@@ -234,9 +267,8 @@ impl Guest {
     /// Calls `metor_fsw_create` and returns the status word.
     ///
     /// `args` holds the guest addresses of the `RawSlice`s for
-    /// `(ty, params, def, inputs, outputs)` and of the `RawRing` table, the
-    /// seed, then the addresses of the instance slot and of the error buffer,
-    /// its capacity, and its written length.
+    /// `(ty, params, def, inputs, outputs)`, the `RawRing` table, the instance
+    /// slot, the error buffer, its capacity, and its written length.
     pub fn create(&mut self, args: CreateArgs, fuel: u64) -> Result<u32, Trap> {
         call(&mut self.store, self.exports.create, args, fuel)
     }
@@ -281,19 +313,22 @@ impl Guest {
 
     /// Copies `dst.len()` bytes from guest memory at `offset` into `dst`.
     pub fn read(&self, offset: u32, dst: &mut [u8]) -> Result<(), WasmError> {
-        let src = self.host_ptr(offset, dst.len())?;
-        // SAFETY: `host_ptr` checked the range lies in the memory, and no
-        // guest call runs while `self` is borrowed.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), dst.len()) };
-        Ok(())
+        self.memory
+            .read(&self.store, offset as usize, dst)
+            .map_err(|_| WasmError::OutOfBounds {
+                offset,
+                len: dst.len(),
+            })
     }
 
     /// Copies `src` into guest memory at `offset`.
     pub fn write(&mut self, offset: u32, src: &[u8]) -> Result<(), WasmError> {
-        let dst = self.host_ptr(offset, src.len())?;
-        // SAFETY: as in `read`. `src` is host memory, so the ranges do not overlap.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len()) };
-        Ok(())
+        self.memory
+            .write(&mut self.store, offset as usize, src)
+            .map_err(|_| WasmError::OutOfBounds {
+                offset,
+                len: src.len(),
+            })
     }
 
     /// Returns the host address of `len` bytes at `offset`, for setting up a
@@ -326,6 +361,7 @@ impl Guest {
 impl Exports {
     fn resolve(instance: &wasmi::Instance, store: &Store<StoreLimits>) -> Result<Self, WasmError> {
         Ok(Exports {
+            #[cfg(test)]
             abi_version: typed(instance, store, "metor_fsw_abi_version")?,
             pack_def: typed(instance, store, "metor_fsw_pack_def")?,
             def: typed(instance, store, "metor_fsw_def")?,

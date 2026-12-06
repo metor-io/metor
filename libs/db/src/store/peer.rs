@@ -38,12 +38,11 @@ const REPROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60)
 /// fixed request id without colliding with anyone.
 const BULK_REQ_ID: u8 = 251;
 
-/// Same policy as `remote::db::HANDSHAKE_TIMEOUT` — the dial + handshake
-/// must be bounded because it runs while holding the client mutex.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Timeout for connecting and completing the initial peer handshake.
+pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Race `fut` against a timeout, surfacing the loss as an io error.
-async fn bounded<T>(
+/// Races `fut` against `timeout`, returning `ErrorKind::TimedOut` if the deadline elapses.
+pub(crate) async fn bounded<T>(
     timeout: std::time::Duration,
     fut: impl Future<Output = T>,
 ) -> Result<T, std::io::Error> {
@@ -86,6 +85,15 @@ struct RangeConn {
     probed: std::time::Instant,
 }
 
+impl std::fmt::Debug for PeerStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerStore")
+            .field("addr", &self.addr)
+            .field("expected", &self.expected)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PeerStore {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
@@ -103,15 +111,21 @@ impl PeerStore {
         self
     }
 
-    async fn lock_connected(&self) -> Result<MutexGuard<'_, Option<Client>>, StoreError> {
+    async fn lock_connected(&self) -> Result<(MutexGuard<'_, Option<Client>>, Client), StoreError> {
         let mut guard = self.client.lock().await;
-        if guard.is_none() {
-            let (client, info) = self.dial().await?;
-            let heads = info.protocol_version >= 8 && info.features & FEATURE_UNSEALED_HEAD != 0;
-            self.heads.store(heads, Ordering::Relaxed);
-            *guard = Some(client);
-        }
-        Ok(guard)
+        let client = match guard.take() {
+            Some(client) => client,
+            None => {
+                let (client, info) = self.dial().await?;
+                let heads = info.protocol_version >= 8 && info.features & FEATURE_UNSEALED_HEAD != 0;
+                self.heads.store(heads, Ordering::Relaxed);
+                client
+            }
+        };
+        // Taking `client` out of `guard` guarantees cancellation safety: if
+        // the caller drops the future mid-request, `guard` stays `None` and
+        // the next call redials instead of reading stale bytes from the socket.
+        Ok((guard, client))
     }
 
     /// Connect and handshake. Bounded like `remote::db::handshake_request`:
@@ -207,33 +221,34 @@ fn unavailable(err: impl std::fmt::Display) -> StoreError {
     StoreError::Unavailable(err.to_string())
 }
 
-/// Poison the connection so the next call redials, passing `err` through.
-fn poison(guard: &mut Option<Client>, err: StoreError) -> StoreError {
-    *guard = None;
-    err
-}
-
 /// Map a request error: a server-side [`ErrorResponse`] leaves the
-/// connection healthy; anything else (transport, parse) poisons it so the
-/// next call redials.
-fn request_err(guard: &mut Option<Client>, err: metor_proto_stellar::Error) -> StoreError {
-    match err {
-        metor_proto_stellar::Error::Response(resp) => StoreError::Other(resp.description),
-        err => poison(guard, unavailable(err)),
+/// connection healthy (so `client` is returned to `guard`); anything else
+/// drops the connection so the next call redials.
+fn finish_request<T>(
+    guard: &mut Option<Client>,
+    client: Client,
+    res: Result<Result<T, metor_proto_stellar::Error>, std::io::Error>,
+) -> Result<T, StoreError> {
+    match res {
+        Ok(Ok(val)) => {
+            *guard = Some(client);
+            Ok(val)
+        }
+        Ok(Err(metor_proto_stellar::Error::Response(resp))) => {
+            *guard = Some(client);
+            Err(StoreError::Other(resp.description))
+        }
+        Ok(Err(err)) => Err(unavailable(err)),
+        Err(timeout) => Err(unavailable(timeout)),
     }
 }
 
 impl PeerStore {
-    /// Snapshot of every component the peer knows. Drives manifest
-    /// seeding; inherent rather than on [`NodeStore`] because only a peer
-    /// database can answer it.
+    /// Returns a snapshot of every component schema advertised by the peer.
     pub async fn dump_schema(&self) -> Result<DumpSchemaResp, StoreError> {
-        let mut guard = self.lock_connected().await?;
-        let client = guard.as_mut().expect("just connected");
-        match client.request(&DumpSchema).await {
-            Ok(resp) => Ok(resp),
-            Err(err) => Err(request_err(&mut guard, err)),
-        }
+        let (mut guard, mut client) = self.lock_connected().await?;
+        let res = bounded(REPLY_TIMEOUT, client.request(&DumpSchema)).await;
+        finish_request(&mut guard, client, res)
     }
 }
 
@@ -256,25 +271,30 @@ impl NodeStore for PeerStore {
         node: SealedNode<'a>,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut guard = self.lock_connected().await?;
-            let client = guard.as_mut().expect("just connected");
+            let (mut guard, mut client) = self.lock_connected().await?;
             let offer = OfferNode {
                 component_id: key.component_id,
                 component_name: key.component_name.to_string(),
                 schema: key.schema.clone(),
                 seal: node.seal,
             };
-            let resp: OfferNodeResp = match client.request(&offer).await {
-                Ok(resp) => resp,
-                Err(err) => return Err(request_err(&mut guard, err)),
+            let resp: OfferNodeResp = match bounded(REPLY_TIMEOUT, client.request(&offer)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(metor_proto_stellar::Error::Response(resp))) => {
+                    *guard = Some(client);
+                    return Err(StoreError::Other(resp.description));
+                }
+                Ok(Err(err)) => return Err(unavailable(err)),
+                Err(timeout) => return Err(unavailable(timeout)),
             };
             if resp.already_have {
+                *guard = Some(client);
                 return Ok(());
             }
             if !resp.accept {
+                *guard = Some(client);
                 return Err(StoreError::Other("peer rejected the offer".to_string()));
             }
-            let client = guard.as_mut().expect("just connected");
             for chunk in node.chunks(CHUNK_BYTES) {
                 let msg = NodeChunk {
                     component_id: key.component_id,
@@ -283,8 +303,11 @@ impl NodeStore for PeerStore {
                     offset: chunk.offset,
                     payload: chunk.bytes.to_vec(),
                 };
-                if let Err(err) = client.send((&msg).with_request_id(BULK_REQ_ID)).await.0 {
-                    return Err(poison(&mut guard, unavailable(err)));
+                match bounded(REPLY_TIMEOUT, client.send((&msg).with_request_id(BULK_REQ_ID))).await
+                {
+                    Ok((Ok(()), _)) => {}
+                    Ok((Err(err), _)) => return Err(unavailable(err)),
+                    Err(timeout) => return Err(unavailable(timeout)),
                 }
             }
             let done = PushNodeDone {
@@ -292,10 +315,8 @@ impl NodeStore for PeerStore {
                 start_ts: key.start_ts,
                 checksum: key.checksum,
             };
-            let ack: NodeAck = match client.request(&done).await {
-                Ok(ack) => ack,
-                Err(err) => return Err(request_err(&mut guard, err)),
-            };
+            let res = bounded(REPLY_TIMEOUT, client.request(&done)).await;
+            let ack: NodeAck = finish_request(&mut guard, client, res)?;
             if ack.durable {
                 Ok(())
             } else {
@@ -309,57 +330,78 @@ impl NodeStore for PeerStore {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
-            let mut guard = self.lock_connected().await?;
-            let client = guard.as_mut().expect("just connected");
+            let (mut guard, mut client) = self.lock_connected().await?;
             let req = FetchNode {
                 component_id: key.component_id,
                 start_ts: key.start_ts,
                 chunk_bytes: CHUNK_BYTES as u32,
             };
-            if let Err(err) = client.send((&req).with_request_id(BULK_REQ_ID)).await.0 {
-                return Err(poison(&mut guard, unavailable(err)));
+            match bounded(REPLY_TIMEOUT, client.send((&req).with_request_id(BULK_REQ_ID))).await {
+                Ok((Ok(()), _)) => {}
+                Ok((Err(err), _)) => return Err(unavailable(err)),
+                Err(timeout) => return Err(unavailable(timeout)),
             }
             let mut buf = vec![0u8; CHUNK_BYTES + 1024];
             loop {
-                let pkt = match client.rx.next_grow(buf).await {
-                    Ok(pkt) => pkt,
-                    Err(err) => return Err(poison(&mut guard, unavailable(err))),
+                let pkt = match bounded(
+                    REPLY_TIMEOUT,
+                    client.rx.next_grow_max(buf, crate::MAX_PACKET_LEN),
+                )
+                .await
+                {
+                    Ok(Ok(pkt)) => pkt,
+                    Ok(Err(err)) => return Err(unavailable(err)),
+                    Err(timeout) => return Err(unavailable(timeout)),
                 };
                 let mut finished: Option<SealRecord> = None;
                 match &pkt {
                     OwnedPacket::Msg(m) if m.id == NodeChunk::ID => {
                         let chunk: NodeChunk = match m.parse() {
                             Ok(chunk) => chunk,
-                            Err(err) => return Err(poison(&mut guard, unavailable(err))),
+                            Err(err) => return Err(unavailable(err)),
                         };
-                        let append = dst.append(&SealedChunk {
+                        if chunk.component_id != key.component_id || chunk.start_ts != key.start_ts
+                        {
+                            return Err(StoreError::Other("unexpected node chunk".to_string()));
+                        }
+                        if let Err(err) = dst.append(&SealedChunk {
                             file: chunk.file,
                             offset: chunk.offset,
                             bytes: &chunk.payload,
-                        });
-                        if let Err(err) = append {
-                            // The stream is mid-flight; drop the
-                            // connection rather than resync.
-                            return Err(poison(&mut guard, StoreError::Other(err.to_string())));
+                        }) {
+                            // The stream is mid-flight; drop the connection rather than resync.
+                            return Err(StoreError::Other(err.to_string()));
                         }
                     }
                     OwnedPacket::Msg(m) if m.id == FetchNodeDone::ID => {
                         let done: FetchNodeDone = match m.parse() {
                             Ok(done) => done,
-                            Err(err) => return Err(poison(&mut guard, unavailable(err))),
+                            Err(err) => return Err(unavailable(err)),
                         };
                         finished = Some(done.seal);
                     }
                     OwnedPacket::Msg(m) if m.id == ErrorResponse::ID => {
-                        return Err(StoreError::NotFound);
+                        let err = match m.parse::<ErrorResponse>() {
+                            Ok(resp)
+                                if resp.description.contains("out of bounds")
+                                    || resp.description.contains("not found") =>
+                            {
+                                StoreError::NotFound
+                            }
+                            Ok(resp) => StoreError::Other(resp.description),
+                            Err(err) => return Err(unavailable(err)),
+                        };
+                        *guard = Some(client);
+                        return Err(err);
                     }
                     _ => {}
                 }
                 buf = pkt.into_buf().into_inner();
                 if let Some(seal) = finished {
+                    *guard = Some(client);
                     return Ok(seal);
                 }
             }
@@ -381,27 +423,29 @@ impl NodeStore for PeerStore {
         _component_name: &'a str,
     ) -> BoxFuture<'a, Result<Listing, StoreError>> {
         Box::pin(async move {
-            let mut guard = self.lock_connected().await?;
-            let client = guard.as_mut().expect("just connected");
+            let (mut guard, mut client) = self.lock_connected().await?;
             let request = GetNodeManifest { component_id };
-            let reply = match self.heads.load(Ordering::Relaxed) {
-                true => client
-                    .request(&request)
+            let res = if self.heads.load(Ordering::Relaxed) {
+                bounded(REPLY_TIMEOUT, client.request(&request))
                     .await
-                    .map(|r: NodeManifestResp| Listing {
-                        nodes: r.nodes,
-                        head: r.head,
-                    }),
+                    .map(|r| {
+                        r.map(|r: NodeManifestResp| Listing {
+                            nodes: r.nodes,
+                            head: r.head,
+                        })
+                    })
+            } else {
                 // The request is the same; only the reply's layout differs.
-                false => match client.send((&request).with_request_id(1)).await.0 {
-                    Ok(()) => client.recv(1).await.map(|r: NodeManifestRespV7| Listing {
+                bounded(REPLY_TIMEOUT, async {
+                    client.send((&request).with_request_id(1)).await.0?;
+                    client.recv(1).await.map(|r: NodeManifestRespV7| Listing {
                         nodes: r.nodes,
                         head: None,
-                    }),
-                    Err(err) => Err(err.into()),
-                },
+                    })
+                })
+                .await
             };
-            reply.map_err(|err| request_err(&mut guard, err))
+            finish_request(&mut guard, client, res)
         })
     }
 
@@ -428,26 +472,31 @@ impl NodeStore for PeerStore {
             {
                 *guard = None;
             }
-            if guard.is_none() {
-                let (client, info) = self.dial().await?;
-                let supported =
-                    info.protocol_version >= 7 && info.features & FEATURE_RANGE_FETCH != 0;
-                *guard = Some(RangeConn {
-                    client,
-                    supported,
-                    probed: std::time::Instant::now(),
-                });
-            }
-            let conn = guard.as_mut().expect("just connected");
+            let mut conn = match guard.take() {
+                Some(conn) => conn,
+                None => {
+                    let (client, info) = self.dial().await?;
+                    let supported =
+                        info.protocol_version >= 7 && info.features & FEATURE_RANGE_FETCH != 0;
+                    RangeConn {
+                        client,
+                        supported,
+                        probed: std::time::Instant::now(),
+                    }
+                }
+            };
             if !conn.supported {
+                *guard = Some(conn);
                 return Err(StoreError::Unsupported);
             }
+            // `conn` is taken out of `guard` during pipelining so cancelling
+            // this future drops the socket instead of leaving unread replies.
             match Self::pipeline(&mut conn.client, requests).await {
-                Ok(replies) => Ok(replies),
-                Err(err) => {
-                    *guard = None;
-                    Err(err)
+                Ok(replies) => {
+                    *guard = Some(conn);
+                    Ok(replies)
                 }
+                Err(err) => Err(err),
             }
         })
     }

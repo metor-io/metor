@@ -16,6 +16,7 @@ use crate::record::{RecordSchema, RerootError};
 use crate::system::PortDef;
 
 /// The part of one instance's config a system sees when computing its ports.
+#[derive(Debug)]
 pub struct DefCx<'a> {
     /// The ID of the instance being defined.
     pub id: &'a str,
@@ -111,19 +112,26 @@ impl DefCx<'_> {
     /// Returns a definition for output `port` carrying `record`, with a frame
     /// re-rooted at the port's own path.
     fn record_output(&self, port: &str, record: &str) -> Result<PortDef, DefError> {
-        let mut def = self.records.port_def(port, record)?;
-        let from = self
+        let known = self
             .records
             .get(record)
-            .map_or("", |known| known.name.as_ref());
-        def.schema = def
+            .ok_or_else(|| DefError::UnknownRecord {
+                port: port.to_string(),
+                record: record.to_string(),
+            })?;
+        let schema = known
             .schema
-            .reroot(from, &self.port_path(port))
+            .clone()
+            .reroot(&known.name, &self.port_path(port))
             .map_err(|e| DefError::Reroot {
                 port: port.to_string(),
                 message: e.to_string(),
             })?;
-        Ok(def)
+        Ok(PortDef {
+            name: port.to_string().into(),
+            schema,
+            ..known.clone()
+        })
     }
 
     /// Returns `{namespace}.{id}.{port}`, leaving out any part that is empty.
@@ -221,36 +229,9 @@ impl Records {
         Self(records)
     }
 
-    /// Returns a definition for a port called `port` that carries `record`.
-    ///
-    /// Fails if the record is unknown.
-    pub fn port_def(&self, port: &str, record: &str) -> Result<PortDef, DefError> {
-        let def = self.0.get(record).ok_or_else(|| DefError::UnknownRecord {
-            port: port.to_string(),
-            record: record.to_string(),
-        })?;
-        Ok(PortDef {
-            name: port.to_string().into(),
-            ..def.clone()
-        })
-    }
-
     /// Returns the definition of record `name`, rooted at its own port name.
     pub fn get(&self, name: &str) -> Option<&PortDef> {
         self.0.get(name)
-    }
-
-    /// Describes the message record `name` as a command a client sends.
-    #[cfg(feature = "host")]
-    pub fn msg_command(&self, name: &str) -> Result<metor_proto_wkt::CommandInfo, RecordError> {
-        let def = self
-            .0
-            .get(name)
-            .ok_or_else(|| RecordError::Unknown(name.to_string()))?;
-        match def.schema {
-            RecordSchema::Msg { .. } => Ok(def.schema.command(name)),
-            RecordSchema::Frame { .. } => Err(RecordError::Frame(name.to_string())),
-        }
     }
 
     /// Returns the schema of the frame record `name` with its components
@@ -309,18 +290,22 @@ mod tests {
     #[test]
     fn test_record_port_lookup() {
         let records = Records::from_port_defs([Output::<Imu>::def(&DefCx::empty(), "imu")].iter());
-        let port = records
-            .port_def("plant.imu", Imu::NAME)
-            .expect("known record");
-        assert_eq!(port.name, "plant.imu");
+        let port = records.get(Imu::NAME).expect("known record");
         assert_eq!(port.id, Output::<Imu>::def(&DefCx::empty(), "imu").id);
+        assert!(records.get(Nav::NAME).is_none());
     }
 
     #[test]
     fn test_unknown_record_error() {
         let records = Records::from_port_defs([Output::<Imu>::def(&DefCx::empty(), "imu")].iter());
+        let listed = outputs(Nav::NAME, &["out"]);
+        let cx = DefCx {
+            outputs: &listed,
+            records: &records,
+            ..DefCx::empty()
+        };
         assert_eq!(
-            records.port_def("out", Nav::NAME),
+            cx.dyn_output_defs(&[]),
             Err(DefError::UnknownRecord {
                 port: "out".into(),
                 record: Nav::NAME.into(),
@@ -339,7 +324,7 @@ mod tests {
             ]
             .iter(),
         );
-        let port = records.port_def("out", Imu::NAME).expect("known record");
+        let port = records.get(Imu::NAME).expect("known record");
         assert!(port.same_record(&Output::<Imu>::def(&cx, "imu")));
     }
 
@@ -392,10 +377,7 @@ mod tests {
             ..DefCx::empty()
         };
         let defs = cx.dyn_output_defs(&[]).expect("messages pass");
-        assert_eq!(
-            defs[0],
-            records.port_def("note", Note::NAME).expect("known")
-        );
+        assert_eq!(&defs[0], records.get(Note::NAME).expect("known"));
     }
 
     #[test]
@@ -461,6 +443,6 @@ mod tests {
     fn test_empty_context() {
         let cx = DefCx::empty();
         assert!(cx.inputs.is_empty() && cx.outputs.is_empty());
-        assert!(cx.records.port_def("out", "imu").is_err());
+        assert!(cx.records.get("imu").is_none());
     }
 }

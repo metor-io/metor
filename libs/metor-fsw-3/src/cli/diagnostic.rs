@@ -27,10 +27,7 @@ pub fn report(error: &RunError) -> miette::Report {
 
 /// The diagnostic for `error`, reading its line relative to `base`.
 fn report_in(error: &RunError, base: &Path) -> miette::Report {
-    let code = error
-        .code()
-        .map(|code| code.to_string())
-        .unwrap_or_default();
+    let code = error.code().map(|code| code.to_string());
     let help = error.help().map(|help| help.to_string());
     let located =
         located(error).and_then(|(location, inner)| Some((snippet(location, base)?, inner)));
@@ -49,6 +46,7 @@ pub fn from_parts(
     at: Option<Location>,
 ) -> miette::Report {
     let snippet = at.as_ref().and_then(|at| snippet(at, Path::new(".")));
+    let code = (!code.is_empty()).then_some(code);
     build(code, message, help, snippet)
 }
 
@@ -56,13 +54,16 @@ pub fn from_parts(
 type Snippet = (NamedSource<String>, SourceSpan);
 
 fn build(
-    code: String,
+    code: Option<String>,
     message: String,
     help: Option<String>,
     snippet: Option<Snippet>,
 ) -> miette::Report {
-    let url = format!("{CODES_URL}#{}", code.to_lowercase());
-    let mut diagnostic = MietteDiagnostic::new(message).with_code(code).with_url(url);
+    let mut diagnostic = MietteDiagnostic::new(message);
+    if let Some(code) = code.filter(|c| !c.is_empty()) {
+        let url = format!("{CODES_URL}#{}", code.to_lowercase());
+        diagnostic = diagnostic.with_code(code).with_url(url);
+    }
     if let Some(help) = help {
         diagnostic = diagnostic.with_help(help);
     }
@@ -112,23 +113,18 @@ pub fn exit_code(error: &RunError) -> i32 {
 /// How many known names a help line lists in full.
 const LISTED: usize = 8;
 
-/// What a list of known names holds, and the command that lists them.
-pub(crate) type Noun = (&'static str, &'static str);
-
-pub(crate) const SHOW_NAMES: Noun = ("names", "metor show");
-pub(crate) const SHOW_TARGETS: Noun = ("targets", "metor show");
-
 /// A help line naming the closest of `known` to `name`, then all of them
 /// if there are few.
-pub(crate) fn suggest(name: &str, known: &[String], (noun, lister): Noun) -> String {
+pub(crate) fn suggest(name: &str, known: &[String], noun: &str) -> String {
     let closest = known
         .iter()
         .map(|candidate| (strsim::damerau_levenshtein(name, candidate), candidate))
         .filter(|(distance, candidate)| *distance <= candidate.len().div_ceil(3))
         .min_by_key(|(distance, _)| *distance);
     let list = match known.len() {
-        0..=LISTED => format!("{noun}: {}", known.join(", ")),
-        n => format!("{n} {noun}; `{lister}` lists them"),
+        0 => format!("no {noun} defined"),
+        1..=LISTED => format!("{noun}: {}", known.join(", ")),
+        n => format!("{n} {noun}; `metor show` lists them"),
     };
     match closest {
         Some((_, candidate)) => format!("did you mean `{candidate}`?  {list}"),
@@ -200,7 +196,7 @@ mod tests {
     #[test]
     fn test_suggest_names_the_closest_target() {
         let known = ["plant", "fsw", "gw"].map(String::from);
-        let suggest = |name| suggest(name, &known, SHOW_TARGETS);
+        let suggest = |name| suggest(name, &known, "targets");
         assert_eq!(
             suggest("fws"),
             "did you mean `fsw`?  targets: plant, fsw, gw"
@@ -216,7 +212,7 @@ mod tests {
     fn test_suggest_summarises_many_names() {
         let known: Vec<String> = (0..20).map(|i| format!("sys{i}")).collect();
         assert_eq!(
-            suggest("sys1x", &known, SHOW_NAMES),
+            suggest("sys1x", &known, "names"),
             "did you mean `sys1`?  20 names; `metor show` lists them"
         );
     }

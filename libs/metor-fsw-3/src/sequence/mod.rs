@@ -191,11 +191,12 @@ pub trait SequenceFn: FnSignature<Wake = NoWake> {
 /// The inputs are `abort` followed by the parameters' inputs. The outputs
 /// are the parameters' outputs, `log`, `alarm_raised`, and `alarm_cleared`.
 pub fn def<S: SequenceFn>(cx: &DefCx<'_>) -> Result<SystemDef, DefError> {
-    let defs = Defs::of::<S>(cx)?;
+    let mut defs = Defs::of::<S>(cx)?;
+    let log = defs.push_log(cx);
     let mut inputs = vec![Input::<AbortRequest>::def(cx, ABORT_PORT)];
     let params_from = inputs.len();
     inputs.extend(defs.inputs);
-    let (mut outputs, log) = OutSet::<S>::defs_with_log(cx)?;
+    let mut outputs = defs.outputs;
     outputs.push(Output::<RaisedMsg>::def(cx, ALARM_RAISED_PORT));
     outputs.push(Output::<ClearedMsg>::def(cx, ALARM_CLEARED_PORT));
     Ok(SystemDef {

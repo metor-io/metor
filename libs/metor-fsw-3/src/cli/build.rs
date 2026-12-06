@@ -28,13 +28,15 @@ pub struct Build {
 /// one `config` event in the stream.
 pub fn build(args: Build, ui: &Ui) -> Result<(), RunError> {
     let config = prepare(args.target.as_deref(), ui)?;
-    let value = serde_json::to_value(&config).map_err(ConfigError::Decode)?;
-    let text = || serde_json::to_string_pretty(&value).map_err(ConfigError::Decode);
+    let text = || serde_json::to_string_pretty(&config).map_err(ConfigError::Decode);
     match (args.out, ui.format) {
         (Some(path), _) => {
             std::fs::write(&path, text()? + "\n").map_err(|source| RunError::Io { path, source })?
         }
-        (None, Format::Json) => ui.emit(Event::Data("config", &value)),
+        (None, Format::Json) => {
+            let value = serde_json::to_value(&config).map_err(ConfigError::Decode)?;
+            ui.emit(Event::Data("config", &value));
+        }
         (None, Format::Human) => println!("{}", text()?),
     }
     Ok(())

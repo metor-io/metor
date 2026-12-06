@@ -1627,7 +1627,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             key: store::NodeKey<'a>,
-            dst: &'a store::NodeStaging,
+            dst: &'a mut store::NodeStaging,
         ) -> store::BoxFuture<'a, Result<SealRecord, store::StoreError>> {
             self.nodes.fetch_add(1, Ordering::Relaxed);
             self.store.get(key, dst)

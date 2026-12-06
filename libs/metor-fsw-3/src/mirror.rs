@@ -8,8 +8,6 @@
 //! many each port dropped.
 
 use core::fmt::Write;
-#[cfg(feature = "host")]
-use core::ops::Range;
 use std::borrow::Cow;
 
 use metor_fsw_3_ring::{
@@ -113,9 +111,6 @@ pub(crate) struct Mirrors<W: WakeSource> {
     /// One field per port. Counts are written into these in place, so a drop
     /// report does not allocate.
     fields: Fields,
-    /// The fields of the input ports.
-    #[cfg(feature = "host")]
-    input_fields: Range<usize>,
     since_report: u64,
 }
 
@@ -136,8 +131,6 @@ impl<W: WakeSource> Mirrors<W> {
         Self {
             line: vec![0; LogEvent::MAX_LEN],
             fields: core::iter::once(kind).chain(counts).collect(),
-            #[cfg(feature = "host")]
-            input_fields: 1..1 + inputs.len(),
             since_report: 0,
             log: def.log,
             inputs,
@@ -219,10 +212,8 @@ impl<W: WakeSource> Mirrors<W> {
 
     /// Drops the input mirrors, which frees their reader slots on the real
     /// rings.
-    #[cfg(feature = "host")]
     pub(crate) fn release_inputs(&mut self) {
-        self.fields.drain(self.input_fields.clone());
-        self.input_fields.end = self.input_fields.start;
+        self.fields.drain(1..1 + self.inputs.len());
         self.inputs.clear();
     }
 }
@@ -253,10 +244,7 @@ pub(crate) const LARGE_RECORD: usize = 512 << 10;
 /// `max_len` bytes is: `factor`, or 2 for [`LARGE_RECORD`]s. A ring holds two
 /// records at least, so 2× still holds a full ring past the mirror's wrap.
 pub(crate) fn mirror_factor(max_len: usize, factor: usize) -> usize {
-    match checked_frame_len(max_len).is_none_or(|frame| frame >= LARGE_RECORD) {
-        true => 2,
-        false => factor,
-    }
+    if checked_frame_len(max_len).is_none_or(|frame| frame >= LARGE_RECORD) { 2 } else { factor }
 }
 
 /// Returns the config for a mirror ring.

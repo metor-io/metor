@@ -59,26 +59,26 @@ impl Wire {
         let mut dropped = 0;
         let result = match (self, op) {
             (Self::Uart(uart), Op::Read { .. }) => match uart.read(end, id, buf) {
-                Some(n) => Ok(Out::len(n)),
+                Some(n) => Ok(Out::Len(n as u32)),
                 None => return 0,
             },
             (Self::Uart(uart), Op::Write { .. }) => {
                 let (n, lost) = uart.write(end, buf, done);
                 dropped = lost;
-                Ok(Out::len(n))
+                Ok(Out::Len(n as u32))
             }
-            (Self::Uart(_), Op::TtyConfigure(_)) => Ok(Out::len(0)),
+            (Self::Uart(_), Op::TtyConfigure(_)) => Ok(Out::Len(0)),
             (Self::Uart(uart), Op::TtyFlush(queue)) => {
                 if queue != TtyQueue::Output {
                     uart.fifos[end.index()].0.clear();
                 }
-                Ok(Out::len(0))
+                Ok(Out::Len(0))
             }
             (Self::Gpio { level }, Op::GpioSet(set)) => {
                 *level = set;
-                Ok(Out::len(0))
+                Ok(Out::Len(0))
             }
-            (Self::Gpio { level }, Op::GpioGet) => Ok(Out::len(usize::from(*level))),
+            (Self::Gpio { level }, Op::GpioGet) => Ok(Out::Len(u32::from(*level))),
             _ => Err(IoError::Unsupported),
         };
         done.push(OsDone { id, result });
@@ -138,7 +138,7 @@ impl Uart {
         {
             // SAFETY: as in `read`.
             let n = self.fifos[to].take(unsafe { &mut *parked.buf.as_ptr() });
-            let result = Ok(Out::len(n));
+            let result = Ok(Out::Len(n as u32));
             done.push(OsDone {
                 id: parked.id,
                 result,

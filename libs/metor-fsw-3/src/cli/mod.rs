@@ -3,27 +3,27 @@
 //! It builds a pack's editable Python module, resolves a deployment, and runs
 //! targets.
 
-pub mod build;
+mod build;
 pub mod cargo;
-pub mod check;
-pub mod children;
-pub mod completions;
-pub mod console;
-pub mod diagnostic;
-pub mod doctor;
-pub mod graph;
+mod check;
+mod children;
+mod completions;
+mod console;
+pub(crate) mod diagnostic;
+mod doctor;
+mod graph;
 pub mod module;
-pub mod new;
+mod new;
 pub mod pack_dev;
 mod port_class;
 mod port_stub;
 mod port_tree;
-pub mod relay;
+mod relay;
 pub mod run;
-pub mod show;
+mod show;
 pub mod ui;
-pub mod units;
-pub mod watch;
+mod units;
+mod watch;
 
 use anstyle::Style;
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ use ui::event::Event;
 use ui::theme::Theme;
 use ui::{OutputArgs, Ui};
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
     name = "metor",
     version,
@@ -54,45 +54,45 @@ pub struct Cli {
     pub output: OutputArgs,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Makes a pack crate, or a target project that runs as is.
+    /// Create a pack crate or a runnable target project.
     #[command(
         after_help = "Examples:\n  metor new target my-sat       a project with a pack, ready for metor run\n  metor new pack systems/nav    a pack crate with one system"
     )]
     New(new::New),
-    /// Evaluates a target file and runs its targets.
+    /// Evaluate a target file and run its targets.
     #[command(after_help = RUN_EXAMPLES)]
     Run(run::Run),
-    /// Runs the target, and runs it again when a source changes.
+    /// Run a target and restart it when source files change.
     #[command(
         after_help = "Examples:\n  metor watch                  rerun the nearest target.py on change\n  metor watch --sim-dt 10ms    with run's flags"
     )]
     Watch(watch::Watch),
-    /// Builds everything `run` would, and stops before the first cycle.
+    /// Build and validate a target without running any cycles.
     #[command(
         after_help = "Examples:\n  metor check                  the nearest target.py\n  metor check deploy.py"
     )]
     Check(check::Check),
-    /// Prints the deployment's targets, systems, and wiring.
+    /// Print the deployment's targets, systems, and wiring.
     #[command(after_help = SHOW_EXAMPLES)]
     Show(show::Show),
-    /// Draws the deployment's wiring.
+    /// Draw the deployment's wiring graph.
     #[command(
         after_help = "Examples:\n  metor graph                  every target\n  metor graph fsw              one target\n  metor graph --as mermaid     text for docs"
     )]
     Graph(graph::Graph),
-    /// Evaluates a target file and writes out the resolved deployment.
+    /// Evaluate a target file and write out the resolved deployment.
     #[command(
         after_help = "Examples:\n  metor build -o deploy.json   resolve once, run anywhere\n  metor run deploy.json"
     )]
     Build(build::Build),
-    /// Checks the tools a project needs.
+    /// Check the tools required by a project.
     Doctor,
-    /// Commands for pack authors.
+    /// Manage pack crates.
     #[command(subcommand)]
     Pack(PackCommand),
-    /// Prints the pack ABI version this binary supports.
+    /// Print the pack ABI version supported by this binary.
     #[command(hide = true)]
     AbiVersion,
 }
@@ -118,12 +118,11 @@ const SHOW_EXAMPLES: &str = "Examples:
   metor show flight            every target in a group
   metor show fsw.nav           one system, with its params and grants";
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum PackCommand {
-    /// Builds a pack and writes its editable Python module under `.metor`.
+    /// Build a pack and write its editable Python module under `.metor`.
     Dev {
-        /// The pack's directory, which contains its `pyproject.toml` and
-        /// `Cargo.toml`.
+        /// Pack directory containing `pyproject.toml` and `Cargo.toml`.
         #[arg(default_value = ".")]
         root: PathBuf,
     },
@@ -155,8 +154,8 @@ fn parse(caps: &Caps, color: ColorChoice) -> Cli {
     Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
-/// The output flags, read before clap parses, so help and the terminal
-/// probe honour them.
+/// Output flags read before clap parses so help and the terminal probe honor
+/// them.
 #[derive(Debug, PartialEq, Eq)]
 struct Early {
     color: ColorChoice,

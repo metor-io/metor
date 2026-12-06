@@ -1,5 +1,5 @@
-//! Colours. Each role has an RGB colour per background, converted down to
-//! what the terminal shows.
+//! Colors. Each role has an RGB color per background, converted down to what
+//! the terminal supports.
 
 use anstyle::{Color, RgbColor, Style};
 use anstyle_lossy::{palette::VGA, rgb_to_ansi, rgb_to_xterm};
@@ -11,8 +11,8 @@ use super::caps::{Caps, Depth};
 /// The number of distinct target hues.
 pub const HUES: usize = 8;
 
-/// One background's colours: muted, faint, accent, ok, warn, error, then the
-/// target hues.
+/// Color palette for one background: muted, faint, accent, ok, warn, error,
+/// followed by target hues.
 type Palette = ([u32; 6], [u32; HUES]);
 
 const DARK: Palette = (
@@ -65,7 +65,7 @@ impl Theme {
         }
     }
 
-    /// `style` in bold, unless the terminal takes no styles.
+    /// Returns `style` in bold, unless the terminal does not support styling.
     pub fn bold(&self, style: Style) -> Style {
         if self.effects { style.bold() } else { style }
     }

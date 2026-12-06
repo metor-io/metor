@@ -1,21 +1,13 @@
-//! Working-set eviction: drop local copies nobody has read lately, as long
-//! as something else can give them back.
+//! Working-set eviction for locally cached remote spans.
 //!
-//! Readers mark what they use with [`TimeSeries::touch`]; this module purges
-//! the sealed spans no touch has reached within a grace period ([`sweep`]),
-//! or, under a byte budget, the least recently touched spans until the rest
-//! fits ([`budget`]). Whether a
-//! span *can* go is [`TimeSeries::purge_span`]'s call — an acked span (a
-//! store or the peer it was hydrated from holds this exact node), or a
-//! mirrored span whose peer seals cover every sample — so eviction never
-//! loses data the DB itself knows to be unrecoverable. What it cannot know,
-//! such as whether that peer is reachable right now, is the caller's
-//! predicate, and so is when to run at all: this is a mechanism, the policy
-//! (cadence, pausing, exemptions) lives with whoever drives it.
+//! Readers record access via [`TimeSeries::touch`]. [`sweep`] purges sealed
+//! spans untouched for longer than a grace period, and [`budget`] purges the
+//! least recently touched spans until resident usage fits within a byte limit.
 //!
-//! Locally produced spans ([`SpanSource::LocalIngest`]) are never evicted
-//! here, acked or not: they are the system of record, or panel-computed
-//! data that nothing would recompute.
+//! Only spans recoverable from a peer or store (acknowledged spans or mirrored
+//! spans covered by remote seals) are eligible for eviction; spans with
+//! [`SpanSource::LocalIngest`] are never evicted. Scheduling and reachability
+//! checks are controlled by the caller via the `evictable` predicate.
 
 use std::{
     sync::{
@@ -46,20 +38,20 @@ pub const SUPPORTED: bool = cfg!(unix);
 /// How long history may go unread before working-set eviction takes it.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 
-/// What a mirroring client does with history it holds but nobody is
-/// reading. Only data something else can give back is ever evicted, under
-/// any policy.
+/// Eviction policy for locally cached remote spans.
+///
+/// Under every policy, only spans recoverable from a peer or store are
+/// eligible for eviction; locally ingested data is never removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Eviction {
-    /// Keep only what readers touched within `grace` ([`sweep`]). The
-    /// default: a mirror holds the live head and what is on screen.
+    /// Retains spans accessed within `grace` via [`TimeSeries::touch`] and
+    /// evicts older spans during [`sweep`].
     WorkingSet { grace: Duration },
-    /// Keep the most recently touched history up to `max_bytes` ([`budget`]),
-    /// for a cache that is reopened day after day and is worth more than
-    /// the disk it takes.
+    /// Retains the most recently accessed spans up to `max_bytes`, evicting
+    /// older spans during [`budget`].
     Budget { max_bytes: u64 },
-    /// Keep everything that arrives.
+    /// Disables automatic eviction of cached spans.
     Off,
 }
 
@@ -71,7 +63,7 @@ impl Default for Eviction {
     }
 }
 
-/// What one pass purged.
+/// Summary of spans and bytes purged by an eviction pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Evicted {
     pub spans: usize,
@@ -137,9 +129,10 @@ impl Victim {
     /// Purge the victim, returning the bytes freed, which for a span
     /// include any fragments that went with it.
     fn purge(&self, series: &TimeSeries) -> Result<Option<u64>, Error> {
-        match self.fragment {
-            true => Ok(series.purge_fragment(self.start)?.then_some(self.bytes)),
-            false => series.purge_span_freed(self.start),
+        if self.fragment {
+            Ok(series.purge_fragment(self.start)?.then_some(self.bytes))
+        } else {
+            series.purge_span_freed(self.start)
         }
     }
 }
@@ -157,7 +150,7 @@ fn evictable_spans(
     mut found: impl FnMut(u64, Victim),
 ) {
     let manifest = series.manifest();
-    for node in series.list.iter() {
+    for node in series.list().iter() {
         if node.fragment {
             continue;
         }
@@ -186,7 +179,8 @@ fn evictable_spans(
 
 /// The access stamp below which a node has gone `grace` unread at `now`.
 fn idle_cutoff(now: Instant, grace: Duration) -> u64 {
-    LastAccess::stamp(now).saturating_sub(grace.as_micros() as u64)
+    let grace_us = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
+    LastAccess::stamp(now).saturating_sub(grace_us)
 }
 
 /// Append the keys (and sizes) of `series`' evictable spans untouched since
@@ -385,7 +379,7 @@ mod tests {
     const GRACE: Duration = Duration::from_secs(5);
 
     fn staged(dir: &std::path::Path, stamps: std::ops::Range<i64>) -> (NodeStaging, SealRecord) {
-        let staging =
+        let mut staging =
             NodeStaging::with_capacity(dir, Timestamp(stamps.start), 8, stamps.clone().count())
                 .unwrap();
         for ts in stamps {

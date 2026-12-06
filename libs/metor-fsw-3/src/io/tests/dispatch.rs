@@ -812,7 +812,7 @@ const DIAL: RawHandle = RawHandle::new(1, 0);
 /// The listener [`listen`] opens.
 const LISTENER: RawHandle = RawHandle::new(2, 1);
 
-/// Listens, landing the io step's socket.
+/// Opens a listener and completes the IO step's socket.
 fn listen(d: &mut Dispatch, arena: &Arena) {
     let sqe = sqe(0, LISTEN, Op::Listen, Span::default());
     assert_eq!(d.lower(0, sqe, arena, Timestamp(0)), Ok(()));

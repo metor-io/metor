@@ -1,19 +1,12 @@
-//! Per-peer mirror databases kept between sessions.
+//! Persistent per-peer mirror databases keyed by [`InstanceId`].
 //!
-//! A client that mirrors one remote peer keeps its mirror at
-//! `<root>/<instance id>/db` and reopens it the next time it connects to the
-//! same peer, so history it fetched or watched live, LoD levels, metadata
-//! and computed outputs are all still there. The id only picks the
-//! directory; whoever reopens it still reconciles sealed spans against the
-//! peer's manifests, so a stale or copied cache can't serve wrong data.
-//!
-//! Each peer directory has one writer at a time: [`PeerCache::open`] holds an
-//! exclusive advisory lock on a file inside it for the life of the
-//! [`CachedDb`], and a second client connected to the same peer gets `None`
-//! and falls back to a temporary database. [`PeerCache::prune`] removes only
-//! directories it can lock itself, so it never deletes a cache in use, and
-//! holds each lock only while it looks at or removes that directory, so a
-//! concurrent open waits it out instead of giving up on the cache.
+//! Each remote peer's mirror is stored under `<root>/<instance_id>/db` and
+//! reconciled against the peer's manifests on reopen. [`PeerCache::open`]
+//! holds an exclusive advisory file lock for the lifetime of the returned
+//! [`CachedDb`], returning `Ok(None)` if another holder already owns that
+//! peer's directory. [`PeerCache::prune`] acquires each directory's lock
+//! individually before inspecting or deleting it so active sessions are never
+//! disturbed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -47,6 +40,12 @@ const DB_DIR: &str = "db";
 /// peer directory removes it.
 const BROKEN_PREFIX: &str = "db.broken-";
 
+/// Temporary name a peer directory is moved to on unix before removal so a
+/// concurrent [`PeerCache::open`] creates a fresh directory without racing
+/// the delete.
+#[cfg(unix)]
+const REMOVING_PREFIX: &str = ".removing-";
+
 /// How many times [`PeerCache::open`] tries to claim a directory that is
 /// locked or vanishes under it, [`OPEN_RETRY`] apart. A prune holds a lock
 /// only while it inspects or removes one directory, so this outwaits it;
@@ -76,23 +75,21 @@ impl PeerCache {
         Self { root }
     }
 
-    /// `<user cache dir>/metor/peers`, or `None` on a platform without a
-    /// cache directory for this user.
+    /// Returns `<user_cache_dir>/metor/peers`, or `None` if the platform has
+    /// no user cache directory.
     pub fn default_root() -> Option<PathBuf> {
         directories::BaseDirs::new().map(|dirs| dirs.cache_dir().join("metor").join("peers"))
     }
 
+    /// Returns the root directory containing per-peer cache subdirectories.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Claims the cache directory for `id`, creating it if this peer is new.
+    /// Claims the cache directory for `id`, creating it if absent.
     ///
-    /// `Ok(None)` when another process (or another [`CachedDb`] in this
-    /// one) holds it; the caller should mirror into a temporary database
-    /// instead. A lock held by a prune, or a directory a prune removes
-    /// meanwhile, is waited out for up to a second, so this blocks the
-    /// calling thread that long.
+    /// Returns `Ok(None)` if another process or [`CachedDb`] holds the lock.
+    /// Retries briefly (up to ~1 s) to wait out a concurrent [`Self::prune`].
     pub fn open(&self, id: InstanceId) -> io::Result<Option<CachedDb>> {
         let path = self.root.join(id.to_string());
         let mut held = false;
@@ -115,14 +112,12 @@ impl PeerCache {
         )))
     }
 
-    /// Removes peer directories nobody holds: first every one unused for
-    /// `max_idle`, then the least recently used until everything under the
-    /// root fits in `max_bytes`. Returns the removed directories.
+    /// Removes unlocked peer directories exceeding `max_idle`, then evicts
+    /// least recently used directories until total disk usage is at most
+    /// `max_bytes`. Returns the removed directory paths.
     ///
-    /// Directories in use, and `skip` (the peer about to be opened), are
-    /// never removed but count toward `max_bytes`. Sizes are what the files
-    /// occupy on disk: node files are sparse, so their length overstates
-    /// them by orders of magnitude.
+    /// Active directories and `skip` are never removed, but their disk usage
+    /// counts toward `max_bytes`.
     pub fn prune(
         &self,
         max_bytes: u64,
@@ -140,11 +135,19 @@ impl PeerCache {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            let Some(id) = entry
-                .file_name()
+            let name = entry.file_name();
+            #[cfg(unix)]
+            if name
                 .to_str()
-                .and_then(|name| name.parse::<InstanceId>().ok())
-            else {
+                .is_some_and(|n| n.starts_with(REMOVING_PREFIX))
+            {
+                let path = entry.path();
+                if let Some(lock) = try_lock(&path) {
+                    let _ = crate::scratch::remove_lock_last(&path, LOCK_FILE, lock);
+                }
+                continue;
+            }
+            let Some(id) = name.to_str().and_then(|name| name.parse::<InstanceId>().ok()) else {
                 continue;
             };
             let path = entry.path();
@@ -156,8 +159,14 @@ impl PeerCache {
             clear_broken(&path);
             let last_used = last_used(&path);
             let idle = now.duration_since(last_used).unwrap_or_default();
-            if idle >= max_idle && remove(&path, &lock) {
-                removed.push(path);
+            if idle >= max_idle {
+                if remove(&path, lock) {
+                    removed.push(path);
+                    continue;
+                }
+                let size = disk_usage(&path);
+                total += size;
+                candidates.push((last_used, path, size));
                 continue;
             }
             let size = disk_usage(&path);
@@ -177,7 +186,7 @@ impl PeerCache {
             if last_used(&path) != last_used_then {
                 continue;
             }
-            if remove(&path, &lock) {
+            if remove(&path, lock) {
                 total -= size;
                 removed.push(path);
             }
@@ -340,7 +349,16 @@ fn is_damage(error: &Error) -> bool {
                 | io::ErrorKind::NotADirectory
                 | io::ErrorKind::IsADirectory
         ),
-        _ => true,
+        Error::Postcard(_)
+        | Error::Impeller(_)
+        | Error::InvalidComponentId
+        | Error::InvalidMsgId
+        | Error::SeriesTruncated
+        | Error::BadMessage
+        | Error::UnsupportedManifestVersion(_)
+        | Error::SchemaMismatch
+        | Error::MapOverflow => true,
+        _ => false,
     }
 }
 
@@ -358,12 +376,30 @@ fn try_lock(dir: &Path) -> Option<File> {
     same_file(&lock, &lock_path).then_some(lock)
 }
 
-/// Removes `dir` while the caller holds its `_lock`, lock file last: a removal cut
-/// short still leaves a lockable directory for the next prune, and an
-/// [`PeerCache::open`] racing it either waits on the lock or sees the lock
-/// file gone and starts over.
-fn remove(dir: &Path, _lock: &File) -> bool {
-    match crate::scratch::remove_lock_last(dir, LOCK_FILE) {
+/// Removes `dir` while the caller holds its `lock`, lock file last: a removal cut
+/// short still leaves a lockable directory for the next prune, and a
+/// [`PeerCache::open`] racing it either waits on the lock or sees the
+/// directory gone and starts over.
+fn remove(dir: &Path, lock: File) -> bool {
+    #[cfg(unix)]
+    let target = {
+        let staged = dir.with_file_name(format!(
+            "{REMOVING_PREFIX}{}-{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        match fs::rename(dir, &staged) {
+            Ok(()) => staged,
+            Err(error) => {
+                warn!(path = %dir.display(), %error, "failed to stage cached peer database for removal");
+                return false;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let target = dir.to_path_buf();
+
+    match crate::scratch::remove_lock_last(&target, LOCK_FILE, lock) {
         Ok(()) => {
             info!(path = %dir.display(), "removed cached peer database");
             true
@@ -406,7 +442,7 @@ pub fn disk_usage(path: &Path) -> u64 {
         return 0;
     };
     if !meta.is_dir() {
-        return allocated(&meta);
+        return allocated(path, &meta);
     }
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -418,13 +454,29 @@ pub fn disk_usage(path: &Path) -> u64 {
 }
 
 #[cfg(unix)]
-fn allocated(meta: &fs::Metadata) -> u64 {
+fn allocated(_path: &Path, meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.blocks() * 512
 }
 
-#[cfg(not(unix))]
-fn allocated(meta: &fs::Metadata) -> u64 {
+#[cfg(windows)]
+fn allocated(path: &Path, meta: &fs::Metadata) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR};
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut high = 0u32;
+    // SAFETY: `wide` is NUL-terminated and `high` is a valid out-pointer.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return meta.len();
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated(_path: &Path, meta: &fs::Metadata) -> u64 {
     meta.len()
 }
 
@@ -646,7 +698,7 @@ mod tests {
         let lock = try_lock(&dir).unwrap();
         let prune = std::thread::spawn(move || {
             std::thread::sleep(OPEN_RETRY * 2);
-            assert!(remove(&dir, &lock));
+            assert!(remove(&dir, lock));
         });
         let cached = cache.open(id(1)).unwrap().unwrap();
         prune.join().unwrap();

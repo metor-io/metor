@@ -22,11 +22,11 @@ struct Fixture {
 
 fn fixture(scratch: &Path, start: i64, samples: i64) -> Fixture {
     let dir = scratch.join(format!("fixture-{start}"));
-    let node = TimeSeriesNode::create(&dir, Timestamp(start), 8).expect("create fixture node");
+    let (node, mut writer) =
+        TimeSeriesNode::create(&dir, Timestamp(start), 8).expect("create fixture node");
     for i in 0..samples {
-        node.data.write(&(start + i).to_le_bytes()).expect("write");
-        node.index
-            .write(&Timestamp(start + i).to_le_bytes())
+        writer
+            .push(Timestamp(start + i), &(start + i).to_le_bytes())
             .expect("write");
     }
     let seal = seal_node(&node, &dir).expect("seal").expect("non-empty");
@@ -73,10 +73,10 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
     );
     let staging_dir = scratch.join("staging-miss");
     std::fs::create_dir_all(&staging_dir).expect("staging dir");
-    let staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
+    let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     assert!(
         store
-            .get(key(&a.seal, component_id, &schema), &staging)
+            .get(key(&a.seal, component_id, &schema), &mut staging)
             .await
             .is_err(),
         "get of a missing node must fail"
@@ -99,9 +99,9 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
 
     let staging_dir = scratch.join("staging-get");
     std::fs::create_dir_all(&staging_dir).expect("staging dir");
-    let staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
+    let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     let fetched_seal = store
-        .get(key(&a.seal, component_id, &schema), &staging)
+        .get(key(&a.seal, component_id, &schema), &mut staging)
         .await
         .expect("get after put");
     assert_eq!(

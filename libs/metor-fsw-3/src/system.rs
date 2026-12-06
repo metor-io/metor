@@ -4,7 +4,7 @@
 //! those definitions against the config, creates the rings, and then binds
 //! each port to its ring handles.
 
-use metor_fsw_3_ring::{NoWake, View, WakeSink, WakeSource, Writer};
+use metor_fsw_3_ring::{NoWake, View, WakeSource, Writer};
 use metor_proto::types::{ComponentId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -87,7 +87,7 @@ impl SystemDef {
     ///
     /// `I` and `O` compute the input and output ports from `cx`. The inputs
     /// wait on `W`.
-    pub fn new<I: Ports<InputBinding<W>>, O: Ports<OutputBinding>, W: WakeSink>(
+    pub fn new<I: Ports<InputBinding<W>>, O: Ports<OutputBinding>, W>(
         name: &'static str,
         cx: &DefCx<'_>,
     ) -> Result<Self, DefError> {
@@ -105,12 +105,14 @@ impl SystemDef {
 /// A resolved input port, ready to bind.
 ///
 /// It holds one view per producer.
-pub struct InputBinding<W: WakeSink = NoWake> {
+#[derive(Debug)]
+pub struct InputBinding<W = NoWake> {
     pub def: PortDef,
     pub views: Vec<View<W>>,
 }
 
 /// A resolved output port, ready to bind.
+#[derive(Debug)]
 pub struct OutputBinding<W: WakeSource = NoWake> {
     pub def: PortDef,
     pub writer: Writer<W>,
@@ -189,15 +191,21 @@ pub struct BindCx {
     pub(crate) io: Option<Io>,
 }
 
+impl core::fmt::Debug for BindCx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BindCx")
+            .field("has_io", &self.io.is_some())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use metor_fsw_3_ring::RingBuffer;
-
     use super::*;
     use crate::Record;
     use crate::def::DefCx;
-    use crate::port::{DynInputs, DynOutputs, Input, Output};
-    use crate::tests::utils::{Imu, ImuPair, Nav, ring};
+    use crate::port::Output;
+    use crate::tests::utils::{Imu, ImuPair, Nav};
 
     #[test]
     fn test_port_definition() {
@@ -242,40 +250,5 @@ mod tests {
         assert_ne!(here.schema, there.schema);
         assert_eq!(here.layout, there.layout);
         assert!(here.same_record(&there));
-    }
-
-    #[test]
-    fn test_dynamic_bundle_configuration() {
-        let def = SystemDef::new::<DynInputs, DynOutputs, _>("link", &DefCx::empty())
-            .expect("a static definition");
-        assert!(def.inputs.is_empty() && def.outputs.is_empty());
-
-        let producer = Output::<Imu>::def(&DefCx::empty(), "imu");
-        let edges = [("plant.imu", &producer)];
-        let cx = DefCx {
-            inputs: &edges,
-            ..DefCx::empty()
-        };
-        let def = SystemDef::new::<DynInputs, DynOutputs, _>("link", &cx).expect("one config port");
-        // The dynamic input carries the producer's def under the config's name.
-        assert_eq!(
-            def.inputs,
-            vec![PortDef {
-                name: "plant.imu".into(),
-                ..producer.clone()
-            }]
-        );
-
-        let (imu, nav) = (ring::<Imu>(4, 2), ring::<Nav>(4, 2));
-        let binding = |name, ring: &RingBuffer| InputBinding {
-            def: Input::<Imu>::def(&DefCx::empty(), name),
-            views: vec![ring.view(NoWake).expect("free slot")],
-        };
-        let mut bound = DynInputs::new(vec![binding("plant.imu", &imu), binding("nav.nav", &nav)]);
-        let names: Vec<_> = bound
-            .iter_mut()
-            .map(|(def, _)| def.name.to_string())
-            .collect();
-        assert_eq!(names, vec!["plant.imu", "nav.nav"]);
     }
 }

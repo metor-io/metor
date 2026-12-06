@@ -6,17 +6,15 @@
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::coordinator::MakeError;
-use crate::def::{DefCx, DefError};
+use crate::def::DefCx;
 use crate::frame::Frame;
 use crate::frame_map::{FrameWriteError, FrameWriter, build_frame};
 use crate::record::{Bytes, DecodeError, EncodeError, Payload, Record};
-use crate::system::{BindCx, InputBinding, OutputBinding, PortDef, Ports};
+use crate::system::{InputBinding, OutputBinding, PortDef};
 use metor_fsw_3_ring::{
     NoWake, Notifier, PAYLOAD_ALIGNMENT, ReadError, View, WakeSource, WriteError, Writer, frame_len,
 };
@@ -102,6 +100,16 @@ pub struct Output<T: ?Sized, W: WakeSource = NoWake> {
     _t: PhantomData<T>,
 }
 
+impl<T: ?Sized, W: WakeSource> core::fmt::Debug for Output<T, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Output")
+            .field("writer", &self.writer)
+            .field("max_len", &self.max_len)
+            .field("dropped", &self.dropped.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 impl<T: Payload + ?Sized, W: WakeSource> Output<T, W> {
     /// Encodes `value` and publishes it as one record.
     ///
@@ -139,6 +147,12 @@ impl<T: Frame, W: WakeSource> Output<T, W> {
         fixed: &T,
         build: impl FnOnce(&mut FrameWriter<'_, T>) -> Result<(), FrameWriteError>,
     ) -> Result<(), SendError> {
+        const {
+            assert!(
+                <T as metor_component::AsVTable>::DYNAMIC,
+                "write_with is only for dynamic frames with `#[frame(max_len = ...)]`"
+            );
+        }
         let written = self.build_write(fixed, build);
         self.counted(written)
     }
@@ -199,13 +213,6 @@ impl<T: Record + ?Sized, W: WakeSource> Output<T, W> {
 }
 
 impl<W: WakeSource> Output<Bytes, W> {
-    /// Creates a dynamic output that writes raw bytes.
-    ///
-    /// Records longer than `max_len` are rejected.
-    pub fn with_max_len(writer: Writer<W>, max_len: usize) -> Self {
-        Self::with_dropped_counter(writer, max_len, Arc::default())
-    }
-
     /// Creates a dynamic output that counts its failed writes in `dropped`.
     pub fn with_dropped_counter(
         writer: Writer<W>,
@@ -231,6 +238,14 @@ pub struct Input<T: ?Sized, W: InputWake = NoWake> {
     views: Vec<View<W>>,
     waiters: W::Waiters,
     _t: PhantomData<T>,
+}
+
+impl<T: ?Sized, W: InputWake> core::fmt::Debug for Input<T, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Input")
+            .field("views", &self.views)
+            .finish()
+    }
 }
 
 impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
@@ -270,7 +285,7 @@ impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
     /// timestamp, the earliest-bound producer wins. Older records are skipped.
     /// The returned record stays unread, so the next call returns it again
     /// until a newer one arrives.
-    pub fn latest(&mut self) -> Result<Option<Latest<'_, T>>, RecvError> {
+    pub fn latest(&mut self) -> Result<Option<T::Read<'_>>, RecvError> {
         let mut best: Option<(Option<Timestamp>, T::Read<'_>)> = None;
         for view in self.views.iter_mut() {
             let Some(bytes) = view.try_latest().map_err(RecvError::Ring)? else {
@@ -282,23 +297,26 @@ impl<T: Payload + ?Sized, W: InputWake> Input<T, W> {
                 best = Some((stamp, value));
             }
         }
-        Ok(best.map(|(_, decoded)| Latest { decoded }))
+        Ok(best.map(|(_, decoded)| decoded))
     }
 
     /// Whether any producer has an unread record.
     #[cfg(feature = "host")]
     pub(crate) fn has_record(&mut self) -> bool {
-        self.ready().is_some()
+        self.ready().is_ok_and(|ready| ready.is_some())
     }
 
-    /// Returns the index of the first producer with an unread record.
+    /// Returns the index of the first producer with an unread record, or
+    /// `ReadError` if any producer ring is corrupt.
     ///
     /// Deferred drain consumption is applied first.
-    fn ready(&mut self) -> Option<usize> {
-        self.views.iter_mut().position(|view| {
-            view.settle();
-            view.has_record()
-        })
+    fn ready(&mut self) -> Result<Option<usize>, ReadError> {
+        for (index, view) in self.views.iter_mut().enumerate() {
+            if view.try_has_record()? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -315,10 +333,10 @@ impl<T: Payload + ?Sized> Input<T, Notifier> {
     /// If several producers have records, the earliest-bound one is read first.
     /// Never resolves on a port with no producer.
     pub async fn next(&mut self) -> Result<T::Read<'_>, RecvError> {
-        let at = readiness::wait(self).await;
+        let index = readiness::wait(self).await.map_err(RecvError::Ring)?;
         // PANIC Safety: `ready` located a record on this view and nothing
         // consumed it since; the view is this port's alone.
-        let bytes = self.views[at]
+        let bytes = self.views[index]
             .drain()
             .next()
             .expect("a located record")
@@ -331,6 +349,7 @@ impl<T: Payload + ?Sized> Input<T, Notifier> {
 ///
 /// Records arrive as raw bytes, undecoded. Each port comes with the definition
 /// computed from the config, so the system can tell what it carries.
+#[derive(Debug)]
 pub struct DynInputs<W: InputWake = NoWake> {
     ports: Vec<(PortDef, Input<Bytes, W>)>,
 }
@@ -382,21 +401,8 @@ impl DynInputs<Notifier> {
     }
 }
 
-impl<W: InputWake> Ports<InputBinding<W>> for DynInputs<W> {
-    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
-        cx.dyn_input_defs(&[])
-    }
-
-    fn bind(inputs: Vec<InputBinding<W>>, _cx: &BindCx) -> Result<Self, MakeError> {
-        Ok(Self::new(inputs))
-    }
-
-    fn takes_config_ports() -> bool {
-        true
-    }
-}
-
 /// Outputs for a system whose ports are listed in config instead of code.
+#[derive(Debug)]
 pub struct DynOutputs<W: WakeSource = NoWake> {
     ports: Vec<(PortDef, Output<Bytes, W>)>,
 }
@@ -425,42 +431,15 @@ impl<W: WakeSource> DynOutputs<W> {
             .get_mut(index)
             .map(|(def, output)| (&*def, output))
     }
-}
 
-impl<W: WakeSource> Ports<OutputBinding<W>> for DynOutputs<W> {
-    fn defs(cx: &DefCx<'_>) -> Result<Vec<PortDef>, DefError> {
-        cx.dyn_output_defs(&[])
-    }
-
-    fn bind(outputs: Vec<OutputBinding<W>>, _cx: &BindCx) -> Result<Self, MakeError> {
-        Ok(Self::new(outputs, &Arc::default()))
-    }
-
-    fn takes_config_ports() -> bool {
-        true
-    }
-}
-
-/// The newest record, returned by [`Input::latest`].
-///
-/// It derefs to the decoded record.
-pub struct Latest<'a, T: Payload + ?Sized + 'a> {
-    decoded: T::Read<'a>,
-}
-
-impl<'a, T: Payload + ?Sized> Latest<'a, T> {
-    /// Returns the decoded record.
-    ///
-    /// A frame is borrowed from the ring. A message is decoded into an owned value.
-    pub fn into_inner(self) -> T::Read<'a> {
-        self.decoded
-    }
-}
-
-impl<T: Payload + ?Sized> Deref for Latest<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.decoded.borrow()
+    /// Detaches every output from the system's shared dropped-write counter,
+    /// for systems that report write drops through their own status port.
+    #[cfg(feature = "host")]
+    pub(crate) fn detach_dropped(&mut self) {
+        let unshared = Arc::<AtomicU32>::default();
+        for (_, output) in &mut self.ports {
+            output.dropped = unshared.clone();
+        }
     }
 }
 
@@ -761,20 +740,17 @@ mod tests {
             }))
             .expect("fits");
         }
-        let latest = input.latest().expect("valid").expect("record");
+        let latest: Counted = input.latest().expect("valid").expect("record");
         assert_eq!(DECODES.get(), 2);
         assert_eq!(latest.0.at, Timestamp(2));
-        assert!(core::ptr::eq(&*latest, &*latest));
-        let owned: Counted = latest.into_inner();
-        assert_eq!(owned.0.text, "sample");
-        assert_eq!(DECODES.get(), 2);
+        assert_eq!(latest.0.text, "sample");
     }
 
     #[test]
-    fn test_latest_into_inner_borrows_frame() {
+    fn test_latest_borrows_frame() {
         let (_ring, mut out, mut input) = pair::<Imu>(4);
         out.write(&Imu::new(1, 2.0)).expect("fits");
-        let frame: &Imu = input.latest().expect("valid").expect("record").into_inner();
+        let frame: &Imu = input.latest().expect("valid").expect("record");
         assert_eq!(frame.sample, 2.0);
         out.write(&Imu::new(2, 3.0)).expect("fits");
         assert_eq!(frame.sample, 2.0);
@@ -845,11 +821,7 @@ mod tests {
     fn test_write_with_round_trip() {
         let (_ring, mut out, mut input) = pair::<Procs>(4);
         write_procs(&mut out, 3).expect("fits");
-        let latest = input
-            .latest()
-            .expect("reads")
-            .expect("a record")
-            .into_inner();
+        let latest = input.latest().expect("reads").expect("a record");
         let cpu: Vec<_> = latest
             .map(|f| &f.cpu)
             .iter()
@@ -1174,7 +1146,7 @@ mod async_tests {
         ]);
         assert!(poll_once(inputs.any_ready()).await.is_none());
         a.write(&Imu::new(1, 1.0)).expect("ring has room");
-        // The record landed on a ring no port reads, so nothing is ready.
+        // The record was written to a ring that no port reads, so nothing is ready.
         assert!(poll_once(inputs.any_ready()).await.is_none());
         let mut out = Output::<Imu, _>::new(right.writer(wake).expect("free writer"));
         out.write(&Imu::new(2, 2.0)).expect("ring has room");

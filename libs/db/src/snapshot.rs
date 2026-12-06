@@ -13,15 +13,26 @@ pub struct HistoryGap {
     pub end: i64,
 }
 
+#[derive(Debug)]
 pub struct Snapshot {
     pub captured_at: Timestamp,
     pub capture_duration: Duration,
     pub gaps: Vec<HistoryGap>,
     files: Vec<SnapshotFile>,
 }
+
 pub struct SnapshotFile {
     pub path: String,
     data: Contents,
+}
+
+impl std::fmt::Debug for SnapshotFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotFile")
+            .field("path", &self.path)
+            .field("len", &self.len())
+            .finish()
+    }
 }
 enum Contents {
     Bytes(Vec<u8>),
@@ -114,10 +125,13 @@ impl DB {
                     .collect::<Vec<_>>(),
             )
         });
-        let mut files = vec![SnapshotFile::bytes(
-            "db/db_state".into(),
-            postcard::to_allocvec(&config)?,
-        )];
+        let mut files = vec![
+            SnapshotFile::bytes("db/db_state".into(), postcard::to_allocvec(&config)?),
+            SnapshotFile::bytes(
+                format!("db/{}", crate::INSTANCE_ID_FILE),
+                format!("{}\n", self.instance_id).into_bytes(),
+            ),
+        ];
         let mut gaps = Vec::new();
         for (id, component, metadata) in components {
             let prefix = format!("db/{}", id.0);
@@ -148,11 +162,11 @@ impl DB {
                     }),
             );
             for node in nodes {
-                let index_len = node.index.len() as usize;
-                if index_len == 0 {
+                let count = (node.index.len() as usize) / size_of::<Timestamp>();
+                if count == 0 {
                     continue;
                 }
-                let count = index_len / 8;
+                let index_len = count * size_of::<Timestamp>();
                 let data_len = count
                     .checked_mul(component.schema.size())
                     .ok_or(Error::MapOverflow)?;
@@ -174,6 +188,15 @@ impl DB {
                         format!("{path}/seal"),
                         postcard::to_allocvec(&span.seal)?,
                     ));
+                    match span.source {
+                        crate::manifest::SpanSource::Mirrored => {
+                            files.push(SnapshotFile::bytes(format!("{path}/mirrored"), Vec::new()));
+                        }
+                        crate::manifest::SpanSource::RemoteFetch => {
+                            files.push(SnapshotFile::bytes(format!("{path}/fetched"), Vec::new()));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -186,12 +209,15 @@ impl DB {
                 ));
             }
             for node in log.list.iter() {
-                let timestamp_len = node.timestamps.len() as usize;
-                if timestamp_len == 0 {
+                let count = (node.timestamps.len() as usize) / size_of::<Timestamp>();
+                if count == 0 {
                     continue;
                 }
-                let count = timestamp_len / 8;
-                let offsets = &node.bufs.bufs()[..count];
+                let timestamp_len = count * size_of::<Timestamp>();
+                let all_bufs = node.bufs.bufs();
+                let Some(offsets) = all_bufs.get(..count) else {
+                    return Err(Error::SeriesTruncated);
+                };
                 // Payloads append in offset order. Trailing inline messages
                 // consume no payload bytes, so find the last external buffer.
                 let data_len = offsets

@@ -60,16 +60,19 @@ fn check_records(snapshot: &Snapshot) {
                 .unwrap();
             assert_eq!(file.parts()[1].len() * 2, offsets.parts()[1].len());
             for (ts, descriptor) in file.parts()[1]
-                .chunks_exact(8)
-                .zip(offsets.parts()[1].chunks_exact(16))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(offsets.parts()[1].as_chunks::<16>().0.iter())
             {
                 let len = u32::from_le_bytes(descriptor[..4].try_into().unwrap()) as usize;
                 if len > 12 {
-                    let offset = u32::from_le_bytes(descriptor[12..16].try_into().unwrap()) as usize;
-                    assert_eq!(&payload.parts()[1][offset..offset + 8], ts);
+                    let offset =
+                        u32::from_le_bytes(descriptor[12..16].try_into().unwrap()) as usize;
+                    assert_eq!(&payload.parts()[1][offset..offset + 8], ts.as_slice());
                     assert!(offset + len <= payload.parts()[1].len());
                 } else {
-                    assert_eq!(&descriptor[4..12], ts);
+                    assert_eq!(&descriptor[4..12], ts.as_slice());
                 }
             }
         }

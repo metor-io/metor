@@ -2,12 +2,13 @@
 //!
 //! Houses the drag payload types and the per-widget chrome that renders
 //! move/resize zones when the dashboard is editable.
+use crate::theme::PanelThemeExt;
 use gpui::{
     AnyElement, App, Context, DragMoveEvent, Empty, Entity, IntoElement, Render, Window, div,
     point, prelude::*, px,
 };
 
-use crate::theme::theme;
+use metor_gpui::theme;
 
 use super::{DashboardPanel, DashboardWidget, WidgetId, WidgetRect, snap_px};
 
@@ -210,7 +211,7 @@ impl DashboardPanel {
             container = if zoom == 1.0 {
                 container.child(view)
             } else {
-                container.child(super::zoom::Zoomed::new(zoom, view))
+                container.child(metor_gpui::viewport::Zoomed::new(zoom, view))
             };
         }
 

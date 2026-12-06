@@ -7,13 +7,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 
 from metor_config import ArrayField, Calibrated, Field, Item, OutGroup, OutPort, Pack, PortGroup, Record, ResourceHandle, Sources, System
-from metor_config._fields import _given
 
 PACK = Pack(
     id="echo",
     lib="echo_pack",
     libs=str(Path(__file__).resolve().parent / "_libs"),
-    abi_version=15,
 )
 
 
@@ -54,7 +52,7 @@ class Sample(Record):
     _fields = {"value": "f64"}
 
     def __init__(self, *, value: Field[Literal["f64"]] | Calibrated | None = None) -> None:
-        super().__init__(**_given({"value": value}))
+        super().__init__(**{"value": value})
 
 
 class SamplePort(OutPort[Sample]):
@@ -73,7 +71,7 @@ class SystemStatus(Record):
     _fields = {"exec_time_ns": "u64", "exec_offset_ns": "u64"}
 
     def __init__(self, *, exec_time_ns: Field[Literal["u64"]] | None = None, exec_offset_ns: Field[Literal["u64"]] | None = None) -> None:
-        super().__init__(**_given({"exec_time_ns": exec_time_ns, "exec_offset_ns": exec_offset_ns}))
+        super().__init__(**{"exec_time_ns": exec_time_ns, "exec_offset_ns": exec_offset_ns})
 
 
 class SystemStatusPort(OutPort[SystemStatus]):
@@ -169,7 +167,6 @@ class Tap(System):
 
     _pack = PACK
     _ty = "tap"
-    _takes_inputs = True
     _ports = {"output": Ping, "log": LogEvent, "status": SystemStatus}
 
     def __init__(self, *, items: Sequence[Item] = ()) -> None:

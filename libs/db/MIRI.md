@@ -77,11 +77,11 @@ MIRIFLAGS="-Zmiri-many-seeds -Zmiri-preemption-rate=0.1" \
 
 Two things make these structures pass Miri; keep them when editing the ring:
 
-- **Interior mutability.** `DistruptorCore.ringbuf` is `Box<[UnsafeCell<u8>]>`,
+- **Interior mutability.** `DisruptorCore.ringbuf` is `Box<[UnsafeCell<u8>]>`,
   and `WriteGrant`/`ReadGrant` derive their slice pointers from
   `UnsafeCell::get()`. Writing through a `*mut` cast from a shared `&Vec` (the
   old `ringbuf.as_ptr() as *mut u8`) is UB under Stacked/Tree Borrows; `get()`
-  yields valid mutable provenance instead. `DistruptorCore` carries an explicit
+  yields valid mutable provenance instead. `DisruptorCore` carries an explicit
   `unsafe impl Sync` documenting the synchronization invariant.
 - **No data races.** All cursors are absolute, monotonic byte counts; the writer
   publishes bytes via a `committed` Release store and readers gate on an Acquire

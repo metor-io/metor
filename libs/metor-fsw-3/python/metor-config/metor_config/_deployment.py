@@ -17,6 +17,21 @@ R = TypeVar("R")
 
 _deployments: list["Deployment"] = []
 _emitted = False
+_failed = False
+_prev_excepthook = sys.excepthook
+
+
+def _excepthook(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_tb: Any,
+) -> None:
+    global _failed
+    _failed = True
+    _prev_excepthook(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _excepthook
 
 
 class Deployment:
@@ -133,7 +148,7 @@ def emit(path: str | None = None) -> None:
     otherwise to stdout. A target file that does not call this emits at exit.
     """
     global _emitted
-    text = json.dumps(to_config(), indent=2, sort_keys=False) + "\n"
+    text = json.dumps(to_config(), indent=2, sort_keys=False, allow_nan=False) + "\n"
     out = path or os.environ.get(OUT_ENV)
     if out:
         with open(out, "w", encoding="utf-8") as file:
@@ -144,9 +159,9 @@ def emit(path: str | None = None) -> None:
 
 
 def _emit_at_exit() -> None:
-    # A target file is a script that runs to the end, so emit when it exits.
-    # A file that raised has already printed its traceback.
-    if not _emitted and (_targets or _deployments):
+    # A target file runs as a script to completion, so emit on clean exit.
+    # Skipped if an unhandled exception aborted the script or emit() ran already.
+    if not _failed and not _emitted and (_targets or _deployments):
         emit()
 
 

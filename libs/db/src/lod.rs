@@ -1,22 +1,16 @@
-//! Derived min/max LoD components — the data behind wide plot views.
+//! Derived min/max level-of-detail (LoD) companion components.
 //!
-//! Every eligible source component gets a cascade of hidden companions
-//! (`{src}.__metor_internal__.lod_{ratio}`) holding per-bucket minima and
-//! maxima as ordinary time-series samples. They store, seal, manifest,
-//! tier, offload, and hydrate exactly like user components, so a year-wide
-//! plot is just a `GetTimeSeries` against a component ~`2/ratio` the size
-//! of the raw one — no bespoke summary store or protocol.
+//! For each eligible source component, the LoD engine maintains hidden
+//! companion components named `{src}.__metor_internal__.lod_{ratio}` storing
+//! per-bucket minima and maxima as ordinary time-series samples. Because LoD
+//! companions are standard components, they seal, manifest, tier, offload, and
+//! hydrate through the same mechanisms as user components.
 //!
-//! Buckets are epoch-aligned windows of a fixed duration derived once from
-//! the source's observed rate and persisted in the LoD component's
-//! metadata, so boundaries never move across restarts. The engine only
-//! folds sealed history: a bucket is emitted when the sealed frontier
-//! passes its end, which makes emission deterministic, idempotent, and
-//! strictly monotonic (the live raw tail renders on top of the last
-//! bucket). Only the system of record runs the engine — mirrors receive
-//! LoD components through manifest seeding + hydration like any other
-//! component, because their raw copy is lossy and locally-computed buckets
-//! would disagree with the origin's.
+//! Bucket boundaries are epoch-aligned using a fixed duration derived once from
+//! the source's sample rate and persisted in component metadata so boundaries
+//! remain stable across restarts. Only sealed history is folded, ensuring
+//! deterministic, monotonic emission. Mirrors receive LoD components via
+//! manifest seeding and hydration rather than computing them locally.
 
 use std::{
     cell::RefCell,
@@ -34,38 +28,35 @@ use tracing::{debug, info, warn};
 use crate::{
     Component, ComponentSchema, DB, Error,
     manifest::{ComponentManifest, RangeVec, SpanSource, SpanState},
-    time_series::{TimeSeries, TimeSeriesNodeSlice, TimerSeriesWriter},
+    time_series::{TimeSeries, TimeSeriesNodeSlice, TimeSeriesWriter},
 };
 
-/// Bucket-size cascade, as multiples of the source's mean sample period.
-/// Adjacent levels are far enough apart that the panel's level selection
-/// never flaps, and three levels span "1M raw samples on screen" to
-/// year-scale archives at multi-kHz rates.
+/// Bucket-size ratios relative to the source component's mean sample period.
 pub const LOD_RATIOS: [u64; 3] = [64, 4096, 262144];
 pub const LOD_INFIX: &str = ".__metor_internal__.lod_";
-/// Data-time age at which LoD head nodes roll. Coarse levels write so
-/// slowly that a 32 MB node would never fill, and mirrors only learn
-/// about sealed spans — this bounds how far mirror LoD lags the origin.
+/// Maximum data-time span of a LoD head node before it rolls and seals.
 pub const LOD_NODE_MAX_AGE: Duration = Duration::from_secs(3600);
 
-/// [`LOD_NODE_MAX_AGE`], unless the `METOR_MAX_NODE_AGE_SECS` dev knob
-/// asks every component to seal faster.
+/// Returns [`LOD_NODE_MAX_AGE`], or the `METOR_MAX_NODE_AGE_SECS` override if set.
 pub fn lod_node_max_age() -> Duration {
     crate::max_node_age_override().unwrap_or(LOD_NODE_MAX_AGE)
 }
 
-/// Metadata keys on LoD components. `lod_source_id` is what the panel and
-/// the engine resolve levels by — name-derived ids would dangle when the
-/// source is renamed. `lod_bucket_us` makes bucket boundaries restart-stable.
+/// Metadata key storing the source component's numeric [`ComponentId`].
+///
+/// Resolving levels by source id rather than name preserves LoD history when
+/// the source component is renamed.
 pub const LOD_SOURCE_ID_KEY: &str = "lod_source_id";
+/// Metadata key storing the LoD level's downsampling ratio.
 pub const LOD_RATIO_KEY: &str = "lod_ratio";
+/// Metadata key storing the epoch-aligned bucket duration in microseconds.
 pub const LOD_BUCKET_US_KEY: &str = "lod_bucket_us";
-/// Set to `"true"` on a hidden component to have the engine downsample it
-/// anyway. Hidden components are DB-internal and so skipped by default;
-/// this is how a producer of derived series (the panel's expression
-/// components) asks for the same wide-plot treatment as raw telemetry,
-/// without the db learning anything about who is asking. LoD levels
-/// themselves stay ineligible — they are hidden *and* LoD-named.
+/// Metadata key set to `"true"` on a hidden component to opt it into LoD
+/// downsampling.
+///
+/// Hidden components are skipped by default; derived user components can set
+/// this key to request LoD companions. LoD companion components themselves
+/// remain ineligible.
 pub const LOD_OPT_IN_KEY: &str = "lod";
 
 /// Levels whose buckets would span more than this are skipped: a slow
@@ -114,14 +105,16 @@ pub fn spawn(db: Arc<DB>) {
 
 /// The engine's tasks: the watcher and every downsampling task it
 /// started. Dropping it stops them all, so nothing writes to the DB after.
-pub struct Lod(Rc<RefCell<Vec<stellarator::JoinHandleDropGuard<()>>>>);
+pub struct Lod {
+    _tasks: Rc<RefCell<Vec<stellarator::JoinHandleDropGuard<()>>>>,
+}
 
 /// [`spawn`], running until the returned [`Lod`] is dropped.
 pub fn start(db: Arc<DB>) -> Lod {
     let tasks = Rc::new(RefCell::new(Vec::new()));
     let engine = stellarator::spawn(run(db, Rc::downgrade(&tasks)));
     tasks.borrow_mut().push(engine.drop_guard());
-    Lod(tasks)
+    Lod { _tasks: tasks }
 }
 
 async fn run(db: Arc<DB>, tasks: Weak<RefCell<Vec<stellarator::JoinHandleDropGuard<()>>>>) {
@@ -201,9 +194,12 @@ async fn downsample_source(db: Arc<DB>, src: Component) {
     info!(src = %meta.name, levels = levels.len(), "lod engine tracking component");
     loop {
         let mut pending = false;
+        let mut wait_for = IDLE_RECHECK;
         for level in levels.iter_mut() {
             match level.fill_behind(&src) {
-                Ok(more) => pending |= more,
+                Ok(BehindStatus::More) => pending = true,
+                Ok(BehindStatus::Settling(remaining)) => wait_for = wait_for.min(remaining),
+                Ok(BehindStatus::Done) => {}
                 Err(err) => warn!(?err, src = %meta.name, "lod behind-fill failed"),
             }
             match level.run_pass(&src) {
@@ -218,11 +214,17 @@ async fn downsample_source(db: Arc<DB>, src: Component) {
                 async {
                     let _ = seal_waiter.wait().await;
                 },
-                stellarator::sleep(IDLE_RECHECK),
+                stellarator::sleep(wait_for),
             )
             .await;
         }
     }
+}
+
+enum BehindStatus {
+    Done,
+    More,
+    Settling(Duration),
 }
 
 /// Mean sample period across all sealed history, in microseconds. `None`
@@ -235,33 +237,28 @@ fn estimate_period_us(series: &TimeSeries) -> Option<i64> {
     if count < 2 || last <= first {
         return None;
     }
-    Some((((last - first) as i128) / (count as i128 - 1)).max(1) as i64)
+    Some(((last as i128 - first as i128) / (count as i128 - 1)).max(1) as i64)
 }
 
-/// The lowest bucket frontier across `source_id`'s LoD levels: the
-/// timestamp up to which *every* level has folded raw history into buckets.
-/// Each level persists its frontier as its own latest sample, so this is
-/// derived from state with no sidecar bookkeeping. Tiering gates purges on
-/// it — a raw span newer than the frontier is still needed to compute its
-/// buckets, so it is not cold yet regardless of age.
-///
-/// `None` when the source has no LoD levels (not eligible, engine not
-/// running, or not yet set up); callers then keep their pre-LoD behavior.
-/// A level that has emitted nothing reports [`i64::MIN`], pinning the min
-/// so no raw history is purged until summarization has actually started.
-pub fn summarized_frontier(db: &DB, source_id: ComponentId) -> Option<i64> {
-    let source_key = source_id.0.to_string();
-    let mut frontier: Option<i64> = None;
+/// Populates `out` with the lowest summarized bucket frontier for every source
+/// component that has at least one LoD level, in a single pass over metadata.
+pub(crate) fn summarized_frontiers(db: &DB, out: &mut std::collections::HashMap<ComponentId, i64>) {
+    out.clear();
     db.with_state(|state| {
         for (id, meta) in state.component_metadata_iter() {
-            if meta.metadata.get(LOD_SOURCE_ID_KEY).map(String::as_str) != Some(source_key.as_str())
-            {
+            let Some(source_id) = meta
+                .metadata
+                .get(LOD_SOURCE_ID_KEY)
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(ComponentId)
+            else {
                 continue;
-            }
+            };
             let Some(bucket_us) = meta
                 .metadata
                 .get(LOD_BUCKET_US_KEY)
                 .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&b| b > 0)
             else {
                 continue;
             };
@@ -269,17 +266,33 @@ pub fn summarized_frontier(db: &DB, source_id: ComponentId) -> Option<i64> {
                 continue;
             };
             let level_frontier = match lod.time_series.latest() {
-                Some(latest) => latest.timestamp().0.div_euclid(bucket_us) * bucket_us + bucket_us,
+                Some(latest) => latest
+                    .timestamp()
+                    .0
+                    .div_euclid(bucket_us)
+                    .saturating_mul(bucket_us)
+                    .saturating_add(bucket_us),
                 None => i64::MIN,
             };
-            frontier = Some(frontier.map_or(level_frontier, |f| f.min(level_frontier)));
+            out.entry(source_id)
+                .and_modify(|f| *f = (*f).min(level_frontier))
+                .or_insert(level_frontier);
         }
     });
-    frontier
+}
+
+/// Returns the lowest summarized bucket frontier across `source_id`'s LoD levels.
+///
+/// Returns `None` when `source_id` has no LoD levels, and `Some(i64::MIN)` when
+/// at least one level has not yet emitted any buckets.
+pub fn summarized_frontier(db: &DB, source_id: ComponentId) -> Option<i64> {
+    let mut frontiers = std::collections::HashMap::new();
+    summarized_frontiers(db, &mut frontiers);
+    frontiers.get(&source_id).copied()
 }
 
 struct Level {
-    writer: TimerSeriesWriter,
+    writer: TimeSeriesWriter,
     /// The level's own series, for splicing folded history in behind what
     /// the writer has emitted.
     series: TimeSeries,
@@ -303,12 +316,10 @@ struct Level {
     /// reverse. `TimeSeriesNodeSlice` owns its `Arc<TimeSeriesNode>`, so it
     /// lives here across passes with no borrow of the transient slice.
     node_slices: Vec<TimeSeriesNodeSlice>,
-    /// Folded buckets buffered until the manifest generation re-check, as a
-    /// flat byte arena plus an index of `(midpoint ts, byte length)` — one
-    /// `Vec<u8>` per bucket would otherwise allocate up to
-    /// [`MAX_BUCKETS_PER_PASS`] times per pass.
+    /// Folded bucket bytes and midpoint timestamps buffered until the manifest
+    /// generation re-check. Every bucket has fixed width `mins.len() * 2 * 4` bytes.
     emit_buf: Vec<u8>,
-    emit_index: Vec<(Timestamp, u32)>,
+    emit_index: Vec<Timestamp>,
     /// The source manifest generation last seen behind the cursor, and
     /// since when; see [`BEHIND_SETTLE`].
     behind: Option<(u64, Instant)>,
@@ -334,7 +345,8 @@ fn setup_levels(db: &Arc<DB>, src: &Component, src_name: &str, period_us: i64) -
                         *id,
                         m.metadata
                             .get(LOD_BUCKET_US_KEY)
-                            .and_then(|v| v.parse::<i64>().ok()),
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .filter(|&b| b > 0),
                     )
                 })
         });
@@ -401,26 +413,20 @@ fn create_level(
     bucket_us: i64,
 ) -> Result<(), Error> {
     let schema = lod_schema(&src.schema);
-    let was_new = db.with_state(|s| s.get_component(component_id).is_none());
-    db.with_state_mut(|state| {
-        state.insert_engine_component(component_id, schema, &db.path)?;
-        let mut meta = ComponentMetadata {
-            component_id,
-            name,
-            metadata: Default::default(),
-        }
-        .with_hidden();
-        meta.metadata
-            .insert(LOD_SOURCE_ID_KEY.into(), src.component_id.0.to_string());
-        meta.metadata
-            .insert(LOD_RATIO_KEY.into(), ratio.to_string());
-        meta.metadata
-            .insert(LOD_BUCKET_US_KEY.into(), bucket_us.to_string());
-        state.set_component_metadata(meta, &db.path)
-    })?;
+    let mut meta = ComponentMetadata {
+        component_id,
+        name,
+        metadata: Default::default(),
+    }
+    .with_hidden();
+    meta.metadata
+        .insert(LOD_SOURCE_ID_KEY.into(), src.component_id.0.to_string());
+    meta.metadata
+        .insert(LOD_RATIO_KEY.into(), ratio.to_string());
+    meta.metadata
+        .insert(LOD_BUCKET_US_KEY.into(), bucket_us.to_string());
+    let was_new = db.insert_engine_component_with_metadata(component_id, schema, meta)?;
     if was_new {
-        // Wake watchers (`wait_for_component`, browser refresh) the same
-        // way the dynamic persist op does for direct inserts.
         db.vtable_gen.fetch_add(1, atomic::Ordering::SeqCst);
     }
     Ok(())
@@ -431,7 +437,7 @@ impl Level {
     /// count (`mins`/`maxs` hold one f64 per element). The remaining buffers
     /// start empty and warm their capacity on the first pass.
     fn new(
-        writer: TimerSeriesWriter,
+        writer: TimeSeriesWriter,
         series: TimeSeries,
         bucket_us: i64,
         cursor: i64,
@@ -485,12 +491,13 @@ impl Level {
         if src.time_series.manifest().generation != gen_before {
             return Ok(true);
         }
-        let mut offset = 0usize;
-        for (ts, len) in self.emit_index.iter() {
-            let len = *len as usize;
-            self.writer
-                .push_buf(*ts, &self.emit_buf[offset..offset + len])?;
-            offset += len;
+        let bucket_bytes = self.mins.len() * 2 * size_of::<f32>();
+        for (ts, bytes) in self
+            .emit_index
+            .iter()
+            .zip(self.emit_buf.chunks_exact(bucket_bytes))
+        {
+            self.writer.push_buf(*ts, bytes)?;
         }
         self.cursor = pass_end;
         Ok(pass_end < emit_end)
@@ -603,30 +610,31 @@ impl Level {
     /// its midpoint, where its sample lands, is uncovered. Buckets over
     /// raw stretches that hold nothing yet wait for the source to settle
     /// (see [`BEHIND_SETTLE`]); the rest fold at once.
-    fn fill_behind(&mut self, src: &Component) -> Result<bool, Error> {
+    fn fill_behind(&mut self, src: &Component) -> Result<BehindStatus, Error> {
         let d = self.bucket_us;
         let manifest = src.time_series.manifest();
         let Some(first) = manifest.spans.first() else {
-            return Ok(false);
+            return Ok(BehindStatus::Done);
         };
         let floor = first.cover_start.0.div_euclid(d) * d;
-        if self.series.list.head().is_none() {
+        if self.series.list().head().is_none() {
             // Nothing to splice behind, and an install could not outrank a
             // writer's empty head anyway; the forward pass starts from the
             // oldest span instead.
             self.cursor = self.cursor.min(floor);
-            return Ok(false);
+            return Ok(BehindStatus::Done);
         }
         if floor >= self.cursor {
-            return Ok(false);
+            return Ok(BehindStatus::Done);
         }
-        let settled = match self.behind {
+        let (settled, settle_wait) = match self.behind {
             Some((generation, since)) if generation == manifest.generation => {
-                since.elapsed() >= BEHIND_SETTLE
+                let elapsed = since.elapsed();
+                (elapsed >= BEHIND_SETTLE, BEHIND_SETTLE.saturating_sub(elapsed))
             }
             _ => {
                 self.behind = Some((manifest.generation, Instant::now()));
-                false
+                (false, BEHIND_SETTLE)
             }
         };
 
@@ -641,6 +649,7 @@ impl Level {
                 .any(|gap| bucket < gap.end.0 && gap.start.0 < bucket + d)
         };
 
+        let mut deferred = false;
         let mut budget = MAX_BUCKETS_PER_PASS;
         for gap in &missing {
             // The buckets whose midpoints fall inside the gap.
@@ -653,8 +662,11 @@ impl Level {
                 if settled || !touches_empty(bucket) {
                     run_start.get_or_insert(bucket);
                     budget -= 1;
-                } else if let Some(start) = run_start.take() {
-                    self.fold_behind(src, &manifest, start, bucket)?;
+                } else {
+                    deferred = true;
+                    if let Some(start) = run_start.take() {
+                        self.fold_behind(src, &manifest, start, bucket)?;
+                    }
                 }
                 bucket += d;
             }
@@ -662,10 +674,14 @@ impl Level {
                 self.fold_behind(src, &manifest, start, bucket)?;
             }
             if budget == 0 {
-                return Ok(true);
+                return Ok(BehindStatus::More);
             }
         }
-        Ok(false)
+        if deferred {
+            Ok(BehindStatus::Settling(settle_wait.max(PASS_PAUSE)))
+        } else {
+            Ok(BehindStatus::Done)
+        }
     }
 
     /// Fold `[from, to)` and install what came out as one node.
@@ -680,26 +696,21 @@ impl Level {
         if src.time_series.manifest().generation != manifest.generation {
             return Ok(());
         }
-        let mut offset = 0usize;
-        let samples = self.emit_index.iter().map(|(ts, len)| {
-            let len = *len as usize;
-            let bytes = &self.emit_buf[offset..offset + len];
-            offset += len;
-            (*ts, bytes)
-        });
-        let size = self.emit_index.first().map_or(0, |(_, len)| *len as usize);
+        let bucket_bytes = self.mins.len() * 2 * size_of::<f32>();
+        let samples = self
+            .emit_index
+            .iter()
+            .copied()
+            .zip(self.emit_buf.chunks_exact(bucket_bytes));
         self.series
-            .install_samples(size, samples, SpanSource::LocalIngest)?;
+            .install_samples(bucket_bytes, samples, SpanSource::LocalIngest)?;
         Ok(())
     }
 
-    /// Fold one bucket into the emit arena as a sample at the bucket's
-    /// midpoint: the min/max f32 bytes are appended to `emit_buf` and the
-    /// midpoint timestamp plus byte length recorded in `emit_index`, so no
-    /// per-bucket `Vec` is allocated. Elements with no finite sample store
-    /// `(NaN, NaN)` so renderers keep treating holes as holes; buckets over
-    /// non-resident raw history are dropped entirely (nothing local to
-    /// summarize).
+    /// Appends one folded bucket to `emit_buf` and records its midpoint in `emit_index`.
+    ///
+    /// Elements with no finite sample store `(NaN, NaN)`. Buckets overlapping
+    /// non-resident raw history are skipped.
     fn fold_bucket(
         bucket_us: i64,
         bucket_start: i64,
@@ -707,7 +718,7 @@ impl Level {
         maxs: &[f64],
         holes: &[(i64, i64)],
         emit_buf: &mut Vec<u8>,
-        emit_index: &mut Vec<(Timestamp, u32)>,
+        emit_index: &mut Vec<Timestamp>,
     ) {
         let bucket_end = bucket_start + bucket_us;
         if holes
@@ -720,7 +731,6 @@ impl Level {
             );
             return;
         }
-        let start = emit_buf.len();
         for v in mins {
             let v = if v.is_finite() { *v as f32 } else { f32::NAN };
             emit_buf.extend_from_slice(&v.to_le_bytes());
@@ -729,8 +739,7 @@ impl Level {
             let v = if v.is_finite() { *v as f32 } else { f32::NAN };
             emit_buf.extend_from_slice(&v.to_le_bytes());
         }
-        let len = (emit_buf.len() - start) as u32;
-        emit_index.push((Timestamp(bucket_start + bucket_us / 2), len));
+        emit_index.push(Timestamp(bucket_start + bucket_us / 2));
     }
 }
 
@@ -770,40 +779,28 @@ mod tests {
         let component_id = ComponentId::new("src");
         let schema = f64_schema(&[1]);
         let component_path = dir.join(component_id.to_string());
-        let node =
+        let (_node, mut writer) =
             TimeSeriesNode::create(component_path.join(start.to_string()), Timestamp(start), 8)
                 .unwrap();
         for (i, v) in values.iter().enumerate() {
-            node.data.write(&v.to_le_bytes()).unwrap();
-            node.index
-                .write(&Timestamp(start + i as i64 * 10).to_le_bytes())
+            writer
+                .push(Timestamp(start + i as i64 * 10), &v.to_le_bytes())
                 .unwrap();
         }
         let head_start = start + values.len() as i64 * 10;
-        let head = TimeSeriesNode::create(
+        let (_head, mut head_writer) = TimeSeriesNode::create(
             component_path.join(head_start.to_string()),
             Timestamp(head_start),
             8,
         )
         .unwrap();
-        head.data.write(&0f64.to_le_bytes()).unwrap();
-        head.index
-            .write(&Timestamp(head_start).to_le_bytes())
+        head_writer
+            .push(Timestamp(head_start), &0f64.to_le_bytes())
             .unwrap();
 
         let time_series = TimeSeries::open(&component_path).unwrap();
         time_series.seal_rolled_nodes().unwrap();
-        Component {
-            component_id,
-            time_series,
-            wal: crate::disruptor::Disruptor::new(1024),
-            schema,
-            last_timestamp: Arc::new(stellarator::util::AtomicCell::new(Timestamp(i64::MIN))),
-            persistence: Default::default(),
-            wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: None,
-        }
+        Component::from_time_series(component_id, schema, time_series)
     }
 
     fn level_for(dir: &Path, src: &Component, bucket_us: i64) -> (Component, Level) {
@@ -847,8 +844,10 @@ mod tests {
             let data = node_slice.data();
             for (i, ts) in node_slice.timestamps().iter().enumerate() {
                 let values = data[i * element_size..(i + 1) * element_size]
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect();
                 out.push((ts.0, values));
             }
@@ -867,7 +866,10 @@ mod tests {
             .unwrap();
         let lod = start(db.clone());
         stellarator::sleep(Duration::from_millis(20)).await;
-        assert!(Arc::strong_count(&db) > 2, "the watcher and a source task run");
+        assert!(
+            Arc::strong_count(&db) > 2,
+            "the watcher and a source task run"
+        );
         drop(lod);
         stellarator::sleep(Duration::from_millis(20)).await;
         assert_eq!(Arc::strong_count(&db), 1);
@@ -940,8 +942,19 @@ mod tests {
             level.emit_index.capacity(),
         );
 
-        // Re-scan the identical window: clear()+extend() back to the same
-        // lengths must not reallocate any buffer.
+        // Re-scan the identical window into a fresh destination series:
+        // clear()+extend() back to the same lengths must not reallocate any buffer.
+        let dir2 = tempfile::tempdir().unwrap();
+        let lod2 = Component::create(
+            dir2.path(),
+            ComponentId::new("src.lod"),
+            lod_schema(&src.schema),
+            true,
+            crate::background::test_background(),
+        )
+        .unwrap();
+        level.writer = lod2.time_series.writer().unwrap();
+        level.series = lod2.time_series.clone();
         level.cursor = start_cursor;
         assert!(!level.run_pass(&src).unwrap());
         assert_eq!(
@@ -980,35 +993,22 @@ mod tests {
         let component_id = ComponentId::new("vec_src");
         let schema = f64_schema(&[2]);
         let component_path = dir.path().join(component_id.to_string());
-        let node = TimeSeriesNode::create(component_path.join("100"), Timestamp(100), 16).unwrap();
+        let (_node, mut writer) =
+            TimeSeriesNode::create(component_path.join("100"), Timestamp(100), 16).unwrap();
         // 30 samples reach t=390, so the sealed frontier completes both
         // [100, 200) and [200, 300).
         for i in 0..30i64 {
-            for v in [i as f64, -(i as f64)] {
-                node.data.write(&v.to_le_bytes()).unwrap();
-            }
-            node.index
-                .write(&Timestamp(100 + i * 10).to_le_bytes())
-                .unwrap();
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&(i as f64).to_le_bytes());
+            buf[8..].copy_from_slice(&(-(i as f64)).to_le_bytes());
+            writer.push(Timestamp(100 + i * 10), &buf).unwrap();
         }
-        let head = TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 16).unwrap();
-        for v in [0f64, 0f64] {
-            head.data.write(&v.to_le_bytes()).unwrap();
-        }
-        head.index.write(&Timestamp(400).to_le_bytes()).unwrap();
+        let (_head, mut head_writer) =
+            TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 16).unwrap();
+        head_writer.push(Timestamp(400), &[0u8; 16]).unwrap();
         let time_series = TimeSeries::open(&component_path).unwrap();
         time_series.seal_rolled_nodes().unwrap();
-        let src = Component {
-            component_id,
-            time_series,
-            wal: crate::disruptor::Disruptor::new(1024),
-            schema,
-            last_timestamp: Arc::new(stellarator::util::AtomicCell::new(Timestamp(i64::MIN))),
-            persistence: Default::default(),
-            wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: None,
-        };
+        let src = Component::from_time_series(component_id, schema, time_series);
 
         let (lod, mut level) = level_for(dir.path(), &src, 100);
         assert!(!level.run_pass(&src).unwrap());
@@ -1035,33 +1035,24 @@ mod tests {
         for (start, count, spike, spike_at) in
             [(100i64, 10usize, -5.0f64, 5usize), (200, 20, 9.0, 5)]
         {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(component_path.join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
             for i in 0..count {
                 let v = if i == spike_at { spike } else { 1.0 };
-                node.data.write(&v.to_le_bytes()).unwrap();
-                node.index
-                    .write(&Timestamp(start + i as i64 * 10).to_le_bytes())
+                writer
+                    .push(Timestamp(start + i as i64 * 10), &v.to_le_bytes())
                     .unwrap();
             }
         }
-        let head = TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 8).unwrap();
-        head.data.write(&0f64.to_le_bytes()).unwrap();
-        head.index.write(&Timestamp(400).to_le_bytes()).unwrap();
+        let (_head, mut head_writer) =
+            TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 8).unwrap();
+        head_writer
+            .push(Timestamp(400), &0f64.to_le_bytes())
+            .unwrap();
         let time_series = TimeSeries::open(&component_path).unwrap();
         time_series.seal_rolled_nodes().unwrap();
-        let src = Component {
-            component_id,
-            time_series,
-            wal: crate::disruptor::Disruptor::new(1024),
-            schema,
-            last_timestamp: Arc::new(stellarator::util::AtomicCell::new(Timestamp(i64::MIN))),
-            persistence: Default::default(),
-            wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: None,
-        };
+        let src = Component::from_time_series(component_id, schema, time_series);
 
         let (lod, mut level) = level_for(dir.path(), &src, 300);
         assert!(!level.run_pass(&src).unwrap());
@@ -1082,36 +1073,31 @@ mod tests {
         let component_path = dir.path().join(component_id.to_string());
         // Two sealed nodes plus a head; the older node is then purged.
         for (start, count) in [(100i64, 10usize), (200, 20)] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(component_path.join(start.to_string()), Timestamp(start), 8)
                     .unwrap();
             for i in 0..count {
-                node.data.write(&4.0f64.to_le_bytes()).unwrap();
-                node.index
-                    .write(&Timestamp(start + i as i64 * 10).to_le_bytes())
+                writer
+                    .push(Timestamp(start + i as i64 * 10), &4.0f64.to_le_bytes())
                     .unwrap();
             }
         }
-        let head = TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 8).unwrap();
-        head.data.write(&0f64.to_le_bytes()).unwrap();
-        head.index.write(&Timestamp(400).to_le_bytes()).unwrap();
+        let (_head, mut head_writer) =
+            TimeSeriesNode::create(component_path.join("400"), Timestamp(400), 8).unwrap();
+        head_writer
+            .push(Timestamp(400), &0f64.to_le_bytes())
+            .unwrap();
         TimeSeries::open(&component_path)
             .unwrap()
             .seal_rolled_nodes()
             .unwrap();
         std::fs::remove_dir_all(component_path.join("100")).unwrap();
 
-        let src = Component {
+        let src = Component::from_time_series(
             component_id,
-            time_series: TimeSeries::open(&component_path).unwrap(),
-            wal: crate::disruptor::Disruptor::new(1024),
             schema,
-            last_timestamp: Arc::new(stellarator::util::AtomicCell::new(Timestamp(i64::MIN))),
-            persistence: Default::default(),
-            wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: None,
-        };
+            TimeSeries::open(&component_path).unwrap(),
+        );
         assert_eq!(
             src.time_series
                 .manifest()
@@ -1171,8 +1157,11 @@ mod tests {
             .unwrap();
 
         // Complete buckets fold at once; [400, 500) touches the empty
-        // stretch up to 1000 and waits.
-        assert!(!level.fill_behind(&src).unwrap());
+        // stretch up to 1000 and waits to settle.
+        assert!(matches!(
+            level.fill_behind(&src).unwrap(),
+            BehindStatus::Settling(_)
+        ));
         let samples = lod_samples(&lod);
         assert_eq!(
             samples.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
@@ -1183,7 +1172,10 @@ mod tests {
         // Once the source has held still, the straddler folds too.
         let (generation, _) = level.behind.expect("the source was seen");
         level.behind = Some((generation, Instant::now() - BEHIND_SETTLE));
-        assert!(!level.fill_behind(&src).unwrap());
+        assert!(matches!(
+            level.fill_behind(&src).unwrap(),
+            BehindStatus::Done
+        ));
         let samples = lod_samples(&lod);
         assert_eq!(
             samples.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
@@ -1192,7 +1184,10 @@ mod tests {
         assert_eq!(samples[3].1, vec![2.0, 8.0]);
 
         // Nothing is left behind, and nothing folds twice.
-        assert!(!level.fill_behind(&src).unwrap());
+        assert!(matches!(
+            level.fill_behind(&src).unwrap(),
+            BehindStatus::Done
+        ));
         assert!(!level.run_pass(&src).unwrap());
         assert_eq!(lod_samples(&lod), samples);
     }

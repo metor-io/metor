@@ -61,6 +61,7 @@ impl Class {
 }
 
 /// The table an [`OpId`] indexes.
+#[derive(Debug)]
 pub enum DispatchTable {}
 
 /// An op's index in the dispatch's op table, and its system's generation.
@@ -130,13 +131,6 @@ pub enum Out {
     },
 }
 
-impl Out {
-    /// A length of `n` bytes, which an op's buffer bounds below `u32::MAX`.
-    pub(crate) fn len(n: usize) -> Self {
-        Self::Len(n as u32)
-    }
-}
-
 #[derive(Debug)]
 pub struct OsDone {
     pub id: OpId,
@@ -171,8 +165,10 @@ const TEARDOWN_ROUNDS: usize = 10;
 
 /// The dispatch, the backend its ops run on, and each member's queue pair.
 pub(crate) struct Host {
-    pub(crate) dispatch: Dispatch,
+    /// Declared before `dispatch` so `UringOs` drops before `dispatch` frees
+    /// recipe paths and closes derived fds.
     pub(crate) os: Box<dyn Os>,
+    pub(crate) dispatch: Dispatch,
     /// Each member's SQ and CQ, by member index, once an io step binds them.
     pub(crate) queues: Box<[MemberQueue]>,
 }
@@ -224,8 +220,8 @@ impl Host {
         dispatch.quiesce_all();
         let mut done = Vec::new();
         for _ in 0..TEARDOWN_ROUNDS {
-            let routes: Vec<Route> = dispatch.drain_routes().collect();
-            for route in routes {
+            let mut routes = dispatch.take_routes();
+            for route in routes.drain(..) {
                 match route {
                     Route::Cancel(id) => os.cancel(id),
                     Route::Close(fd) => os.close(fd),
@@ -235,6 +231,7 @@ impl Host {
                     }),
                 }
             }
+            dispatch.put_routes(routes);
             os.submit();
             os.reap(&mut done);
             for d in done.drain(..) {

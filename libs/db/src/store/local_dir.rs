@@ -8,7 +8,7 @@ use metor_proto::types::ComponentId;
 
 use crate::{
     Error,
-    seal::{SEAL_FILE, SealRecord, SealRecordExt as _},
+    seal::{SEAL_FILE, SealRecord, SealRecordExt as _, sync_dir},
 };
 
 use super::{BoxFuture, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, StoreError};
@@ -17,6 +17,7 @@ use super::{BoxFuture, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, St
 /// `root/<component_id>/<start_ts>/{seal,index,data}`, payloads stored
 /// raw. Doubles as the cheapest real archive (e.g. a mounted NAS path)
 /// and as the fixture backend for the conformance suite.
+#[derive(Clone, Debug)]
 pub struct LocalDirStore {
     root: PathBuf,
 }
@@ -56,10 +57,12 @@ impl NodeStore for LocalDirStore {
             let final_dir = self.node_dir(key.component_id, key.start_ts.0);
             let parent = final_dir.parent().expect("node dir always has a parent");
             fs::create_dir_all(parent)?;
-            let tmp = final_dir.with_extension("tmp");
-            if tmp.exists() {
-                fs::remove_dir_all(&tmp)?;
-            }
+            let tmp = parent.join(format!(
+                "{}.{}.{:08x}.tmp",
+                key.start_ts.0,
+                std::process::id(),
+                fastrand::u32(..)
+            ));
             fs::create_dir_all(&tmp)?;
             let write_file = |name: &str, bytes: &[u8]| -> Result<(), StoreError> {
                 let mut file = File::create(tmp.join(name))?;
@@ -67,17 +70,46 @@ impl NodeStore for LocalDirStore {
                 file.sync_all()?;
                 Ok(())
             };
-            write_file("index", node.index)?;
-            write_file("data", node.data)?;
-            write_file(
-                SEAL_FILE,
-                &postcard::to_allocvec(&node.seal).map_err(|e| StoreError::Other(e.to_string()))?,
-            )?;
-            if final_dir.exists() {
-                fs::remove_dir_all(&final_dir)?;
+            let staged = (|| -> Result<(), StoreError> {
+                write_file("index", node.index)?;
+                write_file("data", node.data)?;
+                write_file(
+                    SEAL_FILE,
+                    &postcard::to_allocvec(&node.seal)
+                        .map_err(|e| StoreError::Other(e.to_string()))?,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = staged {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(err);
             }
-            fs::rename(&tmp, &final_dir)?;
-            File::open(parent)?.sync_all()?;
+            // Promote atomically when `final_dir` does not exist; if an older
+            // (different-checksum) directory sits there, swap it aside first so
+            // a crash never leaves the slot empty before `tmp` is ready.
+            let old = if final_dir.exists() {
+                let backup = parent.join(format!(
+                    "{}.{}.{:08x}.old",
+                    key.start_ts.0,
+                    std::process::id(),
+                    fastrand::u32(..)
+                ));
+                fs::rename(&final_dir, &backup)?;
+                Some(backup)
+            } else {
+                None
+            };
+            if let Err(err) = fs::rename(&tmp, &final_dir) {
+                if let Some(backup) = old {
+                    let _ = fs::rename(&backup, &final_dir);
+                }
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(err.into());
+            }
+            if let Some(backup) = old {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            sync_dir(parent)?;
             Ok(())
         })
     }
@@ -85,7 +117,7 @@ impl NodeStore for LocalDirStore {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
             let seal = self.read_seal(&key)?.ok_or(StoreError::NotFound)?;

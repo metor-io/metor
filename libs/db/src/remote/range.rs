@@ -14,8 +14,9 @@
 //! with the one nearest the requested end.
 
 use std::{
+    collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -34,7 +35,7 @@ use crate::{
 
 use super::{
     HydratePriority, Hydrator,
-    hydrate::{Request, hydrate_span},
+    hydrate::Request,
 };
 
 /// Most bytes one range fetch asks for: a limit sized to a fragment. A
@@ -86,14 +87,14 @@ pub enum FetchError {
 /// Where a request's outcome lands, for whoever awaits it: the range the
 /// local series answers for after the fetch.
 pub(super) struct Completion {
-    outcome: Mutex<Option<Result<Range<Timestamp>, FetchError>>>,
+    outcome: OnceLock<Result<Range<Timestamp>, FetchError>>,
     done: WaitQueue,
 }
 
 impl Default for Completion {
     fn default() -> Self {
         Self {
-            outcome: Mutex::new(None),
+            outcome: OnceLock::new(),
             done: WaitQueue::new(),
         }
     }
@@ -101,28 +102,20 @@ impl Default for Completion {
 
 impl Completion {
     pub(super) fn finish(&self, outcome: Result<Range<Timestamp>, FetchError>) {
-        let mut slot = self.outcome.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(outcome);
-        }
-        drop(slot);
+        let _ = self.outcome.set(outcome);
         self.done.wake_all();
     }
 
     #[cfg(test)]
     pub(super) fn outcome(&self) -> Option<Result<Range<Timestamp>, FetchError>> {
-        self.outcome.lock().unwrap().clone()
+        self.outcome.get().cloned()
     }
 
     async fn wait(&self) -> Result<Range<Timestamp>, FetchError> {
-        let _ = self
-            .done
-            .wait_for(|| self.outcome.lock().unwrap().is_some())
-            .await;
+        let _ = self.done.wait_for(|| self.outcome.get().is_some()).await;
         self.outcome
-            .lock()
-            .unwrap()
-            .clone()
+            .get()
+            .cloned()
             .unwrap_or(Err(FetchError::Expired))
     }
 }
@@ -212,6 +205,7 @@ impl Hydrator {
     pub(super) async fn serve_ranges(&self, db: &Arc<DB>, store: &Arc<dyn NodeStore>) {
         let mut failures = 0u32;
         let mut retry_at: Option<Instant> = None;
+        let mut reseeded: HashMap<ComponentId, Instant> = HashMap::new();
         loop {
             if let Some(at) = retry_at.take() {
                 let now = Instant::now();
@@ -273,7 +267,11 @@ impl Hydrator {
                         };
                         match land(db, &sent, &reply) {
                             Err(FetchError::NotHeld) if !reply.covered.is_empty() => {
-                                self.reseed_and_land(db, store, sent, reply)
+                                if allow_reseed(&mut reseeded, sent.component.component_id) {
+                                    reseed_and_land(db, store, sent, reply);
+                                } else {
+                                    sent.request.finish(Err(FetchError::NotHeld));
+                                }
                             }
                             outcome => sent.request.finish(outcome),
                         }
@@ -299,72 +297,6 @@ impl Hydrator {
                             .finish(Err(FetchError::Failed(err.to_string())));
                     }
                 }
-            }
-        }
-    }
-
-    /// For a reply no span here covered (the peer sealed it, or its head
-    /// grew over it, after the manifest was last listed): re-list the
-    /// component's remote spans and land the reply again, then finish the
-    /// request. Runs as its own task, because the listing goes over the
-    /// store's bulk connection, which a node download can hold for seconds,
-    /// and the range worker must not wait on that.
-    fn reseed_and_land(
-        &self,
-        db: &Arc<DB>,
-        store: &Arc<dyn NodeStore>,
-        sent: Sent,
-        reply: SeriesReply,
-    ) {
-        let (this, db, store) = (self.clone(), db.clone(), store.clone());
-        stellarator::spawn(async move {
-            let outcome = match this.reseed(&db, store.as_ref(), &sent.component).await {
-                true => land(&db, &sent, &reply),
-                false => Err(FetchError::NotHeld),
-            };
-            sent.request.finish(outcome);
-        });
-    }
-
-    /// Re-list `component`'s remote spans from `store`, unless that was
-    /// done within [`RESEED_AFTER`], so a read whose answer stays unspanned
-    /// (a peer too old to report its head) costs a listing at most that
-    /// often. Returns whether the listing recorded any seal not known
-    /// before, or a head.
-    async fn reseed(&self, db: &DB, store: &dyn NodeStore, component: &Component) -> bool {
-        let component_id = component.component_id;
-        {
-            let now = Instant::now();
-            let mut reseeded = self.inner.reseeded.lock().unwrap();
-            if reseeded
-                .get(&component_id)
-                .is_some_and(|at| now.saturating_duration_since(*at) < RESEED_AFTER)
-            {
-                return false;
-            }
-            reseeded.insert(component_id, now);
-            if reseeded.len() > RESEED_MEMO_CAP {
-                reseeded.retain(|_, at| now.saturating_duration_since(*at) < RESEED_AFTER);
-            }
-        }
-        let name = component_name(db, component_id);
-        let listing = match store.listing(component_id, &name).await {
-            Ok(listing) => listing,
-            Err(err) => {
-                warn!(?err, ?component_id, "failed to re-list remote spans");
-                return false;
-            }
-        };
-        let head = listing.head.is_some();
-        match component
-            .time_series
-            .sync_remote(listing.nodes, listing.head)
-        {
-            // The head may have grown over the answer, too.
-            Ok(added) => added > 0 || head,
-            Err(err) => {
-                warn!(?err, ?component_id, "failed to merge re-listed spans");
-                false
             }
         }
     }
@@ -403,34 +335,79 @@ impl Hydrator {
             let Some(gap) = gap.cloned() else {
                 return Err(FetchError::Expired);
             };
-            let key = (query.component_id, gap.seal_start);
-            if self.backed_off(key) {
-                return Err(FetchError::Failed("the span is backing off".into()));
-            }
-            match hydrate_span(
-                series,
-                store,
-                query.component_id,
-                &name,
-                &component.schema,
-                gap.start_ts,
-            )
-            .await
+            match self
+                .hydrate_with_backoff(db, store, component, &name, &gap)
+                .await
             {
-                Ok(installed) => {
-                    self.clear_backoff(key);
-                    if installed {
-                        db.earliest_timestamp.update_min(gap.start_ts);
-                    }
-                }
-                Err(err) => {
-                    self.record_failure(key);
-                    return Err(FetchError::Failed(err.to_string()));
-                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(FetchError::Failed("the span is backing off".into())),
+                Err(err) => return Err(FetchError::Failed(err.to_string())),
             }
         }
         answered_here(series, query)
             .ok_or_else(|| FetchError::Failed("no span held the answer".into()))
+    }
+}
+
+/// Returns whether `component_id` may be re-listed now, recording the attempt
+/// so a read whose answer stays unspanned costs at most one listing per
+/// [`RESEED_AFTER`].
+fn allow_reseed(reseeded: &mut HashMap<ComponentId, Instant>, component_id: ComponentId) -> bool {
+    let now = Instant::now();
+    if reseeded
+        .get(&component_id)
+        .is_some_and(|at| now.saturating_duration_since(*at) < RESEED_AFTER)
+    {
+        return false;
+    }
+    reseeded.insert(component_id, now);
+    if reseeded.len() > RESEED_MEMO_CAP {
+        reseeded.retain(|_, at| now.saturating_duration_since(*at) < RESEED_AFTER);
+    }
+    true
+}
+
+/// For a reply no span here covered (the peer sealed it, or its head
+/// grew over it, after the manifest was last listed): re-list the
+/// component's remote spans and land the reply again, then finish the
+/// request. Runs as its own task, because the listing goes over the
+/// store's bulk connection, which a node download can hold for seconds,
+/// and the range worker must not wait on that.
+fn reseed_and_land(db: &Arc<DB>, store: &Arc<dyn NodeStore>, sent: Sent, reply: SeriesReply) {
+    let (db, store) = (db.clone(), store.clone());
+    stellarator::spawn(async move {
+        let outcome = if reseed(&db, store.as_ref(), &sent.component).await {
+            land(&db, &sent, &reply)
+        } else {
+            Err(FetchError::NotHeld)
+        };
+        sent.request.finish(outcome);
+    });
+}
+
+/// Re-list `component`'s remote spans from `store`. Returns whether the listing
+/// recorded any seal not known before, or a head.
+async fn reseed(db: &DB, store: &dyn NodeStore, component: &Component) -> bool {
+    let component_id = component.component_id;
+    let name = component_name(db, component_id);
+    let listing = match store.listing(component_id, &name).await {
+        Ok(listing) => listing,
+        Err(err) => {
+            warn!(?err, ?component_id, "failed to re-list remote spans");
+            return false;
+        }
+    };
+    let head = listing.head.is_some();
+    match component
+        .time_series
+        .sync_remote(listing.nodes, listing.head)
+    {
+        // The head may have grown over the answer, too.
+        Ok(added) => added > 0 || head,
+        Err(err) => {
+            warn!(?err, ?component_id, "failed to merge re-listed spans");
+            false
+        }
     }
 }
 
@@ -491,19 +468,11 @@ fn wire_request(query: &GetTimeSeries, size: usize, held: &Range<Timestamp>) -> 
     }
 }
 
-/// Install one reply. Peer bytes are checked, never trusted: a malformed
-/// reply fails the request, and the reply vouches for no more than the
-/// range it was asked for.
+/// Validates and installs a range-fetch reply into the local series.
 ///
-/// Returns the range the local series answers for now:
-/// - once the query is answered here, the query's range, narrowed for a
-///   limited read to what the peer vouched for, since a point read's
-///   answer holds only that far;
-/// - for an unlimited read still incomplete, the stretch held from the
-///   requested end, if this reply extended it.
-///
-/// Otherwise [`FetchError::NotHeld`]: the reply changed nothing, as when
-/// its answer lies where no remote span here covers it.
+/// Clamps the claimed coverage to the requested range and returns the local
+/// range now covered, or [`FetchError::NotHeld`] if the reply did not advance
+/// coverage.
 fn land(db: &DB, sent: &Sent, reply: &SeriesReply) -> Result<Range<Timestamp>, FetchError> {
     let failed = |err: &dyn std::fmt::Display| FetchError::Failed(err.to_string());
     let timestamps = reply
@@ -535,9 +504,10 @@ fn land(db: &DB, sent: &Sent, reply: &SeriesReply) -> Result<Range<Timestamp>, F
         });
     }
     let len = |r: &Range<Timestamp>| (r.end.0 as i128) - (r.start.0 as i128);
-    match query.limit.is_none() && len(&after) > len(&sent.before) {
-        true => Ok(after),
-        false => Err(FetchError::NotHeld),
+    if query.limit.is_none() && len(&after) > len(&sent.before) {
+        Ok(after)
+    } else {
+        Err(FetchError::NotHeld)
     }
 }
 
@@ -563,7 +533,10 @@ mod tests {
     use metor_proto::types::short_id;
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
     };
 
     use super::*;
@@ -614,7 +587,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             key: NodeKey<'a>,
-            dst: &'a NodeStaging,
+            dst: &'a mut NodeStaging,
         ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
             self.fetched_nodes.fetch_add(1, Ordering::Relaxed);
             self.store.get(key, dst)

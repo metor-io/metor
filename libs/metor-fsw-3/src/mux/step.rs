@@ -7,8 +7,9 @@ use crate::fn_system::Bound;
 use crate::log::Log;
 use crate::port::{DynInputs, DynOutputs};
 
-use super::params::MuxParams;
-use super::plan::{Plan, Stamp, Trigger, apply};
+use super::cal::f64_at;
+use super::params::{MuxParams, Stamp, Trigger};
+use super::plan::{Plan, apply};
 
 /// A mux's plan and what it has seen.
 ///
@@ -25,6 +26,15 @@ pub struct Mux {
     outs: Vec<OutState>,
 }
 
+impl core::fmt::Debug for Mux {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mux")
+            .field("inputs", &self.last.len())
+            .field("outputs", &self.outs.len())
+            .finish()
+    }
+}
+
 /// One output's staged record.
 struct OutState {
     /// Inputs delivered since the last emit, one bit each.
@@ -36,10 +46,7 @@ impl Mux {
     /// Resolves `params` against the bound ports and allocates staging.
     pub fn new(params: MuxParams, bound: &Bound<'_>) -> Result<Self, MakeError> {
         let plan = Plan::resolve(&params, bound)?;
-        let triggers = plan.outs.iter().fold(0, |mask, out| match out.on {
-            Trigger::Input(i) => mask | bit(usize::from(i)),
-            _ => mask,
-        });
+        let triggers = plan.trigger_mask();
         let outs = plan
             .outs
             .iter()
@@ -145,24 +152,32 @@ impl Mux {
         match spec.on {
             Trigger::Input(_) => false,
             Trigger::Any => fresh != 0,
-            Trigger::All => fresh == spec.deps,
+            Trigger::All => spec.deps != 0 && fresh == spec.deps,
             Trigger::Cycle => true,
         }
     }
 
-    /// Whether every mapped input has delivered, and none is older than
-    /// `max_age`.
+    /// Whether every mapped input (and any stamp input) has delivered, and
+    /// none is older than `max_age` or in the future.
     fn ready(&self, out: usize, now: Timestamp) -> bool {
         let spec = &self.plan.outs[out];
-        if self.seen & spec.deps != spec.deps {
+        let stamp_bit = match spec.stamp {
+            Stamp::Input(i) => bit(usize::from(i)),
+            Stamp::Now => 0,
+        };
+        let required = spec.deps | stamp_bit;
+        if self.seen & required != required {
             return false;
         }
         let Some(max_age) = spec.max_age else {
             return true;
         };
         (0..self.last.len())
-            .filter(|&i| spec.deps & bit(i) != 0)
-            .all(|i| self.last[i].is_some_and(|at| now.0.saturating_sub(at.0) <= max_age))
+            .filter(|&i| required & bit(i) != 0)
+            .all(|i| {
+                self.last[i]
+                    .is_some_and(|at| now.0 >= at.0 && now.0.saturating_sub(at.0) <= max_age)
+            })
     }
 
     fn stamp(&self, out: usize, now: Timestamp) -> Timestamp {
@@ -192,14 +207,12 @@ fn bit(i: usize) -> u64 {
 }
 
 fn read_stamp(record: &[u8], at: u32) -> Option<Timestamp> {
-    let at = at as usize;
-    let bytes = record.get(at..at.checked_add(8)?)?;
+    let bytes = record.get(f64_at(at)?)?;
     Some(Timestamp(i64::from_le_bytes(bytes.try_into().ok()?)))
 }
 
 fn write_stamp(staging: &mut [u8], at: u32, stamp: Timestamp) {
-    let at = at as usize;
-    if let Some(bytes) = at.checked_add(8).and_then(|end| staging.get_mut(at..end)) {
+    if let Some(bytes) = f64_at(at).and_then(|r| staging.get_mut(r)) {
         bytes.copy_from_slice(&stamp.0.to_le_bytes());
     }
 }

@@ -61,7 +61,7 @@ impl Arena {
         let Some(base) = base.filter(|_| self.region().is_none()) else {
             return;
         };
-        let keep = match ring.owner {
+        let keep = match ring.owner.into_owner() {
             // SAFETY: the caller's contract.
             Some(owner) => Keep::Lease(unsafe { Lease::acquire(owner) }),
             None => Keep::Unowned,
@@ -121,6 +121,7 @@ pub(crate) struct Owned(NonNull<[u8]>);
 // SAFETY: `Owned` only frees its memory. The bytes are reached through
 // arenas, where each span belongs to one party at a time.
 unsafe impl Send for Owned {}
+// SAFETY: `Owned` only frees its memory; concurrent arena access is disjoint.
 unsafe impl Sync for Owned {}
 
 impl Drop for Owned {
@@ -168,19 +169,20 @@ impl Buf {
         self.span.len() as usize
     }
 
-    /// The bytes free past the filled ones.
+    /// Returns the number of free bytes after the filled region.
     pub fn spare(&self) -> usize {
         self.capacity() - self.end()
     }
 
-    /// Copies as much of `bytes` as fits and makes them the filled bytes.
+    /// Replaces the filled region with as much of `bytes` as fits and returns
+    /// the number of bytes copied.
     pub fn fill(&mut self, bytes: &[u8]) -> usize {
         self.clear();
         self.extend(bytes)
     }
 
-    /// Copies as much of `bytes` as fits after the filled bytes, and returns
-    /// how many it took.
+    /// Appends as much of `bytes` as fits after the filled region and returns
+    /// the number of bytes copied.
     pub fn extend(&mut self, bytes: &[u8]) -> usize {
         let Some(whole) = self.whole() else {
             return 0;
@@ -206,20 +208,19 @@ impl Buf {
         self.len = 0;
     }
 
-    /// Sets the filled length, clamped to the bytes past the start.
+    /// Sets the filled length, clamped to the remaining capacity after `start`.
     pub fn set_len(&mut self, n: usize) {
         self.len = n.min(self.capacity() - self.start as usize) as u32;
     }
 
-    /// Makes the first `n` bytes of the span the filled ones, as a fill op
-    /// leaves them.
+    /// Marks the first `n` bytes of the span as filled.
     pub(crate) fn set_filled(&mut self, n: usize) {
         self.start = 0;
         self.set_len(n);
     }
 
-    /// Splits the span at `at`, returning the empty tail. `None` if `at` is
-    /// past the capacity or inside the filled bytes.
+    /// Splits the span at `at` and returns the empty tail, or `None` if `at`
+    /// exceeds the capacity or lies inside the filled region.
     pub fn split_off(&mut self, at: usize) -> Option<Buf> {
         let at = u32::try_from(at).ok()?;
         if at < self.end() as u32 || at > self.span.len() {
@@ -251,6 +252,11 @@ impl Buf {
         Ok(())
     }
 
+    /// Whether the buffer belongs to `arena`.
+    pub(crate) fn belongs_to(&self, arena: &Rc<Arena>) -> bool {
+        Rc::ptr_eq(&self.arena, arena)
+    }
+
     /// Whether the buffer's arena is set and the buffer is from its current
     /// make.
     pub(crate) fn live(&self) -> bool {
@@ -260,10 +266,7 @@ impl Buf {
     /// The span an op on this buffer names: the whole capacity for an op
     /// that fills it, the filled bytes otherwise.
     pub(crate) fn span_for(&self, op: &Op) -> Span {
-        match op.fills() {
-            true => self.span,
-            false => Span::new(self.span.off() + self.start, self.len),
-        }
+        if op.fills() { self.span } else { Span::new(self.span.off() + self.start, self.len) }
     }
 
     /// The end of the filled bytes, from the span's start.
@@ -330,6 +333,15 @@ pub struct IoInit<'a> {
     /// The first make's bytes, before the arena's memory is set.
     staged: Vec<u8>,
     top: u32,
+}
+
+impl core::fmt::Debug for IoInit<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IoInit")
+            .field("system", &self.system)
+            .field("top", &self.top)
+            .finish()
+    }
 }
 
 impl<'a> IoInit<'a> {
@@ -403,8 +415,8 @@ impl<'a> IoInit<'a> {
         }
     }
 
-    /// The next `len` bytes, if they fit: past the end of a set arena's
-    /// memory fails, and staged memory grows.
+    /// Reserves the next `len` bytes if they fit in an existing arena region
+    /// (or always succeeds when staging a fresh arena).
     fn bump(&mut self, len: usize) -> Option<Span> {
         let cap = u32::try_from(len).ok()?;
         let off = self.top;
@@ -419,7 +431,7 @@ impl<'a> IoInit<'a> {
         })
     }
 
-    /// Ends the make and gives a first make's arena its memory.
+    /// Finishes buffer allocation and commits staged memory on initial build.
     pub(crate) fn finish(self) {
         if let Some(arena) = self.arena.filter(|a| a.region().is_none()) {
             arena.set_owned(self.staged.into_boxed_slice());

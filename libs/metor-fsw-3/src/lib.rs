@@ -175,6 +175,14 @@
 //! `Subscribe` writes the records peers send onto its outputs. Together they
 //! carry a target's telemetry out and its commands back.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 // The derives name this crate by its package name, in doctests as well as here.
 extern crate self as metor_fsw_3;
 
@@ -244,7 +252,7 @@ pub use metor_fsw_3_ring::{ReadError, WriteError};
 pub use pack::def::{PackDef, PackSystemDef};
 pub use pack::{ABI_VERSION, Status};
 pub use port::{
-    DynInputs, DynOutputs, Input, InputWake, Latest, Output, RecvError, Sample, SendError,
+    DynInputs, DynOutputs, Input, InputWake, Output, RecvError, Sample, SendError,
     ring_capacity,
 };
 pub use record::{
@@ -259,8 +267,8 @@ pub use metor_proto::types::Timestamp;
 
 pub use metor_component::path;
 pub use metor_component::{
-    AsVTable, Element, FrameArray, FrameBytes, FrameImage, FrameMap,
-    FrameStr, FrameStrError, KeyError, MapKey, Metadatatize, Mono8, Mono16, Pixel, Rgb8, Rgba8,
+    AsVTable, Element, FrameArray, FrameBytes, FrameImage, FrameMap, FrameStr, FrameStrError,
+    KeyError, MapKey, Metadatatize, Mono8, Mono16, Pixel, Rgb8, Rgba8,
 };
 pub use metor_proto;
 pub use metor_proto_wkt;

@@ -3,7 +3,6 @@
 //!
 //! With [`Caps::plain`] it is also the renderer for pipes and logs.
 
-use core::fmt;
 use core::time::Duration;
 use std::io::{self, Write};
 
@@ -105,15 +104,10 @@ impl<W: Write> Human<W> {
     /// A spinner on stderr for `phase`.
     fn spin(&self, phase: &Phase<'_>) -> ProgressBar {
         let accent = self.theme.accent;
-        let frames: Vec<String> = glyph::SPINNER
-            .iter()
-            .chain([&" "])
-            .map(|frame| format!("{accent}{frame}{accent:#}"))
-            .collect();
-        let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
-        let style = ProgressStyle::with_template("  {spinner} {prefix:11} {wide_msg}")
+        let template = format!("  {accent}{{spinner}}{accent:#} {{prefix:11}} {{wide_msg}}");
+        let style = ProgressStyle::with_template(&template)
             .unwrap_or_else(|_| ProgressStyle::default_spinner())
-            .tick_strings(&frames);
+            .tick_strings(glyph::SPINNER);
         let spinner = ProgressBar::new_spinner()
             .with_style(style)
             .with_prefix(phase.verb.doing)
@@ -284,7 +278,11 @@ fn write_log(
 ) -> io::Result<()> {
     let muted = theme.muted;
     match line.elapsed {
-        Some(elapsed) => write!(out, "  {muted}{}{muted:#}", Elapsed(elapsed))?,
+        Some(elapsed) => {
+            write!(out, "  {muted}")?;
+            write_elapsed(out, elapsed)?;
+            write!(out, "{muted:#}")?;
+        }
         None => write!(out, "  {:TIME_WIDTH$}", "")?,
     }
     let (glyph, style) = level(line.level, theme);
@@ -330,19 +328,15 @@ fn level(level: LogLevel, theme: &Theme) -> (&'static str, Style) {
 
 /// Formats as `+MM:SS.mmm`, [`TIME_WIDTH`] wide, or `+H:MM:SS.mmm` from an
 /// hour on.
-struct Elapsed(Duration);
-
-impl fmt::Display for Elapsed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let millis = self.0.as_millis();
-        let (hours, rest) = (millis / 3_600_000, millis % 3_600_000);
-        let (minutes, rest) = (rest / 60_000, rest % 60_000);
-        let (seconds, millis) = (rest / 1000, rest % 1000);
-        if hours > 0 {
-            write!(f, "+{hours}:{minutes:02}:{seconds:02}.{millis:03}")
-        } else {
-            write!(f, "+{minutes:02}:{seconds:02}.{millis:03}")
-        }
+fn write_elapsed(out: &mut impl Write, d: Duration) -> io::Result<()> {
+    let millis = d.as_millis();
+    let (hours, rest) = (millis / 3_600_000, millis % 3_600_000);
+    let (minutes, rest) = (rest / 60_000, rest % 60_000);
+    let (seconds, millis) = (rest / 1000, rest % 1000);
+    if hours > 0 {
+        write!(out, "+{hours}:{minutes:02}:{seconds:02}.{millis:03}")
+    } else {
+        write!(out, "+{minutes:02}:{seconds:02}.{millis:03}")
     }
 }
 
@@ -432,7 +426,11 @@ mod tests {
 
     #[test]
     fn test_elapsed() {
-        let at = |ms| Elapsed(Duration::from_millis(ms)).to_string();
+        let at = |ms| {
+            let mut buf = Vec::new();
+            write_elapsed(&mut buf, Duration::from_millis(ms)).expect("writes");
+            String::from_utf8(buf).expect("utf8")
+        };
         assert_eq!(at(8), "+00:00.008");
         assert_eq!(at(61_500), "+01:01.500");
         assert_eq!(at(3_723_004), "+1:02:03.004");

@@ -22,8 +22,7 @@ pub trait IoOp: sealed::Sealed {
     fn finish(io: &Io, status: IoStatus, value: u32, lent: Self::Lent) -> Self::Output;
 }
 
-/// What an op holds while it runs: a `Buf`, nothing, or, for a raw op,
-/// either.
+/// What an op holds while it runs: a `Buf` or nothing.
 pub trait Lent: sealed::Sealed + Unpin {
     /// The buffer the op names, if any.
     fn buf(&self) -> Option<&Buf>;
@@ -45,51 +44,53 @@ impl Lent for () {
     }
 }
 
-impl sealed::Sealed for Option<Buf> {}
-
-impl Lent for Option<Buf> {
-    fn buf(&self) -> Option<&Buf> {
-        self.as_ref()
-    }
-}
-
 /// An op that lends a buffer and hands it back with its result.
 pub trait BufOp: IoOp<Output = (Result<Self::Ok, IoError>, Buf)> {
     type Ok;
 }
 
 /// Fills a buffer; resolves to the bytes read.
+#[derive(Debug)]
 pub struct ReadOp;
 /// Sends a buffer's bytes; resolves to the bytes written.
+#[derive(Debug)]
 pub struct WriteOp;
 /// Receives one message into a buffer.
+#[derive(Debug)]
 pub struct RecvOp;
 /// Sends one message from a buffer.
+#[derive(Debug)]
 pub struct SendOp;
 /// Opens a file under a directory.
+#[derive(Debug)]
 pub struct OpenOp;
 /// Opens a stream, by dialing or accepting; resolves to it, with the
 /// peer's `RawAddr` in the buffer.
+#[derive(Debug)]
 pub struct StreamOp;
 /// Opens a new connection to a capability's resource.
+#[derive(Debug)]
 pub struct ConnectOp<K>(PhantomData<K>);
 /// Opens a listener.
-pub struct ListenOp;
+pub type ListenOp = ConnectOp<Listener>;
 /// Closes a handle.
+#[derive(Debug)]
 pub struct CloseOp;
 /// Flushes a file to storage.
+#[derive(Debug)]
 pub struct FsyncOp;
 /// Configures or flushes a serial port.
+#[derive(Debug)]
 pub struct TtyOp;
-/// Reads or sets a GPIO line; resolves to the line's level.
+/// Reads or sets a GPIO line; resolves to the line's level on read or `0` on set.
+#[derive(Debug)]
 pub struct GpioOp;
-/// Lands once its time has passed.
+/// Completes once its deadline has passed.
+#[derive(Debug)]
 pub struct TimeoutOp;
-/// Any op, with its raw result.
-pub struct RawOp;
 
-/// The buffer back, with the length the op reports. A fill makes that many
-/// bytes from the span's start the filled ones.
+/// Returns `buf` with the completed length. When `fill` is true, marks the
+/// first `value` bytes of `buf` as filled.
 fn moved(status: IoStatus, value: u32, mut buf: Buf, fill: bool) -> (Result<usize, IoError>, Buf) {
     let result = status.result().map(|()| value as usize);
     if let (Ok(n), true) = (result, fill) {
@@ -103,58 +104,55 @@ fn opened<K>(io: &Io, status: IoStatus, value: u32) -> Result<Handle<K>, IoError
     Ok(Handle::new(RawHandle::from_raw(value), io.clone()))
 }
 
-impl sealed::Sealed for ReadOp {}
+macro_rules! buf_ops {
+    ($($ty:ident = $fill:expr),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
 
-impl IoOp for ReadOp {
-    type Lent = Buf;
-    type Output = (Result<usize, IoError>, Buf);
+            impl IoOp for $ty {
+                type Lent = Buf;
+                type Output = (Result<usize, IoError>, Buf);
 
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Buf) -> Self::Output {
-        moved(status, value, buf, true)
-    }
+                fn finish(_io: &Io, status: IoStatus, value: u32, buf: Buf) -> Self::Output {
+                    moved(status, value, buf, $fill)
+                }
+            }
+
+            impl BufOp for $ty {
+                type Ok = usize;
+            }
+        )*
+    };
 }
 
-impl sealed::Sealed for RecvOp {}
+macro_rules! unit_ops {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
 
-impl IoOp for RecvOp {
-    type Lent = Buf;
-    type Output = (Result<usize, IoError>, Buf);
+            impl IoOp for $ty {
+                type Lent = ();
+                type Output = Result<(), IoError>;
 
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Buf) -> Self::Output {
-        moved(status, value, buf, true)
-    }
+                fn finish(_io: &Io, status: IoStatus, _value: u32, (): ()) -> Self::Output {
+                    status.result()
+                }
+            }
+        )*
+    };
 }
 
-impl sealed::Sealed for WriteOp {}
-
-impl IoOp for WriteOp {
-    type Lent = Buf;
-    type Output = (Result<usize, IoError>, Buf);
-
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Buf) -> Self::Output {
-        moved(status, value, buf, false)
-    }
-}
-
-impl sealed::Sealed for SendOp {}
-
-impl IoOp for SendOp {
-    type Lent = Buf;
-    type Output = (Result<usize, IoError>, Buf);
-
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Buf) -> Self::Output {
-        moved(status, value, buf, false)
-    }
-}
+buf_ops!(ReadOp = true, RecvOp = true, WriteOp = false, SendOp = false);
+unit_ops!(CloseOp, FsyncOp, TtyOp, TimeoutOp);
 
 impl sealed::Sealed for OpenOp {}
 
 impl IoOp for OpenOp {
     type Lent = Buf;
-    type Output = Result<Handle<RegularFile>, IoError>;
+    type Output = (Result<Handle<RegularFile>, IoError>, Buf);
 
-    fn finish(io: &Io, status: IoStatus, value: u32, _path: Buf) -> Self::Output {
-        opened(io, status, value)
+    fn finish(io: &Io, status: IoStatus, value: u32, path: Buf) -> Self::Output {
+        (opened(io, status, value), path)
     }
 }
 
@@ -173,6 +171,10 @@ impl IoOp for StreamOp {
     }
 }
 
+impl BufOp for StreamOp {
+    type Ok = Handle<Stream>;
+}
+
 impl<K> sealed::Sealed for ConnectOp<K> {}
 
 impl<K> IoOp for ConnectOp<K> {
@@ -181,50 +183,6 @@ impl<K> IoOp for ConnectOp<K> {
 
     fn finish(io: &Io, status: IoStatus, value: u32, (): ()) -> Self::Output {
         opened(io, status, value)
-    }
-}
-
-impl sealed::Sealed for ListenOp {}
-
-impl IoOp for ListenOp {
-    type Lent = ();
-    type Output = Result<Handle<Listener>, IoError>;
-
-    fn finish(io: &Io, status: IoStatus, value: u32, (): ()) -> Self::Output {
-        opened(io, status, value)
-    }
-}
-
-impl sealed::Sealed for CloseOp {}
-
-impl IoOp for CloseOp {
-    type Lent = ();
-    type Output = Result<(), IoError>;
-
-    fn finish(_io: &Io, status: IoStatus, _value: u32, (): ()) -> Self::Output {
-        status.result()
-    }
-}
-
-impl sealed::Sealed for FsyncOp {}
-
-impl IoOp for FsyncOp {
-    type Lent = ();
-    type Output = Result<(), IoError>;
-
-    fn finish(_io: &Io, status: IoStatus, _value: u32, (): ()) -> Self::Output {
-        status.result()
-    }
-}
-
-impl sealed::Sealed for TtyOp {}
-
-impl IoOp for TtyOp {
-    type Lent = ();
-    type Output = Result<(), IoError>;
-
-    fn finish(_io: &Io, status: IoStatus, _value: u32, (): ()) -> Self::Output {
-        status.result()
     }
 }
 
@@ -237,42 +195,4 @@ impl IoOp for GpioOp {
     fn finish(_io: &Io, status: IoStatus, value: u32, (): ()) -> Self::Output {
         status.result().map(|()| value)
     }
-}
-
-impl sealed::Sealed for TimeoutOp {}
-
-impl IoOp for TimeoutOp {
-    type Lent = ();
-    type Output = Result<(), IoError>;
-
-    fn finish(_io: &Io, status: IoStatus, _value: u32, (): ()) -> Self::Output {
-        status.result()
-    }
-}
-
-impl sealed::Sealed for RawOp {}
-
-impl IoOp for RawOp {
-    type Lent = Option<Buf>;
-    type Output = (Result<u32, IoError>, Option<Buf>);
-
-    fn finish(_io: &Io, status: IoStatus, value: u32, buf: Option<Buf>) -> Self::Output {
-        (status.result().map(|()| value), buf)
-    }
-}
-
-impl BufOp for ReadOp {
-    type Ok = usize;
-}
-impl BufOp for RecvOp {
-    type Ok = usize;
-}
-impl BufOp for WriteOp {
-    type Ok = usize;
-}
-impl BufOp for SendOp {
-    type Ok = usize;
-}
-impl BufOp for StreamOp {
-    type Ok = Handle<Stream>;
 }

@@ -239,7 +239,7 @@ fn slot_entry(shared: &Shared) -> TableEntry {
     };
     TableEntry {
         kind: SystemKind::Cyclic,
-        adapters: SystemKind::Cyclic.adapters(),
+        requires_channel: false,
         def: def.clone(),
         takes_inputs: false,
         takes_outputs: false,

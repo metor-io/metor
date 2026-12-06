@@ -9,7 +9,6 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Instant;
 
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
@@ -24,9 +23,6 @@ const SETTLE: Duration = Duration::from_millis(300);
 
 /// How often the watcher checks for SIGINT and the run's exit.
 const POLL: Duration = Duration::from_millis(100);
-
-/// How long a run has to stop after SIGINT before it is killed.
-const GRACE: Duration = Duration::from_secs(5);
 
 /// The arguments to `metor watch`: those of `metor run`.
 #[derive(clap::Args, Debug, Default)]
@@ -101,8 +97,7 @@ pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
 /// The directories of the local crates `pack` builds from, per
 /// `cargo metadata`. Empty if cargo cannot say.
 fn local_crates(pack: &Path) -> Vec<PathBuf> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
+    let output = Command::new(super::cargo::cargo_bin())
         .current_dir(pack)
         .args(["metadata", "--format-version", "1"])
         .stderr(std::process::Stdio::null())
@@ -180,7 +175,7 @@ fn wait_for_change(
 ) -> Option<PathBuf> {
     loop {
         if interrupted() {
-            stop(&mut child);
+            super::children::stop_gracefully(&mut child);
             return None;
         }
         match rx.recv_timeout(POLL) {
@@ -189,36 +184,18 @@ fn wait_for_change(
                     .into_iter()
                     .find(|event| relevant(&event.path, roots))
                 {
-                    stop(&mut child);
+                    super::children::stop_gracefully(&mut child);
                     return Some(event.path);
                 }
             }
             Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                stop(&mut child);
+                super::children::stop_gracefully(&mut child);
                 return None;
             }
         }
         let _ = child.try_wait();
     }
-}
-
-/// Sends the run SIGINT and waits for it, killing it after [`GRACE`].
-fn stop(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    // SAFETY: `kill` takes a pid and a signal number and touches no memory.
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        std::thread::sleep(POLL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// `path` relative to the working directory, when it is under it.

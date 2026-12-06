@@ -105,7 +105,7 @@ pub enum Refusal {
 /// Returns the reason the channel refuses the command.
 pub fn apply(state: State, command: Command) -> Result<(), Refusal> {
     match (state.phase, command) {
-        (Phase::Quiescing, Command::Start | Command::Load | Command::Abort) => {
+        (Phase::Quiescing, Command::Start | Command::Stop | Command::Load | Command::Abort) => {
             Err(Refusal::Quiescing)
         }
         (Phase::Ended, Command::Start | Command::Stop | Command::Abort) => Err(Refusal::Ended),
@@ -139,10 +139,11 @@ mod tests {
     }
 
     #[test]
-    fn test_quiescing_takes_only_stop_and_reset() {
+    fn test_quiescing_takes_only_reset() {
         let quiescing = state(Phase::Quiescing);
-        assert_eq!(accepted(quiescing), [Command::Stop, Command::Reset]);
+        assert_eq!(accepted(quiescing), [Command::Reset]);
         assert_eq!(apply(quiescing, Command::Start), Err(Refusal::Quiescing));
+        assert_eq!(apply(quiescing, Command::Stop), Err(Refusal::Quiescing));
     }
 
     fn accepted(state: State) -> Vec<Command> {

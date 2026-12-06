@@ -18,13 +18,11 @@ use crate::io::{CURRENT_POSITION, Errno, IoError, Op};
 /// Set in the `user_data` of a cancel, whose completion is dropped.
 const CANCEL: u64 = 1 << 40;
 
-/// What the kernel reads or writes for an op after `push` returns: a
-/// `SendTo`'s message, an accept's peer, or a dial's address.
+/// What the kernel reads or writes for an op after `push` returns: an
+/// accept's peer or a dial's address.
 struct Msg {
     addr: libc::sockaddr_storage,
     addr_len: libc::socklen_t,
-    iov: libc::iovec,
-    hdr: libc::msghdr,
 }
 
 /// An op whose success is a new descriptor.
@@ -39,16 +37,23 @@ enum NewFd {
     Open(Class),
 }
 
+/// Per-op kernel submission scratch and open tracking.
+struct Slot {
+    msg: Msg,
+    new_fd: NewFd,
+}
+
 /// The `Os` for Linux targets.
 pub struct UringOs {
     ring: IoUring,
-    /// One per op table entry.
-    msgs: Box<[Msg]>,
-    /// Each op table entry's new descriptor op, if it is one. A cancel names the op by
-    /// its id alone, so the kind is kept here rather than in `user_data`.
-    opens: Box<[NewFd]>,
-    /// Ops the kernel holds, whose entries may still write into `msgs`.
+    /// One per op table entry. A cancel names the op by its id alone, so its
+    /// `new_fd` kind and kernel scratch live here rather than in `user_data`.
+    slots: Box<[Slot]>,
+    /// Ops the kernel holds, whose entries may still write into `slots`.
     in_flight: usize,
+    /// Closed descriptors kept open until all in-flight ops drain so the OS
+    /// cannot reuse their numeric fd while kernel ops or cancels are pending.
+    closing: Vec<OwnedFd>,
     done: Vec<OsDone>,
 }
 
@@ -56,27 +61,31 @@ impl UringOs {
     /// A backend for at most `ops` ops in flight.
     pub fn new(ops: usize) -> std::io::Result<Self> {
         let ops = ops.max(1);
-        let entries = u32::try_from(2 * ops)
-            .unwrap_or(u32::MAX)
-            .next_power_of_two();
-        // SAFETY: all-zero is a valid `Msg`; `push` fills it before use.
-        let zeroed = || unsafe { core::mem::zeroed::<Msg>() };
+        let entries = ops
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(u32::checked_next_power_of_two)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops"))?;
+        let slot = || Slot {
+            // SAFETY: all-zero is a valid `Msg`; `entry` fills it before use.
+            msg: unsafe { core::mem::zeroed::<Msg>() },
+            new_fd: NewFd::None,
+        };
         Ok(Self {
             ring: IoUring::new(entries)?,
-            msgs: (0..ops).map(|_| zeroed()).collect(),
-            opens: (0..ops).map(|_| NewFd::None).collect(),
+            slots: (0..ops).map(|_| slot()).collect(),
             in_flight: 0,
+            closing: Vec::new(),
             done: Vec::with_capacity(2 * ops),
         })
     }
 
     /// The kernel entry for `op`, or `None` for one `sys::run` runs inline.
     fn entry(&mut self, op: &OsOp) -> Result<Option<Entry>, IoError> {
-        let index = usize::from(op.id.index());
-        let (Some(msg), Some(new_fd)) = (self.msgs.get_mut(index), self.opens.get_mut(index))
-        else {
+        let Some(slot) = self.slots.get_mut(usize::from(op.id.index())) else {
             return Ok(None);
         };
+        let (msg, new_fd) = (&mut slot.msg, &mut slot.new_fd);
         *new_fd = NewFd::None;
         let fd = Fd(op.fd);
         let buf = op.bytes();
@@ -91,23 +100,10 @@ impl UringOs {
             (Op::Send, ..) => opcode::Send::new(fd, ptr, len)
                 .flags(sys::SEND_FLAGS)
                 .build(),
-            (Op::SendTo(addr), ..) => {
-                let (ss, sl) = sys::sockaddr(addr);
-                msg.addr = ss;
-                msg.iov = libc::iovec {
-                    iov_base: ptr.cast(),
-                    iov_len: len as usize,
-                };
-                msg.hdr.msg_name = (&raw mut msg.addr).cast();
-                msg.hdr.msg_namelen = sl;
-                msg.hdr.msg_iov = &raw mut msg.iov;
-                msg.hdr.msg_iovlen = 1;
-                opcode::SendMsg::new(fd, &raw const msg.hdr)
-                    .flags(sys::SEND_FLAGS as u32)
-                    .build()
-            }
             (Op::Accept, Class::Listener, _) => {
                 let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+                // SAFETY: an all-zero `sockaddr_storage` is valid.
+                msg.addr = unsafe { core::mem::zeroed() };
                 msg.addr_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 let addr = (&raw mut msg.addr).cast();
                 *new_fd = NewFd::Accept;
@@ -164,11 +160,9 @@ impl Os for UringOs {
         if self.queue(&entry) {
             self.in_flight += 1;
         } else {
-            drop(
-                self.opens
-                    .get_mut(usize::from(op.id.index()))
-                    .map(core::mem::take),
-            );
+            if let Some(slot) = self.slots.get_mut(usize::from(op.id.index())) {
+                slot.new_fd = NewFd::None;
+            }
             self.done.push(OsDone {
                 id: op.id,
                 result: Err(IoError::QueueFull),
@@ -181,7 +175,7 @@ impl Os for UringOs {
         let entry = opcode::AsyncCancel::new(target)
             .build()
             .user_data(CANCEL | target);
-        // A cancel the ring has no room for is dropped; the op still lands.
+        // If the SQ is full the cancel is dropped and the operation completes normally.
         self.queue(&entry);
     }
 
@@ -193,9 +187,9 @@ impl Os for UringOs {
         done.append(&mut self.done);
         let Self {
             ring,
-            opens,
-            msgs,
+            slots,
             in_flight,
+            closing,
             ..
         } = self;
         for cqe in ring.completion() {
@@ -205,8 +199,11 @@ impl Os for UringOs {
             }
             *in_flight = in_flight.saturating_sub(1);
             let id = OpId::from_raw(data as u32);
-            let result = finished(opens, msgs, id, cqe.result());
+            let result = finished(slots, id, cqe.result());
             done.push(OsDone { id, result });
+        }
+        if *in_flight == 0 {
+            closing.clear();
         }
     }
 
@@ -215,31 +212,42 @@ impl Os for UringOs {
         let entry = opcode::AsyncCancel2::new(every).build().user_data(CANCEL);
         self.queue(&entry);
         let _ = self.ring.submit();
+        if self.in_flight > 0 {
+            self.closing.push(fd);
+        }
     }
 }
 
-/// The kernel may still write a peer address into `msgs` for an op it
-/// holds after the ring closes, so with ops in flight `msgs` outlives this.
+/// The kernel may still write a peer address into `slots` or hold descriptors
+/// in `slots`/`closing` after the ring closes, so with ops in flight they
+/// outlive this.
 impl Drop for UringOs {
     fn drop(&mut self) {
         if self.in_flight > 0 {
-            core::mem::forget(core::mem::take(&mut self.msgs));
+            core::mem::forget(core::mem::take(&mut self.slots));
+            core::mem::forget(core::mem::take(&mut self.closing));
         }
     }
 }
 
 /// What finished op `id` gives back, from the kernel's result `res`.
-fn finished(opens: &mut [NewFd], msgs: &[Msg], id: OpId, res: i32) -> Result<Out, IoError> {
-    let index = usize::from(id.index());
-    let new_fd = opens.get_mut(index).map(core::mem::take);
+fn finished(slots: &mut [Slot], id: OpId, res: i32) -> Result<Out, IoError> {
+    let slot = slots.get_mut(usize::from(id.index()));
+    let new_fd = slot.as_deref_mut().map(|s| core::mem::take(&mut s.new_fd));
     match (res, new_fd) {
         (..0, _) if res == -libc::ECANCELED => Err(IoError::Canceled),
-        (..0, _) => Err(IoError::Os(sys::linux(-res).unwrap_or(Errno::EIO))),
+        (..0, _) => {
+            let errno = i32::try_from(res.unsigned_abs())
+                .ok()
+                .and_then(sys::linux)
+                .unwrap_or(Errno::EIO);
+            Err(IoError::Os(errno))
+        }
         (_, Some(NewFd::Accept)) => Ok(Out::Opened {
             // SAFETY: an accept's result is a new descriptor, now owned here.
             fd: unsafe { OwnedFd::from_raw_fd(res) },
             class: Class::Stream,
-            peer: msgs.get(index).and_then(|m| sys::socket_addr(&m.addr)),
+            peer: slot.and_then(|s| sys::socket_addr(&s.msg.addr, s.msg.addr_len)),
         }),
         (_, Some(NewFd::Dial(fd, to))) => Ok(Out::Opened {
             fd,

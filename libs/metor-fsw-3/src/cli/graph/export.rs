@@ -80,15 +80,24 @@ pub fn json(targets: &[Target<'_>], links: &[Link]) -> Value {
 /// `port`, or `output → input` where the names differ.
 fn label(wiring: &Wiring<'_>, edge: &Edge) -> String {
     let (output, input) = wiring.ports(edge);
-    match output == input {
-        true => output.to_string(),
-        false => format!("{output} → {input}"),
-    }
+    if output == input { output.to_string() } else { format!("{output} → {input}") }
 }
 
-/// Text safe inside a Mermaid string.
+/// Text safe inside a Mermaid string or edge label.
 fn escape(text: &str) -> String {
-    text.replace('"', "#quot;")
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("#quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '|' => out.push_str("#124;"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -36,7 +36,17 @@ pub struct Seq<'a> {
     _share_lifetime: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
+impl core::fmt::Debug for Seq<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Seq")
+            .field("now", &self.clock.now.get())
+            .field("aborted", &self.clock.aborted.get())
+            .finish()
+    }
+}
+
 /// The cycle time and abort flag that the wait futures read.
+#[derive(Debug)]
 pub(crate) struct Clock {
     now: Cell<Timestamp>,
     aborted: Cell<bool>,
@@ -164,31 +174,29 @@ impl<'a> Seq<'a> {
         self.clock.now.set(now);
     }
 
-    /// Steps the watches, then polls `body` once, unless the sequence is
-    /// aborted or a redline trips.
+    /// Steps every linked watch and aborts if a redline trips.
     ///
-    /// Returns [`SeqError::Aborted`] without polling `body` once the sequence
-    /// is aborted. A tripped redline logs a `redline` fault with its name and
-    /// aborts the sequence. A panicking condition aborts the sequence before
-    /// the panic resumes, so the body's abort handlers run as it unwinds.
-    pub(crate) fn advance(
+    /// Call this before borrowing the body future mutably.
+    pub(crate) fn step_watches(&self) -> Result<(), SeqError> {
+        if let Some(name) =
+            catch_unwind(AssertUnwindSafe(|| self.walk())).unwrap_or_else(|payload| {
+                let _ = self.abort();
+                resume_unwind(payload)
+            })
+        {
+            Log.fault("redline", name);
+            let _ = self.abort();
+            return Err(SeqError::Aborted);
+        }
+        Ok(())
+    }
+
+    /// Polls `body` once under the polling guard.
+    pub(crate) fn poll_body(
         &self,
         body: Pin<&mut dyn Future<Output = Result<(), SeqError>>>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), SeqError>> {
-        if !self.aborted()
-            && let Some(name) =
-                catch_unwind(AssertUnwindSafe(|| self.walk())).unwrap_or_else(|payload| {
-                    let _ = self.abort();
-                    resume_unwind(payload)
-                })
-        {
-            Log.fault("redline", name);
-            let _ = self.abort();
-        }
-        if self.aborted() {
-            return Poll::Ready(Err(SeqError::Aborted));
-        }
         let _polling = Raised::new(&self.polling);
         body.poll(cx)
     }
@@ -253,19 +261,18 @@ impl<'a> Seq<'a> {
             // takes shared borrows. The body's own `&mut` to its `!Unpin`
             // frame does not claim exclusive access, just as for any
             // `async fn` that borrows a local across an `.await`.
-            if let Some(edge) = unsafe { Node::step(node, now) }
+            let edge = unsafe { Node::step(node, now) };
+            // SAFETY: as above, a linked node is live.
+            let n = unsafe { node.as_ref() };
+            if let Some(edge) = edge
                 && let Some(ports) = alarms
             {
-                // SAFETY: as above.
-                let n = unsafe { node.as_ref() };
                 // SAFETY: as above.
                 let fmt = |m: &mut Msg| unsafe { Node::format(node, m) };
                 publish(ports, n, edge, fmt);
             }
-            // SAFETY: as above, a linked node is live.
-            let node = unsafe { node.as_ref() };
-            if tripped.is_none() && node.tripped() {
-                tripped = Some(node.spec.id);
+            if tripped.is_none() && n.tripped() {
+                tripped = Some(n.spec.id);
             }
         }
         tripped
@@ -339,6 +346,17 @@ pub struct OnAbort<'s, 'a, T, F: FnOnce(&Seq<'a>, &mut T)> {
     f: Option<F>,
 }
 
+impl<'a, T: core::fmt::Debug, F: FnOnce(&Seq<'a>, &mut T)> core::fmt::Debug
+    for OnAbort<'_, 'a, T, F>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OnAbort")
+            .field("value", &self.value)
+            .field("armed", &self.f.is_some())
+            .finish()
+    }
+}
+
 impl<'a, T, F: FnOnce(&Seq<'a>, &mut T)> core::ops::Deref for OnAbort<'_, 'a, T, F> {
     type Target = T;
 
@@ -383,6 +401,7 @@ fn run_handler<'a, T>(seq: &Seq<'a>, value: &mut T, f: impl FnOnce(&Seq<'a>, &mu
 /// It wraps a [`WaitFor`] whose condition is never true, and treats that
 /// wait's timeout as success.
 #[must_use = "a sleep does nothing unless awaited"]
+#[derive(Debug)]
 pub struct Sleep<'a>(WaitFor<'a, fn() -> bool>);
 
 impl Future for Sleep<'_> {
@@ -405,6 +424,15 @@ pub struct WaitFor<'a, F> {
     deadline: Option<Timestamp>,
 }
 
+impl<F> core::fmt::Debug for WaitFor<'_, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WaitFor")
+            .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
 impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
     type Output = Result<(), SeqError>;
 
@@ -418,7 +446,7 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
         }
         let now = this.clock.now.get();
         let deadline = *this.deadline.get_or_insert_with(|| {
-            let micros = i64::try_from(this.timeout.as_micros()).unwrap_or(i64::MAX);
+            let micros = i64::try_from(this.timeout.as_nanos().div_ceil(1_000)).unwrap_or(i64::MAX);
             Timestamp(now.0.saturating_add(micros))
         });
         if now >= deadline {
@@ -430,6 +458,7 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitFor<'_, F> {
 
 /// The future returned by [`Seq::next_cycle`].
 #[must_use = "a cycle wait does nothing unless awaited"]
+#[derive(Debug)]
 pub struct NextCycle<'a> {
     clock: &'a Clock,
     polled: bool,

@@ -96,7 +96,7 @@ fn rig(config: ConnsConfig) -> Rig {
 
 /// The connections before their first turn, with `net` as the far end.
 fn rig_with(config: ConnsConfig, net: Net) -> Rig {
-    let (ep, io) = cap_with_ops::<Endpoint>(ops_for(config.slot_count()) as u16);
+    let (ep, io) = cap_with_ops::<Endpoint>(ops_for(config.slot_count()).expect("ops") as u16);
     let conns = make(&io, &ep, config, SEED).expect("fits");
     Rig {
         conns,
@@ -141,7 +141,7 @@ impl Rig {
         let bodies = &mut self.bodies;
         let turn = self.conns.poll(|_, body| bodies.push(body.to_vec()));
         self.events.extend(turn.events());
-        let budget = ops_for(self.conns.slots.len());
+        let budget = ops_for(self.conns.slots.len()).expect("ops");
         assert!(self.io.in_flight() <= budget, "{} ops", self.io.in_flight());
     }
 
@@ -488,9 +488,10 @@ fn test_a_listener_asks_again_after_a_turned_away_peer() {
 
 #[test]
 fn test_reject_a_budget_short_of_the_slots() {
-    let (ep, io) = cap_with_ops::<Endpoint>(ops_for(2) as u16 - 1);
+    let needed = ops_for(2).expect("ops");
+    let budget = needed - 1;
+    let (ep, io) = cap_with_ops::<Endpoint>(budget as u16);
     let made = make(&io, &ep, listen(2), SEED);
-    let (needed, budget) = (ops_for(2), ops_for(2) - 1);
     assert!(
         matches!(made, Err(MakeError::IoOps { needed: n, budget: b }) if n == needed && b == budget)
     );
@@ -498,7 +499,7 @@ fn test_reject_a_budget_short_of_the_slots() {
 
 #[test]
 fn test_reject_a_seed_past_conn_cap() {
-    let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1) as u16);
+    let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1).expect("ops") as u16);
     let made = make(&io, &ep, listen(1), &[0; CAP + 1]);
     assert!(matches!(
         made,

@@ -85,7 +85,6 @@ fn create_with(
             inputs: RawSlice::of(inputs),
             outputs: RawSlice::of(outputs),
             table: &raw mut table,
-            seed: 0,
         };
         create(
             build,
@@ -358,7 +357,7 @@ fn test_destroy_releases_ring_handles() {
 fn test_unowned_ring_attach() {
     let (imu, nav, log) = (ring::<Imu>(1), ring::<Nav>(1), ring::<LogEvent>(1));
     let unowned = |ring: &TestRing| RawRing {
-        owner: None,
+        owner: crate::pack::raw::RawOwnerOpt::NONE,
         ..ring.raw()
     };
     let edges = [unowned(&imu)];
@@ -518,7 +517,7 @@ mod region {
             "{:?}",
             String::from_utf8_lossy(made.error())
         );
-        assert!(made.table.len > 0 && made.table.owner.is_some());
+        assert!(made.table.len > 0 && made.table.owner.into_owner().is_some());
         let region = bytes(&made.table);
         assert!(region.windows(3).any(|w| w == b"cmd"), "the ctor's buffer");
     }

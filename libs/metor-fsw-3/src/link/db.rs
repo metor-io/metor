@@ -88,13 +88,13 @@ impl DbCommand {
     /// name and the schema it is sent with.
     fn resolve<'a>(&'a self, records: &Records) -> Result<(&'a str, RecordSchema), RecordError> {
         match self {
-            Self::Msg(name) => {
-                records.msg_command(name)?;
-                let def = records
-                    .get(name)
-                    .ok_or_else(|| RecordError::Unknown(name.clone()))?;
-                Ok((name, def.schema.clone()))
-            }
+            Self::Msg(name) => match records.get(name) {
+                Some(def) if matches!(def.schema, RecordSchema::Msg { .. }) => {
+                    Ok((name, def.schema.clone()))
+                }
+                Some(_) => Err(RecordError::Frame(name.clone())),
+                None => Err(RecordError::Unknown(name.clone())),
+            },
             Self::Frame { frame, port } => Ok((frame, records.frame_at(frame, port)?)),
         }
     }
@@ -134,6 +134,15 @@ pub struct Db {
     /// The temporary directory a deleted-on-exit database without a `path`
     /// lives in, locked while the link runs.
     scratch: Option<ScratchDir>,
+}
+
+impl core::fmt::Debug for Db {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Db")
+            .field("listen", &self.params.listen)
+            .field("path", &self.params.path)
+            .finish()
+    }
 }
 
 impl Db {
@@ -272,6 +281,7 @@ pub async fn db(
             false
         };
         if !future::or(stopped, ready).await {
+            ingest(&db, inputs, &sinks, &mut status);
             break;
         }
         ingest(&db, inputs, &sinks, &mut status);
@@ -295,11 +305,11 @@ pub async fn db(
 fn describe(db: &DB, commands: &[(&str, RecordSchema)], log: &mut Log) -> Vec<CommandInfo> {
     commands
         .iter()
-        .map(|(record, schema)| {
+        .filter_map(|(record, schema)| {
             if let RecordSchema::Frame { vtable, metadata } = schema {
-                register_frame(db, record, vtable, metadata, log);
+                register_frame(db, record, vtable, metadata, log)?;
             }
-            schema.command(record)
+            Some(schema.command(record))
         })
         .collect()
 }
@@ -423,10 +433,7 @@ fn ingest(db: &DB, inputs: &mut DynInputs<Notifier>, sinks: &[Sink], status: &mu
                 (Sink::Table(id), Ok(bytes)) => db.ingest_table(*id, bytes).is_ok(),
                 (Sink::Msg(id), Ok(bytes)) => db.push_msg(Timestamp::now(), *id, bytes).is_ok(),
             };
-            match stored {
-                true => status.records += 1,
-                false => status.refused += 1,
-            }
+            if stored { status.records += 1 } else { status.refused += 1 }
         }
     }
 }

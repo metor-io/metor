@@ -8,17 +8,14 @@ use crate::disruptor::ArcAtomic;
 
 /// A lock-free-read linked list of immutable nodes, newest first.
 ///
-/// Safety model: every pointer in the chain owns one strong count, and a
-/// published node's `prev` is never mutated. `push` only *transfers* the
-/// head's count into the new node's `prev`, so it never decrements and can
-/// run lock-free against readers. Structural edits ([`Self::unlink`],
-/// [`Self::insert_older`]) are the only operations that release a count a
-/// reader might be acquiring; they rebuild fresh shells for nodes newer
-/// than the edit point (sharing everything older) and swap `head` under
-/// the write half of `lock`, while [`Self::head`]/[`Self::iter`] acquire
-/// their `Arc` under the read half. Readers mid-iteration keep the old
-/// spine alive through ordinary `Arc` counts and finish on a consistent
-/// snapshot.
+/// Every pointer in the chain owns one strong count, and a published node's
+/// `prev` link is never mutated. [`Self::push`] transfers the head's count into
+/// the new node's `prev` without decrementing, so it runs lock-free against
+/// readers. Structural edits ([`Self::replace`]) rebuild fresh shells for nodes
+/// newer than the deepest change (sharing everything older) and swap `head`
+/// under the write half of `lock`, while [`Self::head`] and [`Self::iter`]
+/// acquire their `Arc` under the read half. Readers mid-iteration keep the old
+/// spine alive through ordinary `Arc` reference counts.
 pub struct AtomicStack<T> {
     head: ArcAtomic<AtomicNode<T>>,
     lock: RwLock<()>,
@@ -63,38 +60,6 @@ impl<T> AtomicStack<T> {
         }
     }
 
-    pub fn try_push(&self, val: T) -> Result<(), T> {
-        let new_node = ManuallyDrop::new(Arc::new(AtomicNode {
-            value: val,
-            prev: PrevLink(ArcAtomic::null()),
-        }));
-
-        let head_ptr = self.head.ptr.load(Ordering::Acquire);
-        new_node.prev.0.ptr.store(head_ptr, Ordering::Relaxed);
-        match self.head.ptr.compare_exchange_weak(
-            head_ptr,
-            Arc::as_ptr(&new_node) as *mut _,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                let new_node = ManuallyDrop::into_inner(new_node);
-                // The head's count only becomes ours on CAS success; clear
-                // the borrowed pointer so the drop below doesn't release a
-                // count the stack still owns.
-                new_node
-                    .prev
-                    .0
-                    .ptr
-                    .store(std::ptr::null_mut(), Ordering::Relaxed);
-                let node = Arc::into_inner(new_node)
-                    .expect("we are the only ones meant to have this");
-                Err(node.value)
-            }
-        }
-    }
-
     pub fn iter(&self) -> AtomicStackIter<T> {
         let _guard = self.lock.read().unwrap();
         AtomicStackIter {
@@ -116,35 +81,13 @@ impl<T> AtomicStack<T> {
 }
 
 impl<T: Clone> AtomicStack<T> {
-    /// Remove `victim` from the stack. Returns false if it is no longer
-    /// reachable from the head.
+    /// Atomically removes `victims` and inserts `values` ordered by `newer`.
     ///
-    /// Shells newer than `victim` are rebuilt, so their `Arc` identity
-    /// changes; nodes older than `victim` are shared untouched. Callers
-    /// must not unlink the node a writer is appending to — the writer
-    /// would keep writing into the detached node's storage.
-    pub fn unlink(&self, victim: &Arc<AtomicNode<T>>) -> bool {
-        self.splice(victim, SpliceKind::Remove)
-    }
-
-    /// Insert `value` directly older than `succ`. Returns false if `succ`
-    /// is no longer reachable from the head.
-    ///
-    /// `succ` and everything newer are rebuilt as fresh shells; nodes
-    /// older than `succ` are shared untouched.
-    pub fn insert_older(&self, succ: &Arc<AtomicNode<T>>, value: T) -> bool {
-        self.splice(succ, SpliceKind::InsertOlder(value))
-    }
-
-    /// Remove every node in `victims` and insert `values`, in one swap of
-    /// the head, so a reader sees the stack either before the edit or
-    /// after it. This is how cached data gives way to whatever supersedes
-    /// it without a moment where neither is linked. Returns false, changing
-    /// nothing, if any victim is no longer reachable from the head.
-    ///
-    /// Each value lands directly older than the last node `newer` says is
-    /// newer than it, or at the bottom when none is. Shells above the
-    /// deepest edit are rebuilt, as for [`Self::unlink`].
+    /// Returns `false` without modifying the stack if any victim is no longer
+    /// reachable from the head. Each inserted value is placed directly older
+    /// than the last node for which `newer(existing, value)` returns `true`, or
+    /// at the tail when none matches. Nodes above the deepest edit are rebuilt
+    /// as fresh shells; older nodes are shared unchanged.
     pub fn replace(
         &self,
         victims: &[Arc<AtomicNode<T>>],
@@ -229,90 +172,6 @@ impl<T: Clone> AtomicStack<T> {
             // A concurrent push won the head; rebuild including its nodes.
         }
     }
-
-    fn splice(&self, boundary: &Arc<AtomicNode<T>>, kind: SpliceKind<T>) -> bool {
-        let _guard = self.lock.write().unwrap();
-        let boundary_ptr = Arc::as_ptr(boundary);
-        loop {
-            let head_ptr = self.head.ptr.load(Ordering::Acquire);
-
-            // Collect the prefix strictly newer than `boundary`. Under the
-            // write lock the only concurrent mutator is `push`, which never
-            // decrements, so every pointer in the chain stays valid.
-            let mut prefix: Vec<Arc<AtomicNode<T>>> = Vec::new();
-            let mut cursor_ptr = head_ptr;
-            let mut found = false;
-            while !cursor_ptr.is_null() {
-                if std::ptr::eq(cursor_ptr, boundary_ptr) {
-                    found = true;
-                    break;
-                }
-                let cursor = unsafe {
-                    Arc::increment_strong_count(cursor_ptr);
-                    Arc::from_raw(cursor_ptr)
-                };
-                cursor_ptr = cursor.prev.0.ptr.load(Ordering::Acquire);
-                prefix.push(cursor);
-            }
-            if !found {
-                return false;
-            }
-
-            // The shared tail the new spine hangs off: for a removal the
-            // boundary's elder, for an insertion a fresh node spliced in
-            // above that elder.
-            let mut below: Option<Arc<AtomicNode<T>>> = boundary.prev.0.load_ref(Ordering::Acquire);
-            match &kind {
-                SpliceKind::Remove => {}
-                SpliceKind::InsertOlder(value) => {
-                    below = Some(Arc::new(AtomicNode {
-                        value: value.clone(),
-                        prev: PrevLink(below.map(ArcAtomic::from).unwrap_or_else(ArcAtomic::null)),
-                    }));
-                    below = Some(Arc::new(AtomicNode {
-                        value: boundary.value.clone(),
-                        prev: PrevLink(below.map(ArcAtomic::from).unwrap_or_else(ArcAtomic::null)),
-                    }));
-                }
-            }
-            for node in prefix.iter().rev() {
-                below = Some(Arc::new(AtomicNode {
-                    value: node.value.clone(),
-                    prev: PrevLink(below.map(ArcAtomic::from).unwrap_or_else(ArcAtomic::null)),
-                }));
-            }
-
-            let new_head_ptr = below
-                .as_ref()
-                .map(Arc::as_ptr)
-                .unwrap_or(std::ptr::null());
-            if self
-                .head
-                .ptr
-                .compare_exchange(
-                    head_ptr,
-                    new_head_ptr as *mut _,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                // The stack now owns the new spine's count; release ours on
-                // the old head, which nothing references anymore.
-                std::mem::forget(below);
-                if !head_ptr.is_null() {
-                    drop(unsafe { Arc::from_raw(head_ptr) });
-                }
-                return true;
-            }
-            // A concurrent push won the head; rebuild including its nodes.
-        }
-    }
-}
-
-enum SpliceKind<T> {
-    Remove,
-    InsertOlder(T),
 }
 
 pub struct AtomicNode<T> {
@@ -367,7 +226,7 @@ pub struct AtomicStackIter<T> {
 }
 
 impl<T> AtomicStackIter<T> {
-    pub fn new(cursor: ArcAtomic<AtomicNode<T>>) -> Self {
+    pub(crate) fn new(cursor: ArcAtomic<AtomicNode<T>>) -> Self {
         Self { cursor }
     }
 }
@@ -408,46 +267,31 @@ mod tests {
     }
 
     #[test]
-    fn unlink_each_position() {
+    fn replace_removes_each_position() {
+        let newer = |a: &i32, b: &i32| a > b;
         for victim in 0..4 {
             let stack = AtomicStack::new();
             for i in 0..4 {
                 stack.push(i);
             }
             let node = node_at(&stack, victim);
-            assert!(stack.unlink(&node));
+            assert!(stack.replace(std::slice::from_ref(&node), vec![], newer));
             let expected: Vec<i32> = (0..4).rev().filter(|v| *v != victim).collect();
             assert_eq!(contents(&stack), expected);
-            // A second unlink of the same node finds nothing.
-            assert!(!stack.unlink(&node));
+            assert!(!stack.replace(&[node], vec![], newer));
         }
     }
 
     #[test]
-    fn unlink_only_node_empties_stack() {
+    fn replace_only_node_empties_stack() {
+        let newer = |a: &i32, b: &i32| a > b;
         let stack = AtomicStack::new();
         stack.push(7);
         let node = node_at(&stack, 7);
-        assert!(stack.unlink(&node));
+        assert!(stack.replace(&[node], vec![], newer));
         assert_eq!(contents(&stack), Vec::<i32>::new());
         stack.push(8);
         assert_eq!(contents(&stack), vec![8]);
-    }
-
-    #[test]
-    fn insert_older_each_position() {
-        for succ in 0..4 {
-            let stack = AtomicStack::new();
-            for i in 0..4 {
-                stack.push(i);
-            }
-            let node = node_at(&stack, succ);
-            assert!(stack.insert_older(&node, 100));
-            let mut expected: Vec<i32> = (0..4).rev().collect();
-            let pos = expected.iter().position(|v| *v == succ).unwrap();
-            expected.insert(pos + 1, 100);
-            assert_eq!(contents(&stack), expected);
-        }
     }
 
     /// Values are kept in order, as the timestamped nodes they stand for.
@@ -484,20 +328,8 @@ mod tests {
     }
 
     #[test]
-    fn unlink_frees_the_node() {
-        let stack = AtomicStack::new();
-        for i in 0..3 {
-            stack.push(i);
-        }
-        let node = node_at(&stack, 1);
-        let weak = Arc::downgrade(&node);
-        assert!(stack.unlink(&node));
-        drop(node);
-        assert!(weak.upgrade().is_none(), "unlinked node still referenced");
-    }
-
-    #[test]
-    fn reader_snapshot_survives_unlink() {
+    fn reader_snapshot_survives_replace() {
+        let newer = |a: &i32, b: &i32| a > b;
         let stack = AtomicStack::new();
         for i in 0..4 {
             stack.push(i);
@@ -505,17 +337,16 @@ mod tests {
         let mut iter = stack.iter();
         assert_eq!(*iter.next().unwrap().value(), 3);
         let node = node_at(&stack, 2);
-        assert!(stack.unlink(&node));
+        assert!(stack.replace(&[node], vec![], newer));
         // The in-flight iterator still sees the old spine, including the
-        // unlinked node; a fresh iterator does not.
+        // removed node; a fresh iterator does not.
         assert_eq!(*iter.next().unwrap().value(), 2);
         assert_eq!(*iter.next().unwrap().value(), 1);
         assert_eq!(contents(&stack), vec![3, 1, 0]);
     }
 
-    /// Pushes a long chain and drops it, exercising `PrevLink`'s *iterative*
-    /// teardown (a naive recursive drop would overflow the stack on long
-    /// chains). Miri's leak check confirms every node is freed exactly once.
+    /// Pushes a long chain and drops it, exercising `PrevLink`'s iterative
+    /// teardown. Miri's leak check confirms every node is freed exactly once.
     #[test]
     fn deep_chain_teardown_sync() {
         let len = if cfg!(miri) { 200 } else { 100_000 };
@@ -528,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_readers_writer_and_splices() {
+    fn concurrent_readers_writer_and_replaces() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         // Miri is ~50-100x slower, so shrink the workload there while keeping
@@ -536,7 +367,7 @@ mod tests {
         let initial = if cfg!(miri) { 16 } else { 32 };
         let reader_threads = if cfg!(miri) { 2 } else { 4 };
         let writer_limit = if cfg!(miri) { 1_200 } else { 21_000 };
-        let splices = if cfg!(miri) { 40 } else { 500 };
+        let replaces = if cfg!(miri) { 40 } else { 500 };
 
         let stack = Arc::new(AtomicStack::new());
         for i in 0..initial {
@@ -572,17 +403,13 @@ mod tests {
             })
         };
 
-        // Splice loop: repeatedly unlink the oldest node and re-insert a
-        // replacement above the new oldest, exercising rebuilds while
-        // readers and the writer run.
-        for _ in 0..splices {
+        let newer = |a: &i32, b: &i32| a > b;
+        for _ in 0..replaces {
             let Some(oldest) = stack.iter().last() else {
                 continue;
             };
-            stack.unlink(&oldest);
-            if let Some(tail) = stack.iter().last() {
-                stack.insert_older(&tail, *oldest.value());
-            }
+            let val = *oldest.value();
+            stack.replace(&[oldest], vec![val], newer);
         }
         stop.store(true, Ordering::Relaxed);
         for reader in readers {

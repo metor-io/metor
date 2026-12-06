@@ -43,14 +43,18 @@ pub struct Coordinator {
     pub(super) rings: Vec<RingBuffer>,
 }
 
-impl Coordinator {
-    /// Returns the number of rings allocated.
-    ///
-    /// There is one ring per output port, plus one status ring per system.
-    pub fn ring_count(&self) -> usize {
-        self.rings.len()
+impl core::fmt::Debug for Coordinator {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Coordinator")
+            .field("systems", &self.entries.len())
+            .field("clock", &self.clock)
+            .field("cycle", &self.cycle)
+            .field("rings", &self.rings.len())
+            .finish()
     }
+}
 
+impl Coordinator {
     /// Returns each system's id and why it ended, or `None` while it runs, in
     /// step order.
     pub fn systems(&self) -> impl Iterator<Item = (&str, Option<&EndReason>)> {
@@ -85,21 +89,42 @@ impl Coordinator {
 
     /// Runs cycles until `stop` completes.
     ///
-    /// Under a wall clock, each cycle sleeps out the rest of its time budget.
-    /// If a cycle overruns, or the clock is simulated, it yields instead.
+    /// Under a wall clock, each cycle sleeps out the rest of its time budget
+    /// (waking early if `stop` completes). If a cycle overruns, or the clock
+    /// is simulated, it yields instead.
     pub async fn run(&mut self, stop: impl Future<Output = ()>) {
         let mut stop = pin!(stop);
-        let budget = self.clock.cycle_budget();
+        let mut pacing = self
+            .clock
+            .cycle_budget()
+            .map(|b| (b, Instant::now() + b));
         loop {
-            let started = Instant::now();
             let now = self.now();
             self.step(now);
-            let elapsed = started.elapsed();
-            match budget {
-                Some(budget) if elapsed < budget => stellarator::sleep(budget - elapsed).await,
-                _ => stellarator::yield_now().await,
-            }
-            if poll_once(stop.as_mut()).await.is_some() {
+            let stopped = if let Some((budget, deadline)) = &mut pacing
+                && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            {
+                let stopped = futures_lite::future::or(
+                    async {
+                        stop.as_mut().await;
+                        true
+                    },
+                    async {
+                        stellarator::sleep(remaining).await;
+                        false
+                    },
+                )
+                .await;
+                *deadline += *budget;
+                stopped
+            } else {
+                if let Some((budget, deadline)) = &mut pacing {
+                    *deadline = Instant::now() + *budget;
+                }
+                stellarator::yield_now().await;
+                poll_once(stop.as_mut()).await.is_some()
+            };
+            if stopped {
                 return;
             }
         }

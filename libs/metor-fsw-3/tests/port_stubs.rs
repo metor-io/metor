@@ -9,7 +9,7 @@ use metor_fsw_3::coordinator::SystemTable;
 use metor_fsw_3::dl::PackRef;
 use metor_fsw_3::pack::def::PackDef;
 use metor_fsw_3::zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
-use metor_fsw_3::{ABI_VERSION, Frame, Input, Output, SystemParams, Timestamp, system};
+use metor_fsw_3::{Frame, Input, Output, SystemParams, Timestamp, system};
 use serde_json::{Value, json};
 
 #[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -55,7 +55,7 @@ fn ports_stub() -> String {
     let mut table = SystemTable::new();
     table.register("adcs", adcs(), || ()).expect("valid");
     let reference = PackRef::dylib("ports".into(), "ports".into(), "unused".into());
-    render(&reference, ABI_VERSION, &PackDef::from_table(&table)).expect("renders")
+    render(&reference, &PackDef::from_table(&table)).expect("renders")
 }
 
 fn config_dir() -> PathBuf {

@@ -66,11 +66,9 @@ pub enum MakeError {
         requested_len: usize,
         available: Option<usize>,
     },
-    #[error("resource `{id}`: {message}")]
-    Resource { id: String, message: String },
     #[error("`{system}` feeds io_submit but holds no `Cap` made in this process")]
     NoIoMember { system: String },
-    #[error("the pack's create {0}")]
+    #[error("pack constructor failed: {0}")]
     Pack(String),
     #[error("binding `{addr}`: {message}")]
     Bind { addr: String, message: String },

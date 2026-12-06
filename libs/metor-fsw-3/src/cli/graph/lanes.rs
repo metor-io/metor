@@ -35,9 +35,9 @@ impl Span {
 /// The most spans [`exact`] orders.
 const EXACT: usize = 12;
 
-/// The column of each span, 0 beside the boxes: of [`nest`] and, for up to
-/// [`EXACT`] spans, [`exact`], the layout with the fewest crossings, then
-/// the narrowest.
+/// Assigns each span a column (0 beside the boxes), choosing the layout with
+/// the fewest crossings and then the narrowest width (using exact search for
+/// small graphs and nesting otherwise).
 pub fn pack(spans: &[Span]) -> Vec<usize> {
     let nested = nest(spans);
     if spans.len() > EXACT {
@@ -71,8 +71,9 @@ fn nest(spans: &[Span]) -> Vec<usize> {
     placed
 }
 
-/// Spans in `order` from the boxes out, each one column past the outermost
-/// span it overlaps, so spans that don't overlap share columns.
+/// Places spans in `order` from innermost to outermost, assigning each to the
+/// first column outside every overlapping span so non-overlapping spans share
+/// columns.
 fn stack(spans: &[Span], order: &[usize]) -> Vec<usize> {
     let mut columns: Vec<Option<usize>> = vec![None; spans.len()];
     for &i in order {

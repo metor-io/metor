@@ -9,14 +9,14 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use maitake_sync::wait_queue::WaitOwned;
-use metor_fsw_3_ring::{NoWake, Notifier, View, WakeSink};
+use metor_fsw_3_ring::{NoWake, Notifier, ReadError, View};
 
 use super::{DynInputs, Input};
 use crate::record::Payload;
 
 /// The wake sink of an [`Input`]'s views. Only a [`Notifier`] input carries
-/// [`Waiters`].
-pub trait InputWake: WakeSink + Clone + 'static {
+/// waiter slots.
+pub trait InputWake: Clone + 'static {
     /// What the input keeps to wait on its views.
     type Waiters;
 
@@ -41,6 +41,14 @@ impl InputWake for Notifier {
 /// One wait slot per producer, each beside the [`Notifier`] that re-arms it.
 pub struct Waiters {
     slots: Vec<(Notifier, Pin<Box<Option<WaitOwned>>>)>,
+}
+
+impl core::fmt::Debug for Waiters {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Waiters")
+            .field("len", &self.slots.len())
+            .finish()
+    }
 }
 
 impl Waiters {
@@ -98,16 +106,27 @@ impl<R: Readiness> Drop for Waiting<'_, R> {
     }
 }
 
-impl<T: Payload + ?Sized> Readiness for Input<T, Notifier> {
-    type Output = usize;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
-        if let Some(at) = self.ready() {
-            return Poll::Ready(at);
-        }
+impl<T: Payload + ?Sized> Input<T, Notifier> {
+    fn arm_and_check(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
         self.waiters.poll(cx);
         // Writers may publish while notification waits are being armed.
-        self.ready().map_or(Poll::Pending, Poll::Ready)
+        match self.ready() {
+            Ok(Some(index)) => Poll::Ready(Ok(index)),
+            Err(err) => Poll::Ready(Err(err)),
+            Ok(None) => Poll::Pending,
+        }
+    }
+}
+
+impl<T: Payload + ?Sized> Readiness for Input<T, Notifier> {
+    type Output = Result<usize, ReadError>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ReadError>> {
+        match self.ready() {
+            Ok(Some(index)) => Poll::Ready(Ok(index)),
+            Err(err) => Poll::Ready(Err(err)),
+            Ok(None) => self.arm_and_check(cx),
+        }
     }
 
     fn clear_waiters(&mut self) {
@@ -120,7 +139,12 @@ impl Readiness for DynInputs<Notifier> {
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         for (_, input) in &mut self.ports {
-            if input.poll_ready(cx).is_ready() {
+            if !matches!(input.ready(), Ok(None)) {
+                return Poll::Ready(());
+            }
+        }
+        for (_, input) in &mut self.ports {
+            if input.arm_and_check(cx).is_ready() {
                 return Poll::Ready(());
             }
         }

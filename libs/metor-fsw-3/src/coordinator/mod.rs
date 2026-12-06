@@ -21,8 +21,6 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use build::RING_BYTES;
-#[cfg(feature = "host")]
-pub(crate) use config::Adapters;
 pub use config::{
     Adapter, BuildOptions, ChannelConfig, ChannelName, ChannelNameTooLong, Clock,
     CoordinatorConfig, DEFAULT_RING_DEPTH, InputConfig, InvalidWallRate, Location, OutputConfig,

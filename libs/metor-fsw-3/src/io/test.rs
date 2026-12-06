@@ -14,7 +14,7 @@ use metor_proto::types::Timestamp;
 use super::arena::Arena;
 use super::cap::{Cap, Handle, Interface};
 use super::{
-    Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token, TtyConfig,
+    Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token,
 };
 use crate::coordinator::MakeError;
 use crate::port::{Input, Output, ring_capacity};
@@ -43,12 +43,11 @@ fn reader<T: Record>(ring: &RingBuffer) -> Input<T> {
 }
 
 /// The test's end of a [`cap`].
+#[derive(Debug)]
 pub struct TestIo {
     io: Io,
     port: TestPort,
     now: Timestamp,
-    sq: Input<Sqe>,
-    submitted: Vec<Sqe>,
     _rings: [RingBuffer; 2],
 }
 
@@ -60,7 +59,7 @@ pub fn cap<K: Interface>() -> (Cap<K>, TestIo) {
 
 /// A [`cap`] whose system may have `ops` ops in flight.
 pub fn cap_with_ops<K: Interface>(ops: u16) -> (Cap<K>, TestIo) {
-    let (sq_ring, cq_ring) = (ring::<Sqe>(2, ops), ring::<Cqe>(1, ops));
+    let (sq_ring, cq_ring) = (ring::<Sqe>(1, ops), ring::<Cqe>(1, ops));
     let arena = Rc::new(Arena::new());
     let io = Io::new(writer(&sq_ring), reader(&cq_ring), arena.clone(), ops);
     let port = TestPort {
@@ -75,11 +74,9 @@ pub fn cap_with_ops<K: Interface>(ops: u16) -> (Cap<K>, TestIo) {
     };
     let cap = Cap::new(Handle::new(io.next_grant(), io.clone()));
     let test = TestIo {
-        sq: reader(&sq_ring),
         io,
         port,
         now: Timestamp(0),
-        submitted: Vec::new(),
         _rings: [sq_ring, cq_ring],
     };
     (cap, test)
@@ -95,31 +92,22 @@ impl TestIo {
         state
     }
 
-    /// The ops the system has not taken back yet.
+    /// Returns the number of operations still in flight.
     pub fn in_flight(&self) -> usize {
         self.io.in_flight()
     }
 
-    /// Advances time, lands the timeouts it passes, and lends the queue's
-    /// other end, for the test to answer once.
+    /// Advances time, completes expired timeouts, and returns the port so the
+    /// test can answer pending requests.
     pub fn turn(&mut self) -> &mut TestPort {
         self.now = Timestamp(self.now.0 + TURN_MICROS);
-        self.submitted = self.sq.drain().flatten().collect();
         self.port.tick(self.now);
         &mut self.port
     }
-
-    /// The ops the last turn took.
-    pub fn submitted(&self) -> &[Sqe] {
-        &self.submitted
-    }
-
-    pub fn now(&self) -> Timestamp {
-        self.now
-    }
 }
 
-/// An op the test has not answered yet.
+/// An operation the test has not answered yet.
+#[derive(Debug)]
 struct Held {
     token: Token,
     handle: RawHandle,
@@ -127,33 +115,45 @@ struct Held {
     span: Span,
 }
 
-/// The other end of a system's queue: the test answers its ops one by one.
-/// Timeouts land on their own as turns pass, as the dispatch lands them.
+/// The host side of a system's IO queue for unit tests.
+///
+/// Timeouts complete automatically as turns advance, matching dispatch.
 pub struct TestPort {
     requests: Input<Sqe>,
     replies: Output<Cqe>,
     arena: Rc<Arena>,
     held: Vec<Held>,
-    /// Each timeout in flight and when it lands.
+    /// In-flight timeouts and their deadlines.
     timers: Vec<(Token, Timestamp)>,
     now: Timestamp,
     cursor: usize,
-    /// The handles `Request::open` has handed out.
+    /// Handles allocated by `Request::open`.
     opened: u16,
 }
 
+impl core::fmt::Debug for TestPort {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TestPort")
+            .field("held", &self.held.len())
+            .field("timers", &self.timers.len())
+            .field("now", &self.now)
+            .finish()
+    }
+}
+
 impl TestPort {
-    /// Starts a pass over the ops waiting for an answer, oldest first. A
-    /// cancel completes its target `Canceled` and is never lent.
+    /// Returns an iterator over pending operations in FIFO order.
+    ///
+    /// Cancel operations immediately complete their targets with `Canceled`
+    /// and are not yielded.
     pub fn requests(&mut self) -> Requests<'_> {
         self.take();
         self.cursor = 0;
         Requests { port: self }
     }
 
-    /// Takes what the system submitted since the last turn, timing its
-    /// timeouts from that turn, then lands those due at `now`. One a full
-    /// CQ refuses lands on a later turn.
+    /// Collects newly submitted operations, then completes timeouts due at
+    /// `now`. Timeouts blocked by a full CQ retry on a later turn.
     fn tick(&mut self, now: Timestamp) {
         self.take();
         self.now = now;
@@ -212,6 +212,7 @@ fn cancel(held: &mut Vec<Held>, timers: &mut Vec<(Token, Timestamp)>, token: Tok
 }
 
 /// One pass over a [`TestPort`]'s ops.
+#[derive(Debug)]
 pub struct Requests<'a> {
     port: &'a mut TestPort,
 }
@@ -233,6 +234,7 @@ impl Requests<'_> {
 }
 
 /// An op to answer. Dropped unanswered, it waits for the next pass.
+#[derive(Debug)]
 pub struct Request<'a> {
     port: &'a mut TestPort,
     at: usize,
@@ -299,13 +301,12 @@ impl Drop for Request<'_> {
 }
 
 /// A serial device that replies from a script and records every write.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ScriptedUart {
     script: VecDeque<Vec<u8>>,
     written: Vec<Vec<u8>>,
     fail_write: Option<Errno>,
     short_write: Option<usize>,
-    config: Option<TtyConfig>,
     connects: usize,
 }
 
@@ -344,10 +345,6 @@ impl ScriptedUart {
         &self.written
     }
 
-    pub fn config(&self) -> Option<TtyConfig> {
-        self.config
-    }
-
     /// How many connects it has answered.
     pub fn connects(&self) -> usize {
         self.connects
@@ -377,11 +374,7 @@ impl ScriptedUart {
                     None => continue,
                 },
                 Op::Write { .. } => self.tx(req.buf()),
-                Op::TtyConfigure(cfg) => {
-                    self.config = Some(cfg);
-                    Ok(0)
-                }
-                Op::TtyFlush(_) | Op::Close => Ok(0),
+                Op::TtyConfigure(_) | Op::TtyFlush(_) | Op::Close => Ok(0),
                 _ => Err(IoError::Unsupported),
             };
             req.done(result);

@@ -1,5 +1,6 @@
 //! [`Sample`], an input that is read once per cycle and then held.
 
+use core::borrow::Borrow;
 use core::cell::Cell;
 
 use super::{Input, InputWake};
@@ -10,6 +11,7 @@ use crate::log::Log;
 ///
 /// The value is refreshed once per cycle, before the system runs. It keeps the
 /// last record until a newer one arrives.
+#[derive(Debug)]
 pub struct Sample<T: Frame + Copy> {
     value: Cell<Option<T>>,
 }
@@ -27,7 +29,7 @@ impl<T: Frame + Copy> Sample<T> {
     /// Keeps the previous value if nothing arrived or the read failed.
     pub(crate) fn refresh<W: InputWake>(&self, input: &mut Input<T, W>) {
         match input.latest() {
-            Ok(Some(record)) => self.value.set(Some(*record)),
+            Ok(Some(record)) => self.value.set(Some(*record.borrow())),
             Ok(None) => {}
             Err(err) => Log.fault("sample", err.to_string()),
         }
@@ -35,6 +37,7 @@ impl<T: Frame + Copy> Sample<T> {
 }
 
 /// A bound [`Sample`] and the input that fills it.
+#[derive(Debug)]
 pub struct SampledInput<T: Frame + Copy, W: InputWake> {
     pub(crate) input: Input<T, W>,
     pub(crate) sample: Sample<T>,

@@ -30,10 +30,21 @@ const POLL: Duration = Duration::from_millis(50);
 const GRACE: Duration = Duration::from_secs(5);
 
 /// A running target process. Dropping it kills the process.
+#[derive(Debug)]
 pub struct TargetProcess {
     pub namespace: String,
     process: Child,
     drains: Vec<JoinHandle<()>>,
+}
+
+fn format_duration(d: Duration) -> String {
+    match (d.as_secs(), d.subsec_nanos()) {
+        (s, 0) => format!("{s}s"),
+        (0, ns) if ns % 1_000_000 == 0 => format!("{}ms", ns / 1_000_000),
+        (0, ns) => format!("{ns}ns"),
+        (s, ns) if ns % 1_000_000 == 0 => format!("{s}s{}ms", ns / 1_000_000),
+        (s, ns) => format!("{s}s{ns}ns"),
+    }
 }
 
 /// Returns the command-line arguments for one child.
@@ -46,15 +57,9 @@ pub fn member_argv(envelope: &Path, namespace: &str, overrides: &Run) -> Vec<OsS
             "--cycles",
             overrides.cycles.map(|cycles| cycles.to_string()),
         ),
-        (
-            "--for",
-            overrides.run_for.map(|span| span.as_secs_f64().to_string()),
-        ),
+        ("--for", overrides.run_for.map(format_duration)),
         ("--wall", overrides.wall.map(|rate| rate.get().to_string())),
-        (
-            "--sim-dt",
-            overrides.sim_dt.map(|dt| dt.as_secs_f64().to_string()),
-        ),
+        ("--sim-dt", overrides.sim_dt.map(format_duration)),
         ("--epoch", overrides.epoch.map(|at| at.to_string())),
     ];
     let deterministic = overrides.deterministic.then(|| "--deterministic".into());
@@ -127,12 +132,37 @@ pub fn spawn_all(
         .collect()
 }
 
+/// Sends `SIGINT` to `child`.
+pub(super) fn send_sigint(child: &Child) {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: `kill` takes a positive pid and a signal number and touches no memory.
+        unsafe { libc::kill(pid, libc::SIGINT) };
+    }
+}
+
+/// Sends `SIGINT` to `child` and waits up to [`GRACE`] before killing it.
+pub(super) fn stop_gracefully(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    send_sigint(child);
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl TargetProcess {
     /// Sends the child SIGINT. The parent forwards its own interrupt this way.
     fn interrupt(&self) {
-        // SAFETY: `kill` takes a pid and a signal number and does not touch
-        // memory.
-        unsafe { libc::kill(self.process.id() as i32, libc::SIGINT) };
+        send_sigint(&self.process);
     }
 }
 
@@ -165,7 +195,7 @@ pub fn each_line(reader: impl Read, mut f: impl FnMut(&str)) {
 /// Waits for every child to exit.
 ///
 /// When one fails, or this process gets SIGINT, the rest are asked to stop
-/// with SIGINT, and killed after [`GRACE`], so each still reports its
+/// with SIGINT, and killed after the grace period, so each still reports its
 /// summary. Returns the namespace of every child that failed on its own; a
 /// child stopped this way has not failed.
 pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
@@ -173,6 +203,11 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
     let mut asked = vec![false; children.len()];
     let mut stopping: Option<Instant> = None;
     while exits.iter().any(Option::is_none) {
+        for (child, exit) in children.iter_mut().zip(&mut exits) {
+            if exit.is_none() {
+                *exit = child.process.try_wait().ok().flatten();
+            }
+        }
         let failing = exits
             .iter()
             .zip(&asked)
@@ -182,12 +217,12 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
             ask_to_stop(&children, &exits, &mut asked);
         }
         let overdue = stopping.is_some_and(|since| since.elapsed() > GRACE);
-        for (child, exit) in children.iter_mut().zip(&mut exits) {
-            if exit.is_none() && overdue {
-                let _ = child.process.kill();
-            }
-            if exit.is_none() {
-                *exit = child.process.try_wait().ok().flatten();
+        if overdue {
+            for (child, exit) in children.iter_mut().zip(&mut exits) {
+                if exit.is_none() {
+                    let _ = child.process.kill();
+                    *exit = child.process.try_wait().ok().flatten();
+                }
             }
         }
         if exits.iter().any(Option::is_none) {
@@ -200,10 +235,7 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
         .filter(|(_, (exit, asked))| !**asked && !exit.is_some_and(|status| status.success()))
         .map(|(child, _)| child.namespace.clone())
         .collect();
-    match failed.is_empty() {
-        true => Ok(()),
-        false => Err(failed),
-    }
+    if failed.is_empty() { Ok(()) } else { Err(failed) }
 }
 
 /// Sends SIGINT to every child still running, and marks it as asked.
@@ -257,13 +289,13 @@ mod tests {
         };
         assert_eq!(
             member_argv(Path::new("d.json"), "fsw", &timed),
-            ["run", "d.json", "--target", "fsw", "--for", "1.5"].map(OsString::from)
+            ["run", "d.json", "--target", "fsw", "--for", "1s500ms"].map(OsString::from)
         );
         let overrides = Run {
-            cycles: Some(3),
+            cycles: core::num::NonZeroU64::new(3),
             wall: crate::WallRate::try_from(50.0).ok(),
             sim_dt: Some(Duration::from_millis(10)),
-            epoch: Some(5),
+            epoch: Some(-5),
             deterministic: true,
             ..Run::default()
         };
@@ -279,9 +311,9 @@ mod tests {
                 "--wall",
                 "50",
                 "--sim-dt",
-                "0.01",
+                "10ms",
                 "--epoch",
-                "5",
+                "-5",
                 "--deterministic"
             ]
             .map(OsString::from)

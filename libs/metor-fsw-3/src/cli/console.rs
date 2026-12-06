@@ -17,7 +17,6 @@ use std::thread::JoinHandle;
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::{LogEvent, LogLevel};
 
-use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 use zerocopy::FromBytes;
 
@@ -108,6 +107,7 @@ impl RunStats {
 }
 
 /// The state of `fsw.console`.
+#[derive(Debug)]
 pub struct Console {
     tx: SyncSender<Message>,
     settings: Settings,
@@ -221,10 +221,10 @@ pub fn system_config(id: &str, systems: &[String]) -> SystemConfig {
     };
     let logs = systems
         .iter()
-        .map(|system| input(LOG_PORT, system.clone(), system));
+        .map(|system| input(LOG_PORT, format!("{LOG_PORT}.{system}"), system));
     let statuses = systems
         .iter()
-        .map(|system| input(STATUS_PORT, format!("{system}.{STATUS_PORT}"), system));
+        .map(|system| input(STATUS_PORT, format!("{STATUS_PORT}.{system}"), system));
     let inputs = logs.chain(statuses).collect();
     SystemConfig {
         inputs,
@@ -349,6 +349,7 @@ pub struct Route {
 /// Events inside a system reach the terminal through its `log` port and the
 /// console instead. While a run is on, lines go through the printer, so the
 /// thread that logged never waits on the terminal.
+#[derive(Debug)]
 pub struct ConsoleLayer {
     pub ui: Ui,
     pub route: Arc<Mutex<Route>>,
@@ -359,13 +360,19 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConsoleLayer {
         if crate::log::has_port() {
             return;
         }
-        let mut fields = Fields::default();
+        let mut fields = crate::log::Fields::default();
         event.record(&mut fields);
+        let system = fields
+            .fields
+            .iter()
+            .position(|(k, _)| k == "system")
+            .map(|i| fields.fields.remove(i).1)
+            .unwrap_or(Cow::Borrowed("metor"));
         let message = Message::Outside {
             level: crate::log::level_of(event.metadata().level()),
-            system: fields.system.unwrap_or(Cow::Borrowed("metor")),
-            message: fields.message,
-            fields: fields.rest,
+            system,
+            message: fields.message.into_owned(),
+            fields: fields.fields,
         };
         let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = &route.tx {
@@ -379,28 +386,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConsoleLayer {
         };
         drop(route);
         print(&message, &origin, &self.ui);
-    }
-}
-
-/// An event's `message`, its `system` if it names one, and the rest.
-#[derive(Default)]
-struct Fields {
-    message: String,
-    system: Option<Cow<'static, str>>,
-    rest: Vec<(Cow<'static, str>, Cow<'static, str>)>,
-}
-
-impl Visit for Fields {
-    fn record_debug(&mut self, field: &Field, value: &dyn core::fmt::Debug) {
-        self.record_str(field, &format!("{value:?}"));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        match field.name() {
-            "message" => self.message = value.to_string(),
-            "system" => self.system = Some(value.to_string().into()),
-            name => self.rest.push((name.into(), value.to_string().into())),
-        }
     }
 }
 
@@ -622,7 +607,7 @@ mod tests {
             .iter()
             .map(|input| input.port.as_str())
             .collect();
-        assert_eq!(names, ["a", "b", "a.status", "b.status"]);
+        assert_eq!(names, ["log.a", "log.b", "status.a", "status.b"]);
         assert_eq!(config.inputs[3].from[0].port, STATUS_PORT);
     }
 

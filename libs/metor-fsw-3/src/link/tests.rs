@@ -1,5 +1,5 @@
 use metor_fsw_3_ring::{NoWake, RingBuffer};
-use metor_proto::types::{PacketId, PacketTy};
+use metor_proto::types::PacketId;
 use zerocopy::IntoBytes;
 
 use crate::DefCx;
@@ -94,7 +94,7 @@ fn ops(params: serde_json::Value) -> Result<u16, DefError> {
 
 #[test]
 fn test_link_ops_follow_the_slots() {
-    let budget = |slots| Ok(ops_for(slots) as u16);
+    let budget = |slots| Ok(ops_for(slots).expect("ops") as u16);
     assert_eq!(ops(serde_json::Value::Null), budget(8), "the default slots");
     assert_eq!(ops(serde_json::json!({ "max_connections": 2 })), budget(2));
     let dialing = serde_json::json!({ "max_connections": 4, "dialing": true });
@@ -172,7 +172,7 @@ struct End {
 
 impl End {
     fn new() -> Self {
-        let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1) as u16);
+        let (ep, io) = cap_with_ops::<Endpoint>(ops_for(1).expect("ops") as u16);
         Self {
             ep,
             io,
@@ -250,7 +250,7 @@ fn test_records_cross_from_publish_to_subscribe() {
     let mut published = Conns::new(mem, &publisher.ep, &announce, 0).expect("fits");
     let mut batcher = Batcher::new(ids, scratch);
     let mut routes = Routes::of(&mut outputs);
-    let tables = routes.ids(PacketTy::Table);
+    let tables = routes.table_ids();
     let (mem, _) = subscriber.make(true);
     let mut subscribed = Conns::new(mem, &subscriber.ep, &[], tables.len()).expect("fits");
 

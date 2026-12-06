@@ -9,7 +9,7 @@ use crate::frame_fields::{ElementError, FieldError, FieldTable, Leaf};
 use crate::system::PortDef;
 
 use super::cal::{Cal, F64_LEN, byte_range, f64_at, read_f64};
-use super::params::{CalParam, FieldMap, MuxParams, OutParam, StampParam, TriggerParam};
+use super::params::{CalParam, FieldMap, MuxParams, OutParam, Stamp, Trigger};
 
 /// The most inputs a mux takes; each is one bit of a `u64` mask.
 pub const MAX_INPUTS: usize = 64;
@@ -27,22 +27,6 @@ pub struct Copy {
     pub cal: Option<u16>,
 }
 
-/// When an output emits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
-    Input(u16),
-    Any,
-    All,
-    Cycle,
-}
-
-/// Where an output's stamp comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stamp {
-    Input(u16),
-    Now,
-}
-
 /// One input: its index in `DynInputs`, its record size, and its stamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InSpec {
@@ -58,8 +42,8 @@ pub struct OutSpec {
     pub copies: Vec<Copy>,
     /// The inputs this output maps, one bit each.
     pub deps: u64,
-    pub on: Trigger,
-    pub stamp: Stamp,
+    pub on: Trigger<u16>,
+    pub stamp: Stamp<u16>,
     pub stamp_at: Option<u32>,
     /// Microseconds.
     pub max_age: Option<i64>,
@@ -110,10 +94,24 @@ pub enum MuxError {
     TooManyCals(usize),
     #[error("`{port}.{a}` and `{port}.{b}` overlap")]
     Overlap { port: String, a: String, b: String },
+    #[error("port `{0}` is listed more than once")]
+    DuplicatePort(String),
 }
 
 /// The most calibrations a mux holds; each `Copy` indexes one by `u16`.
 pub const MAX_CALS: usize = u16::MAX as usize + 1;
+
+/// Rejects any repeated port name.
+fn unique_ports<'a>(ports: impl IntoIterator<Item = &'a str>) -> Result<(), MuxError> {
+    let mut seen = Vec::new();
+    for port in ports {
+        if seen.contains(&port) {
+            return Err(MuxError::DuplicatePort(port.to_string()));
+        }
+        seen.push(port);
+    }
+    Ok(())
+}
 
 impl Plan {
     /// Resolves `params` against the ports and records in `bound`.
@@ -121,6 +119,8 @@ impl Plan {
         if params.inputs.len() > MAX_INPUTS {
             return Err(MuxError::TooManyInputs(params.inputs.len()));
         }
+        unique_ports(params.inputs.iter().map(String::as_str))?;
+        unique_ports(params.outputs.iter().map(|o| o.port.as_str()))?;
         let ins: Vec<(usize, FieldTable)> = params
             .inputs
             .iter()
@@ -140,7 +140,9 @@ impl Plan {
                 stamp_at: table.stamp_at,
             })
             .collect();
-        let order = drain_order(&outs, params.inputs.len());
+        let triggers = trigger_mask(&outs);
+        let mut order: Vec<usize> = (0..params.inputs.len()).collect();
+        order.sort_by_key(|&i| triggers & (1u64 << i) != 0);
         Ok(Self {
             ins,
             outs,
@@ -148,6 +150,18 @@ impl Plan {
             cals,
         })
     }
+
+    /// Bitmask of inputs that trigger at least one output.
+    pub(crate) fn trigger_mask(&self) -> u64 {
+        trigger_mask(&self.outs)
+    }
+}
+
+fn trigger_mask(outs: &[OutSpec]) -> u64 {
+    outs.iter().fold(0, |mask, out| match out.on {
+        Trigger::Input(i) => mask | (1u64 << i),
+        _ => mask,
+    })
 }
 
 fn out_spec(
@@ -164,7 +178,11 @@ fn out_spec(
     for map in &output.fields {
         let input = input_index(names, &map.input)?;
         deps |= 1 << input;
-        let mapped = map_copies(map, input, &ins[input].1, &table, &output.port, cals)?;
+        let src = &ins[usize::from(input)].1;
+        let mapped = match &map.cal {
+            Some(cal) => vec![calibrated_copy(cal, map, input, src, &table, &output.port, cals)?],
+            None => field_copies(map, input, src, &table, &output.port)?,
+        };
         dsts.extend(
             mapped
                 .iter()
@@ -183,23 +201,6 @@ fn out_spec(
         max_age: output.max_age.map(micros),
         len: table.len,
     })
-}
-
-/// The copies of `map`, one per leaf, or one calibrated copy.
-fn map_copies(
-    map: &FieldMap,
-    input: usize,
-    src: &FieldTable,
-    dst: &FieldTable,
-    port: &str,
-    cals: &mut Vec<Cal>,
-) -> Result<Vec<Copy>, MuxError> {
-    match &map.cal {
-        Some(cal) => Ok(vec![calibrated_copy(
-            cal, map, input, src, dst, port, cals,
-        )?]),
-        None => field_copies(map, input, src, dst, port),
-    }
 }
 
 /// Refuses two mappings writing a byte in common, given each copy's
@@ -248,46 +249,31 @@ fn port_table(
     Ok((index, table))
 }
 
-fn input_index(names: &[String], port: &str) -> Result<usize, MuxError> {
-    names
+fn input_index(names: &[String], port: &str) -> Result<u16, MuxError> {
+    let index = names
         .iter()
         .position(|name| name == port)
-        .ok_or_else(|| MuxError::UnknownInput(port.to_string()))
+        .ok_or_else(|| MuxError::UnknownInput(port.to_string()))?;
+    Ok(u16::try_from(index).unwrap_or(u16::MAX))
 }
 
-fn trigger(on: &TriggerParam, names: &[String]) -> Result<Trigger, MuxError> {
+fn trigger(on: &Trigger, names: &[String]) -> Result<Trigger<u16>, MuxError> {
     Ok(match on {
-        TriggerParam::Input(port) => Trigger::Input(to_u16(input_index(names, port)?)),
-        TriggerParam::Any => Trigger::Any,
-        TriggerParam::All => Trigger::All,
-        TriggerParam::Cycle => Trigger::Cycle,
+        Trigger::Input(port) => Trigger::Input(input_index(names, port)?),
+        Trigger::Any => Trigger::Any,
+        Trigger::All => Trigger::All,
+        Trigger::Cycle => Trigger::Cycle,
     })
 }
 
-fn stamp(stamp: &StampParam, names: &[String]) -> Result<Stamp, MuxError> {
+fn stamp(stamp: &Stamp, names: &[String]) -> Result<Stamp<u16>, MuxError> {
     Ok(match stamp {
-        StampParam::Input(port) => Stamp::Input(to_u16(input_index(names, port)?)),
-        StampParam::Now => Stamp::Now,
+        Stamp::Input(port) => Stamp::Input(input_index(names, port)?),
+        Stamp::Now => Stamp::Now,
     })
-}
-
-/// Every input, those that trigger no output first, each group by index.
-fn drain_order(outs: &[OutSpec], count: usize) -> Vec<usize> {
-    let triggers = |i: usize| {
-        outs.iter()
-            .any(|out| matches!(out.on, Trigger::Input(t) if usize::from(t) == i))
-    };
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|&i| triggers(i));
-    order
 }
 
 const _: () = assert!(MAX_INPUTS <= u16::MAX as usize);
-
-/// An input index, which `resolve` keeps below `MAX_INPUTS`.
-fn to_u16(index: usize) -> u16 {
-    u16::try_from(index).unwrap_or(u16::MAX)
-}
 
 fn micros(duration: core::time::Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
@@ -312,11 +298,7 @@ fn relative<'a>(table: &'a FieldTable, path: &'a str) -> Result<Vec<Rel<'a>>, El
 
 /// `relative`, with its error named for `port`.
 fn side<'a>(table: &'a FieldTable, path: &'a str, port: &str) -> Result<Vec<Rel<'a>>, MuxError> {
-    relative(table, path).map_err(|e| named(e, port, path))
-}
-
-fn named(e: ElementError, port: &str, path: &str) -> MuxError {
-    match e {
+    relative(table, path).map_err(|e| match e {
         ElementError::Unknown => MuxError::UnknownField {
             port: port.to_string(),
             path: path.to_string(),
@@ -326,13 +308,13 @@ fn named(e: ElementError, port: &str, path: &str) -> MuxError {
             path: path.to_string(),
             len,
         },
-    }
+    })
 }
 
 /// One copy per leaf of `map`, pairing leaves by relative path.
 fn field_copies(
     map: &FieldMap,
-    input: usize,
+    input: u16,
     src: &FieldTable,
     dst: &FieldTable,
     port: &str,
@@ -348,7 +330,7 @@ fn field_copies(
         });
     }
     let copy = |((_, d), (_, s)): (&Rel<'_>, &Rel<'_>)| Copy {
-        input: to_u16(input),
+        input,
         src: s.offset,
         dst: d.offset,
         len: d.len,
@@ -362,7 +344,7 @@ fn field_copies(
 fn calibrated_copy(
     param: &CalParam,
     map: &FieldMap,
-    input: usize,
+    input: u16,
     src: &FieldTable,
     dst: &FieldTable,
     port: &str,
@@ -372,7 +354,7 @@ fn calibrated_copy(
     let src_at = scalar_f64(src, &map.src, &map.input)?;
     let cal = lower(param, map, src, port)?;
     Ok(Copy {
-        input: to_u16(input),
+        input,
         src: src_at,
         dst: dst_at,
         len: F64_LEN,

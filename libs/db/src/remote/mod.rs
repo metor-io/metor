@@ -1,18 +1,9 @@
-//! Backend-agnostic movement of sealed nodes between a local DB and a
-//! [`NodeStore`](crate::store::NodeStore): on-demand hydration of
-//! remote-only spans and offload of local spans for archival. Which spans
-//! move, and when, is decided by callers (the panel's gap requests, the
-//! tiering engine); this module owns the how.
-//!
-//! It also owns [`forward`], the command forwarder both remote modes share:
-//! an fsw link tails the link's advertised set, a db mirror the peer's. A
-//! db serving a frame command to a subscriber that dials it reuses its
-//! [`tail`].
+//! Transfer of sealed nodes and live command streams between a local [`DB`]
+//! and a remote [`NodeStore`](crate::store::NodeStore) or peer.
 
 mod db;
 mod fsw;
 mod hydrate;
-mod offload;
 mod range;
 
 pub use db::{MirrorEvent, RemoteDb};
@@ -20,19 +11,92 @@ pub use fsw::fsw_stream;
 pub use hydrate::hydrate_span;
 pub use hydrate::{HydratePriority, Hydrator, REQUEST_TTL};
 pub use metor_proto_stellar::{Peer, identify};
-pub use offload::offload_span;
 pub use range::{FetchError, PAGE_BYTES};
 
 use std::sync::Arc;
 
-use metor_proto::types::{IntoLenPacket, LenPacket, PacketId};
-use metor_proto_stellar::PacketSink;
+use metor_proto::schema::Schema;
+use metor_proto::types::{ComponentId, IntoLenPacket, LenPacket, PacketId, PacketTy, Timestamp};
+use metor_proto_stellar::{PacketSink, PacketStream};
 use metor_proto_wkt::{CommandInfo, CommandKind, VTableMsg};
-use stellarator::io::AsyncWrite;
+use stellarator::io::{AsyncWrite, OwnedReader, OwnedWriter};
+use stellarator::net::TcpStream;
 use stellarator::sync::Mutex;
+use tracing::warn;
 
 use crate::disruptor::Reader;
-use crate::{DB, Error, msg_log::MsgLog};
+use crate::store::{NodeKey, NodeStore, SealedNode, StoreError};
+use crate::time_series::TimeSeries;
+use crate::{ConnState, DB, Error, PacketTx, msg_log::MsgLog};
+
+/// Uploads a sealed resident span to `store` and marks it acknowledged.
+///
+/// Returns `Ok(())` once `store` holds a checksum-verified durable copy and
+/// the local manifest records the acknowledgment. Calling this on an
+/// already-acknowledged span is idempotent.
+pub async fn offload_span(
+    time_series: &TimeSeries,
+    store: &dyn NodeStore,
+    component_id: ComponentId,
+    component_name: &str,
+    schema: &Schema<Vec<u64>>,
+    start_ts: Timestamp,
+) -> Result<(), Error> {
+    let manifest = time_series.manifest();
+    let span = manifest
+        .span(start_ts)
+        .filter(|s| s.state == crate::manifest::SpanState::Resident)
+        .ok_or_else(|| StoreError::Other("span is not resident".to_string()))?;
+    let node = time_series
+        .list()
+        .iter()
+        .find(|n| n.timestamps().first() == Some(&start_ts))
+        .ok_or_else(|| StoreError::Other("resident span has no node".to_string()))?;
+    let sealed = SealedNode::from_node(&node, span.seal).ok_or(StoreError::ChecksumMismatch)?;
+    let key = NodeKey {
+        component_id,
+        component_name,
+        schema,
+        start_ts,
+        checksum: span.seal.checksum,
+    };
+    store.put(key, sealed).await?;
+    time_series.mark_acked(start_ts)
+}
+
+/// Reads pushed packets from `rx` and dispatches each through `handle_packet`
+/// until the connection drops, returning the transport error.
+pub(super) async fn ingest(
+    mut rx: PacketStream<OwnedReader<TcpStream>>,
+    mut buf: Vec<u8>,
+    tx: Arc<Mutex<PacketSink<OwnedWriter<TcpStream>>>>,
+    db: &Arc<DB>,
+    mut conn: ConnState,
+    label: &'static str,
+    mut on_packet: impl FnMut(bool),
+) -> Error {
+    let mut resp_pkt = LenPacket::new(PacketTy::Msg, [0; 8], 1024 * 1024);
+    loop {
+        let pkt = match rx.next_grow_max(buf, crate::MAX_PACKET_LEN).await {
+            Ok(pkt) => pkt,
+            Err(err) => return err.into(),
+        };
+        let mut pkt_tx = PacketTx {
+            req_id: pkt.req_id(),
+            tx: tx.clone(),
+            pkt: Some(resp_pkt),
+        };
+        match crate::handle_packet(&pkt, db, &mut pkt_tx, &mut conn).await {
+            Ok(()) => on_packet(true),
+            Err(err) => {
+                warn!(?err, "failed to ingest {label} packet");
+                on_packet(false);
+            }
+        }
+        resp_pkt = pkt_tx.pkt.expect("len pkt taken and not given back");
+        buf = pkt.into_buf().into_inner();
+    }
+}
 
 /// The forwarder for a peer's command set: every id in `ids` is tailed by
 /// [`tail`], each in the shape `commands` describes for it. An id without
@@ -75,9 +139,9 @@ pub(crate) struct CommandTail {
 }
 
 impl CommandTail {
-    /// Tails `id`'s log from now on, creating the log if needed.
+    /// Opens a live tail of `id`'s log, creating the log if needed.
     pub(crate) fn open(db: &DB, id: PacketId, shape: Shape) -> Result<Self, Error> {
-        let log = db.with_state_mut(|s| s.get_or_insert_msg_log(id, &db.path).cloned())?;
+        let log = db.get_or_insert_msg_log(id)?;
         let reader = log.wal_reader();
         Ok(Self {
             id,
@@ -115,15 +179,11 @@ impl Shape {
     }
 }
 
-/// One loop for a whole set of command logs: drain every log's WAL
-/// reader — a fresh reader only ever sees records committed from now on,
-/// so live-edge needs no cursor, and unlike `handle_msg_stream`'s
-/// wait→latest it never coalesces a burst (a `Load`+`Start` pair both
-/// cross) — then park until any log pushes. Sweep-then-wait makes lost
-/// wakes harmless: a push racing the wakeup is caught by the next sweep,
-/// and a push while parked wakes the registered waiter (the log wakes on
-/// `push`, before the persist thread drains it, which is also why the WAL and not
-/// the persisted nodes is what a live tail reads).
+/// Forwards live records from each command log in `tails` to `tx`.
+///
+/// Reads directly from each log's WAL rather than persisted storage so bursts
+/// are delivered in full without coalescing. Drains all available records
+/// before waiting to avoid missed wakeups.
 pub(crate) async fn tail<A: AsyncWrite>(
     mut tails: Vec<CommandTail>,
     tx: Arc<Mutex<PacketSink<A>>>,
@@ -244,14 +304,11 @@ mod tests {
     /// up sealed, 30 stays the live head.
     fn series_with_history(dir: &Path) -> TimeSeries {
         for start in [10i64, 20, 30] {
-            let node =
+            let (_node, mut writer) =
                 TimeSeriesNode::create(dir.join(start.to_string()), Timestamp(start), 8).unwrap();
             for i in 0..4 {
-                node.data
-                    .write(&((start + i) as u64).to_le_bytes())
-                    .unwrap();
-                node.index
-                    .write(&Timestamp(start + i).to_le_bytes())
+                writer
+                    .push(Timestamp(start + i), &((start + i) as u64).to_le_bytes())
                     .unwrap();
             }
         }
@@ -388,7 +445,7 @@ mod tests {
         assert_eq!(sample.data(), 21u64.to_le_bytes());
         // The list is correctly ordered: 30 (head), 20, 10.
         let starts: Vec<i64> = series
-            .list
+            .list()
             .iter()
             .filter_map(|n| n.timestamps().first().map(|t| t.0))
             .collect();
@@ -403,11 +460,12 @@ mod tests {
         stamps: std::ops::RangeInclusive<i64>,
     ) -> SealRecord {
         let start = *stamps.start();
-        let node =
+        let (node, mut writer) =
             TimeSeriesNode::create(dir.join(start.to_string()), Timestamp(start), 8).unwrap();
         for ts in stamps.step_by(10) {
-            node.data.write(&(ts as u64).to_le_bytes()).unwrap();
-            node.index.write(&Timestamp(ts).to_le_bytes()).unwrap();
+            writer
+                .push(Timestamp(ts), &(ts as u64).to_le_bytes())
+                .unwrap();
         }
         let seal = SealRecord::compute(&node).unwrap();
         let schema = schema();

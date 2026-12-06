@@ -1,8 +1,8 @@
 use std::{io::Write, net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::{Parser, Subcommand};
-use metor_proto::vtable;
 use metor_db::{Gather, Server};
+use metor_proto::vtable;
 use miette::IntoDiagnostic;
 use postcard_c_codegen::SchemaExt;
 use tracing::info;
@@ -85,7 +85,7 @@ async fn main() -> miette::Result<()> {
         }
         Commands::GenCpp => {
             let header = postcard_c_codegen::hpp_header(
-                "ELODIN_DB",
+                "METOR_DB",
                 [
                     include_str!("../../postcard-c/postcard.h").to_string(),
                     metor_proto_wkt::InitialTimestamp::to_cpp()?,

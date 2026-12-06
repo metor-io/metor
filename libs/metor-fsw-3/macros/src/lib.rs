@@ -1,5 +1,13 @@
 //! Derive and attribute macros for metor-fsw-3.
 
+#![warn(
+    missing_debug_implementations,
+    clippy::match_bool,
+    clippy::undocumented_unsafe_blocks,
+    rustdoc::broken_intra_doc_links
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::Span;
@@ -79,7 +87,7 @@ pub fn record_derive(input: TokenStream) -> TokenStream {
 /// The derive refuses `Seq`, `Timestamp`, `Abort`, and tuple fields, and
 /// `flatten` on a field whose type is a single param or an array. A
 /// flattened leaf it cannot see through fails the system's definition with
-/// `DefError::EmptyName`, as do two `Cap`s or `Rng`s of one name
+/// `DefError::EmptyName`, as do duplicate `Cap` or `Rng` names
 /// (`DefError::DuplicateParam`) and a `Cap` under a field or an array
 /// (`DefError::NestedCap`).
 ///
@@ -124,8 +132,8 @@ pub fn system_params_derive(input: TokenStream) -> TokenStream {
 /// table.register("nav", nav(), NavState::new)?;
 /// ```
 #[proc_macro_attribute]
-pub fn system(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    system_attr::system(item)
+pub fn system(attr: TokenStream, item: TokenStream) -> TokenStream {
+    system_attr::system(attr, item)
 }
 
 /// Turns an `async fn` into a sequence.
@@ -143,8 +151,37 @@ pub fn system(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// table.register_sequence("arm", arm(), Default::default)?;
 /// ```
 #[proc_macro_attribute]
-pub fn sequence(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    system_attr::sequence(item)
+pub fn sequence(attr: TokenStream, item: TokenStream) -> TokenStream {
+    system_attr::sequence(attr, item)
+}
+
+/// Default snake_case record name, unless `explicit` overrides it.
+pub(crate) fn record_name(ident: &Ident, explicit: Option<String>) -> String {
+    use convert_case::{Case, Casing};
+    explicit.unwrap_or_else(|| ident.to_string().to_case(Case::Snake))
+}
+
+/// Optional `const DEPTH: usize = ...;` override for a derived record.
+pub(crate) fn depth_const(depth: Option<usize>) -> Option<proc_macro2::TokenStream> {
+    depth.map(|depth| quote! { const DEPTH: usize = #depth; })
+}
+
+/// Returns the single field matching `is_stamp`, or an error if more than one matches.
+pub(crate) fn single_timestamp<'a, F, T: quote::ToTokens>(
+    fields: &'a [F],
+    attr: &str,
+    is_stamp: impl Fn(&F) -> bool,
+    span_of: impl Fn(&F) -> &T,
+) -> syn::Result<Option<&'a F>> {
+    let mut stamps = fields.iter().filter(|f| is_stamp(f));
+    let first = stamps.next();
+    if let Some(extra) = stamps.next() {
+        return Err(syn::Error::new_spanned(
+            span_of(extra),
+            format!("only one field can be marked {attr}"),
+        ));
+    }
+    Ok(first)
 }
 
 /// Returns the path generated code uses to reach `metor-fsw-3`.
@@ -155,7 +192,7 @@ pub(crate) fn fsw_crate() -> syn::Result<proc_macro2::TokenStream> {
         Ok(FoundCrate::Itself) => Ok(quote!(::metor_fsw_3)),
         Ok(FoundCrate::Name(name)) => {
             let ident = Ident::new(&name, Span::call_site());
-            Ok(quote!( #ident ))
+            Ok(quote!(::#ident))
         }
         Err(_) => Err(syn::Error::new(
             Span::call_site(),

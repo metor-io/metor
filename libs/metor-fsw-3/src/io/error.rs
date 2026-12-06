@@ -80,12 +80,6 @@ impl TryFrom<u32> for FrameworkError {
     }
 }
 
-impl From<Result<(), IoError>> for IoStatus {
-    fn from(r: Result<(), IoError>) -> Self {
-        r.map_or_else(Self::err, |()| Self::OK)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IoError {
     #[error("{0}")]
@@ -130,7 +124,20 @@ impl IoError {
 
 impl From<IoError> for std::borrow::Cow<'static, str> {
     fn from(e: IoError) -> Self {
-        e.to_string().into()
+        use std::borrow::Cow;
+        match e {
+            IoError::Os(errno) => match errno.name() {
+                Some(name) => Cow::Borrowed(name),
+                None => Cow::Owned(errno.to_string()),
+            },
+            IoError::QueueFull => Cow::Borrowed("queue full"),
+            IoError::Stale => Cow::Borrowed("stale handle"),
+            IoError::Canceled => Cow::Borrowed("canceled"),
+            IoError::Refused => Cow::Borrowed("refused"),
+            IoError::Unsupported => Cow::Borrowed("unsupported op"),
+            IoError::BadBuf => Cow::Borrowed("bad buffer"),
+            IoError::BadAddr => Cow::Borrowed("bad address"),
+        }
     }
 }
 
@@ -182,14 +189,6 @@ impl Errno {
             .iter()
             .find(|(e, _)| *e == self)
             .map(|(_, n)| *n)
-    }
-
-    /// Parses a name such as `"EIO"`.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::NAMED
-            .iter()
-            .find(|(_, n)| *n == name)
-            .map(|(e, _)| *e)
     }
 }
 

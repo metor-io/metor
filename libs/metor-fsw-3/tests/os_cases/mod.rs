@@ -161,9 +161,9 @@ pub fn datagram_send_and_recv(b: Backend) {
     a.set_nonblocking(true).unwrap();
     z.set_nonblocking(true).unwrap();
     let (ping, rx) = (rig.buf(b"ping", 0), rig.buf(b"", 16));
-    let to = z.local_addr().unwrap();
+    a.connect(z.local_addr().unwrap()).unwrap();
     assert_eq!(
-        len(rig.run(a.as_raw_fd(), Class::Datagram, Op::SendTo(to), Some(ping))),
+        len(rig.run(a.as_raw_fd(), Class::Datagram, Op::Send, Some(ping))),
         4
     );
     assert_eq!(

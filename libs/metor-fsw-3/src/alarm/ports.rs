@@ -24,6 +24,14 @@ pub struct AlarmPorts {
     cleared_msg: ClearedMsg,
 }
 
+impl core::fmt::Debug for AlarmPorts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AlarmPorts")
+            .field("prefix", &self.prefix.as_str())
+            .finish()
+    }
+}
+
 impl AlarmPorts {
     /// Fails if `{ns}.{id}` leaves no room for a name and its hash suffix.
     pub(crate) fn bind(

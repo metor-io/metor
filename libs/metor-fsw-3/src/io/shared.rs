@@ -22,6 +22,14 @@ pub struct IoState {
     pub(crate) host: Option<super::host::Host>,
 }
 
+impl core::fmt::Debug for IoState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IoState")
+            .field("members", &self.members.len())
+            .finish()
+    }
+}
+
 impl IoState {
     /// A target's members, in config order.
     #[cfg(feature = "host")]

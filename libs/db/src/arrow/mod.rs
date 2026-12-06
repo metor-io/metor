@@ -143,10 +143,13 @@ impl Component {
         let name = name.to_string();
         let mut schema = None;
 
-        let record_batches: Vec<_> = self
-            .time_series
-            .list
-            .iter()
+        // `list` is newest-first; reverse so batches are oldest-first, matching
+        // the ascending `time` sort order declared below.
+        let mut nodes: Vec<_> = self.time_series.list().iter().collect();
+        nodes.reverse();
+
+        let record_batches: Vec<_> = nodes
+            .into_iter()
             .map(|node| {
                 let record_batch = node.as_record_batch(&name, &self.schema);
                 if schema.is_none() {
@@ -168,6 +171,22 @@ impl Component {
     }
 }
 
+fn sanitize_archive_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '/' || ch == '\\' || ch == '\0' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        "_".to_string()
+    } else {
+        out
+    }
+}
+
 impl DB {
     pub fn as_session_context(&self) -> Result<SessionContext, datafusion::error::DataFusionError> {
         use datafusion::prelude::*;
@@ -183,10 +202,10 @@ impl DB {
 
         self.with_state(|state| {
             for component in state.components.values() {
-                let component_metadata = state
-                    .component_metadata
-                    .get(&component.component_id)
-                    .unwrap();
+                let Some(component_metadata) = state.component_metadata.get(&component.component_id)
+                else {
+                    continue;
+                };
                 if let Some(mem_table) = component.as_mem_table(&component_metadata.name) {
                     ctx.register_table(
                         TableReference::bare(component_metadata.name.clone()),
@@ -197,13 +216,6 @@ impl DB {
             Ok::<_, datafusion::error::DataFusionError>(())
         })?;
         Ok(ctx)
-    }
-    pub async fn insert_views(
-        &self,
-        _ctx: &mut SessionContext,
-    ) -> Result<(), datafusion::error::DataFusionError> {
-        // Views are no longer needed without entity grouping
-        Ok(())
     }
 
     pub fn save_archive(&self, path: impl AsRef<Path>, format: ArchiveFormat) -> Result<(), Error> {
@@ -218,11 +230,12 @@ impl DB {
                 };
 
                 let column_name = component_metadata.name.clone();
+                let safe_name = sanitize_archive_name(&column_name);
                 let mut schema = None;
-                let record_batches = component
-                    .time_series
-                    .list
-                    .iter()
+                let mut nodes: Vec<_> = component.time_series.list().iter().collect();
+                nodes.reverse();
+                let record_batches = nodes
+                    .into_iter()
                     .map(|node| {
                         let record_batch =
                             node.as_record_batch(column_name.clone(), &component.schema);
@@ -236,7 +249,7 @@ impl DB {
 
                 match format {
                     ArchiveFormat::ArrowIpc => {
-                        let file_name = format!("{column_name}.arrow");
+                        let file_name = format!("{safe_name}.arrow");
                         let file_path = path.join(file_name);
                         let mut file = File::create(file_path)?;
                         let mut writer =
@@ -248,7 +261,7 @@ impl DB {
                     }
                     #[cfg(feature = "parquet")]
                     ArchiveFormat::Parquet => {
-                        let file_name = format!("{column_name}.parquet");
+                        let file_name = format!("{safe_name}.parquet");
                         let file_path = path.join(file_name);
                         let mut file = File::create(file_path)?;
                         let mut writer =
@@ -259,7 +272,7 @@ impl DB {
                         writer.close()?;
                     }
                     ArchiveFormat::Csv => {
-                        let file_name = format!("{column_name}.csv");
+                        let file_name = format!("{safe_name}.csv");
                         let file_path = path.join(file_name);
                         let mut file = File::create(file_path)?;
                         let mut writer = arrow::csv::Writer::new(&mut file);
@@ -301,8 +314,73 @@ fn node_bool_ref(
     range: impl RangeBounds<usize>,
     element_size: usize,
 ) -> ArrayRef {
+    // `AppendLog` stores 1 byte per bool while Arrow's `BooleanBuffer` is
+    // bit-packed (8 bools per byte), so pack each byte into one bit.
     let buffer = node.data.as_arrow_buffer_range(range, element_size);
-    let len = buffer.len();
-    let buf = BooleanBuffer::new(buffer, 0, len);
+    let buf = BooleanBuffer::from_iter(buffer.as_slice().iter().map(|&b| b != 0));
     Arc::new(BooleanArray::new(buf, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ComponentSchema, time_series::TimeSeries};
+    use arrow::array::BooleanArray;
+
+    #[test]
+    fn bool_column_packs_bytes_into_arrow_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, mut writer) = TimeSeriesNode::create(dir.path().join("0"), Timestamp(0), 1).unwrap();
+        let expected = [true, false, true, true, false, false, true, false, true, true];
+        for (i, &val) in expected.iter().enumerate() {
+            writer.push(Timestamp(i as i64), &[u8::from(val)]).unwrap();
+        }
+        let schema = ComponentSchema::new(PrimType::Bool, &[][..]);
+        let batch = node.as_record_batch("flag", &schema);
+        let col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let actual: Vec<bool> = (0..col.len()).map(|i| col.value(i)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn mem_table_orders_nodes_chronologically() {
+        let dir = tempfile::tempdir().unwrap();
+        for (start, stamps) in [(10i64, &[10i64, 20][..]), (30, &[30, 40])] {
+            let (_node, mut writer) =
+                TimeSeriesNode::create(dir.path().join(start.to_string()), Timestamp(start), 8)
+                    .unwrap();
+            for &ts in stamps {
+                writer.push(Timestamp(ts), &ts.to_le_bytes()).unwrap();
+            }
+        }
+        let series = TimeSeries::open(dir.path()).unwrap();
+        let comp = Component::from_time_series(
+            metor_proto::types::ComponentId::new("t"),
+            ComponentSchema::new(PrimType::I64, &[][..]),
+            series,
+        );
+        let mem = comp.as_mem_table("t").unwrap();
+        let ctx = datafusion::execution::context::SessionContext::new();
+        ctx.register_table("t", Arc::new(mem)).unwrap();
+        let batches = futures_lite::future::block_on(async {
+            ctx.table("t").await.unwrap().collect().await.unwrap()
+        });
+        let times: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(times, vec![10, 20, 30, 40]);
+    }
 }

@@ -16,7 +16,6 @@ mod turned;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
 use metor_fsw_3_ring::{NoWake, Notifier, RingBuffer};
@@ -25,7 +24,6 @@ use metor_proto_wkt::LogLevel;
 
 use crate::async_system::{AsyncSystem, Running, Stop};
 use crate::coordinator::{EndReason, MakeCx, MakeError, Params, Step, StepCx};
-use crate::def::Records;
 use crate::fn_system::Instance;
 use crate::mirror::{Mirror, Mirrors};
 use crate::system::{InputBinding, OutputBinding, PortDef, SystemDef};
@@ -40,6 +38,21 @@ pub(crate) use turned::TurnedGroup;
 /// dropped, the thread stops, and the next system to name that thread starts
 /// a new one.
 pub struct Threads(Groups);
+
+impl core::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Groups::Spawned(map) => f
+                .debug_struct("Threads::Spawned")
+                .field("groups", &map.len())
+                .finish(),
+            Groups::Turned(map) => f
+                .debug_struct("Threads::Turned")
+                .field("groups", &map.len())
+                .finish(),
+        }
+    }
+}
 
 /// The groups of a [`Threads`] registry.
 enum Groups {
@@ -113,48 +126,7 @@ impl Threads {
 }
 
 /// Builds an async system on the thread that will run it.
-pub(crate) trait Launch: Send {
-    fn launch(self: Box<Self>, stop: Stop) -> Result<Running, MakeError>;
-}
-
-/// Everything needed to build one async system, sent to its thread.
-struct AsyncLaunch<A: AsyncSystem, M> {
-    make: Arc<M>,
-    params: serde_json::Value,
-    def: SystemDef,
-    records: Arc<Records>,
-    inputs: Vec<InputBinding<Notifier>>,
-    outputs: Vec<OutputBinding>,
-    instance: Instance,
-    _a: PhantomData<fn() -> A>,
-}
-
-impl<A, M> Launch for AsyncLaunch<A, M>
-where
-    A: AsyncSystem + 'static,
-    M: Fn(LaunchCx<'_>) -> Result<Launched<A>, MakeError> + Send + Sync + 'static,
-{
-    fn launch(self: Box<Self>, stop: Stop) -> Result<Running, MakeError> {
-        let Launched {
-            system,
-            mut state,
-            mut inputs,
-            mut outputs,
-        } = (self.make)(LaunchCx {
-            params: Params(&self.params),
-            def: &self.def,
-            records: &self.records,
-            inputs: self.inputs,
-            outputs: self.outputs,
-            instance: self.instance,
-        })?;
-        Ok(Box::pin(async move {
-            system
-                .run(&mut state, &mut inputs, &mut outputs, stop)
-                .await;
-        }))
-    }
-}
+pub(crate) type Launch = Box<dyn FnOnce(Stop) -> Result<Running, MakeError> + Send>;
 
 /// Starts an async system on the thread `cx` names.
 ///
@@ -170,16 +142,31 @@ where
     let thread_name = cx.thread().to_string();
     let bound = Bound::new(cx.def, cx.inputs, cx.outputs)?;
     let panicked = Panicked::default();
+    let params = cx.params.0.clone();
+    let def = cx.def.clone();
+    let records = cx.records.clone();
+    let inputs = bound.inputs;
+    let outputs = bound.outputs;
     let member = Member {
-        launch: Box::new(AsyncLaunch::<A, M> {
-            make,
-            params: cx.params.0.clone(),
-            def: cx.def.clone(),
-            records: cx.records.clone(),
-            inputs: bound.inputs,
-            outputs: bound.outputs,
-            instance,
-            _a: PhantomData,
+        launch: Box::new(move |stop| {
+            let Launched {
+                system,
+                mut state,
+                mut inputs,
+                mut outputs,
+            } = make(LaunchCx {
+                params: Params(&params),
+                def: &def,
+                records: &records,
+                inputs,
+                outputs,
+                instance,
+            })?;
+            Ok(Box::pin(async move {
+                system
+                    .run(&mut state, &mut inputs, &mut outputs, stop)
+                    .await;
+            }))
         }),
         panicked: panicked.clone(),
     };
@@ -202,7 +189,7 @@ const MIRROR_FACTOR: usize = 4;
 /// the system's output mirrors into the real rings. When a mirror is full,
 /// the record is dropped for this system only; other readers of the real
 /// ring still see it.
-pub struct ThreadAdapter {
+struct ThreadAdapter {
     /// Copies records in both directions. Writing to an input mirror wakes
     /// the system.
     mirrors: Mirrors<Notifier>,
@@ -217,12 +204,19 @@ impl Step for ThreadAdapter {
         let fed = self.mirrors.drain_inputs();
         let taken = self.mirrors.drain_outputs();
         if fed.and(taken).is_err() {
-            self.end = Some(EndReason::Failed(Cow::Borrowed("corrupt ring")));
-            self.mirrors
-                .write_line(now, LogLevel::Error, "corrupt", "a mirror ring is corrupt");
+            self.fail(
+                now,
+                EndReason::Failed(Cow::Borrowed("corrupt ring")),
+                "corrupt",
+                "a mirror ring is corrupt",
+            );
+            return;
         }
         self.mirrors.report_drops(now);
-        self.check_panic(now);
+        let panicked = self.panicked.clone();
+        if let Some(message) = panicked.message() {
+            self.fail(now, EndReason::Panicked, "panic", message);
+        }
     }
 
     fn fault(&mut self, now: Timestamp, message: &str) {
@@ -236,17 +230,12 @@ impl Step for ThreadAdapter {
 }
 
 impl ThreadAdapter {
-    /// Checks whether the system's task panicked. On the first panic, marks
-    /// the system as ended and logs the panic message.
-    fn check_panic(&mut self, now: Timestamp) {
-        if self.end.is_some() {
-            return;
-        }
-        if let Some(message) = self.panicked.message() {
-            self.end = Some(EndReason::Panicked);
-            self.mirrors
-                .write_line(now, LogLevel::Error, "panic", message);
-        }
+    fn fail(&mut self, now: Timestamp, end: EndReason, kind: &'static str, message: &str) {
+        self.end = Some(end);
+        self.mirrors
+            .write_line(now, LogLevel::Error, kind, message);
+        self.mirrors.release_inputs();
+        self._group = None;
     }
 }
 
@@ -282,8 +271,8 @@ impl Bound {
         ports: &[PortDef],
         inputs: Vec<Vec<&RingBuffer>>,
     ) -> Result<(), MakeError> {
-        let wake = Notifier::default();
         for (port, rings) in ports.iter().zip(inputs) {
+            let wake = Notifier::default();
             let mut views = Vec::with_capacity(rings.len());
             for ring in rings {
                 let mirror = Mirror::ring_for(ring, port.max_len, MIRROR_FACTOR)?;

@@ -16,7 +16,6 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::Context;
 
 use crate::port::Output;
-use crate::record::{DecodeError, EncodeError, Payload, Record, RecordSchema, postcard};
 
 /// Builds the log lines the runtime writes itself.
 pub(crate) trait LogEventExt {
@@ -50,36 +49,19 @@ impl LogEventExt for LogEvent {
     }
 }
 
-impl Payload for LogEvent {
-    type Read<'a> = Self;
-
-    fn timestamp(&self) -> Option<Timestamp> {
-        Some(self.timestamp)
-    }
-
-    fn encode<'a>(&'a self, buf: &'a mut [u8]) -> Result<&'a [u8], EncodeError> {
-        postcard::encode(self, buf)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        postcard::decode(bytes)
-    }
-}
-
-impl Record for LogEvent {
-    const NAME: &'static str = "log";
-    const MAX_LEN: usize = 4096;
-    const DEPTH: usize = 8;
-
-    fn schema_with_root(_root: &str) -> RecordSchema {
-        RecordSchema::postcard::<Self>(Self::NAME)
-    }
-}
+crate::record::postcard_record!(
+    LogEvent,
+    name = "log",
+    max_len = 4096,
+    depth = 8,
+    timestamp = |e| Some(e.timestamp),
+);
 
 /// The output a system's log lines are written to.
 ///
 /// Lines are stamped with the cycle time. Lines that don't fit in the ring are
 /// counted, and the count is reported in a later line.
+#[derive(Debug)]
 pub struct LogPort {
     output: Output<LogEvent>,
     now: Timestamp,
@@ -150,6 +132,7 @@ impl LogPort {
 ///
 /// Lines go to the current thread's [`LogPort`]. Outside a system, they are
 /// discarded.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Log;
 
 impl Log {
@@ -213,34 +196,6 @@ pub fn with_log_port<R>(port: &mut LogPort, now: Timestamp, f: impl FnOnce() -> 
     result
 }
 
-/// Wraps a future so its logs go to `port`.
-///
-/// `port` is the thread's log port during each poll of `inner`. Lines are
-/// stamped with the wall time of that poll.
-pub fn with_logs<F: core::future::Future + Unpin>(port: &mut LogPort, inner: F) -> LogScope<'_, F> {
-    LogScope { port, inner }
-}
-
-/// The future [`with_logs`] returns.
-pub struct LogScope<'a, F> {
-    port: &'a mut LogPort,
-    inner: F,
-}
-
-impl<F: core::future::Future + Unpin> core::future::Future for LogScope<'_, F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<F::Output> {
-        let this = self.get_mut();
-        with_log_port(this.port, Timestamp::now(), || {
-            core::pin::Pin::new(&mut this.inner).poll(cx)
-        })
-    }
-}
-
 struct RestorePort(Option<NonNull<LogPort>>);
 
 impl Drop for RestorePort {
@@ -269,6 +224,7 @@ fn with_port(f: impl FnOnce(&mut LogPort)) {
 /// A `tracing` layer that writes events to the current log port.
 ///
 /// Each event becomes one [`LogEvent`].
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LogLayer;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
@@ -304,28 +260,28 @@ pub(crate) fn level_of(level: &tracing::Level) -> LogLevel {
 
 /// Collects an event's `message` and other fields as strings.
 #[derive(Default)]
-struct Fields {
-    message: Cow<'static, str>,
-    fields: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+pub(crate) struct Fields {
+    pub(crate) message: Cow<'static, str>,
+    pub(crate) fields: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+}
+
+impl Fields {
+    fn push(&mut self, field: &Field, value: String) {
+        if field.name() == "message" {
+            self.message = value.into();
+        } else {
+            self.fields.push((Cow::Borrowed(field.name()), value.into()));
+        }
+    }
 }
 
 impl Visit for Fields {
     fn record_debug(&mut self, field: &Field, value: &dyn core::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}").into();
-        } else {
-            self.fields
-                .push((Cow::Borrowed(field.name()), format!("{value:?}").into()));
-        }
+        self.push(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = value.to_string().into();
-        } else {
-            self.fields
-                .push((Cow::Borrowed(field.name()), value.to_string().into()));
-        }
+        self.push(field, value.to_string());
     }
 }
 
@@ -336,7 +292,7 @@ mod tests {
 
     use super::*;
     use crate::port::{Input, ring_capacity};
-    use crate::record::Record;
+    use crate::record::{Payload, Record};
     use crate::tests::utils::pair;
 
     /// A port whose ring holds `records` lines of `MAX_LEN`.
@@ -532,8 +488,8 @@ mod tests {
         assert_eq!(seen[0].timestamp, Timestamp(4));
     }
 
-    /// The count survives a ring with no room for the warning and lands once
-    /// there is room again.
+    /// The drop count survives a full ring and is written once space is
+    /// available again.
     #[test]
     fn test_log_overflow_report() {
         let padded = "p".repeat(LogEvent::MAX_LEN / 2);

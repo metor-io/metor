@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import zipfile
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def write_editable(
 
     Returns the wheel's file name, as PEP 660 requires of `build_editable`.
     """
-    name = dist.replace("-", "_")
+    name = re.sub(r"[-_.]+", "_", dist).lower()
     info = f"{name}-{version}.dist-info"
     files = {
         f"{name}_editable.pth": f"{path}\n",

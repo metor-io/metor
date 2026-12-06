@@ -119,6 +119,9 @@ class Target:
     ) -> None:
         if epoch is not None and sim_dt is None:
             raise ConfigError("`epoch` fixes a simulated clock's start, so it needs `sim_dt`")
+        self._clock_cfg = (
+            simulated_clock(sim_dt, epoch) if sim_dt is not None else wall_clock(cycle_rate)
+        )
         self.epoch = epoch
         self.seed = seed
         self.cycle_rate = float(cycle_rate)
@@ -252,8 +255,6 @@ class Target:
         system._bind(self, name)
         for pack in (system._pack, *system._record_packs):
             self._packs.setdefault(pack.id, pack)
-        system._name = name
-        system._target = self
         systems.append(_Entry(name, system, adapter))
         handle = SystemHandle(name, self, system)
         self._handles[name] = handle
@@ -326,7 +327,7 @@ class Target:
         """
         self._check_commands()
         coordinator: dict[str, Any] = {
-            "clock": self._clock(),
+            "clock": self._clock_cfg,
             "ring_depth": self.ring_depth,
             "namespace": self.namespace,
             "systems": self._steps(),
@@ -346,14 +347,21 @@ class Target:
             "coordinator": coordinator,
         }
 
+    def _entry(self, index: int) -> _Entry:
+        """Returns the entry for step index ``index`` across flight and sim systems."""
+        if index < len(self._systems):
+            return self._systems[index]
+        return self._sims[index - len(self._systems)]
+
     def _steps(self) -> list[dict[str, Any]]:
         """Returns every system's entry: the flight systems, `io_submit`, the
         models added with `sim`, then `io_complete`.
 
         The build wires each system that holds a `Cap` to the io systems.
         """
-        flight = [self._system(self._systems, index) for index in range(len(self._systems))]
-        sims = [self._system(self._sims, index) for index in range(len(self._sims))]
+        flight = [self._system(entry, index) for index, entry in enumerate(self._systems)]
+        offset = len(self._systems)
+        sims = [self._system(entry, offset + i) for i, entry in enumerate(self._sims)]
         if not self._holds_caps():
             return flight + sims
         submit = {"id": IO_SUBMIT, "ty": IO_TYPE}
@@ -369,11 +377,17 @@ class Target:
         parameter holding each of its ends, and raises `ConfigError` if either
         end has no holder."""
         if not isinstance(resource.kind, SimKind):
-            return resource.to_json()
+            return resource.kind.to_json()
         ends: dict[str, dict[str, str]] = {}
         for entry in self._systems + self._sims:
             for param, grant in entry.system._grants.items():
                 if grant.name == resource.name:
+                    if grant.end in ends:
+                        first = ends[grant.end]
+                        raise ConfigError(
+                            f"sim resource `{resource.name}` has two holders on its {grant.end} end: "
+                            f"`{first['system']}.{first['param']}` and `{entry.name}.{param}`"
+                        )
                     ends[grant.end] = {"system": entry.name, "param": param}
         for end in ("host", "device"):
             if end not in ends:
@@ -390,8 +404,8 @@ class Target:
                 f"channel `{channels[0][0]}` has no command source; call `commands(..)`"
             )
 
-    def _system(self, systems: list[_Entry], index: int) -> dict[str, Any]:
-        name, system, adapter = systems[index].name, systems[index].system, systems[index].adapter
+    def _system(self, item: _Entry, index: int) -> dict[str, Any]:
+        name, system, adapter = item.name, item.system, item.adapter
         entry: dict[str, Any] = {
             "id": name,
             "ty": f"{system._pack.id}.{system._ty}",
@@ -423,11 +437,6 @@ class Target:
             entry["location"] = system._location
         return entry
 
-    def _clock(self) -> dict[str, Any]:
-        if self.sim_dt is not None:
-            return simulated_clock(self.sim_dt, self.epoch)
-        return wall_clock(self.cycle_rate)
-
 
 def _adapter(
     thread: str | None, channel: str | None, start: str | None
@@ -441,7 +450,7 @@ def _adapter(
         return _Thread(thread)
     if channel is None:
         return None
-    return _Channel(channel, start or "running")
+    return _Channel(channel, "running" if start is None else start)
 
 
 def _resolve(target: Target, name: str, port: str, source: Source[Any]) -> dict[str, str]:

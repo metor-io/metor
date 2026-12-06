@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence, TypeVar
 
 from . import _generated
 from ._cal import Calibrated
-from ._config import NANOS_PER_SEC, ConfigError
+from ._config import ConfigError, duration
 from ._fields import Field
 from ._generated import IO_RECORDS, SequenceRegistry
 from ._io import Kind, PeerDial, TcpDial, TcpListen
@@ -61,8 +61,8 @@ class Listen:
 
 @dataclass(frozen=True)
 class Connect:
-    """Dial ``addr``, a ``host:port``, and keep one connection open. A host
-    name resolves on the target, when the link's resource opens."""
+    """Dial ``addr``, a ``host:port``, and keep one connection open. Hostnames
+    are resolved when the coordinator is built."""
 
     addr: str
 
@@ -74,13 +74,14 @@ class Connect:
 class Peer:
     """Dial ``link``, a link on another target in the same deployment."""
 
-    link: SystemHandle
+    link: Link | Db | SystemHandle
 
     def __post_init__(self) -> None:
         if not isinstance(self.link, SystemHandle):
             raise ConfigError(f"`Peer` takes a link's handle, got {self.link!r}")
 
     def _kind(self) -> Kind:
+        assert isinstance(self.link, SystemHandle)
         return PeerDial(_namespace(self.link), self.link._name)
 
 
@@ -124,18 +125,21 @@ class Link(System):
 
     @property
     def _peer(self) -> SystemHandle | None:
-        return self._transport.link if isinstance(self._transport, Peer) else None
+        if isinstance(self._transport, Peer):
+            assert isinstance(self._transport.link, SystemHandle)
+            return self._transport.link
+        return None
 
     def _bind(self, target: Target, name: str) -> None:
         target.resource(_endpoint(name), self._transport._kind())
 
     def _grants_for(self, target: Target, index: int) -> dict[str, Any]:
-        return {"ep": target._resources[_endpoint(target._systems[index].name)]}
+        return {"ep": target._resources[_endpoint(target._entry(index).name)]}
 
     def _params_for(self, target: Any, index: int) -> Any:
         params = {
             "namespace": target.namespace,
-            "link": target._systems[index].name,
+            "link": target._entry(index).name,
             **self._params,
         }
         if isinstance(self._transport, Listen):
@@ -309,10 +313,12 @@ class Subscribe(Link, _generated.Subscribe):
         ]
         return copies + self._dyn_outputs
 
-    def port(self, source: P) -> P:
-        """Returns this subscriber's copy of ``source``, a port of its peer's
-        target."""
-        return self._port(source, self._name, self._target)
+    if TYPE_CHECKING:
+
+        def port(self, source: P) -> P:
+            """Returns this subscriber's copy of ``source``, a port of its peer's
+            target."""
+            ...
 
     def _port(self, source: P, name: str, target: Any) -> P:
         for copy in self._peer_copies():
@@ -382,7 +388,9 @@ def _published(peer: SystemHandle) -> list[OutPort[Any]]:
     return [sources[0] for sources in inputs.values() if isinstance(sources[0], OutPort)]
 
 
-def _namespace(peer: SystemHandle) -> str:
+def _namespace(peer: Link | Db | SystemHandle) -> str:
+    if not isinstance(peer, SystemHandle):
+        raise ConfigError(f"expected a system handle, got {peer!r}")
     namespace = peer._target.namespace
     if not namespace:
         raise ConfigError(f"the target of peer `{peer._name}` names no namespace")
@@ -405,40 +413,41 @@ class DlSlot(_generated.DlSlot):
     ) -> None:
         if not allow:
             raise ConfigError("a slot allows at least one system")
+        for system in allow:
+            _check_candidate(system)
         names = _unique([system._ty for system in allow], "a slot allows")
         if initial is not None and initial not in names:
             raise ConfigError(f"`initial` names `{initial}`, which `allow` does not list")
-        candidates = [_candidate(system) for system in allow]
-        super().__init__(inputs, {"allow": candidates, "initial": initial})
+        super().__init__(inputs, {})
+        self._allow = list(allow)
+        self._initial = initial
         self._ports = dict(type(allow[0])._ports)
         self._names = names
 
+    def _params_for(self, target: Any, index: int) -> Any:
+        candidates = [_candidate(system, target) for system in self._allow]
+        return {"allow": candidates, "initial": self._initial}
 
-def _candidate(system: System) -> dict[str, Any]:
-    """Returns one `allow` entry: the system's type and params, and the pack
-    that `metor build` opens to resolve it."""
-    if not isinstance(system, System) or isinstance(system, (Link, Db, DlSlot)):
+
+def _check_candidate(system: Any) -> None:
+    if not isinstance(system, System) or not system._pack.lib:
         raise ConfigError(f"a slot allows pack systems, got {system!r}")
     if any(system._inputs.values()):
         raise ConfigError(f"`{system._ty}` in a slot takes its inputs on the slot")
+
+
+def _candidate(system: System, target: Target | None = None) -> dict[str, Any]:
+    """Returns one `allow` entry: the system's type and params, and the pack
+    that `metor build` opens to resolve it."""
+    pack = system._pack.to_json()
+    if target is not None:
+        pack = {**pack, **target._wasm.get(system._pack.id, {})}
     return {
         "name": system._ty,
         "ty": system._ty,
         "params": _json(system._params) or None,
-        "pack": system._pack.to_json(),
+        "pack": pack,
     }
-
-
-_CHANNEL_STATUS_FIELDS = (
-    "state",
-    "loaded",
-    "artifact",
-    "hash",
-    "accepts",
-    "elapsed",
-    "abort_elapsed",
-)
-"""The fields of a channel's ``channel_status``, each its own component."""
 
 
 def _channel_spec(name: str, id: str, system: System, namespace: str | None) -> dict[str, Any]:
@@ -446,7 +455,9 @@ def _channel_spec(name: str, id: str, system: System, namespace: str | None) -> 
     system's type, and the full component name of each field of its
     ``channel_status``, plus ``message``, the text of its ``channel_message``."""
     prefix = ".".join(part for part in (namespace, id) if part)
-    components = {field: f"{prefix}.channel_status.{field}" for field in _CHANNEL_STATUS_FIELDS}
+    components = {
+        field: f"{prefix}.channel_status.{field}" for field in _generated.ChannelStatus._fields
+    }
     components["message"] = f"{prefix}.channel_message.text"
     return {
         "name": name,
@@ -507,10 +518,17 @@ class Mux(_generated.Mux):
         ports = _mux_inputs(outputs, on, timestamp)
         common = {"on": _trigger(on, ports), "stamp": _stamp(timestamp, on, ports)}
         if max_age is not None:
-            common["max_age"] = _duration(max_age)
+            common["max_age"] = duration(max_age, "`max_age=`")
         params = {
             "inputs": [p.name for p in ports],
-            "outputs": [{"port": k, **common, "fields": _fields(r)} for k, r in outputs.items()],
+            "outputs": [
+                {
+                    "port": k,
+                    **common,
+                    "fields": [_field(dst, value) for dst, value in r._mapping.items()],
+                }
+                for k, r in outputs.items()
+            ],
         }
         dyn = [{"port": key, "record": record._name} for key, record in outputs.items()]
         super().__init__({}, params, outputs=dyn, items=ports)
@@ -534,7 +552,9 @@ def _mux_inputs(outputs: dict[str, Record], on: Any, timestamp: Any) -> list[Out
     ports: list[OutPort[Any]] = []
     sources = [_source(f).port for r in outputs.values() for f in r._mapping.values()]
     for port in sources + [on, timestamp]:
-        if isinstance(port, OutPort) and all(port.name != p.name for p in ports):
+        if isinstance(port, OutPort) and all(
+            port.name != p.name or port.target is not p.target for p in ports
+        ):
             if port.record is None or port.record._kind != "frame":
                 raise ConfigError(f"a mux reads frames; `{port.name}` carries a message")
             ports.append(port)
@@ -554,7 +574,8 @@ def _trigger(on: Any, ports: list[OutPort[Any]]) -> Any:
 
 
 def _stamp(timestamp: Any, on: Any, ports: list[OutPort[Any]]) -> Any:
-    """The stamp source: ``timestamp``, else the trigger port, else the cycle time."""
+    """Returns the timestamp source: ``timestamp`` if given, otherwise the trigger
+    port, or ``"now"`` for the cycle timestamp."""
     if isinstance(timestamp, OutPort):
         return {"input": timestamp.name}
     if timestamp not in (None, "now"):
@@ -564,19 +585,8 @@ def _stamp(timestamp: Any, on: Any, ports: list[OutPort[Any]]) -> Any:
     return "now"
 
 
-def _duration(seconds: float) -> dict[str, int]:
-    if seconds <= 0:
-        raise ConfigError(f"`max_age=` must be positive, got {seconds}")
-    nanos = round(seconds * NANOS_PER_SEC)
-    return {"secs": nanos // NANOS_PER_SEC, "nanos": nanos % NANOS_PER_SEC}
-
-
 def _source(value: Field[Any] | Calibrated) -> Field[Any]:
     return value.source if isinstance(value, Calibrated) else value
-
-
-def _fields(record: Record) -> list[dict[str, Any]]:
-    return [_field(dst, value) for dst, value in record._mapping.items()]
 
 
 def _field(dst: str, value: Field[Any] | Calibrated) -> dict[str, Any]:

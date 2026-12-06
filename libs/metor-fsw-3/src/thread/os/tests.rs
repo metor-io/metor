@@ -506,7 +506,7 @@ mod turned {
     }
 
     /// The group turns before the relay feeds its input, so each answer
-    /// lands one cycle after its imu record.
+    /// arrives one cycle after its IMU record.
     #[test]
     fn relay_answers_a_cycle_later_every_run() {
         let run = || {

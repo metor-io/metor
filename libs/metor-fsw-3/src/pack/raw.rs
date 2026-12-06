@@ -28,7 +28,7 @@ pub struct RawSlice {
 }
 
 impl RawSlice {
-    /// An empty array. Exports return it when they have nothing to report.
+    /// An empty slice.
     pub const EMPTY: RawSlice = RawSlice {
         ptr: core::ptr::null(),
         len: 0,
@@ -65,7 +65,46 @@ impl RawSlice {
     /// # Safety
     /// The same as for [`as_slice`](RawSlice::as_slice), with `T` as `u8`.
     pub unsafe fn as_bytes<'a>(&self) -> &'a [u8] {
+        // SAFETY: the caller upholds `as_slice::<u8>`'s safety contract.
         unsafe { self.as_slice() }
+    }
+}
+
+/// Optional [`RawOwner`] with a guaranteed FFI-safe `#[repr(C)]` layout.
+///
+/// Both function pointers are `None` when absent and `Some` when present.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawOwnerOpt {
+    pub context: *const c_void,
+    pub retain: Option<unsafe extern "C" fn(*const c_void)>,
+    pub release: Option<unsafe extern "C" fn(*const c_void)>,
+}
+
+impl RawOwnerOpt {
+    pub const NONE: Self = Self {
+        context: core::ptr::null(),
+        retain: None,
+        release: None,
+    };
+
+    pub const fn from_owner(owner: RawOwner) -> Self {
+        Self {
+            context: owner.context,
+            retain: Some(owner.retain),
+            release: Some(owner.release),
+        }
+    }
+
+    pub const fn into_owner(self) -> Option<RawOwner> {
+        match (self.retain, self.release) {
+            (Some(retain), Some(release)) => Some(RawOwner {
+                context: self.context,
+                retain,
+                release,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -76,11 +115,11 @@ impl RawSlice {
 /// receiver uses it. A ring with no owner lives in the receiver's own memory,
 /// which outlives every handle the receiver attaches to it.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RawRing {
     pub base: *mut u8,
     pub len: usize,
-    pub owner: Option<RawOwner>,
+    pub owner: RawOwnerOpt,
 }
 
 impl RawRing {
@@ -88,7 +127,7 @@ impl RawRing {
     pub const EMPTY: Self = Self {
         base: core::ptr::null_mut(),
         len: 0,
-        owner: None,
+        owner: RawOwnerOpt::NONE,
     };
 
     /// Creates a `RawRing` from `export`.
@@ -99,7 +138,7 @@ impl RawRing {
         Self {
             base,
             len,
-            owner: Some(export.owner()),
+            owner: RawOwnerOpt::from_owner(export.owner()),
         }
     }
 
@@ -109,7 +148,9 @@ impl RawRing {
         arena.region().map_or(Self::EMPTY, |(base, len)| Self {
             base: base.as_ptr(),
             len,
-            owner: arena.owner(),
+            owner: arena
+                .owner()
+                .map_or(RawOwnerOpt::NONE, RawOwnerOpt::from_owner),
         })
     }
 
@@ -119,7 +160,7 @@ impl RawRing {
     /// The region holds a ring. An owner's callbacks are live and
     /// thread-safe. A region with no owner outlives every handle to the ring.
     pub(crate) unsafe fn attach(&self) -> Result<RingBuffer, MakeError> {
-        let attached = match self.owner {
+        let attached = match self.owner.into_owner() {
             // SAFETY: the caller's contract.
             Some(owner) => unsafe { RingBuffer::attach_owned(self.base, self.len, owner) },
             // SAFETY: the caller's contract.
@@ -168,8 +209,8 @@ impl Wasm32RawRing {
     }
 }
 
-// `RawOwner`'s function pointers are never null, so `Option` adds no size.
-const _: () = assert!(size_of::<Option<RawOwner>>() == size_of::<RawOwner>());
+// `RawOwnerOpt` has three nullable pointer-sized fields, matching `RawOwner`.
+const _: () = assert!(size_of::<RawOwnerOpt>() == size_of::<RawOwner>());
 // A wasm32 pointer and `usize` are one 4-byte word each.
 const _: () = assert!(size_of::<Wasm32RawSlice>() == 8 && offset_of!(Wasm32RawSlice, len) == 4);
 const _: () = assert!(

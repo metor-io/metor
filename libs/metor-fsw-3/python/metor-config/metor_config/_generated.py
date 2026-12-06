@@ -7,16 +7,16 @@ from __future__ import annotations
 from typing import Literal, Mapping
 
 from ._cal import Calibrated
-from ._fields import ArrayField, Field, _given
+from ._fields import ArrayField, Field
 from ._model import OutPort, Pack, Record, System
 
-ABI_VERSION = 15
+ABI_VERSION = 16
 """The host ABI version the built-in systems are compiled against."""
 
 CONFIG_VERSION = 2
 """The config file format version this host reads."""
 
-PACK = Pack(id="fsw", lib="", libs="", abi_version=ABI_VERSION)
+PACK = Pack(id="fsw", lib="", libs="")
 """The built-in systems' pack. It has no library, so no config lists it."""
 
 
@@ -39,7 +39,7 @@ class ChannelMessage(Record):
     _fields = {"text": "u8[128]"}
 
     def __init__(self, *, text: Field[Literal["u8[128]"]] | Mapping[int, Field[Literal["u8"]]] | None = None) -> None:
-        super().__init__(**_given({"text": text}))
+        super().__init__(**{"text": text})
 
 
 class ChannelMessagePort(OutPort[ChannelMessage]):
@@ -58,7 +58,7 @@ class ChannelStatus(Record):
     _fields = {"state": "u32", "loaded": "u32", "artifact": "u8[64]", "hash": "u8[32]", "elapsed": "f64", "abort_elapsed": "f64", "accepts": "u32"}
 
     def __init__(self, *, state: Field[Literal["u32"]] | None = None, loaded: Field[Literal["u32"]] | None = None, artifact: Field[Literal["u8[64]"]] | Mapping[int, Field[Literal["u8"]]] | None = None, hash: Field[Literal["u8[32]"]] | Mapping[int, Field[Literal["u8"]]] | None = None, elapsed: Field[Literal["f64"]] | Calibrated | None = None, abort_elapsed: Field[Literal["f64"]] | Calibrated | None = None, accepts: Field[Literal["u32"]] | None = None) -> None:
-        super().__init__(**_given({"state": state, "loaded": loaded, "artifact": artifact, "hash": hash, "elapsed": elapsed, "abort_elapsed": abort_elapsed, "accepts": accepts}))
+        super().__init__(**{"state": state, "loaded": loaded, "artifact": artifact, "hash": hash, "elapsed": elapsed, "abort_elapsed": abort_elapsed, "accepts": accepts})
 
 
 class ChannelStatusPort(OutPort[ChannelStatus]):
@@ -101,7 +101,7 @@ class DbStatus(Record):
     _fields = {"records": "u64", "refused": "u64"}
 
     def __init__(self, *, records: Field[Literal["u64"]] | None = None, refused: Field[Literal["u64"]] | None = None) -> None:
-        super().__init__(**_given({"records": records, "refused": refused}))
+        super().__init__(**{"records": records, "refused": refused})
 
 
 class DbStatusPort(OutPort[DbStatus]):
@@ -124,7 +124,7 @@ class LinkStatus(Record):
     _fields = {"connections": "u32", "bytes_out": "u64", "batches_dropped": "u64", "inbound_dropped": "u64"}
 
     def __init__(self, *, connections: Field[Literal["u32"]] | None = None, bytes_out: Field[Literal["u64"]] | None = None, batches_dropped: Field[Literal["u64"]] | None = None, inbound_dropped: Field[Literal["u64"]] | None = None) -> None:
-        super().__init__(**_given({"connections": connections, "bytes_out": bytes_out, "batches_dropped": batches_dropped, "inbound_dropped": inbound_dropped}))
+        super().__init__(**{"connections": connections, "bytes_out": bytes_out, "batches_dropped": batches_dropped, "inbound_dropped": inbound_dropped})
 
 
 class LinkStatusPort(OutPort[LinkStatus]):
@@ -161,7 +161,7 @@ class ResourceStatus(Record):
     _fields = {"resource": "u8[64]", "submitted": "u64", "completed": "u64", "failed": "u64", "bytes_in": "u64", "bytes_out": "u64", "dropped": "u64", "rejected": "u64"}
 
     def __init__(self, *, resource: Field[Literal["u8[64]"]] | Mapping[int, Field[Literal["u8"]]] | None = None, submitted: Field[Literal["u64"]] | None = None, completed: Field[Literal["u64"]] | None = None, failed: Field[Literal["u64"]] | None = None, bytes_in: Field[Literal["u64"]] | None = None, bytes_out: Field[Literal["u64"]] | None = None, dropped: Field[Literal["u64"]] | None = None, rejected: Field[Literal["u64"]] | None = None) -> None:
-        super().__init__(**_given({"resource": resource, "submitted": submitted, "completed": completed, "failed": failed, "bytes_in": bytes_in, "bytes_out": bytes_out, "dropped": dropped, "rejected": rejected}))
+        super().__init__(**{"resource": resource, "submitted": submitted, "completed": completed, "failed": failed, "bytes_in": bytes_in, "bytes_out": bytes_out, "dropped": dropped, "rejected": rejected})
 
 
 class ResourceStatusPort(OutPort[ResourceStatus]):
@@ -220,7 +220,7 @@ class SystemStatus(Record):
     _fields = {"exec_time_ns": "u64", "exec_offset_ns": "u64"}
 
     def __init__(self, *, exec_time_ns: Field[Literal["u64"]] | None = None, exec_offset_ns: Field[Literal["u64"]] | None = None) -> None:
-        super().__init__(**_given({"exec_time_ns": exec_time_ns, "exec_offset_ns": exec_offset_ns}))
+        super().__init__(**{"exec_time_ns": exec_time_ns, "exec_offset_ns": exec_offset_ns})
 
 
 class SystemStatusPort(OutPort[SystemStatus]):
@@ -236,9 +236,6 @@ class SystemStatusPort(OutPort[SystemStatus]):
 SystemStatus._port = SystemStatusPort
 
 
-FRAMEWORK_PORTS: dict[str, type[Record]] = {"log": LogEvent, "status": SystemStatus}
-"""The outputs every system has, whether or not it declares them."""
-
 CHANNEL_PORTS: dict[str, type[Record]] = {"channel_status": ChannelStatus, "channel_message": ChannelMessage}
 """The outputs a system gets when it runs behind a channel."""
 
@@ -251,29 +248,24 @@ IO_RECORDS = ("io_sqe", "io_cqe")
 class Publish(System):
     _pack = PACK
     _ty = "publish"
-    _takes_inputs = True
     _ports = {"link_status": LinkStatus, "alarm_raised": AlarmRaised, "alarm_cleared": AlarmCleared, "log": LogEvent, "status": SystemStatus}
 
 
 class Subscribe(System):
     _pack = PACK
     _ty = "subscribe"
-    _takes_outputs = True
     _ports = {"link_status": LinkStatus, "alarm_raised": AlarmRaised, "alarm_cleared": AlarmCleared, "log": LogEvent, "status": SystemStatus}
 
 
 class Db(System):
     _pack = PACK
     _ty = "db"
-    _takes_inputs = True
     _ports = {"db_status": DbStatus, "log": LogEvent, "status": SystemStatus}
 
 
 class Mux(System):
     _pack = PACK
     _ty = "mux"
-    _takes_inputs = True
-    _takes_outputs = True
     _ports = {"log": LogEvent, "status": SystemStatus}
 
 
@@ -292,6 +284,4 @@ class DlSlot(System):
 class Io(System):
     _pack = PACK
     _ty = "io"
-    _takes_inputs = True
-    _takes_outputs = True
     _ports = {"io_status": ResourceStatus, "log": LogEvent, "status": SystemStatus}

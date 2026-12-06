@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Any, Literal
 
 from ._config import ConfigError
 from ._fields import Field
-
-KINDS = ("K", "J", "T", "E")
 
 
 @dataclass(frozen=True)
@@ -28,10 +24,7 @@ class Cal:
     @staticmethod
     def poly(coeffs: Sequence[float]) -> Cal:
         """Ascending coefficients: ``c0 + c1·x + ..``."""
-        values = _finite("poly", coeffs)
-        if not values:
-            raise ConfigError("`Cal.poly` takes at least one coefficient")
-        return Cal({"poly": values})
+        return Cal({"poly": [float(v) for v in coeffs]})
 
     @staticmethod
     def linear(*, gain: float, offset: float) -> Cal:
@@ -41,7 +34,8 @@ class Cal:
     @staticmethod
     def two_point(*, raw: tuple[float, float], eng: tuple[float, float]) -> Cal:
         """The line through ``(raw[0], eng[0])`` and ``(raw[1], eng[1])``."""
-        (v0, v1), (e0, e1) = _finite("two_point", raw, 2), _finite("two_point", eng, 2)
+        v0, v1 = float(raw[0]), float(raw[1])
+        e0, e1 = float(eng[0]), float(eng[1])
         if v0 == v1:
             raise ConfigError(f"`Cal.two_point` takes two distinct raw values, got {v0} twice")
         gain = (e1 - e0) / (v1 - v0)
@@ -50,19 +44,12 @@ class Cal:
     @staticmethod
     def table(points: Sequence[tuple[float, float]]) -> Cal:
         """``(x, y)`` points, interpolated linearly and clamped at the ends."""
-        pairs = sorted(tuple(_finite("table", p, 2)) for p in points)
-        if not pairs:
-            raise ConfigError("`Cal.table` takes at least one point")
-        for (a, _), (b, _) in pairwise(pairs):
-            if a == b:
-                raise ConfigError(f"`Cal.table` has two points at x = {a}")
+        pairs = sorted((float(x), float(y)) for x, y in points)
         return Cal({"table": [list(p) for p in pairs]})
 
     @staticmethod
     def thermocouple(kind: Literal["K", "J", "T", "E"]) -> Cal:
         """The NIST ITS-90 inverse: cold-junction-compensated volts to °C."""
-        if kind not in KINDS:
-            raise ConfigError(f"`Cal.thermocouple` takes one of {KINDS}, got {kind!r}")
         return Cal({"thermocouple": {"kind": kind.lower()}})
 
     @staticmethod
@@ -76,12 +63,13 @@ class Cal:
 
         ``excitation`` is a scalar ``f64`` field of the source's port.
         """
-        if not isinstance(excitation, Field) or excitation.signature != "f64":
+        if not isinstance(excitation, Field):
             raise ConfigError(f"`Cal.ratiometric` takes an f64 excitation, got {excitation!r}")
-        lo, hi = _finite("ratiometric", span, 2)
-        if lo == hi:
-            raise ConfigError(f"`Cal.ratiometric` takes a span of nonzero width, got {span}")
-        param = {"excitation": excitation, "span": [lo, hi], "eng": _finite("ratiometric", eng, 2)}
+        param = {
+            "excitation": excitation,
+            "span": [float(span[0]), float(span[1])],
+            "eng": [float(eng[0]), float(eng[1])],
+        }
         return Cal({"ratiometric": param})
 
     @property
@@ -104,16 +92,3 @@ class Calibrated:
     source: Field[Literal["f64"]]
     cal: Cal
     __hash__ = None  # type: ignore[assignment]
-
-
-def _finite(name: str, values: Sequence[float], count: int | None = None) -> list[float]:
-    """``values`` as floats; refuses a non-number, a NaN or inf, and a wrong count."""
-    if not isinstance(values, (list, tuple)):
-        raise ConfigError(f"`Cal.{name}` takes a list of numbers, got {values!r}")
-    if count is not None and len(values) != count:
-        raise ConfigError(f"`Cal.{name}` takes {count} numbers, got {values!r}")
-    numbers = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
-    out = [float(v) for v in numbers]
-    if len(numbers) != len(values) or not all(math.isfinite(v) for v in out):
-        raise ConfigError(f"`Cal.{name}` takes finite numbers, got {values!r}")
-    return out

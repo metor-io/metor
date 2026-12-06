@@ -5,13 +5,12 @@ pub const FAIL: &str = "✗";
 pub const WARN: &str = "▲";
 pub const RUNNING: &str = "●";
 pub const STOPPED: &str = "■";
-pub const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", " "];
 pub const ELLIPSIS: &str = "…";
 pub const FROM: &str = "←";
 pub const LINK: &str = "⇄";
 pub const DOT: &str = "·";
 pub const AGAIN: &str = "↻";
-pub const BULLET: &str = "•";
 
 /// Box-drawing characters for `graph`.
 pub mod line {

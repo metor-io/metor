@@ -1,0 +1,82 @@
+//! gpui primitives shared by metor-panel and the metor-ci web GUI.
+//!
+//! Everything here builds for `wasm32-unknown-unknown` on stable: no filesystem, no threads and
+//! no persistence. Settings the host app keeps between runs, such as the theme, font and motion
+//! preference, are plain globals here; the host loads and saves them.
+//!
+//! Call [`init`] once before opening a window, and install [`IconAssets`] with
+//! `Application::with_assets`.
+
+#![allow(clippy::type_complexity)]
+
+mod banner;
+pub mod button;
+pub mod chord;
+mod fonts;
+pub mod gantt;
+pub mod graph;
+mod icons;
+pub mod list;
+pub mod menu;
+mod modal;
+pub mod motion;
+pub mod popover;
+pub mod row;
+mod scrollbar;
+pub mod selection;
+mod side_tabs;
+mod switch;
+pub mod table;
+mod text_field;
+mod theme;
+pub mod timeline;
+mod tooltip;
+mod tree;
+pub mod viewport;
+
+use gpui::{App, Modifiers};
+
+pub use banner::Banner;
+pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
+pub use icons::{Icon, IconAssets};
+pub use list::{List, ListDelegate, ListRow, arg_pill, state_badge, state_icon};
+pub use modal::{DialogButton, Modal};
+pub use motion::{Fade, MotionPreference, Reveal};
+pub use scrollbar::Scrollbar;
+pub use selection::SelectableText;
+pub use side_tabs::{
+    SIDE_RAIL_WIDTH, SIDE_TABS_GAP, SIDE_TABS_PADDING, SideTab, side_tab, side_tabs,
+};
+pub use switch::{OnPick, Switch};
+pub use table::{Column, ColumnSort, Table, TableDelegate};
+pub use text_field::{TextAlign, TextField, TextFieldHost, TextFieldStyle};
+pub use theme::*;
+pub use tooltip::TooltipText;
+pub use tree::JsonTree;
+
+/// Register the bundled font and install default theme and settings globals.
+///
+/// Globals the host installed already are kept, so a host loads its saved settings first and
+/// then calls this.
+pub fn init(cx: &mut App) {
+    register_fonts(cx);
+    if !cx.has_global::<ThemeRegistry>() {
+        install_themes(cx, Vec::new(), None);
+    }
+    cx.default_global::<UiSettings>();
+}
+
+/// Whether `modifiers` hold the platform's primary shortcut modifier: cmd on macOS and ctrl
+/// elsewhere.
+///
+/// `platform` off macOS is the Win/Super key, which the OS mostly reserves for itself. A wasm
+/// build can't tell which OS the browser runs on, so either key counts there.
+pub fn primary_modifier(modifiers: &Modifiers) -> bool {
+    if cfg!(target_family = "wasm") {
+        modifiers.platform || modifiers.control
+    } else if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}

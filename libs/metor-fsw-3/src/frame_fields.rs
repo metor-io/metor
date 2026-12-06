@@ -1,4 +1,4 @@
-//! A fixed frame's leaves, by path, read from its port's schema.
+//! Fixed-frame leaf layout extracted from a port's schema.
 
 use metor_proto::types::{ComponentId, PrimType};
 use metor_proto::vtable::{Op, RealizedField, VTable};
@@ -17,8 +17,7 @@ pub struct Leaf {
     pub len: u32,
 }
 
-/// A fixed frame's leaves, its size, and where its stamp lives, which every
-/// leaf agrees on.
+/// Layout of a fixed frame's leaves, byte length, and shared timestamp offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldTable {
     /// In vtable order.
@@ -55,9 +54,11 @@ impl FieldTable {
         if has_dynamic_op(vtable) {
             return Err(FieldError::Dynamic(def.record.to_string()));
         }
+        let len = u32::try_from(def.max_len)
+            .map_err(|_| FieldError::Malformed(def.record.to_string()))?;
         let mut table = Self {
             leaves: Vec::new(),
-            len: u32::try_from(def.max_len).unwrap_or(u32::MAX),
+            len,
             stamp_at: None,
         };
         let names = Names { def, metadata };
@@ -67,14 +68,14 @@ impl FieldTable {
         Ok(table)
     }
 
-    /// The leaves equal to `path` or under `path.`.
+    /// Returns an iterator over leaves equal to `path` or nested under `path.`.
     pub fn under<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Leaf> + 'a {
         self.leaves
             .iter()
             .filter(move |leaf| is_under(&leaf.path, path))
     }
 
-    /// `"f64"`, `"f64[3]"`, `"f64[6,6]"`.
+    /// Formats `leaf`'s type and shape signature (for example, `"f64"` or `"f64[3]"`).
     pub fn signature(leaf: &Leaf) -> String {
         let ty = leaf.ty.as_str();
         if leaf.shape.is_empty() {
@@ -90,33 +91,48 @@ impl FieldTable {
                 names.def.record.to_string(),
             )));
         }
-        let stamp_at = field.timestamp_at.map(to_u32);
+        let malformed = || Walk::Field(FieldError::Malformed(names.def.record.to_string()));
+        let stamp_at = field
+            .timestamp_at
+            .map(|at| u32::try_from(at).map_err(|_| malformed()))
+            .transpose()?;
+        if let Some(at) = stamp_at
+            && at.checked_add(8).is_none_or(|end| end > self.len)
+        {
+            return Err(malformed());
+        }
         if !self.leaves.is_empty() && stamp_at != self.stamp_at {
             return Err(Walk::Field(FieldError::MixedStamps(
                 names.def.record.to_string(),
             )));
         }
         self.stamp_at = stamp_at;
-        let count: usize = field.shape.iter().product();
+        let count = field
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .ok_or_else(malformed)?;
+        let byte_len = field.ty.size().checked_mul(count).ok_or_else(malformed)?;
+        let offset = u32::try_from(field.offset).map_err(|_| malformed())?;
+        let len = u32::try_from(byte_len).map_err(|_| malformed())?;
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(malformed());
+        }
         self.leaves.push(Leaf {
             path: names.path(field.component_id)?.to_string(),
             ty: field.ty,
             shape: field.shape.to_vec(),
-            offset: to_u32(field.offset),
-            len: to_u32(field.ty.size().saturating_mul(count)),
+            offset,
+            len,
         });
         Ok(())
     }
 
-    /// The element of a shaped leaf at `path`, as its own leaf.
+    /// Resolves an element of a shaped leaf at `path` as its own [`Leaf`].
     pub fn element(&self, path: &str) -> Result<Leaf, ElementError> {
         let (leaf, rest) = self.prefix_of(path).ok_or(ElementError::Unknown)?;
         let indices = indices(rest).ok_or(ElementError::Unknown)?;
-        let (off, len) = locate(&leaf.shape, leaf.ty.size(), &indices)?;
-        let shape = leaf
-            .shape
-            .get(indices.len()..)
-            .ok_or(ElementError::Unknown)?;
+        let (off, len, shape) = locate(&leaf.shape, leaf.ty.size(), &indices)?;
         let offset = u32::try_from(off)
             .ok()
             .and_then(|off| leaf.offset.checked_add(off));
@@ -129,7 +145,7 @@ impl FieldTable {
         })
     }
 
-    /// The leaf that is a proper prefix of `path`, and the rest after its `.`.
+    /// Finds the leaf that is a proper prefix of `path` and returns the remainder after `.`.
     fn prefix_of<'a>(&self, path: &'a str) -> Option<(&Leaf, &'a str)> {
         self.leaves.iter().find_map(|leaf| {
             let rest = path.strip_prefix(leaf.path.as_str())?.strip_prefix('.')?;
@@ -138,13 +154,15 @@ impl FieldTable {
     }
 }
 
-/// Why an element path does not resolve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Error returned when an element path cannot be resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ElementError {
     /// No leaf is a proper prefix, a segment is not a canonical decimal
     /// index, or there are more indices than dimensions.
+    #[error("unknown element path")]
     Unknown,
-    /// An index at or past its dimension, of length `len`.
+    /// An index is out of bounds for a dimension of length `len`.
+    #[error("index out of bounds for dimension of length {len}")]
     Index { len: usize },
 }
 
@@ -153,9 +171,13 @@ fn indices(rest: &str) -> Option<Vec<usize>> {
     rest.split('.').map(index).collect()
 }
 
-/// `(offset, len)` in bytes of the element at `indices` of a `shape` of
-/// `size`-byte elements, relative to the leaf.
-fn locate(shape: &[usize], size: usize, indices: &[usize]) -> Result<(usize, usize), ElementError> {
+/// `(offset, len, remaining_shape)` in bytes of the element at `indices` of a
+/// `shape` of `size`-byte elements, relative to the leaf.
+fn locate<'a>(
+    shape: &'a [usize],
+    size: usize,
+    indices: &[usize],
+) -> Result<(usize, usize, &'a [usize]), ElementError> {
     let unknown = ElementError::Unknown;
     let (head, tail) = (
         shape.get(..indices.len()).ok_or(unknown)?,
@@ -177,7 +199,7 @@ fn locate(shape: &[usize], size: usize, indices: &[usize]) -> Result<(usize, usi
             .ok_or(unknown)?;
         stride = stride.checked_mul(d).ok_or(unknown)?;
     }
-    Ok((off, len))
+    Ok((off, len, tail))
 }
 
 /// A canonical decimal index: digits only, no leading zero but "0".
@@ -198,10 +220,6 @@ fn has_dynamic_op(vtable: &VTable) -> bool {
         .ops
         .iter()
         .any(|op| matches!(op, Op::List { .. } | Op::Map { .. }))
-}
-
-fn to_u32(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Names a component by its metadata, relative to the port's root.
@@ -267,7 +285,7 @@ mod proofs {
         let (shape, indices) = (&dims[..rank], &idx[..count]);
         let inside = indices.iter().zip(shape).all(|(i, d)| i < d);
         match locate(shape, size, indices) {
-            Ok((off, len)) => {
+            Ok((off, len, _)) => {
                 assert!(inside);
                 assert!(off + len <= size * shape.iter().product::<usize>());
             }
