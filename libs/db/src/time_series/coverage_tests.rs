@@ -30,7 +30,7 @@ pub(super) fn every_10(to: i64) -> Vec<i64> {
 
 /// Stage `src` in full, as a fetch would.
 pub(super) fn stage(dir: &Path, src: &TimeSeriesNode, seal: &SealRecord) -> NodeStaging {
-    let staging = NodeStaging::create(dir, seal).unwrap();
+    let mut staging = NodeStaging::create(dir, seal).unwrap();
     staging
         .append_file(NodeFile::Index, src.index.data())
         .unwrap();

@@ -218,7 +218,7 @@ impl NodeStore for ObjectStoreAdapter {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
             let (reply, rx) = oneshot();

@@ -117,7 +117,7 @@ impl NodeStore for LocalDirStore {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
             let seal = self.read_seal(&key)?.ok_or(StoreError::NotFound)?;

@@ -3,6 +3,7 @@ mod coverage;
 mod coverage_tests;
 
 use std::{
+    cell::UnsafeCell,
     fmt::Debug,
     num::NonZeroU64,
     ops::{Range, RangeInclusive},
@@ -38,6 +39,50 @@ use crate::{
 
 use coverage::{Draft, Extent, RemoteSeal, extents, remote_holds};
 
+/// Lock-free single-claim slot holding the unsealed head's writer handle.
+///
+/// `claimed` establishes exclusive access to `slot` across threads via
+/// acquire-release synchronization.
+struct WriterSlot<T> {
+    claimed: AtomicBool,
+    slot: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: `T: Send` and `claimed` enforces exclusive access to `slot` across threads.
+unsafe impl<T: Send> Sync for WriterSlot<T> {}
+
+impl<T> WriterSlot<T> {
+    fn new(value: Option<T>) -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            slot: UnsafeCell::new(value),
+        }
+    }
+
+    fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    fn try_claim(&self) -> Option<Option<T>> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: `claimed` transitioned `false -> true` with Acquire ordering,
+        // synchronizing with the prior owner's Release store in `release`.
+        Some(unsafe { (*self.slot.get()).take() })
+    }
+
+    /// Releases the claim and stashes `value` for the next claimant.
+    ///
+    /// # Safety
+    /// Caller must currently hold the claim acquired via [`Self::try_claim`].
+    unsafe fn release(&self, value: Option<T>) {
+        // SAFETY: Caller holds exclusive access to `slot`.
+        unsafe { *self.slot.get() = value };
+        self.claimed.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct TimeSeries {
     inner: Arc<TimeSeriesInner>,
@@ -47,7 +92,8 @@ struct TimeSeriesInner {
     list: AtomicStack<TimeSeriesNode>,
     path: Box<Path>,
     data_waker: Arc<WaitQueue>,
-    has_writer: AtomicBool,
+    /// Exclusive claim bit plus stashed writer handle for the unsealed head node.
+    writer: WriterSlot<TimeSeriesNodeWriter>,
     manifest: ManifestCell,
     structural: Mutex<()>,
     lifecycle_waker: WaitQueue,
@@ -62,8 +108,6 @@ struct TimeSeriesInner {
     run_start: AtomicI64,
     /// Unsealed head reported by the peer's last complete listing. Guarded by `structural`.
     peer_head: Mutex<Option<UnsealedHead>>,
-    /// Exclusive writer handle for the unsealed head node, stashed on open or writer drop.
-    head_writer: Mutex<Option<TimeSeriesNodeWriter>>,
     /// Incremented whenever readable data changes (writes, installs, or purges).
     generation: AtomicU64,
 }
@@ -577,7 +621,7 @@ impl TimeSeries {
                 list: AtomicStack::new(),
                 path: path.as_ref().into(),
                 data_waker: Arc::new(WaitQueue::new()),
-                has_writer: AtomicBool::new(false),
+                writer: WriterSlot::new(None),
                 manifest: ManifestCell::default(),
                 structural: Mutex::new(()),
                 lifecycle_waker: WaitQueue::new(),
@@ -587,7 +631,6 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 peer_head: Mutex::new(None),
-                head_writer: Mutex::new(None),
                 generation: AtomicU64::new(0),
             }),
         })
@@ -635,7 +678,7 @@ impl TimeSeries {
                 list,
                 path: path.into(),
                 data_waker: Arc::new(WaitQueue::new()),
-                has_writer: AtomicBool::new(false),
+                writer: WriterSlot::new(head_writer),
                 manifest: ManifestCell::new(manifest),
                 structural: Mutex::new(()),
                 lifecycle_waker: WaitQueue::new(),
@@ -645,7 +688,6 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 peer_head: Mutex::new(None),
-                head_writer: Mutex::new(head_writer),
                 generation: AtomicU64::new(0),
             }),
         })
@@ -937,7 +979,7 @@ impl TimeSeries {
         let head = self.inner.list.head()?;
         let start = *head.timestamps().first()?;
         let sealed = is_sealed(&self.inner.manifest.load(), &head);
-        (!sealed || self.inner.has_writer.load(Ordering::Acquire)).then_some(start)
+        (!sealed || self.inner.writer.is_claimed()).then_some(start)
     }
 
     /// Release a fetch claim after a failed download so a later request
@@ -1044,7 +1086,7 @@ impl TimeSeries {
             .list
             .head()
             .is_some_and(|head| Arc::ptr_eq(&head, &node));
-        if node_is_head && self.inner.has_writer.load(Ordering::Acquire) {
+        if node_is_head && self.inner.writer.is_claimed() {
             return Ok(None);
         }
         let (start, end) = (span.seal.start_ts.0, span.seal.end_ts.0);
@@ -1418,7 +1460,7 @@ impl TimeSeries {
             // sample, that a `has_writer`-only guard misses) or whenever a
             // writer is live (covers an empty-timestamp head).
             let head_unsealed = !head.timestamps().is_empty() && !is_sealed(&manifest, &head);
-            if head_unsealed || self.inner.has_writer.load(Ordering::Acquire) {
+            if head_unsealed || self.inner.writer.is_claimed() {
                 return Err(
                     StoreError::Other("span is newer than the live head".to_string()).into(),
                 );
@@ -1633,7 +1675,7 @@ impl TimeSeries {
         let Some(&(start_ts, _)) = samples.peek() else {
             return Ok(None);
         };
-        let staging = crate::store::NodeStaging::with_capacity(
+        let mut staging = crate::store::NodeStaging::with_capacity(
             &self.inner.path,
             start_ts,
             element_size as u64,
@@ -2175,20 +2217,16 @@ impl TimeSeries {
     }
 
     pub fn writer(&self) -> Option<TimeSeriesWriter> {
-        if self.inner.has_writer.swap(true, Ordering::AcqRel) {
-            None
-        } else {
-            let stashed = self.inner.head_writer.lock().unwrap().take();
-            let current = match (self.inner.list.head(), stashed) {
-                (Some(head), Some(writer)) if writer.matches(&head) => Some((head, writer)),
-                _ => None,
-            };
-            Some(TimeSeriesWriter {
-                time_series: self.clone(),
-                current,
-                run: 0,
-            })
-        }
+        let stashed = self.inner.writer.try_claim()?;
+        let current = match (self.inner.list.head(), stashed) {
+            (Some(head), Some(writer)) if writer.matches(&head) => Some((head, writer)),
+            _ => None,
+        };
+        Some(TimeSeriesWriter {
+            time_series: self.clone(),
+            current,
+            run: 0,
+        })
     }
 }
 
@@ -2205,12 +2243,9 @@ pub struct TimeSeriesWriter {
 
 impl Drop for TimeSeriesWriter {
     fn drop(&mut self) {
-        if let Some((_, writer)) = self.current.take()
-            && let Ok(mut slot) = self.time_series.inner.head_writer.lock()
-        {
-            *slot = Some(writer);
-        }
-        self.time_series.inner.has_writer.store(false, Ordering::Release);
+        let writer = self.current.take().map(|(_, writer)| writer);
+        // SAFETY: `TimeSeriesWriter` holds the sole claim from `WriterSlot::try_claim`.
+        unsafe { self.time_series.inner.writer.release(writer) };
     }
 }
 
@@ -2306,22 +2341,13 @@ impl TimeSeriesWriter {
                 (head, writer)
             }
             None => {
-                let Some(head) = self.time_series.inner.list.head() else {
-                    return Ok(false);
-                };
-                if let Some(last) = head.timestamps().last()
+                if let Some(head) = self.time_series.inner.list.head()
+                    && let Some(last) = head.timestamps().last()
                     && timestamp.0 < last.0
                 {
                     return Err(Error::TimeTravel);
                 }
-                if self.head_is_sealed(&head) {
-                    return Ok(false);
-                }
-                let stashed = self.time_series.inner.head_writer.lock().unwrap().take();
-                match stashed {
-                    Some(writer) if writer.matches(&head) => (head, writer),
-                    _ => return Ok(false),
-                }
+                return Ok(false);
             }
         };
         if let Some(last) = head.timestamps().last()
@@ -3021,7 +3047,7 @@ mod tests {
             .unwrap();
         let seal = SealRecord::compute(&src).unwrap();
 
-        let staging = NodeStaging::create(dir.path(), &seal).unwrap();
+        let mut staging = NodeStaging::create(dir.path(), &seal).unwrap();
         staging
             .append(&SealedChunk {
                 file: NodeFile::Index,
@@ -3396,7 +3422,7 @@ mod tests {
             assert!(series.writer().is_none());
             writer.push_buf(Timestamp(10), &10u64.to_le_bytes()).unwrap();
         }
-        // Dropping the writer releases `has_writer` and preserves the head writer.
+        // Dropping the writer releases the writer slot and preserves the head writer.
         let mut writer = series.writer().expect("writer reacquired after drop");
         writer.push_buf(Timestamp(20), &20u64.to_le_bytes()).unwrap();
         assert_eq!(series.list().iter().count(), 1);
@@ -3407,6 +3433,48 @@ mod tests {
             writer.push_buf(Timestamp(15), &15u64.to_le_bytes()),
             Err(Error::TimeTravel)
         ));
+    }
+
+    #[test]
+    fn writer_slot_enforces_exclusive_claim_and_handoff() {
+        let slot = Arc::new(WriterSlot::new(Some(0u64)));
+        assert!(!slot.is_claimed());
+
+        // Nominal claim takes the stashed value and blocks a second claimant.
+        assert_eq!(slot.try_claim(), Some(Some(0)));
+        assert!(slot.is_claimed());
+        assert_eq!(slot.try_claim(), None);
+
+        // Releasing restores the value for the next claimant.
+        unsafe { slot.release(Some(1)) };
+        assert!(!slot.is_claimed());
+        assert_eq!(slot.try_claim(), Some(Some(1)));
+        unsafe { slot.release(Some(0)) };
+
+        // Concurrent threads contend without lost updates or aliasing.
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let slot = Arc::clone(&slot);
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        loop {
+                            if let Some(val) = slot.try_claim() {
+                                let next = val.unwrap_or(0) + 1;
+                                unsafe { slot.release(Some(next)) };
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(slot.try_claim(), Some(Some(2000)));
+        unsafe { slot.release(None) };
+        assert_eq!(slot.try_claim(), Some(None));
     }
 
     #[test]

@@ -379,7 +379,7 @@ mod tests {
     const GRACE: Duration = Duration::from_secs(5);
 
     fn staged(dir: &std::path::Path, stamps: std::ops::Range<i64>) -> (NodeStaging, SealRecord) {
-        let staging =
+        let mut staging =
             NodeStaging::with_capacity(dir, Timestamp(stamps.start), 8, stamps.clone().count())
                 .unwrap();
         for ts in stamps {

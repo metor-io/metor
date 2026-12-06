@@ -765,7 +765,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             let chunk = m.parse::<NodeChunk>()?;
             let incoming = conn
                 .incoming_node
-                .as_ref()
+                .as_mut()
                 .filter(|i| {
                     i.component_id == chunk.component_id && i.seal.start_ts == chunk.start_ts
                 })

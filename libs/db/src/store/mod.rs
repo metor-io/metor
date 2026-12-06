@@ -21,7 +21,7 @@ pub use local_dir::LocalDirStore;
 pub use object::ObjectStoreAdapter;
 pub use peer::{MAX_BATCH, PeerStore};
 
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Mutex};
+use std::{future::Future, path::PathBuf, pin::Pin};
 
 use metor_proto::types::{ComponentId, Timestamp};
 use metor_proto_wkt::GetTimeSeries;
@@ -144,7 +144,7 @@ impl StagingLogs {
 /// verified node.
 pub struct NodeStaging {
     dir: PathBuf,
-    logs: Mutex<Option<StagingLogs>>,
+    logs: Option<StagingLogs>,
     committed: bool,
 }
 
@@ -198,14 +198,14 @@ impl NodeStaging {
         let data = AppendLogWriter::with_size(size, dir.join("data"), element_size)?;
         Ok(Self {
             dir,
-            logs: Mutex::new(Some(StagingLogs { index, data })),
+            logs: Some(StagingLogs { index, data }),
             committed: false,
         })
     }
 
-    pub fn append(&self, chunk: &SealedChunk<'_>) -> Result<(), Error> {
-        let mut guard = self.logs.lock().unwrap();
-        let logs = guard
+    pub fn append(&mut self, chunk: &SealedChunk<'_>) -> Result<(), Error> {
+        let logs = self
+            .logs
             .as_mut()
             .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?;
         // Chunks must arrive in order; check before writing so an out-of-order
@@ -228,7 +228,7 @@ impl NodeStaging {
     }
 
     /// Append a whole payload as ordered [`CHUNK_BYTES`]-sized chunks.
-    pub fn append_file(&self, file: NodeFile, bytes: &[u8]) -> Result<(), StoreError> {
+    pub fn append_file(&mut self, file: NodeFile, bytes: &[u8]) -> Result<(), StoreError> {
         for (i, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
             self.append(&SealedChunk {
                 file,
@@ -243,9 +243,9 @@ impl NodeStaging {
     /// Append one sample. The counterpart to [`Self::append`] for nodes
     /// composed locally instead of downloaded: no seal exists yet to
     /// verify against, so ordering is the caller's contract.
-    pub fn push(&self, ts: Timestamp, bytes: &[u8]) -> Result<(), Error> {
-        let mut guard = self.logs.lock().unwrap();
-        let logs = guard
+    pub fn push(&mut self, ts: Timestamp, bytes: &[u8]) -> Result<(), Error> {
+        let logs = self
+            .logs
             .as_mut()
             .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?;
         logs.data.write(bytes)?;
@@ -256,8 +256,7 @@ impl NodeStaging {
     /// Summarize the staged bytes as they stand. `None` when nothing has
     /// been staged — an empty node is never worth committing.
     pub fn seal(&self) -> Option<SealRecord> {
-        let guard = self.logs.lock().unwrap();
-        let logs = guard.as_ref()?;
+        let logs = self.logs.as_ref()?;
         SealRecord::compute(&logs.node())
     }
 
@@ -271,13 +270,11 @@ impl NodeStaging {
         &self,
         cover: std::ops::RangeInclusive<Timestamp>,
     ) -> Result<Option<(NodeStaging, SealRecord)>, Error> {
-        let node = {
-            let guard = self.logs.lock().unwrap();
-            let logs = guard
-                .as_ref()
-                .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?;
-            logs.node()
-        };
+        let node = self
+            .logs
+            .as_ref()
+            .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?
+            .node();
         let timestamps = node.timestamps();
         let lo = timestamps.partition_point(|ts| ts.0 < cover.start().0);
         let hi = timestamps.partition_point(|ts| ts.0 <= cover.end().0);
@@ -306,18 +303,15 @@ impl NodeStaging {
         element_size: usize,
         data: &[u8],
     ) -> Result<(NodeStaging, SealRecord), Error> {
-        let staging = Self::with_capacity(
+        let mut staging = Self::with_capacity(
             component_dir,
             timestamps[0],
             element_size as u64,
             timestamps.len(),
         )?;
-        {
-            let mut guard = staging.logs.lock().unwrap();
-            let logs = guard.as_mut().expect("freshly created staging");
-            logs.data.write(data)?;
-            logs.index.write(timestamps.as_bytes())?;
-        }
+        let logs = staging.logs.as_mut().expect("freshly created staging");
+        logs.data.write(data)?;
+        logs.index.write(timestamps.as_bytes())?;
         let seal = staging.seal().expect("staged at least one sample");
         Ok((staging, seal))
     }
@@ -334,8 +328,6 @@ impl NodeStaging {
         let final_dir = self.dir.with_file_name(seal.start_ts.0.to_string());
         let logs = self
             .logs
-            .get_mut()
-            .unwrap()
             .take()
             .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?;
         let node = TimeSeriesNode::from_logs(logs.index.into_log(), logs.data.into_log());
@@ -381,8 +373,6 @@ impl NodeStaging {
         let final_dir = self.dir.with_extension("fragment");
         let logs = self
             .logs
-            .get_mut()
-            .unwrap()
             .take()
             .ok_or_else(|| StoreError::Other("staging already finalized".to_string()))?;
         #[cfg(windows)]
@@ -406,9 +396,7 @@ impl Drop for NodeStaging {
     fn drop(&mut self) {
         if !self.committed {
             // Drop open mmaps before removing the directory so cleanup works on Windows.
-            if let Ok(logs) = self.logs.get_mut() {
-                logs.take();
-            }
+            self.logs.take();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -440,7 +428,7 @@ pub trait NodeStore: Send + Sync + 'static {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>>;
 
     /// Every sealed node the store holds for this component, sorted by

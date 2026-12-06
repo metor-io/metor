@@ -90,7 +90,7 @@ pub async fn hydrate_span(
         active: true,
     };
     let seal = span.seal;
-    let staging = NodeStaging::create(time_series.path(), &seal)?;
+    let mut staging = NodeStaging::create(time_series.path(), &seal)?;
     let wire_schema = schema.to_schema();
     let key = NodeKey {
         component_id,
@@ -99,7 +99,7 @@ pub async fn hydrate_span(
         start_ts: seal.start_ts,
         checksum: seal.checksum,
     };
-    let fetched = store.get(key, &staging).await?;
+    let fetched = store.get(key, &mut staging).await?;
     if fetched.checksum != seal.checksum {
         return Err(StoreError::ChecksumMismatch.into());
     }

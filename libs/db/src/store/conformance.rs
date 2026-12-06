@@ -73,10 +73,10 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
     );
     let staging_dir = scratch.join("staging-miss");
     std::fs::create_dir_all(&staging_dir).expect("staging dir");
-    let staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
+    let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     assert!(
         store
-            .get(key(&a.seal, component_id, &schema), &staging)
+            .get(key(&a.seal, component_id, &schema), &mut staging)
             .await
             .is_err(),
         "get of a missing node must fail"
@@ -99,9 +99,9 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
 
     let staging_dir = scratch.join("staging-get");
     std::fs::create_dir_all(&staging_dir).expect("staging dir");
-    let staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
+    let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     let fetched_seal = store
-        .get(key(&a.seal, component_id, &schema), &staging)
+        .get(key(&a.seal, component_id, &schema), &mut staging)
         .await
         .expect("get after put");
     assert_eq!(

@@ -330,7 +330,7 @@ impl NodeStore for PeerStore {
     fn get<'a>(
         &'a self,
         key: NodeKey<'a>,
-        dst: &'a NodeStaging,
+        dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
             let (mut guard, mut client) = self.lock_connected().await?;
