@@ -1,6 +1,8 @@
 use std::{
+    cell::RefCell,
     mem::size_of,
     ops::Range,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -176,10 +178,10 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
     }
     loop {
         table.wait_ready().await;
-        let mut pkt = table.take().await;
+        let mut pkt = table.take();
         let tx = tx.lock().await;
         rent!(tx.send(pkt.with_request_id(req_id)).await, pkt)?;
-        table.replace_pkt(pkt).await;
+        table.replace_pkt(pkt);
         table.notify_writers();
     }
 }
@@ -236,11 +238,11 @@ struct FieldTableInner {
     ready_wait_cell: WaitCell,
     writeable_wait_cell: WaitQueue,
     filled_fields: AtomicBitVec,
-    table: Mutex<Option<LenPacket>>,
+    table: RefCell<Option<LenPacket>>,
 }
 
 struct FieldTable {
-    inner: Arc<FieldTableInner>,
+    inner: Rc<FieldTableInner>,
 }
 
 impl FieldTable {
@@ -250,8 +252,8 @@ impl FieldTable {
             table.push(0);
         }
         Self {
-            inner: Arc::new(FieldTableInner {
-                table: Mutex::new(Some(table)),
+            inner: Rc::new(FieldTableInner {
+                table: RefCell::new(Some(table)),
                 ready_wait_cell: WaitCell::new(),
                 writeable_wait_cell: WaitQueue::new(),
                 filled_fields: AtomicBitVec::new(total_field_count),
@@ -277,14 +279,16 @@ impl FieldTable {
             .await;
     }
 
-    pub async fn take(&self) -> LenPacket {
-        let mut table = self.inner.table.lock().await;
-        table.take().expect("missing inner table")
+    pub fn take(&self) -> LenPacket {
+        self.inner
+            .table
+            .borrow_mut()
+            .take()
+            .expect("missing inner table")
     }
 
-    pub async fn replace_pkt(&self, pkt: LenPacket) {
-        let mut table = self.inner.table.lock().await;
-        *table = Some(pkt);
+    pub fn replace_pkt(&self, pkt: LenPacket) {
+        *self.inner.table.borrow_mut() = Some(pkt);
     }
 
     pub fn notify_writers(&self) {
@@ -294,7 +298,7 @@ impl FieldTable {
 }
 
 struct Field {
-    table: Arc<FieldTableInner>,
+    table: Rc<FieldTableInner>,
     index: usize,
     range: Range<usize>,
 }
@@ -313,8 +317,8 @@ impl Field {
         self.table.ready_wait_cell.wake();
     }
 
-    pub async fn with_buf(&self, mut f: impl FnMut(&mut [u8])) {
-        let mut buf = self.table.table.lock().await;
+    pub fn with_buf(&self, mut f: impl FnMut(&mut [u8])) {
+        let mut buf = self.table.table.borrow_mut();
         let buf = buf.as_mut().expect("missing inner table");
         f(&mut buf.inner[self.range.clone()])
     }
@@ -362,17 +366,13 @@ impl FixedRateStage {
             return Ok(true);
         };
         let timestamp = nearest.timestamp();
-        shard
-            .with_buf(|shard| {
-                shard.copy_from_slice(nearest.data());
-            })
-            .await;
+        shard.with_buf(|shard| {
+            shard.copy_from_slice(nearest.data());
+        });
         if let Some(timestamp_shard) = timestamp_shard {
-            timestamp_shard
-                .with_buf(|shard| {
-                    shard.copy_from_slice(&timestamp.to_le_bytes());
-                })
-                .await;
+            timestamp_shard.with_buf(|shard| {
+                shard.copy_from_slice(&timestamp.to_le_bytes());
+            });
         }
         self.state.try_increment_tick(current_timestamp);
         self.last_tick = Instant::now();
@@ -414,17 +414,13 @@ impl RealTimeStage {
             msg[..size_of::<Timestamp>()].try_into().expect("wrong size"),
         ));
         let data = &msg[size_of::<Timestamp>()..];
-        shard
-            .with_buf(|shard| {
-                shard.copy_from_slice(data);
-            })
-            .await;
+        shard.with_buf(|shard| {
+            shard.copy_from_slice(data);
+        });
         if let Some(timestamp_shard) = timestamp_shard {
-            timestamp_shard
-                .with_buf(|shard| {
-                    shard.copy_from_slice(&timestamp.to_le_bytes());
-                })
-                .await;
+            timestamp_shard.with_buf(|shard| {
+                shard.copy_from_slice(&timestamp.to_le_bytes());
+            });
         }
         if self.offset >= self.pending.len() {
             self.pending.clear();
@@ -450,31 +446,29 @@ impl MeanStage {
         }
     }
 
-    async fn next(
+    fn next(
         &mut self,
         field: &Field,
         _timestamp_shard: Option<&Field>, // TODO: maybe mean this as well?
         ty: PrimType,
     ) -> Result<bool, Error> {
         trace!("handling mean stage");
-        field
-            .with_buf(|f| {
-                let len = f.len() / ty.size();
-                let shape = [len];
-                let view = ComponentView::try_from_bytes_shape(f, &shape, ty).unwrap();
-                let acc = self
-                    .acc
-                    .get_or_insert_with(|| ComponentValue::zeros(&[len], ty));
-                acc.add_view(view);
-                self.count += 1;
-                if self.count >= self.window {
-                    acc.div(self.count as f64);
-                    f.copy_from_slice(acc.as_bytes());
-                    acc.fill_zeros();
-                    self.count = 0;
-                }
-            })
-            .await;
+        field.with_buf(|f| {
+            let len = f.len() / ty.size();
+            let shape = [len];
+            let view = ComponentView::try_from_bytes_shape(f, &shape, ty).unwrap();
+            let acc = self
+                .acc
+                .get_or_insert_with(|| ComponentValue::zeros(&[len], ty));
+            acc.add_view(view);
+            self.count += 1;
+            if self.count >= self.window {
+                acc.div(self.count as f64);
+                f.copy_from_slice(acc.as_bytes());
+                acc.fill_zeros();
+                self.count = 0;
+            }
+        });
         Ok(self.count == 0)
     }
 }
@@ -508,9 +502,7 @@ impl StreamStage {
             StreamStage::FixedRate(fixed_rate_stage) => {
                 fixed_rate_stage.next(shard, timestamp_shard).await
             }
-            StreamStage::Mean(mean_stage) => {
-                mean_stage.next(shard, timestamp_shard, prim_type).await
-            }
+            StreamStage::Mean(mean_stage) => mean_stage.next(shard, timestamp_shard, prim_type),
         }
     }
 }

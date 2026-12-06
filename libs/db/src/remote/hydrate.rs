@@ -320,9 +320,6 @@ pub(super) struct HydratorInner {
     /// neither waits on the other (see [`super::range`]).
     pub(super) ranges: std::sync::Mutex<Queue<GetTimeSeries>>,
     pub(super) range_waker: WaitQueue,
-    /// When each component's manifest was last re-listed for a range read
-    /// whose answer no span covered (see [`super::range`]).
-    pub(super) reseeded: std::sync::Mutex<HashMap<ComponentId, Instant>>,
 }
 
 impl Hydrator {
@@ -334,7 +331,6 @@ impl Hydrator {
                 waker: WaitQueue::new(),
                 ranges: std::sync::Mutex::new(Queue::with_cap(RANGE_QUEUE_CAP)),
                 range_waker: WaitQueue::new(),
-                reseeded: std::sync::Mutex::new(HashMap::new()),
             }),
         }
     }

@@ -95,7 +95,9 @@ struct TimeSeriesInner {
     /// Exclusive claim bit plus stashed writer handle for the unsealed head node.
     writer: WriterSlot<TimeSeriesNodeWriter>,
     manifest: ManifestCell,
-    structural: Mutex<()>,
+    /// Serializes structural mutations (sealing, purging, installing, re-listing)
+    /// and holds the unsealed head reported by the peer's last complete listing.
+    structural: Mutex<Option<UnsealedHead>>,
     lifecycle_waker: WaitQueue,
     seal_waker: Arc<WaitQueue>,
     /// Maximum data-time span in microseconds before a write rolls the head node. Zero is unbounded.
@@ -106,8 +108,6 @@ struct TimeSeriesInner {
     roll_pending: AtomicBool,
     /// First timestamp written by the latest mirror run, or `i64::MIN` before any write.
     run_start: AtomicI64,
-    /// Unsealed head reported by the peer's last complete listing. Guarded by `structural`.
-    peer_head: Mutex<Option<UnsealedHead>>,
     /// Incremented whenever readable data changes (writes, installs, or purges).
     generation: AtomicU64,
 }
@@ -623,14 +623,13 @@ impl TimeSeries {
                 data_waker: Arc::new(WaitQueue::new()),
                 writer: WriterSlot::new(None),
                 manifest: ManifestCell::default(),
-                structural: Mutex::new(()),
+                structural: Mutex::new(None),
                 lifecycle_waker: WaitQueue::new(),
                 seal_waker: Arc::new(WaitQueue::new()),
                 max_node_age: AtomicI64::new(0),
                 mirror_run: AtomicU64::new(0),
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
-                peer_head: Mutex::new(None),
                 generation: AtomicU64::new(0),
             }),
         })
@@ -680,14 +679,13 @@ impl TimeSeries {
                 data_waker: Arc::new(WaitQueue::new()),
                 writer: WriterSlot::new(head_writer),
                 manifest: ManifestCell::new(manifest),
-                structural: Mutex::new(()),
+                structural: Mutex::new(None),
                 lifecycle_waker: WaitQueue::new(),
                 seal_waker: Arc::new(WaitQueue::new()),
                 max_node_age: AtomicI64::new(0),
                 mirror_run: AtomicU64::new(0),
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
-                peer_head: Mutex::new(None),
                 generation: AtomicU64::new(0),
             }),
         })
@@ -1837,20 +1835,17 @@ impl TimeSeries {
         complete: bool,
         head: Option<UnsealedHead>,
     ) -> Result<usize, Error> {
-        let _guard = self.inner.structural.lock().unwrap();
+        let mut listed = self.inner.structural.lock().unwrap();
         let manifest = self.inner.manifest.load();
         let old_head = manifest
             .spans
             .iter()
             .find(|s| s.source == SpanSource::PeerHead)
             .map(|s| s.seal);
-        let head = {
-            let mut listed = self.inner.peer_head.lock().unwrap();
-            if complete {
-                *listed = head;
-            }
-            *listed
-        };
+        if complete {
+            *listed = head;
+        }
+        let head = *listed;
         let new_head = head.and_then(|head| self.head_seal(head));
         let head_moved = old_head != new_head;
         seals.retain(|seal| seal.count > 0 && seal.start_ts.0 <= seal.end_ts.0);
