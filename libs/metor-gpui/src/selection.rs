@@ -194,6 +194,16 @@ impl SelectableText {
         self
     }
 
+    /// Sets the font family of byte ranges, as [`StyledText::with_font_family_overrides`]
+    /// does, such as inline code in a monospace font.
+    pub fn with_font_family_overrides(
+        mut self,
+        overrides: impl IntoIterator<Item = (Range<usize>, SharedString)>,
+    ) -> Self {
+        self.styled = self.styled.with_font_family_overrides(overrides);
+        self
+    }
+
     /// Paints the selection behind the bytes `range`, continuing to the right edge when
     /// `continues`.
     fn paint_selection(
