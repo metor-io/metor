@@ -126,12 +126,15 @@ impl TextSelection {
     }
 }
 
+/// The selected text, when anything is selected.
+pub fn selected_text(cx: &App) -> Option<String> {
+    cx.try_global::<TextSelection>()
+        .and_then(TextSelection::selected_text)
+}
+
 /// Copies the selection to the clipboard. Returns whether anything was selected.
 pub fn copy(cx: &mut App) -> bool {
-    let Some(text) = cx
-        .try_global::<TextSelection>()
-        .and_then(TextSelection::selected_text)
-    else {
+    let Some(text) = selected_text(cx) else {
         return false;
     };
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
