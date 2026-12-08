@@ -65,7 +65,7 @@ impl ProgressBar {
         let height = 8.0;
         let total = self.total().max(1) as f32;
         let pulse = self.pulse;
-        let radius = ui_px(height / 2.0);
+        let radius = ui_px(crate::row::PILL_RADIUS);
         let last = self
             .segments
             .iter()
