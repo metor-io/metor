@@ -313,8 +313,10 @@ impl ListRow {
         theme: &Theme,
     ) -> Stateful<Div> {
         // Rows stay neutral: only the state badge carries color, so the few rows that need
-        // attention aren't lost among tinted ones.
-        let (fill, rest, strong) = (theme.bg_elevated, theme.border_primary, theme.text_tertiary);
+        // attention aren't lost among tinted ones. The fill is the second background, as
+        // metor-panel's surfaces are, so a card stands apart from the page's `bg_primary`
+        // instead of a near match of it.
+        let (fill, rest, strong) = (theme.bg_secondary, theme.border_primary, theme.text_tertiary);
         let glyph = self.state.map(|tone| state_badge(tone, 20.0, theme));
         let progress = self.progress.filter(|p| p.total() > 0).map(|p| {
             div()
