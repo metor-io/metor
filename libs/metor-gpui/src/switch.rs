@@ -309,6 +309,10 @@ impl Switch {
             .px(self.len(self.height / 3.0))
             .text_size(self.len(self.height * 11.0 / 24.0))
             .line_height(relative(1.0))
+            // Centered within the label too: a fitted position is sized from the bundled
+            // font's advance, and any other font would otherwise leave all the slack on the
+            // right.
+            .text_center()
             .whitespace_nowrap()
             .overflow_hidden()
             .text_ellipsis()
