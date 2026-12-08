@@ -58,16 +58,20 @@ impl ProgressBar {
         format!("{}/{}", self.finished(), self.total()).into()
     }
 
-    /// The bar, `width` wide: a bordered track in the control look (D231) with a segment per
-    /// state. Waiting states
-    /// are drawn faintly and running ones at half strength, pulsing if [`pulse`](Self::pulse)
-    /// is set, so only finished work reads as filled. Allowed failures are hatched.
+    /// The bar, `width` wide: a segment per state, clipped to rounded ends. Waiting states are
+    /// drawn faintly and running ones at half strength, pulsing if [`pulse`](Self::pulse) is
+    /// set, so only finished work reads as filled. Allowed failures are hatched.
     pub fn render(&self, width: f32, theme: &Theme) -> Div {
         let height = 8.0;
         let total = self.total().max(1) as f32;
-        // Inside the 1 px border on each side.
-        let inner = width - 2.0;
         let pulse = self.pulse;
+        let radius = ui_px(height / 2.0);
+        let last = self
+            .segments
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .count()
+            .saturating_sub(1);
         self.segments
             .iter()
             .filter(|(_, n)| *n > 0)
@@ -80,23 +84,31 @@ impl ProgressBar {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .rounded(ui_px(crate::row::PILL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border_primary)
+                    .rounded(radius)
                     .bg(theme.bg_elevated),
                 |bar, (ix, (tone, n))| {
                     let color = theme.state_color(*tone);
+                    // Clipping is rectangular, so the end segments round the bar's ends
+                    // themselves.
                     let segment = div()
                         .flex_none()
                         .h_full()
-                        .w(ui_px(inner * *n as f32 / total));
+                        .w(ui_px(width * *n as f32 / total))
+                        .when(ix == 0, |s| s.rounded_l(radius))
+                        .when(ix == last, |s| s.rounded_r(radius));
                     let segment = match tone {
                         StateTone::Queued | StateTone::Idle => {
                             segment.bg(Theme::dim(color, 0.35)).into_any_element()
                         }
                         StateTone::Allowed => segment
                             .bg(Theme::dim(theme.state_color(StateTone::Failure), 0.25))
-                            .child(div().size_full().bg(pattern_slash(color, 1.5, 3.0)))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .when(ix == 0, |s| s.rounded_l(radius))
+                                    .when(ix == last, |s| s.rounded_r(radius))
+                                    .bg(pattern_slash(color, 1.5, 3.0)),
+                            )
                             .into_any_element(),
                         StateTone::Active if pulse => segment
                             .with_animation(
