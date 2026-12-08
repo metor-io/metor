@@ -133,6 +133,8 @@ impl RenderOnce for PageHeader {
             .px(ui_px(16.0))
             .border_b_1()
             .border_color(theme.border_primary)
+            // Raised above the base background, as list rows and selections are.
+            .bg(theme.bg_primary)
             .child(title_row)
             .children(self.meta.map(|meta| {
                 div()
