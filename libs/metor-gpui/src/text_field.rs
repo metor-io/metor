@@ -1409,9 +1409,17 @@ mod input_tests {
             let mut field = field("let x_1 = a.b;", cx);
             assert_eq!(field.word_at(5), 4..7, "inside a word");
             assert_eq!(field.word_at(7), 7..8, "the character after decides");
-            assert_eq!(field.word_at(11), 11..12, "punctuation runs apart from words");
+            assert_eq!(
+                field.word_at(11),
+                11..12,
+                "punctuation runs apart from words"
+            );
             assert_eq!(field.word_at(10), 10..11);
-            assert_eq!(field.word_at(14), 13..14, "the end takes the character before");
+            assert_eq!(
+                field.word_at(14),
+                13..14,
+                "the end takes the character before"
+            );
 
             field.press(5, 1, false);
             assert_eq!((field.mark, field.cursor), (5, 5));
@@ -1420,13 +1428,21 @@ mod input_tests {
             assert_eq!((field.mark, field.cursor), (5, 1));
             field.release();
             field.press(9, 1, true);
-            assert_eq!((field.mark, field.cursor), (5, 9), "shift keeps the other end");
+            assert_eq!(
+                (field.mark, field.cursor),
+                (5, 9),
+                "shift keeps the other end"
+            );
             field.release();
 
             field.press(5, 2, false);
             assert_eq!(field.selected_text(), "x_1");
             field.drag_to(12);
-            assert_eq!(field.selected_text(), "x_1 = a.b", "dragging extends by words");
+            assert_eq!(
+                field.selected_text(),
+                "x_1 = a.b",
+                "dragging extends by words"
+            );
             field.drag_to(1);
             assert_eq!(field.selected_text(), "let x_1", "and keeps the first word");
             assert_eq!(field.cursor, 0);
@@ -1466,7 +1482,10 @@ mod input_tests {
                 div()
                     .debug_selector(|| "field".into())
                     .track_focus(&self.focus)
-                    .child(self.field.input_element(&self.focus, cx.entity().downgrade())),
+                    .child(
+                        self.field
+                            .input_element(&self.focus, cx.entity().downgrade()),
+                    ),
             )
         }
     }
@@ -1500,7 +1519,11 @@ mod input_tests {
         );
         cx.simulate_mouse_move(at(1000.0), MouseButton::Left, none);
         cx.simulate_mouse_up(at(1000.0), MouseButton::Left, none);
-        assert_eq!(state(cx), (0, 16, false), "a drag to the end selects everything");
+        assert_eq!(
+            state(cx),
+            (0, 16, false),
+            "a drag to the end selects everything"
+        );
 
         cx.simulate_click(at(f32::from(bounds.size.width) - 2.0), none);
         assert_eq!(state(cx), (16, 16, false), "a click places the cursor");
