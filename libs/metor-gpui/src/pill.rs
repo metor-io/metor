@@ -9,7 +9,9 @@ use crate::{StateTone, Theme, ui_px};
 /// What a [`Pill`] says, which decides how it looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PillKind {
-    /// A lifecycle state: a dot and the label, the state's border around a dimmed fill.
+    /// A lifecycle state: the state's icon and the label, the state's border around a dimmed
+    /// fill. The icon is the one [`crate::list::state_badge`] uses, so a pill and a list row
+    /// mark a state the same way.
     State(StateTone),
     /// A piece of metadata, such as a branch, a commit, an arguments hash or a run: the
     /// control fill and border.
@@ -121,11 +123,9 @@ impl Pill {
         };
         let lead = match self.kind {
             PillKind::State(tone) => Some(
-                div()
+                crate::list::state_icon(tone)
+                    .svg(9.0, theme.state_color(tone))
                     .flex_none()
-                    .size(ui_px(6.0))
-                    .rounded_full()
-                    .bg(theme.state_color(tone))
                     .into_any_element(),
             ),
             PillKind::Toggle(on) => Some(
