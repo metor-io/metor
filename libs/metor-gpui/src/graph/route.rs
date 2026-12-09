@@ -26,9 +26,9 @@ const EPS: f32 = 1e-3;
 /// calls this a critical conflict.
 const CRITICAL: f32 = 1000.0;
 
-/// Above this many edges in one gap and bundle, only fan-outs merge, keeping the greedy cover
-/// cheap.
-const GREEDY_LIMIT: usize = 500;
+/// Half the break a vertical line leaves where a horizontal one crosses it without joining
+/// (D272).
+const CROSSING_GAP: f32 = 3.5;
 
 /// Room a gap keeps beyond its outermost tracks, beside a corner: an arrowhead and a little air.
 const ARROW_ROOM: f32 = 10.0;
@@ -300,7 +300,7 @@ pub(super) fn route(
 
     // One route per chain.
     let mut back = loops.iter();
-    let routes = chains
+    let routes: Vec<Vec<(f32, f32)>> = chains
         .iter()
         .map(|c| {
             let (s, t) = (c.nodes[0], c.nodes[c.nodes.len() - 1]);
@@ -330,10 +330,19 @@ pub(super) fn route(
         .into_iter()
         .map(|(v, bundle)| (v, (in_x(v), y[v]), bundle))
         .collect();
+    // Where an edge turns, the pieces it turns between join; anywhere else they only cross.
+    let joins: BTreeSet<(u32, (i64, i64))> = chains
+        .iter()
+        .zip(&routes)
+        .flat_map(|(c, points): (&Chain, &Vec<(f32, f32)>)| {
+            let corners = points.get(1..points.len().saturating_sub(1)).unwrap_or(&[]);
+            corners.iter().map(move |&p| (c.bundle, key(p)))
+        })
+        .collect();
     Routed {
         column,
+        segments: segments(pieces, spacing.corner, CROSSING_GAP, &joins),
         routes,
-        segments: segments(pieces, spacing.corner),
         arrows,
         width,
     }
@@ -412,13 +421,13 @@ fn route_loops(
     loops
 }
 
-/// Covers one gap and bundle's edges with buses: pairs of sources and targets where every
-/// source has an edge to every target, so no bus implies an edge that doesn't exist (D254).
+/// Covers one gap and bundle's edges with buses: fan-outs from one source and fan-ins to one
+/// target (D271). A bus with branches on both sides would make every point of its trunk a
+/// junction, which reads poorly however it's drawn.
 ///
-/// A minimum cover is NP-hard, so this is greedy: each round takes the candidate covering the
-/// most uncovered edges, where a candidate grows from one source's uncovered targets (or one
-/// target's uncovered sources) to every source (or target) that has them all. Ties go to the
-/// first candidate. Above [`GREEDY_LIMIT`] edges, each source's edges form a plain fan-out.
+/// Each round takes the source or target with the most uncovered edges, so an edge between a
+/// big fan-out and a big fan-in joins the bigger one. Ties go to sources, then to the first
+/// in input order.
 fn cover(edges: &[(usize, usize)]) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut sources: Vec<usize> = Vec::new();
     let mut targets: Vec<usize> = Vec::new();
@@ -434,54 +443,36 @@ fn cover(edges: &[(usize, usize)]) -> Vec<(Vec<usize>, Vec<usize>)> {
         out.entry(a).or_default().insert(b);
         into.entry(b).or_default().insert(a);
     }
-    if edges.len() > GREEDY_LIMIT {
-        return sources
-            .iter()
-            .map(|a| (vec![*a], out[a].iter().copied().collect()))
-            .collect();
-    }
     let mut buses = Vec::new();
-    let mut left = edges.len();
-    while left > 0 {
-        let mut best: Option<(usize, Vec<usize>, Vec<usize>)> = None;
-        let mut consider = |s: Vec<usize>, t: Vec<usize>| {
-            let size = s.len() * t.len();
-            if best.as_ref().is_none_or(|b| size > b.0) {
-                best = Some((size, s, t));
-            }
+    loop {
+        // The largest star; on equal sizes the first, since `max_by` keeps the last maximum.
+        let largest = |ends: &[usize], set: &BTreeMap<usize, BTreeSet<usize>>| {
+            (0..ends.len())
+                .max_by(|&i, &j| {
+                    set[&ends[i]]
+                        .len()
+                        .cmp(&set[&ends[j]].len())
+                        .then(j.cmp(&i))
+                })
+                .map(|i| (ends[i], set[&ends[i]].len()))
+                .unwrap_or((0, 0))
         };
-        for a in &sources {
-            let ts = &out[a];
-            if ts.is_empty() {
-                continue;
-            }
-            let s = sources
-                .iter()
-                .copied()
-                .filter(|o| out[o].is_superset(ts))
-                .collect();
-            consider(s, ts.iter().copied().collect());
+        let (a, out_size) = largest(&sources, &out);
+        let (b, in_size) = largest(&targets, &into);
+        if out_size == 0 && in_size == 0 {
+            break;
         }
-        for b in &targets {
-            let ss = &into[b];
-            if ss.is_empty() {
-                continue;
-            }
-            let t = targets
-                .iter()
-                .copied()
-                .filter(|o| into[o].is_superset(ss))
-                .collect();
-            consider(ss.iter().copied().collect(), t);
-        }
-        let Some((size, s, t)) = best else { break };
+        let (s, t): (Vec<usize>, Vec<usize>) = if out_size >= in_size {
+            (vec![a], out[&a].iter().copied().collect())
+        } else {
+            (into[&b].iter().copied().collect(), vec![b])
+        };
         for a in &s {
             for b in &t {
                 out.get_mut(a).map(|set| set.remove(b));
                 into.get_mut(b).map(|set| set.remove(a));
             }
         }
-        left -= size;
         buses.push((s, t));
     }
     buses
@@ -682,14 +673,25 @@ impl Piece {
     }
 }
 
-/// Turns pieces into segments: collinear pieces of one bundle merge, and where pieces meet,
-/// they are trimmed back to make room for corner and tee pieces.
+/// A point as an exact key, for coordinates that come from the same arithmetic.
+fn key((x, y): (f32, f32)) -> (i64, i64) {
+    ((x * 64.0).round() as i64, (y * 64.0).round() as i64)
+}
+
+/// Turns pieces into segments: collinear pieces of one bundle merge, corners round, and a
+/// vertical piece breaks where it crosses a horizontal one it doesn't join.
 ///
-/// A corner, where two pieces end at one point, becomes an L whose legs are its radius. A tee,
-/// where one piece ends on another's middle, becomes two L's that curve from the branch into
-/// each direction of the other piece: soft shoulders, with no dot (D266). The radius is at most
-/// `corner`, and at most half the branch, so a short piece keeps room for both its ends.
-fn segments(mut pieces: Vec<Piece>, corner: f32) -> Vec<Segment> {
+/// A corner, where two pieces of one bundle end at one point, becomes an L whose legs are its
+/// radius, at most `corner` and at most half of either piece. A tee, where one piece ends on
+/// another's middle, stays a square T (D273). Where two pieces cross mid-way, they join only
+/// if some edge of their bundle turns there (`joins`); otherwise the vertical one leaves a gap
+/// (D272).
+fn segments(
+    mut pieces: Vec<Piece>,
+    corner: f32,
+    gap: f32,
+    joins: &BTreeSet<(u32, (i64, i64))>,
+) -> Vec<Segment> {
     pieces.retain(|p| p.len() > EPS);
     pieces.sort_by(|a, b| {
         (a.bundle, a.vertical)
@@ -711,18 +713,29 @@ fn segments(mut pieces: Vec<Piece>, corner: f32) -> Vec<Segment> {
     }
 
     let mut trim = vec![[0.0f32; 2]; merged.len()];
-    let mut joins: Vec<Segment> = Vec::new();
-    for (i, p) in merged.iter().enumerate() {
+    let mut out: Vec<Segment> = Vec::new();
+    for (i, p) in merged.iter().enumerate().filter(|(_, p)| !p.vertical) {
         for (end, t) in [(0, p.from), (1, p.to)] {
             let point = p.point(t);
-            let other = merged.iter().enumerate().find_map(|(j, q)| {
-                (q.bundle == p.bundle && q.vertical != p.vertical)
-                    .then(|| q.meets(point).map(|s| (j, s)))
-                    .flatten()
+            let corner_with = merged.iter().enumerate().find_map(|(j, q)| {
+                if q.bundle != p.bundle || !q.vertical {
+                    return None;
+                }
+                let s = q.meets(point)?;
+                let q_end = if (s - q.from).abs() < EPS {
+                    0
+                } else if (s - q.to).abs() < EPS {
+                    1
+                } else {
+                    return None;
+                };
+                Some((j, s, q_end))
             });
-            let Some((j, s)) = other else { continue };
+            let Some((j, s, q_end)) = corner_with else {
+                continue;
+            };
             let q = &merged[j];
-            // A step back from `point` along piece `p`, towards its other end.
+            // A step back from `point` along a piece, towards its other end.
             let inward = |p: &Piece, t: f32, r: f32| {
                 let towards = if (t - p.from).abs() < EPS {
                     t + r
@@ -731,56 +744,50 @@ fn segments(mut pieces: Vec<Piece>, corner: f32) -> Vec<Segment> {
                 };
                 p.point(towards)
             };
-            let q_end = if (s - q.from).abs() < EPS {
-                Some(0)
-            } else if (s - q.to).abs() < EPS {
-                Some(1)
-            } else {
-                None
-            };
-            match q_end {
-                Some(q_end) => {
-                    // A corner, seen from both pieces; the horizontal one draws it.
-                    if p.vertical {
-                        continue;
-                    }
-                    let r = corner.min(p.len() / 2.0).min(q.len() / 2.0);
-                    trim[i][end] = r;
-                    trim[j][q_end] = r;
-                    joins.push(Segment {
-                        points: vec![inward(p, t, r), point, inward(q, s, r)],
-                        bundle: p.bundle,
-                    });
-                }
-                None => {
-                    let r = corner.min(p.len() / 2.0);
-                    trim[i][end] = r;
-                    for (reach, towards) in [(s - q.from, -1.0), (q.to - s, 1.0)] {
-                        let leg = corner.min(reach);
-                        if leg > EPS {
-                            joins.push(Segment {
-                                points: vec![inward(p, t, r), point, q.point(s + towards * leg)],
-                                bundle: p.bundle,
-                            });
-                        }
-                    }
-                }
-            }
+            let r = corner.min(p.len() / 2.0).min(q.len() / 2.0);
+            trim[i][end] = r;
+            trim[j][q_end] = r;
+            out.push(Segment {
+                points: vec![inward(p, t, r), point, inward(q, s, r)],
+                bundle: p.bundle,
+            });
         }
     }
 
-    let mut out: Vec<Segment> = merged
-        .iter()
-        .zip(&trim)
-        .filter_map(|(p, [a, b])| {
-            let (from, to) = (p.from + a, p.to - b);
-            (to - from > EPS).then(|| Segment {
-                points: vec![p.point(from), p.point(to)],
+    let horizontals: Vec<&Piece> = merged.iter().filter(|p| !p.vertical).collect();
+    for (p, [a, b]) in merged.iter().zip(&trim) {
+        let (from, to) = (p.from + a, p.to - b);
+        let mut cuts: Vec<f32> = Vec::new();
+        if p.vertical {
+            for h in &horizontals {
+                let crosses = h.from + EPS < p.at
+                    && p.at < h.to - EPS
+                    && from + gap < h.at
+                    && h.at < to - gap;
+                let joined = h.bundle == p.bundle && joins.contains(&(p.bundle, key((p.at, h.at))));
+                if crosses && !joined {
+                    cuts.push(h.at);
+                }
+            }
+            cuts.sort_by(f32::total_cmp);
+        }
+        let mut start = from;
+        for cut in cuts {
+            if cut - gap > start + EPS {
+                out.push(Segment {
+                    points: vec![p.point(start), p.point(cut - gap)],
+                    bundle: p.bundle,
+                });
+            }
+            start = start.max(cut + gap);
+        }
+        if to - start > EPS {
+            out.push(Segment {
+                points: vec![p.point(start), p.point(to)],
                 bundle: p.bundle,
-            })
-        })
-        .collect();
-    out.extend(joins);
+            });
+        }
+    }
     out
 }
 
@@ -823,12 +830,16 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_group_is_one_bus() {
+    fn buses_are_fan_outs_and_fan_ins() {
+        // Two builds feeding three tests: each build's fan-out is a bus, never one bus for both.
         let edges = [(1, 10), (1, 11), (1, 12), (2, 10), (2, 11), (2, 12)];
-        assert_eq!(cover(&edges), vec![(vec![1, 2], vec![10, 11, 12])]);
-        // Without 2 -> 12 the group would imply it, so it splits.
-        let buses = cover(&edges[..5]);
-        assert_eq!(buses.len(), 2);
+        assert_eq!(
+            cover(&edges),
+            vec![(vec![1], vec![10, 11, 12]), (vec![2], vec![10, 11, 12])]
+        );
+        // Four lints into one report are one fan-in.
+        let edges = [(1, 10), (2, 10), (3, 10), (4, 10), (4, 11)];
+        assert_eq!(cover(&edges)[0], (vec![1, 2, 3, 4], vec![10]));
     }
 
     #[test]
@@ -837,7 +848,7 @@ mod tests {
             Piece::horizontal(0, 0.0, 0.0, 20.0),
             Piece::vertical(0, 20.0, 0.0, 30.0),
         ];
-        let out = segments(pieces, 6.0);
+        let out = segments(pieces, 6.0, 3.5, &BTreeSet::new());
         assert!(out.contains(&Segment {
             points: vec![(14.0, 0.0), (20.0, 0.0), (20.0, 6.0)],
             bundle: 0,
@@ -853,22 +864,45 @@ mod tests {
     }
 
     #[test]
-    fn a_tee_gets_two_shoulders() {
+    fn a_tee_is_square() {
         let pieces = vec![
             Piece::vertical(0, 20.0, 0.0, 40.0),
             Piece::horizontal(0, 20.0, 20.0, 50.0),
         ];
-        let out = segments(pieces, 6.0);
-        let shoulders: Vec<_> = out.iter().filter(|s| s.points.len() == 3).collect();
-        assert_eq!(shoulders.len(), 2);
-        // The trunk is untouched; the branch stops a radius short of it.
+        let out = segments(pieces, 6.0, 3.5, &BTreeSet::new());
+        assert_eq!(out.len(), 2);
         assert!(
             out.iter()
                 .any(|s| s.points == vec![(20.0, 0.0), (20.0, 40.0)])
         );
         assert!(
             out.iter()
-                .any(|s| s.points == vec![(26.0, 20.0), (50.0, 20.0)])
+                .any(|s| s.points == vec![(20.0, 20.0), (50.0, 20.0)])
+        );
+    }
+
+    #[test]
+    fn a_crossing_breaks_the_vertical_unless_an_edge_turns_there() {
+        let pieces = || {
+            vec![
+                Piece::vertical(0, 20.0, 0.0, 40.0),
+                Piece::horizontal(0, 20.0, 0.0, 50.0),
+            ]
+        };
+        let out = segments(pieces(), 6.0, 3.5, &BTreeSet::new());
+        assert!(
+            out.iter()
+                .any(|s| s.points == vec![(20.0, 0.0), (20.0, 16.5)])
+        );
+        assert!(
+            out.iter()
+                .any(|s| s.points == vec![(20.0, 23.5), (20.0, 40.0)])
+        );
+        let joins = BTreeSet::from([(0, key((20.0, 20.0)))]);
+        let out = segments(pieces(), 6.0, 3.5, &joins);
+        assert!(
+            out.iter()
+                .any(|s| s.points == vec![(20.0, 0.0), (20.0, 40.0)])
         );
     }
 }
