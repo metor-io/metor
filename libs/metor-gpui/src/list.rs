@@ -2,19 +2,29 @@
 //! muted subtitle, right-aligned metadata and a chevron that expands the row in place.
 //!
 //! Like [`Table`](crate::Table), the list is generic over a delegate that owns the rows. Rows
-//! may differ in height, since an expanded row shows its detail under it, so the list is a
-//! scrolling column rather than a uniform list; hosts page long lists.
+//! may differ in height, since an expanded row shows its detail under it, so the list uses
+//! gpui's variable-height [`list`](gpui::list): only the rows in view are built and laid out,
+//! and the heights of the rest are remembered from when they were last seen.
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Window, div,
-    prelude::*,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Stateful, Window,
+    div, list, prelude::*,
 };
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
 
 /// Height of a row's line, borders included: the job page's task rows'.
 const ROW_HEIGHT: f32 = 34.0;
+
+/// The space between row cards.
+const ROW_GAP: f32 = 4.0;
+
+/// The list's padding around its rows.
+const PADDING: f32 = 16.0;
+
+/// How far past the viewport rows are built, so they don't pop in while scrolling.
+const OVERDRAW: f32 = 400.0;
 
 /// The hover group of a row card, which shows its actions.
 const ROW_GROUP: &str = "list-row";
@@ -141,7 +151,9 @@ pub struct List<D: ListDelegate> {
     delegate: D,
     selected: Option<usize>,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    /// The rows' measured heights and the scroll position. Its items are the delegate's rows
+    /// followed by one for the footer.
+    rows: ListState,
 }
 
 impl<D: ListDelegate> Focusable for List<D> {
@@ -156,7 +168,8 @@ impl<D: ListDelegate> List<D> {
             delegate,
             selected: None,
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            rows: ListState::new(1, ListAlignment::Top, gpui::px(OVERDRAW))
+                .with_uniform_item_height(gpui::px(ROW_HEIGHT + ROW_GAP)),
         }
     }
 
@@ -185,7 +198,7 @@ impl<D: ListDelegate> List<D> {
             Some(at) => (at as isize + by).clamp(0, n as isize - 1) as usize,
         };
         self.selected = Some(next);
-        self.scroll.scroll_to_item(next);
+        self.rows.scroll_to_reveal_item(next);
         cx.notify();
     }
 
@@ -232,6 +245,7 @@ impl<D: ListDelegate> List<D> {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.delegate.toggle(ix, cx);
+                    this.rows.remeasure_items(ix..ix + 1);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -426,37 +440,63 @@ impl ListRow {
     }
 }
 
+impl<D: ListDelegate> List<D> {
+    /// Item `ix` of the list element: row `ix` with the gap under it, or the footer after the
+    /// last row.
+    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let n = self.delegate.rows_count();
+        if ix >= n {
+            return div()
+                .children(self.delegate.footer(window, cx))
+                .into_any_element();
+        }
+        let row = self.delegate.row(ix, cx);
+        div()
+            .pb(ui_px(ROW_GAP))
+            .child(self.render_row(ix, row, window, cx))
+            .into_any_element()
+    }
+
+    /// Matches the list state's item count to the delegate's rows plus the footer. Rows are
+    /// added or dropped at the end, which keeps the scroll position; rows still in place are
+    /// remeasured when they are next in view.
+    fn sync_count(&mut self, n: usize) {
+        let old = self.rows.item_count();
+        let new = n + 1;
+        if new > old {
+            self.rows.splice(old..old, new - old);
+        } else if new < old {
+            self.rows.splice(new..old, 0);
+        }
+    }
+}
+
 impl<D: ListDelegate> Render for List<D> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.before_render(cx);
         let theme = theme(cx);
         let n = self.delegate.rows_count();
         if self.selected.is_some_and(|s| s >= n) {
             self.selected = None;
         }
-        let rows: Vec<AnyElement> = (0..n)
-            .map(|ix| {
-                let row = self.delegate.row(ix, cx);
-                self.render_row(ix, row, window, cx)
-            })
-            .collect();
-        let empty = (n == 0).then(|| self.delegate.empty()).flatten();
-        let footer = self.delegate.footer(window, cx);
-        div()
+        self.sync_count(n);
+        let body = (n == 0).then(|| self.delegate.empty()).flatten();
+        let frame = div()
             .id("list")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .gap(ui_px(4.0))
-            .p(ui_px(16.0))
-            .text_size(ui_px(13.0))
-            .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
-            .children(rows)
-            .children(footer)
+            .text_size(ui_px(13.0));
+        if let Some(empty) = body {
+            return frame
+                .p(ui_px(PADDING))
+                .child(div().text_color(theme.text_tertiary).child(empty));
+        }
+        frame.child(
+            list(self.rows.clone(), cx.processor(Self::render_item))
+                .size_full()
+                .p(ui_px(PADDING)),
+        )
     }
 }
 
