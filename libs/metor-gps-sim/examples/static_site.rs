@@ -1,0 +1,52 @@
+//! Writes the signal at a fixed place to a file of 16-bit samples.
+//!
+//! cargo run --release -p metor-gps-sim --example static_site -- \
+//!     <rinex> <start> <latitude> <longitude> <altitude> <seconds> <out>
+
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use metor_gps_sim::engine::STEP_SAMPLES;
+use metor_gps_sim::geodesy::Geodetic;
+use metor_gps_sim::iq::write_iq;
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, ReceiverState};
+
+const USAGE: &str = "static_site <rinex> <start> <latitude> <longitude> <altitude> <seconds> <out>";
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [rinex, start, latitude, longitude, altitude, seconds, out] = &args[..] else {
+        return Err(USAGE.into());
+    };
+    let site = Geodetic {
+        latitude: f64::from_str(latitude)?.to_radians(),
+        longitude: f64::from_str(longitude)?.to_radians(),
+        altitude: altitude.parse()?,
+    };
+    let seconds: u32 = seconds.parse()?;
+    let broadcast = Broadcast::from_rinex(&fs::read_to_string(rinex)?)?;
+    let state = ReceiverState {
+        pos_ecef: site.to_ecef(),
+    };
+    let config = EngineConfig::default();
+    let mut engine = Engine::new(&config, &broadcast, Epoch::from_str(start)?, &state)?;
+
+    let mut out = BufWriter::new(File::create(out)?);
+    let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+    let mut busy = Duration::ZERO;
+    for _ in 0..seconds * 1_000 {
+        let began = Instant::now();
+        engine.step(&state, &mut iq)?;
+        busy += began.elapsed();
+        write_iq(&mut out, &iq)?;
+    }
+    let load = 100.0 * busy.as_secs_f64() / f64::from(seconds);
+    println!(
+        "{} satellites, {load:.1}% of a core",
+        engine.satellites().count()
+    );
+    Ok(())
+}
