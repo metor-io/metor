@@ -7662,6 +7662,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-gps-sim-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-component",
+ "metor-fsw-3",
+ "nox",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-gps-sim-pack"
+version = "0.14.2"
+dependencies = [
+ "hifitime",
+ "metor-fsw-3",
+ "metor-gps-sim",
+ "metor-gps-sim-contracts",
+ "metor-gps-sim-uhd",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "metor-gps-sim-uhd"
 version = "0.14.2"
 dependencies = [

@@ -8,6 +8,8 @@ members = [
     "libs/metor-component/derive-impl",
     "libs/metor-adcs",
     "libs/metor-gps-sim",
+    "libs/metor-gps-sim/contracts",
+    "libs/metor-gps-sim/pack",
     "libs/metor-gps-sim/uhd",
     "libs/metor-star",
     "libs/wmm",

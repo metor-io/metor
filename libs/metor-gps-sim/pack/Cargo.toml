@@ -1,0 +1,32 @@
+[package]
+name = "metor-gps-sim-pack"
+license = "GPL-3.0-or-later"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The gps_sim pack: GPS signals for a cabled receiver"
+
+# The `export` feature adds the C ABI, so tests turn it off.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["export"]
+export = []
+
+[lints]
+workspace = true
+
+[dependencies]
+hifitime = "4.0"
+metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features = ["threads"] }
+metor-gps-sim = { path = ".." }
+metor-gps-sim-contracts = { path = "../contracts" }
+metor-gps-sim-uhd = { path = "../uhd" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+metor-fsw-3 = { path = "../../metor-fsw-3" }
+serde_json = "1"

@@ -1,0 +1,30 @@
+# The gps_sim pack as a Python distribution. `uv sync` runs the build backend,
+# which writes the typed module and the host library to `.metor/gps_sim_pack/`
+# and adds it to the venv.
+
+[project]
+name = "gps-sim-pack"
+version = "0.1.0"
+description = "GPS signals for a cabled receiver"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["metor-build"]
+build-backend = "metor_build"
+
+[tool.metor.pack]
+id = "gps_sim"
+
+[tool.uv.sources]
+metor-build = { path = "../../metor-fsw-3/python/metor-build" }
+
+# Rebuild when the pack or what it is made of changes.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "../src/**/*.rs" },
+    { file = "../contracts/src/**/*.rs" },
+    { file = "../uhd/src/**/*.rs" },
+]
