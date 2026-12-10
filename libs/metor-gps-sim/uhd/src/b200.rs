@@ -1,0 +1,226 @@
+//! The B200 as a radio.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use metor_gps_sim::Iq16;
+use metor_gps_sim::consts::L1_HZ;
+use metor_gps_sim::engine::SAMPLE_RATE;
+use metor_gps_sim::radio::{Monitor, RadioError, RadioEvent, Transmitter};
+use metor_gps_sim::timebase::RadioTime;
+
+use crate::ffi::{EventCode, Part, Streamer, Time, UhdError, Usrp};
+
+/// How far (Hz) the radio's own carrier is from the signal, so that what
+/// leaks of it is out of band.
+const CARRIER_OFFSET: f64 = 5e6;
+/// Wide enough (Hz) for the signal, off to one side of the carrier.
+const BANDWIDTH: f64 = 20e6;
+/// How long (ns) after it is started a stream begins.
+const LEAD: i64 = 50_000_000;
+/// How long (s) a full queue may take to make room. It must outlast the lead.
+const SEND_WAIT: f64 = 0.2;
+/// Events that may wait to be heard.
+const EVENTS: usize = 16;
+const SECOND: i64 = 1_000_000_000;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// UHD's library.
+    pub library: PathBuf,
+    /// The radio's serial number, or none for any.
+    pub serial: Option<String>,
+}
+
+impl Default for Options {
+    /// The library in `METOR_UHD_LIB`, or else the system's.
+    fn default() -> Self {
+        let library = std::env::var_os("METOR_UHD_LIB").unwrap_or("libuhd.so".into());
+        Self {
+            library: library.into(),
+            serial: None,
+        }
+    }
+}
+
+impl Options {
+    /// The radio to open, and how, as UHD writes it.
+    fn args(&self) -> String {
+        let args = "type=b200,master_clock_rate=32e6,num_send_frames=32";
+        match &self.serial {
+            Some(serial) => format!("{args},serial={serial}"),
+            None => args.into(),
+        }
+    }
+}
+
+/// The controls, which both halves use.
+type Controls = Arc<Mutex<Usrp>>;
+
+/// Opens a radio with no gain, tuned to L1.
+pub fn open(options: &Options) -> Result<(B200, B200Monitor), UhdError> {
+    let mut usrp = Usrp::open(&options.library, &options.args())?;
+    usrp.set_gain(0.0)?;
+    usrp.set_rate(SAMPLE_RATE as f64)?;
+    usrp.set_bandwidth(BANDWIDTH)?;
+    usrp.tune(L1_HZ, CARRIER_OFFSET)?;
+    let streamer = usrp.streamer()?;
+    let controls = Arc::new(Mutex::new(usrp));
+    let (heard, events) = sync_channel(EVENTS);
+    let radio = B200 {
+        streamer,
+        heard,
+        controls: controls.clone(),
+        next: None,
+    };
+    Ok((radio, B200Monitor { events, controls }))
+}
+
+/// The half that sends.
+pub struct B200 {
+    // Dropped before the controls, as it must go before its radio.
+    streamer: Streamer,
+    heard: SyncSender<RadioEvent>,
+    controls: Controls,
+    /// What the next samples are, or none before a stream.
+    next: Option<Part>,
+}
+
+impl B200 {
+    /// Ends the stream, so that the radio does not call that an underrun.
+    fn end(&mut self) -> Result<(), RadioError> {
+        let ended = match self.next.take() {
+            Some(Part::Middle) => self.streamer.send(&[], Part::End, SEND_WAIT),
+            _ => Ok(0),
+        };
+        ended.map(drop).map_err(radio_error)
+    }
+
+    /// Passes on what the radio has said.
+    fn listen(&mut self) -> Result<(), RadioError> {
+        while let Some(code) = self.streamer.event().map_err(radio_error)? {
+            if let Some(event) = event(code) {
+                let _ = self.heard.try_send(event);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Transmitter for B200 {
+    fn start(&mut self) -> Result<RadioTime, RadioError> {
+        self.end()?;
+        let now = nanos(lock(&self.controls).now().map_err(radio_error)?);
+        let start = RadioTime(now.0 + LEAD);
+        self.next = Some(Part::First(time(start)));
+        Ok(start)
+    }
+
+    fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {
+        let part = self.next.unwrap_or(Part::Middle);
+        let sent = self.streamer.send(iq, part, SEND_WAIT);
+        self.next = Some(Part::Middle);
+        self.listen()?;
+        if sent.map_err(radio_error)? < iq.len() {
+            return Err(RadioError::Timeout);
+        }
+        Ok(())
+    }
+
+    fn set_gain(&mut self, db: f64) -> Result<(), RadioError> {
+        lock(&self.controls).set_gain(db).map_err(radio_error)
+    }
+}
+
+impl Drop for B200 {
+    fn drop(&mut self) {
+        let _ = self.set_gain(0.0);
+        let _ = self.end();
+    }
+}
+
+/// The half that watches.
+pub struct B200Monitor {
+    events: Receiver<RadioEvent>,
+    controls: Controls,
+}
+
+impl B200Monitor {
+    /// The gain (dB) the radio says it has.
+    pub fn gain(&mut self) -> Result<f64, RadioError> {
+        lock(&self.controls).gain().map_err(radio_error)
+    }
+}
+
+impl Monitor for B200Monitor {
+    fn now(&mut self) -> Result<RadioTime, RadioError> {
+        let now = lock(&self.controls).now().map_err(radio_error)?;
+        Ok(nanos(now))
+    }
+
+    fn event(&mut self, timeout: Duration) -> Result<Option<RadioEvent>, RadioError> {
+        match self.events.recv_timeout(timeout) {
+            Ok(event) => Ok(Some(event)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                thread::sleep(timeout);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// A panic elsewhere must not keep the gain from being cut.
+fn lock(controls: &Controls) -> MutexGuard<'_, Usrp> {
+    controls.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn event(code: EventCode) -> Option<RadioEvent> {
+    if code.is_late() {
+        Some(RadioEvent::Late)
+    } else {
+        code.is_gap().then_some(RadioEvent::Underrun)
+    }
+}
+
+fn radio_error(error: UhdError) -> RadioError {
+    match error {
+        UhdError::Call { code, .. } => RadioError::Driver(code),
+        UhdError::Load(_) | UhdError::Setting { .. } => RadioError::Driver(-1),
+    }
+}
+
+fn nanos(time: Time) -> RadioTime {
+    RadioTime(time.seconds * SECOND + (time.fraction * SECOND as f64).round() as i64)
+}
+
+fn time(RadioTime(nanos): RadioTime) -> Time {
+    Time {
+        seconds: nanos.div_euclid(SECOND),
+        fraction: nanos.rem_euclid(SECOND) as f64 / SECOND as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_times_round_trip() {
+        for t in [0, 1, 999_999_999, SECOND, 123_456_789_012_345_678] {
+            assert_eq!(nanos(time(RadioTime(t))), RadioTime(t));
+            assert!((0.0..1.0).contains(&time(RadioTime(t)).fraction));
+        }
+    }
+
+    #[test]
+    fn test_a_serial_number_picks_the_radio() {
+        let mut options = Options::default();
+        assert!(!options.args().contains("serial"));
+        options.serial = Some("30ABC".into());
+        assert!(options.args().ends_with(",serial=30ABC"));
+    }
+}
