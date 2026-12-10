@@ -332,7 +332,7 @@ Targets are proposals.
 | | Delivers | Done when |
 |---|---|---|
 | 1 | Engine, RINEX, atmosphere, file output ([plan](docs/plans/01-engine.md)) | GNSS-SDR fixes a static site within 5 m |
-| 2 | Motion, attitude, errors, synthetic orbits | GNSS-SDR fixes a LEO file within 10 m, and C/N0 follows the attitude |
+| 2 | Motion, attitude, errors, synthetic orbits ([plan](docs/plans/02-motion.md)) | GNSS-SDR fixes a LEO file within 10 m, and C/N0 follows the attitude |
 | 3 | `gps` target, B200, arming, power cap | The Adafruit holds a static fix for an hour with no underrun |
 | 4 | NMEA driver, aircraft example, preset | The aircraft flies its circuit on the Adafruit's fix |
 | 5 | PPS mode, once there is a reference | Receiver PPS stays within 1 µs of the reference |
