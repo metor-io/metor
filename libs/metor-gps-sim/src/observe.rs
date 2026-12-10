@@ -61,7 +61,7 @@ pub fn observe(eph: &Ephemeris, klobuchar: &Klobuchar, receiver: &V3, t: Epoch) 
         travel: path.travel,
         clock: path.clock,
         troposphere: atmosphere::troposphere(&site, &look),
-        ionosphere: klobuchar.delay(&site, &look, t),
+        ionosphere: atmosphere::ionosphere(klobuchar, &site, &look, t),
     };
     Observation {
         delays,

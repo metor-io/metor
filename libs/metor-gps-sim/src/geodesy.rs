@@ -4,7 +4,7 @@ use crate::V3;
 use crate::consts::{WGS84_A, WGS84_E2};
 
 /// The Earth's mean radius (m).
-const MEAN_RADIUS: f64 = 6_371_000.0;
+pub(crate) const MEAN_RADIUS: f64 = 6_371_000.0;
 /// Enough steps for latitude to converge to a double's precision.
 const LATITUDE_STEPS: usize = 8;
 
