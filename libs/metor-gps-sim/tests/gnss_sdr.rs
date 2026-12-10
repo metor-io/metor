@@ -9,7 +9,7 @@ use std::process::Command;
 use metor_gps_sim::engine::STEP_SAMPLES;
 use metor_gps_sim::geodesy::Geodetic;
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Quat, VehicleState};
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, Quat, VehicleState};
 
 const RINEX: &str = include_str!("data/brdc0010.22n");
 const CONFIG: &str = include_str!("data/gnss-sdr.conf");
@@ -106,9 +106,10 @@ fn write_signal(path: &Path, site: Geodetic) {
     let broadcast = Broadcast::from_rinex(RINEX).unwrap();
     let mut engine = Engine::new(&EngineConfig::default(), &broadcast, start, &state).unwrap();
     let mut out = BufWriter::new(File::create(path).unwrap());
+    let faults = Faults::default();
     let mut iq = vec![Iq16::default(); STEP_SAMPLES];
     for _ in 0..SECONDS * 1_000 {
-        engine.step(&state, &mut iq).unwrap();
+        engine.step(&state, &faults, &mut iq).unwrap();
         write_iq(&mut out, &iq).unwrap();
     }
     out.into_inner().unwrap();

@@ -396,6 +396,7 @@ mod tests {
             clock: 0.0,
             troposphere: 0.0,
             ionosphere: 0.0,
+            error: 0.0,
         };
         let phase = Phase::new(&delays, 1_000_000_000_000);
         assert_eq!(phase.millis, 999_999_999_929);

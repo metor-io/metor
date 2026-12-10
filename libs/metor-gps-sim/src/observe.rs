@@ -20,6 +20,8 @@ pub struct Delays {
     pub clock: f64,
     pub troposphere: f64,
     pub ionosphere: f64,
+    /// A fault's error.
+    pub error: f64,
 }
 
 impl Delays {
@@ -31,17 +33,18 @@ impl Delays {
             clock: blend(self.clock, other.clock),
             troposphere: blend(self.troposphere, other.troposphere),
             ionosphere: blend(self.ionosphere, other.ionosphere),
+            error: blend(self.error, other.error),
         }
     }
 
     /// How late the code seems to a receiver with a perfect clock.
     pub fn code(&self) -> f64 {
-        self.travel - self.clock + self.troposphere + self.ionosphere
+        self.travel - self.clock + self.troposphere + self.ionosphere + self.error
     }
 
     /// How late the carrier seems. The ionosphere advances it.
     pub fn carrier(&self) -> f64 {
-        self.travel - self.clock + self.troposphere - self.ionosphere
+        self.travel - self.clock + self.troposphere - self.ionosphere + self.error
     }
 }
 
@@ -73,6 +76,7 @@ pub fn observe(eph: &Ephemeris, klobuchar: &Klobuchar, receiver: &V3, t: Epoch) 
         clock: path.clock,
         troposphere: atmosphere::troposphere(&site, &look),
         ionosphere: atmosphere::ionosphere(klobuchar, &site, &look, t),
+        error: 0.0,
     };
     Observation {
         delays,
@@ -140,6 +144,7 @@ mod tests {
             clock: 1e-4,
             troposphere: 8e-9,
             ionosphere: 2e-8,
+            error: 0.0,
         };
         assert_abs_diff_eq!(delays.code() - delays.carrier(), 4e-8, epsilon = 1e-16);
         assert_abs_diff_eq!(delays.code(), 0.069_900_028, epsilon = 1e-16);

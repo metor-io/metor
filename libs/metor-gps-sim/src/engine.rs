@@ -3,11 +3,12 @@
 use hifitime::{TimeScale, TimeUnits};
 
 use crate::channel::{Channel, SatelliteView};
+use crate::consts::SPEED_OF_LIGHT;
 use crate::geodesy::Geodetic;
 use crate::iq::Iq16;
 use crate::lnav::{IonoPageInterval, NavMessage};
 use crate::noise::{DEVIATION, Noise};
-use crate::{Antenna, Broadcast, Epoch, Prn, V3, VehicleState};
+use crate::{Antenna, Broadcast, Epoch, Faults, Prn, V3, VehicleState};
 
 /// Samples a second.
 pub const SAMPLE_RATE: usize = 4_000_000;
@@ -99,7 +100,7 @@ impl Engine {
         if !engine.any_in_view(state) {
             return Err(EngineError::NoSatellites);
         }
-        engine.add_satellites(state);
+        engine.add_satellites(state, &Faults::default());
         Ok(engine)
     }
 
@@ -109,7 +110,12 @@ impl Engine {
     }
 
     /// Fills the next millisecond, which ends with the vehicle at `end`.
-    pub fn step(&mut self, end: &VehicleState, iq: &mut [Iq16]) -> Result<(), EngineError> {
+    pub fn step(
+        &mut self,
+        end: &VehicleState,
+        faults: &Faults,
+        iq: &mut [Iq16],
+    ) -> Result<(), EngineError> {
         if iq.len() != STEP_SAMPLES {
             return Err(EngineError::BufferLength(iq.len()));
         }
@@ -119,7 +125,11 @@ impl Engine {
             self.update_ephemerides();
         }
         self.fill_background();
-        self.add_satellites(end);
+        self.add_satellites(end, faults);
+        if faults.mute {
+            iq.fill(Iq16::default());
+            return Ok(());
+        }
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
             *out = Iq16 {
                 i: to_sample(i),
@@ -130,14 +140,19 @@ impl Engine {
     }
 
     /// Adds what is heard by the time the vehicle is at `end`.
-    fn add_satellites(&mut self, end: &VehicleState) {
+    fn add_satellites(&mut self, end: &VehicleState, faults: &Faults) {
         let pose = self.antenna.pose(end);
         let lowest = self.lowest_elevation(&pose.pos);
         for channel in self.channels.iter_mut().flatten() {
-            let seen = channel.observe(&pose.pos, self.now, self.millis);
+            let fault = faults.satellite(channel.prn());
+            let mut seen = channel.observe(&pose.pos, self.now, self.millis);
+            seen.delays.error = (faults.clock + fault.range) / SPEED_OF_LIGHT;
             let in_view = seen.look.elevation >= lowest;
-            let gain = self.antenna.gain(&pose, &seen.line).filter(|_| in_view);
-            let cn0 = gain.map(|gain| self.cn0 + gain);
+            let gain = self
+                .antenna
+                .gain(&pose, &seen.line)
+                .filter(|_| in_view && !fault.silent);
+            let cn0 = gain.map(|gain| self.cn0 + gain + fault.cn0);
             if let (Some(phases), Some(cn0)) = (channel.advance(&seen, cn0, self.millis), cn0) {
                 channel.add(phases, amplitude(cn0), &mut self.i, &mut self.q);
             }
@@ -255,6 +270,9 @@ mod tests {
         site: V3,
         velocity: V3,
         attitude: Quat,
+        faults: Faults,
+        /// The delay (s) that faults add, after each step.
+        errors: Vec<f64>,
         steps: usize,
     }
 
@@ -279,6 +297,8 @@ mod tests {
                 site,
                 velocity: V3::from_buf(velocity),
                 attitude: Quat::identity(),
+                faults: Faults::default(),
+                errors: vec![0.0],
                 steps: 0,
             }
         }
@@ -289,12 +309,15 @@ mod tests {
 
         fn step(&mut self) -> Vec<Iq16> {
             self.steps += 1;
+            let fault = self.faults.satellite(self.message.ephemeris.prn);
+            self.errors
+                .push((self.faults.clock + fault.range) / SPEED_OF_LIGHT);
             let mut iq = vec![Iq16::default(); STEP_SAMPLES];
             let end = VehicleState {
                 body_to_ecef: self.attitude,
                 ..state(self.position(self.steps))
             };
-            self.engine.step(&end, &mut iq).unwrap();
+            self.engine.step(&end, &self.faults, &mut iq).unwrap();
             iq
         }
 
@@ -307,7 +330,8 @@ mod tests {
                 ..
             } = &self.message;
             let delays = observe(ephemeris, klobuchar, &self.position(step), t).delays;
-            [delays.code(), delays.carrier()]
+            let error = self.errors[step];
+            [delays.code(), delays.carrier()].map(|delay| delay + error)
         }
 
         /// The last step's samples despread by a receiver that knows the
@@ -508,8 +532,84 @@ mod tests {
         let mut iq = vec![Iq16::default(); STEP_SAMPLES];
         engine.millis += FRAME_MS - 1;
         engine.now += (FRAME_MS - 1).milliseconds();
-        engine.step(&site, &mut iq).unwrap();
+        engine.step(&site, &Faults::default(), &mut iq).unwrap();
         assert!(engine.channels[23].is_none());
+    }
+
+    /// A millisecond of the whole sky, after nine more.
+    fn with_faults(noise: Option<u64>, faults: &Faults) -> Vec<Iq16> {
+        let reference = reference::load();
+        let site = state(reference.site);
+        let config = EngineConfig {
+            noise,
+            ..Default::default()
+        };
+        let broadcast = reference::broadcast();
+        let mut engine = Engine::new(&config, &broadcast, reference.time, &site).unwrap();
+        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        for _ in 0..10 {
+            engine.step(&site, faults, &mut iq).unwrap();
+        }
+        iq
+    }
+
+    #[test]
+    fn test_a_silent_satellite_leaves_the_rest() {
+        let prn = Prn::new(24).unwrap();
+        let mut silent = Faults::default();
+        silent.satellite_mut(prn).silent = true;
+        let mut alone = Run::new(STILL);
+        for _ in 0..9 {
+            alone.step();
+        }
+        let sums = with_faults(None, &silent).into_iter().zip(alone.step());
+        for (all, (rest, one)) in with_faults(None, &Faults::default()).into_iter().zip(sums) {
+            // Each was rounded on its own.
+            assert!((all.i - rest.i - one.i).abs() <= 2);
+            assert!((all.q - rest.q - one.q).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn test_muting_silences_noise_too() {
+        let mut faults = Faults::default();
+        let is_silent = |iq: Vec<Iq16>| iq.iter().all(|sample| *sample == Iq16::default());
+        assert!(!is_silent(with_faults(Some(1), &faults)));
+        faults.mute = true;
+        assert!(is_silent(with_faults(Some(1), &faults)));
+    }
+
+    #[test]
+    fn test_a_weak_satellite_is_weaker() {
+        let mut run = Run::new(STILL);
+        run.faults.satellite_mut(Prn::new(24).unwrap()).cn0 = -6.0;
+        let iq = run.step();
+        let [a, b] = run.despread(&iq, 0.0);
+        let ratio = (a.re.abs() + b.re.abs()) / full();
+        assert!((ratio - 0.501).abs() < 0.02, "{ratio}");
+        assert!((run.engine.sky().next().unwrap().cn0 - 39.0).abs() < 1e-9);
+    }
+
+    /// Ramps up an error by 100 m/s, from the satellite or from all.
+    #[test]
+    fn test_range_errors_ramp_smoothly() {
+        for from_clock in [true, false] {
+            let mut run = Run::new(ORBITAL);
+            for n in 1..=100 {
+                let error = f64::from(n) * 0.1;
+                match from_clock {
+                    true => run.faults.clock = error,
+                    false => run.faults.satellite_mut(Prn::new(24).unwrap()).range = error,
+                }
+                let iq = run.step();
+                for (sum, bit) in run.despread(&iq, 0.0).into_iter().zip(run.bits()) {
+                    let full = sum.samples as f64 * f64::from(amplitude(45.0));
+                    let found = sum.re * (1.0 - 2.0 * f64::from(bit));
+                    let slack = 10.0 * f64::from(amplitude(45.0));
+                    assert!(found > 0.97 * full - slack, "{sum:?} at {error} m");
+                }
+            }
+        }
     }
 
     #[test]
@@ -527,13 +627,13 @@ mod tests {
         let mut engine = Engine::new(&config, &reference::broadcast(), start, &upright).unwrap();
         let mut iq = vec![Iq16::default(); STEP_SAMPLES];
 
-        engine.step(&upright, &mut iq).unwrap();
+        engine.step(&upright, &Faults::default(), &mut iq).unwrap();
         assert!(iq.iter().any(|sample| *sample != Iq16::default()));
         let over = VehicleState {
             body_to_ecef: Quat::from_axis_angle(V3::from_buf([-y, x, 0.0]), TAU / 2.0),
             ..upright
         };
-        engine.step(&over, &mut iq).unwrap();
+        engine.step(&over, &Faults::default(), &mut iq).unwrap();
         assert!(iq.iter().all(|sample| *sample == Iq16::default()));
     }
 
@@ -553,7 +653,9 @@ mod tests {
             let mut engine = engine(reference.time).unwrap();
             let mut iq = vec![Iq16::default(); STEP_SAMPLES];
             for _ in 0..20 {
-                engine.step(&state(reference.site), &mut iq).unwrap();
+                engine
+                    .step(&state(reference.site), &Faults::default(), &mut iq)
+                    .unwrap();
             }
             iq
         };
@@ -572,7 +674,7 @@ mod tests {
 
         let mut engine = engine(reference.time).unwrap();
         let mut short = vec![Iq16::default(); 10];
-        let error = engine.step(&state(reference.site), &mut short);
+        let error = engine.step(&state(reference.site), &Faults::default(), &mut short);
         assert_eq!(error, Err(EngineError::BufferLength(10)));
     }
 }
