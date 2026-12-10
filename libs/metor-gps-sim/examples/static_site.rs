@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use metor_gps_sim::engine::STEP_SAMPLES;
 use metor_gps_sim::geodesy::Geodetic;
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Quat, VehicleState};
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, Quat, VehicleState};
 
 const USAGE: &str = "static_site <rinex> <start> <latitude> <longitude> <altitude> <seconds> <out>";
 
@@ -36,11 +36,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut engine = Engine::new(&config, &broadcast, Epoch::from_str(start)?, &state)?;
 
     let mut out = BufWriter::new(File::create(out)?);
+    let faults = Faults::default();
     let mut iq = vec![Iq16::default(); STEP_SAMPLES];
     let mut busy = Duration::ZERO;
     for _ in 0..seconds * 1_000 {
         let began = Instant::now();
-        engine.step(&state, &mut iq)?;
+        engine.step(&state, &faults, &mut iq)?;
         busy += began.elapsed();
         write_iq(&mut out, &iq)?;
     }
