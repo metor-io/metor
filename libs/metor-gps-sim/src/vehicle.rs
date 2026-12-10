@@ -24,6 +24,13 @@ pub struct Motion {
 }
 
 impl Motion {
+    pub fn is_finite(&self) -> bool {
+        let vectors = [self.state.pos_ecef, self.vel_ecef, self.rate_body];
+        let parts = self.state.body_to_ecef.0.into_buf();
+        let mut values = vectors.into_iter().flat_map(V3::into_buf).chain(parts);
+        values.all(f64::is_finite)
+    }
+
     /// The vehicle at `time`, if its velocity and rate hold.
     pub fn at(&self, time: WallTime) -> VehicleState {
         let seconds = (time.0 - self.time.0) as f64 * 1e-9;

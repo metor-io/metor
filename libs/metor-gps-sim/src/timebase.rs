@@ -1,6 +1,7 @@
 //! Ties the radio's clock to the host's.
 
-use std::collections::VecDeque;
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime};
 
 /// Nanoseconds on the radio's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -16,6 +17,18 @@ pub struct HostTime {
     pub wall: WallTime,
     /// Nanoseconds on a clock that is never set.
     pub steady: i64,
+}
+
+impl HostTime {
+    pub fn now() -> Self {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let steady = START.elapsed().as_nanos() as i64;
+        let wall = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+        Self {
+            wall: WallTime(wall.as_nanos() as i64),
+            steady,
+        }
+    }
 }
 
 /// A reading of the radio's clock, between two of the host's.
@@ -41,8 +54,9 @@ const STEP: i64 = 1_000_000;
 /// The best of the last few readings.
 #[derive(Clone, Debug)]
 pub struct Timebase {
-    /// Never empty, with the newest last.
-    readings: VecDeque<Reading>,
+    readings: [Reading; READINGS],
+    /// Where the next reading goes, in place of the oldest.
+    next: usize,
     newest: Reading,
     best: Reading,
 }
@@ -50,7 +64,8 @@ pub struct Timebase {
 impl Timebase {
     pub fn new(first: Reading) -> Self {
         Self {
-            readings: start_from(first),
+            readings: [first; READINGS],
+            next: 1,
             newest: first,
             best: first,
         }
@@ -60,13 +75,11 @@ impl Timebase {
     pub fn add(&mut self, reading: Reading) -> Result<(), ClockStep> {
         let by = reading.wall_lead() - self.newest.wall_lead();
         if by.abs() > STEP {
-            self.restart(reading);
+            *self = Self::new(reading);
             return Err(ClockStep { by });
         }
-        if self.readings.len() == READINGS {
-            self.readings.pop_front();
-        }
-        self.readings.push_back(reading);
+        self.readings[self.next] = reading;
+        self.next = (self.next + 1) % READINGS;
         self.newest = reading;
         let best = self.readings.iter().min_by_key(|r| r.round_trip());
         self.best = *best.unwrap_or(&reading);
@@ -77,19 +90,6 @@ impl Timebase {
     pub fn wall(&self, radio: RadioTime) -> WallTime {
         WallTime(self.best.wall().0 + (radio.0 - self.best.radio.0))
     }
-
-    fn restart(&mut self, reading: Reading) {
-        self.readings.clear();
-        self.readings.push_back(reading);
-        self.newest = reading;
-        self.best = reading;
-    }
-}
-
-fn start_from(first: Reading) -> VecDeque<Reading> {
-    let mut readings = VecDeque::with_capacity(READINGS);
-    readings.push_back(first);
-    readings
 }
 
 impl Reading {
