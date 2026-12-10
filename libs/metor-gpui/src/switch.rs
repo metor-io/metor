@@ -396,10 +396,12 @@ mod tests {
             moving.origin.x < off.origin.x + gpui::px(8.0),
             "it starts where it was"
         );
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(30));
         let partway = knob(cx);
         assert!(partway.origin.x > off.origin.x, "and moves toward on");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
         knob(cx);
         let on = knob(cx);
         assert_eq!(

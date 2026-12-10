@@ -6,7 +6,7 @@
 //! plot area each prepaint, and forwards mouse events; whatever view comes
 //! back is the caller's to install as its interactive override.
 
-use gpui::{Bounds, Pixels, Point, ScrollWheelEvent, px};
+use gpui::{Bounds, Pixels, Point, ScrollEvent, px};
 
 use crate::views::time_series::{AxisZone, PlotBounds, axis_zone};
 
@@ -68,7 +68,7 @@ impl PanZoom {
 
     /// The view a wheel step produces, zooming about the pointer along the
     /// axes of the zone it is over.
-    pub fn scroll(&self, view: Option<PlotBounds>, event: &ScrollWheelEvent) -> Option<PlotBounds> {
+    pub fn scroll(&self, view: Option<PlotBounds>, event: &ScrollEvent) -> Option<PlotBounds> {
         let view = view?;
         let pa = self.plot_area?;
         let delta = event.delta.pixel_delta(px(20.0));

@@ -10,9 +10,9 @@ use std::ops::Range;
 
 use gpui::{
     App, BorderStyle, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Global,
-    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
-    StyledText, TextAlign, Window, fill, point, px, quad, size,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText,
+    TextAlign, Window, fill, point, px, quad, size,
 };
 
 use crate::theme;
@@ -596,14 +596,6 @@ impl Listener {
             index: self.index,
             offset,
         }
-    }
-}
-
-impl IntoElement for SelectableText {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 

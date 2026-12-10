@@ -442,19 +442,21 @@ impl ListRow {
 
 impl<D: ListDelegate> List<D> {
     /// Item `ix` of the list element: row `ix` with the gap under it, or the footer after the
-    /// last row. Items carry the list's side padding, since gpui's list applies only its
-    /// vertical padding.
-    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// last row.
+    fn render_item(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let n = self.delegate.rows_count();
         if ix >= n {
             return div()
-                .px(ui_px(PADDING))
                 .children(self.delegate.footer(window, cx))
                 .into_any_element();
         }
         let row = self.delegate.row(ix, cx);
         div()
-            .px(ui_px(PADDING))
             .pb(ui_px(ROW_GAP))
             .child(self.render_row(ix, row, window, cx))
             .into_any_element()
@@ -498,7 +500,7 @@ impl<D: ListDelegate> Render for List<D> {
         frame.child(
             list(self.rows.clone(), cx.processor(Self::render_item))
                 .size_full()
-                .py(ui_px(PADDING)),
+                .p(ui_px(PADDING)),
         )
     }
 }

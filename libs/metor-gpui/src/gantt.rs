@@ -2,8 +2,8 @@
 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Window,
-    canvas, div, fill, point, prelude::*, px, size,
+    MouseMoveEvent, PathBuilder, Pixels, Point, Render, ScrollEvent, SharedString, Window, canvas,
+    div, fill, point, prelude::*, px, size,
 };
 use smallvec::SmallVec;
 
@@ -273,7 +273,7 @@ impl Gantt {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plot) = self.plot else {
             return;
         };
@@ -591,7 +591,7 @@ impl Render for Gantt {
                                     cx.listener(|this, _, _, _| this.pan = None),
                                 )
                                 .on_mouse_move(cx.listener(Self::on_mouse_move))
-                                .on_scroll_wheel(cx.listener(Self::on_scroll))
+                                .on_scroll(cx.listener(Self::on_scroll))
                                 .child(
                                     canvas(
                                         move |bounds, window, cx| {

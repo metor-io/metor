@@ -1,7 +1,7 @@
 use super::*;
 
 impl Timeline {
-    pub(super) fn scroll(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    pub(super) fn scroll(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.0));
         let d = if f32::from(delta.x).abs() > f32::from(delta.y).abs() {
             delta.x

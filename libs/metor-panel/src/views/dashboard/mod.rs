@@ -734,7 +734,7 @@ impl Render for DashboardPanel {
                 // wheel over one should still zoom the dashboard.
                 let entity = zoom_entity.clone();
                 let wheel_hitbox = hitbox.clone();
-                window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
                     let modified = event.modifiers.platform || event.modifiers.control;
                     if phase != gpui::DispatchPhase::Capture
                         || !modified
@@ -825,15 +825,14 @@ impl Render for DashboardPanel {
 
         // Wheel events pan the canvas; widgets that consume wheel (plots)
         // must stop propagation to keep their own handling authoritative.
-        canvas_div = canvas_div.on_scroll_wheel(cx.listener(
-            |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+        canvas_div =
+            canvas_div.on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
                 let delta = event.delta.pixel_delta(px(20.0));
                 this.viewport.scroll.x += f32::from(delta.x);
                 this.viewport.scroll.y += f32::from(delta.y);
                 this.clamp_scroll();
                 cx.notify();
-            },
-        ));
+            }));
 
         if self.editing {
             canvas_div = canvas_div.child(

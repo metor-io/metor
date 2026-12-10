@@ -1617,7 +1617,7 @@ mod temporal_tests {
                 let inspector = cx.new(|cx| Inspector::new(rows, mode, cx));
                 inspector.update(cx, |i, cx| {
                     assert_eq!(i.search.cursor, i.search.text.len());
-                    let key = |key: &str| {
+                    let key = |key: &'static str| {
                         let mut keystroke = gpui::Keystroke::parse(key).unwrap();
                         if key.chars().count() == 1 {
                             keystroke.key_char = Some(key.to_string());

@@ -769,7 +769,7 @@ impl<D: TableDelegate> Render for Table<D> {
             .relative()
             .bg(theme.bg_primary)
             .on_drag_move(cx.listener(Self::resize_column))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(viewport_canvas)
             .child(scroll_wrap)
             .child(vertical_scrollbar);

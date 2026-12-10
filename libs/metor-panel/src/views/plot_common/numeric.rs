@@ -149,15 +149,13 @@ impl<P: NumericLinePlot> Render for NumericPlot<P> {
                             }
                         },
                     ))
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                            let view = this.line_plot.read(cx).effective_view(cx);
-                            if let Some(view) = this.pan_zoom.scroll(view, event) {
-                                this.apply_view(view, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                        let view = this.line_plot.read(cx).effective_view(cx);
+                        if let Some(view) = this.pan_zoom.scroll(view, event) {
+                            this.apply_view(view, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
                         canvas(
                             {

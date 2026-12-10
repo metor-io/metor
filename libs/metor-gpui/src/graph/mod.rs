@@ -16,8 +16,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
 };
 
 pub use layout::{Arrow, EdgeSpec, Layout, NodeSpec, Placement, Route, Segment, Spacing};
@@ -586,7 +586,7 @@ impl GraphView {
         cx.notify();
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         self.zoom_at(wheel_zoom_factor(delta.y.into()), event.position, cx);
     }
@@ -1170,7 +1170,7 @@ impl Render for GraphView {
                 cx.listener(|this, _, _, _| this.pan = None),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
