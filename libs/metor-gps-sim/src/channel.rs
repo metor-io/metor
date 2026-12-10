@@ -1,15 +1,18 @@
 //! One satellite's signal.
 
+use crate::atmosphere::smooth;
 use crate::ca_code::{CHIPS, ca_code};
 use crate::consts::{L1_HZ, SPEED_OF_LIGHT};
 use crate::geodesy::LookAngles;
 use crate::lnav::{NavMessage, SUBFRAMES_PER_WEEK, Subframe};
 use crate::observe::{Delays, Observation, observe};
-use crate::{Epoch, Prn, V3};
+use crate::{Ephemeris, Epoch, Prn, V3};
 
 /// Milliseconds in a data bit, and in a subframe.
 const BIT_MS: i64 = 20;
 const SUBFRAME_MS: i64 = 6_000;
+/// How long a signal takes to move onto a new ephemeris.
+const FADE_MS: i64 = 10_000;
 /// Samples worked on together, so that the compiler can vectorize.
 const LANES: usize = 16;
 /// Fraction bits of a chip count.
@@ -62,6 +65,8 @@ pub struct SatelliteView {
 /// A satellite and what it sends.
 pub(crate) struct Channel {
     message: NavMessage,
+    /// The ephemeris being left, and the millisecond of GPS time that began.
+    fading: Option<(Ephemeris, i64)>,
     /// The code as signs, padded so that an index needs no bounds check.
     code: [f32; CHIPS + 1],
     /// The subframe being sent, and which one since GPS time began.
@@ -80,7 +85,23 @@ impl Channel {
             code: std::array::from_fn(sign),
             subframe: (count, subframe(&message, count)),
             last: None,
+            fading: None,
             message,
+        }
+    }
+
+    pub fn prn(&self) -> Prn {
+        self.message.ephemeris.prn
+    }
+
+    /// Takes a new ephemeris at `millis` of GPS time, the start of a frame.
+    ///
+    /// The satellite is then still sending the last subframe of the frame
+    /// before, which is cached, so its message changes as its frame does.
+    pub fn update(&mut self, ephemeris: &Ephemeris, millis: i64) {
+        if *ephemeris != self.message.ephemeris {
+            let old = std::mem::replace(&mut self.message.ephemeris, ephemeris.clone());
+            self.fading = Some((old, millis));
         }
     }
 
@@ -88,9 +109,18 @@ impl Channel {
         self.last.map(|(_, view)| view)
     }
 
-    /// The signal that arrives at `pos` at `t`.
-    pub fn observe(&self, pos: &V3, t: Epoch) -> Observation {
-        observe(&self.message.ephemeris, &self.message.klobuchar, pos, t)
+    /// The signal that arrives at `pos` at `t`, which is `millis` of GPS time.
+    pub fn observe(&self, pos: &V3, t: Epoch, millis: i64) -> Observation {
+        let from = |eph| observe(eph, &self.message.klobuchar, pos, t);
+        let new = from(&self.message.ephemeris);
+        match &self.fading {
+            Some((old, start)) if millis < start + FADE_MS => {
+                let part = smooth((millis - start) as f64 / FADE_MS as f64);
+                let delays = from(old).delays.toward(&new.delays, part);
+                Observation { delays, ..new }
+            }
+            _ => new,
+        }
     }
 
     /// Moves on to `millis` of GPS time, when the signal is as `seen` and
@@ -104,7 +134,7 @@ impl Channel {
     ) -> Option<[Phase; 2]> {
         let next = cn0.map(|cn0| {
             let view = SatelliteView {
-                prn: self.message.ephemeris.prn,
+                prn: self.prn(),
                 look: seen.look,
                 range: seen.delays.travel * SPEED_OF_LIGHT,
                 cn0,
@@ -283,8 +313,10 @@ fn sin_cos(turns: u32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use approx::assert_abs_diff_eq;
+    use hifitime::TimeUnits;
 
     use super::*;
+    use crate::reference;
 
     #[test]
     fn test_sin_cos() {
@@ -293,6 +325,67 @@ mod tests {
             let angle = f64::from(turns) / f64::powi(2.0, 32) * std::f64::consts::TAU;
             assert_abs_diff_eq!(f64::from(sin), angle.sin(), epsilon = 1e-4);
             assert_abs_diff_eq!(f64::from(cos), angle.cos(), epsilon = 1e-4);
+        }
+    }
+
+    /// PRN 24's channel just before its second ephemeris, and that ephemeris.
+    fn before_changeover() -> (Channel, Ephemeris) {
+        let broadcast = reference::broadcast();
+        let mut ephemerides = broadcast.ephemerides.into_iter();
+        let mut next = || ephemerides.find(|eph| eph.prn.get() == 24).unwrap();
+        let message = NavMessage {
+            ephemeris: next(),
+            klobuchar: broadcast.klobuchar,
+            utc: broadcast.utc,
+            iono_page: Default::default(),
+        };
+        (Channel::new(message, CHANGEOVER), next())
+    }
+
+    /// 01:00 on 2022-01-01, in milliseconds of GPS time.
+    const CHANGEOVER: i64 = (2190 * 604_800 + 518_400 + 3_600) * 1_000;
+
+    #[test]
+    fn test_changeover_is_smooth() {
+        let (mut channel, next) = before_changeover();
+        let site = reference::load().site;
+        let epoch =
+            |millis: i64| Epoch::from_gpst_seconds(CHANGEOVER as f64 / 1e3) + millis.milliseconds();
+        let delays = |channel: &Channel, millis| {
+            let seen = channel.observe(&site, epoch(millis), CHANGEOVER + millis);
+            [seen.delays.code(), seen.delays.carrier()].map(|delay| delay * SPEED_OF_LIGHT)
+        };
+        let before = [-2, -1, 0].map(|millis| delays(&channel, millis));
+        channel.update(&next, CHANGEOVER);
+        assert_eq!(delays(&channel, 0), before[2]);
+
+        let mut seen = before.to_vec();
+        seen.extend((1..10_100).map(|millis| delays(&channel, millis)));
+        for window in seen.windows(3) {
+            let [a, b, c] = [window[0], window[1], window[2]];
+            let bends = [a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]];
+            assert!(bends.iter().all(|bend| bend.abs() < 1e-5), "{bends:?} m");
+        }
+        let direct = observe(&next, &channel.message.klobuchar, &site, epoch(10_000)).delays;
+        assert_eq!(delays(&channel, 10_000)[0], direct.code() * SPEED_OF_LIGHT);
+    }
+
+    #[test]
+    fn test_message_changes_with_the_frame() {
+        let (mut channel, next) = before_changeover();
+        // The last of the old frame is on its way when the new one starts.
+        let last = channel.bit(CHANGEOVER - 70);
+        let old = channel.message.clone();
+        channel.update(&next, CHANGEOVER);
+        let new = channel.message.clone();
+        assert_ne!(old.ephemeris.iode, new.ephemeris.iode);
+        assert_eq!(channel.bit(CHANGEOVER - 70), last);
+
+        let count = CHANGEOVER / SUBFRAME_MS;
+        for n in 0..3 {
+            channel.bit(CHANGEOVER + n * SUBFRAME_MS);
+            assert_eq!(channel.subframe.1, subframe(&new, count + n));
+            assert_ne!(channel.subframe.1, subframe(&old, count + n));
         }
     }
 

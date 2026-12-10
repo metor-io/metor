@@ -223,17 +223,18 @@ mod tests {
         Epoch::from_time_of_week(2190, 14 * 3_600_000_000_000, TimeScale::GPST)
     }
 
+    /// The test file's terms, which take long to parse.
+    const KLOBUCHAR: Klobuchar = Klobuchar {
+        alpha: [0.1211e-7, -0.7451e-8, -0.5960e-7, 0.1192e-6],
+        beta: [0.1167e6, -0.2458e6, -0.6554e5, 0.1114e7],
+    };
+
     fn iono(altitude: f64, elevation: f64) -> f64 {
         let look = LookAngles {
             elevation: elevation.to_radians(),
             ..UP
         };
-        ionosphere(
-            &reference::broadcast().klobuchar,
-            &at(0.2, altitude),
-            &look,
-            noon(),
-        )
+        ionosphere(&KLOBUCHAR, &at(0.2, altitude), &look, noon())
     }
 
     #[test]

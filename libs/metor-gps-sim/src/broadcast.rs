@@ -63,7 +63,7 @@ mod tests {
     /// PRN 1 alone, at midnight and again two hours on.
     fn two_ephemerides() -> Broadcast {
         let mut broadcast = reference::broadcast();
-        broadcast.ephemerides.retain(|eph| eph.prn == prn(1));
+        broadcast.ephemerides.truncate(1);
         let mut later = broadcast.ephemerides[0].clone();
         later.toe += 2.hours();
         broadcast.ephemerides.push(later);

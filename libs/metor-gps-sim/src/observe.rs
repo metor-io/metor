@@ -23,6 +23,17 @@ pub struct Delays {
 }
 
 impl Delays {
+    /// Moves from these delays to `other` as `part` goes from 0 to 1.
+    pub fn toward(&self, other: &Self, part: f64) -> Self {
+        let blend = |from: f64, to: f64| from + (to - from) * part;
+        Self {
+            travel: blend(self.travel, other.travel),
+            clock: blend(self.clock, other.clock),
+            troposphere: blend(self.troposphere, other.troposphere),
+            ionosphere: blend(self.ionosphere, other.ionosphere),
+        }
+    }
+
     /// How late the code seems to a receiver with a perfect clock.
     pub fn code(&self) -> f64 {
         self.travel - self.clock + self.troposphere + self.ionosphere
