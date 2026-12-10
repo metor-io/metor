@@ -11,4 +11,9 @@ description = "GPS L1 C/A signal simulator"
 workspace = true
 
 [dependencies]
+hifitime = "4.0"
+nox = { workspace = true }
 thiserror = "2.0"
+
+[dev-dependencies]
+approx = "0.5"
