@@ -80,7 +80,8 @@ hour, so the design's steering comes back with a space-capable receiver.
 The RF is on only while all of these hold:
 
 - `RfEnable` arrived within 100 ms.
-- A vehicle state arrived within 50 ms.
+- The newest vehicle state is within 50 ms of now.
+- The radio is streaming, and its clock has been read.
 - Nothing has faulted since it was armed.
 
 Muting sends zeros and sets the gain to zero. What already queued still goes
@@ -88,8 +89,10 @@ out, for up to 16 ms.
 
 These are faults: an underrun or late packet, an error from UHD, a lost B200,
 and a step in the host's clock of over 1 ms. A fault raises an alarm and
-clears when `RfEnable` has stopped and started again. An underrun or an error
-also restarts the stream.
+clears when the operator starts `gps_arm` again. Each run of `gps_arm` stamps
+its `RfEnable`s with a session, so a stalled target that resumes does not count
+as arming again. An underrun or an error also restarts the stream, at most once
+a second.
 
 ### Power
 
@@ -113,7 +116,7 @@ B200 gives 10 dB less than assumed, C/N0 falls by under 1 dB.
 
 | Crate | Holds | License |
 |---|---|---|
-| `metor-gps-sim` | Adds `radio.rs`, `stream.rs`, `timebase.rs` | Apache-2.0 |
+| `metor-gps-sim` | Adds `radio.rs`, `stream.rs`, `rf_thread.rs`, `power.rs`, `timebase.rs` | Apache-2.0 |
 | `metor-gps-sim/contracts` | `GpsTruth`, `RfEnable`, `GpsSimStatus` | Apache-2.0 |
 | `metor-gps-sim/uhd` | The B200, over UHD's C API | GPL-3.0-or-later |
 | `metor-gps-sim/pack` | `gps_sim` and `gps_arm` | GPL-3.0-or-later |
@@ -128,8 +131,8 @@ pub trait Transmitter: Send {
     /// Queues samples, waiting while the queue is full.
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError>;
     fn set_gain(&mut self, db: f64) -> Result<(), RadioError>;
-    /// Ends the stream and starts another.
-    fn restart(&mut self) -> Result<RadioTime, RadioError>;
+    /// Begins a stream, ending any before it.
+    fn start(&mut self) -> Result<RadioTime, RadioError>;
 }
 
 /// The half that watches, which another thread may hold.
@@ -181,7 +184,7 @@ Add `timebase.rs` for the two clocks, and carry the vehicle forward in
 
 ### 2. The stream
 
-Add `radio.rs` and `stream.rs`: the traits, the RF thread, arming, and power.
+Add `radio.rs`, `stream.rs`, `rf_thread.rs`, and `power.rs`.
 
 - With a stand-in radio: muted until armed, and muted again within 100 ms of
   the last `RfEnable` and 50 ms of the last state.

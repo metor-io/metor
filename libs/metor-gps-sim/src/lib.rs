@@ -8,16 +8,22 @@ mod channel;
 pub mod consts;
 pub mod engine;
 pub mod ephemeris;
+#[cfg(test)]
+mod fake_radio;
 pub mod faults;
 pub mod geodesy;
 pub mod iq;
 pub mod lnav;
 mod noise;
 pub mod observe;
+pub mod power;
 mod prn;
+pub mod radio;
 #[cfg(test)]
 mod reference;
+pub mod rf_thread;
 pub mod rinex;
+pub mod stream;
 mod synthetic;
 pub mod timebase;
 pub mod vehicle;
