@@ -45,9 +45,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         write_iq(&mut out, &iq)?;
     }
     let load = 100.0 * busy.as_secs_f64() / f64::from(seconds);
-    println!(
-        "{} satellites, {load:.1}% of a core",
-        engine.satellites().count()
-    );
+    println!("{} satellites, {load:.1}% of a core", engine.sky().count());
     Ok(())
 }

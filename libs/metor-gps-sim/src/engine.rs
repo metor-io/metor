@@ -2,11 +2,11 @@
 
 use hifitime::{TimeScale, TimeUnits};
 
-use crate::channel::Channel;
+use crate::channel::{Channel, SatelliteView};
+use crate::geodesy::Geodetic;
 use crate::iq::Iq16;
 use crate::lnav::{IonoPageInterval, NavMessage};
 use crate::noise::{DEVIATION, Noise};
-use crate::observe::look;
 use crate::{Antenna, Broadcast, Ephemeris, Epoch, Prn, V3, VehicleState};
 
 /// Samples a second.
@@ -14,13 +14,11 @@ pub const SAMPLE_RATE: usize = 4_000_000;
 /// Samples in the millisecond each step fills.
 pub const STEP_SAMPLES: usize = SAMPLE_RATE / 1_000;
 
-const MAX_SATELLITES: usize = 16;
-
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     /// How often the ionosphere's terms are sent.
     pub iono_page: IonoPageInterval,
-    /// Satellites below this elevation (rad) are left out.
+    /// How far above the Earth's edge (rad) a satellite must be.
     pub elevation_mask: f64,
     pub antenna: Antenna,
     /// A satellite's C/N0 at 0 dBi (dB-Hz).
@@ -54,6 +52,7 @@ pub enum EngineError {
 /// Makes the signal a receiver would hear.
 pub struct Engine {
     antenna: Antenna,
+    elevation_mask: f64,
     cn0: f64,
     noise: Option<Noise>,
     channels: Vec<Channel>,
@@ -68,7 +67,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts at `start` with the satellites then in view.
+    /// Starts at `start`, which the first step follows.
     pub fn new(
         config: &EngineConfig,
         broadcast: &Broadcast,
@@ -77,37 +76,27 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let now = start.to_time_scale(TimeScale::GPST);
         let millis = whole_millis(now).ok_or(EngineError::OffMillisecond(start))?;
-        let pose = config.antenna.pose(state);
-        let channels: Vec<Channel> = in_view(config, broadcast, now, &pose.pos)
-            .into_iter()
-            .map(|eph| {
-                let message = NavMessage {
-                    ephemeris: eph.clone(),
-                    klobuchar: broadcast.klobuchar,
-                    utc: broadcast.utc,
-                    iono_page: config.iono_page,
-                };
-                Channel::new(message, &pose, now, millis)
-            })
-            .collect();
-        if channels.is_empty() {
-            return Err(EngineError::NoSatellites);
-        }
-        Ok(Self {
+        let mut engine = Self {
             antenna: config.antenna.clone(),
+            elevation_mask: config.elevation_mask,
             cn0: config.cn0,
             noise: config.noise.map(Noise::new),
-            channels,
+            channels: channels(config, broadcast, now, millis),
             now,
             millis,
             i: vec![0.0; STEP_SAMPLES],
             q: vec![0.0; STEP_SAMPLES],
-        })
+        };
+        if !engine.any_in_view(state) {
+            return Err(EngineError::NoSatellites);
+        }
+        engine.add_satellites(state);
+        Ok(engine)
     }
 
-    /// The satellites in the signal.
-    pub fn satellites(&self) -> impl Iterator<Item = Prn> {
-        self.channels.iter().map(Channel::prn)
+    /// The satellites heard at the end of the last step.
+    pub fn sky(&self) -> impl Iterator<Item = SatelliteView> {
+        self.channels.iter().filter_map(Channel::view)
     }
 
     /// Fills the next millisecond, which ends with the vehicle at `end`.
@@ -118,18 +107,7 @@ impl Engine {
         self.now += 1.milliseconds();
         self.millis += 1;
         self.fill_background();
-        let pose = self.antenna.pose(end);
-        for channel in &mut self.channels {
-            let segment = channel.advance(&self.antenna, &pose, self.now, self.millis);
-            if let Some(gain) = segment.gain {
-                channel.add(
-                    &segment,
-                    amplitude(self.cn0 + gain),
-                    &mut self.i,
-                    &mut self.q,
-                );
-            }
-        }
+        self.add_satellites(end);
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
             *out = Iq16 {
                 i: to_sample(i),
@@ -137,6 +115,35 @@ impl Engine {
             };
         }
         Ok(())
+    }
+
+    /// Adds what is heard by the time the vehicle is at `end`.
+    fn add_satellites(&mut self, end: &VehicleState) {
+        let pose = self.antenna.pose(end);
+        let lowest = self.lowest_elevation(&pose.pos);
+        for channel in &mut self.channels {
+            let seen = channel.observe(&pose.pos, self.now);
+            let in_view = seen.look.elevation >= lowest;
+            let gain = self.antenna.gain(&pose, &seen.line).filter(|_| in_view);
+            let cn0 = gain.map(|gain| self.cn0 + gain);
+            if let (Some(phases), Some(cn0)) = (channel.advance(&seen, cn0, self.millis), cn0) {
+                channel.add(phases, amplitude(cn0), &mut self.i, &mut self.q);
+            }
+        }
+    }
+
+    fn any_in_view(&self, state: &VehicleState) -> bool {
+        let pos = self.antenna.pose(state).pos;
+        let lowest = self.lowest_elevation(&pos);
+        let elevation = |channel: &Channel| channel.observe(&pos, self.now).look.elevation;
+        self.channels
+            .iter()
+            .any(|channel| elevation(channel) >= lowest)
+    }
+
+    /// The elevation (rad) that a satellite must reach to be in view.
+    fn lowest_elevation(&self, pos: &V3) -> f64 {
+        Geodetic::from_ecef(pos).earths_edge() + self.elevation_mask
     }
 
     /// Fills the samples with what is heard when no satellite is.
@@ -168,21 +175,18 @@ fn whole_millis(t: Epoch) -> Option<i64> {
     whole.then(|| i64::try_from(nanos / 1_000_000).ok())?
 }
 
-/// The ephemerides of the satellites above the mask, highest first.
-fn in_view<'a>(
-    config: &EngineConfig,
-    broadcast: &'a Broadcast,
-    t: Epoch,
-    receiver: &V3,
-) -> Vec<&'a Ephemeris> {
-    let mut sats: Vec<_> = Prn::all()
+/// A channel for each satellite with an ephemeris at `t`.
+fn channels(config: &EngineConfig, broadcast: &Broadcast, t: Epoch, millis: i64) -> Vec<Channel> {
+    let message = |eph: &Ephemeris| NavMessage {
+        ephemeris: eph.clone(),
+        klobuchar: broadcast.klobuchar,
+        utc: broadcast.utc,
+        iono_page: config.iono_page,
+    };
+    Prn::all()
         .filter_map(|prn| broadcast.nearest(prn, t))
-        .map(|eph| (look(eph, receiver, t).elevation, eph))
-        .filter(|(elevation, _)| *elevation >= config.elevation_mask)
-        .collect();
-    sats.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    sats.truncate(MAX_SATELLITES);
-    sats.into_iter().map(|(_, eph)| eph).collect()
+        .map(|eph| Channel::new(message(eph), millis))
+        .collect()
 }
 
 #[cfg(test)]
@@ -227,6 +231,7 @@ mod tests {
         start: Epoch,
         site: V3,
         velocity: V3,
+        attitude: Quat,
         steps: usize,
     }
 
@@ -250,6 +255,7 @@ mod tests {
                 start: time,
                 site,
                 velocity: V3::from_buf(velocity),
+                attitude: Quat::identity(),
                 steps: 0,
             }
         }
@@ -261,7 +267,10 @@ mod tests {
         fn step(&mut self) -> Vec<Iq16> {
             self.steps += 1;
             let mut iq = vec![Iq16::default(); STEP_SAMPLES];
-            let end = state(self.position(self.steps));
+            let end = VehicleState {
+                body_to_ecef: self.attitude,
+                ..state(self.position(self.steps))
+            };
             self.engine.step(&end, &mut iq).unwrap();
             iq
         }
@@ -409,6 +418,59 @@ mod tests {
     }
 
     #[test]
+    fn test_a_satellite_resumes_where_it_should() {
+        let hemisphere = GainPattern::new(vec![(0.0, 0.0), (TAU / 4.0, 0.0)]).unwrap();
+        let up = reference::load().site;
+        let config = EngineConfig {
+            antenna: Antenna::new(V3::from_buf([0.0; 3]), up, hemisphere).unwrap(),
+            ..Default::default()
+        };
+        let mut run = Run::with(ORBITAL, config);
+        let [x, y, _] = up.into_buf();
+        run.attitude = Quat::from_axis_angle(V3::from_buf([-y, x, 0.0]), TAU / 2.0);
+        for _ in 0..50 {
+            run.step();
+        }
+        run.attitude = Quat::identity();
+        let silent = run.step();
+        assert!(silent.iter().all(|sample| *sample == Iq16::default()));
+        let iq = run.step();
+        for (sum, bit) in run.despread(&iq, 0.0).into_iter().zip(run.bits()) {
+            let full = sum.samples as f64 * f64::from(amplitude(45.0));
+            assert!(
+                sum.re * (1.0 - 2.0 * f64::from(bit)) > 0.97 * full,
+                "{sum:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_orbit_hears_all_that_clears_the_earth() {
+        let reference = reference::load();
+        let mut site = Geodetic::from_ecef(&reference.site);
+        site.altitude = 400e3;
+        let pos = site.to_ecef();
+        let (config, broadcast) = (EngineConfig::default(), reference::broadcast());
+        let engine = Engine::new(&config, &broadcast, reference.time, &state(pos)).unwrap();
+        let heard: Vec<SatelliteView> = engine.sky().collect();
+        assert!(heard.iter().any(|view| view.look.elevation < 0.0));
+
+        for prn in Prn::all() {
+            let Some(eph) = broadcast.nearest(prn, reference.time) else {
+                continue;
+            };
+            let seen = observe(eph, &broadcast.klobuchar, &pos, reference.time);
+            // How near the path comes to the Earth's center.
+            let radius: f64 = pos.norm().into_buf();
+            let nearest = radius * seen.look.elevation.cos();
+            let blocked = seen.look.elevation < 0.0 && nearest < 6_371e3;
+            let is_heard = heard.iter().any(|view| view.prn == prn);
+            assert!(!(blocked && is_heard), "{prn:?} is through the Earth");
+            assert!(seen.look.elevation < 0.0 || is_heard, "{prn:?} is missing");
+        }
+    }
+
+    #[test]
     fn test_turning_over_silences_the_sky() {
         let reference = reference::load();
         let [x, y, _] = reference.site.into_buf();
@@ -437,9 +499,9 @@ mod tests {
     fn test_every_satellite_in_view_is_heard() {
         let reference = reference::load();
         let engine = engine(reference.time).unwrap();
-        let heard: Vec<u8> = engine.satellites().map(Prn::get).collect();
-        // All those gps-sdr-sim sees, highest first, but the unhealthy 28.
-        assert_eq!(heard, [24, 15, 23, 18, 13, 5, 10, 12, 14]);
+        let heard: Vec<u8> = engine.sky().map(|view| view.prn.get()).collect();
+        // All those gps-sdr-sim sees but the unhealthy 28.
+        assert_eq!(heard, [5, 10, 12, 13, 14, 15, 18, 23, 24]);
     }
 
     #[test]

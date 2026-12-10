@@ -1,11 +1,11 @@
 //! One satellite's signal.
 
-use crate::antenna::{Antenna, Pose};
 use crate::ca_code::{CHIPS, ca_code};
-use crate::consts::L1_HZ;
+use crate::consts::{L1_HZ, SPEED_OF_LIGHT};
+use crate::geodesy::LookAngles;
 use crate::lnav::{NavMessage, SUBFRAMES_PER_WEEK, Subframe};
 use crate::observe::{Delays, Observation, observe};
-use crate::{Epoch, Prn};
+use crate::{Epoch, Prn, V3};
 
 /// Milliseconds in a data bit, and in a subframe.
 const BIT_MS: i64 = 20;
@@ -19,7 +19,7 @@ const PERIOD: u64 = (CHIPS as u64) << CHIP_BITS;
 
 /// Where a satellite's signal is, as received at one time.
 #[derive(Clone, Copy, Debug)]
-pub struct Phase {
+pub(crate) struct Phase {
     /// Milliseconds of the satellite's GPS time, which are code periods.
     pub millis: i64,
     /// The part of the next period passed, from 0 to 1.
@@ -48,63 +48,79 @@ impl Phase {
     }
 }
 
-/// A satellite's signal from one time to another.
-pub struct Segment {
-    start: Phase,
-    end: Phase,
-    /// The antenna's gain (dBi), or none if it is blocked.
-    pub gain: Option<f64>,
+/// A satellite as the antenna last heard it.
+#[derive(Clone, Copy, Debug)]
+pub struct SatelliteView {
+    pub prn: Prn,
+    pub look: LookAngles,
+    /// The distance to it (m).
+    pub range: f64,
+    /// dB-Hz.
+    pub cn0: f64,
 }
 
 /// A satellite and what it sends.
-pub struct Channel {
+pub(crate) struct Channel {
     message: NavMessage,
     /// The code as signs, padded so that an index needs no bounds check.
     code: [f32; CHIPS + 1],
     /// The subframe being sent, and which one since GPS time began.
     subframe: (i64, Subframe),
-    /// The signal at the end of the last epoch.
-    phase: Phase,
+    /// The signal at the end of the last step, if it was heard then.
+    last: Option<(Phase, SatelliteView)>,
 }
 
 impl Channel {
-    /// A satellite's signal, received at `t`, which is `millis` of GPS time.
-    pub fn new(message: NavMessage, antenna: &Pose, t: Epoch, millis: i64) -> Self {
+    /// A satellite that has not been heard yet, at `millis` of GPS time.
+    pub fn new(message: NavMessage, millis: i64) -> Self {
         let chips = ca_code(message.ephemeris.prn);
         let sign = |i| chips.get(i).map_or(0.0, |&chip| sign(chip));
-        let phase = Phase::new(&received(&message, antenna, t).delays, millis);
-        let count = phase.millis.div_euclid(SUBFRAME_MS);
+        let count = millis.div_euclid(SUBFRAME_MS);
         Self {
             code: std::array::from_fn(sign),
             subframe: (count, subframe(&message, count)),
-            phase,
+            last: None,
             message,
         }
     }
 
-    pub fn prn(&self) -> Prn {
-        self.message.ephemeris.prn
+    pub fn view(&self) -> Option<SatelliteView> {
+        self.last.map(|(_, view)| view)
     }
 
-    /// Moves on to `t`, and returns the signal until then.
-    pub fn advance(&mut self, antenna: &Antenna, pose: &Pose, t: Epoch, millis: i64) -> Segment {
-        let seen = received(&self.message, pose, t);
-        let end = Phase::new(&seen.delays, millis);
-        let start = std::mem::replace(&mut self.phase, end);
-        Segment {
-            start,
-            end,
-            gain: antenna.gain(pose, &seen.line),
-        }
+    /// The signal that arrives at `pos` at `t`.
+    pub fn observe(&self, pos: &V3, t: Epoch) -> Observation {
+        observe(&self.message.ephemeris, &self.message.klobuchar, pos, t)
     }
 
-    /// Adds a segment's signal, at the given amplitude.
-    pub fn add(&mut self, segment: &Segment, amplitude: f32, i: &mut [f32], q: &mut [f32]) {
-        let Segment { start, end, .. } = segment;
+    /// Moves on to `millis` of GPS time, when the signal is as `seen` and
+    /// `cn0`, if it is heard. Returns the phases to send between, if it was
+    /// heard before too.
+    pub fn advance(
+        &mut self,
+        seen: &Observation,
+        cn0: Option<f64>,
+        millis: i64,
+    ) -> Option<[Phase; 2]> {
+        let next = cn0.map(|cn0| {
+            let view = SatelliteView {
+                prn: self.message.ephemeris.prn,
+                look: seen.look,
+                range: seen.delays.travel * SPEED_OF_LIGHT,
+                cn0,
+            };
+            (Phase::new(&seen.delays, millis), view)
+        });
+        let last = std::mem::replace(&mut self.last, next);
+        Some([last?.0, next?.0])
+    }
+
+    /// Adds the signal from one phase to another.
+    pub fn add(&mut self, [start, end]: [Phase; 2], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
         let samples = i.len() as f64;
         let mut tone = Tone {
             code: to_chips(start.fraction),
-            code_step: to_chips(start.periods_to(end) / samples),
+            code_step: to_chips(start.periods_to(&end) / samples),
             carrier: to_turns(start.carrier),
             carrier_step: to_turns((end.carrier - start.carrier) / samples),
         };
@@ -129,11 +145,6 @@ impl Channel {
         let index = period.rem_euclid(SUBFRAME_MS) / BIT_MS;
         self.subframe.1.bit(index as usize)
     }
-}
-
-/// A satellite's signal as received at `t`.
-fn received(message: &NavMessage, antenna: &Pose, t: Epoch) -> Observation {
-    observe(&message.ephemeris, &message.klobuchar, &antenna.pos, t)
 }
 
 /// The subframe that is `count` after GPS time began.

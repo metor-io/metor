@@ -70,11 +70,6 @@ pub fn observe(eph: &Ephemeris, klobuchar: &Klobuchar, receiver: &V3, t: Epoch) 
     }
 }
 
-/// The direction of `eph`'s satellite, as seen at `t`.
-pub fn look(eph: &Ephemeris, receiver: &V3, t: Epoch) -> LookAngles {
-    LookAngles::of(&path(eph, receiver, t).line, &Geodetic::from_ecef(receiver))
-}
-
 fn path(eph: &Ephemeris, receiver: &V3, t: Epoch) -> Path {
     let leg = |travel: f64| {
         let sat = eph.at(t, travel);

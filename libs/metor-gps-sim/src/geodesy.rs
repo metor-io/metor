@@ -3,6 +3,8 @@
 use crate::V3;
 use crate::consts::{WGS84_A, WGS84_E2};
 
+/// The Earth's mean radius (m).
+const MEAN_RADIUS: f64 = 6_371_000.0;
 /// Enough steps for latitude to converge to a double's precision.
 const LATITUDE_STEPS: usize = 8;
 
@@ -26,6 +28,12 @@ pub struct LookAngles {
 }
 
 impl Geodetic {
+    /// The elevation (rad) of the Earth's edge, which is below the horizontal.
+    pub fn earths_edge(&self) -> f64 {
+        let altitude = self.altitude.max(0.0);
+        -(MEAN_RADIUS / (MEAN_RADIUS + altitude)).acos()
+    }
+
     pub fn from_ecef(pos: &V3) -> Self {
         let [x, y, z] = pos.into_buf();
         let p = x.hypot(y);
@@ -120,6 +128,21 @@ mod tests {
         };
         let [_, _, z] = pole.to_ecef().into_buf();
         assert_abs_diff_eq!(z, 6_356_752.314_245, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_earths_edge_falls_with_altitude() {
+        let edge = |altitude| {
+            Geodetic {
+                altitude,
+                ..EQUATOR
+            }
+            .earths_edge()
+            .to_degrees()
+        };
+        assert_abs_diff_eq!(edge(0.0), 0.0);
+        assert_abs_diff_eq!(edge(-100.0), 0.0);
+        assert_abs_diff_eq!(edge(400e3), -19.79, epsilon = 0.01);
     }
 
     #[test]
