@@ -49,7 +49,7 @@ This computer runs NixOS. When this was written:
 
 | Needs | State |
 |---|---|
-| The B200 plugged into USB 3 | Not attached |
+| The B200 plugged into USB 3 | Attached |
 | UHD's udev rule, so that it opens without root | Not installed |
 | The `dialout` group, for `/dev/ttyACM0` | Not a member |
 | Real-time priority, against underruns | Not allowed; try without first |
@@ -200,7 +200,7 @@ Add `metor-gps-sim-uhd`. Unsafe code stays in one file.
 - A missing library, and a missing device, are errors that say so.
 - Only the two GPL crates depend on it, by a test that reads
   `cargo metadata`.
-- On the B200: a minute of zeros at zero gain with no underrun, and the clock
+- On the B200, by `just gps-b200`: a minute of zeros at zero gain with no underrun, and the clock
   read without disturbing the stream. This is not an RF step, but a muted B200
   leaks, so its port is capped or cabled through the attenuators.
 
@@ -255,7 +255,7 @@ results here.
 | Underruns without real-time priority | Step 3's minute | Allow it in the NixOS config |
 | The B200's output is far below +20 dBm | C/N0 low in step 7 | Raise the level, or remove an attenuator within the cap |
 | Its carrier leak lands in band | C/N0 low with only some gains | Tune further off L1 |
-| UHD's C API is not safe across two threads | Crashes or stalls in step 3 | One thread does both, between sends |
+| UHD's C API is not safe across two threads | It is not: every call writes to its handle | The sending thread alone has the stream, and a lock guards the controls |
 | The M9N doubts the signal's date or power | No fix with good C/N0 | Read its monitor messages; start from a recent date |
 | The cable picks up the real sky | Extra satellites in step 7 | Check the connectors. The simulated noise should bury it |
 

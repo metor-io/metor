@@ -25,3 +25,8 @@ gpui-gallery:
 gps-check:
   nix shell --inputs-from . nixpkgs#gnss-sdr -c \
     cargo test --release -p metor-gps-sim --test gnss_sdr -- --ignored --test-threads 3
+
+# Check that a B200 can stream. It sends only zeros, with no gain, for a minute.
+gps-b200:
+  METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
+    cargo test --release -p metor-gps-sim-uhd --test b200 -- --ignored --nocapture --test-threads 1

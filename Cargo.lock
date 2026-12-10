@@ -7662,6 +7662,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-gps-sim-uhd"
+version = "0.14.2"
+dependencies = [
+ "libloading",
+ "metor-gps-sim",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "metor-gpui"
 version = "0.14.2"
 dependencies = [
