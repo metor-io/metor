@@ -3,9 +3,12 @@
 pub mod atmosphere;
 pub mod broadcast;
 pub mod ca_code;
+mod channel;
 pub mod consts;
+pub mod engine;
 pub mod ephemeris;
 pub mod geodesy;
+pub mod iq;
 pub mod lnav;
 pub mod observe;
 mod prn;
@@ -14,8 +17,10 @@ mod reference;
 pub mod rinex;
 
 pub use broadcast::Broadcast;
+pub use engine::{Engine, EngineConfig, EngineError, ReceiverState};
 pub use ephemeris::Ephemeris;
 pub use hifitime::Epoch;
+pub use iq::Iq16;
 pub use prn::{InvalidPrn, Prn};
 
 /// A 3-vector of `f64`.

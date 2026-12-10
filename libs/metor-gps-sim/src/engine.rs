@@ -1,0 +1,366 @@
+//! The whole sky's signal, one millisecond at a time.
+
+use hifitime::{TimeScale, TimeUnits};
+
+use crate::channel::Channel;
+use crate::iq::Iq16;
+use crate::lnav::{IonoPageInterval, NavMessage};
+use crate::observe::look;
+use crate::{Broadcast, Ephemeris, Epoch, Prn, V3};
+
+/// Samples a second.
+pub const SAMPLE_RATE: usize = 4_000_000;
+/// Samples in the millisecond each step fills.
+pub const STEP_SAMPLES: usize = SAMPLE_RATE / 1_000;
+
+const MAX_SATELLITES: usize = 16;
+const AMPLITUDE: i16 = 1_800;
+/// Every satellite at its peak together still fits a sample.
+const _: () = assert!(MAX_SATELLITES as i32 * AMPLITUDE as i32 <= i16::MAX as i32);
+
+/// The receiver at one time.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiverState {
+    /// Earth-fixed position (m).
+    pub pos_ecef: V3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EngineConfig {
+    /// How often the ionosphere's terms are sent.
+    pub iono_page: IonoPageInterval,
+    /// Satellites below this elevation (rad) are left out.
+    pub elevation_mask: f64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            iono_page: IonoPageInterval::default(),
+            elevation_mask: 5f64.to_radians(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub enum EngineError {
+    #[error("the start, {0}, is not on a millisecond of GPS time")]
+    OffMillisecond(Epoch),
+    #[error("no satellite is in view with an ephemeris for the start")]
+    NoSatellites,
+    #[error("a step fills {STEP_SAMPLES} samples, not {0}")]
+    BufferLength(usize),
+}
+
+/// Makes the signal a receiver would hear.
+pub struct Engine {
+    channels: Vec<Channel>,
+    /// The end of the last step, and that in milliseconds of GPS time.
+    ///
+    /// An `Epoch` holds whole nanoseconds, and one is more than a cycle of the
+    /// carrier, so this only ever moves by whole milliseconds.
+    now: Epoch,
+    millis: i64,
+    i: Vec<f32>,
+    q: Vec<f32>,
+}
+
+impl Engine {
+    /// Starts at `start` with the satellites then in view.
+    pub fn new(
+        config: &EngineConfig,
+        broadcast: &Broadcast,
+        start: Epoch,
+        state: &ReceiverState,
+    ) -> Result<Self, EngineError> {
+        let now = start.to_time_scale(TimeScale::GPST);
+        let millis = whole_millis(now).ok_or(EngineError::OffMillisecond(start))?;
+        let channels: Vec<Channel> = in_view(config, broadcast, now, &state.pos_ecef)
+            .into_iter()
+            .map(|eph| {
+                let message = NavMessage {
+                    ephemeris: eph.clone(),
+                    klobuchar: broadcast.klobuchar,
+                    utc: broadcast.utc,
+                    iono_page: config.iono_page,
+                };
+                Channel::new(message, f32::from(AMPLITUDE), &state.pos_ecef, now, millis)
+            })
+            .collect();
+        if channels.is_empty() {
+            return Err(EngineError::NoSatellites);
+        }
+        Ok(Self {
+            channels,
+            now,
+            millis,
+            i: vec![0.0; STEP_SAMPLES],
+            q: vec![0.0; STEP_SAMPLES],
+        })
+    }
+
+    /// The satellites in the signal.
+    pub fn satellites(&self) -> impl Iterator<Item = Prn> {
+        self.channels.iter().map(Channel::prn)
+    }
+
+    /// Fills the next millisecond, which ends with the receiver at `end`.
+    pub fn step(&mut self, end: &ReceiverState, iq: &mut [Iq16]) -> Result<(), EngineError> {
+        if iq.len() != STEP_SAMPLES {
+            return Err(EngineError::BufferLength(iq.len()));
+        }
+        self.now += 1.milliseconds();
+        self.millis += 1;
+        self.i.fill(0.0);
+        self.q.fill(0.0);
+        for channel in &mut self.channels {
+            let (i, q) = (&mut self.i, &mut self.q);
+            channel.add(&end.pos_ecef, self.now, self.millis, i, q);
+        }
+        for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
+            *out = Iq16 {
+                i: i as i16,
+                q: q as i16,
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Milliseconds since GPS time began, if `t` is a whole one.
+fn whole_millis(t: Epoch) -> Option<i64> {
+    let nanos = t.to_gpst_duration().total_nanoseconds();
+    let whole = nanos % 1_000_000 == 0;
+    whole.then(|| i64::try_from(nanos / 1_000_000).ok())?
+}
+
+/// The ephemerides of the satellites above the mask, highest first.
+fn in_view<'a>(
+    config: &EngineConfig,
+    broadcast: &'a Broadcast,
+    t: Epoch,
+    receiver: &V3,
+) -> Vec<&'a Ephemeris> {
+    let mut sats: Vec<_> = Prn::all()
+        .filter_map(|prn| broadcast.nearest(prn, t))
+        .map(|eph| (look(eph, receiver, t).elevation, eph))
+        .filter(|(elevation, _)| *elevation >= config.elevation_mask)
+        .collect();
+    sats.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    sats.truncate(MAX_SATELLITES);
+    sats.into_iter().map(|(_, eph)| eph).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+
+    use super::*;
+    use crate::ca_code::{CHIPS, ca_code};
+    use crate::consts::L1_HZ;
+    use crate::observe::observe;
+    use crate::reference;
+
+    const STILL: [f64; 3] = [0.0; 3];
+    const ORBITAL: [f64; 3] = [5_000.0, -4_000.0, 4_000.0];
+    /// The sum of a whole step's samples, perfectly despread.
+    const FULL: f64 = STEP_SAMPLES as f64 * AMPLITUDE as f64;
+
+    fn state(pos_ecef: V3) -> ReceiverState {
+        ReceiverState { pos_ecef }
+    }
+
+    fn engine(start: Epoch) -> Result<Engine, EngineError> {
+        let state = state(reference::load().site);
+        Engine::new(
+            &EngineConfig::default(),
+            &reference::broadcast(),
+            start,
+            &state,
+        )
+    }
+
+    /// A receiver on a straight line, hearing one satellite.
+    struct Run {
+        engine: Engine,
+        message: NavMessage,
+        start: Epoch,
+        site: V3,
+        velocity: V3,
+        steps: usize,
+    }
+
+    impl Run {
+        fn new(velocity: [f64; 3]) -> Self {
+            let mut broadcast = reference::broadcast();
+            broadcast.ephemerides.retain(|eph| eph.prn.get() == 24);
+            let reference::Reference { time, site, .. } = reference::load();
+            let config = EngineConfig::default();
+            Self {
+                engine: Engine::new(&config, &broadcast, time, &state(site)).unwrap(),
+                message: NavMessage {
+                    ephemeris: broadcast.ephemerides[0].clone(),
+                    klobuchar: broadcast.klobuchar,
+                    utc: broadcast.utc,
+                    iono_page: config.iono_page,
+                },
+                start: time,
+                site,
+                velocity: V3::from_buf(velocity),
+                steps: 0,
+            }
+        }
+
+        fn position(&self, step: usize) -> V3 {
+            self.site + self.velocity * (step as f64 * 1e-3)
+        }
+
+        fn step(&mut self) -> Vec<Iq16> {
+            self.steps += 1;
+            let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+            let end = state(self.position(self.steps));
+            self.engine.step(&end, &mut iq).unwrap();
+            iq
+        }
+
+        /// The code's and carrier's delays (s) after some steps.
+        fn delays(&self, step: usize) -> [f64; 2] {
+            let t = self.start + (step as i64).milliseconds();
+            let NavMessage {
+                ephemeris,
+                klobuchar,
+                ..
+            } = &self.message;
+            let (delays, _) = observe(ephemeris, klobuchar, &self.position(step), t);
+            [delays.code(), delays.carrier()]
+        }
+
+        /// The last step's samples despread by a receiver that knows the
+        /// delays, with its code `late` chips: the sums before and after the
+        /// code wraps.
+        fn despread(&self, iq: &[Iq16], late: f64) -> [Sum; 2] {
+            let [code, carrier] = self.delays(self.steps - 1);
+            let [code_end, carrier_end] = self.delays(self.steps);
+            let replica = ca_code(self.message.ephemeris.prn);
+            let mut sums = [Sum::default(); 2];
+            for (n, sample) in iq.iter().enumerate() {
+                let part = n as f64 / iq.len() as f64;
+                let periods = part - 1e3 * (code + (code_end - code) * part);
+                let wrapped = periods.floor() > (-1e3 * code).floor();
+                let chip = (periods * CHIPS as f64 - late).rem_euclid(CHIPS as f64);
+                let turns = L1_HZ * (carrier + (carrier_end - carrier) * part);
+                sums[usize::from(wrapped)].add(sample, replica[chip as usize], turns);
+            }
+            sums
+        }
+
+        /// The data bits on either side of the last step's wrap.
+        fn bits(&self) -> [u8; 2] {
+            let [code, _] = self.delays(self.steps - 1);
+            let start = whole_millis(self.start).unwrap() + self.steps as i64 - 1;
+            let period = start + (-1e3 * code).floor() as i64;
+            [period, period + 1].map(|period| {
+                let (week, millis) = (period / 604_800_000, period % 604_800_000);
+                let subframe = self.message.subframe(week as u32, (millis / 6_000) as u32);
+                subframe.bit((millis % 6_000 / 20) as usize)
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Sum {
+        samples: usize,
+        re: f64,
+        im: f64,
+    }
+
+    impl Sum {
+        /// Adds a sample with its chip and its carrier, in `turns`, removed.
+        fn add(&mut self, sample: &Iq16, chip: u8, turns: f64) {
+            let sign = 1.0 - 2.0 * f64::from(chip);
+            let (sin, cos) = (turns * TAU).sin_cos();
+            let (i, q) = (f64::from(sample.i), f64::from(sample.q));
+            self.samples += 1;
+            self.re += sign * (i * cos - q * sin);
+            self.im += sign * (i * sin + q * cos);
+        }
+    }
+
+    #[test]
+    fn test_code_peaks_only_where_it_should() {
+        for velocity in [STILL, ORBITAL] {
+            let mut run = Run::new(velocity);
+            let iq = run.step();
+            let power = |late: usize| {
+                let [a, b] = run.despread(&iq, late as f64);
+                a.re.hypot(a.im) + b.re.hypot(b.im)
+            };
+            assert!(power(0) > 0.98 * FULL, "{}", power(0) / FULL);
+            for late in (2..CHIPS - 1).step_by(7) {
+                assert!(power(late) < 0.2 * FULL, "{late}: {}", power(late) / FULL);
+            }
+        }
+    }
+
+    /// The carrier and code stay where the delays put them, so they are
+    /// continuous, and what is left is the message.
+    #[test]
+    fn test_signal_carries_the_message() {
+        for velocity in [STILL, ORBITAL] {
+            let mut run = Run::new(velocity);
+            let mut seen = [0; 2];
+            for _ in 0..500 {
+                let iq = run.step();
+                let sums = run.despread(&iq, 0.0);
+                for (sum, bit) in sums.into_iter().zip(run.bits()) {
+                    let full = sum.samples as f64 * f64::from(AMPLITUDE);
+                    let expected = full * (1.0 - 2.0 * f64::from(bit));
+                    let slack = 0.02 * full + 10.0 * f64::from(AMPLITUDE);
+                    assert!((sum.re - expected).abs() < slack, "{sum:?}");
+                    assert!(sum.im.abs() < slack, "{sum:?}");
+                    seen[usize::from(bit)] += 1;
+                }
+            }
+            assert!(seen[0] > 100 && seen[1] > 100, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn test_every_satellite_in_view_is_heard() {
+        let reference = reference::load();
+        let engine = engine(reference.time).unwrap();
+        let heard: Vec<u8> = engine.satellites().map(Prn::get).collect();
+        // All those gps-sdr-sim sees, highest first, but the unhealthy 28.
+        assert_eq!(heard, [24, 15, 23, 18, 13, 5, 10, 12, 14]);
+    }
+
+    #[test]
+    fn test_runs_repeat() {
+        let run = || {
+            let reference = reference::load();
+            let mut engine = engine(reference.time).unwrap();
+            let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+            for _ in 0..20 {
+                engine.step(&state(reference.site), &mut iq).unwrap();
+            }
+            iq
+        };
+        let samples = run();
+        assert!(samples == run());
+        assert!(samples.iter().any(|sample| *sample != Iq16::default()));
+    }
+
+    #[test]
+    fn test_bad_inputs_are_errors() {
+        let reference = reference::load();
+        let off = reference.time + 1.microseconds();
+        assert_eq!(engine(off).err(), Some(EngineError::OffMillisecond(off)));
+        let stale = reference.time + 1.days();
+        assert_eq!(engine(stale).err(), Some(EngineError::NoSatellites));
+
+        let mut engine = engine(reference.time).unwrap();
+        let mut short = vec![Iq16::default(); 10];
+        let error = engine.step(&state(reference.site), &mut short);
+        assert_eq!(error, Err(EngineError::BufferLength(10)));
+    }
+}

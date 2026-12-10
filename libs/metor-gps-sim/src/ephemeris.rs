@@ -7,7 +7,7 @@ use crate::consts::{EARTH_RATE, MU, RELATIVITY};
 use crate::{Prn, V3};
 
 /// Enough Newton steps for any GPS orbit to converge.
-const KEPLER_STEPS: usize = 10;
+const KEPLER_STEPS: usize = 5;
 
 /// One satellite's broadcast orbit and clock. Angles are in radians, distances
 /// in meters, and times in seconds.
