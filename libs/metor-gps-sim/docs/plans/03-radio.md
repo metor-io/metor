@@ -117,7 +117,7 @@ B200 gives 10 dB less than assumed, C/N0 falls by under 1 dB.
 | Crate | Holds | License |
 |---|---|---|
 | `metor-gps-sim` | Adds `radio.rs`, `stream.rs`, `rf_thread.rs`, `power.rs`, `timebase.rs` | Apache-2.0 |
-| `metor-gps-sim/contracts` | `GpsTruth`, `RfEnable`, `GpsSimStatus` | Apache-2.0 |
+| `metor-gps-sim/contracts` | `GpsTruth`, `RfEnable`, `GpsSimStatus`, `GpsSky` | Apache-2.0 |
 | `metor-gps-sim/uhd` | The B200, over UHD's C API | GPL-3.0-or-later |
 | `metor-gps-sim/pack` | `gps_sim` and `gps_arm` | GPL-3.0-or-later |
 | `metor-ublox` | The receiver driver | Apache-2.0 |
@@ -219,8 +219,10 @@ Add the contracts, `gps_sim`, and `gps_arm`, with alarms and status.
 - Through the coordinator, with the stand-in: starting `gps_arm` arms it, and
   abort, stop, and a panic mute it.
 - A bad config fails the build with the reason.
-- Status holds each satellite's PRN, azimuth, elevation, and C/N0, with the RF
-  state, gain, and underruns.
+- A channel starts with its target unless its config says otherwise, so
+  `gps_sim` refuses any session that starts in its first second.
+- `sim_status` holds the RF state, gain, and underruns, and `sky` each
+  satellite's azimuth, elevation, range, and C/N0 by PRN.
 
 ### 5. The receiver driver
 
