@@ -24,4 +24,4 @@ gpui-gallery:
 # Decode the GPS simulator's signal with GNSS-SDR. Takes a few GB of disk while it runs.
 gps-check:
   nix shell --inputs-from . nixpkgs#gnss-sdr -c \
-    cargo test --release -p metor-gps-sim --test gnss_sdr -- --ignored
+    cargo test --release -p metor-gps-sim --test gnss_sdr -- --ignored --test-threads 3

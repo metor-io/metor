@@ -1,6 +1,6 @@
 # 1. The engine: implementation plan
 
-Status: draft for review. Implements milestone 1 of
+Status: done. Implements milestone 1 of
 [the design](../../DESIGN.md).
 
 A new crate, `metor-gps-sim`, turns a RINEX navigation file and a fixed

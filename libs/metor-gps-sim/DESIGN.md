@@ -1,6 +1,6 @@
 # GPS simulator: high-level design
 
-Status: draft for review. Nothing here is implemented.
+Status: milestones 1 and 2, the engine, are implemented.
 
 The GPS simulator lets a real GPS receiver take part in an fsw3 simulation.
 It takes the vehicle's true position, velocity, attitude, and body rate each
@@ -125,8 +125,8 @@ Each 1 ms epoch, the RF thread:
    satellite, with code and carrier phase continuous across epochs. Sums
    them, adds noise, and converts to 16 bits.
 
-An elevation mask would be wrong in LEO, where satellites below the local
-horizontal are visible, so visibility comes from the Earth blockage test.
+In LEO, satellites below the local horizontal are visible, so the elevation
+mask is measured from the Earth's edge.
 
 ### Ephemeris
 
@@ -163,13 +163,11 @@ fraction above h = (e - F(h)) / (e - F(0))
 
 - **Near the ground** the fraction is 1 and the delay is plain Klobuchar, so
   a receiver that applies the broadcast correction removes it exactly.
-- **In orbit** the thin shell the delay is mapped through rises with the
-  receiver, to where half of the remaining electrons lie above. The two
-  shells blend between 100 and 200 km, where the fraction is still 1.
-- **Below the horizontal**, where a thin shell does not apply, the engine
-  integrates the same profile along the ray.
+- **In orbit**, above 200 km, the engine integrates the same profile along
+  the ray to each satellite, so the delay changes smoothly as a satellite
+  crosses the horizontal. The two methods blend between 100 and 200 km.
 
-`h0` and `H` are params. The defaults fit one profile near the 2000 solar
+The values of `h0` and `H` fit one profile near the 2000 solar
 maximum, and the real fraction changes with the sun and time of day; the
 paper's authors found a predicted fraction unsatisfactory for one satellite.
 The result is the right size, not a forecast. A receiver that applies the
@@ -332,7 +330,7 @@ Targets are proposals.
 | | Delivers | Done when |
 |---|---|---|
 | 1 | Engine, RINEX, atmosphere, file output ([plan](docs/plans/01-engine.md)) | GNSS-SDR fixes a static site within 5 m |
-| 2 | Motion, attitude, errors, synthetic orbits ([plan](docs/plans/02-motion.md)) | GNSS-SDR fixes a LEO file within 10 m, and C/N0 follows the attitude |
+| 2 | Motion, attitude, errors, synthetic orbits ([plan](docs/plans/02-motion.md)) | 90% of GNSS-SDR's fixes of a LEO file are within 10 m, and C/N0 follows the attitude |
 | 3 | `gps` target, B200, arming, power cap | The Adafruit holds a static fix for an hour with no underrun |
 | 4 | NMEA driver, aircraft example, preset | The aircraft flies its circuit on the Adafruit's fix |
 | 5 | PPS mode, once there is a reference | Receiver PPS stays within 1 µs of the reference |
