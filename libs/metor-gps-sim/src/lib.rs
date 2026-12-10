@@ -17,6 +17,7 @@ mod prn;
 #[cfg(test)]
 mod reference;
 pub mod rinex;
+mod synthetic;
 pub mod vehicle;
 
 pub use antenna::{Antenna, GainPattern};
