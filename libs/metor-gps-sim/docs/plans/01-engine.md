@@ -161,7 +161,7 @@ pub struct ReceiverState {
 pub struct EngineConfig {
     /// Frames from one ionosphere page to the next, from 1 to 25. A frame is
     /// 30 s, and real satellites send the page every 25.
-    pub iono_page_frames: u8,
+    pub iono_page: IonoPageInterval,
     /// Satellites below this elevation (rad) are left out.
     pub elevation_mask: f64,
 }
@@ -216,7 +216,7 @@ gps-sdr-sim's `brdc0010.22n`.
 Add `lnav.rs`: subframes 1–3, page 18 in some subframe 4s, filler elsewhere,
 and parity. Filler is a dummy-satellite page of alternating bits.
 
-With `iono_page_frames` of `n`, frame `f` of the week carries page 18 when
+With an `iono_page` interval of `n`, frame `f` of the week carries page 18 when
 `f % n == 17 % n`. At 25 that is where real satellites send it, and at 1 it is
 every frame.
 

@@ -9,12 +9,19 @@ const REFERENCE: &str = include_str!("../tests/data/reference.txt");
 pub struct Reference {
     pub time: Epoch,
     pub sats: Vec<Sat>,
+    pub words: Vec<Words>,
 }
 
 pub struct Sat {
     pub prn: Prn,
     pub pos_ecef: [f64; 3],
     pub clock: f64,
+}
+
+pub struct Words {
+    pub prn: Prn,
+    pub subframe: u32,
+    pub words: [u32; 10],
 }
 
 pub fn broadcast() -> Broadcast {
@@ -37,6 +44,22 @@ pub fn load() -> Reference {
             TimeScale::GPST,
         ),
         sats: rows("sat").map(|row| Sat::parse(&row)).collect(),
+        words: rows("words").map(|row| Words::parse(&row)).collect(),
+    }
+}
+
+fn prn(row: &[&str]) -> Prn {
+    Prn::new(row[0].parse().unwrap()).unwrap()
+}
+
+impl Words {
+    fn parse(row: &[&str]) -> Self {
+        let word = |i: usize| u32::from_str_radix(row[i + 2], 16).unwrap();
+        Self {
+            prn: prn(row),
+            subframe: row[1].parse().unwrap(),
+            words: std::array::from_fn(word),
+        }
     }
 }
 
@@ -44,7 +67,7 @@ impl Sat {
     fn parse(row: &[&str]) -> Self {
         let number = |i: usize| row[i].parse::<f64>().unwrap();
         Self {
-            prn: Prn::new(row[0].parse().unwrap()).unwrap(),
+            prn: prn(row),
             pos_ecef: [number(1), number(2), number(3)],
             clock: number(4),
         }
