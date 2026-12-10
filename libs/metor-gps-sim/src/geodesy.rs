@@ -1,7 +1,9 @@
 //! Positions on the Earth, and directions from them.
 
-use crate::V3;
+use std::f64::consts::FRAC_PI_2;
+
 use crate::consts::{WGS84_A, WGS84_E2};
+use crate::{Quat, V3};
 
 /// The Earth's mean radius (m).
 pub(crate) const MEAN_RADIUS: f64 = 6_371_000.0;
@@ -50,6 +52,14 @@ impl Geodetic {
         }
     }
 
+    /// The rotation to the Earth-fixed frame from east, north, and up.
+    pub fn enu_to_ecef(&self) -> Quat {
+        let z = V3::from_buf([0.0, 0.0, 1.0]);
+        let x = V3::from_buf([1.0, 0.0, 0.0]);
+        Quat::from_axis_angle(z, self.longitude + FRAC_PI_2)
+            * Quat::from_axis_angle(x, FRAC_PI_2 - self.latitude)
+    }
+
     pub fn to_ecef(self) -> V3 {
         let (sin_lat, cos_lat) = self.latitude.sin_cos();
         let (sin_lon, cos_lon) = self.longitude.sin_cos();
@@ -87,7 +97,7 @@ impl LookAngles {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::{FRAC_PI_2, PI};
+    use std::f64::consts::PI;
 
     use approx::assert_abs_diff_eq;
 
@@ -143,6 +153,19 @@ mod tests {
         assert_abs_diff_eq!(edge(0.0), 0.0);
         assert_abs_diff_eq!(edge(-100.0), 0.0);
         assert_abs_diff_eq!(edge(400e3), -19.79, epsilon = 0.01);
+    }
+
+    #[test]
+    fn test_enu_agrees_with_look_angles() {
+        let site = Geodetic {
+            latitude: 0.6,
+            longitude: -2.0,
+            altitude: 0.0,
+        };
+        let look = |enu| LookAngles::of(&(site.enu_to_ecef() * V3::from_buf(enu)), &site);
+        assert_abs_diff_eq!(look([1.0, 0.0, 0.0]).azimuth, FRAC_PI_2, epsilon = 1e-9);
+        assert_abs_diff_eq!(look([1.0, 1.0, 0.0]).azimuth, PI / 4.0, epsilon = 1e-9);
+        assert_abs_diff_eq!(look([0.0, 0.0, 1.0]).elevation, FRAC_PI_2, epsilon = 1e-7);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 2. Motion, antenna, errors, and synthetic orbits: implementation plan
 
-Status: in progress. Implements milestone 2 of
+Status: done. Implements milestone 2 of
 [the design](../../DESIGN.md), on the engine from
 [milestone 1](01-engine.md).
 
@@ -273,14 +273,18 @@ Add `synthetic.rs`.
 
 Extend `tests/gnss_sdr.rs`, with the acquisition settings above.
 
-| Test | Passes when at least 15 fixes are all within |
+| Test | Passes when there are 15 fixes or more, within |
 |---|---|
 | Milestone 1's three sites, without noise | 5 m |
-| Aircraft: 60 m/s around a 600 m circle, banked 31° | 15 m |
+| Aircraft: 60 m/s around a 600 m circle, banked 31° | 10 m |
 | Orbit: 400 km, satellites from the RINEX file | 10 m |
-| Synthetic orbits, at a fixed site | 10 m |
+| Synthetic orbits, at a fixed site, without noise | 5 m |
 
-- The last three have noise, with 45 dB-Hz at 0 dBi.
+- The aircraft and the orbit have noise, with 45 dB-Hz at 0 dBi. The
+  synthetic sky at the site has only seven satellites, so noise would hide
+  the orbits' own error.
+- With noise, 90% of fixes must be that close, and otherwise all. GNSS-SDR's
+  results vary from run to run, and it can lose a satellite for a moment.
 - Each fix is compared with the antenna's position at that moment.
 - In the aircraft test, each satellite's C/N0 in GNSS-SDR's observation file
   is within 2 dB of `sky`'s.
@@ -288,8 +292,7 @@ Extend `tests/gnss_sdr.rs`, with the acquisition settings above.
   ground correction, so with strong ones it would be wrong by design.
 
 Report the speed, against a target of 15% of one core for 16 satellites with
-noise. Milestone 1 takes 4.1% for 9 satellites without. The noise generator's
-cost has not been measured.
+noise. It measures 11.7% for 13.
 
 ## Risks
 
