@@ -21,6 +21,7 @@ pub mod vehicle;
 
 pub use antenna::{Antenna, GainPattern};
 pub use broadcast::Broadcast;
+pub use channel::SatelliteView;
 pub use engine::{Engine, EngineConfig, EngineError};
 pub use ephemeris::Ephemeris;
 pub use hifitime::Epoch;

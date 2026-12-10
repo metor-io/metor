@@ -13,11 +13,14 @@ const HUMIDITY: f64 = 0.7;
 const TROPOPAUSE: f64 = 11_000.0;
 const DAY: f64 = 86_400.0;
 
+/// The troposphere's model breaks down below this elevation.
+const LOWEST: f64 = 3.0 * GPS_PI / 180.0;
+
 /// The troposphere's delay (s), by Saastamoinen's model of a standard
-/// atmosphere. The elevation must be above the horizon.
+/// atmosphere.
 pub fn troposphere(receiver: &Geodetic, look: &LookAngles) -> f64 {
     let zenith = dry_zenith(receiver) + wet_zenith(receiver);
-    zenith / look.elevation.sin() / SPEED_OF_LIGHT
+    zenith / look.elevation.max(LOWEST).sin() / SPEED_OF_LIGHT
 }
 
 /// The dry air's delay straight up (m).
@@ -45,7 +48,7 @@ impl Klobuchar {
     /// IS-GPS-200 section 20.3.3.5.2.5.
     pub fn delay(&self, receiver: &Geodetic, look: &LookAngles, t: Epoch) -> f64 {
         // Angles here are in semicircles, as the spec gives them.
-        let elevation = look.elevation / GPS_PI;
+        let elevation = look.elevation.max(0.0) / GPS_PI;
         let psi = 0.0137 / (elevation + 0.11) - 0.022;
         let pierce_lat =
             (receiver.latitude / GPS_PI + psi * look.azimuth.cos()).clamp(-0.416, 0.416);
@@ -127,6 +130,21 @@ mod tests {
         let site = at(0.6, 0.0);
         let ratio = troposphere(&site, &low) / troposphere(&site, &UP);
         assert_abs_diff_eq!(ratio, 2.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn test_delays_stay_finite_below_the_horizontal() {
+        let below = LookAngles {
+            elevation: -20f64.to_radians(),
+            ..UP
+        };
+        let t = Epoch::from_time_of_week(2190, 0, TimeScale::GPST);
+        let iono = reference::broadcast()
+            .klobuchar
+            .delay(&at(0.6, 10e3), &below, t);
+        assert!(iono > 0.0 && iono < 1e-6, "{iono}");
+        let tropo = troposphere(&at(0.6, 10e3), &below);
+        assert!(tropo > 0.0 && tropo < 1e-6, "{tropo}");
     }
 
     #[test]
