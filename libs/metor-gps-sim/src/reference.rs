@@ -1,6 +1,6 @@
 //! Values saved from gps-sdr-sim. `tests/data/README.md` says how.
 
-use crate::{Broadcast, Epoch, Prn};
+use crate::{Broadcast, Epoch, Prn, V3};
 use hifitime::TimeScale;
 
 const RINEX: &str = include_str!("../tests/data/brdc0010.22n");
@@ -8,7 +8,10 @@ const REFERENCE: &str = include_str!("../tests/data/reference.txt");
 
 pub struct Reference {
     pub time: Epoch,
+    /// The receiver's position.
+    pub site: V3,
     pub sats: Vec<Sat>,
+    pub ranges: Vec<Range>,
     pub words: Vec<Words>,
 }
 
@@ -16,6 +19,15 @@ pub struct Sat {
     pub prn: Prn,
     pub pos_ecef: [f64; 3],
     pub clock: f64,
+}
+
+pub struct Range {
+    pub prn: Prn,
+    pub azimuth: f64,
+    pub elevation: f64,
+    pub range: f64,
+    pub pseudorange: f64,
+    pub ionosphere: f64,
 }
 
 pub struct Words {
@@ -43,6 +55,8 @@ pub fn load() -> Reference {
             seconds * 1_000_000_000,
             TimeScale::GPST,
         ),
+        site: V3::from_buf(numbers(&rows("site").next().unwrap())),
+        ranges: rows("range").map(|row| Range::parse(&row)).collect(),
         sats: rows("sat").map(|row| Sat::parse(&row)).collect(),
         words: rows("words").map(|row| Words::parse(&row)).collect(),
     }
@@ -50,6 +64,24 @@ pub fn load() -> Reference {
 
 fn prn(row: &[&str]) -> Prn {
     Prn::new(row[0].parse().unwrap()).unwrap()
+}
+
+fn numbers<const N: usize>(row: &[&str]) -> [f64; N] {
+    std::array::from_fn(|i| row[i].parse().unwrap())
+}
+
+impl Range {
+    fn parse(row: &[&str]) -> Self {
+        let [azimuth, elevation, range, pseudorange, ionosphere] = numbers(&row[1..]);
+        Self {
+            prn: prn(row),
+            azimuth,
+            elevation,
+            range,
+            pseudorange,
+            ionosphere,
+        }
+    }
 }
 
 impl Words {
@@ -65,11 +97,11 @@ impl Words {
 
 impl Sat {
     fn parse(row: &[&str]) -> Self {
-        let number = |i: usize| row[i].parse::<f64>().unwrap();
+        let [x, y, z, clock] = numbers(&row[1..]);
         Self {
             prn: prn(row),
-            pos_ecef: [number(1), number(2), number(3)],
-            clock: number(4),
+            pos_ecef: [x, y, z],
+            clock,
         }
     }
 }
