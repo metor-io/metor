@@ -9016,6 +9016,9 @@ dependencies = [
 name = "metor-gps-sim"
 version = "0.14.2"
 dependencies = [
+ "approx",
+ "hifitime",
+ "nox",
  "thiserror 2.0.20",
 ]
 
