@@ -5,6 +5,7 @@ use hifitime::{TimeScale, TimeUnits};
 use crate::channel::Channel;
 use crate::iq::Iq16;
 use crate::lnav::{IonoPageInterval, NavMessage};
+use crate::noise::{DEVIATION, Noise};
 use crate::observe::look;
 use crate::{Antenna, Broadcast, Ephemeris, Epoch, Prn, V3, VehicleState};
 
@@ -14,9 +15,6 @@ pub const SAMPLE_RATE: usize = 4_000_000;
 pub const STEP_SAMPLES: usize = SAMPLE_RATE / 1_000;
 
 const MAX_SATELLITES: usize = 16;
-const AMPLITUDE: i16 = 1_800;
-/// At 0 dBi, every satellite at its peak together still fits a sample.
-const _: () = assert!(MAX_SATELLITES as i32 * AMPLITUDE as i32 <= i16::MAX as i32);
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -25,6 +23,10 @@ pub struct EngineConfig {
     /// Satellites below this elevation (rad) are left out.
     pub elevation_mask: f64,
     pub antenna: Antenna,
+    /// A satellite's C/N0 at 0 dBi (dB-Hz).
+    pub cn0: f64,
+    /// The noise's seed, or none for no noise.
+    pub noise: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -33,6 +35,8 @@ impl Default for EngineConfig {
             iono_page: IonoPageInterval::default(),
             elevation_mask: 5f64.to_radians(),
             antenna: Antenna::isotropic(),
+            cn0: 45.0,
+            noise: None,
         }
     }
 }
@@ -50,6 +54,8 @@ pub enum EngineError {
 /// Makes the signal a receiver would hear.
 pub struct Engine {
     antenna: Antenna,
+    cn0: f64,
+    noise: Option<Noise>,
     channels: Vec<Channel>,
     /// The end of the last step, and that in milliseconds of GPS time.
     ///
@@ -89,6 +95,8 @@ impl Engine {
         }
         Ok(Self {
             antenna: config.antenna.clone(),
+            cn0: config.cn0,
+            noise: config.noise.map(Noise::new),
             channels,
             now,
             millis,
@@ -109,28 +117,48 @@ impl Engine {
         }
         self.now += 1.milliseconds();
         self.millis += 1;
-        self.i.fill(0.0);
-        self.q.fill(0.0);
+        self.fill_background();
         let pose = self.antenna.pose(end);
         for channel in &mut self.channels {
             let segment = channel.advance(&self.antenna, &pose, self.now, self.millis);
             if let Some(gain) = segment.gain {
-                channel.add(&segment, amplitude(gain), &mut self.i, &mut self.q);
+                channel.add(
+                    &segment,
+                    amplitude(self.cn0 + gain),
+                    &mut self.i,
+                    &mut self.q,
+                );
             }
         }
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
             *out = Iq16 {
-                i: i as i16,
-                q: q as i16,
+                i: to_sample(i),
+                q: to_sample(q),
             };
         }
         Ok(())
     }
+
+    /// Fills the samples with what is heard when no satellite is.
+    fn fill_background(&mut self) {
+        for samples in [&mut self.i, &mut self.q] {
+            match &mut self.noise {
+                Some(noise) => noise.fill(samples),
+                None => samples.fill(0.0),
+            }
+        }
+    }
 }
 
-/// The amplitude that a gain (dBi) gives.
-fn amplitude(gain: f64) -> f32 {
-    (f64::from(AMPLITUDE) * f64::powf(10.0, gain / 20.0)) as f32
+/// The amplitude that stands out from the noise by `cn0` (dB-Hz).
+fn amplitude(cn0: f64) -> f32 {
+    let ratio = f64::powf(10.0, cn0 / 10.0) * 2.0 / SAMPLE_RATE as f64;
+    DEVIATION * ratio.sqrt() as f32
+}
+
+/// Rounds to the nearest sample, or the largest of its sign.
+fn to_sample(value: f32) -> i16 {
+    (value + 0.5f32.copysign(value)) as i16
 }
 
 /// Milliseconds since GPS time began, if `t` is a whole one.
@@ -171,7 +199,9 @@ mod tests {
     const STILL: [f64; 3] = [0.0; 3];
     const ORBITAL: [f64; 3] = [5_000.0, -4_000.0, 4_000.0];
     /// The sum of a whole step's samples, perfectly despread.
-    const FULL: f64 = STEP_SAMPLES as f64 * AMPLITUDE as f64;
+    fn full() -> f64 {
+        STEP_SAMPLES as f64 * f64::from(amplitude(45.0))
+    }
 
     fn state(pos_ecef: V3) -> VehicleState {
         VehicleState {
@@ -202,10 +232,13 @@ mod tests {
 
     impl Run {
         fn new(velocity: [f64; 3]) -> Self {
+            Self::with(velocity, EngineConfig::default())
+        }
+
+        fn with(velocity: [f64; 3], config: EngineConfig) -> Self {
             let mut broadcast = reference::broadcast();
             broadcast.ephemerides.retain(|eph| eph.prn.get() == 24);
             let reference::Reference { time, site, .. } = reference::load();
-            let config = EngineConfig::default();
             Self {
                 engine: Engine::new(&config, &broadcast, time, &state(site)).unwrap(),
                 message: NavMessage {
@@ -305,9 +338,13 @@ mod tests {
                 let [a, b] = run.despread(&iq, late as f64);
                 a.re.hypot(a.im) + b.re.hypot(b.im)
             };
-            assert!(power(0) > 0.98 * FULL, "{}", power(0) / FULL);
+            assert!(power(0) > 0.98 * full(), "{}", power(0) / full());
             for late in (2..CHIPS - 1).step_by(7) {
-                assert!(power(late) < 0.2 * FULL, "{late}: {}", power(late) / FULL);
+                assert!(
+                    power(late) < 0.2 * full(),
+                    "{late}: {}",
+                    power(late) / full()
+                );
             }
         }
     }
@@ -323,9 +360,9 @@ mod tests {
                 let iq = run.step();
                 let sums = run.despread(&iq, 0.0);
                 for (sum, bit) in sums.into_iter().zip(run.bits()) {
-                    let full = sum.samples as f64 * f64::from(AMPLITUDE);
+                    let full = sum.samples as f64 * f64::from(amplitude(45.0));
                     let expected = full * (1.0 - 2.0 * f64::from(bit));
-                    let slack = 0.02 * full + 10.0 * f64::from(AMPLITUDE);
+                    let slack = 0.02 * full + 10.0 * f64::from(amplitude(45.0));
                     assert!((sum.re - expected).abs() < slack, "{sum:?}");
                     assert!(sum.im.abs() < slack, "{sum:?}");
                     seen[usize::from(bit)] += 1;
@@ -336,10 +373,46 @@ mod tests {
     }
 
     #[test]
+    fn test_cn0_is_the_target() {
+        for cn0 in [35.0, 45.0, 55.0] {
+            let config = EngineConfig {
+                cn0,
+                noise: Some(1),
+                ..Default::default()
+            };
+            let mut run = Run::with(STILL, config);
+            let (mut signal, mut noise, mut samples) = (0.0, 0.0, 0.0);
+            for _ in 0..1000 {
+                let iq = run.step();
+                for (sum, bit) in run.despread(&iq, 0.0).into_iter().zip(run.bits()) {
+                    signal += sum.re * (1.0 - 2.0 * f64::from(bit));
+                    noise += sum.im * sum.im;
+                    samples += sum.samples as f64;
+                }
+            }
+            let ratio = (signal / samples).powi(2) / (2.0 * noise / samples);
+            let found = 10.0 * (ratio * SAMPLE_RATE as f64).log10();
+            assert!((found - cn0).abs() < 0.5, "{found} for {cn0}");
+        }
+    }
+
+    #[test]
+    fn test_gain_adds_to_cn0() {
+        let change = f64::from(amplitude(51.0) / amplitude(45.0));
+        assert!((change - 1.995).abs() < 1e-3, "{change}");
+    }
+
+    #[test]
+    fn test_samples_saturate() {
+        assert_eq!([1.6, -1.6, 0.4].map(to_sample), [2, -2, 0]);
+        assert_eq!([1e6, -1e6].map(to_sample), [i16::MAX, i16::MIN]);
+    }
+
+    #[test]
     fn test_turning_over_silences_the_sky() {
         let reference = reference::load();
-        let [x, y, z] = reference.site.into_buf();
-        let up = V3::from_buf([x, y, z]);
+        let [x, y, _] = reference.site.into_buf();
+        let up = reference.site;
         let hemisphere = GainPattern::new(vec![(0.0, 0.0), (TAU / 4.0, 0.0)]).unwrap();
         let config = EngineConfig {
             antenna: Antenna::new(V3::from_buf([0.0; 3]), up, hemisphere).unwrap(),

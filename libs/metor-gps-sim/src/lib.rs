@@ -11,6 +11,7 @@ pub mod ephemeris;
 pub mod geodesy;
 pub mod iq;
 pub mod lnav;
+mod noise;
 pub mod observe;
 mod prn;
 #[cfg(test)]
