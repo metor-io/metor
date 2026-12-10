@@ -226,9 +226,14 @@ Add the contracts, `gps_sim`, and `gps_arm`, with alarms and status.
 
 ### 5. The receiver driver
 
-Add `metor-ublox`. On connecting it sends a cold start, leaves only GPS and
-QZSS on, and asks for `NAV-PVT` each second. A setting the receiver refuses is
-a fault.
+Add `metor-ublox`. On connecting it leaves only GPS and QZSS on, asks for
+`NAV-PVT` and `NAV-SAT` each second, and sends a cold start, which keeps those
+settings. Only then does it pass fixes on. A setting the receiver refuses is a
+fault.
+
+On Linux an idle port and an unplugged one both read as empty, so the driver
+connects again once the receiver is quiet for 3 s, or three fixes' time if that
+is longer.
 
 - UBX split at any byte is reassembled; bad checksums and lengths are skipped.
 - `NAV-PVT` bytes built from the datasheet decode to the right fix.

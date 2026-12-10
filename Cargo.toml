@@ -11,6 +11,7 @@ members = [
     "libs/metor-gps-sim/contracts",
     "libs/metor-gps-sim/pack",
     "libs/metor-gps-sim/uhd",
+    "libs/metor-ublox",
     "libs/metor-star",
     "libs/wmm",
     "libs/metor-proto",
