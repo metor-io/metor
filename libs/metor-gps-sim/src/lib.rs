@@ -4,6 +4,7 @@ pub mod broadcast;
 pub mod ca_code;
 pub mod consts;
 pub mod ephemeris;
+pub mod lnav;
 mod prn;
 #[cfg(test)]
 mod reference;
