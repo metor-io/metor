@@ -1,0 +1,310 @@
+//! One satellite's signal.
+
+use crate::ca_code::{CHIPS, ca_code};
+use crate::consts::L1_HZ;
+use crate::lnav::{NavMessage, SUBFRAMES_PER_WEEK, Subframe};
+use crate::observe::{Delays, observe};
+use crate::{Epoch, Prn, V3};
+
+/// Milliseconds in a data bit, and in a subframe.
+const BIT_MS: i64 = 20;
+const SUBFRAME_MS: i64 = 6_000;
+/// Samples worked on together, so that the compiler can vectorize.
+const LANES: usize = 16;
+/// Fraction bits of a chip count.
+const CHIP_BITS: u32 = 32;
+/// A code period, as a chip count.
+const PERIOD: u64 = (CHIPS as u64) << CHIP_BITS;
+
+/// Where a satellite's signal is, as received at one time.
+#[derive(Clone, Copy, Debug)]
+pub struct Phase {
+    /// Milliseconds of the satellite's GPS time, which are code periods.
+    pub millis: i64,
+    /// The part of the next period passed, from 0 to 1.
+    pub fraction: f64,
+    /// Carrier cycles.
+    pub carrier: f64,
+}
+
+impl Phase {
+    /// The signal that arrives at `millis` of GPS time.
+    ///
+    /// The delay is split before it meets the milliseconds, which are too
+    /// large to keep its fraction in one `f64`.
+    fn new(delays: &Delays, millis: i64) -> Self {
+        let early = -delays.code() * 1e3;
+        Self {
+            millis: millis + early.floor() as i64,
+            fraction: early - early.floor(),
+            carrier: -delays.carrier() * L1_HZ,
+        }
+    }
+
+    /// Code periods from `self` to `end`.
+    fn periods_to(&self, end: &Self) -> f64 {
+        (end.millis - self.millis) as f64 + (end.fraction - self.fraction)
+    }
+}
+
+/// A satellite and what it sends.
+pub struct Channel {
+    message: NavMessage,
+    /// The code as signs, padded so that an index needs no bounds check.
+    code: [f32; CHIPS + 1],
+    amplitude: f32,
+    /// The subframe being sent, and which one since GPS time began.
+    subframe: (i64, Subframe),
+    /// The signal at the end of the last epoch.
+    phase: Phase,
+}
+
+impl Channel {
+    /// A satellite's signal, received at `t`, which is `millis` of GPS time.
+    pub fn new(message: NavMessage, amplitude: f32, receiver: &V3, t: Epoch, millis: i64) -> Self {
+        let chips = ca_code(message.ephemeris.prn);
+        let sign = |i| chips.get(i).map_or(0.0, |&chip| sign(chip));
+        let phase = received(&message, receiver, t, millis);
+        let count = phase.millis.div_euclid(SUBFRAME_MS);
+        Self {
+            code: std::array::from_fn(sign),
+            amplitude,
+            subframe: (count, subframe(&message, count)),
+            phase,
+            message,
+        }
+    }
+
+    pub fn prn(&self) -> Prn {
+        self.message.ephemeris.prn
+    }
+
+    /// Adds the signal up to `t`, when the receiver is at `receiver`.
+    pub fn add(&mut self, receiver: &V3, t: Epoch, millis: i64, i: &mut [f32], q: &mut [f32]) {
+        let start = self.phase;
+        let end = received(&self.message, receiver, t, millis);
+        let samples = i.len() as f64;
+        let mut tone = Tone {
+            code: to_chips(start.fraction),
+            code_step: to_chips(start.periods_to(&end) / samples),
+            carrier: to_turns(start.carrier),
+            carrier_step: to_turns((end.carrier - start.carrier) / samples),
+        };
+        let mut period = start.millis;
+        let mut at = 0;
+        while at < i.len() {
+            let run = tone.samples_to_wrap().min(i.len() - at);
+            let amplitude = self.amplitude * sign(self.bit(period));
+            let (i, q) = (&mut i[at..at + run], &mut q[at..at + run]);
+            tone.add(&self.code, amplitude, i, q);
+            at += run;
+            period += i64::from(tone.advance(run));
+        }
+        self.phase = end;
+    }
+
+    /// The data bit sent during a code period.
+    fn bit(&mut self, period: i64) -> u8 {
+        let count = period.div_euclid(SUBFRAME_MS);
+        if self.subframe.0 != count {
+            self.subframe = (count, subframe(&self.message, count));
+        }
+        let index = period.rem_euclid(SUBFRAME_MS) / BIT_MS;
+        self.subframe.1.bit(index as usize)
+    }
+}
+
+/// A satellite's signal as received at `t`.
+fn received(message: &NavMessage, receiver: &V3, t: Epoch, millis: i64) -> Phase {
+    let (delays, _) = observe(&message.ephemeris, &message.klobuchar, receiver, t);
+    Phase::new(&delays, millis)
+}
+
+/// The subframe that is `count` after GPS time began.
+fn subframe(message: &NavMessage, count: i64) -> Subframe {
+    let per_week = i64::from(SUBFRAMES_PER_WEEK);
+    let week = count.div_euclid(per_week) as u32;
+    message.subframe(week, count.rem_euclid(per_week) as u32)
+}
+
+/// The sign that sends a bit or a chip.
+fn sign(bit: u8) -> f32 {
+    1.0 - 2.0 * f32::from(bit)
+}
+
+/// Code periods as a chip count.
+fn to_chips(periods: f64) -> u64 {
+    (periods * PERIOD as f64).round() as u64
+}
+
+/// Cycles as a fraction of a turn, in units of 2⁻³² turns.
+fn to_turns(cycles: f64) -> u32 {
+    (cycles.rem_euclid(1.0) * f64::powi(2.0, 32)).round() as u64 as u32
+}
+
+/// A code and carrier, and how far each advances in a sample.
+struct Tone {
+    code: u64,
+    code_step: u64,
+    carrier: u32,
+    carrier_step: u32,
+}
+
+impl Tone {
+    fn samples_to_wrap(&self) -> usize {
+        PERIOD.saturating_sub(self.code).div_ceil(self.code_step) as usize
+    }
+
+    /// Moves on by `samples`, and returns whether the code wrapped.
+    fn advance(&mut self, samples: usize) -> bool {
+        self.code += self.code_step * samples as u64;
+        self.carrier = self
+            .carrier
+            .wrapping_add(self.carrier_step.wrapping_mul(samples as u32));
+        let wrapped = self.code >= PERIOD;
+        if wrapped {
+            self.code -= PERIOD;
+        }
+        wrapped
+    }
+
+    /// Adds samples that do not reach the code's end.
+    fn add(&self, code: &[f32; CHIPS + 1], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
+        let mut block = Block::new(self);
+        let (i, i_rest) = i.as_chunks_mut();
+        let (q, q_rest) = q.as_chunks_mut();
+        for (i, q) in i.iter_mut().zip(q) {
+            block.add(code, amplitude, i, q);
+        }
+        let (mut i_last, mut q_last) = ([0.0; LANES], [0.0; LANES]);
+        block.add(code, amplitude, &mut i_last, &mut q_last);
+        for (out, last) in i_rest.iter_mut().zip(i_last) {
+            *out += last;
+        }
+        for (out, last) in q_rest.iter_mut().zip(q_last) {
+            *out += last;
+        }
+    }
+}
+
+/// A tone at each of the next samples.
+struct Block {
+    code: [u64; LANES],
+    code_step: u64,
+    carrier: [u32; LANES],
+    carrier_step: u32,
+}
+
+impl Block {
+    fn new(tone: &Tone) -> Self {
+        Self {
+            code: std::array::from_fn(|lane| tone.code + tone.code_step * lane as u64),
+            code_step: tone.code_step * LANES as u64,
+            carrier: std::array::from_fn(|lane| {
+                let turned = tone.carrier_step.wrapping_mul(lane as u32);
+                tone.carrier.wrapping_add(turned)
+            }),
+            carrier_step: tone.carrier_step.wrapping_mul(LANES as u32),
+        }
+    }
+
+    /// Adds these samples, and moves on to the next.
+    #[inline(always)]
+    fn add(
+        &mut self,
+        code: &[f32; CHIPS + 1],
+        amplitude: f32,
+        i: &mut [f32; LANES],
+        q: &mut [f32; LANES],
+    ) {
+        let mut chips = [0.0; LANES];
+        for (chip, phase) in chips.iter_mut().zip(&mut self.code) {
+            *chip = code[(*phase >> CHIP_BITS) as usize & CHIPS];
+            *phase = phase.wrapping_add(self.code_step);
+        }
+        for lane in 0..LANES {
+            let (sin, cos) = sin_cos(self.carrier[lane]);
+            let chip = amplitude * chips[lane];
+            i[lane] += chip * cos;
+            q[lane] += chip * sin;
+            self.carrier[lane] = self.carrier[lane].wrapping_add(self.carrier_step);
+        }
+    }
+}
+
+/// The sine and cosine of an angle in units of 2⁻³² turns, to about 1e-4.
+///
+/// It has no branches, so that it vectorizes.
+#[inline(always)]
+fn sin_cos(turns: u32) -> (f32, f32) {
+    const TO_RADIANS: f32 = std::f32::consts::PI / 2_147_483_648.0;
+    let quadrant = turns.wrapping_add(1 << 29) >> 30;
+    let x = turns.wrapping_sub(quadrant << 30) as i32 as f32 * TO_RADIANS;
+    let x2 = x * x;
+    let sin = (x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0)))).to_bits();
+    let cos = (1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0)))).to_bits();
+    // Odd quadrants swap the two, and the sign bits follow the quadrant.
+    let swap = (sin ^ cos) & (quadrant & 1).wrapping_neg();
+    let sin_sign = (quadrant & 2) << 30;
+    let cos_sign = ((quadrant + 1) & 2) << 30;
+    (
+        f32::from_bits(sin ^ swap ^ sin_sign),
+        f32::from_bits(cos ^ swap ^ cos_sign),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_abs_diff_eq;
+
+    use super::*;
+
+    #[test]
+    fn test_sin_cos() {
+        for turns in (0..=u32::MAX).step_by(1_000_003) {
+            let (sin, cos) = sin_cos(turns);
+            let angle = f64::from(turns) / f64::powi(2.0, 32) * std::f64::consts::TAU;
+            assert_abs_diff_eq!(f64::from(sin), angle.sin(), epsilon = 1e-4);
+            assert_abs_diff_eq!(f64::from(cos), angle.cos(), epsilon = 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_phase_splits_a_delay() {
+        let delays = Delays {
+            travel: 0.070_25,
+            clock: 0.0,
+            troposphere: 0.0,
+            ionosphere: 0.0,
+        };
+        let phase = Phase::new(&delays, 1_000_000_000_000);
+        assert_eq!(phase.millis, 999_999_999_929);
+        assert_abs_diff_eq!(phase.fraction, 0.75, epsilon = 1e-12);
+        assert_abs_diff_eq!(phase.carrier, -0.070_25 * L1_HZ, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_turns_wrap() {
+        assert_eq!(to_turns(0.25), 1 << 30);
+        assert_eq!(to_turns(-0.25), 3 << 30);
+        assert_eq!(to_turns(12.5), 1 << 31);
+        assert_eq!(to_turns(-1e-18), 0);
+    }
+
+    #[test]
+    fn test_a_tone_wraps_once_a_period() {
+        let mut tone = Tone {
+            code: PERIOD - 10,
+            code_step: 4,
+            carrier: 0,
+            carrier_step: 0,
+        };
+        assert_eq!(tone.samples_to_wrap(), 3);
+        assert!(!tone.advance(2));
+        assert!(tone.advance(1));
+        assert_eq!(tone.code, 2);
+        tone.code = PERIOD;
+        assert_eq!(tone.samples_to_wrap(), 0);
+        assert!(tone.advance(0));
+    }
+}

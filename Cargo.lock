@@ -9020,6 +9020,7 @@ dependencies = [
  "hifitime",
  "nox",
  "thiserror 2.0.20",
+ "zerocopy",
 ]
 
 [[package]]
