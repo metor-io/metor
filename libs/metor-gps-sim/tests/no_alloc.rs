@@ -42,11 +42,11 @@ fn test_step_does_not_allocate() {
         ..Default::default()
     };
     let broadcast = Broadcast::from_rinex(include_str!("data/brdc0010.22n")).unwrap();
-    let start = Epoch::from_gpst_seconds(2190.0 * 604_800.0 + 520_205.9);
+    let start = Epoch::from_gpst_seconds(2190.0 * 604_800.0 + 521_999.9);
     let mut engine = Engine::new(&config, &broadcast, start, &state).unwrap();
     let mut iq = vec![Iq16::default(); STEP_SAMPLES];
 
-    // Long enough to start a new subframe.
+    // Long enough to start a new frame, with new ephemerides.
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for _ in 0..300 {
         engine.step(&state, &mut iq).unwrap();

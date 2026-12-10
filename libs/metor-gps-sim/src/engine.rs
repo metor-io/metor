@@ -7,7 +7,7 @@ use crate::geodesy::Geodetic;
 use crate::iq::Iq16;
 use crate::lnav::{IonoPageInterval, NavMessage};
 use crate::noise::{DEVIATION, Noise};
-use crate::{Antenna, Broadcast, Ephemeris, Epoch, Prn, V3, VehicleState};
+use crate::{Antenna, Broadcast, Epoch, Prn, V3, VehicleState};
 
 /// Samples a second.
 pub const SAMPLE_RATE: usize = 4_000_000;
@@ -49,13 +49,19 @@ pub enum EngineError {
     BufferLength(usize),
 }
 
+/// Milliseconds in a frame of the message.
+const FRAME_MS: i64 = 30_000;
+
 /// Makes the signal a receiver would hear.
 pub struct Engine {
     antenna: Antenna,
     elevation_mask: f64,
     cn0: f64,
     noise: Option<Noise>,
-    channels: Vec<Channel>,
+    iono_page: IonoPageInterval,
+    broadcast: Broadcast,
+    /// In order of PRN, with none for a satellite that has no ephemeris.
+    channels: Vec<Option<Channel>>,
     /// The end of the last step, and that in milliseconds of GPS time.
     ///
     /// An `Epoch` holds whole nanoseconds, and one is more than a cycle of the
@@ -81,12 +87,15 @@ impl Engine {
             elevation_mask: config.elevation_mask,
             cn0: config.cn0,
             noise: config.noise.map(Noise::new),
-            channels: channels(config, broadcast, now, millis),
+            iono_page: config.iono_page,
+            broadcast: broadcast.clone(),
+            channels: vec![],
             now,
             millis,
             i: vec![0.0; STEP_SAMPLES],
             q: vec![0.0; STEP_SAMPLES],
         };
+        engine.channels = Prn::all().map(|prn| engine.channel(prn)).collect();
         if !engine.any_in_view(state) {
             return Err(EngineError::NoSatellites);
         }
@@ -96,7 +105,7 @@ impl Engine {
 
     /// The satellites heard at the end of the last step.
     pub fn sky(&self) -> impl Iterator<Item = SatelliteView> {
-        self.channels.iter().filter_map(Channel::view)
+        self.channels.iter().flatten().filter_map(Channel::view)
     }
 
     /// Fills the next millisecond, which ends with the vehicle at `end`.
@@ -106,6 +115,9 @@ impl Engine {
         }
         self.now += 1.milliseconds();
         self.millis += 1;
+        if self.millis % FRAME_MS == 0 {
+            self.update_ephemerides();
+        }
         self.fill_background();
         self.add_satellites(end);
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
@@ -121,8 +133,8 @@ impl Engine {
     fn add_satellites(&mut self, end: &VehicleState) {
         let pose = self.antenna.pose(end);
         let lowest = self.lowest_elevation(&pose.pos);
-        for channel in &mut self.channels {
-            let seen = channel.observe(&pose.pos, self.now);
+        for channel in self.channels.iter_mut().flatten() {
+            let seen = channel.observe(&pose.pos, self.now, self.millis);
             let in_view = seen.look.elevation >= lowest;
             let gain = self.antenna.gain(&pose, &seen.line).filter(|_| in_view);
             let cn0 = gain.map(|gain| self.cn0 + gain);
@@ -135,10 +147,35 @@ impl Engine {
     fn any_in_view(&self, state: &VehicleState) -> bool {
         let pos = self.antenna.pose(state).pos;
         let lowest = self.lowest_elevation(&pos);
-        let elevation = |channel: &Channel| channel.observe(&pos, self.now).look.elevation;
-        self.channels
-            .iter()
-            .any(|channel| elevation(channel) >= lowest)
+        let elevation = |channel: &Channel| {
+            let seen = channel.observe(&pos, self.now, self.millis);
+            seen.look.elevation
+        };
+        let mut channels = self.channels.iter().flatten();
+        channels.any(|channel| elevation(channel) >= lowest)
+    }
+
+    /// A channel for a satellite, if it has an ephemeris.
+    fn channel(&self, prn: Prn) -> Option<Channel> {
+        let ephemeris = self.broadcast.nearest(prn, self.now)?;
+        let message = NavMessage {
+            ephemeris: ephemeris.clone(),
+            klobuchar: self.broadcast.klobuchar,
+            utc: self.broadcast.utc,
+            iono_page: self.iono_page,
+        };
+        Some(Channel::new(message, self.millis))
+    }
+
+    /// Gives each satellite the ephemeris for the frame that starts now.
+    fn update_ephemerides(&mut self) {
+        for prn in Prn::all() {
+            let ephemeris = self.broadcast.nearest(prn, self.now);
+            match (ephemeris, &mut self.channels[prn.index()]) {
+                (Some(ephemeris), Some(channel)) => channel.update(ephemeris, self.millis),
+                _ => self.channels[prn.index()] = self.channel(prn),
+            }
+        }
     }
 
     /// The elevation (rad) that a satellite must reach to be in view.
@@ -173,20 +210,6 @@ fn whole_millis(t: Epoch) -> Option<i64> {
     let nanos = t.to_gpst_duration().total_nanoseconds();
     let whole = nanos % 1_000_000 == 0;
     whole.then(|| i64::try_from(nanos / 1_000_000).ok())?
-}
-
-/// A channel for each satellite with an ephemeris at `t`.
-fn channels(config: &EngineConfig, broadcast: &Broadcast, t: Epoch, millis: i64) -> Vec<Channel> {
-    let message = |eph: &Ephemeris| NavMessage {
-        ephemeris: eph.clone(),
-        klobuchar: broadcast.klobuchar,
-        utc: broadcast.utc,
-        iono_page: config.iono_page,
-    };
-    Prn::all()
-        .filter_map(|prn| broadcast.nearest(prn, t))
-        .map(|eph| Channel::new(message(eph), millis))
-        .collect()
 }
 
 #[cfg(test)]
@@ -468,6 +491,25 @@ mod tests {
             assert!(!(blocked && is_heard), "{prn:?} is through the Earth");
             assert!(seen.look.elevation < 0.0 || is_heard, "{prn:?} is missing");
         }
+    }
+
+    #[test]
+    fn test_a_satellite_without_an_ephemeris_falls_silent() {
+        let mut broadcast = reference::broadcast();
+        // PRN 24's last is two hours old a millisecond after the start.
+        let toe = broadcast.ephemerides[0].toe;
+        broadcast
+            .ephemerides
+            .retain(|eph| eph.prn.get() != 24 || eph.toe == toe);
+        let site = state(reference::load().site);
+        let start = toe + 2.hours();
+        let mut engine = Engine::new(&EngineConfig::default(), &broadcast, start, &site).unwrap();
+        assert!(engine.channels[23].is_some());
+        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        engine.millis += FRAME_MS - 1;
+        engine.now += (FRAME_MS - 1).milliseconds();
+        engine.step(&site, &mut iq).unwrap();
+        assert!(engine.channels[23].is_none());
     }
 
     #[test]

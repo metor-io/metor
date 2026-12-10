@@ -324,7 +324,9 @@ mod tests {
             let prn: u8 = record[0][..2].trim().parse().unwrap();
             lines.push("R01 2022 01 01 00 15 00 0.1D-04 0.0D+00".into());
             lines.extend(["     0.1D+05"; 3].map(String::from));
-            lines.push(format!("G{prn:02} 2022 01 01 00 00 00{}", &record[0][22..]));
+            let hour: u8 = record[0][12..14].trim().parse().unwrap();
+            let clock = &record[0][22..];
+            lines.push(format!("G{prn:02} 2022 01 01 {hour:02} 00 00{clock}"));
             lines.extend(record[1..].iter().map(|line| format!(" {line}")));
         }
         lines.join("\n")
@@ -341,7 +343,7 @@ mod tests {
     #[test]
     fn test_reads_version_2() {
         let broadcast = reference::broadcast();
-        assert_eq!(broadcast.ephemerides.len(), 32);
+        assert_eq!(broadcast.ephemerides.len(), 90);
         assert_eq!(broadcast.klobuchar.alpha[1], -0.7451e-8);
         assert_eq!(broadcast.klobuchar.beta[3], 0.1114e7);
         assert_eq!(broadcast.utc.a0, 0.279396772385e-8);

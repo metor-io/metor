@@ -1,6 +1,6 @@
 # Test data
 
-- `brdc0010.22n`: the 00:00 records of the IGS broadcast ephemeris for
+- `brdc0010.22n`: the 00:00, 02:00, and 04:00 records of the IGS broadcast ephemeris for
   2022-01-01, from NASA's CDDIS archive by way of gps-sdr-sim.
 - `reference.txt`: gps-sdr-sim's own values for a receiver in Tokyo at 00:30
   GPS time that day. `time` is the GPS week and second; `site` the receiver's
