@@ -19,6 +19,7 @@ mod prn;
 mod reference;
 pub mod rinex;
 mod synthetic;
+pub mod timebase;
 pub mod vehicle;
 
 pub use antenna::{Antenna, GainPattern};
@@ -30,7 +31,7 @@ pub use faults::{Faults, SatelliteFault};
 pub use hifitime::Epoch;
 pub use iq::Iq16;
 pub use prn::{InvalidPrn, Prn};
-pub use vehicle::VehicleState;
+pub use vehicle::{Motion, VehicleState};
 
 /// A 3-vector of `f64`.
 pub type V3 = nox::Vector<f64, 3, nox::ArrayRepr>;

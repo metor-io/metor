@@ -171,7 +171,8 @@ and DC block are fitted.
 
 ### 1. Timebase and prediction
 
-Add `timebase.rs`: the two clocks, and the vehicle carried forward.
+Add `timebase.rs` for the two clocks, and carry the vehicle forward in
+`vehicle.rs`.
 
 - Clocks 2 ppm apart stay tied to 100 µs through a simulated hour, with
   round trips that vary.
