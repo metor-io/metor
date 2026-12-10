@@ -9,7 +9,7 @@ use std::process::Command;
 use metor_gps_sim::engine::STEP_SAMPLES;
 use metor_gps_sim::geodesy::Geodetic;
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, ReceiverState};
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Quat, VehicleState};
 
 const RINEX: &str = include_str!("data/brdc0010.22n");
 const CONFIG: &str = include_str!("data/gnss-sdr.conf");
@@ -98,8 +98,9 @@ impl Drop for Scratch {
 }
 
 fn write_signal(path: &Path, site: Geodetic) {
-    let state = ReceiverState {
+    let state = VehicleState {
         pos_ecef: site.to_ecef(),
+        body_to_ecef: Quat::identity(),
     };
     let start = Epoch::from_gpst_seconds(f64::from(WEEK) * 604_800.0 + SECOND as f64);
     let broadcast = Broadcast::from_rinex(RINEX).unwrap();

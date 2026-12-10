@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use metor_gps_sim::engine::STEP_SAMPLES;
 use metor_gps_sim::geodesy::Geodetic;
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, ReceiverState};
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Quat, VehicleState};
 
 const USAGE: &str = "static_site <rinex> <start> <latitude> <longitude> <altitude> <seconds> <out>";
 
@@ -28,8 +28,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let seconds: u32 = seconds.parse()?;
     let broadcast = Broadcast::from_rinex(&fs::read_to_string(rinex)?)?;
-    let state = ReceiverState {
+    let state = VehicleState {
         pos_ecef: site.to_ecef(),
+        body_to_ecef: Quat::identity(),
     };
     let config = EngineConfig::default();
     let mut engine = Engine::new(&config, &broadcast, Epoch::from_str(start)?, &state)?;

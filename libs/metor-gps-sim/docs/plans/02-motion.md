@@ -1,6 +1,6 @@
 # 2. Motion, antenna, errors, and synthetic orbits: implementation plan
 
-Status: draft for review. Implements milestone 2 of
+Status: in progress. Implements milestone 2 of
 [the design](../../DESIGN.md), on the engine from
 [milestone 1](01-engine.md).
 

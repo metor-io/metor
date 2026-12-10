@@ -6,7 +6,7 @@ use crate::channel::Channel;
 use crate::iq::Iq16;
 use crate::lnav::{IonoPageInterval, NavMessage};
 use crate::observe::look;
-use crate::{Broadcast, Ephemeris, Epoch, Prn, V3};
+use crate::{Antenna, Broadcast, Ephemeris, Epoch, Prn, V3, VehicleState};
 
 /// Samples a second.
 pub const SAMPLE_RATE: usize = 4_000_000;
@@ -15,22 +15,16 @@ pub const STEP_SAMPLES: usize = SAMPLE_RATE / 1_000;
 
 const MAX_SATELLITES: usize = 16;
 const AMPLITUDE: i16 = 1_800;
-/// Every satellite at its peak together still fits a sample.
+/// At 0 dBi, every satellite at its peak together still fits a sample.
 const _: () = assert!(MAX_SATELLITES as i32 * AMPLITUDE as i32 <= i16::MAX as i32);
 
-/// The receiver at one time.
-#[derive(Clone, Copy, Debug)]
-pub struct ReceiverState {
-    /// Earth-fixed position (m).
-    pub pos_ecef: V3,
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct EngineConfig {
     /// How often the ionosphere's terms are sent.
     pub iono_page: IonoPageInterval,
     /// Satellites below this elevation (rad) are left out.
     pub elevation_mask: f64,
+    pub antenna: Antenna,
 }
 
 impl Default for EngineConfig {
@@ -38,6 +32,7 @@ impl Default for EngineConfig {
         Self {
             iono_page: IonoPageInterval::default(),
             elevation_mask: 5f64.to_radians(),
+            antenna: Antenna::isotropic(),
         }
     }
 }
@@ -54,6 +49,7 @@ pub enum EngineError {
 
 /// Makes the signal a receiver would hear.
 pub struct Engine {
+    antenna: Antenna,
     channels: Vec<Channel>,
     /// The end of the last step, and that in milliseconds of GPS time.
     ///
@@ -71,11 +67,12 @@ impl Engine {
         config: &EngineConfig,
         broadcast: &Broadcast,
         start: Epoch,
-        state: &ReceiverState,
+        state: &VehicleState,
     ) -> Result<Self, EngineError> {
         let now = start.to_time_scale(TimeScale::GPST);
         let millis = whole_millis(now).ok_or(EngineError::OffMillisecond(start))?;
-        let channels: Vec<Channel> = in_view(config, broadcast, now, &state.pos_ecef)
+        let pose = config.antenna.pose(state);
+        let channels: Vec<Channel> = in_view(config, broadcast, now, &pose.pos)
             .into_iter()
             .map(|eph| {
                 let message = NavMessage {
@@ -84,13 +81,14 @@ impl Engine {
                     utc: broadcast.utc,
                     iono_page: config.iono_page,
                 };
-                Channel::new(message, f32::from(AMPLITUDE), &state.pos_ecef, now, millis)
+                Channel::new(message, &pose, now, millis)
             })
             .collect();
         if channels.is_empty() {
             return Err(EngineError::NoSatellites);
         }
         Ok(Self {
+            antenna: config.antenna.clone(),
             channels,
             now,
             millis,
@@ -104,8 +102,8 @@ impl Engine {
         self.channels.iter().map(Channel::prn)
     }
 
-    /// Fills the next millisecond, which ends with the receiver at `end`.
-    pub fn step(&mut self, end: &ReceiverState, iq: &mut [Iq16]) -> Result<(), EngineError> {
+    /// Fills the next millisecond, which ends with the vehicle at `end`.
+    pub fn step(&mut self, end: &VehicleState, iq: &mut [Iq16]) -> Result<(), EngineError> {
         if iq.len() != STEP_SAMPLES {
             return Err(EngineError::BufferLength(iq.len()));
         }
@@ -113,9 +111,12 @@ impl Engine {
         self.millis += 1;
         self.i.fill(0.0);
         self.q.fill(0.0);
+        let pose = self.antenna.pose(end);
         for channel in &mut self.channels {
-            let (i, q) = (&mut self.i, &mut self.q);
-            channel.add(&end.pos_ecef, self.now, self.millis, i, q);
+            let segment = channel.advance(&self.antenna, &pose, self.now, self.millis);
+            if let Some(gain) = segment.gain {
+                channel.add(&segment, amplitude(gain), &mut self.i, &mut self.q);
+            }
         }
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
             *out = Iq16 {
@@ -125,6 +126,11 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The amplitude that a gain (dBi) gives.
+fn amplitude(gain: f64) -> f32 {
+    (f64::from(AMPLITUDE) * f64::powf(10.0, gain / 20.0)) as f32
 }
 
 /// Milliseconds since GPS time began, if `t` is a whole one.
@@ -156,18 +162,22 @@ mod tests {
     use std::f64::consts::TAU;
 
     use super::*;
+    use crate::antenna::GainPattern;
     use crate::ca_code::{CHIPS, ca_code};
     use crate::consts::L1_HZ;
     use crate::observe::observe;
-    use crate::reference;
+    use crate::{Quat, reference};
 
     const STILL: [f64; 3] = [0.0; 3];
     const ORBITAL: [f64; 3] = [5_000.0, -4_000.0, 4_000.0];
     /// The sum of a whole step's samples, perfectly despread.
     const FULL: f64 = STEP_SAMPLES as f64 * AMPLITUDE as f64;
 
-    fn state(pos_ecef: V3) -> ReceiverState {
-        ReceiverState { pos_ecef }
+    fn state(pos_ecef: V3) -> VehicleState {
+        VehicleState {
+            pos_ecef,
+            body_to_ecef: Quat::identity(),
+        }
     }
 
     fn engine(start: Epoch) -> Result<Engine, EngineError> {
@@ -231,7 +241,7 @@ mod tests {
                 klobuchar,
                 ..
             } = &self.message;
-            let (delays, _) = observe(ephemeris, klobuchar, &self.position(step), t);
+            let delays = observe(ephemeris, klobuchar, &self.position(step), t).delays;
             [delays.code(), delays.carrier()]
         }
 
@@ -323,6 +333,31 @@ mod tests {
             }
             assert!(seen[0] > 100 && seen[1] > 100, "{seen:?}");
         }
+    }
+
+    #[test]
+    fn test_turning_over_silences_the_sky() {
+        let reference = reference::load();
+        let [x, y, z] = reference.site.into_buf();
+        let up = V3::from_buf([x, y, z]);
+        let hemisphere = GainPattern::new(vec![(0.0, 0.0), (TAU / 4.0, 0.0)]).unwrap();
+        let config = EngineConfig {
+            antenna: Antenna::new(V3::from_buf([0.0; 3]), up, hemisphere).unwrap(),
+            ..Default::default()
+        };
+        let upright = state(reference.site);
+        let start = reference.time;
+        let mut engine = Engine::new(&config, &reference::broadcast(), start, &upright).unwrap();
+        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+
+        engine.step(&upright, &mut iq).unwrap();
+        assert!(iq.iter().any(|sample| *sample != Iq16::default()));
+        let over = VehicleState {
+            body_to_ecef: Quat::from_axis_angle(V3::from_buf([-y, x, 0.0]), TAU / 2.0),
+            ..upright
+        };
+        engine.step(&over, &mut iq).unwrap();
+        assert!(iq.iter().all(|sample| *sample == Iq16::default()));
     }
 
     #[test]
