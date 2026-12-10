@@ -50,7 +50,7 @@ This computer runs NixOS. When this was written:
 | Needs | State |
 |---|---|
 | The B200 plugged into USB 3 | Attached |
-| UHD's udev rule, so that it opens without root | Not installed |
+| UHD's udev rule, so that it opens without root | Installed |
 | The `dialout` group, for `/dev/ttyACM0` | Not a member |
 | Real-time priority, against underruns | Not allowed; try without first |
 
@@ -71,9 +71,9 @@ the last ten ties the two together.
 Each millisecond, the vehicle's newest state is carried forward to the air
 time of its end: position by velocity, and attitude by body rate.
 
-GPS time slips from the host's by the B200's clock error, about 7 ms an hour.
-An Earth-fixed vehicle does not notice. In orbit it would be about 55 m an
-hour, so the design's steering comes back with a space-capable receiver.
+GPS time slips from the host's by the B200's clock error, about 10 ms an
+hour. An Earth-fixed vehicle does not notice. In orbit it would be about 75 m
+an hour, so the design's steering comes back with a space-capable receiver.
 
 ### Arming
 
@@ -203,6 +203,14 @@ Add `metor-gps-sim-uhd`. Unsafe code stays in one file.
 - On the B200, by `just gps-b200`: a minute of zeros at zero gain with no underrun, and the clock
   read without disturbing the stream. This is not an RF step, but a muted B200
   leaks, so its port is capped or cabled through the attenuators.
+
+Measured, over two runs of a minute each on USB 3 without real-time priority:
+
+| | |
+|---|---|
+| Underruns | none, and a deliberate pause of 100 ms is reported as one |
+| Reading the clock | 85 to 323 µs, so the two clocks are tied to within about 0.1 ms |
+| The B200's clock | 2.6 to 2.8 ppm fast |
 
 ### 4. The pack
 
