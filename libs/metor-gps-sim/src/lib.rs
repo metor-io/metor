@@ -1,10 +1,13 @@
 //! A GPS L1 C/A signal simulator. `DESIGN.md` describes the whole system.
 
+pub mod atmosphere;
 pub mod broadcast;
 pub mod ca_code;
 pub mod consts;
 pub mod ephemeris;
+pub mod geodesy;
 pub mod lnav;
+pub mod observe;
 mod prn;
 #[cfg(test)]
 mod reference;
