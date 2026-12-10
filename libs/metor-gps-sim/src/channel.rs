@@ -1,10 +1,11 @@
 //! One satellite's signal.
 
+use crate::antenna::{Antenna, Pose};
 use crate::ca_code::{CHIPS, ca_code};
 use crate::consts::L1_HZ;
 use crate::lnav::{NavMessage, SUBFRAMES_PER_WEEK, Subframe};
-use crate::observe::{Delays, observe};
-use crate::{Epoch, Prn, V3};
+use crate::observe::{Delays, Observation, observe};
+use crate::{Epoch, Prn};
 
 /// Milliseconds in a data bit, and in a subframe.
 const BIT_MS: i64 = 20;
@@ -47,12 +48,19 @@ impl Phase {
     }
 }
 
+/// A satellite's signal from one time to another.
+pub struct Segment {
+    start: Phase,
+    end: Phase,
+    /// The antenna's gain (dBi), or none if it is blocked.
+    pub gain: Option<f64>,
+}
+
 /// A satellite and what it sends.
 pub struct Channel {
     message: NavMessage,
     /// The code as signs, padded so that an index needs no bounds check.
     code: [f32; CHIPS + 1],
-    amplitude: f32,
     /// The subframe being sent, and which one since GPS time began.
     subframe: (i64, Subframe),
     /// The signal at the end of the last epoch.
@@ -61,14 +69,13 @@ pub struct Channel {
 
 impl Channel {
     /// A satellite's signal, received at `t`, which is `millis` of GPS time.
-    pub fn new(message: NavMessage, amplitude: f32, receiver: &V3, t: Epoch, millis: i64) -> Self {
+    pub fn new(message: NavMessage, antenna: &Pose, t: Epoch, millis: i64) -> Self {
         let chips = ca_code(message.ephemeris.prn);
         let sign = |i| chips.get(i).map_or(0.0, |&chip| sign(chip));
-        let phase = received(&message, receiver, t, millis);
+        let phase = Phase::new(&received(&message, antenna, t).delays, millis);
         let count = phase.millis.div_euclid(SUBFRAME_MS);
         Self {
             code: std::array::from_fn(sign),
-            amplitude,
             subframe: (count, subframe(&message, count)),
             phase,
             message,
@@ -79,14 +86,25 @@ impl Channel {
         self.message.ephemeris.prn
     }
 
-    /// Adds the signal up to `t`, when the receiver is at `receiver`.
-    pub fn add(&mut self, receiver: &V3, t: Epoch, millis: i64, i: &mut [f32], q: &mut [f32]) {
-        let start = self.phase;
-        let end = received(&self.message, receiver, t, millis);
+    /// Moves on to `t`, and returns the signal until then.
+    pub fn advance(&mut self, antenna: &Antenna, pose: &Pose, t: Epoch, millis: i64) -> Segment {
+        let seen = received(&self.message, pose, t);
+        let end = Phase::new(&seen.delays, millis);
+        let start = std::mem::replace(&mut self.phase, end);
+        Segment {
+            start,
+            end,
+            gain: antenna.gain(pose, &seen.line),
+        }
+    }
+
+    /// Adds a segment's signal, at the given amplitude.
+    pub fn add(&mut self, segment: &Segment, amplitude: f32, i: &mut [f32], q: &mut [f32]) {
+        let Segment { start, end, .. } = segment;
         let samples = i.len() as f64;
         let mut tone = Tone {
             code: to_chips(start.fraction),
-            code_step: to_chips(start.periods_to(&end) / samples),
+            code_step: to_chips(start.periods_to(end) / samples),
             carrier: to_turns(start.carrier),
             carrier_step: to_turns((end.carrier - start.carrier) / samples),
         };
@@ -94,13 +112,12 @@ impl Channel {
         let mut at = 0;
         while at < i.len() {
             let run = tone.samples_to_wrap().min(i.len() - at);
-            let amplitude = self.amplitude * sign(self.bit(period));
+            let amplitude = amplitude * sign(self.bit(period));
             let (i, q) = (&mut i[at..at + run], &mut q[at..at + run]);
             tone.add(&self.code, amplitude, i, q);
             at += run;
             period += i64::from(tone.advance(run));
         }
-        self.phase = end;
     }
 
     /// The data bit sent during a code period.
@@ -115,9 +132,8 @@ impl Channel {
 }
 
 /// A satellite's signal as received at `t`.
-fn received(message: &NavMessage, receiver: &V3, t: Epoch, millis: i64) -> Phase {
-    let (delays, _) = observe(&message.ephemeris, &message.klobuchar, receiver, t);
-    Phase::new(&delays, millis)
+fn received(message: &NavMessage, antenna: &Pose, t: Epoch) -> Observation {
+    observe(&message.ephemeris, &message.klobuchar, &antenna.pos, t)
 }
 
 /// The subframe that is `count` after GPS time began.

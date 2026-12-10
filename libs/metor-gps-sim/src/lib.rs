@@ -1,5 +1,6 @@
 //! A GPS L1 C/A signal simulator. `DESIGN.md` describes the whole system.
 
+pub mod antenna;
 pub mod atmosphere;
 pub mod broadcast;
 pub mod ca_code;
@@ -15,13 +16,19 @@ mod prn;
 #[cfg(test)]
 mod reference;
 pub mod rinex;
+pub mod vehicle;
 
+pub use antenna::{Antenna, GainPattern};
 pub use broadcast::Broadcast;
-pub use engine::{Engine, EngineConfig, EngineError, ReceiverState};
+pub use engine::{Engine, EngineConfig, EngineError};
 pub use ephemeris::Ephemeris;
 pub use hifitime::Epoch;
 pub use iq::Iq16;
 pub use prn::{InvalidPrn, Prn};
+pub use vehicle::VehicleState;
 
 /// A 3-vector of `f64`.
 pub type V3 = nox::Vector<f64, 3, nox::ArrayRepr>;
+
+/// A rotation.
+pub type Quat = nox::Quaternion<f64, nox::ArrayRepr>;

@@ -43,13 +43,17 @@ struct Path {
     line: V3,
 }
 
-/// The delay of `eph`'s signal, and its direction, as received at `t`.
-pub fn observe(
-    eph: &Ephemeris,
-    klobuchar: &Klobuchar,
-    receiver: &V3,
-    t: Epoch,
-) -> (Delays, LookAngles) {
+/// A satellite's signal as received.
+#[derive(Clone, Copy, Debug)]
+pub struct Observation {
+    pub delays: Delays,
+    pub look: LookAngles,
+    /// From receiver to satellite, Earth-fixed (m).
+    pub line: V3,
+}
+
+/// `eph`'s signal as received at `t`.
+pub fn observe(eph: &Ephemeris, klobuchar: &Klobuchar, receiver: &V3, t: Epoch) -> Observation {
     let path = path(eph, receiver, t);
     let site = Geodetic::from_ecef(receiver);
     let look = LookAngles::of(&path.line, &site);
@@ -59,7 +63,11 @@ pub fn observe(
         troposphere: atmosphere::troposphere(&site, &look),
         ionosphere: klobuchar.delay(&site, &look, t),
     };
-    (delays, look)
+    Observation {
+        delays,
+        look,
+        line: path.line,
+    }
 }
 
 /// The direction of `eph`'s satellite, as seen at `t`.
@@ -101,7 +109,7 @@ mod tests {
         assert!(reference.ranges.len() > 8);
         for theirs in &reference.ranges {
             let eph = broadcast.ephemerides.iter().find(|e| e.prn == theirs.prn);
-            let (delays, look) = observe(
+            let Observation { delays, look, .. } = observe(
                 eph.unwrap(),
                 &broadcast.klobuchar,
                 &reference.site,
