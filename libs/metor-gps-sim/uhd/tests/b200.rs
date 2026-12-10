@@ -95,3 +95,25 @@ fn test_a_minute_of_zeros() {
     assert_eq!(watched.events, []);
     assert!(drift.abs() < DRIFT);
 }
+
+#[test]
+#[ignore = "needs a B200"]
+fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
+    let (mut radio, mut monitor) = open(&Options::default()).unwrap();
+    let zeros = [Iq16::default(); STEP_SAMPLES];
+    let send = |radio: &mut B200| {
+        for _ in 0..500 {
+            radio.send(&zeros).unwrap();
+        }
+    };
+    let wait = Duration::from_millis(100);
+    radio.start().unwrap();
+    send(&mut radio);
+    radio.start().unwrap();
+    send(&mut radio);
+    assert_eq!(monitor.event(wait).unwrap(), None);
+
+    thread::sleep(wait);
+    send(&mut radio);
+    assert_eq!(monitor.event(wait).unwrap(), Some(RadioEvent::Underrun));
+}
