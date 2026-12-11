@@ -5362,6 +5362,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gps-bench-systems"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-gps-sim",
+ "metor-gps-sim-contracts",
+ "metor-ublox",
+ "schemars",
+ "serde",
+ "serde_json",
+ "zerocopy",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

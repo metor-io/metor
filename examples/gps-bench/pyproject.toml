@@ -1,0 +1,12 @@
+[project]
+name = "gps-bench"
+version = "0.1.0"
+description = "A GPS receiver on a bench, fed simulated signals"
+requires-python = ">=3.11"
+dependencies = ["gps-bench-pack", "gps-sim-pack", "metor-config", "ublox-pack"]
+
+[tool.uv.sources]
+gps-bench-pack = { path = "systems/bench", editable = true }
+gps-sim-pack = { path = "../../libs/metor-gps-sim/pack", editable = true }
+ublox-pack = { path = "../../libs/metor-ublox", editable = true }
+metor-config = { path = "../../libs/metor-fsw-3/python/metor-config", editable = true }

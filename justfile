@@ -30,3 +30,8 @@ gps-check:
 gps-b200:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
     cargo test --release -p metor-gps-sim-uhd --test b200 -- --ignored --nocapture --test-threads 1
+
+# Run the GPS bench. It sends nothing until a panel starts the `gps` channel. See examples/gps-bench.
+gps-bench *ARGS:
+  METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
+    cargo run -p metor-fsw-3 --bin metor -- run examples/gps-bench/bench.py {{ARGS}}
