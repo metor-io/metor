@@ -22,6 +22,7 @@ use metor_gps_sim::signal::Signal;
 use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
 use metor_sdr::ahead::Ahead;
 use metor_sdr::power::PowerPlan;
+use metor_sdr::radio::{self, Receiver as _};
 use metor_sdr::rf_thread::{Queued, Report, RfThread};
 use metor_sdr::sender::{Input, Session};
 use metor_sdr::timebase::HostTime;
@@ -212,8 +213,11 @@ fn read(mut receiver: B200Receiver, filled: &SyncSender<Vec<Iq16>>, stop: &Atomi
     receiver.start().unwrap();
     while !stop.load(Ordering::Relaxed) {
         let mut iq = vec![Iq16::default(); STEP_SAMPLES];
-        let read = receiver.read(&mut iq).unwrap();
-        iq.truncate(read);
+        let heard = receiver.read(&mut iq).unwrap();
+        let radio::Heard::Samples { count, .. } = heard else {
+            panic!("the radio should hear every sample, not {heard:?}");
+        };
+        iq.truncate(count);
         filled.try_send(iq).unwrap();
     }
 }

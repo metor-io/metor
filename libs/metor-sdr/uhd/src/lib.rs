@@ -6,5 +6,5 @@
 mod b200;
 mod ffi;
 
-pub use b200::{B200, B200Monitor, B200Receiver, Options, ReceiveError, open, open_loopback};
+pub use b200::{B200, B200Monitor, B200Receiver, Options, open, open_loopback};
 pub use ffi::UhdError;

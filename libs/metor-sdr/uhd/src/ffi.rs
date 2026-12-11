@@ -129,6 +129,7 @@ api! {
     rx_metadata_make(*mut Handle);
     rx_metadata_free(*mut Handle);
     rx_metadata_error_code(Handle, *mut c_int);
+    rx_metadata_time_spec(Handle, *mut i64, *mut f64);
     usrp_get_time_now(Handle, usize, *mut i64, *mut f64);
     usrp_get_tx_stream(Handle, *mut StreamArgs, Handle);
     tx_streamer_make(*mut Handle);
@@ -499,8 +500,13 @@ impl RxStreamer {
         self.command(STOP)
     }
 
-    /// Reads samples, and returns how many came before `timeout` (s).
-    pub fn read(&mut self, iq: &mut [Iq16], timeout: f64) -> Result<(usize, ReadCode), UhdError> {
+    /// Reads samples, and returns how many came before `timeout` (s), and
+    /// when the first of them was heard.
+    pub fn read(
+        &mut self,
+        iq: &mut [Iq16],
+        timeout: f64,
+    ) -> Result<(usize, ReadCode, Time), UhdError> {
         let mut samples: *mut c_void = iq.as_mut_ptr().cast();
         let mut read = 0;
         call!(
@@ -517,7 +523,12 @@ impl RxStreamer {
         )?;
         let mut code = 0;
         call!(self.api, rx_metadata_error_code(self.about, &mut code))?;
-        Ok((read, ReadCode(code)))
+        let (mut seconds, mut fraction) = (0, 0.0);
+        call!(
+            self.api,
+            rx_metadata_time_spec(self.about, &mut seconds, &mut fraction)
+        )?;
+        Ok((read, ReadCode(code), Time { seconds, fraction }))
     }
 
     fn command(&mut self, mode: c_int) -> Result<(), UhdError> {

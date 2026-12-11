@@ -65,6 +65,8 @@ fn state(s: &Script, now: Timestamp) -> RadioState {
         underruns: s.underruns.get(),
         starved: 0,
         sent: 0.0,
+        received: 0.0,
+        unheard: 0,
     }
 }
 

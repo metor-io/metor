@@ -1,12 +1,13 @@
 //! A stand-in radio for tests.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use crate::radio::{Monitor, RadioError, RadioEvent, Transmitter};
+use crate::radio::{Heard, Monitor, RadioError, RadioEvent, Receiver, Transmitter};
 use crate::timebase::{HostTime, RadioTime};
-use crate::{BLOCK_NANOS, Iq16};
+use crate::{BLOCK_NANOS, BLOCK_SAMPLES, Iq16};
 
 /// How long (ns) after it is started a paced radio's stream begins.
 const LEAD: i64 = 100_000_000;
@@ -120,5 +121,53 @@ impl Monitor for Fake {
             thread::sleep(timeout);
         }
         Ok(event)
+    }
+}
+
+/// A receiver that hears what it is given, a read at a time, and then
+/// nothing. The samples of each read are its number in the script.
+#[derive(Clone, Default)]
+pub struct Script {
+    pub reads: VecDeque<Result<Heard, RadioError>>,
+    read: i16,
+}
+
+impl Script {
+    /// Blocks heard one after another, from the radio's time 0.
+    pub fn blocks(count: usize) -> Self {
+        let at = |block: usize| RadioTime(block as i64 * BLOCK_NANOS);
+        let read = |block| {
+            Ok(Heard::Samples {
+                count: BLOCK_SAMPLES,
+                at: at(block),
+            })
+        };
+        Self {
+            reads: (0..count).map(read).collect(),
+            read: 0,
+        }
+    }
+
+    /// The samples of the `read`th read.
+    pub fn sample(read: i16) -> Iq16 {
+        Iq16 { i: read, q: -read }
+    }
+}
+
+impl Receiver for Script {
+    fn start(&mut self) -> Result<(), RadioError> {
+        Ok(())
+    }
+
+    fn read(&mut self, iq: &mut [Iq16]) -> Result<Heard, RadioError> {
+        let Some(heard) = self.reads.pop_front() else {
+            thread::sleep(Duration::from_millis(1));
+            return Ok(Heard::Nothing);
+        };
+        if let Ok(Heard::Samples { count, .. }) = heard {
+            iq[..count].fill(Self::sample(self.read));
+        }
+        self.read = self.read.wrapping_add(1);
+        heard
     }
 }

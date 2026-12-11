@@ -53,6 +53,11 @@ pub struct RadioState {
     /// How much signal has been sent.
     #[fsw(unit = "s")]
     pub sent: f64,
+    /// How much has been heard, with `receive`.
+    #[fsw(unit = "s")]
+    pub received: f64,
+    /// Times samples heard were lost before they reached the target.
+    pub unheard: u64,
 }
 
 /// The operator still wants the RF on.

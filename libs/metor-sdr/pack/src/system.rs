@@ -1,19 +1,22 @@
 //! The `radio` system.
 
 use std::io;
+use std::sync::mpsc::sync_channel;
 
 use metor_fsw_3::{
-    AlarmCell, AlarmSpec, Alarms, Input, Log, MakeError, Output, ParamError, Timestamp, system,
+    AlarmCell, AlarmSpec, Alarms, FrameBytes, Input, Log, MakeError, Output, ParamError, Timestamp,
+    system,
 };
-use metor_sdr::radio::{Monitor, Transmitter};
+use metor_sdr::radio::{Monitor, Receiver, Transmitter};
 use metor_sdr::rf_thread::{Queued, Report, RfThread};
+use metor_sdr::rx_thread::{HeardBlock, RxCounts, RxThread};
 use metor_sdr::sender::{Input as RfInput, Muted, Session};
 use metor_sdr::timebase::HostTime;
 use metor_sdr::{BLOCK_SAMPLES, Iq16};
 use metor_sdr_contracts::{BLOCK_BYTES, IqBlock, RadioState, RfEnable};
 use zerocopy::IntoBytes;
 
-use crate::RadioParams;
+use crate::{Opened, RadioParams};
 
 const _: () = assert!(BLOCK_BYTES == BLOCK_SAMPLES * size_of::<Iq16>());
 
@@ -23,6 +26,8 @@ const RADIO_LOST: AlarmSpec = AlarmSpec::critical("radio_lost");
 const RF_FAULT: AlarmSpec = AlarmSpec::critical("rf_fault");
 /// The RF is armed, and the signal's maker says not to send it.
 const NO_SIGNAL: AlarmSpec = AlarmSpec::warning("no_signal");
+/// The radio was asked to hear its `RX2` port, and stopped.
+const RECEIVE_LOST: AlarmSpec = AlarmSpec::warning("receive_lost");
 
 /// A session that starts this soon (µs) after the target is refused, as it is
 /// a channel's that starts by itself.
@@ -31,6 +36,9 @@ const BOOT: i64 = 1_000_000;
 /// Starts the RF thread.
 type Start = Box<dyn FnOnce() -> io::Result<RfThread>>;
 
+/// Takes what hears the radio, once the RF thread has opened it.
+type Hear = Box<dyn FnMut() -> Option<io::Result<RxThread>>>;
+
 /// Where the RF thread is in its life.
 enum Rf {
     Ready(Start),
@@ -38,8 +46,17 @@ enum Rf {
     Ended(String),
 }
 
+/// Where hearing the radio is in its life.
+enum Rx {
+    Off,
+    Waiting(Hear),
+    Running(RxThread),
+    Ended(String),
+}
+
 pub struct Radio {
     rf: Rf,
+    rx: Rx,
     /// The first cycle.
     boot: Option<Timestamp>,
     /// The last session refused.
@@ -48,28 +65,73 @@ pub struct Radio {
     radio_lost: AlarmCell,
     rf_fault: AlarmCell,
     no_signal: AlarmCell,
+    receive_lost: AlarmCell,
 }
 
 impl Radio {
-    pub(crate) fn new<T, M>(
+    pub(crate) fn new<T, M, R>(
         params: RadioParams,
-        open: impl FnOnce(&RadioParams) -> Result<(T, M), String> + Send + 'static,
+        open: impl FnOnce(&RadioParams) -> Result<Opened<T, M, R>, String> + Send + 'static,
     ) -> Result<Self, MakeError>
     where
         T: Transmitter,
         M: Monitor + 'static,
+        R: Receiver + 'static,
     {
         let plan = params.plan().map_err(ParamError::Decode)?;
-        let start = move || RfThread::spawn(plan, move || open(&params));
+        let (hand, take) = sync_channel(1);
+        let rx = if params.receive {
+            Rx::Waiting(Box::new(move || take.try_recv().ok().map(RxThread::spawn)))
+        } else {
+            Rx::Off
+        };
+        let opened = move || {
+            let (radio, monitor, receiver) = open(&params)?;
+            if let Some(receiver) = receiver {
+                let _ = hand.send(receiver);
+            }
+            Ok::<_, String>((radio, monitor))
+        };
+        let start = move || RfThread::spawn(plan, opened);
         Ok(Self {
             rf: Rf::Ready(Box::new(start)),
+            rx,
             boot: None,
             refused: None,
             report: None,
             radio_lost: AlarmCell::default(),
             rf_fault: AlarmCell::default(),
             no_signal: AlarmCell::default(),
+            receive_lost: AlarmCell::default(),
         })
+    }
+
+    /// Passes on what the radio heard, once it hears.
+    fn hear(&mut self, received: &mut Output<IqBlock>, now: Timestamp, log: &mut Log) {
+        if let Rx::Waiting(take) = &mut self.rx {
+            match take() {
+                Some(Ok(thread)) => self.rx = Rx::Running(thread),
+                Some(Err(error)) => self.rx = Rx::Ended(error.to_string()),
+                None => {}
+            }
+        }
+        let Rx::Running(thread) = &mut self.rx else {
+            return;
+        };
+        for block in thread.take() {
+            let _ = received.write(&heard(block, now));
+        }
+        if let Some(why) = thread.ended() {
+            log.fault("receive_lost", why.clone());
+            self.rx = Rx::Ended(why);
+        }
+    }
+
+    fn rx_counts(&self) -> Option<RxCounts> {
+        match &self.rx {
+            Rx::Running(thread) => Some(thread.counts()),
+            Rx::Off | Rx::Waiting(_) | Rx::Ended(_) => None,
+        }
     }
 
     /// Starts the RF thread on the first cycle, so that a build does not.
@@ -148,19 +210,29 @@ impl Radio {
         });
         let invalid = muted == Some(Muted::Invalid);
         alarms.check(&mut self.no_signal, &NO_SIGNAL, invalid);
+        let unheard = match &self.rx {
+            Rx::Ended(why) => Some(why.as_str()),
+            Rx::Off | Rx::Waiting(_) | Rx::Running(_) => None,
+        };
+        let lost = &mut self.receive_lost;
+        alarms.check_with(lost, &RECEIVE_LOST, unheard.is_some(), |m| {
+            write!(m, "{}", unheard.unwrap_or_default())
+        });
     }
 }
 
 #[system]
 /// Sends the blocks it is given from a radio while `rf_arm` runs, and says
-/// which it wants next. Their maker reads `state` a cycle late. It needs a
-/// wall clock.
+/// which it wants next. Their maker reads `state` a cycle late. With
+/// `receive`, it passes on what the radio hears. It needs a wall clock.
+#[allow(clippy::too_many_arguments)]
 pub fn radio(
     #[state] s: &mut Radio,
     now: Timestamp,
     blocks: &mut Input<IqBlock>,
     rf_enable: &mut Input<RfEnable>,
     state: &mut Output<RadioState>,
+    received: &mut Output<IqBlock>,
     alarms: &mut Alarms,
     log: &mut Log,
 ) {
@@ -172,8 +244,9 @@ pub fn radio(
         s.arm(enable, now, log);
     }
     s.poll(log);
+    s.hear(received, now, log);
     if let Some(report) = &s.report {
-        let _ = state.write(&describe(report, now));
+        let _ = state.write(&describe(report, s.rx_counts(), now));
     }
     s.check(alarms);
 }
@@ -189,7 +262,23 @@ fn queued(block: &IqBlock) -> Queued {
     }
 }
 
-fn describe(report: &Report, now: Timestamp) -> RadioState {
+/// What the radio heard, as a block of its one stream.
+fn heard(block: HeardBlock, now: Timestamp) -> IqBlock {
+    let mut heard = IqBlock {
+        timestamp: now,
+        run: 1,
+        first: block.first,
+        valid: 1,
+        samples: FrameBytes([0; BLOCK_BYTES]),
+    };
+    let bytes = block.samples.as_bytes();
+    let length = bytes.len().min(BLOCK_BYTES);
+    heard.samples.0[..length].copy_from_slice(&bytes[..length]);
+    heard
+}
+
+fn describe(report: &Report, rx: Option<RxCounts>, now: Timestamp) -> RadioState {
+    let rx = rx.unwrap_or_default();
     let radio = &report.radio;
     let (run, mark, leaves) = match report.mark {
         Some(mark) => (mark.run, mark.sample, mark.leaves.0.div_euclid(1_000)),
@@ -214,5 +303,7 @@ fn describe(report: &Report, now: Timestamp) -> RadioState {
         underruns: radio.underruns,
         starved: radio.starved,
         sent: radio.sent as f64 * 1e-3,
+        received: rx.heard as f64 * 1e-3,
+        unheard: rx.lost + rx.dropped,
     }
 }

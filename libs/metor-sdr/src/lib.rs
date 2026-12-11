@@ -8,6 +8,7 @@ pub mod iq;
 pub mod power;
 pub mod radio;
 pub mod rf_thread;
+pub mod rx_thread;
 pub mod sender;
 pub mod timebase;
 

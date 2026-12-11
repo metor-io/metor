@@ -9,8 +9,11 @@ pub use params::RadioParams;
 pub use system::Radio;
 
 use metor_fsw_3::SystemTable;
-use metor_sdr::radio::{Monitor, Transmitter};
-use metor_sdr_uhd::{B200, B200Monitor, Options};
+use metor_sdr::radio::{Monitor, Receiver, Transmitter};
+use metor_sdr_uhd::{B200, B200Monitor, B200Receiver, Options};
+
+/// A radio found, and what hears its `RX2` port if `receive` asked for it.
+pub type Opened<T, M, R> = (T, M, Option<R>);
 
 /// Returns a table of `radio`, which sends from a B200, and `rf_arm`.
 pub fn pack() -> SystemTable {
@@ -18,12 +21,13 @@ pub fn pack() -> SystemTable {
 }
 
 /// As [`pack`], but sends from whichever radio `open` finds.
-pub fn pack_with<T, M>(
-    open: impl Fn(&RadioParams) -> Result<(T, M), String> + Clone + Send + 'static,
+pub fn pack_with<T, M, R>(
+    open: impl Fn(&RadioParams) -> Result<Opened<T, M, R>, String> + Clone + Send + 'static,
 ) -> SystemTable
 where
     T: Transmitter,
     M: Monitor + 'static,
+    R: Receiver + 'static,
 {
     let mut table = SystemTable::new();
     let make = move |params| Radio::new(params, open.clone());
@@ -37,7 +41,7 @@ where
     table
 }
 
-fn open_b200(params: &RadioParams) -> Result<(B200, B200Monitor), String> {
+fn open_b200(params: &RadioParams) -> Result<Opened<B200, B200Monitor, B200Receiver>, String> {
     let mut options = Options {
         serial: params.serial.clone(),
         ..Options::new(params.frequency_hz)
@@ -45,7 +49,12 @@ fn open_b200(params: &RadioParams) -> Result<(B200, B200Monitor), String> {
     if let Some(library) = &params.uhd_library {
         options.library = library.into();
     }
-    metor_sdr_uhd::open(&options).map_err(|error| error.to_string())
+    let opened = match params.receive {
+        true => metor_sdr_uhd::open_loopback(&options, params.receive_gain_db)
+            .map(|(radio, monitor, receiver)| (radio, monitor, Some(receiver))),
+        false => metor_sdr_uhd::open(&options).map(|(radio, monitor)| (radio, monitor, None)),
+    };
+    opened.map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "export")]

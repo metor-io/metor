@@ -42,3 +42,22 @@ pub trait Monitor: Send {
     /// The next event, waiting up to `timeout`.
     fn event(&mut self, timeout: Duration) -> Result<Option<RadioEvent>, RadioError>;
 }
+
+/// What a read gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// Samples, the first of them heard at `at` by the radio's clock.
+    Samples { count: usize, at: RadioTime },
+    /// Samples were lost, as they were not read in time.
+    Lost,
+    /// Nothing came in time.
+    Nothing,
+}
+
+/// The half of a radio that hears.
+pub trait Receiver: Send {
+    /// Starts hearing. It must be read often from then on.
+    fn start(&mut self) -> Result<(), RadioError>;
+
+    fn read(&mut self, iq: &mut [Iq16]) -> Result<Heard, RadioError>;
+}
