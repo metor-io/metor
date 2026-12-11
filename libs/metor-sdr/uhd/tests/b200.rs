@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use metor_gps_sim::Iq16;
-use metor_gps_sim::engine::STEP_SAMPLES;
-use metor_gps_sim_uhd::{B200, B200Monitor, Options, UhdError, open};
 use metor_sdr::radio::{Monitor, RadioEvent, Transmitter};
 use metor_sdr::timebase::HostTime;
+use metor_sdr::{BLOCK_SAMPLES, Iq16};
+use metor_sdr_uhd::{B200, B200Monitor, Options, UhdError, open};
+
+/// GPS L1 (Hz). These tests send nothing, so any frequency would do.
+const L1_HZ: f64 = 1_575.42e6;
 
 const RUN: Duration = Duration::from_secs(60);
 /// The radio's clock and the host's must be this close (ppm).
@@ -19,7 +21,7 @@ const DRIFT: f64 = 10.0;
 fn test_a_missing_radio_says_so() {
     let options = Options {
         serial: Some("none-such".into()),
-        ..Options::default()
+        ..Options::new(L1_HZ)
     };
     let error = open(&options).err().unwrap();
     println!("{error}");
@@ -32,7 +34,7 @@ fn test_a_missing_radio_says_so() {
 
 /// Sends zeros for the whole run.
 fn send_zeros(mut radio: B200, done: &AtomicBool) {
-    let zeros = [Iq16::default(); STEP_SAMPLES];
+    let zeros = [Iq16::default(); BLOCK_SAMPLES];
     let started = Instant::now();
     radio.start().unwrap();
     while started.elapsed() < RUN {
@@ -71,7 +73,7 @@ fn watch(radio: &mut B200Monitor, done: &AtomicBool) -> Watched {
 #[test]
 #[ignore = "needs a B200"]
 fn test_a_minute_of_zeros() {
-    let (radio, mut monitor) = open(&Options::default()).unwrap();
+    let (radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
     assert_eq!(monitor.gain().unwrap(), 0.0);
     let done = AtomicBool::new(false);
     let mut watched = thread::scope(|scope| {
@@ -99,8 +101,8 @@ fn test_a_minute_of_zeros() {
 #[test]
 #[ignore = "needs a B200"]
 fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
-    let (mut radio, mut monitor) = open(&Options::default()).unwrap();
-    let zeros = [Iq16::default(); STEP_SAMPLES];
+    let (mut radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
+    let zeros = [Iq16::default(); BLOCK_SAMPLES];
     let send = |radio: &mut B200| {
         for _ in 0..500 {
             radio.send(&zeros).unwrap();

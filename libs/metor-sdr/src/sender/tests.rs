@@ -269,6 +269,16 @@ fn test_a_wrong_block_while_muted_still_counts() {
 }
 
 #[test]
+fn test_missing_blocks_before_arming_do_not_count() {
+    let mut bench = Bench::new();
+    bench.wrong = Some(Wrong::Missing);
+    bench.run(5);
+    assert_eq!(bench.muted(), Muted::NotArmed);
+    assert_eq!(bench.sender.status(bench.now()).starved, 0);
+    assert!(bench.radio.sends_zeros());
+}
+
+#[test]
 fn test_the_blocks_due_follow_the_run() {
     let mut bench = Bench::new();
     let now = bench.now();

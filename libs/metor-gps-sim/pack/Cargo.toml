@@ -24,7 +24,7 @@ metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features =
 metor-gps-sim = { path = ".." }
 metor-sdr = { path = "../../metor-sdr" }
 metor-gps-sim-contracts = { path = "../contracts" }
-metor-gps-sim-uhd = { path = "../uhd" }
+metor-sdr-uhd = { path = "../../metor-sdr/uhd" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 

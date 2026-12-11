@@ -1,4 +1,4 @@
-//! A USRP B200, or one of its smaller siblings, for the GPS simulator.
+//! A USRP B200, or one of its smaller siblings, as a software-defined radio.
 //!
 //! UHD, its driver, is loaded when a radio is opened, so this builds without
 //! it. UHD is under the GPL, and so is this crate.

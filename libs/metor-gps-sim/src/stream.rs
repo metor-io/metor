@@ -21,6 +21,17 @@ pub enum Input {
     MonitorFailed(RadioError),
 }
 
+impl From<sender::Input> for Input {
+    fn from(input: sender::Input) -> Self {
+        match input {
+            sender::Input::Armed(session, at) => Self::Armed(session, at),
+            sender::Input::Clock(reading) => Self::Clock(reading),
+            sender::Input::Event(event) => Self::Event(event),
+            sender::Input::MonitorFailed(error) => Self::MonitorFailed(error),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
     pub radio: sender::Status,

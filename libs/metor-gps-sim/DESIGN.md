@@ -79,17 +79,23 @@ quarter of the 19 cm L1 wavelength. This design steps every 1 ms.
 |---|---|---|
 | `metor-gps-sim` | The engine: ephemeris, observables, LNAV, IQ, file output | Apache-2.0 |
 | `metor-gps-sim-contracts` | The frames shared with other targets | Apache-2.0 |
-| `metor-gps-sim-uhd` | The B200 radio, over UHD's C API | GPL-3.0-or-later |
 | `metor-gps-sim-pack` | The fsw3 systems and the panel preset | GPL-3.0-or-later |
+| `metor-sdr` | Sends samples to a radio, and keeps the RF safe | Apache-2.0 |
+| `metor-sdr-contracts` | The frames a radio shares with other systems | Apache-2.0 |
+| `metor-sdr-uhd` | The B200 radio, over UHD's C API | GPL-3.0-or-later |
+| `metor-sdr-pack` | The `radio` system, and `rf_arm` | GPL-3.0-or-later |
+
+The radio is being split from `gps_sim`, as [the plan](docs/plans/radio-split.md)
+says. Until it is, `gps_sim` drives the B200 itself.
 
 The [`uhd`](https://docs.rs/uhd) crate's own docs say sending samples is not
-implemented, so `metor-gps-sim-uhd` carries its own bindings.
+implemented, so `metor-sdr-uhd` carries its own bindings.
 
 ### The GPL boundary
 
 UHD is GPL-3.0. Only the `gps` target's process loads the pack that links it.
 Other targets exchange frames with it over metor-proto, and depend only on
-the contracts crate. No crate outside the two GPL ones may depend on them,
+the contracts crate. No crate outside the GPL ones may depend on them,
 and a test enforces that. The GPL crates carry their own license file.
 
 The simulator is optional: a build without it needs no UHD.

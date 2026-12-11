@@ -86,7 +86,7 @@ pub struct Status {
     /// The radio's gain (dB).
     pub gain: f64,
     pub underruns: u64,
-    /// Blocks that were not ready in time.
+    /// Blocks that were not ready in time while armed.
     pub starved: u64,
     /// Milliseconds of signal sent.
     pub sent: i64,
@@ -223,7 +223,7 @@ impl<T: Transmitter> Sender<T> {
         let checked = self.run.map(|run| self.verify(run, block));
         match checked {
             Some(Ok(block)) => self.valid = block.valid,
-            Some(Err(fault)) => self.trip(fault),
+            Some(Err(fault)) => self.trip(now, fault),
             None => {}
         }
         let on = self.check(now).is_ok();
@@ -289,9 +289,13 @@ impl<T: Transmitter> Sender<T> {
         Ok(block)
     }
 
-    /// Mutes, and keeps the stream going.
-    fn trip(&mut self, fault: Fault) {
+    /// Mutes, and keeps the stream going. A missing block counts only while
+    /// armed, as until then its maker may not have begun.
+    fn trip(&mut self, now: HostTime, fault: Fault) {
         if fault == Fault::Starved {
+            if self.arming.check(now).is_err() {
+                return;
+            }
             self.starved += 1;
         }
         self.arming.trip(fault);

@@ -6,11 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use metor_gps_sim::Iq16;
-use metor_gps_sim::consts::L1_HZ;
-use metor_gps_sim::engine::SAMPLE_RATE;
 use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Transmitter};
 use metor_sdr::timebase::RadioTime;
+use metor_sdr::{Iq16, SAMPLE_RATE};
 
 use crate::ffi::{EventCode, Part, ReadCode, RxStreamer, Streamer, Time, UhdError, Usrp};
 
@@ -19,8 +17,9 @@ use crate::ffi::{EventCode, Part, ReadCode, RxStreamer, Streamer, Time, UhdError
 const CARRIER_OFFSET: f64 = 5e6;
 /// Wide enough (Hz) for the signal, off to one side of the carrier.
 const BANDWIDTH: f64 = 20e6;
-/// How long (ns) after it is started a stream begins.
-const LEAD: i64 = 50_000_000;
+/// How long (ns) after it is started a stream begins: long enough for a
+/// target to make its first samples.
+const LEAD: i64 = 100_000_000;
 /// How long (s) a full queue may take to make room. It must outlast the lead.
 const SEND_WAIT: f64 = 0.2;
 /// Events that may wait to be heard.
@@ -35,20 +34,22 @@ pub struct Options {
     pub library: PathBuf,
     /// The radio's serial number, or none for any.
     pub serial: Option<String>,
+    /// The signal's centre (Hz).
+    pub frequency: f64,
 }
 
-impl Default for Options {
-    /// The library in `METOR_UHD_LIB`, or else the system's.
-    fn default() -> Self {
+impl Options {
+    /// Any radio, tuned to `frequency` (Hz), with the library in
+    /// `METOR_UHD_LIB` or else the system's.
+    pub fn new(frequency: f64) -> Self {
         let library = std::env::var_os("METOR_UHD_LIB").unwrap_or("libuhd.so".into());
         Self {
             library: library.into(),
             serial: None,
+            frequency,
         }
     }
-}
 
-impl Options {
     /// The radio to open, and how, as UHD writes it.
     fn args(&self) -> String {
         let args = "type=b200,master_clock_rate=32e6,num_send_frames=32";
@@ -62,7 +63,7 @@ impl Options {
 /// The controls, which both halves use.
 type Controls = Arc<Mutex<Usrp>>;
 
-/// Opens a radio with no gain, tuned to L1.
+/// Opens a radio with no gain.
 pub fn open(options: &Options) -> Result<(B200, B200Monitor), UhdError> {
     let usrp = silent(options)?;
     split(usrp)
@@ -76,7 +77,7 @@ pub fn open_loopback(
 ) -> Result<(B200, B200Monitor, B200Receiver), UhdError> {
     let mut usrp = silent(options)?;
     usrp.set_up_rx(SAMPLE_RATE as f64, BANDWIDTH, gain)?;
-    usrp.tune_rx(L1_HZ, CARRIER_OFFSET)?;
+    usrp.tune_rx(options.frequency, CARRIER_OFFSET)?;
     let streamer = usrp.rx_streamer()?;
     let (radio, monitor) = split(usrp)?;
     let receiver = B200Receiver {
@@ -86,13 +87,13 @@ pub fn open_loopback(
     Ok((radio, monitor, receiver))
 }
 
-/// Opens a radio with no gain, tuned to L1.
+/// Opens a radio with no gain.
 fn silent(options: &Options) -> Result<Usrp, UhdError> {
     let mut usrp = Usrp::open(&options.library, &options.args())?;
     usrp.set_gain(0.0)?;
     usrp.set_rate(SAMPLE_RATE as f64)?;
     usrp.set_bandwidth(BANDWIDTH)?;
-    usrp.tune(L1_HZ, CARRIER_OFFSET)?;
+    usrp.tune(options.frequency, CARRIER_OFFSET)?;
     Ok(usrp)
 }
 
@@ -291,7 +292,7 @@ mod tests {
 
     #[test]
     fn test_a_serial_number_picks_the_radio() {
-        let mut options = Options::default();
+        let mut options = Options::new(1e9);
         assert!(!options.args().contains("serial"));
         options.serial = Some("30ABC".into());
         assert!(options.args().ends_with(",serial=30ABC"));

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use libloading::Library;
-use metor_gps_sim::Iq16;
+use metor_sdr::Iq16;
 
 type Handle = *mut c_void;
 type Code = c_int;

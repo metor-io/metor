@@ -253,9 +253,22 @@ a block 3 dB above it. The satellites put the engine 0.3 dB above.
   zeros, and mute.
 - A block that is too loud mutes before it is sent.
 
-### 3. The `radio` system
+### 3. The `radio` system — done
 
 Its contracts and pack, with `rf_arm`. `uhd` moves here.
+
+`metor-gps-sim-uhd` is now `metor-sdr-uhd`, and tunes to the `radio`'s
+`frequency_hz`. A B200's stream now begins 100 ms after it is started, as
+[Time](#time) asks, not 50. `RfEnable` moved to `metor-sdr-contracts`, and the
+GPS contracts pass it on. `radio` raises `no_signal`, as `gps_sim` raises
+`no_truth`.
+
+Its RF thread waits for a missing block until less than 8 ms of signal is
+waiting, and then sends zeros. Before the radio's clock is read no maker can
+know which block is due, so it waits for that too. A missing block counts only
+while armed, as nothing need feed an idle radio. `metor_sdr::ahead` says which
+blocks a maker owes; the tests' maker uses it, and so will `gps_sim` and
+`sim_radio`.
 
 - Today's tests of the pack pass, with blocks from a test system.
 - Not being fed mutes it, and it is armed again only by a new session.

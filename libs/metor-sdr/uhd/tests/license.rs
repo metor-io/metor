@@ -4,7 +4,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const GPL: [&str; 2] = ["metor-gps-sim-uhd", "metor-gps-sim-pack"];
+const GPL: [&str; 3] = ["metor-sdr-uhd", "metor-sdr-pack", "metor-gps-sim-pack"];
 
 fn packages() -> Vec<Value> {
     let output = Command::new(env!("CARGO"))

@@ -1,7 +1,7 @@
 //! Sends the signal from a B200's `TX/RX` port, through an attenuator, to its
 //! `RX2` port, and decodes what comes back. Run with `just gps-loopback`.
 
-#[path = "../../tests/receiver/mod.rs"]
+#[path = "../../../metor-gps-sim/tests/receiver/mod.rs"]
 #[allow(dead_code)]
 mod receiver;
 
@@ -15,17 +15,18 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use metor_gps_sim::consts::L1_HZ;
 use metor_gps_sim::engine::{SAMPLE_RATE, SIGNAL_DBFS, STEP_SAMPLES};
 use metor_gps_sim::iq::write_iq;
 use metor_gps_sim::rf_thread::{RfConfig, RfThread};
 use metor_gps_sim::stream::{Input, Session, Status};
 use metor_gps_sim::{Broadcast, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
-use metor_gps_sim_uhd::{B200Receiver, Options, open_loopback};
 use metor_sdr::power::PowerPlan;
 use metor_sdr::timebase::HostTime;
+use metor_sdr_uhd::{B200Receiver, Options, open_loopback};
 use receiver::{Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
 
-const RINEX: &str = include_str!("../../tests/data/brdc0010.22n");
+const RINEX: &str = include_str!("../../../metor-gps-sim/tests/data/brdc0010.22n");
 /// The start of a frame, half an hour into 2022.
 const START: f64 = 2190.0 * 604_800.0 + 520_200.0;
 const PLACE: [f64; 3] = [35.681298, 139.766247, 10.0];
@@ -80,7 +81,7 @@ impl Rig {
             start: Epoch::from_gpst_seconds(START),
             power,
         };
-        let (radio, monitor, receiver) = open_loopback(&Options::default(), RX_GAIN).unwrap();
+        let (radio, monitor, receiver) = open_loopback(&Options::new(L1_HZ), RX_GAIN).unwrap();
         let recording = Recording::start(receiver, out);
         let open = move || Ok::<_, String>((radio, monitor));
         Self {
