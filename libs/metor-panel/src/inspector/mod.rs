@@ -798,8 +798,11 @@ impl Inspector {
                     return;
                 }
                 _ => {
-                    if let Some(edit) = &mut self.editing {
-                        edit.field.handle_key_down(event, cx);
+                    if let Some(edit) = &mut self.editing
+                        && edit.field.handle_key_down(event, cx)
+                    {
+                        // Or the platform inserts the key's text again.
+                        cx.stop_propagation();
                     }
                     cx.notify();
                     return;
@@ -860,6 +863,8 @@ impl Inspector {
 
         let previous = self.search.text.clone();
         if self.search.handle_key_down(event, cx) {
+            // Or the platform inserts the key's text again.
+            cx.stop_propagation();
             if self.search.text != previous {
                 self.query_edited(cx);
             } else {
@@ -1829,6 +1834,27 @@ mod scrubber_tests {
         assert_eq!(value.get(), 0.26, "arrows step the selected slider");
         cx.simulate_keystrokes("shift-left");
         assert_eq!(value.get(), 0.259);
+    }
+
+    #[gpui::test]
+    fn typing_inserts_each_key_once(cx: &mut gpui::TestAppContext) {
+        let row = Box::new(TextRow::new(
+            "Title".into(),
+            "".into(),
+            Arc::new(|_, _, _| {}),
+        ));
+        let (inspector, cx) = open(cx, move |_, cx| self::inspector(row, cx));
+        let center = value_box(cx).center();
+        cx.simulate_click(center, Modifiers::default());
+        value_box(cx);
+        cx.simulate_keystrokes("a b c");
+        cx.read(|cx| {
+            let edit = inspector.read(cx).editing.as_ref().unwrap();
+            assert_eq!(edit.field.text, "abc", "in a row's value box");
+        });
+
+        cx.simulate_keystrokes("escape a b c");
+        cx.read(|cx| assert_eq!(inspector.read(cx).search.text, "abc", "in the search"));
     }
 
     #[gpui::test]
