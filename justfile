@@ -31,6 +31,18 @@ gps-b200:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
     cargo test --release -p metor-gps-sim-uhd --test b200 -- --ignored --nocapture --test-threads 1
 
+# Hear a B200's own signal and decode it. TRANSMITS for 90 s: first fit ATTENUATION dB, at least 30, from its TX/RX port to its RX2 port.
+gps-loopback ATTENUATION:
+  METOR_GPS_ATTENUATION="{{ATTENUATION}}" \
+  METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
+    nix shell --inputs-from . nixpkgs#gnss-sdr -c \
+    cargo test --release -p metor-gps-sim-uhd --test loopback -- --ignored --exact --nocapture test_loopback_is_decoded
+
+# Check that a B200 can send and hear at once. It sends only zeros, with no gain.
+gps-loopback-silent:
+  METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
+    cargo test --release -p metor-gps-sim-uhd --test loopback -- --ignored --exact --nocapture test_silent_loopback_keeps_up
+
 # Run the GPS bench. It sends nothing until a panel starts the `gps` channel. See examples/gps-bench.
 gps-bench *ARGS:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \

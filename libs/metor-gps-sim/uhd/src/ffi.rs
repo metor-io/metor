@@ -68,6 +68,18 @@ struct TuneResult {
     actual_dsp_freq: f64,
 }
 
+#[repr(C)]
+struct StreamCommand {
+    mode: c_int,
+    samples: usize,
+    now: bool,
+    seconds: i64,
+    fraction: f64,
+}
+
+const START: c_int = b'a' as c_int;
+const STOP: c_int = b'o' as c_int;
+
 /// Declares the functions to load, each named for its symbol less `uhd_`.
 macro_rules! api {
     ($($name:ident($($arg:ty),* $(,)?);)*) => {
@@ -102,6 +114,21 @@ api! {
     usrp_set_tx_gain(Handle, f64, usize, *const c_char);
     usrp_get_tx_gain(Handle, usize, *const c_char, *mut f64);
     usrp_set_tx_bandwidth(Handle, f64, usize);
+    usrp_set_rx_rate(Handle, f64, usize);
+    usrp_get_rx_rate(Handle, usize, *mut f64);
+    usrp_set_rx_freq(Handle, *mut TuneRequest, usize, *mut TuneResult);
+    usrp_get_rx_freq(Handle, usize, *mut f64);
+    usrp_set_rx_gain(Handle, f64, usize, *const c_char);
+    usrp_set_rx_bandwidth(Handle, f64, usize);
+    usrp_set_rx_antenna(Handle, *const c_char, usize);
+    usrp_get_rx_stream(Handle, *mut StreamArgs, Handle);
+    rx_streamer_make(*mut Handle);
+    rx_streamer_free(*mut Handle);
+    rx_streamer_recv(Handle, *mut *mut c_void, usize, *mut Handle, f64, bool, *mut usize);
+    rx_streamer_issue_stream_cmd(Handle, *const StreamCommand);
+    rx_metadata_make(*mut Handle);
+    rx_metadata_free(*mut Handle);
+    rx_metadata_error_code(Handle, *mut c_int);
     usrp_get_time_now(Handle, usize, *mut i64, *mut f64);
     usrp_get_tx_stream(Handle, *mut StreamArgs, Handle);
     tx_streamer_make(*mut Handle);
@@ -194,14 +221,7 @@ impl Usrp {
 
     /// Tunes to `hz`, with the radio's own carrier `offset` from it.
     pub fn tune(&mut self, hz: f64, offset: f64) -> Result<(), UhdError> {
-        let mut request = TuneRequest {
-            target_freq: hz,
-            rf_freq_policy: POLICY_MANUAL,
-            rf_freq: hz + offset,
-            dsp_freq_policy: POLICY_AUTO,
-            dsp_freq: 0.0,
-            args: c"".as_ptr(),
-        };
+        let mut request = TuneRequest::new(hz, offset);
         let mut result = TuneResult::default();
         call!(
             self.api,
@@ -251,18 +271,85 @@ impl Usrp {
         call!(self.api, tx_streamer_make(&mut streamer.handle))?;
         call!(self.api, async_metadata_make(&mut streamer.event))?;
         let mut channel = FIRST;
-        let mut args = StreamArgs {
-            cpu_format: c"sc16".as_ptr(),
-            otw_format: c"sc16".as_ptr(),
-            args: c"".as_ptr(),
-            channel_list: &mut channel,
-            n_channels: 1,
-        };
+        let mut args = stream_args(&mut channel);
         call!(
             self.api,
             usrp_get_tx_stream(self.handle, &mut args, streamer.handle)
         )?;
         Ok(streamer)
+    }
+}
+
+/// What only receiving needs.
+impl Usrp {
+    /// Receives from the `RX2` port.
+    pub fn set_up_rx(&mut self, rate: f64, bandwidth: f64, gain: f64) -> Result<(), UhdError> {
+        let all = c"".as_ptr();
+        let port = c"RX2".as_ptr();
+        call!(self.api, usrp_set_rx_antenna(self.handle, port, FIRST))?;
+        call!(self.api, usrp_set_rx_gain(self.handle, gain, FIRST, all))?;
+        call!(
+            self.api,
+            usrp_set_rx_bandwidth(self.handle, bandwidth, FIRST)
+        )?;
+        call!(self.api, usrp_set_rx_rate(self.handle, rate, FIRST))?;
+        let mut got = 0.0;
+        call!(self.api, usrp_get_rx_rate(self.handle, FIRST, &mut got))?;
+        close("receive rate", rate, got, 1e-3)
+    }
+
+    /// Tunes to `hz`, with the radio's own carrier `offset` from it.
+    pub fn tune_rx(&mut self, hz: f64, offset: f64) -> Result<(), UhdError> {
+        let mut request = TuneRequest::new(hz, offset);
+        let mut result = TuneResult::default();
+        call!(
+            self.api,
+            usrp_set_rx_freq(self.handle, &mut request, FIRST, &mut result)
+        )?;
+        let mut got = 0.0;
+        call!(self.api, usrp_get_rx_freq(self.handle, FIRST, &mut got))?;
+        close("receive frequency", hz, got, 1.0)
+    }
+
+    pub fn rx_streamer(&mut self) -> Result<RxStreamer, UhdError> {
+        let mut streamer = RxStreamer {
+            api: self.api.clone(),
+            handle: null_mut(),
+            about: null_mut(),
+        };
+        call!(self.api, rx_streamer_make(&mut streamer.handle))?;
+        call!(self.api, rx_metadata_make(&mut streamer.about))?;
+        let mut channel = FIRST;
+        let mut args = stream_args(&mut channel);
+        call!(
+            self.api,
+            usrp_get_rx_stream(self.handle, &mut args, streamer.handle)
+        )?;
+        Ok(streamer)
+    }
+}
+
+/// Streams 16-bit samples on one channel.
+fn stream_args(channel: &mut usize) -> StreamArgs {
+    StreamArgs {
+        cpu_format: c"sc16".as_ptr(),
+        otw_format: c"sc16".as_ptr(),
+        args: c"".as_ptr(),
+        channel_list: channel,
+        n_channels: 1,
+    }
+}
+
+impl TuneRequest {
+    fn new(hz: f64, offset: f64) -> Self {
+        Self {
+            target_freq: hz,
+            rf_freq_policy: POLICY_MANUAL,
+            rf_freq: hz + offset,
+            dsp_freq_policy: POLICY_AUTO,
+            dsp_freq: 0.0,
+            args: c"".as_ptr(),
+        }
     }
 }
 
@@ -379,6 +466,82 @@ impl Drop for Streamer {
         }
         if !self.handle.is_null() {
             let _ = call!(self.api, tx_streamer_free(&mut self.handle));
+        }
+    }
+}
+
+/// A stream of samples from a radio.
+pub(crate) struct RxStreamer {
+    api: std::sync::Arc<Api>,
+    handle: Handle,
+    about: Handle,
+}
+
+// SAFETY: UHD lets a streamer move between threads.
+unsafe impl Send for RxStreamer {}
+
+/// What became of a read, as a code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadCode(pub c_int);
+
+impl ReadCode {
+    pub const OK: Self = Self(0);
+    pub const TIMEOUT: Self = Self(1);
+    pub const OVERFLOW: Self = Self(8);
+}
+
+impl RxStreamer {
+    pub fn start(&mut self) -> Result<(), UhdError> {
+        self.command(START)
+    }
+
+    pub fn stop(&mut self) -> Result<(), UhdError> {
+        self.command(STOP)
+    }
+
+    /// Reads samples, and returns how many came before `timeout` (s).
+    pub fn read(&mut self, iq: &mut [Iq16], timeout: f64) -> Result<(usize, ReadCode), UhdError> {
+        let mut samples: *mut c_void = iq.as_mut_ptr().cast();
+        let mut read = 0;
+        call!(
+            self.api,
+            rx_streamer_recv(
+                self.handle,
+                &mut samples,
+                iq.len(),
+                &mut self.about,
+                timeout,
+                false,
+                &mut read
+            )
+        )?;
+        let mut code = 0;
+        call!(self.api, rx_metadata_error_code(self.about, &mut code))?;
+        Ok((read, ReadCode(code)))
+    }
+
+    fn command(&mut self, mode: c_int) -> Result<(), UhdError> {
+        let command = StreamCommand {
+            mode,
+            samples: 0,
+            now: true,
+            seconds: 0,
+            fraction: 0.0,
+        };
+        call!(
+            self.api,
+            rx_streamer_issue_stream_cmd(self.handle, &command)
+        )
+    }
+}
+
+impl Drop for RxStreamer {
+    fn drop(&mut self) {
+        if !self.about.is_null() {
+            let _ = call!(self.api, rx_metadata_free(&mut self.about));
+        }
+        if !self.handle.is_null() {
+            let _ = call!(self.api, rx_streamer_free(&mut self.handle));
         }
     }
 }
