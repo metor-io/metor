@@ -13,5 +13,6 @@ workspace = true
 [dependencies]
 metor-component = { workspace = true }
 metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false }
+metor-sdr-contracts = { path = "../../metor-sdr/contracts" }
 nox = { workspace = true }
 zerocopy = { version = "0.8", features = ["derive"] }

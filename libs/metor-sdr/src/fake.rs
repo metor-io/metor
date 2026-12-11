@@ -4,13 +4,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use crate::Iq16;
 use crate::radio::{Monitor, RadioError, RadioEvent, Transmitter};
 use crate::timebase::{HostTime, RadioTime};
+use crate::{BLOCK_NANOS, Iq16};
+
+/// How long (ns) after it is started a paced radio's stream begins.
+const LEAD: i64 = 100_000_000;
+/// How much (ns) a paced radio queues.
+const QUEUE: i64 = 16_000_000;
 
 /// What the radio has been told, and how it should fail.
 #[derive(Default)]
 pub struct Log {
+    /// Whether it takes samples only as fast as a real radio, and when its
+    /// stream began, by the host's steady clock.
+    pub pace: Option<Pace>,
     pub gain: Option<f64>,
     pub starts: usize,
     pub last: Vec<Iq16>,
@@ -20,10 +28,23 @@ pub struct Log {
     pub gain_fails: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace {
+    pub start: i64,
+    pub sent: i64,
+}
+
 #[derive(Clone, Default)]
 pub struct Fake(Arc<Mutex<Log>>);
 
 impl Fake {
+    /// A radio that takes samples as fast as a real one would.
+    pub fn paced() -> Self {
+        let fake = Self::default();
+        fake.log().pace = Some(Pace::default());
+        fake
+    }
+
     pub fn log(&self) -> MutexGuard<'_, Log> {
         self.0.lock().unwrap()
     }
@@ -52,13 +73,31 @@ impl Transmitter for Fake {
         let mut log = self.log();
         result(log.start_fails)?;
         log.starts += 1;
-        Ok(RadioTime(0))
+        let Some(pace) = &mut log.pace else {
+            return Ok(RadioTime(0));
+        };
+        *pace = Pace {
+            start: HostTime::now().steady + LEAD,
+            sent: 0,
+        };
+        Ok(RadioTime(pace.start))
     }
 
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {
-        let mut log = self.log();
-        result(log.send_fails)?;
-        log.last = iq.to_vec();
+        let pace = {
+            let mut log = self.log();
+            result(log.send_fails)?;
+            log.last = iq.to_vec();
+            log.pace.as_mut().map(|pace| {
+                pace.sent += 1;
+                *pace
+            })
+        };
+        if let Some(pace) = pace {
+            let room = pace.start + (pace.sent - 1) * BLOCK_NANOS - QUEUE;
+            let wait = room - HostTime::now().steady;
+            thread::sleep(Duration::from_nanos(wait.max(0) as u64));
+        }
         Ok(())
     }
 

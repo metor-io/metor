@@ -7682,6 +7682,7 @@ version = "0.14.2"
 dependencies = [
  "metor-component",
  "metor-fsw-3",
+ "metor-sdr-contracts",
  "nox",
  "zerocopy",
 ]
@@ -7694,22 +7695,11 @@ dependencies = [
  "metor-fsw-3",
  "metor-gps-sim",
  "metor-gps-sim-contracts",
- "metor-gps-sim-uhd",
  "metor-sdr",
+ "metor-sdr-uhd",
  "schemars",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "metor-gps-sim-uhd"
-version = "0.14.2"
-dependencies = [
- "libloading",
- "metor-gps-sim",
- "metor-sdr",
- "serde_json",
- "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -7856,6 +7846,38 @@ dependencies = [
  "rand 0.9.5",
  "thiserror 2.0.20",
  "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-pack"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-sdr",
+ "metor-sdr-contracts",
+ "metor-sdr-uhd",
+ "schemars",
+ "serde",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-uhd"
+version = "0.14.2"
+dependencies = [
+ "libloading",
+ "metor-gps-sim",
+ "metor-sdr",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

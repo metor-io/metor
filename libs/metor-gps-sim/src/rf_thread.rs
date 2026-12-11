@@ -2,15 +2,15 @@
 
 use std::fmt::Display;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::thread;
+use std::time::Duration;
 
 use metor_sdr::power::PowerPlan;
-use metor_sdr::radio::{Monitor, RadioError, Transmitter};
-use metor_sdr::timebase::{HostTime, Reading};
+use metor_sdr::radio::{Monitor, Transmitter};
+use metor_sdr::rf_thread::{Worker, watch};
+use metor_sdr::timebase::HostTime;
 
 use crate::stream::{Input, Status, Stream};
 use crate::{Broadcast, Engine, EngineConfig, Epoch, Motion};
@@ -21,10 +21,6 @@ const INPUTS: usize = 256;
 const REPORTS: usize = 4;
 /// Steps between reports.
 const REPORT_STEPS: usize = 100;
-/// How often the radio's clock is read.
-const CLOCK_PERIOD: Duration = Duration::from_secs(1);
-/// How long the monitor waits for an event.
-const EVENT_WAIT: Duration = Duration::from_millis(100);
 /// How long to wait when there is nothing to do.
 const IDLE: Duration = Duration::from_millis(10);
 
@@ -87,46 +83,6 @@ impl RfThread {
     }
 }
 
-/// A thread that is stopped and waited for when dropped.
-struct Worker<R> {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<R>>,
-}
-
-impl<R: Send + 'static> Worker<R> {
-    fn spawn(name: &str, body: impl FnOnce(&AtomicBool) -> R + Send + 'static) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = thread::Builder::new()
-            .name(name.into())
-            .spawn(move || body(&stopped))?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl<R> Worker<R> {
-    fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-    }
-
-    /// What the thread returned, or none if it panicked.
-    fn join(mut self) -> Option<R> {
-        self.thread.take()?.join().ok()
-    }
-}
-
-impl<R> Drop for Worker<R> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 /// Sends the signal until stopped.
 fn transmit<T: Transmitter>(
     config: RfConfig,
@@ -176,52 +132,10 @@ fn first_motion(inputs: &Receiver<Input>, stop: &AtomicBool) -> Option<Motion> {
     None
 }
 
-/// Passes on what the radio says until stopped.
-fn watch<M: Monitor>(mut radio: M, inputs: &SyncSender<Input>, stop: &AtomicBool) {
-    let mut read: Option<Instant> = None;
-    while !stop.load(Ordering::Relaxed) {
-        let due = read.is_none_or(|at| at.elapsed() >= CLOCK_PERIOD);
-        let heard = if due {
-            read = Some(Instant::now());
-            read_clock(&mut radio).map(Some)
-        } else {
-            radio.event(EVENT_WAIT).map(|event| event.map(Input::Event))
-        };
-        match heard {
-            Ok(Some(input)) => pass_on(input, inputs, stop),
-            Ok(None) => {}
-            Err(error) => {
-                pass_on(Input::MonitorFailed(error), inputs, stop);
-                thread::sleep(EVENT_WAIT);
-            }
-        }
-    }
-}
-
-fn read_clock<M: Monitor>(radio: &mut M) -> Result<Input, RadioError> {
-    let before = HostTime::now();
-    let radio = radio.now()?;
-    let after = HostTime::now();
-    Ok(Input::Clock(Reading {
-        before,
-        radio,
-        after,
-    }))
-}
-
-/// Waits for room, as no fault may be lost.
-fn pass_on(input: Input, inputs: &SyncSender<Input>, stop: &AtomicBool) {
-    while !stop.load(Ordering::Relaxed) {
-        match inputs.try_send(input) {
-            Err(TrySendError::Full(_)) => thread::sleep(IDLE),
-            Ok(()) | Err(TrySendError::Disconnected(_)) => return,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::time::Instant;
 
     use super::*;
     use crate::reference;

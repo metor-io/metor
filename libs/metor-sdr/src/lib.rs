@@ -1,11 +1,13 @@
 //! Sends samples to a software-defined radio, and keeps the RF safe while it
 //! does. Nothing here is about what the samples are.
 
+pub mod ahead;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod iq;
 pub mod power;
 pub mod radio;
+pub mod rf_thread;
 pub mod sender;
 pub mod timebase;
 

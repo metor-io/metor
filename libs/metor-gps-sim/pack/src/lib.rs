@@ -9,8 +9,9 @@ pub use params::{Antenna, GpsSimParams, Ionosphere};
 pub use system::GpsSim;
 
 use metor_fsw_3::SystemTable;
-use metor_gps_sim_uhd::{B200, B200Monitor, Options};
+use metor_gps_sim::consts::L1_HZ;
 use metor_sdr::radio::{Monitor, Transmitter};
+use metor_sdr_uhd::{B200, B200Monitor, Options};
 
 /// Returns a table of `gps_sim`, which sends to a B200, and `gps_arm`.
 pub fn pack() -> SystemTable {
@@ -40,12 +41,12 @@ where
 fn open_b200(params: &GpsSimParams) -> Result<(B200, B200Monitor), String> {
     let mut options = Options {
         serial: params.serial.clone(),
-        ..Options::default()
+        ..Options::new(L1_HZ)
     };
     if let Some(library) = &params.uhd_library {
         options.library = library.into();
     }
-    metor_gps_sim_uhd::open(&options).map_err(|error| error.to_string())
+    metor_sdr_uhd::open(&options).map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "export")]

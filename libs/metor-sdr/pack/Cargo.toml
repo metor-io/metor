@@ -1,0 +1,32 @@
+[package]
+name = "metor-sdr-pack"
+license = "GPL-3.0-or-later"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The radio pack: sends a signal from a software-defined radio, when it is safe to"
+
+# The `export` feature adds the C ABI, so tests turn it off.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["export"]
+export = []
+
+[lints]
+workspace = true
+
+[dependencies]
+metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features = ["threads"] }
+metor-sdr = { path = ".." }
+metor-sdr-contracts = { path = "../contracts" }
+metor-sdr-uhd = { path = "../uhd" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+metor-fsw-3 = { path = "../../metor-fsw-3" }
+metor-sdr = { path = "..", features = ["fake"] }

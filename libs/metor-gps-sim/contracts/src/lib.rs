@@ -3,6 +3,8 @@
 use metor_fsw_3::{Fields, Frame, FrameMap, Timestamp};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+pub use metor_sdr_contracts::RfEnable;
+
 pub type V3 = nox::Vector<f64, 3, nox::ArrayRepr>;
 pub type Quat = nox::Quaternion<f64, nox::ArrayRepr>;
 
@@ -22,17 +24,6 @@ pub struct GpsTruth {
     /// How fast the body turns in the Earth-fixed frame, on its own axes
     /// (rad/s).
     pub omega_b: V3,
-}
-
-/// The operator still wants the RF on.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
-#[repr(C)]
-#[frame(name = "rf_enable")]
-pub struct RfEnable {
-    #[frame(timestamp)]
-    pub timestamp: Timestamp,
-    /// When the operator armed it (µs).
-    pub session: i64,
 }
 
 /// What the simulator is doing.
