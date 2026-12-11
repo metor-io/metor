@@ -71,10 +71,34 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::V3;
-    use crate::stream::tests::{engine, site, still};
+    use crate::{EngineConfig, Quat, V3, reference};
 
     const MS: i64 = 1_000_000;
+
+    fn engine() -> Engine {
+        let config = EngineConfig {
+            noise: Some(1),
+            ..Default::default()
+        };
+        let reference::Reference { time, .. } = reference::load();
+        Engine::new(&config, &reference::broadcast(), time, &site()).unwrap()
+    }
+
+    fn site() -> VehicleState {
+        VehicleState {
+            pos_ecef: reference::load().site,
+            body_to_ecef: Quat::identity(),
+        }
+    }
+
+    fn still(time: WallTime) -> Motion {
+        Motion {
+            time,
+            state: site(),
+            vel_ecef: V3::zeros(),
+            rate_body: V3::zeros(),
+        }
+    }
 
     #[test]
     fn test_the_vehicle_is_where_it_will_be_when_the_block_ends() {

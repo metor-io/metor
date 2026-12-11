@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use metor_gps_sim::engine::{SIGNAL_DBFS, STEP_SAMPLES};
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::stream::{Input, Session, Stream};
+use metor_gps_sim::signal::Signal;
 use metor_gps_sim::{
     Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, Motion, Quat, V3, VehicleState,
 };
 use metor_sdr::power::PowerPlan;
 use metor_sdr::radio::{RadioError, Transmitter};
+use metor_sdr::sender::{Input, Sender, Session};
 use metor_sdr::timebase::{HostTime, RadioTime, Reading};
 
 struct Counting;
@@ -88,25 +89,28 @@ fn check_engine() {
     assert_no_allocations(|| engine.step(&state, &faults, &mut iq).unwrap());
 }
 
-fn check_stream() {
+/// A block made and sent, as the `gps_sim` and `radio` systems would.
+fn check_signal_and_sender() {
     let plan = PowerPlan {
         attenuation: 30.0,
         level: -85.0,
         signal: SIGNAL_DBFS,
     };
-    let mut stream = Stream::new(Quiet, engine(), &plan, motion()).unwrap();
-    stream.step(HostTime::now()).unwrap();
+    let mut signal = Signal::new(engine(), motion());
+    let mut sender = Sender::new(Quiet, &plan).unwrap();
     assert_no_allocations(|| {
         let now = HostTime::now();
-        stream.apply(Input::Motion(motion()));
-        stream.apply(Input::Armed(Session(1), now));
-        stream.apply(Input::Clock(Reading {
+        signal.apply(motion());
+        sender.apply(Input::Armed(Session(1), now));
+        sender.apply(Input::Clock(Reading {
             before: now,
             radio: RadioTime(now.steady),
             after: now,
         }));
-        assert!(stream.step(now).unwrap());
-        assert!(stream.status(now).radio.rf.is_ok());
+        let next = sender.next(now).unwrap();
+        let block = signal.make(now.wall, &next).unwrap();
+        assert!(sender.send(now, Some(block)));
+        assert!(sender.status(now).rf.is_ok());
     });
 }
 
@@ -122,5 +126,5 @@ fn motion() -> Motion {
 #[test]
 fn test_steps_do_not_allocate() {
     check_engine();
-    check_stream();
+    check_signal_and_sender();
 }

@@ -296,7 +296,19 @@ skipped, as it could not be sent in time. The lead covers a cycle 20 ms late.
   a late cycle and a new run.
 - A stale vehicle state makes blocks that are not valid.
 
-### 5. The bench
+### 5. The bench — done
+
+The loopback test makes blocks as `gps_sim` does and hands them to
+`metor_sdr::rf_thread`, as `radio` does, and fails if one is missing while
+armed. `Stream` and the old RF thread are gone.
+
+- `just gps-check` passed, all six decodes in 28 s.
+- The bench ran 605 s on the B200, never armed, with a stand-in for the
+  receiver. The radio streamed one run throughout, sent 604 s of blocks with no
+  underrun, and its gain stayed at zero. `gps_sim` made 604 s of signal, none
+  of it stale. After the first second at least 23.4 ms was waiting to leave.
+  Nothing but the missing receiver raised an alarm.
+- The silent loopback heard 20.1 s of 20, with the floor at -52.4 dBFS.
 
 Move `bench.py`, its `check`, and the loopback test. `Publish` lists its ports,
 so that samples are not recorded: an hour of them is 58 GB.
