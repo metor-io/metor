@@ -1,0 +1,32 @@
+[package]
+name = "gps-bench-systems"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The gps_bench pack: a fixed site, and a check of a receiver's fixes"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The `export` feature adds the C ABI, so tests turn it off.
+[features]
+default = ["export"]
+export = []
+
+[lints]
+workspace = true
+
+[dependencies]
+metor-fsw-3 = { path = "../../../../libs/metor-fsw-3", default-features = false }
+metor-gps-sim = { path = "../../../../libs/metor-gps-sim" }
+metor-gps-sim-contracts = { path = "../../../../libs/metor-gps-sim/contracts" }
+metor-ublox = { path = "../../../../libs/metor-ublox", default-features = false }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+metor-fsw-3 = { path = "../../../../libs/metor-fsw-3" }
+serde_json = "1"

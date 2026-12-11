@@ -13,9 +13,9 @@ pub struct UbloxParams {
     /// The time between fixes (ms), at least 40.
     #[serde(default = "default_period")]
     pub period_ms: u16,
-    /// How the vehicle is expected to move.
+    /// How the vehicle is expected to move, or none for `portable`.
     #[serde(default)]
-    pub dynamic_model: DynamicModel,
+    pub dynamic_model: Option<DynamicModel>,
     /// Have the receiver forget where and when it is when it is connected, as
     /// it must when simulated time jumps.
     #[serde(default)]
@@ -124,7 +124,7 @@ fn constellations(params: &UbloxParams) -> Vec<u8> {
 }
 
 fn outputs(params: &UbloxParams) -> Vec<u8> {
-    let model = u16::from(params.dynamic_model.code());
+    let model = u16::from(params.dynamic_model.unwrap_or_default().code());
     let mut values = vec![(PERIOD, params.period_ms), (DYNAMIC_MODEL, model)];
     for (keys, value) in [(UBX_OUT, 1), (NMEA_OUT, 0), (PVT_OUT, 1), (SAT_OUT, 1)] {
         values.extend(keys.map(|key| (key, value)));
@@ -212,6 +212,14 @@ mod tests {
     #[test]
     fn test_models_are_named() {
         let params: UbloxParams = from_value(json!({"dynamic_model": "airborne_4g"})).unwrap();
-        assert_eq!(params.dynamic_model.code(), 8);
+        assert_eq!(params.dynamic_model, Some(DynamicModel::Airborne4g));
+    }
+
+    /// As the Python config gives what is left out.
+    #[test]
+    fn test_no_model_is_portable() {
+        let params: UbloxParams = from_value(json!({"dynamic_model": null})).unwrap();
+        let portable = [0x21, 0x00, 0x11, 0x20, 0];
+        assert!(outputs(&params).windows(5).any(|w| w == portable));
     }
 }

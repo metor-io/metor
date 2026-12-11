@@ -1,0 +1,56 @@
+# gps-bench
+
+Sends a GPS receiver the signals of a place it is not at, and checks that it
+fixes there. A USRP B200 sends them, over a cable, to a SparkFun NEO-M9N.
+
+```
+systems/bench/    the site and check systems
+bench.py          the bench at 100 Hz, and a db for a panel
+```
+
+## Wiring
+
+**Only ever send over a cable.** GPS signals sent over the air are illegal
+almost everywhere, and mislead every receiver that hears them.
+
+```
+B200 TX/RX ── 30 dB attenuator ── DC block ── NEO-M9N antenna input
+```
+
+- `ATTENUATION_DB` in `bench.py` must be what is fitted. The power sent depends
+  on it.
+- The DC block keeps the receiver's antenna supply out of the B200.
+
+## Running
+
+```
+just gps-bench
+```
+
+Nothing is sent until the `gps` channel is started from a panel on
+`127.0.0.1:2250`. Stopping or aborting it stops the signal. After a fault, stop
+it, reset it, and start it again.
+
+| Variable | Is | Or else |
+|---|---|---|
+| `METOR_GPS_BENCH_RECEIVER` | The receiver's serial port | `/dev/ttyACM0` |
+| `METOR_GPS_BENCH_DB` | Where to keep the recording | It is deleted at the end |
+| `METOR_GPS_BENCH_PORTS` | The publish and db ports | `2240,2250` |
+
+## The check
+
+A run begins when the RF comes on, and `check` writes how it goes to
+`bench.check.bench`. By default it passes if:
+
+- the first fix comes within two minutes;
+- for an hour after, there is a fix every second;
+- 95% of fixes are within 5 m, and none is past 10 m;
+- the radio never runs out of signal.
+
+`cn0_error` is how far the C/N0 heard is above what was sent, and `strangers`
+counts satellites heard that were not sent, which would be the real sky getting
+in.
+
+## Tests
+
+`cargo test -p gps-bench-systems` needs no hardware.

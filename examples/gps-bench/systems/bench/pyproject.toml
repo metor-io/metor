@@ -1,0 +1,29 @@
+# The gps_bench pack as a Python distribution. `uv sync` runs the build
+# backend, which writes the typed module and the host library to
+# `.metor/gps_bench_pack/` and adds it to the venv.
+
+[project]
+name = "gps-bench-pack"
+version = "0.1.0"
+description = "The site and check systems of the gps-bench example"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["metor-build"]
+build-backend = "metor_build"
+
+[tool.metor.pack]
+id = "gps_bench"
+
+[tool.uv.sources]
+metor-build = { path = "../../../../libs/metor-fsw-3/python/metor-build" }
+
+# Rebuild when the pack or what it is made of changes.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "../../../../libs/metor-gps-sim/contracts/src/**/*.rs" },
+    { file = "../../../../libs/metor-ublox/src/**/*.rs" },
+]
