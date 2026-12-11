@@ -9,8 +9,8 @@ pub use params::{Antenna, GpsSimParams, Ionosphere};
 pub use system::GpsSim;
 
 use metor_fsw_3::SystemTable;
-use metor_gps_sim::radio::{Monitor, Transmitter};
 use metor_gps_sim_uhd::{B200, B200Monitor, Options};
+use metor_sdr::radio::{Monitor, Transmitter};
 
 /// Returns a table of `gps_sim`, which sends to a B200, and `gps_arm`.
 pub fn pack() -> SystemTable {

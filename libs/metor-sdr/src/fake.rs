@@ -10,7 +10,7 @@ use crate::timebase::{HostTime, RadioTime};
 
 /// What the radio has been told, and how it should fail.
 #[derive(Default)]
-pub(crate) struct Log {
+pub struct Log {
     pub gain: Option<f64>,
     pub starts: usize,
     pub last: Vec<Iq16>,
@@ -21,7 +21,7 @@ pub(crate) struct Log {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Fake(Arc<Mutex<Log>>);
+pub struct Fake(Arc<Mutex<Log>>);
 
 impl Fake {
     pub fn log(&self) -> MutexGuard<'_, Log> {

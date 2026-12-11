@@ -9032,6 +9032,7 @@ version = "0.14.2"
 dependencies = [
  "approx",
  "hifitime",
+ "metor-sdr",
  "nox",
  "rand 0.9.5",
  "rand_distr 0.5.1",
@@ -9058,6 +9059,7 @@ dependencies = [
  "metor-gps-sim",
  "metor-gps-sim-contracts",
  "metor-gps-sim-uhd",
+ "metor-sdr",
  "schemars",
  "serde",
  "serde_json",
@@ -9069,6 +9071,7 @@ version = "0.14.2"
 dependencies = [
  "libloading",
  "metor-gps-sim",
+ "metor-sdr",
  "serde_json",
  "thiserror 2.0.20",
 ]
@@ -9222,6 +9225,16 @@ dependencies = [
  "postcard",
  "postcard-schema",
  "serde",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr"
+version = "0.14.2"
+dependencies = [
+ "approx",
+ "rand 0.9.5",
+ "thiserror 2.0.20",
  "zerocopy",
 ]
 

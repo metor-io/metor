@@ -6,12 +6,12 @@ use metor_fsw_3::{
     AlarmCell, AlarmSpec, Alarms, FrameMap, Input, Log, MakeError, Output, ParamError, Timestamp,
     system,
 };
-use metor_gps_sim::radio::{Monitor, Transmitter};
 use metor_gps_sim::rf_thread::RfThread;
 use metor_gps_sim::stream::{self, Muted, Session, Status};
-use metor_gps_sim::timebase::{HostTime, WallTime};
 use metor_gps_sim::{Motion, SatelliteView, VehicleState};
 use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, RfEnable, Satellite};
+use metor_sdr::radio::{Monitor, Transmitter};
+use metor_sdr::timebase::{HostTime, WallTime};
 
 use crate::GpsSimParams;
 
@@ -136,7 +136,7 @@ impl GpsSim {
         alarms.check_with(&mut self.radio_lost, &RADIO_LOST, lost.is_some(), |m| {
             write!(m, "{}", lost.unwrap_or_default())
         });
-        let muted = self.status.and_then(|status| status.rf.err());
+        let muted = self.status.and_then(|status| status.radio.rf.err());
         let fault = match muted {
             Some(Muted::Fault(fault)) => Some(fault),
             _ => None,
@@ -144,7 +144,7 @@ impl GpsSim {
         alarms.check_with(&mut self.rf_fault, &RF_FAULT, fault.is_some(), |m| {
             fault.map_or(Ok(()), |fault| write!(m, "{fault}"))
         });
-        let no_truth = muted == Some(Muted::NoState);
+        let no_truth = muted == Some(Muted::Invalid);
         alarms.check(&mut self.no_truth, &NO_TRUTH, no_truth);
     }
 }
@@ -194,18 +194,18 @@ fn motion(truth: &GpsTruth) -> Motion {
 fn describe(status: &Status, now: Timestamp) -> GpsSimStatus {
     GpsSimStatus {
         timestamp: now,
-        rf_on: status.rf.is_ok().into(),
-        muted: match status.rf {
+        rf_on: status.radio.rf.is_ok().into(),
+        muted: match status.radio.rf {
             Ok(()) => 0,
             Err(Muted::NotArmed) => 1,
-            Err(Muted::NoState) => 2,
+            Err(Muted::Invalid) => 2,
             Err(Muted::NoClock) => 3,
             Err(Muted::NoStream) => 4,
             Err(Muted::Fault(_)) => 5,
         },
-        gain: status.gain,
-        underruns: status.underruns,
-        sent: status.sent as f64 * 1e-3,
+        gain: status.radio.gain,
+        underruns: status.radio.underruns,
+        sent: status.radio.sent as f64 * 1e-3,
         satellites: status.sky.iter().flatten().count() as u64,
     }
 }

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 hifitime = "4.0"
+metor-sdr = { path = "../metor-sdr" }
 nox = { workspace = true }
 rand = { version = "0.9", default-features = false, features = ["small_rng"] }
 rand_distr = { version = "0.5", default-features = false }
@@ -20,3 +21,4 @@ zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
 approx = "0.5"
+metor-sdr = { path = "../metor-sdr", features = ["fake"] }

@@ -3,14 +3,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use metor_gps_sim::engine::STEP_SAMPLES;
+use metor_gps_sim::engine::{SIGNAL_DBFS, STEP_SAMPLES};
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::radio::{RadioError, Transmitter};
 use metor_gps_sim::stream::{Input, Session, Stream};
-use metor_gps_sim::timebase::{HostTime, RadioTime, Reading};
 use metor_gps_sim::{
     Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, Motion, Quat, V3, VehicleState,
 };
+use metor_sdr::power::PowerPlan;
+use metor_sdr::radio::{RadioError, Transmitter};
+use metor_sdr::timebase::{HostTime, RadioTime, Reading};
 
 struct Counting;
 
@@ -88,8 +89,13 @@ fn check_engine() {
 }
 
 fn check_stream() {
-    let mut stream = Stream::new(Quiet, engine(), 36.0, motion());
-    stream.step(HostTime::now());
+    let plan = PowerPlan {
+        attenuation: 30.0,
+        level: -85.0,
+        signal: SIGNAL_DBFS,
+    };
+    let mut stream = Stream::new(Quiet, engine(), &plan, motion()).unwrap();
+    stream.step(HostTime::now()).unwrap();
     assert_no_allocations(|| {
         let now = HostTime::now();
         stream.apply(Input::Motion(motion()));
@@ -99,8 +105,8 @@ fn check_stream() {
             radio: RadioTime(now.steady),
             after: now,
         }));
-        assert!(stream.step(now));
-        assert!(stream.status(now).rf.is_ok());
+        assert!(stream.step(now).unwrap());
+        assert!(stream.status(now).radio.rf.is_ok());
     });
 }
 

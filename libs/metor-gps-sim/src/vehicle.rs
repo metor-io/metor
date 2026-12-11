@@ -1,7 +1,7 @@
 //! The vehicle that carries the antenna.
 
-use crate::timebase::WallTime;
 use crate::{Quat, V3};
+use metor_sdr::timebase::WallTime;
 
 /// The vehicle at one time.
 #[derive(Clone, Copy, Debug)]

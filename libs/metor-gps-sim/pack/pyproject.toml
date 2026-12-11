@@ -27,4 +27,5 @@ cache-keys = [
     { file = "../src/**/*.rs" },
     { file = "../contracts/src/**/*.rs" },
     { file = "../uhd/src/**/*.rs" },
+    { file = "../../metor-sdr/src/**/*.rs" },
 ]

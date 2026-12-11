@@ -1,0 +1,23 @@
+[package]
+name = "metor-sdr"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "Sends samples to a software-defined radio, when it is safe to"
+
+[lints]
+workspace = true
+
+[features]
+# A stand-in radio, for tests.
+fake = []
+
+[dependencies]
+thiserror = "2.0"
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+approx = "0.5"
+rand = { version = "0.9", default-features = false, features = ["small_rng"] }

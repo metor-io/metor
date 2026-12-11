@@ -15,9 +15,9 @@ use metor_fsw_3::serde_json::{Value, json};
 use metor_fsw_3::{ChannelName, Input, Output, Timestamp, system};
 use metor_gps_sim::Iq16;
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::radio::{Monitor, RadioError, RadioEvent, Transmitter};
-use metor_gps_sim::timebase::{HostTime, RadioTime};
 use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Quat, V3};
+use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Transmitter};
+use metor_sdr::timebase::{HostTime, RadioTime};
 
 /// What the stand-in radio was told.
 #[derive(Default)]
