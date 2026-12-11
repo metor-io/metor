@@ -5366,10 +5366,10 @@ name = "gps-bench-systems"
 version = "0.14.2"
 dependencies = [
  "metor-fsw-3",
+ "metor-gnss-contracts",
  "metor-gps-sim",
  "metor-gps-sim-contracts",
  "metor-sdr-contracts",
- "metor-ublox",
  "schemars",
  "serde",
  "serde_json",
@@ -7664,6 +7664,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-gnss-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "zerocopy",
+]
+
+[[package]]
 name = "metor-gps-sim"
 version = "0.14.2"
 dependencies = [
@@ -7906,6 +7914,7 @@ dependencies = [
  "libc",
  "metor-component",
  "metor-fsw-3",
+ "metor-gnss-contracts",
  "schemars",
  "serde",
  "serde_json",

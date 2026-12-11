@@ -11,7 +11,7 @@ use metor_gps_sim::V3;
 use metor_gps_sim::geodesy::Geodetic;
 use metor_gps_sim_contracts::{GpsSky, GpsTruth, Satellite};
 use metor_sdr_contracts::RadioState;
-use metor_ublox::{GnssFix, GnssSatellite, GnssSky};
+use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
 use serde_json::{Value, json};
 
 /// The cycle period (µs).

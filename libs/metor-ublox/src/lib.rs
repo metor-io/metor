@@ -7,7 +7,7 @@ pub mod nav;
 mod settings;
 pub mod ubx;
 
-pub use frames::{GnssFix, GnssSatellite, GnssSky};
+pub use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
 pub use settings::{DynamicModel, UbloxParams};
 
 use metor_fsw_3::SystemTable;

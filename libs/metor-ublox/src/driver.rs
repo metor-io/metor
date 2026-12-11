@@ -9,7 +9,9 @@ use metor_fsw_3::{
     FrameMap, IoInit, Log, MakeError, Output, ParamError, Seq, SeqError, Timestamp, sequence,
 };
 
-use crate::frames::{GnssFix, GnssSky};
+use metor_gnss_contracts::{GnssFix, GnssSky};
+
+use crate::frames::{self, fix};
 use crate::nav::{Pvt, satellites};
 use crate::settings::{Settings, UbloxParams};
 use crate::ubx::{ACK, CFG_VALSET, Deframer, MAX_PUSH, Message, NAV_PVT, NAV_SAT};
@@ -180,7 +182,7 @@ struct Outputs<'a> {
 impl Outputs<'_> {
     fn write_fix(&mut self, payload: &[u8], now: Timestamp) {
         if let Some(pvt) = Pvt::decode(payload) {
-            let _ = self.gnss_fix.write(&GnssFix::new(now, &pvt));
+            let _ = self.gnss_fix.write(&fix(now, &pvt));
         }
     }
 
@@ -198,7 +200,7 @@ impl Outputs<'_> {
                 gps().count(),
                 |m| {
                     for satellite in gps() {
-                        m.insert(satellite.id, &satellite.into())?;
+                        m.insert(satellite.id, &frames::satellite(satellite))?;
                     }
                     Ok(())
                 },
