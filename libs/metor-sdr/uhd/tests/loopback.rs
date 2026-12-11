@@ -18,10 +18,12 @@ use std::time::{Duration, Instant};
 use metor_gps_sim::consts::L1_HZ;
 use metor_gps_sim::engine::{SAMPLE_RATE, SIGNAL_DBFS, STEP_SAMPLES};
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::rf_thread::{RfConfig, RfThread};
-use metor_gps_sim::stream::{Input, Session, Status};
-use metor_gps_sim::{Broadcast, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
+use metor_gps_sim::signal::Signal;
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
+use metor_sdr::ahead::Ahead;
 use metor_sdr::power::PowerPlan;
+use metor_sdr::rf_thread::{Queued, Report, RfThread};
+use metor_sdr::sender::{Input, Session};
 use metor_sdr::timebase::HostTime;
 use metor_sdr_uhd::{B200Receiver, Options, open_loopback};
 use receiver::{Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
@@ -53,13 +55,18 @@ const MIN_RISE: f64 = 3.0;
 
 /// Milliseconds of samples that may wait to be written.
 const WAITING: usize = 2_000;
+/// How far ahead (ns) of the radio blocks are made, as `gps_sim` makes them.
+const LEAD: i64 = 40_000_000;
 
-/// A simulator, and what it heard itself say.
+/// A simulator, and what it heard itself say. It makes blocks and hands them
+/// to the radio as the `gps_sim` and `radio` systems do.
 struct Rig {
     rf: RfThread,
+    signal: Signal,
+    ahead: Ahead,
     state: VehicleState,
     recording: Recording,
-    status: Option<Status>,
+    report: Option<Report>,
     began: Instant,
 }
 
@@ -75,20 +82,20 @@ impl Rig {
             noise: Some(1),
             ..EngineConfig::default()
         };
-        let config = RfConfig {
-            engine,
-            broadcast: Broadcast::from_rinex(RINEX).unwrap(),
-            start: Epoch::from_gpst_seconds(START),
-            power,
-        };
+        let broadcast = Broadcast::from_rinex(RINEX).unwrap();
+        let start = Epoch::from_gpst_seconds(START);
+        let engine = Engine::new(&engine, &broadcast, start, &state).unwrap();
         let (radio, monitor, receiver) = open_loopback(&Options::new(L1_HZ), RX_GAIN).unwrap();
         let recording = Recording::start(receiver, out);
         let open = move || Ok::<_, String>((radio, monitor));
+        let motion = still(state, HostTime::now());
         Self {
-            rf: RfThread::spawn(config, open).unwrap(),
+            rf: RfThread::spawn(power, open).unwrap(),
+            signal: Signal::new(engine, motion),
+            ahead: Ahead::new(LEAD),
             state,
             recording,
-            status: None,
+            report: None,
             began: Instant::now(),
         }
     }
@@ -108,24 +115,35 @@ impl Rig {
         mean_power(from, self.recording.heard())
     }
 
+    /// A 10 ms cycle.
     fn step(&mut self, session: Option<Session>) {
         let now = HostTime::now();
-        let motion = Motion {
-            time: now.wall,
-            state: self.state,
-            vel_ecef: V3::zeros(),
-            rate_body: V3::zeros(),
-        };
-        self.rf.send(Input::Motion(motion));
+        self.signal.apply(still(self.state, now));
         if let Some(session) = session {
             self.rf.send(Input::Armed(session, now));
         }
-        self.status = self.rf.report().unwrap().or(self.status);
-        let status = self.status.map(|status| status.radio.rf);
-        if session.is_some() && self.began.elapsed() > Duration::from_secs(10) {
-            assert_eq!(status, Some(Ok(())), "the RF is not on");
+        self.report = self.rf.report().unwrap().or(self.report);
+        if let Some(mark) = self.report.and_then(|report| report.mark) {
+            while let Some(next) = self.ahead.next(&mark, now.wall) {
+                let block = self.signal.make(now.wall, &next).unwrap();
+                assert!(self.rf.queue(Queued {
+                    run: block.run,
+                    first: block.first,
+                    valid: block.valid,
+                    samples: block.samples.to_vec(),
+                }));
+            }
         }
-        assert_eq!(self.status.map_or(0, |status| status.radio.underruns), 0);
+        let radio = self.report.map(|report| report.radio);
+        if session.is_some() && self.began.elapsed() > Duration::from_secs(10) {
+            assert_eq!(
+                radio.map(|radio| radio.rf),
+                Some(Ok(())),
+                "the RF is not on"
+            );
+        }
+        let ran_out = radio.map_or(0, |radio| radio.underruns + radio.starved);
+        assert_eq!(ran_out, 0, "the radio ran out of signal");
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -133,6 +151,16 @@ impl Rig {
     fn finish(self) {
         drop(self.rf);
         self.recording.finish();
+    }
+}
+
+/// A vehicle at `state`, standing still, as of `now`.
+fn still(state: VehicleState, now: HostTime) -> Motion {
+    Motion {
+        time: now.wall,
+        state,
+        vel_ecef: V3::zeros(),
+        rate_body: V3::zeros(),
     }
 }
 

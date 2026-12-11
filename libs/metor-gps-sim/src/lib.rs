@@ -16,10 +16,8 @@ pub mod observe;
 mod prn;
 #[cfg(test)]
 mod reference;
-pub mod rf_thread;
 pub mod rinex;
 pub mod signal;
-pub mod stream;
 mod synthetic;
 pub mod vehicle;
 
