@@ -198,7 +198,11 @@ impl Conns {
             ep: ep.clone(),
             listener: Listening::Down,
             next: Slot::Idle(peer),
-            pause: Pause::new(if config.dialing { Backoff::doubling() } else { Backoff::fixed() }),
+            pause: Pause::new(if config.dialing {
+                Backoff::doubling()
+            } else {
+                Backoff::fixed()
+            }),
             refused: None,
             seed: seed.into(),
             slots: slots.into_iter().map(|b| Conn::new(b, tables)).collect(),

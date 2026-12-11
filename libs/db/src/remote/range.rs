@@ -33,10 +33,7 @@ use crate::{
     time_series::TimeSeries,
 };
 
-use super::{
-    HydratePriority, Hydrator,
-    hydrate::Request,
-};
+use super::{HydratePriority, Hydrator, hydrate::Request};
 
 /// Most bytes one range fetch asks for: a limit sized to a fragment. A
 /// wider range is paged by asking again for what is still missing.

@@ -65,7 +65,9 @@ impl UringOs {
             .checked_mul(2)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(u32::checked_next_power_of_two)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops"))?;
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops")
+            })?;
         let slot = || Slot {
             // SAFETY: all-zero is a valid `Msg`; `entry` fills it before use.
             msg: unsafe { core::mem::zeroed::<Msg>() },

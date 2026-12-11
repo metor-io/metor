@@ -106,11 +106,16 @@ impl<'a> DefIndex<'a> {
                 .envelope
                 .targets
                 .iter()
-                .any(|m| m.namespace() == target) { DeployError::NoSuchLink {
-                from,
-                target,
-                link: link.to_string(),
-            } } else { DeployError::NoSuchTarget { from, target } }
+                .any(|m| m.namespace() == target)
+            {
+                DeployError::NoSuchLink {
+                    from,
+                    target,
+                    link: link.to_string(),
+                }
+            } else {
+                DeployError::NoSuchTarget { from, target }
+            }
         })
     }
 

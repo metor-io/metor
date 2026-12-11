@@ -266,7 +266,11 @@ impl Buf {
     /// The span an op on this buffer names: the whole capacity for an op
     /// that fills it, the filled bytes otherwise.
     pub(crate) fn span_for(&self, op: &Op) -> Span {
-        if op.fills() { self.span } else { Span::new(self.span.off() + self.start, self.len) }
+        if op.fills() {
+            self.span
+        } else {
+            Span::new(self.span.off() + self.start, self.len)
+        }
     }
 
     /// The end of the filled bytes, from the span's start.

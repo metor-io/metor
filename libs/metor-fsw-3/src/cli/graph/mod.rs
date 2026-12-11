@@ -58,7 +58,11 @@ pub fn graph(args: Graph, ui: &Ui) -> Result<(), RunError> {
             )
         })
         .collect();
-    let detail = if args.ports { Detail::Ports } else { Detail::Systems };
+    let detail = if args.ports {
+        Detail::Ports
+    } else {
+        Detail::Systems
+    };
     match (args.text, ui.format) {
         (Some(Text::Mermaid), _) => {
             let within = within(&links, &chosen);

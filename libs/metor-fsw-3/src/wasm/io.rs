@@ -98,7 +98,11 @@ impl IoCopy {
                 });
             }
             if op.drains()
-                && !self.reads.iter().flatten().any(|r| overlaps(r.span, sqe.buf))
+                && !self
+                    .reads
+                    .iter()
+                    .flatten()
+                    .any(|r| overlaps(r.span, sqe.buf))
                 && let Some((base, len)) = self.mirror.region()
             {
                 copy(

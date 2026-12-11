@@ -388,9 +388,20 @@ mod tests {
         let lib = br#"{"reason":"compiler-artifact","target":{"name":"nalgebra","kind":["lib"]}}"#;
         let script = br#"{"reason":"compiler-artifact","target":{"name":"build-script-build","kind":["custom-build"]}}"#;
         let note = br#"{"reason":"compiler-message","target":{"name":"nalgebra","kind":["lib"]}}"#;
-        assert_eq!(CargoMessage::parse(lib).and_then(|m| m.artifact_name().map(str::to_string)).as_deref(), Some("nalgebra"));
-        assert_eq!(CargoMessage::parse(script).and_then(|m| m.artifact_name().map(str::to_string)), None);
-        assert_eq!(CargoMessage::parse(note).and_then(|m| m.artifact_name().map(str::to_string)), None);
+        assert_eq!(
+            CargoMessage::parse(lib)
+                .and_then(|m| m.artifact_name().map(str::to_string))
+                .as_deref(),
+            Some("nalgebra")
+        );
+        assert_eq!(
+            CargoMessage::parse(script).and_then(|m| m.artifact_name().map(str::to_string)),
+            None
+        );
+        assert_eq!(
+            CargoMessage::parse(note).and_then(|m| m.artifact_name().map(str::to_string)),
+            None
+        );
         assert!(CargoMessage::parse(b"not json").is_none());
     }
 
@@ -400,8 +411,16 @@ mod tests {
             br#"{"reason":"compiler-message","message":{"level":"error","rendered":"error: nope\n"}}"#;
         let warning =
             br#"{"reason":"compiler-message","message":{"level":"warning","rendered":"warning: hm\n"}}"#;
-        assert_eq!(CargoMessage::parse(error).and_then(|m| m.rendered_error().map(str::to_string)).as_deref(), Some("error: nope\n"));
-        assert_eq!(CargoMessage::parse(warning).and_then(|m| m.rendered_error().map(str::to_string)), None);
+        assert_eq!(
+            CargoMessage::parse(error)
+                .and_then(|m| m.rendered_error().map(str::to_string))
+                .as_deref(),
+            Some("error: nope\n")
+        );
+        assert_eq!(
+            CargoMessage::parse(warning).and_then(|m| m.rendered_error().map(str::to_string)),
+            None
+        );
         assert!(CargoMessage::parse(b"{}").is_none());
     }
 
@@ -438,7 +457,10 @@ mod tests {
             .replace('\n', "");
         let module = PathBuf::from("/t/wasm32-unknown-unknown/release/echo_pack.wasm");
         assert_eq!(last_artifact(line.as_bytes(), is_wasm_file), Some(module));
-        assert_eq!(last_artifact(ARTIFACT.replace('\n', "").as_bytes(), is_wasm_file), None);
+        assert_eq!(
+            last_artifact(ARTIFACT.replace('\n', "").as_bytes(), is_wasm_file),
+            None
+        );
     }
 
     #[test]

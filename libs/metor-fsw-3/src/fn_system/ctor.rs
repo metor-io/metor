@@ -116,11 +116,23 @@ macro_rules! impl_ctor {
 }
 
 impl_ctor!(no_params (), Fn() -> S, |f, _io| Ok(f()));
-impl_ctor!(no_params (WithIo,), Fn(&mut IoInit<'_>) -> Result<S, MakeError>, |f, io| f(io));
+impl_ctor!(
+    no_params(WithIo,),
+    Fn(&mut IoInit<'_>) -> Result<S, MakeError>,
+    |f, io| f(io)
+);
 impl_ctor!(params (P,), Fn(P) -> S, |f, p, _io, _b| Ok(f(p)));
 impl_ctor!(params (P, MakeError), Fn(P) -> Result<S, MakeError>, |f, p, _io, _b| f(p));
-impl_ctor!(params (P, WithIo), Fn(P, &mut IoInit<'_>) -> Result<S, MakeError>, |f, p, io, _b| f(p, io));
-impl_ctor!(params (P, WithDef), Fn(P, &Bound<'_>) -> Result<S, MakeError>, |f, p, _io, b| f(p, b));
+impl_ctor!(
+    params(P, WithIo),
+    Fn(P, &mut IoInit<'_>) -> Result<S, MakeError>,
+    |f, p, io, _b| f(p, io)
+);
+impl_ctor!(
+    params(P, WithDef),
+    Fn(P, &Bound<'_>) -> Result<S, MakeError>,
+    |f, p, _io, b| f(p, b)
+);
 
 #[cfg(test)]
 mod tests {

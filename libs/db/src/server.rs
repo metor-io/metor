@@ -36,15 +36,8 @@ use tracing::{debug, info, trace, warn};
 use zerocopy::IntoBytes;
 
 use crate::{
-    AtomicTimestampExt, Component, ComponentSchema, DB, Error,
-    manifest,
-    msg_log::MsgLog,
-    remote,
-    seal::SealRecord,
-    series,
-    store,
-    time_series,
-    vtable_stream::handle_vtable_stream,
+    AtomicTimestampExt, Component, ComponentSchema, DB, Error, manifest, msg_log::MsgLog, remote,
+    seal::SealRecord, series, store, time_series, vtable_stream::handle_vtable_stream,
 };
 
 pub struct Server {
@@ -292,7 +285,8 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             let stream = m.parse::<Stream>()?;
             let tx = tx.tx.clone();
             let db = db.clone();
-            conn.tasks.push(handle_stream(tx, stream, db, m.req_id).drop_guard());
+            conn.tasks
+                .push(handle_stream(tx, stream, db, m.req_id).drop_guard());
         }
         Packet::Msg(m) if m.id == SetStreamState::ID => {
             let set_stream_state = m.parse::<SetStreamState>()?;
@@ -872,9 +866,8 @@ async fn handle_msg_sync<A: AsyncWrite + 'static>(
         });
         for (id, log) in fresh {
             visited.insert(id);
-            _tasks.push(
-                stellarator::spawn(sync_msg_log(sink.clone(), id, log, req_id)).drop_guard(),
-            );
+            _tasks
+                .push(stellarator::spawn(sync_msg_log(sink.clone(), id, log, req_id)).drop_guard());
         }
         db.metadata_gen.wait().await;
     }
@@ -1339,7 +1332,8 @@ impl DBVisitor {
                 continue;
             };
             offset += PrimType::U64.padding(offset);
-            let op = builder::timestamp(builder::raw_table(offset as u32, 8), entity.as_vtable_op());
+            let op =
+                builder::timestamp(builder::raw_table(offset as u32, 8), entity.as_vtable_op());
             offset += size_of::<Timestamp>();
             offset += entity.schema.prim_type.padding(offset);
             let len = entity.schema.size();

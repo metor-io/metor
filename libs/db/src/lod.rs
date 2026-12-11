@@ -630,7 +630,10 @@ impl Level {
         let (settled, settle_wait) = match self.behind {
             Some((generation, since)) if generation == manifest.generation => {
                 let elapsed = since.elapsed();
-                (elapsed >= BEHIND_SETTLE, BEHIND_SETTLE.saturating_sub(elapsed))
+                (
+                    elapsed >= BEHIND_SETTLE,
+                    BEHIND_SETTLE.saturating_sub(elapsed),
+                )
             }
             _ => {
                 self.behind = Some((manifest.generation, Instant::now()));

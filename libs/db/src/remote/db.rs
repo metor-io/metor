@@ -178,9 +178,7 @@ impl RemoteDb {
 async fn handshake_request<T>(
     fut: impl Future<Output = Result<T, metor_proto_stellar::Error>>,
 ) -> Result<T, Error> {
-    bounded(HANDSHAKE_TIMEOUT, fut)
-        .await?
-        .map_err(Error::from)
+    bounded(HANDSHAKE_TIMEOUT, fut).await?.map_err(Error::from)
 }
 
 /// One connection lifetime: handshake, metadata sync, then the real-time

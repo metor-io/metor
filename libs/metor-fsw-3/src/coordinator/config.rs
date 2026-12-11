@@ -198,7 +198,11 @@ impl TryFrom<String> for ChannelName {
     type Error = ChannelNameTooLong;
 
     fn try_from(name: String) -> Result<Self, ChannelNameTooLong> {
-        if name.len() <= SEQUENCE_CHANNEL_NAME_CAP { Ok(Self(name)) } else { Err(ChannelNameTooLong(name)) }
+        if name.len() <= SEQUENCE_CHANNEL_NAME_CAP {
+            Ok(Self(name))
+        } else {
+            Err(ChannelNameTooLong(name))
+        }
     }
 }
 
@@ -395,7 +399,11 @@ impl TryFrom<f64> for WallRate {
     type Error = InvalidWallRate;
 
     fn try_from(rate: f64) -> Result<Self, InvalidWallRate> {
-        if rate.is_finite() && rate >= Self::MIN { Ok(Self(rate)) } else { Err(InvalidWallRate(rate)) }
+        if rate.is_finite() && rate >= Self::MIN {
+            Ok(Self(rate))
+        } else {
+            Err(InvalidWallRate(rate))
+        }
     }
 }
 

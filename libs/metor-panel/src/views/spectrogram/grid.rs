@@ -401,9 +401,7 @@ mod tests {
             for bin in 0..len {
                 bytes.extend_from_slice(&((bin as f32 + 1.0) * 10.0).to_le_bytes());
             }
-            writer
-                .push(Timestamp(i as i64 * 1_000), &bytes)
-                .unwrap();
+            writer.push(Timestamp(i as i64 * 1_000), &bytes).unwrap();
         }
         let lod = Component::from_time_series(
             ComponentId(2),

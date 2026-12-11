@@ -29,7 +29,11 @@ impl AlarmCell {
         breached: Option<bool>,
         now: Timestamp,
     ) -> Option<Edge> {
-        if breached? { self.breach(spec, now) } else { self.recover(spec) }
+        if breached? {
+            self.breach(spec, now)
+        } else {
+            self.recover(spec)
+        }
     }
 
     /// Resets the counts and clears an active alarm.

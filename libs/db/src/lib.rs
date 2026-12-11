@@ -29,13 +29,13 @@ pub use server::{
     FixedRateStreamState, PacketTx, PlayingCell, Server, handle_conn, handle_msg_stream,
 };
 
+pub(crate) use crate::component::max_node_age_override;
 use crate::component::{
     Arrival, FIXED_RATE_MAX_SAMPLE, Pushed, StaticIngest, StaticPlan, push_field,
 };
-pub(crate) use crate::component::max_node_age_override;
-pub(crate) use crate::server::{ConnState, MAX_PACKET_LEN, handle_packet};
 #[cfg(test)]
 use crate::component::{WAL_BUDGET, WAL_CREATE_ENTRIES, wal_capacity};
+pub(crate) use crate::server::{ConnState, MAX_PACKET_LEN, handle_packet};
 #[cfg(test)]
 use crate::time_series::TimeSeries;
 #[cfg(test)]
@@ -1227,8 +1227,6 @@ impl State {
         Ok(())
     }
 }
-
-
 
 pub trait AtomicTimestampExt {
     fn update_max(&self, val: Timestamp);

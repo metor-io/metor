@@ -433,7 +433,11 @@ fn ingest(db: &DB, inputs: &mut DynInputs<Notifier>, sinks: &[Sink], status: &mu
                 (Sink::Table(id), Ok(bytes)) => db.ingest_table(*id, bytes).is_ok(),
                 (Sink::Msg(id), Ok(bytes)) => db.push_msg(Timestamp::now(), *id, bytes).is_ok(),
             };
-            if stored { status.records += 1 } else { status.refused += 1 }
+            if stored {
+                status.records += 1
+            } else {
+                status.refused += 1
+            }
         }
     }
 }

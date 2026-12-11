@@ -94,10 +94,7 @@ impl Coordinator {
     /// is simulated, it yields instead.
     pub async fn run(&mut self, stop: impl Future<Output = ()>) {
         let mut stop = pin!(stop);
-        let mut pacing = self
-            .clock
-            .cycle_budget()
-            .map(|b| (b, Instant::now() + b));
+        let mut pacing = self.clock.cycle_budget().map(|b| (b, Instant::now() + b));
         loop {
             let now = self.now();
             self.step(now);

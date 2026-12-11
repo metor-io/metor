@@ -167,11 +167,7 @@ fn combined(on: Trigger, stamp: Stamp, max_age: Option<u64>) -> (MuxParams, Syst
 }
 
 fn on_pb() -> Rig {
-    combine(
-        Trigger::Input("pb".into()),
-        Stamp::Input("pb".into()),
-        None,
-    )
+    combine(Trigger::Input("pb".into()), Stamp::Input("pb".into()), None)
 }
 
 fn stamps(pairs: &[Pair]) -> Vec<i64> {
@@ -310,11 +306,7 @@ fn test_max_age_withholds_until_fresh() {
 
 #[test]
 fn test_held_input_drains_before_its_trigger() {
-    let mut rig = combine(
-        Trigger::Input("pa".into()),
-        Stamp::Input("pa".into()),
-        None,
-    );
+    let mut rig = combine(Trigger::Input("pa".into()), Stamp::Input("pa".into()), None);
     rig.send(0, pair_a(1, 1.0).as_bytes());
     rig.send(1, pair_b(1, [1.0; 3]).as_bytes());
     rig.step(10);
