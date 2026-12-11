@@ -26,10 +26,22 @@ pub struct RadioParams {
     /// UHD's library, or none for `METOR_UHD_LIB` or the system's.
     #[serde(default)]
     pub uhd_library: Option<String>,
+    /// Whether to hear the radio's `RX2` port, armed or not, and write what it
+    /// hears to `received`.
+    #[serde(default)]
+    pub receive: bool,
+    /// The gain to hear with (dB).
+    #[serde(default = "default_receive_gain")]
+    pub receive_gain_db: f64,
 }
 
 fn default_level() -> f64 {
     -85.0
+}
+
+/// Puts -85 dBm about 35 dB below full scale on a B200.
+fn default_receive_gain() -> f64 {
+    60.0
 }
 
 impl RadioParams {
@@ -98,6 +110,8 @@ mod tests {
             signal_dbfs: -21.3,
             serial: None,
             uhd_library: None,
+            receive: false,
+            receive_gain_db: 60.0,
         };
         let frequency = RadioParams {
             frequency_hz: f64::NAN,

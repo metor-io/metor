@@ -14,12 +14,12 @@ use metor_fsw_3::metor_proto_wkt::{SequenceCommand, SequenceCommandKind};
 use metor_fsw_3::serde_json::{Value, json};
 use metor_fsw_3::{ChannelName, FrameBytes, Input, Output, Timestamp, system};
 use metor_sdr::ahead::{Ahead, Mark};
-use metor_sdr::fake::Fake;
-use metor_sdr::radio::RadioEvent;
+use metor_sdr::fake::{Fake, Script as Hearing};
+use metor_sdr::radio::{RadioError, RadioEvent};
 use metor_sdr::timebase::{HostTime, WallTime};
 use metor_sdr::{BLOCK_SAMPLES, Iq16};
 use metor_sdr_contracts::{BLOCK_BYTES, IqBlock, RadioState};
-use metor_sdr_pack::RadioParams;
+use metor_sdr_pack::{Opened, RadioParams};
 use zerocopy::IntoBytes;
 
 /// The signal's level (dBFS), and samples at it.
@@ -41,6 +41,8 @@ struct Script {
     loud: Rc<Cell<bool>>,
     alarms: Rc<RefCell<Vec<String>>>,
     state: Rc<Cell<Option<RadioState>>>,
+    /// The first sample of each block the radio heard.
+    received: Rc<RefCell<Vec<u64>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +115,10 @@ fn watcher(
     raised: &mut Input<RaisedMsg>,
     cleared: &mut Input<ClearedMsg>,
     state: &mut Input<RadioState>,
+    received: &mut Input<IqBlock>,
 ) {
+    let heard = received.drain().flatten().map(|block| block.first);
+    s.received.borrow_mut().extend(heard);
     let mut alarms = s.alarms.borrow_mut();
     for alarm in raised.drain().flatten() {
         alarms.push(format!("+{}", alarm.def_id));
@@ -164,6 +169,7 @@ fn config(start: RunState, params: Value) -> CoordinatorConfig {
                     InputConfig::new("raised", "radio", "alarm_raised"),
                     InputConfig::new("cleared", "radio", "alarm_cleared"),
                     InputConfig::new("state", "radio", "state"),
+                    InputConfig::new("received", "radio", "received"),
                 ],
                 ..SystemConfig::new("watcher", "watcher")
             },
@@ -180,15 +186,28 @@ impl Rig {
     fn new(start: RunState) -> Self {
         let radio = Fake::paced();
         let opened = radio.clone();
-        let open = move |_: &_| Ok((opened.clone(), opened.clone()));
+        let open = move |_: &_| Ok((opened.clone(), opened.clone(), None));
         Self::build(radio, start, params(), open).unwrap()
+    }
+
+    /// A rig whose radio hears what `hearing` says.
+    fn hearing(hearing: Hearing) -> Self {
+        let radio = Fake::paced();
+        let opened = radio.clone();
+        let open = move |_: &_| Ok((opened.clone(), opened.clone(), Some(hearing.clone())));
+        let mut params = params();
+        params["receive"] = true.into();
+        Self::build(radio, RunState::Stopped, params, open).unwrap()
     }
 
     fn build(
         radio: Fake,
         start: RunState,
         params: Value,
-        open: impl Fn(&RadioParams) -> Result<(Fake, Fake), String> + Clone + Send + 'static,
+        open: impl Fn(&RadioParams) -> Result<Opened<Fake, Fake, Hearing>, String>
+        + Clone
+        + Send
+        + 'static,
     ) -> Result<Self, String> {
         let script = Script {
             command: Rc::default(),
@@ -197,6 +216,7 @@ impl Rig {
             loud: Rc::default(),
             alarms: Rc::default(),
             state: Rc::default(),
+            received: Rc::default(),
         };
         let mut table = metor_sdr_pack::pack_with(open);
         let s = script.clone();
@@ -421,4 +441,34 @@ fn test_bad_params_fail_the_build() {
     let built = Rig::build(Fake::default(), RunState::Stopped, unsafe_power, open);
     let error = built.err().unwrap();
     assert!(error.contains("attenuation"), "{error}");
+}
+
+#[test]
+fn test_what_the_radio_hears_is_passed_on() {
+    let mut rig = Rig::hearing(Hearing::blocks(30));
+    rig.run_until("heard", |rig| rig.script.received.borrow().len() == 30);
+    let block = BLOCK_SAMPLES as u64;
+    let expected: Vec<_> = (0..30).map(|n| n * block).collect();
+    assert_eq!(*rig.script.received.borrow(), expected);
+    rig.run_until("counted", |rig| rig.state().received == 0.03);
+    assert_eq!(rig.state().unheard, 0);
+    assert!(!rig.radio.loud());
+}
+
+#[test]
+fn test_a_radio_not_asked_to_hear_passes_nothing_on() {
+    let mut rig = Rig::new(RunState::Stopped);
+    rig.run(Duration::from_millis(300));
+    assert!(rig.script.received.borrow().is_empty());
+    assert_eq!(rig.state().received, 0.0);
+}
+
+#[test]
+fn test_a_radio_that_stops_hearing_alarms() {
+    let mut hearing = Hearing::blocks(3);
+    hearing.reads.push_back(Err(RadioError::Driver(5)));
+    let mut rig = Rig::hearing(hearing);
+    rig.run_until("lost", |rig| rig.alarmed("+radio.receive_lost"));
+    assert_eq!(rig.script.received.borrow().len(), 3);
+    assert!(!rig.alarmed("+radio.radio_lost"));
 }

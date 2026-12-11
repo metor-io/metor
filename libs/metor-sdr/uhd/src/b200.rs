@@ -1,12 +1,12 @@
 //! The B200 as a radio.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Transmitter};
+use metor_sdr::radio::{Heard, Monitor, RadioError, RadioEvent, Receiver, Transmitter};
 use metor_sdr::timebase::RadioTime;
 use metor_sdr::{Iq16, SAMPLE_RATE};
 
@@ -175,7 +175,7 @@ impl Drop for B200 {
 
 /// The half that watches.
 pub struct B200Monitor {
-    events: Receiver<RadioEvent>,
+    events: mpsc::Receiver<RadioEvent>,
     controls: Controls,
 }
 
@@ -211,32 +211,20 @@ pub struct B200Receiver {
     _controls: Controls,
 }
 
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum ReceiveError {
-    #[error("the radio sent nothing")]
-    Timeout,
-    #[error("samples were lost, as they were not read in time")]
-    Overflow,
-    #[error("the radio gave read error {0}")]
-    Read(i32),
-    #[error(transparent)]
-    Uhd(#[from] UhdError),
-}
-
-impl B200Receiver {
-    /// Starts hearing. It must be read often from then on.
-    pub fn start(&mut self) -> Result<(), ReceiveError> {
-        Ok(self.streamer.start()?)
+impl Receiver for B200Receiver {
+    fn start(&mut self) -> Result<(), RadioError> {
+        self.streamer.start().map_err(radio_error)
     }
 
-    /// Reads samples, and returns how many. They are in order, with none
-    /// missing, unless this fails.
-    pub fn read(&mut self, iq: &mut [Iq16]) -> Result<usize, ReceiveError> {
-        match self.streamer.read(iq, READ_WAIT)? {
-            (read, ReadCode::OK) => Ok(read),
-            (_, ReadCode::TIMEOUT) => Err(ReceiveError::Timeout),
-            (_, ReadCode::OVERFLOW) => Err(ReceiveError::Overflow),
-            (_, ReadCode(code)) => Err(ReceiveError::Read(code)),
+    fn read(&mut self, iq: &mut [Iq16]) -> Result<Heard, RadioError> {
+        match self.streamer.read(iq, READ_WAIT).map_err(radio_error)? {
+            (0, ReadCode::OK, _) | (_, ReadCode::TIMEOUT, _) => Ok(Heard::Nothing),
+            (count, ReadCode::OK, at) => Ok(Heard::Samples {
+                count,
+                at: nanos(at),
+            }),
+            (_, ReadCode::OVERFLOW, _) => Ok(Heard::Lost),
+            (_, ReadCode(code), _) => Err(RadioError::Driver(code)),
         }
     }
 }

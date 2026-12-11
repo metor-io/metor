@@ -90,6 +90,8 @@ fn radio(
         underruns: 0,
         starved: 0,
         sent: 0.0,
+        received: 0.0,
+        unheard: 0,
     });
 }
 
