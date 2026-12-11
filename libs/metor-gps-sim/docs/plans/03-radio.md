@@ -255,7 +255,21 @@ the RF on.
 
 ### 7. First signal — RF
 
-Arm for a minute, then for ten.
+Before the M9N arrives, the B200 hears itself, and GNSS-SDR decodes what it
+heard:
+
+```
+B200 TX/RX ── 30 dB attenuator ── B200 RX2
+just gps-loopback 30
+```
+
+Both ports share a clock, so this says nothing of the B200's clock error, nor
+of what the M9N makes of the signal.
+
+- 90% of fixes are within 10 m, and each C/N0 is within 3 dB of what was sent.
+- The signal is heard only while armed, with no underrun and no sample lost.
+
+Then the M9N. Arm for a minute, then for ten.
 
 - The M9N fixes within two minutes of arming.
 - It reports only satellites the engine sent.

@@ -1,0 +1,296 @@
+//! Sends the signal from a B200's `TX/RX` port, through an attenuator, to its
+//! `RX2` port, and decodes what comes back. Run with `just gps-loopback`.
+
+#[path = "../../tests/receiver/mod.rs"]
+#[allow(dead_code)]
+mod receiver;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use metor_gps_sim::engine::{SAMPLE_RATE, STEP_SAMPLES};
+use metor_gps_sim::iq::write_iq;
+use metor_gps_sim::power::PowerPlan;
+use metor_gps_sim::rf_thread::{RfConfig, RfThread};
+use metor_gps_sim::stream::{Input, Session, Status};
+use metor_gps_sim::timebase::HostTime;
+use metor_gps_sim::{Broadcast, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
+use metor_gps_sim_uhd::{B200Receiver, Options, open_loopback};
+use receiver::{Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
+
+const RINEX: &str = include_str!("../../tests/data/brdc0010.22n");
+/// The start of a frame, half an hour into 2022.
+const START: f64 = 2190.0 * 604_800.0 + 520_200.0;
+const PLACE: [f64; 3] = [35.681298, 139.766247, 10.0];
+/// The noise to send the receiver (dBm).
+const LEVEL: f64 = -85.0;
+/// The receiver's gain (dB), which puts that about 35 dB below full scale.
+const RX_GAIN: f64 = 60.0;
+const CN0: f64 = 45.0;
+
+/// How long to record before arming, armed, and after.
+const BEFORE: Duration = Duration::from_secs(3);
+const ARMED: Duration = Duration::from_secs(90);
+const AFTER: Duration = Duration::from_secs(3);
+const SILENT: Duration = Duration::from_secs(20);
+
+const MIN_FIXES: usize = 20;
+/// The largest error allowed in a fix (m), and the share within it.
+const TOLERANCE: f64 = 10.0;
+const SHARE: f64 = 0.9;
+/// The largest error allowed in C/N0 (dB).
+const CN0_TOLERANCE: f64 = 3.0;
+/// The least the signal must raise what is heard by (dB).
+const MIN_RISE: f64 = 3.0;
+
+/// Milliseconds of samples that may wait to be written.
+const WAITING: usize = 2_000;
+
+/// A simulator, and what it heard itself say.
+struct Rig {
+    rf: RfThread,
+    state: VehicleState,
+    recording: Recording,
+    status: Option<Status>,
+    began: Instant,
+}
+
+impl Rig {
+    fn new(gain: f64, out: &Path) -> Self {
+        let place = site(PLACE);
+        let state = VehicleState {
+            pos_ecef: place.to_ecef(),
+            body_to_ecef: place.enu_to_ecef(),
+        };
+        let engine = EngineConfig {
+            cn0: CN0,
+            noise: Some(1),
+            ..EngineConfig::default()
+        };
+        let config = RfConfig {
+            engine,
+            broadcast: Broadcast::from_rinex(RINEX).unwrap(),
+            start: Epoch::from_gpst_seconds(START),
+            gain,
+        };
+        let (radio, monitor, receiver) = open_loopback(&Options::default(), RX_GAIN).unwrap();
+        let recording = Recording::start(receiver, out);
+        let open = move || Ok::<_, String>((radio, monitor));
+        Self {
+            rf: RfThread::spawn(config, open).unwrap(),
+            state,
+            recording,
+            status: None,
+            began: Instant::now(),
+        }
+    }
+
+    /// Runs for a while, armed or not, and returns the average power heard
+    /// in all but its first second.
+    fn run(&mut self, time: Duration, session: Option<Session>) -> f64 {
+        let start = Instant::now();
+        let mut settled = None;
+        while start.elapsed() < time {
+            self.step(session);
+            if settled.is_none() && start.elapsed() > Duration::from_secs(1) {
+                settled = Some(self.recording.heard());
+            }
+        }
+        let from = settled.unwrap();
+        mean_power(from, self.recording.heard())
+    }
+
+    fn step(&mut self, session: Option<Session>) {
+        let now = HostTime::now();
+        let motion = Motion {
+            time: now.wall,
+            state: self.state,
+            vel_ecef: V3::zeros(),
+            rate_body: V3::zeros(),
+        };
+        self.rf.send(Input::Motion(motion));
+        if let Some(session) = session {
+            self.rf.send(Input::Armed(session, now));
+        }
+        self.status = self.rf.report().unwrap().or(self.status);
+        let status = self.status.map(|status| status.rf);
+        if session.is_some() && self.began.elapsed() > Duration::from_secs(10) {
+            assert_eq!(status, Some(Ok(())), "the RF is not on");
+        }
+        assert_eq!(self.status.map_or(0, |status| status.underruns), 0);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    /// Stops sending, and waits for what was heard to be written.
+    fn finish(self) {
+        drop(self.rf);
+        self.recording.finish();
+    }
+}
+
+/// The sum of the samples' powers, and how many there are.
+type Heard = (f64, u64);
+
+fn mean_power(from: Heard, to: Heard) -> f64 {
+    (to.0 - from.0) / (to.1 - from.1) as f64
+}
+
+/// Writes what a receiver hears to a file, until it is finished.
+struct Recording {
+    stop: Arc<AtomicBool>,
+    heard: Arc<std::sync::Mutex<Heard>>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl Recording {
+    fn start(receiver: B200Receiver, out: &Path) -> Self {
+        let out = BufWriter::new(File::create(out).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let heard = Arc::default();
+        let (filled, full) = sync_channel(WAITING);
+        let stopped = stop.clone();
+        let reader = thread::spawn(move || read(receiver, &filled, &stopped));
+        let total = Arc::clone(&heard);
+        let writer = thread::spawn(move || write(&full, out, &total));
+        Self {
+            stop,
+            heard,
+            reader,
+            writer,
+        }
+    }
+
+    fn heard(&self) -> Heard {
+        *self.heard.lock().unwrap()
+    }
+
+    fn finish(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.reader.join().expect("no samples should be lost");
+        self.writer.join().unwrap();
+    }
+}
+
+fn read(mut receiver: B200Receiver, filled: &SyncSender<Vec<Iq16>>, stop: &AtomicBool) {
+    receiver.start().unwrap();
+    while !stop.load(Ordering::Relaxed) {
+        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        let read = receiver.read(&mut iq).unwrap();
+        iq.truncate(read);
+        filled.try_send(iq).unwrap();
+    }
+}
+
+fn write(full: &Receiver<Vec<Iq16>>, mut out: impl Write, heard: &std::sync::Mutex<Heard>) {
+    for iq in full {
+        write_iq(&mut out, &iq).unwrap();
+        let power: f64 = iq.iter().map(power).sum();
+        let mut heard = heard.lock().unwrap();
+        heard.0 += power;
+        heard.1 += iq.len() as u64;
+    }
+    out.flush().unwrap();
+}
+
+fn power(iq: &Iq16) -> f64 {
+    f64::from(iq.i).powi(2) + f64::from(iq.q).powi(2)
+}
+
+fn db(ratio: f64) -> f64 {
+    10.0 * ratio.log10()
+}
+
+/// Against a full-scale tone (dB).
+fn level(power: f64) -> f64 {
+    db(power / 32_768f64.powi(2))
+}
+
+fn scratch(name: &str) -> (Scratch, PathBuf) {
+    let dir = Scratch::new(name);
+    let file = dir.0.join("signal.bin");
+    (dir, file)
+}
+
+/// The radio sends and hears at once. It sends only zeros, with no gain.
+#[test]
+#[ignore = "needs a B200"]
+fn test_silent_loopback_keeps_up() {
+    let (_dir, file) = scratch("silent");
+    let mut rig = Rig::new(0.0, &file);
+    let power = rig.run(SILENT, None);
+    println!("heard {:.1} dB below full scale", -level(power));
+    rig.finish();
+    let samples = file.metadata().unwrap().len() / 4;
+    let seconds = samples as f64 / SAMPLE_RATE as f64;
+    println!("heard {seconds:.1} s of signal");
+    assert!(seconds > SILENT.as_secs_f64() - 1.0);
+}
+
+/// Transmits. `METOR_GPS_ATTENUATION` is the attenuation fitted (dB).
+#[test]
+#[ignore = "needs a B200, an attenuator, and GNSS-SDR"]
+fn test_loopback_is_decoded() {
+    let fitted = std::env::var("METOR_GPS_ATTENUATION");
+    let attenuation = fitted.ok().and_then(|db| db.parse().ok());
+    let plan = PowerPlan {
+        attenuation: attenuation.expect("METOR_GPS_ATTENUATION should say what is fitted (dB)"),
+        level: LEVEL,
+    };
+    let gain = plan.gain().unwrap();
+    println!("sending with a gain of {gain:.1} dB");
+
+    let (dir, file) = scratch("loopback");
+    let mut rig = Rig::new(gain, &file);
+    let before = rig.run(BEFORE, None);
+    let during = rig.run(ARMED, Some(Session(1)));
+    let after = rig.run(AFTER, None);
+    rig.finish();
+    check_levels(before, during, after);
+    let printed = decode(&dir.0, 5_000);
+    check_fixes(&printed);
+    check_strengths(&read_strengths(&observations(&dir.0), 0));
+}
+
+/// Asserts that the signal was heard while armed, and only then.
+fn check_levels(before: f64, during: f64, after: f64) {
+    let [quiet, loud, muted] = [before, during, after].map(level);
+    println!("heard {quiet:.1}, then {loud:.1}, then {muted:.1} dB of full scale");
+    assert!(loud < -10.0, "the receiver is near its limit");
+    assert!(loud - quiet > MIN_RISE, "the signal is not heard");
+    assert!((muted - quiet).abs() < 1.0, "it is still heard when muted");
+}
+
+fn check_fixes(printed: &str) {
+    let fixes = read_fixes(printed);
+    let truth = site(PLACE).to_ecef();
+    let error = |fix: &V3| -> f64 { (*fix - truth).norm().into_buf() };
+    let errors: Vec<f64> = fixes.values().map(error).collect();
+    let close = errors.iter().filter(|error| **error <= TOLERANCE).count();
+    let worst = errors.iter().copied().fold(0.0, f64::max);
+    let all = errors.len();
+    println!("{close} of {all} fixes within {TOLERANCE} m, the worst {worst:.1} m off");
+    assert!(all >= MIN_FIXES, "only {all} fixes");
+    assert!(close as f64 >= SHARE * all as f64);
+}
+
+/// Every satellite is sent alike.
+fn check_strengths(heard: &Strengths) {
+    let mut each: BTreeMap<_, Vec<f64>> = BTreeMap::new();
+    for ((prn, _), cn0) in heard {
+        each.entry(*prn).or_default().push(*cn0);
+    }
+    assert!(each.len() >= 4, "only {} satellites", each.len());
+    for (prn, cn0s) in each {
+        let mean = cn0s.iter().sum::<f64>() / cn0s.len() as f64;
+        println!("{prn}: {mean:.1} dB-Hz over {} s", cn0s.len());
+        assert!((mean - CN0).abs() < CN0_TOLERANCE, "{prn}: {mean:.1} dB-Hz");
+    }
+}

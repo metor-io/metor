@@ -12,7 +12,7 @@ use metor_gps_sim::engine::SAMPLE_RATE;
 use metor_gps_sim::radio::{Monitor, RadioError, RadioEvent, Transmitter};
 use metor_gps_sim::timebase::RadioTime;
 
-use crate::ffi::{EventCode, Part, Streamer, Time, UhdError, Usrp};
+use crate::ffi::{EventCode, Part, ReadCode, RxStreamer, Streamer, Time, UhdError, Usrp};
 
 /// How far (Hz) the radio's own carrier is from the signal, so that what
 /// leaks of it is out of band.
@@ -25,6 +25,8 @@ const LEAD: i64 = 50_000_000;
 const SEND_WAIT: f64 = 0.2;
 /// Events that may wait to be heard.
 const EVENTS: usize = 16;
+/// How long (s) to wait for samples.
+const READ_WAIT: f64 = 0.5;
 const SECOND: i64 = 1_000_000_000;
 
 #[derive(Clone, Debug)]
@@ -62,11 +64,39 @@ type Controls = Arc<Mutex<Usrp>>;
 
 /// Opens a radio with no gain, tuned to L1.
 pub fn open(options: &Options) -> Result<(B200, B200Monitor), UhdError> {
+    let usrp = silent(options)?;
+    split(usrp)
+}
+
+/// Opens a radio that also hears what comes back to its `RX2` port, with this
+/// gain (dB).
+pub fn open_loopback(
+    options: &Options,
+    gain: f64,
+) -> Result<(B200, B200Monitor, B200Receiver), UhdError> {
+    let mut usrp = silent(options)?;
+    usrp.set_up_rx(SAMPLE_RATE as f64, BANDWIDTH, gain)?;
+    usrp.tune_rx(L1_HZ, CARRIER_OFFSET)?;
+    let streamer = usrp.rx_streamer()?;
+    let (radio, monitor) = split(usrp)?;
+    let receiver = B200Receiver {
+        streamer,
+        _controls: monitor.controls.clone(),
+    };
+    Ok((radio, monitor, receiver))
+}
+
+/// Opens a radio with no gain, tuned to L1.
+fn silent(options: &Options) -> Result<Usrp, UhdError> {
     let mut usrp = Usrp::open(&options.library, &options.args())?;
     usrp.set_gain(0.0)?;
     usrp.set_rate(SAMPLE_RATE as f64)?;
     usrp.set_bandwidth(BANDWIDTH)?;
     usrp.tune(L1_HZ, CARRIER_OFFSET)?;
+    Ok(usrp)
+}
+
+fn split(mut usrp: Usrp) -> Result<(B200, B200Monitor), UhdError> {
     let streamer = usrp.streamer()?;
     let controls = Arc::new(Mutex::new(usrp));
     let (heard, events) = sync_channel(EVENTS);
@@ -170,6 +200,49 @@ impl Monitor for B200Monitor {
                 Ok(None)
             }
         }
+    }
+}
+
+/// Hears what comes to the radio's `RX2` port.
+pub struct B200Receiver {
+    // Dropped before the controls, as it must go before its radio.
+    streamer: RxStreamer,
+    _controls: Controls,
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum ReceiveError {
+    #[error("the radio sent nothing")]
+    Timeout,
+    #[error("samples were lost, as they were not read in time")]
+    Overflow,
+    #[error("the radio gave read error {0}")]
+    Read(i32),
+    #[error(transparent)]
+    Uhd(#[from] UhdError),
+}
+
+impl B200Receiver {
+    /// Starts hearing. It must be read often from then on.
+    pub fn start(&mut self) -> Result<(), ReceiveError> {
+        Ok(self.streamer.start()?)
+    }
+
+    /// Reads samples, and returns how many. They are in order, with none
+    /// missing, unless this fails.
+    pub fn read(&mut self, iq: &mut [Iq16]) -> Result<usize, ReceiveError> {
+        match self.streamer.read(iq, READ_WAIT)? {
+            (read, ReadCode::OK) => Ok(read),
+            (_, ReadCode::TIMEOUT) => Err(ReceiveError::Timeout),
+            (_, ReadCode::OVERFLOW) => Err(ReceiveError::Overflow),
+            (_, ReadCode(code)) => Err(ReceiveError::Read(code)),
+        }
+    }
+}
+
+impl Drop for B200Receiver {
+    fn drop(&mut self) {
+        let _ = self.streamer.stop();
     }
 }
 

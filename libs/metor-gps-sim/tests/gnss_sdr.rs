@@ -1,11 +1,12 @@
 //! Decodes the simulated signal with GNSS-SDR. Run with `just gps-check`.
 
+mod receiver;
+
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use metor_gps_sim::broadcast::Klobuchar;
 use metor_gps_sim::engine::STEP_SAMPLES;
@@ -15,13 +16,15 @@ use metor_gps_sim::{
     Antenna, Broadcast, Engine, EngineConfig, Epoch, Faults, GainPattern, Iq16, Prn, Quat, V3,
     VehicleState,
 };
+use receiver::{Fixes, Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
 
 const RINEX: &str = include_str!("data/brdc0010.22n");
-const CONFIG: &str = include_str!("data/gnss-sdr.conf");
 /// The start of a frame, half an hour into 2022.
 const WEEK: u32 = 2190;
 const SECOND: u32 = 520_200;
 const DAY: f64 = 86_400.0;
+/// The second of the day.
+const START: u32 = SECOND % DAY as u32;
 /// Enough for GNSS-SDR's first fix and 30 s more.
 const SECONDS: u32 = 75;
 const MIN_FIXES: usize = 15;
@@ -49,19 +52,6 @@ struct Scenario {
     tolerance: f64,
     /// The share of fixes that must be within it.
     share: f64,
-}
-
-/// Fixes by the second of the UTC day.
-type Fixes = BTreeMap<u32, V3>;
-/// Each satellite's C/N0, by the second since the start.
-type Strengths = BTreeMap<(Prn, u32), f64>;
-
-fn site([latitude, longitude, altitude]: [f64; 3]) -> Geodetic {
-    Geodetic {
-        latitude: latitude.to_radians(),
-        longitude: longitude.to_radians(),
-        altitude,
-    }
 }
 
 fn rinex() -> Broadcast {
@@ -227,7 +217,7 @@ fn test_strengths_are_read_from_observations() {
                 G23  21158518.001 7 111188761.135 7      2274.132 7        44.677   \n";
     let prn = |n| Prn::new(n).unwrap();
     let expected = [((prn(14), 74), 45.032), ((prn(23), 74), 44.677)];
-    assert_eq!(read_strengths(text), BTreeMap::from(expected));
+    assert_eq!(read_strengths(text, START), BTreeMap::from(expected));
 }
 
 struct Checked {
@@ -251,26 +241,8 @@ fn check(scenario: &Scenario) -> Checked {
     let wrong = compare(&fixes, wrong, scenario);
     assert!(wrong.is_err(), "{name}: a wrong path passed");
     Checked {
-        heard: read_strengths(&observations(&dir.0)),
+        heard: read_strengths(&observations(&dir.0), START),
         sent,
-    }
-}
-
-/// A directory that is deleted when done, as a signal is over a gigabyte.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("gnss-sdr-{name}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -296,81 +268,6 @@ fn write_signal(path: &Path, scenario: &Scenario) -> Strengths {
         }
     }
     out.into_inner().unwrap();
-    strengths
-}
-
-/// Runs GNSS-SDR on `signal.bin` in `dir`, and returns what it prints.
-fn decode(dir: &Path, doppler: u32) -> String {
-    let config = CONFIG.replace("DOPPLER_MAX", &doppler.to_string());
-    fs::write(dir.join("gnss-sdr.conf"), config).unwrap();
-    let output = Command::new("gnss-sdr")
-        .args(["--config_file=gnss-sdr.conf", "--log_dir=."])
-        .current_dir(dir)
-        .output()
-        .expect("GNSS-SDR should run; `just gps-check` provides it");
-    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(output.status.success(), "{}: {printed}", output.status);
-    printed
-}
-
-/// The RINEX observations that GNSS-SDR left in `dir`.
-fn observations(dir: &Path) -> String {
-    let paths = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path());
-    let is_observations = |path: &PathBuf| {
-        let extension = path.extension().unwrap_or_default().to_string_lossy();
-        extension.len() == 3 && extension.ends_with('O')
-    };
-    let path = paths.into_iter().find(is_observations);
-    fs::read_to_string(path.expect("GNSS-SDR should write observations")).unwrap()
-}
-
-fn read_fixes(printed: &str) -> Fixes {
-    printed.lines().filter_map(read_fix).collect()
-}
-
-fn read_fix(line: &str) -> Option<(u32, V3)> {
-    let (_, line) = line.split_once("Position at ")?;
-    let (time, _) = line.split_once(" UTC")?;
-    let (_, time) = time.split_once(' ')?;
-    let value = |name: &str| {
-        let (_, rest) = line.split_once(name)?;
-        rest.split_whitespace().next()?.parse::<f64>().ok()
-    };
-    let place = [value("Lat = ")?, value("Long = ")?, value("Height = ")?];
-    let fields = time.split(':').map(|field| field.parse().ok());
-    let second = day_second(fields.collect::<Option<Vec<f64>>>()?)?;
-    Some((second, site(place).to_ecef()))
-}
-
-/// The second of the day at some hours, minutes, and seconds.
-fn day_second(fields: Vec<f64>) -> Option<u32> {
-    let [hours, minutes, seconds] = fields[..] else {
-        return None;
-    };
-    let second = hours * 3_600.0 + minutes * 60.0 + seconds;
-    (second.fract() == 0.0).then_some(second as u32)
-}
-
-fn read_strengths(observations: &str) -> Strengths {
-    let mut second = None;
-    let mut strengths = Strengths::new();
-    for line in observations.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if let [">", _, _, _, time @ .., _, _] = &fields[..] {
-            second = time.iter().map(|field| field.parse().ok()).collect();
-            continue;
-        }
-        let of_day = second.clone().and_then(day_second);
-        let prn = line.strip_prefix('G').and_then(|rest| rest.get(..2));
-        let prn = prn.and_then(|prn| Prn::new(prn.trim().parse().ok()?).ok());
-        let cn0 = fields.last().and_then(|field| field.parse().ok());
-        if let (Some(of_day), Some(prn), Some(cn0)) = (of_day, prn, cn0) {
-            let of_day_at_start = SECOND % DAY as u32;
-            strengths.insert((prn, of_day.abs_diff(of_day_at_start)), cn0);
-        }
-    }
     strengths
 }
 
