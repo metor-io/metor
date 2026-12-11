@@ -8,9 +8,15 @@ use std::sync::Arc;
 use crate::time::{Clock, timer::Ticks};
 use std::time::Duration;
 
-crate::loom::thread_local! {
-    static CLOCK: RefCell<Option<Arc<TestClockState>>> = const { RefCell::new(None) };
+// Loom's `thread_local!` takes no `const` initializer.
+#[allow(clippy::missing_const_for_thread_local)]
+mod clock {
+    use super::*;
+    crate::loom::thread_local! {
+        pub(super) static CLOCK: RefCell<Option<Arc<TestClockState>>> = RefCell::new(None);
+    }
 }
+use clock::CLOCK;
 
 #[derive(Debug, Clone)]
 pub struct TestClock(Arc<TestClockState>);
