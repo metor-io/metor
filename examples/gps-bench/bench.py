@@ -59,10 +59,10 @@ bench.add(
 )
 bench.add("channels", ChannelRegistry())
 
-# Both ports are for this computer alone, as the panel's can turn the RF on.
+# The db serves the whole network, and anyone who reaches it can turn the RF on.
 pub = bench.add("pub", Publish(transport=Listen(f"127.0.0.1:{p_pub}"), all=True))
 ground = Target(cycle_rate=100.0, namespace="ground")
-db = ground.add("rec", gateway(peers=[pub], listen=f"127.0.0.1:{p_db}", path=recording)).db
+db = ground.add("rec", gateway(peers=[pub], listen=f"0.0.0.0:{p_db}", path=recording)).db
 commands = bench.add("cmds", Subscribe([SequenceCommand], transport=Peer(db)))
 bench.commands(commands.sequence_command)
 

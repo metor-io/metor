@@ -27,8 +27,9 @@ B200 TX/RX ── 30 dB attenuator ── DC block ── NEO-M9N antenna input
 just gps-bench
 ```
 
-Nothing is sent until the `gps` channel is started from a panel on
-`127.0.0.1:2250`. Stopping or aborting it stops the signal. After a fault, stop
+Nothing is sent until the `gps` channel is started from a panel on port 2250.
+The whole network can reach that port, so run this only on one you trust.
+Stopping or aborting it stops the signal. After a fault, stop
 it, reset it, and start it again.
 
 | Variable | Is | Or else |
