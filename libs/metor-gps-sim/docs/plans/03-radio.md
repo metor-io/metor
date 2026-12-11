@@ -247,7 +247,8 @@ running totals.
 
 `metor run` builds packs unoptimized, in which the engine takes 125% of a core.
 The workspace has `metor-gps-sim` optimized regardless, and it takes 8%. The
-db listens on this computer alone, as its clients can turn the RF on.
+db listens to the whole network, which is a trusted one: its clients can turn
+the RF on.
 
 - With a model receiver, it passes a good run and fails one that is 20 m off,
   one with gaps, and one with an underrun.
