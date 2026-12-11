@@ -5,7 +5,7 @@
 [project]
 name = "gps-sim-pack"
 version = "0.1.0"
-description = "GPS signals for a cabled receiver"
+description = "The GPS signals a vehicle would hear"
 requires-python = ">=3.11"
 
 [build-system]
@@ -26,6 +26,6 @@ cache-keys = [
     { file = "src/**/*.rs" },
     { file = "../src/**/*.rs" },
     { file = "../contracts/src/**/*.rs" },
-    { file = "../../metor-sdr/uhd/src/**/*.rs" },
     { file = "../../metor-sdr/src/**/*.rs" },
+    { file = "../../metor-sdr/contracts/src/**/*.rs" },
 ]

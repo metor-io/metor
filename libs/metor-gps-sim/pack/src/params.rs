@@ -4,10 +4,7 @@ use std::str::FromStr;
 
 use hifitime::{Epoch, TimeUnits};
 use metor_gps_sim::broadcast::Klobuchar;
-use metor_gps_sim::engine::SIGNAL_DBFS;
-use metor_gps_sim::rf_thread::RfConfig;
-use metor_gps_sim::{Broadcast, EngineConfig, GainPattern, Prn, V3};
-use metor_sdr::power::PowerPlan;
+use metor_gps_sim::{Broadcast, Engine, EngineConfig, GainPattern, Prn, V3, VehicleState};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -19,12 +16,6 @@ pub struct GpsSimParams {
     /// GPS time when the signal begins, on a whole millisecond, such as
     /// `2026-12-10T12:00:00 GPST`. Without a time scale it is UTC.
     pub start: String,
-    /// The attenuators fitted between the radio and the receiver (dB). At
-    /// least 30.
-    pub attenuation_db: f64,
-    /// The noise to send the receiver (dBm). At most -80.
-    #[serde(default = "default_level")]
-    pub level_dbm: f64,
     /// A satellite's C/N0 at 0 dBi (dB-Hz).
     #[serde(default = "default_cn0")]
     pub cn0: f64,
@@ -45,12 +36,6 @@ pub struct GpsSimParams {
     /// The ionosphere that goes with synthetic orbits, or none for none.
     #[serde(default)]
     pub ionosphere: Option<Ionosphere>,
-    /// The radio's serial number, or none for any.
-    #[serde(default)]
-    pub serial: Option<String>,
-    /// UHD's library, or none for `METOR_UHD_LIB` or the system's.
-    #[serde(default)]
-    pub uhd_library: Option<String>,
 }
 
 /// In the vehicle's body frame.
@@ -72,10 +57,6 @@ pub struct Ionosphere {
     pub beta: [f64; 4],
 }
 
-fn default_level() -> f64 {
-    -85.0
-}
-
 fn default_cn0() -> f64 {
     45.0
 }
@@ -84,25 +65,40 @@ fn default_mask() -> f64 {
     5.0
 }
 
+/// The signal the params ask for.
+pub(crate) struct Plan {
+    pub engine: EngineConfig,
+    pub broadcast: Broadcast,
+    /// GPS time when the signal begins.
+    pub start: hifitime::Epoch,
+}
+
+impl Plan {
+    /// An engine with the vehicle at `state`.
+    pub fn engine(&self, state: &VehicleState) -> Result<Engine, String> {
+        Engine::new(&self.engine, &self.broadcast, self.start, state)
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl GpsSimParams {
-    /// The stream these ask for, or what is wrong with them.
-    pub(crate) fn rf(&self) -> Result<RfConfig, String> {
-        let plan = PowerPlan {
-            attenuation: self.attenuation_db,
-            level: self.level_dbm,
-            signal: SIGNAL_DBFS,
-        };
-        plan.gain().map_err(|error| error.to_string())?;
+    /// The signal these ask for, or what is wrong with them.
+    pub(crate) fn plan(&self) -> Result<Plan, String> {
         let start = start(&self.start)?;
-        Ok(RfConfig {
-            power: plan,
-            engine: self.engine()?,
+        Ok(Plan {
+            engine: self.engine_config()?,
             broadcast: self.broadcast(start)?,
             start,
         })
     }
 
-    fn engine(&self) -> Result<EngineConfig, String> {
+    /// The engine `gps_sim` would make with these, with the vehicle at
+    /// `state`.
+    pub fn engine(&self, state: &VehicleState) -> Result<Engine, String> {
+        self.plan()?.engine(state)
+    }
+
+    fn engine_config(&self) -> Result<EngineConfig, String> {
         let defaults = EngineConfig::default();
         for (name, value) in [
             ("cn0", self.cn0),
@@ -175,44 +171,37 @@ mod tests {
 
     use super::*;
 
-    fn rf(changes: Value) -> Result<RfConfig, String> {
-        let mut params = json!({"start": "2026-12-10T12:00:00 GPST", "attenuation_db": 30.0});
+    fn plan(changes: Value) -> Result<Plan, String> {
+        let mut params = json!({"start": "2026-12-10T12:00:00 GPST"});
         for (key, value) in changes.as_object().unwrap() {
             params[key] = value.clone();
         }
-        from_value::<GpsSimParams>(params).unwrap().rf()
+        from_value::<GpsSimParams>(params).unwrap().plan()
     }
 
     fn assert_refused(changes: Value, why: &str) {
-        let error = rf(changes).err().unwrap();
+        let error = plan(changes).err().unwrap();
         assert!(error.contains(why), "{error}");
     }
 
     #[test]
     fn test_defaults() {
-        let rf = rf(json!({})).unwrap();
-        assert!((rf.power.gain().unwrap() - 36.05).abs() < 1e-9);
-        assert_eq!(rf.engine.noise, Some(0));
-        assert_eq!(rf.broadcast.klobuchar.alpha, [0.0; 4]);
+        let plan = plan(json!({})).unwrap();
+        assert_eq!(plan.engine.noise, Some(0));
+        assert_eq!(plan.engine.cn0, 45.0);
+        assert_eq!(plan.broadcast.klobuchar.alpha, [0.0; 4]);
     }
 
     #[test]
     fn test_a_start_in_utc_is_leap_seconds_later() {
-        let gps = rf(json!({})).unwrap().start;
-        let utc = rf(json!({"start": "2026-12-10T12:00:00"})).unwrap().start;
+        let gps = plan(json!({})).unwrap().start;
+        let utc = plan(json!({"start": "2026-12-10T12:00:00"})).unwrap().start;
         assert_eq!((utc - gps).to_seconds(), 18.0);
     }
 
     #[test]
-    fn test_unsafe_power_is_refused() {
-        assert_refused(json!({"attenuation_db": 0.0}), "attenuation");
-        assert_refused(json!({"level_dbm": -60.0}), "level");
-    }
-
-    #[test]
-    fn test_attenuation_must_be_given() {
-        let params = json!({"start": "2026-12-10T12:00:00 GPST"});
-        assert!(from_value::<GpsSimParams>(params).is_err());
+    fn test_the_start_must_be_given() {
+        assert!(from_value::<GpsSimParams>(json!({})).is_err());
     }
 
     #[test]
@@ -228,14 +217,14 @@ mod tests {
         let rinex = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/brdc0010.22n");
         assert_refused(json!({"rinex": rinex}), "no satellite");
         let start = "2022-01-01T01:00:00 GPST";
-        assert!(rf(json!({"rinex": rinex, "start": start})).is_ok());
+        assert!(plan(json!({"rinex": rinex, "start": start})).is_ok());
     }
 
     #[test]
     fn test_antennas_are_checked() {
         let up = [0.0, 0.0, 1.0];
         let antenna = json!({"boresight": up, "gain": [[0.0, 5.0], [90.0, -5.0]]});
-        assert!(rf(json!({"antenna": antenna})).is_ok());
+        assert!(plan(json!({"antenna": antenna})).is_ok());
         let antenna = json!({"boresight": up, "gain": []});
         assert_refused(json!({"antenna": antenna}), "antenna");
     }

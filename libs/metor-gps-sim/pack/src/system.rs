@@ -1,182 +1,192 @@
 //! The `gps_sim` system.
 
-use std::io;
-
 use metor_fsw_3::{
-    AlarmCell, AlarmSpec, Alarms, FrameMap, Input, Log, MakeError, Output, ParamError, Timestamp,
-    system,
+    AlarmCell, AlarmSpec, Alarms, FrameBytes, FrameMap, Input, Log, MakeError, Output, ParamError,
+    Timestamp, system,
 };
-use metor_gps_sim::rf_thread::RfThread;
-use metor_gps_sim::stream::{self, Muted, Session, Status};
-use metor_gps_sim::{Motion, SatelliteView, VehicleState};
-use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, RfEnable, Satellite};
-use metor_sdr::radio::{Monitor, Transmitter};
-use metor_sdr::timebase::{HostTime, WallTime};
+use metor_gps_sim::engine::STEP_SAMPLES;
+use metor_gps_sim::signal::Signal;
+use metor_gps_sim::{Iq16, Motion, SatelliteView, VehicleState};
+use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Satellite};
+use metor_sdr::ahead::{Ahead, Mark};
+use metor_sdr::sender::Block;
+use metor_sdr::timebase::WallTime;
+use metor_sdr_contracts::{BLOCK_BYTES, IqBlock, RadioState};
+use zerocopy::IntoBytes;
 
 use crate::GpsSimParams;
+use crate::params::Plan;
 
-/// The radio could not be opened, or its thread ended.
-const RADIO_LOST: AlarmSpec = AlarmSpec::critical("radio_lost");
-/// The RF was cut off until it is armed again.
-const RF_FAULT: AlarmSpec = AlarmSpec::critical("rf_fault");
-/// The RF is armed, with no vehicle to simulate.
+const _: () = assert!(BLOCK_BYTES == STEP_SAMPLES * size_of::<Iq16>());
+
+/// The radio asks for blocks, and the vehicle's state is missing or too old.
 const NO_TRUTH: AlarmSpec = AlarmSpec::warning("no_truth");
+/// The engine could not be made, or failed.
+const ENGINE_FAILED: AlarmSpec = AlarmSpec::critical("engine_failed");
 
-/// A session that starts this soon (µs) after the target is refused, as it is
-/// a channel's that starts by itself.
-const BOOT: i64 = 1_000_000;
+/// How far ahead (ns) of the radio blocks are made.
+const LEAD: i64 = 40_000_000;
+/// How old (µs) the vehicle's state may be.
+const STATE_AGE: i64 = 50_000;
+/// How often (µs) the status and sky are written.
+const REPORT_PERIOD: i64 = 100_000;
 
-/// Starts the RF thread.
-type Start = Box<dyn FnOnce() -> io::Result<RfThread>>;
-
-/// Where the RF thread is in its life.
-enum Rf {
-    Ready(Start),
-    Running(RfThread),
-    Ended(String),
+/// Where the engine is in its life.
+enum Maker {
+    /// Waiting for the vehicle, as the engine starts from where it is.
+    Waiting(Box<Plan>),
+    Making(Box<Signal>),
+    Failed(String),
 }
 
 pub struct GpsSim {
-    rf: Rf,
-    /// The first cycle.
-    boot: Option<Timestamp>,
-    /// The last session refused.
-    refused: Option<i64>,
-    status: Option<Status>,
-    radio_lost: AlarmCell,
-    rf_fault: AlarmCell,
+    maker: Maker,
+    ahead: Ahead,
+    /// When the vehicle's state was last heard.
+    heard: Option<Timestamp>,
+    /// Whether the radio asked for blocks on the last cycle.
+    asked: bool,
+    /// Blocks made, and of them those that were not valid.
+    made: u64,
+    stale: u64,
+    reported: Option<Timestamp>,
     no_truth: AlarmCell,
+    engine_failed: AlarmCell,
 }
 
 impl GpsSim {
-    pub(crate) fn new<T, M>(
-        params: GpsSimParams,
-        open: impl FnOnce(&GpsSimParams) -> Result<(T, M), String> + Send + 'static,
-    ) -> Result<Self, MakeError>
-    where
-        T: Transmitter,
-        M: Monitor + 'static,
-    {
-        let config = params.rf().map_err(ParamError::Decode)?;
-        let start = move || RfThread::spawn(config, move || open(&params));
+    pub(crate) fn new(params: GpsSimParams) -> Result<Self, MakeError> {
+        let plan = params.plan().map_err(ParamError::Decode)?;
         Ok(Self {
-            rf: Rf::Ready(Box::new(start)),
-            boot: None,
-            refused: None,
-            status: None,
-            radio_lost: AlarmCell::default(),
-            rf_fault: AlarmCell::default(),
+            maker: Maker::Waiting(Box::new(plan)),
+            ahead: Ahead::new(LEAD),
+            heard: None,
+            asked: false,
+            made: 0,
+            stale: 0,
+            reported: None,
             no_truth: AlarmCell::default(),
+            engine_failed: AlarmCell::default(),
         })
     }
 
-    /// Starts the RF thread on the first cycle, so that a build does not.
-    fn start(&mut self, log: &mut Log) {
-        if !matches!(self.rf, Rf::Ready(_)) {
+    /// Takes the vehicle's newest state, and starts the engine from the first.
+    fn follow(&mut self, truth: &GpsTruth, log: &mut Log) {
+        let motion = motion(truth);
+        if !motion.is_finite() {
             return;
         }
-        let Rf::Ready(start) = std::mem::replace(&mut self.rf, Rf::Ended(String::new())) else {
+        self.heard = Some(truth.timestamp);
+        match &mut self.maker {
+            Maker::Making(signal) => signal.apply(motion),
+            Maker::Waiting(plan) => match plan.engine(&motion.state) {
+                Ok(engine) => self.maker = Maker::Making(Box::new(Signal::new(engine, motion))),
+                Err(why) => self.fail(why, log),
+            },
+            Maker::Failed(_) => {}
+        }
+    }
+
+    fn fail(&mut self, why: String, log: &mut Log) {
+        log.fault("engine_failed", why.clone());
+        self.maker = Maker::Failed(why);
+    }
+
+    /// Makes the blocks the radio is owed.
+    fn make(
+        &mut self,
+        state: &RadioState,
+        now: Timestamp,
+        out: &mut Output<IqBlock>,
+        log: &mut Log,
+    ) {
+        let mark = Mark {
+            run: state.run,
+            sample: state.mark,
+            leaves: WallTime(state.leaves.0.saturating_mul(1_000)),
+        };
+        self.asked = mark.run != 0;
+        let Maker::Making(signal) = &mut self.maker else {
             return;
         };
-        match start() {
-            Ok(thread) => self.rf = Rf::Running(thread),
-            Err(error) => self.end(error.to_string(), log),
+        let wall = WallTime(now.0.saturating_mul(1_000));
+        while let Some(next) = self.ahead.next(&mark, wall) {
+            let block = match signal.make(wall, &next) {
+                Ok(block) => block,
+                Err(error) => return self.fail(error.to_string(), log),
+            };
+            self.made += 1;
+            self.stale += u64::from(!block.valid);
+            let _ = out.write(&frame(&block, now));
         }
     }
 
-    fn end(&mut self, why: String, log: &mut Log) {
-        log.fault("radio_lost", why.clone());
-        self.rf = Rf::Ended(why);
-        self.status = None;
-    }
-
-    fn send(&self, input: stream::Input) {
-        if let Rf::Running(thread) = &self.rf {
-            thread.send(input);
-        }
-    }
-
-    /// Passes on the operator's word, unless it was given at boot.
-    fn arm(&mut self, enable: &RfEnable, now: Timestamp, log: &mut Log) {
-        if self.refused == Some(enable.session) {
+    fn report(
+        &mut self,
+        now: Timestamp,
+        status: &mut Output<GpsSimStatus>,
+        sky: &mut Output<GpsSky>,
+    ) {
+        if self.reported.is_some_and(|at| now.0 - at.0 < REPORT_PERIOD) {
             return;
         }
-        let boot = self.boot.unwrap_or(now);
-        if enable.session.saturating_sub(boot.0) < BOOT {
-            self.refused = Some(enable.session);
-            log.fault("armed_at_boot", "the RF may not be armed at boot");
-            return;
-        }
-        let session = Session(enable.session);
-        self.send(stream::Input::Armed(session, HostTime::now()));
-    }
-
-    /// The RF thread's newest status, if there is one.
-    fn poll(&mut self, log: &mut Log) -> Option<Status> {
-        let Rf::Running(thread) = &mut self.rf else {
-            return None;
+        self.reported = Some(now);
+        let views: Vec<SatelliteView> = match &self.maker {
+            Maker::Making(signal) => signal.sky().collect(),
+            Maker::Waiting(_) | Maker::Failed(_) => Vec::new(),
         };
-        match thread.report() {
-            Ok(status) => {
-                self.status = status.or(self.status);
-                status
-            }
-            Err(why) => {
-                self.end(why, log);
-                None
-            }
-        }
-    }
-
-    fn check(&mut self, alarms: &mut Alarms) {
-        let lost = match &self.rf {
-            Rf::Ended(why) => Some(why.as_str()),
-            Rf::Ready(_) | Rf::Running(_) => None,
-        };
-        alarms.check_with(&mut self.radio_lost, &RADIO_LOST, lost.is_some(), |m| {
-            write!(m, "{}", lost.unwrap_or_default())
+        let _ = status.write(&GpsSimStatus {
+            timestamp: now,
+            made: self.made as f64 * 1e-3,
+            stale: self.stale as f64 * 1e-3,
+            satellites: views.len() as u64,
         });
-        let muted = self.status.and_then(|status| status.radio.rf.err());
-        let fault = match muted {
-            Some(Muted::Fault(fault)) => Some(fault),
-            _ => None,
+        write_sky(&views, now, sky);
+    }
+
+    fn check(&mut self, now: Timestamp, alarms: &mut Alarms) {
+        let fresh = self
+            .heard
+            .is_some_and(|at| (now.0 - at.0).abs() <= STATE_AGE);
+        alarms.check(&mut self.no_truth, &NO_TRUTH, self.asked && !fresh);
+        let failed = match &self.maker {
+            Maker::Failed(why) => Some(why.as_str()),
+            Maker::Waiting(_) | Maker::Making(_) => None,
         };
-        alarms.check_with(&mut self.rf_fault, &RF_FAULT, fault.is_some(), |m| {
-            fault.map_or(Ok(()), |fault| write!(m, "{fault}"))
-        });
-        let no_truth = muted == Some(Muted::Invalid);
-        alarms.check(&mut self.no_truth, &NO_TRUTH, no_truth);
+        alarms.check_with(
+            &mut self.engine_failed,
+            &ENGINE_FAILED,
+            failed.is_some(),
+            |m| write!(m, "{}", failed.unwrap_or_default()),
+        );
     }
 }
 
 #[system]
-/// Makes the GPS signals the vehicle would hear, and sends them to a radio
-/// while `gps_arm` runs. It needs a wall clock.
+/// Makes the GPS signals the vehicle would hear, for the radio whose state it
+/// reads, a cycle late, and keeps 40 ms ahead of it. It needs a wall clock,
+/// or one the radio's state keeps to.
 #[allow(clippy::too_many_arguments)]
 pub fn gps_sim(
     #[state] s: &mut GpsSim,
     now: Timestamp,
     truth: &mut Input<GpsTruth>,
-    rf_enable: &mut Input<RfEnable>,
+    radio_state: &mut Input<RadioState>,
+    blocks: &mut Output<IqBlock>,
     sim_status: &mut Output<GpsSimStatus>,
     sky: &mut Output<GpsSky>,
     alarms: &mut Alarms,
     log: &mut Log,
 ) {
-    s.boot.get_or_insert(now);
-    s.start(log);
-    // Only what is new counts: `latest` would give an old word forever.
+    // Only what is new counts: `latest` would give an old state forever.
     if let Some(truth) = truth.drain().flatten().last() {
-        s.send(stream::Input::Motion(motion(truth)));
+        s.follow(truth, log);
     }
-    if let Some(enable) = rf_enable.drain().flatten().last() {
-        s.arm(enable, now, log);
+    if let Ok(Some(state)) = radio_state.latest() {
+        s.make(state, now, blocks, log);
     }
-    if let Some(status) = s.poll(log) {
-        let _ = sim_status.write(&describe(&status, now));
-        write_sky(&status, now, sky);
-    }
-    s.check(alarms);
+    s.report(now, sim_status, sky);
+    s.check(now, alarms);
 }
 
 fn motion(truth: &GpsTruth) -> Motion {
@@ -191,26 +201,20 @@ fn motion(truth: &GpsTruth) -> Motion {
     }
 }
 
-fn describe(status: &Status, now: Timestamp) -> GpsSimStatus {
-    GpsSimStatus {
+fn frame(block: &Block<'_>, now: Timestamp) -> IqBlock {
+    let mut samples = FrameBytes([0; BLOCK_BYTES]);
+    // PANIC Safety: the engine fills a step, which is a block's size.
+    samples.0.copy_from_slice(block.samples.as_bytes());
+    IqBlock {
         timestamp: now,
-        rf_on: status.radio.rf.is_ok().into(),
-        muted: match status.radio.rf {
-            Ok(()) => 0,
-            Err(Muted::NotArmed) => 1,
-            Err(Muted::Invalid) => 2,
-            Err(Muted::NoClock) => 3,
-            Err(Muted::NoStream) => 4,
-            Err(Muted::Fault(_)) => 5,
-        },
-        gain: status.radio.gain,
-        underruns: status.radio.underruns,
-        sent: status.radio.sent as f64 * 1e-3,
-        satellites: status.sky.iter().flatten().count() as u64,
+        run: block.run,
+        first: block.first,
+        valid: block.valid.into(),
+        samples,
     }
 }
 
-fn write_sky(status: &Status, now: Timestamp, out: &mut Output<GpsSky>) {
+fn write_sky(views: &[SatelliteView], now: Timestamp, out: &mut Output<GpsSky>) {
     let fixed = GpsSky {
         timestamp: now,
         satellites: FrameMap::EMPTY,
@@ -218,9 +222,9 @@ fn write_sky(status: &Status, now: Timestamp, out: &mut Output<GpsSky>) {
     let _ = out.write_with(&fixed, |w| {
         w.map(
             |f| &f.satellites,
-            status.sky.len(),
+            views.len(),
             |m| {
-                for view in status.sky.iter().flatten() {
+                for view in views {
                     m.insert(view.prn.get(), &satellite(view))?;
                 }
                 Ok(())

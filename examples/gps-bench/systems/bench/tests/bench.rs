@@ -9,7 +9,8 @@ use metor_fsw_3::coordinator::{Clock, Coordinator, CoordinatorConfig};
 use metor_fsw_3::{FrameMap, Input, Output, Timestamp, system};
 use metor_gps_sim::V3;
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Satellite};
+use metor_gps_sim_contracts::{GpsSky, GpsTruth, Satellite};
+use metor_sdr_contracts::RadioState;
 use metor_ublox::{GnssFix, GnssSatellite, GnssSky};
 use serde_json::{Value, json};
 
@@ -35,12 +36,12 @@ fn model(
     #[state] s: &mut Script,
     now: Timestamp,
     truth: &mut Input<GpsTruth>,
-    sim_status: &mut Output<GpsSimStatus>,
+    radio_state: &mut Output<RadioState>,
     sim_sky: &mut Output<GpsSky>,
     gnss_fix: &mut Output<GnssFix>,
     gnss_sky: &mut Output<GnssSky>,
 ) {
-    let _ = sim_status.write(&status(s, now));
+    let _ = radio_state.write(&state(s, now));
     let Some(truth) = truth.drain().flatten().last().copied() else {
         return;
     };
@@ -51,15 +52,19 @@ fn model(
     let _ = gnss_fix.write(&fix(s, &truth, now));
 }
 
-fn status(s: &Script, now: Timestamp) -> GpsSimStatus {
-    GpsSimStatus {
+fn state(s: &Script, now: Timestamp) -> RadioState {
+    RadioState {
         timestamp: now,
+        run: 1,
+        mark: 0,
+        leaves: now,
+        waiting: 16.0,
         rf_on: s.rf_on.get().into(),
         muted: 0,
         gain: 0.0,
         underruns: s.underruns.get(),
+        starved: 0,
         sent: 0.0,
-        satellites: 2,
     }
 }
 
@@ -163,7 +168,7 @@ fn build(site: Value, limits: Value, script: &Script) -> Result<Coordinator, Str
         {"id": "model", "ty": "model", "inputs": [from("site", "truth", "truth")]},
         {"id": "check", "ty": "check", "params": limits, "inputs": [
             from("site", "truth", "truth"),
-            from("model", "sim_status", "sim_status"),
+            from("model", "radio_state", "radio_state"),
             from("model", "sim_sky", "sim_sky"),
             from("model", "gnss_fix", "gnss_fix"),
             from("model", "gnss_sky", "gnss_sky"),

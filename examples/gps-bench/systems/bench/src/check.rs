@@ -3,7 +3,8 @@
 use metor_fsw_3::{Frame, Input, Log, MakeError, Output, ParamError, Timestamp, system};
 use metor_gps_sim::V3;
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth};
+use metor_gps_sim_contracts::{GpsSky, GpsTruth};
+use metor_sdr_contracts::RadioState as RadioFrame;
 use metor_ublox::{GnssFix, GnssSky};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -147,7 +148,7 @@ pub fn check(
     #[state] s: &mut Check,
     now: Timestamp,
     truth: &mut Input<GpsTruth>,
-    sim_status: &mut Input<GpsSimStatus>,
+    radio_state: &mut Input<RadioFrame>,
     sim_sky: &mut Input<GpsSky>,
     gnss_fix: &mut Input<GnssFix>,
     gnss_sky: &mut Input<GnssSky>,
@@ -165,10 +166,10 @@ pub fn check(
         s.sent
             .extend(satellites.iter().map(|(prn, sat)| (prn, sat.cn0)));
     }
-    for status in sim_status.drain().flatten() {
+    for state in radio_state.drain().flatten() {
         let radio = RadioState {
-            on: status.rf_on != 0,
-            underruns: status.underruns,
+            on: state.rf_on != 0,
+            underruns: state.underruns + state.starved,
         };
         s.score.radio(radio, seconds);
     }

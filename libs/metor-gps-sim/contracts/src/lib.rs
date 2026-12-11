@@ -1,4 +1,5 @@
-//! The frames the GPS simulator shares with other targets.
+//! The frames the GPS simulator shares with other systems. Its samples go
+//! out as `metor_sdr_contracts::IqBlock`.
 
 use metor_fsw_3::{Fields, Frame, FrameMap, Timestamp};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -33,18 +34,12 @@ pub struct GpsTruth {
 pub struct GpsSimStatus {
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// `1` while the RF is on.
-    pub rf_on: u64,
-    /// Why the RF is off: `0` it is on, `1` not armed, `2` no vehicle state,
-    /// `3` no radio clock, `4` no stream, `5` a fault.
-    pub muted: u64,
-    /// The radio's gain (dB).
-    #[fsw(unit = "dB")]
-    pub gain: f64,
-    pub underruns: u64,
-    /// How much signal has been sent.
+    /// How much signal has been made.
     #[fsw(unit = "s")]
-    pub sent: f64,
+    pub made: f64,
+    /// How much of what was made has a vehicle state too old to send.
+    #[fsw(unit = "s")]
+    pub stale: f64,
     /// How many satellites are heard.
     pub satellites: u64,
 }

@@ -22,6 +22,7 @@ workspace = true
 metor-fsw-3 = { path = "../../../../libs/metor-fsw-3", default-features = false }
 metor-gps-sim = { path = "../../../../libs/metor-gps-sim" }
 metor-gps-sim-contracts = { path = "../../../../libs/metor-gps-sim/contracts" }
+metor-sdr-contracts = { path = "../../../../libs/metor-sdr/contracts" }
 metor-ublox = { path = "../../../../libs/metor-ublox", default-features = false }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

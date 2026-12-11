@@ -25,5 +25,6 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "src/**/*.rs" },
     { file = "../../../../libs/metor-gps-sim/contracts/src/**/*.rs" },
+    { file = "../../../../libs/metor-sdr/contracts/src/**/*.rs" },
     { file = "../../../../libs/metor-ublox/src/**/*.rs" },
 ]
