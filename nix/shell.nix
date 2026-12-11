@@ -1,55 +1,12 @@
 {
-  config,
   pkgs,
+  lib,
   rustToolchain,
-  ...
-}: {
-  c = (pkgs.mkShell.override {stdenv = pkgs.llvmPackages_19.libcxxStdenv;}) {
-    name = "elo-c-shell";
-    buildInputs = [];
-    doCheck = false;
-  };
-  rust = pkgs.mkShell {
-    name = "elo-rust-shell";
-    buildInputs = with pkgs; [
-      buildkite-test-collector-rust
-      (rustToolchain pkgs)
-      pkg-config
-      python3
-      python3Packages.jax
-      python3Packages.jaxlib
-      python3Packages.typing-extensions
-      python3Packages.pytest
-      python3Packages.matplotlib
-      python3Packages.polars
-      openssl
-      clang
-      alsa-lib
-      alsa-oss
-      alsa-utils
-      vulkan-loader
-      wayland
-      gtk3
-      udev
-      libxkbcommon
-      fontconfig
-      maturin
-      cmake
-      openssl
-      libclang
-      gfortran
-      gfortran.cc.lib
-      ffmpeg-full
-      gst_all_1.gstreamer
-      gst_all_1.gst-plugins-base
-      gst_all_1.gst-plugins-good
-    ];
-    LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-    doCheck = false;
-  };
+}:
+{
   ops = pkgs.mkShell {
-    name = "elo-ops-shell";
-    buildInputs = with pkgs; [
+    name = "metor-ops-shell";
+    packages = with pkgs; [
       skopeo
       gettext
       just
@@ -61,35 +18,59 @@
       (google-cloud-sdk.withExtraComponents (with google-cloud-sdk.components; [gke-gcloud-auth-plugin]))
       azure-cli
     ];
-    doCheck = false;
   };
   python = pkgs.mkShell {
-    name = "elo-py-shell";
-    buildInputs = with pkgs; [
-      ruff
-      python3Packages.pytest
-      python3Packages.pytest-json-report
-      config.packages.metor-py
-    ];
+    name = "metor-py-shell";
+    packages = with pkgs; [ruff uv python3 python3Packages.pytest];
   };
-
   nix-tools = pkgs.mkShell {
-    name = "elo-nix-shell";
-    buildInputs = with pkgs; [
-      alejandra
-    ];
+    name = "metor-nix-shell";
+    packages = [pkgs.alejandra];
   };
   writing = pkgs.mkShell {
-    name = "elo-writing-shell";
-    buildInputs = with pkgs; [typos];
+    name = "metor-writing-shell";
+    packages = [pkgs.typos];
   };
-  docs = pkgs.mkShell {
-    name = "elo-docs-shell";
-    buildInputs = with pkgs; [
-      typos
-      zola
-      ffmpeg
-      rav1e
-    ];
-  };
+}
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  # Everything the workspace builds and tests with.
+  rust = let
+    # Loaded with dlopen, so the linker doesn't record where they are.
+    runtimeLibs = with pkgs; [vulkan-loader wayland libxkbcommon];
+  in
+    pkgs.mkShell {
+      name = "metor-rust-shell";
+      nativeBuildInputs = with pkgs; [
+        (rustToolchain pkgs)
+        rustPlatform.bindgenHook
+        pkg-config
+        cmake
+        just
+        cargo-nextest
+        git
+        # `metor` builds packs and evaluates targets with these.
+        python3
+        uv
+        # The typing tests run pyright.
+        nodejs
+      ];
+      buildInputs = with pkgs;
+        runtimeLibs
+        ++ [
+          openssl
+          alsa-lib
+          udev
+          fontconfig
+          freetype
+          libx11
+          libxcb
+          libxcursor
+          libxi
+          libxrandr
+          ffmpeg_7
+          gst_all_1.gstreamer
+          gst_all_1.gst-plugins-base
+        ];
+      LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+    };
 }

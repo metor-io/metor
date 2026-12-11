@@ -225,7 +225,11 @@ impl<S, R> DeploymentConfig<S, R> {
             .filter(|&i| include.is_empty() || include.iter().any(|p| under(namespaces[i], p)))
             .filter(|&i| !exclude.iter().any(|p| under(namespaces[i], p)))
             .collect();
-        if picked.is_empty() { Err(ConfigError::NothingSelected) } else { Ok(picked) }
+        if picked.is_empty() {
+            Err(ConfigError::NothingSelected)
+        } else {
+            Ok(picked)
+        }
     }
 
     /// Returns every group path above a target, as `flight` above

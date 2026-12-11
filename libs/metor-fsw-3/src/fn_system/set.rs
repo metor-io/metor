@@ -41,9 +41,7 @@ pub struct OutSet<S: FnSignature> {
 
 impl<S: FnSignature> core::fmt::Debug for OutSet<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("OutSet")
-            .field("log", &self.log)
-            .finish()
+        f.debug_struct("OutSet").field("log", &self.log).finish()
     }
 }
 

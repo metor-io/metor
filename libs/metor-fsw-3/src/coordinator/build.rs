@@ -373,7 +373,12 @@ fn wire_io(systems: &mut [SystemConfig], bindings: &Bindings) -> Result<(), Buil
             let error = BuildError::NoIoStepAfter { system: id };
             return Err(error.at(systems[m].location.as_ref()));
         };
-        let prev = points.iter().rev().copied().find(|&p| p < m).unwrap_or(last_io);
+        let prev = points
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < m)
+            .unwrap_or(last_io);
         let prev_id = systems[prev].id.clone();
         systems[next].inputs.push(InputConfig::new(&id, &id, IO_SQ));
         systems[prev]
@@ -464,10 +469,11 @@ impl SystemDef {
             });
         }
         if matches!(system.adapter, Some(Adapter::Channel(_))) {
-            def = crate::channel::def(def, &cx).map_err(|port| BuildError::ReservedChannelPort {
-                id: system.id.clone(),
-                port,
-            })?;
+            def =
+                crate::channel::def(def, &cx).map_err(|port| BuildError::ReservedChannelPort {
+                    id: system.id.clone(),
+                    port,
+                })?;
         }
         def.outputs.push(SystemStatus::port_def(&cx));
         Ok(def)
@@ -1099,7 +1105,7 @@ mod tests {
             systems: vec![unknown_type],
             ..Default::default()
         };
-        let error = build(config).err().expect("an unknown type");
+        let error = build(config).expect_err("an unknown type");
         assert_eq!(
             error.to_string(),
             "target.py:3: system `imu` has unregistered type `gyro`"

@@ -281,9 +281,10 @@ fn test_records_cross_from_publish_to_subscribe() {
         };
         // The first cycles open the connections, which logs nothing but may
         // grow the harness's queues.
-        match cycle < 20 {
-            true => step(),
-            false => allocated += allocations(step),
+        if cycle < 20 {
+            step();
+        } else {
+            allocated += allocations(step);
         }
     }
     assert!(received_count > 990, "{received_count}");

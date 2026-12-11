@@ -213,9 +213,7 @@ mod tests {
 
     use super::*;
 
-    fn member(
-        launch: impl FnOnce(Stop) -> Result<Running, MakeError> + Send + 'static,
-    ) -> Member {
+    fn member(launch: impl FnOnce(Stop) -> Result<Running, MakeError> + Send + 'static) -> Member {
         Member {
             launch: Box::new(launch),
             panicked: Panicked::default(),
@@ -225,7 +223,9 @@ mod tests {
     #[test]
     fn test_group_survives_constructor_panic() {
         let group = GroupHandle::spawn("ctor").expect("a thread");
-        let Err(MakeError::Panicked(message)) = group.add(member(|_| panic!("a constructor that panics"))) else {
+        let Err(MakeError::Panicked(message)) =
+            group.add(member(|_| panic!("a constructor that panics")))
+        else {
             panic!("a panicking constructor is a param error")
         };
         assert!(message.contains("a constructor that panics"), "{message}");

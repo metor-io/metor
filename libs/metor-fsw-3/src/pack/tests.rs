@@ -385,11 +385,8 @@ fn test_alloc_free() {
     let ptr = alloc(64, 16);
     assert!(!ptr.is_null() && (ptr as usize).is_multiple_of(16));
     // SAFETY: `alloc` returned 64 zeroed bytes.
-    assert!(
-        unsafe { core::slice::from_raw_parts(ptr, 64) }
-            .iter()
-            .all(|b| *b == 0)
-    );
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, 64) };
+    assert!(bytes.iter().all(|b| *b == 0));
     // SAFETY: the same length and alignment `alloc` took, freed once.
     unsafe { free(ptr, 64, 16) };
 

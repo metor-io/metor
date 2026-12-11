@@ -20,3 +20,16 @@ gpui-gallery:
   cargo build -p metor-gpui --example web_gallery --target wasm32-unknown-unknown --profile wasm-release
   wasm-bindgen --target web --out-dir target/web_gallery target/wasm32-unknown-unknown/wasm-release/examples/web_gallery.wasm
   cp libs/metor-gpui/examples/web_gallery/index.html target/web_gallery/
+
+# Everything CI checks.
+ci: lint test
+
+lint:
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets -- -D warnings
+
+# adcs-fsw3 links two packs, so it is tested apart from the rest of the workspace: building them
+# alongside turns on their `export` features, whose C symbols collide.
+test:
+  cargo test --workspace --exclude adcs-fsw3 --no-fail-fast
+  cargo test -p adcs-fsw3 --no-fail-fast

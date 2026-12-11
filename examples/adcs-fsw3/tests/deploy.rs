@@ -38,10 +38,10 @@ fn metor() -> Command {
             .expect("cargo runs");
         assert!(status.success(), "the metor binary builds");
         let exe = std::env::current_exe().expect("this test's path");
-        exe.parent()
-            .and_then(Path::parent)
-            .expect("<target>/<profile>/deps/<test>")
-            .join("metor")
+        exe.ancestors()
+            .map(|dir| dir.join("metor"))
+            .find(|path| path.is_file())
+            .expect("cargo leaves the binary above this test")
     }))
 }
 

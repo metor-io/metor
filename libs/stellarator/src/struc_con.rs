@@ -179,9 +179,9 @@ mod tests {
         let thread = ThreadBuilder::default()
             .cancel_token(token.clone())
             .stellar(|| async {
-                let _ = crate::spawn(async {
+                drop(crate::spawn(async {
                     std::future::pending::<()>().await;
-                });
+                }));
                 std::future::pending::<()>().await
             });
         std::thread::sleep(Duration::from_millis(50));

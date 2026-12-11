@@ -15,3 +15,6 @@ zerocopy.features = ["derive"]
 
 [dev-dependencies]
 approx = "0.5"
+
+[lints]
+workspace = true

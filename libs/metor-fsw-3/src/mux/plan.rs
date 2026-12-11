@@ -180,7 +180,15 @@ fn out_spec(
         deps |= 1 << input;
         let src = &ins[usize::from(input)].1;
         let mapped = match &map.cal {
-            Some(cal) => vec![calibrated_copy(cal, map, input, src, &table, &output.port, cals)?],
+            Some(cal) => vec![calibrated_copy(
+                cal,
+                map,
+                input,
+                src,
+                &table,
+                &output.port,
+                cals,
+            )?],
             None => field_copies(map, input, src, &table, &output.port)?,
         };
         dsts.extend(

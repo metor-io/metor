@@ -244,7 +244,11 @@ pub(crate) const LARGE_RECORD: usize = 512 << 10;
 /// `max_len` bytes is: `factor`, or 2 for [`LARGE_RECORD`]s. A ring holds two
 /// records at least, so 2× still holds a full ring past the mirror's wrap.
 pub(crate) fn mirror_factor(max_len: usize, factor: usize) -> usize {
-    if checked_frame_len(max_len).is_none_or(|frame| frame >= LARGE_RECORD) { 2 } else { factor }
+    if checked_frame_len(max_len).is_none_or(|frame| frame >= LARGE_RECORD) {
+        2
+    } else {
+        factor
+    }
 }
 
 /// Returns the config for a mirror ring.

@@ -2722,19 +2722,19 @@ mod window_tests {
             })
         };
         // The new tab's lone panel takes its tab with it.
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         assert_eq!(counts(cx), (1, 2));
         // Then one panel of the split at a time, and the tab stays.
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         assert_eq!(counts(cx), (1, 1));
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         assert_eq!(counts(cx), (1, 1));
         assert!(cx.update(|_, cx| !tiles.read(cx).has_items(cx)));
         assert!(
             window.update(cx, |_, _, _| ()).is_ok(),
             "one empty panel keeps the window"
         );
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         assert!(
             window.update(cx, |_, _, _| ()).is_err(),
             "then the window closes"

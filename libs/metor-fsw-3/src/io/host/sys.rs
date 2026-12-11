@@ -234,10 +234,12 @@ pub(super) fn open_at(dir: RawFd, path: NonNull<[u8]>, flags: OpenFlags) -> Resu
     stack[..path.len()].copy_from_slice(path);
     let (bits, mode) = open_flags(flags);
     // SAFETY: `stack` is NUL-terminated and `dir` is open.
-    let raw = cvt(unsafe {
-        libc::openat(dir, stack.as_ptr().cast(), bits, mode as libc::c_uint)
-    })?;
-    let class = if flags.contains(OpenFlags::DIRECTORY) { Class::Dir } else { Class::File };
+    let raw = cvt(unsafe { libc::openat(dir, stack.as_ptr().cast(), bits, mode as libc::c_uint) })?;
+    let class = if flags.contains(OpenFlags::DIRECTORY) {
+        Class::Dir
+    } else {
+        Class::File
+    };
     // SAFETY: `openat` returned a new descriptor, now owned here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     Ok(Out::Opened {

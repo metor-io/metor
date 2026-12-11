@@ -268,6 +268,63 @@ fn drop_join_handle() {
     assert!(COMPLETED.load(Ordering::Relaxed))
 }
 
+/// Counts the wakes of a join waker, whose `Arc` count shows whether the
+/// task still holds it.
+#[derive(Default)]
+struct CountWakes(core::sync::atomic::AtomicUsize);
+
+impl alloc::task::Wake for CountWakes {
+    fn wake(self: alloc::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Polls `join` once, so it registers a join waker, and then drops it.
+fn register_and_drop<T>(join: JoinHandle<T>) -> alloc::sync::Arc<CountWakes> {
+    let wakes = alloc::sync::Arc::new(CountWakes::default());
+    let waker = core::task::Waker::from(wakes.clone());
+    let mut join = core::pin::pin!(join);
+    let mut cx = core::task::Context::from_waker(&waker);
+    assert!(join.as_mut().poll(&mut cx).is_pending());
+    wakes
+}
+
+/// A join handle dropped after it registered a waker: the task completes
+/// without waking the waker, and frees it.
+#[test]
+fn drop_join_handle_after_poll() {
+    let _trace = crate::util::trace_init();
+    let scheduler = Scheduler::new();
+    let join = scheduler.spawn(async move {
+        future::yield_now().await;
+    });
+    let wakes = register_and_drop(join);
+
+    scheduler.tick();
+
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert_eq!(alloc::sync::Arc::strong_count(&wakes), 1);
+}
+
+/// As [`drop_join_handle_after_poll`], for a task canceled before it ends.
+#[test]
+fn drop_join_handle_after_poll_then_cancel() {
+    let _trace = crate::util::trace_init();
+    let scheduler = Scheduler::new();
+    let join = scheduler.spawn(async move {
+        future::yield_now().await;
+    });
+    let taskref = join.task_ref();
+    let wakes = register_and_drop(join);
+
+    assert!(taskref.cancel());
+    drop(taskref);
+    scheduler.tick();
+
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert_eq!(alloc::sync::Arc::strong_count(&wakes), 1);
+}
+
 // Test for potential UB in `Cell::poll` due to niche optimization.
 // See https://github.com/rust-lang/miri/issues/3780 for details.
 //
@@ -276,18 +333,12 @@ fn drop_join_handle() {
 #[test]
 fn cell_miri() {
     use super::Cell;
-    use alloc::{string::String, sync::Arc, task::Wake};
+    use alloc::string::String;
     use core::{
         future::Future,
         pin::Pin,
         task::{Context, Poll},
     };
-
-    struct DummyWaker;
-
-    impl Wake for DummyWaker {
-        fn wake(self: Arc<Self>) {}
-    }
 
     struct ThingAdder<'a> {
         thing: &'a mut String,
@@ -312,8 +363,7 @@ fn cell_miri() {
 
     let mut fut = Cell::Pending(fut);
 
-    let waker = Arc::new(DummyWaker).into();
-    let mut ctx = Context::from_waker(&waker);
+    let mut ctx = Context::from_waker(core::task::Waker::noop());
     assert_eq!(fut.poll(&mut ctx), Poll::Pending);
     assert_eq!(fut.poll(&mut ctx), Poll::Pending);
 }

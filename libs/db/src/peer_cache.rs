@@ -147,7 +147,10 @@ impl PeerCache {
                 }
                 continue;
             }
-            let Some(id) = name.to_str().and_then(|name| name.parse::<InstanceId>().ok()) else {
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.parse::<InstanceId>().ok())
+            else {
                 continue;
             };
             let path = entry.path();

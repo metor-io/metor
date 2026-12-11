@@ -28,7 +28,6 @@ metor-proto-wkt.features = ["nox", "std"]
 serde.version = "1.0"
 serde.features = ["derive"]
 postcard = "1.1"
-postcard-dyn = "0.2"
 nox.path = "../nox"
 nox.default-features = false
 

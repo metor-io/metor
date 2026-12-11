@@ -270,7 +270,8 @@ impl Fields {
         if field.name() == "message" {
             self.message = value.into();
         } else {
-            self.fields.push((Cow::Borrowed(field.name()), value.into()));
+            self.fields
+                .push((Cow::Borrowed(field.name()), value.into()));
         }
     }
 }

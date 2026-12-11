@@ -11,3 +11,6 @@ proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "2.0", features = ["full", "extra-traits"] }
 proc-macro-crate = "3.0.0"
+
+[lints]
+workspace = true

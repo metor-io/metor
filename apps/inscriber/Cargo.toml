@@ -23,3 +23,6 @@ kdam.features = ["gradient", "template", "unicode"]
 # args
 clap.version = "4.4"
 clap.features = ["derive"]
+
+[lints]
+workspace = true

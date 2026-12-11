@@ -18,6 +18,7 @@ use adcs_contracts::{AttitudeEstimate, BodyState, Law, TorqueCmd, target_for};
 use adcs_seqs::Commission;
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::run::prepare;
+use metor_fsw_3::cli::ui::Ui;
 use metor_fsw_3::coordinator::{
     Clock, Coordinator, CoordinatorConfig, EndReason, InputConfig, PortRef, SystemConfig,
     SystemTable,
@@ -137,7 +138,8 @@ fn config() -> &'static CoordinatorConfig {
 }
 
 fn evaluate() -> CoordinatorConfig {
-    let deployment = prepare(Some(&manifest().join("sim.py"))).expect("sim.py evaluates");
+    let deployment =
+        prepare(Some(&manifest().join("sim.py")), &Ui::silent()).expect("sim.py evaluates");
     assert_eq!(deployment.targets.len(), 1, "sim.py is one target");
     let mut config = deployment
         .targets

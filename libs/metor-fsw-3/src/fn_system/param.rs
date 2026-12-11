@@ -348,11 +348,7 @@ pub trait Param<W: InputWake> {
     /// Declares the ports this parameter takes under the config in `cx`.
     ///
     /// Names them after `at` and appends them to `defs`.
-    fn append_defs(
-        _at: &ParamPath<'_>,
-        _cx: &DefCx<'_>,
-        _defs: &mut Defs,
-    ) -> Result<(), DefError> {
+    fn append_defs(_at: &ParamPath<'_>, _cx: &DefCx<'_>, _defs: &mut Defs) -> Result<(), DefError> {
         Ok(())
     }
 

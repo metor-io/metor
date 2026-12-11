@@ -210,10 +210,10 @@ impl Timeline {
             .filter_map(|s| crate::plot_events::kind_key_from_string(s))
         {
             if let Some(source) = EventSourceRegistry::source_for(key, &self.db, cx) {
-                if let Some(target) = source.observe_target(cx) {
-                    if let Some(subscription) = crate::plot_events::observe_target(target, cx) {
-                        self._subscriptions.push(subscription);
-                    }
+                if let Some(target) = source.observe_target(cx)
+                    && let Some(subscription) = crate::plot_events::observe_target(target, cx)
+                {
+                    self._subscriptions.push(subscription);
                 }
                 let index = crate::plot_events::index::snapshot(source.as_ref(), cx);
                 self.lanes.push(Lane {
@@ -227,7 +227,7 @@ impl Timeline {
     }
     fn range_spec(&self, cx: &App) -> TimeRangeSpec {
         self.draft
-            .or_else(|| match &self.preview {
+            .or(match &self.preview {
                 Some(TimeAction::Range(range)) => Some(*range),
                 _ => None,
             })

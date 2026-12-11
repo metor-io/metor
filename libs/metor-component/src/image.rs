@@ -39,15 +39,27 @@ macro_rules! pixel {
 
 pixel!(
     /// An 8-bit gray level.
-    Mono8(u8), u8, 1, 8, Mono8
+    Mono8(u8),
+    u8,
+    1,
+    8,
+    Mono8
 );
 pixel!(
     /// Red, green, blue.
-    Rgb8([u8; 3]), u8, 3, 8, Rgb8
+    Rgb8([u8; 3]),
+    u8,
+    3,
+    8,
+    Rgb8
 );
 pixel!(
     /// Red, green, blue, alpha.
-    Rgba8([u8; 4]), u8, 4, 8, Rgba8
+    Rgba8([u8; 4]),
+    u8,
+    4,
+    8,
+    Rgba8
 );
 
 /// A gray level in a `u16`, of which the low `BITS` bits are used.

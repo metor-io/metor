@@ -431,15 +431,21 @@ impl TableEntry {
         State: 'static,
         C: Ctor<State, M> + 'static,
     {
-        Self::new::<I, InputBinding, O>(kind, def_fn, Cow::Borrowed(doc), C::schema(), move |mut cx| {
-            let (inputs, outputs, io) = cx.bind_ports::<I, O>()?;
-            let bound = Bound {
-                def: cx.def,
-                records: cx.records,
-            };
-            let state = ctor.make_with_io(cx.id, cx.params, io.as_ref(), &bound)?;
-            Ok(build(state, inputs, outputs))
-        })
+        Self::new::<I, InputBinding, O>(
+            kind,
+            def_fn,
+            Cow::Borrowed(doc),
+            C::schema(),
+            move |mut cx| {
+                let (inputs, outputs, io) = cx.bind_ports::<I, O>()?;
+                let bound = Bound {
+                    def: cx.def,
+                    records: cx.records,
+                };
+                let state = ctor.make_with_io(cx.id, cx.params, io.as_ref(), &bound)?;
+                Ok(build(state, inputs, outputs))
+            },
+        )
     }
 
     /// Builds the table entry for a cyclic `System`.
@@ -586,8 +592,8 @@ mod tests {
     }
 
     fn declared(outputs: Vec<PortDef>) -> TableEntry {
-        let mut entry = TableEntry::system::<Trap>(|_| Ok((Trap, ())))
-            .expect("a static definition");
+        let mut entry =
+            TableEntry::system::<Trap>(|_| Ok((Trap, ()))).expect("a static definition");
         entry.def.outputs = outputs;
         entry
     }
@@ -719,7 +725,9 @@ mod tests {
         table: &mut SystemTable,
         entries: Vec<(String, TableEntry)>,
     ) -> Result<(), BuildError> {
-        entries.into_iter().try_for_each(|(ty, e)| table.insert(&ty, e))
+        entries
+            .into_iter()
+            .try_for_each(|(ty, e)| table.insert(&ty, e))
     }
 
     #[test]

@@ -49,7 +49,12 @@ pub fn record(input: TokenStream) -> TokenStream {
     // PANIC Safety: darling's `supports(struct_any)` rejects every other
     // shape before this point.
     let fields = raw.data.as_ref().take_struct().expect("a struct").fields;
-    let stamp = match crate::single_timestamp(&fields, "#[record(timestamp)]", |f| f.timestamp, |f| &f.ty) {
+    let stamp = match crate::single_timestamp(
+        &fields,
+        "#[record(timestamp)]",
+        |f| f.timestamp,
+        |f| &f.ty,
+    ) {
         Ok(stamp) => stamp,
         Err(e) => return e.to_compile_error().into(),
     };

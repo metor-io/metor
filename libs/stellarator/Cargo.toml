@@ -26,7 +26,6 @@ waker-fn = "1.2.0"
 
 # dsts
 slab = "0.4"
-stack_dst = "0.8"
 
 # syscalls
 libc = "0.2"
@@ -55,6 +54,7 @@ stellarator-macros.optional = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7.1"
+stack_dst = "0.8"
 spin = { version = "0.9.8", default-features = false, features = ["use_ticket_mutex", "rwlock"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -73,3 +73,6 @@ windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem", "Win32
 
 [dev-dependencies]
 tempfile = "3.13.0"
+
+[lints]
+workspace = true

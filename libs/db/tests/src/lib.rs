@@ -37,6 +37,31 @@ mod tests {
         Ok((addr, db))
     }
 
+    /// Waits for `done`, since the db persists what it receives on its own
+    /// thread.
+    async fn eventually(mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the db never caught up");
+    }
+
+    /// How many of `component`'s samples the db has persisted.
+    fn persisted(db: &DB, component: ComponentId) -> usize {
+        db.with_state(|state| {
+            state.get_component(component).map_or(0, |c| {
+                c.time_series
+                    .list()
+                    .iter()
+                    .map(|node| node.timestamps().len())
+                    .sum()
+            })
+        })
+    }
+
     #[test]
     async fn test_connect() {
         let (_client, _db) = setup_test_db().await.unwrap();
@@ -568,7 +593,7 @@ mod tests {
         let floats = [1.0f64, 2.0];
         pkt.extend_aligned(&floats);
         client.send(pkt).await.0.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| persisted(&db, "test".into()) == 1).await;
         db.with_state(|state| {
             let c = state
                 .get_component(ComponentId::new("test"))
@@ -599,9 +624,16 @@ mod tests {
         };
         let vtable_stream = VTableStream { id: vtable_id };
         tx_client.send(&msg).await.0.unwrap();
-        sleep(Duration::from_millis(50)).await;
+        // The reply means the server has handled the vtable.
+        tx_client
+            .request(&GetSchema { component_id })
+            .await
+            .unwrap();
         let mut sub = rx_client.stream(&vtable_stream).await.unwrap();
 
+        let StreamReply::VTable(_) = sub.next().await.unwrap() else {
+            panic!("unexpected reply type");
+        };
         spawn(async move {
             for i in 0..5 {
                 sleep(Duration::from_millis(50)).await;
@@ -611,9 +643,6 @@ mod tests {
                 tx_client.send(pkt).await.0.unwrap();
             }
         });
-        let StreamReply::VTable(_) = sub.next().await.unwrap() else {
-            panic!("unexpected reply type");
-        };
         for i in 0..5 {
             let StreamReply::Table(table) = sub.next().await.unwrap() else {
                 panic!("unexpected reply type");
@@ -628,7 +657,7 @@ mod tests {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
         let component_id = ComponentId::new("test_component");
-        let component_metadata = SetComponentMetadata::new(component_id.clone(), "Test Component")
+        let component_metadata = SetComponentMetadata::new(component_id, "Test Component")
             .metadata(
                 [("baz".to_string(), "bang".to_string())]
                     .into_iter()
@@ -653,7 +682,7 @@ mod tests {
 
     #[test]
     async fn test_sql_query() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         let component_id = ComponentId::new("cpu_temperature");
@@ -687,7 +716,7 @@ mod tests {
             client.send(pkt).await.0.unwrap();
         }
 
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| persisted(&db, component_id) == 5).await;
 
         println!("sending query");
         let sql = "SELECT * FROM cpu_temperature";
@@ -716,7 +745,7 @@ mod tests {
 
     #[test]
     async fn test_get_time_series() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         let component_id = ComponentId::new("sensor_data");
@@ -756,7 +785,7 @@ mod tests {
             client.send(pkt).await.0.unwrap();
         }
 
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| persisted(&db, component_id) == 5).await;
 
         // Query the time series data
         let query = GetTimeSeries {
@@ -882,7 +911,7 @@ mod tests {
 
     #[test]
     async fn test_msg_metadata_and_get_msgs() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         #[derive(postcard_schema::Schema, serde::Deserialize, serde::Serialize)]
@@ -918,6 +947,18 @@ mod tests {
         assert_eq!(metadata.schema, expected_schema);
         assert_eq!(metadata.metadata.get("category").unwrap(), "test");
 
+        let last = postcard::to_allocvec(&Msg { i: 4 }).unwrap();
+        eventually(|| {
+            db.with_state_mut(|state| {
+                state
+                    .get_or_insert_msg_log(Msg::ID, &db.path)
+                    .unwrap()
+                    .latest()
+                    .is_some_and(|latest| latest.data().is_some_and(|data| data == last))
+            })
+        })
+        .await;
+
         let get_msgs = GetMsgs {
             msg_id: Msg::ID,
             range: Timestamp(0)..Timestamp(i64::MAX),
@@ -936,7 +977,7 @@ mod tests {
 
     #[test]
     async fn test_save_archive() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         // Create some test data
@@ -974,7 +1015,7 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
         }
 
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| persisted(&db, component_id) == 3).await;
 
         let temp_dir = std::env::temp_dir();
         let archive_path = temp_dir.join(format!("test_archive_{}", fastrand::u64(..)));
@@ -988,7 +1029,7 @@ mod tests {
         assert_eq!(response.path, archive_path);
         assert!(archive_path.exists());
 
-        let file = std::fs::File::open(&archive_path.join("TestComponent.arrow")).unwrap();
+        let file = std::fs::File::open(archive_path.join("TestComponent.arrow")).unwrap();
         let mut reader = arrow::ipc::reader::FileReader::try_new(file, None).unwrap();
         let batch = reader.next().unwrap().unwrap();
         assert_eq!(batch.num_columns(), 2);
@@ -1150,7 +1191,7 @@ mod tests {
 
     #[test]
     async fn test_concurrent_clients() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
 
         let component_id = ComponentId::new("concurrent_test");
 
@@ -1180,8 +1221,9 @@ mod tests {
             .await
             .0
             .unwrap();
-
-        sleep(Duration::from_millis(50)).await;
+        // The reply means the server has handled everything sent before it.
+        let synced = GetComponentMetadata { component_id };
+        setup_client.request(&synced).await.unwrap();
 
         const NUM_CLIENTS: usize = 5;
         const WRITES_PER_CLIENT: usize = 10;
@@ -1203,16 +1245,16 @@ mod tests {
                     client.send(pkt).await.0.unwrap();
                     sleep(Duration::from_millis(5)).await;
                 }
-
-                client_id
+                let synced = GetComponentMetadata { component_id };
+                client.request(&synced).await.unwrap();
             }));
         }
 
         for handle in join_handles {
-            let _ = handle.await;
+            handle.await.unwrap();
         }
 
-        sleep(Duration::from_millis(200)).await;
+        eventually(|| persisted(&db, component_id) == NUM_CLIENTS * WRITES_PER_CLIENT).await;
 
         // Verify that data was written by all clients
         let mut verification_client = Client::connect(addr).await.unwrap();
@@ -1240,6 +1282,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
 
             let server = Server::from_listener(listener, temp_dir.clone()).unwrap();
+            let db = server.db.clone();
 
             stellar(move || async { server.run().await });
 
@@ -1272,7 +1315,7 @@ mod tests {
             pkt.extend_aligned(&[test_value]);
             client.send(pkt).await.0.unwrap();
 
-            sleep(Duration::from_millis(100)).await;
+            eventually(|| persisted(&db, component_id) == 1).await;
 
             let query = GetTimeSeries {
                 id: vtable_id,
@@ -1321,7 +1364,7 @@ mod tests {
 
     #[test]
     async fn test_large_dataset_performance() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         let component_id = ComponentId::new("large_dataset");
@@ -1362,7 +1405,7 @@ mod tests {
             }
         }
 
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| persisted(&db, component_id) == 20).await;
 
         let query_limited = GetTimeSeries {
             id: vtable_id,
@@ -1381,7 +1424,7 @@ mod tests {
 
         let time_series_all = client.request(&query_all).await.unwrap();
 
-        assert!(time_series_all.timestamps().unwrap().len() > 0);
+        assert!(!time_series_all.timestamps().unwrap().is_empty());
 
         let data_flat = time_series_all.data().unwrap();
         assert_eq!(data_flat.len() % (100 * 8), 0);
@@ -1389,7 +1432,7 @@ mod tests {
 
     #[test]
     async fn test_complex_query() {
-        let (addr, _db) = setup_test_db().await.unwrap();
+        let (addr, db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
 
         client
@@ -1453,7 +1496,12 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
         }
 
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| {
+            ["sensor1.temp", "sensor2.temp"]
+                .into_iter()
+                .all(|name| persisted(&db, name.into()) == 5)
+        })
+        .await;
 
         let sql = "SELECT * FROM `sensor1.temp`, `sensor2.temp` WHERE `sensor1.temp`.`sensor1.temp` > 22.0";
         let mut stream = client.stream(&SQLQuery(sql.to_string())).await.unwrap();
@@ -1630,6 +1678,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let server = Server::from_listener(listener, temp_dir.clone()).unwrap();
+            let db = server.db.clone();
             stellar(move || async { server.run().await });
 
             let mut client = Client::connect(addr).await.unwrap();
@@ -1670,7 +1719,15 @@ mod tests {
 
             client.send(&test_msg).await.0.unwrap();
 
-            sleep(Duration::from_millis(100)).await;
+            eventually(|| {
+                persisted(&db, component_id) == 1
+                    && db.with_state_mut(|state| {
+                        state
+                            .get_or_insert_msg_log(TestMsg::ID, &db.path)
+                            .is_ok_and(|log| log.latest().is_some())
+                    })
+            })
+            .await;
         }
 
         let db = metor_db::DB::open(temp_dir.clone()).unwrap();

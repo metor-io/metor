@@ -132,7 +132,7 @@ impl<T: Payload + ?Sized, W: WakeSource> Output<T, W> {
         if result.is_err() {
             let _ = self
                 .dropped
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
         }
         result
     }
@@ -242,9 +242,7 @@ pub struct Input<T: ?Sized, W: InputWake = NoWake> {
 
 impl<T: ?Sized, W: InputWake> core::fmt::Debug for Input<T, W> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Input")
-            .field("views", &self.views)
-            .finish()
+        f.debug_struct("Input").field("views", &self.views).finish()
     }
 }
 

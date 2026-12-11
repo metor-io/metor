@@ -390,18 +390,17 @@ impl Timeline {
         if let Some(pointer) = self
             .hover
             .filter(|p| self.time_area().is_some_and(|a| a.contains(p)))
+            && self.event_at(pointer, cx).is_none()
         {
-            if self.event_at(pointer, cx).is_none() {
-                window.paint_quad(fill(
-                    rect(
-                        f32::from(pointer.x - area.origin.x) / s,
-                        brace_h,
-                        hair,
-                        h - brace_h,
-                    ),
-                    theme.text_tertiary,
-                ));
-            }
+            window.paint_quad(fill(
+                rect(
+                    f32::from(pointer.x - area.origin.x) / s,
+                    brace_h,
+                    hair,
+                    h - brace_h,
+                ),
+                theme.text_tertiary,
+            ));
         }
     }
 }
