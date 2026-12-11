@@ -10,7 +10,7 @@ and transmits that signal over a cable through an SDR.
 ```
  plant, fsw                    gps (own process, GPL)
 ┌────────────────┐            ┌────────────────────────┐
-│ plant ─► pub ──┼── body ───►│ gps_sim ──► RF thread ─┼─USB─► B200
+│ plant ─► pub ──┼── body ───►│ gps_sim ──► radio     ─┼─USB─► B200
 │   ▲            │   (TCP)    └────────────────────────┘         │
 │ ctrl ◄─ nav    │                                          attenuators
 │          ▲     │                                               │
@@ -105,18 +105,21 @@ The simulator is optional: a build without it needs no UHD.
 The `gps` target runs at 500 Hz. It subscribes to the plant's `body`, and to
 the gateway's db for commands.
 
-- **`gps_sim`** is a cyclic system. It reads `Body` and `RfEnable`, hands each
-  state to its RF thread through a lock-free ring, and publishes telemetry.
-- **`gps_arm`** is a sequence on a channel. While it runs it writes `RfEnable`
+- **`gps_sim`** is a cyclic system. It reads `Body`, and the radio's state a
+  cycle late, and makes the blocks of samples the radio will send next, 40 ms
+  ahead.
+- **`radio`**, from `metor-sdr-pack`, sends those blocks from the B200 on its
+  RF thread, while `RfEnable` says to and nothing is wrong.
+- **`rf_arm`** is a sequence on a channel. While it runs it writes `RfEnable`
   every cycle. Start arms the RF, and abort or stop mutes it.
 
-`gps_sim` is cyclic rather than async because an async system cannot be
-behind a channel or raise alarms, and its adapter adds up to a cycle of
-delay. Only the RF thread can block, so a slow SDR never delays a cycle.
+Both are cyclic rather than async because an async system cannot be behind a
+channel or raise alarms, and its adapter adds up to a cycle of delay. Only the
+RF thread can block, so a slow SDR never delays a cycle.
 
 ## Signal path
 
-Each 1 ms epoch, the RF thread:
+For each 1 ms block, `gps_sim`:
 
 1. **Predicts the vehicle** at the epoch's air time from the newest states:
    position from the velocity and the acceleration between the last two
@@ -280,7 +283,7 @@ The preset uses existing widgets:
 
 | Widget | Shows |
 |---|---|
-| Sequence control | Arm and mute, on `gps_arm`'s channel |
+| Sequence control | Arm and mute, on `rf_arm`'s channel |
 | Traffic lights | RF state, clock lock, stream health |
 | Pivot table | Azimuth, elevation, C/N0, range, and Doppler per satellite |
 | Plots | Fix error against truth, clock offset, queue depth |

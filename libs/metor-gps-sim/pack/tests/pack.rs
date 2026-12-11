@@ -1,109 +1,51 @@
-//! Runs the pack in a coordinator, with a stand-in radio.
+//! Runs the pack in a coordinator on a simulated clock, with a stand-in radio
+//! that says which run it is on.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use metor_fsw_3::alarm::{ClearedMsg, RaisedMsg};
-use metor_fsw_3::coordinator::{
-    Adapter, ChannelConfig, Coordinator, CoordinatorConfig, InputConfig, RunState, SystemConfig,
-};
-use metor_fsw_3::metor_proto_wkt::{SequenceCommand, SequenceCommandKind};
-use metor_fsw_3::serde_json::{Value, json};
-use metor_fsw_3::{ChannelName, Input, Output, Timestamp, system};
-use metor_gps_sim::Iq16;
+use metor_fsw_3::coordinator::{Coordinator, CoordinatorConfig, InputConfig, SystemConfig};
+use metor_fsw_3::serde_json::{Value, from_value, json};
+use metor_fsw_3::{Input, Output, Timestamp, system};
 use metor_gps_sim::geodesy::Geodetic;
+use metor_gps_sim::{Faults, Iq16, Quat as SimQuat, VehicleState};
 use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Quat, V3};
-use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Transmitter};
-use metor_sdr::timebase::{HostTime, RadioTime};
+use metor_gps_sim_pack::GpsSimParams;
+use metor_sdr::BLOCK_SAMPLES;
+use metor_sdr_contracts::{IqBlock, RadioState};
+use zerocopy::IntoBytes;
 
-/// What the stand-in radio was told.
-#[derive(Default)]
-struct Air {
-    gain: Option<f64>,
-    signal: bool,
-    event: Option<RadioEvent>,
-}
+const MS: i64 = 1_000;
+/// When the test begins (µs).
+const EPOCH: i64 = 1_800_000_000_000_000;
+const BLOCK: u64 = BLOCK_SAMPLES as u64;
 
-#[derive(Clone, Default)]
-struct Fake(Arc<Mutex<Air>>);
+const SITE: Geodetic = Geodetic {
+    latitude: 0.6,
+    longitude: 2.4,
+    altitude: 100.0,
+};
 
-impl Fake {
-    fn gain(&self) -> Option<f64> {
-        self.0.lock().unwrap().gain
-    }
-
-    /// Whether the gain is up and there is something to hear.
-    fn heard(&self) -> bool {
-        let air = self.0.lock().unwrap();
-        air.gain.is_some_and(|gain| gain > 0.0) && air.signal
-    }
-}
-
-impl Transmitter for Fake {
-    fn start(&mut self) -> Result<RadioTime, RadioError> {
-        Ok(RadioTime(HostTime::now().steady))
-    }
-
-    fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {
-        self.0.lock().unwrap().signal = iq.iter().any(|s| *s != Iq16::default());
-        thread::sleep(Duration::from_millis(1));
-        Ok(())
-    }
-
-    fn set_gain(&mut self, db: f64) -> Result<(), RadioError> {
-        self.0.lock().unwrap().gain = Some(db);
-        Ok(())
-    }
-}
-
-impl Monitor for Fake {
-    fn now(&mut self) -> Result<RadioTime, RadioError> {
-        Ok(RadioTime(HostTime::now().steady))
-    }
-
-    fn event(&mut self, timeout: Duration) -> Result<Option<RadioEvent>, RadioError> {
-        thread::sleep(timeout.min(Duration::from_millis(10)));
-        Ok(self.0.lock().unwrap().event.take())
-    }
+/// A block the radio was given.
+struct Got {
+    run: u64,
+    first: u64,
+    valid: bool,
+    samples: Vec<u8>,
 }
 
 /// What the test scripts, and what it sees.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Script {
-    command: Rc<Cell<Option<Command>>>,
     vehicle: Rc<Cell<bool>>,
+    /// The radio's run, and when its first sample leaves (µs).
+    run: Rc<Cell<(u64, i64)>>,
+    blocks: Rc<RefCell<Vec<Got>>>,
     alarms: Rc<RefCell<Vec<String>>>,
     status: Rc<Cell<Option<GpsSimStatus>>>,
     /// Each satellite's PRN, elevation, and C/N0.
     sky: Rc<RefCell<Vec<(u8, f64, f64)>>>,
-}
-
-#[derive(Clone, Copy)]
-enum Command {
-    Start,
-    Stop,
-    Abort,
-    Reset,
-}
-
-#[system]
-fn operator(#[state] s: &mut Script, commands: &mut Output<SequenceCommand>) {
-    use Command::*;
-    let Some(command) = s.command.take() else {
-        return;
-    };
-    let _ = commands.write(&SequenceCommand {
-        channel: "gps".into(),
-        command: match command {
-            Start => SequenceCommandKind::Start,
-            Stop => SequenceCommandKind::Stop,
-            Abort => SequenceCommandKind::Abort,
-            Reset => SequenceCommandKind::Reset,
-        },
-    });
 }
 
 #[system]
@@ -111,17 +53,43 @@ fn vehicle(#[state] s: &mut Script, now: Timestamp, truth: &mut Output<GpsTruth>
     if !s.vehicle.get() {
         return;
     }
-    let site = Geodetic {
-        latitude: 0.6,
-        longitude: 2.4,
-        altitude: 100.0,
-    };
     let _ = truth.write(&GpsTruth {
         timestamp: now,
-        pos_ecef: site.to_ecef(),
+        pos_ecef: SITE.to_ecef(),
         vel_ecef: V3::zeros(),
         q_ecef_b: Quat::identity(),
         omega_b: V3::zeros(),
+    });
+}
+
+#[system]
+fn radio(
+    #[state] s: &mut Script,
+    now: Timestamp,
+    blocks: &mut Input<IqBlock>,
+    state: &mut Output<RadioState>,
+) {
+    s.blocks
+        .borrow_mut()
+        .extend(blocks.drain().flatten().map(|block| Got {
+            run: block.run,
+            first: block.first,
+            valid: block.valid == 1,
+            samples: block.samples.0.to_vec(),
+        }));
+    let (run, leaves) = s.run.get();
+    let _ = state.write(&RadioState {
+        timestamp: now,
+        run,
+        mark: 0,
+        leaves: Timestamp(leaves),
+        waiting: 0.0,
+        rf_on: 0,
+        muted: 1,
+        gain: 0.0,
+        underruns: 0,
+        starved: 0,
+        sent: 0.0,
     });
 }
 
@@ -150,35 +118,25 @@ fn watcher(
     }
 }
 
-struct Rig {
-    coordinator: Coordinator,
-    radio: Fake,
-    script: Script,
-    /// When the RF may be armed.
-    ready: Instant,
+fn params() -> Value {
+    json!({"start": "2026-12-10T12:00:00 GPST", "seed": 3})
 }
 
-fn config(start: RunState, params: Value) -> CoordinatorConfig {
-    let channel = ChannelConfig {
-        name: ChannelName::try_from("gps".to_string()).unwrap(),
-        start,
-    };
+fn config(params: Value) -> CoordinatorConfig {
     CoordinatorConfig {
         systems: vec![
-            SystemConfig::new("operator", "operator"),
             SystemConfig::new("vehicle", "vehicle"),
-            SystemConfig {
-                inputs: vec![InputConfig::new("commands", "operator", "commands")],
-                adapter: Some(Adapter::Channel(channel)),
-                ..SystemConfig::new("arm", "gps_arm")
-            },
             SystemConfig {
                 params,
                 inputs: vec![
                     InputConfig::new("truth", "vehicle", "truth"),
-                    InputConfig::new("rf_enable", "arm", "rf_enable"),
+                    InputConfig::new("radio_state", "radio", "state"),
                 ],
                 ..SystemConfig::new("gps", "gps_sim")
+            },
+            SystemConfig {
+                inputs: vec![InputConfig::new("blocks", "gps", "blocks")],
+                ..SystemConfig::new("radio", "radio")
             },
             SystemConfig {
                 inputs: vec![
@@ -194,105 +152,65 @@ fn config(start: RunState, params: Value) -> CoordinatorConfig {
     }
 }
 
-fn params() -> Value {
-    json!({"start": "2026-12-10T12:00:00 GPST", "attenuation_db": 30.0})
+struct Rig {
+    coordinator: Coordinator,
+    script: Script,
+    /// The time (µs).
+    t: i64,
 }
 
 impl Rig {
-    fn new(start: RunState) -> Self {
-        let radio = Fake::default();
-        let opened = radio.clone();
-        let open = move |_: &_| Ok((opened.clone(), opened.clone()));
-        Self::build(radio, start, params(), open).unwrap()
+    fn new() -> Self {
+        Self::build(params()).unwrap()
     }
 
-    fn build(
-        radio: Fake,
-        start: RunState,
-        params: Value,
-        open: impl Fn(&metor_gps_sim_pack::GpsSimParams) -> Result<(Fake, Fake), String>
-        + Clone
-        + Send
-        + 'static,
-    ) -> Result<Self, String> {
-        let script = Script {
-            command: Rc::default(),
-            vehicle: Rc::new(Cell::new(true)),
-            alarms: Rc::default(),
-            status: Rc::default(),
-            sky: Rc::default(),
-        };
-        let mut table = metor_gps_sim_pack::pack_with(open);
-        let s = script.clone();
-        table
-            .register("operator", operator(), move || s.clone())
-            .unwrap();
+    fn build(params: Value) -> Result<Self, String> {
+        let script = Script::default();
+        script.vehicle.set(true);
+        script.run.set((1, EPOCH + 100 * MS));
+        let mut table = metor_gps_sim_pack::pack();
         let s = script.clone();
         table
             .register("vehicle", vehicle(), move || s.clone())
             .unwrap();
         let s = script.clone();
+        table.register("radio", radio(), move || s.clone()).unwrap();
+        let s = script.clone();
         table
             .register("watcher", watcher(), move || s.clone())
             .unwrap();
-        let coordinator = config(start, params)
+        let coordinator = config(params)
             .build(&table)
             .map_err(|error| error.to_string())?;
         Ok(Self {
             coordinator,
-            radio,
             script,
-            ready: Instant::now() + Duration::from_millis(1_100),
+            t: EPOCH,
         })
     }
 
-    /// A rig with its RF on.
-    fn armed() -> Self {
-        let mut rig = Self::new(RunState::Stopped);
-        let ready = rig.ready;
-        rig.run_until("ready", |_| Instant::now() > ready);
-        assert!(!rig.radio.heard());
-        rig.arm();
-        rig
+    /// Runs one cycle `ms` after the last.
+    fn step(&mut self, ms: i64) {
+        self.t += ms * MS;
+        self.coordinator.step(Timestamp(self.t));
     }
 
-    fn arm(&mut self) {
-        self.command(Command::Start);
-        self.run_until("armed", |rig| rig.radio.heard());
-    }
-
-    fn command(&mut self, command: Command) {
-        self.script.command.set(Some(command));
-    }
-
-    fn step(&mut self) {
-        self.coordinator.step(Timestamp::now());
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    fn run_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
-        let start = Instant::now();
-        while !done(self) {
-            assert!(start.elapsed() < Duration::from_secs(10), "never {what}");
-            self.step();
+    /// Runs 10 ms cycles for `ms`.
+    fn run(&mut self, ms: i64) {
+        for _ in 0..ms / 10 {
+            self.step(10);
         }
     }
 
-    fn run(&mut self, time: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < time {
-            self.step();
-        }
-    }
-
-    fn muted(&self) -> bool {
-        self.radio.gain() == Some(0.0)
-    }
-
-    fn assert_stays_muted(&mut self) {
-        self.run_until("muted", Self::muted);
-        self.run(Duration::from_millis(300));
-        assert!(self.muted());
+    /// When the last block given to the radio leaves, ahead of now (ms).
+    fn ahead(&self) -> f64 {
+        let blocks = self.script.blocks.borrow();
+        let Some(last) = blocks.last() else {
+            return f64::NAN;
+        };
+        let (_, leaves) = self.script.run.get();
+        let leaves = leaves + (last.first / BLOCK) as i64 * MS;
+        (leaves - self.t) as f64 / MS as f64
     }
 
     fn alarmed(&self, edge: &str) -> bool {
@@ -302,29 +220,90 @@ impl Rig {
             .iter()
             .any(|alarm| alarm == edge)
     }
-}
 
-#[test]
-fn test_stop_and_abort_mute_and_reset_rearms() {
-    use Command::{Abort, Reset, Stop};
-    for end in [Stop, Abort] {
-        let mut rig = Rig::armed();
-        rig.command(end);
-        rig.assert_stays_muted();
-        rig.command(Reset);
-        rig.assert_stays_muted();
-        rig.arm();
+    /// Asserts that each run's blocks start at its first sample, with none
+    /// missing or repeated.
+    fn assert_in_step(&self) {
+        let blocks = self.script.blocks.borrow();
+        let mut last: Option<(u64, u64)> = None;
+        for block in blocks.iter() {
+            let expected = match last {
+                Some((run, first)) if run == block.run => first + BLOCK,
+                _ => 0,
+            };
+            assert_eq!(block.first, expected, "run {}", block.run);
+            last = Some((block.run, block.first));
+        }
     }
 }
 
 #[test]
-fn test_status_tells_of_the_rf_and_the_sky() {
-    let mut rig = Rig::armed();
-    let on = |rig: &Rig| rig.script.status.get().is_some_and(|s| s.rf_on == 1);
-    rig.run_until("on", on);
+fn test_the_samples_are_the_engines() {
+    let mut rig = Rig::new();
+    rig.run(300);
+    let site = VehicleState {
+        pos_ecef: SITE.to_ecef(),
+        body_to_ecef: SimQuat::identity(),
+    };
+    let params: GpsSimParams = from_value(params()).unwrap();
+    let mut engine = params.engine(&site).unwrap();
+    let mut iq = vec![Iq16::default(); BLOCK_SAMPLES];
+    let blocks = rig.script.blocks.borrow();
+    assert!(blocks.len() > 200, "{}", blocks.len());
+    for block in blocks.iter() {
+        engine.step(&site, &Faults::default(), &mut iq).unwrap();
+        assert!(block.valid);
+        assert!(
+            block.samples == iq.as_bytes(),
+            "block {}",
+            block.first / BLOCK
+        );
+    }
+}
+
+#[test]
+fn test_it_stays_ahead_through_a_late_cycle_and_a_new_run() {
+    let mut rig = Rig::new();
+    rig.run(200);
+    for late in [0, 20, 0] {
+        rig.step(10 + late);
+        let ahead = rig.ahead();
+        assert!((39.0..40.0).contains(&ahead), "{ahead}");
+    }
+    let next = rig.t + 100 * MS;
+    rig.script.run.set((2, next));
+    rig.run(200);
+    assert!((39.0..40.0).contains(&rig.ahead()));
+    rig.assert_in_step();
+    let blocks = rig.script.blocks.borrow();
+    assert_eq!(blocks.iter().filter(|b| b.run == 1).count(), 200);
+    assert_eq!(blocks.iter().filter(|b| b.run == 2).count(), 140);
+}
+
+#[test]
+fn test_a_stale_vehicle_makes_blocks_that_are_not_valid() {
+    let mut rig = Rig::new();
+    rig.run(200);
+    rig.script.vehicle.set(false);
+    rig.run(200);
+    assert!(rig.alarmed("+gps.no_truth"));
+    assert!(!rig.script.blocks.borrow().last().unwrap().valid);
+    assert!(rig.script.status.get().unwrap().stale > 0.0);
+
+    rig.script.vehicle.set(true);
+    rig.run(200);
+    assert!(rig.alarmed("-gps.no_truth"));
+    assert!(rig.script.blocks.borrow().last().unwrap().valid);
+    rig.assert_in_step();
+}
+
+#[test]
+fn test_status_tells_of_the_signal_and_the_sky() {
+    let mut rig = Rig::new();
+    rig.run(300);
     let status = rig.script.status.get().unwrap();
-    assert!((status.gain - 36.05).abs() < 1e-9);
-    assert_eq!((status.muted, status.underruns), (0, 0));
+    assert!(status.made > 0.1, "{}", status.made);
+    assert_eq!(status.stale, 0.0);
     let sky = rig.script.sky.borrow();
     assert!(sky.len() >= 4);
     assert_eq!(sky.len() as u64, status.satellites);
@@ -336,73 +315,17 @@ fn test_status_tells_of_the_rf_and_the_sky() {
 }
 
 #[test]
-fn test_a_fault_alarms_until_armed_again() {
-    let mut rig = Rig::armed();
-    rig.radio.0.lock().unwrap().event = Some(RadioEvent::Underrun);
-    rig.run_until("faulted", |rig| rig.alarmed("+gps.rf_fault"));
-    rig.assert_stays_muted();
-    let underruns = rig.script.status.get().unwrap().underruns;
-    assert_eq!(underruns, 1);
-
-    rig.command(Command::Stop);
-    rig.run(Duration::from_millis(50));
-    rig.command(Command::Reset);
-    rig.run(Duration::from_millis(50));
-    rig.arm();
-    rig.run_until("cleared", |rig| rig.alarmed("-gps.rf_fault"));
-}
-
-#[test]
-fn test_a_lost_vehicle_mutes_and_alarms() {
-    let mut rig = Rig::armed();
+fn test_with_no_run_nothing_is_made_or_missed() {
+    let mut rig = Rig::new();
+    rig.script.run.set((0, 0));
     rig.script.vehicle.set(false);
-    rig.run_until("alarmed", |rig| rig.alarmed("+gps.no_truth"));
-    rig.assert_stays_muted();
-    rig.script.vehicle.set(true);
-    rig.run_until("heard", |rig| rig.radio.heard());
-}
-
-#[test]
-fn test_a_channel_that_starts_by_itself_does_not_arm() {
-    let mut rig = Rig::new(RunState::Running);
-    rig.run(Duration::from_millis(2_500));
-    assert!(rig.muted());
-    rig.command(Command::Stop);
-    rig.run(Duration::from_millis(50));
-    rig.command(Command::Reset);
-    rig.run(Duration::from_millis(50));
-    rig.arm();
-}
-
-#[test]
-fn test_dropping_the_target_mutes() {
-    let Rig {
-        coordinator, radio, ..
-    } = Rig::armed();
-    drop(coordinator);
-    assert_eq!(radio.gain(), Some(0.0));
-}
-
-#[test]
-fn test_a_stalled_target_mutes_by_itself() {
-    let rig = Rig::armed();
-    thread::sleep(Duration::from_millis(400));
-    assert!(rig.muted());
-}
-
-#[test]
-fn test_a_missing_radio_alarms() {
-    let open = |_: &_| Err("no such radio".to_string());
-    let mut rig = Rig::build(Fake::default(), RunState::Stopped, params(), open).unwrap();
-    rig.run_until("lost", |rig| rig.alarmed("+gps.radio_lost"));
+    rig.run(300);
+    assert!(rig.script.blocks.borrow().is_empty());
+    assert!(rig.script.alarms.borrow().is_empty());
 }
 
 #[test]
 fn test_bad_params_fail_the_build() {
-    let open = |_: &_| Err(String::new());
-    let mut unsafe_power = params();
-    unsafe_power["attenuation_db"] = 10.0.into();
-    let built = Rig::build(Fake::default(), RunState::Stopped, unsafe_power, open);
-    let error = built.err().unwrap();
-    assert!(error.contains("attenuation"), "{error}");
+    let error = Rig::build(json!({"start": "noon"})).err().unwrap();
+    assert!(error.contains("start"), "{error}");
 }

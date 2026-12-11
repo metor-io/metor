@@ -5368,6 +5368,7 @@ dependencies = [
  "metor-fsw-3",
  "metor-gps-sim",
  "metor-gps-sim-contracts",
+ "metor-sdr-contracts",
  "metor-ublox",
  "schemars",
  "serde",
@@ -7696,10 +7697,11 @@ dependencies = [
  "metor-gps-sim",
  "metor-gps-sim-contracts",
  "metor-sdr",
- "metor-sdr-uhd",
+ "metor-sdr-contracts",
  "schemars",
  "serde",
  "serde_json",
+ "zerocopy",
 ]
 
 [[package]]

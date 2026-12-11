@@ -274,7 +274,21 @@ blocks a maker owes; the tests' maker uses it, and so will `gps_sim` and
 - Not being fed mutes it, and it is armed again only by a new session.
 - No crate under Apache-2.0 depends on one under the GPL.
 
-### 4. `gps_sim` without a radio
+### 4. `gps_sim` without a radio — done
+
+`gps_sim` builds its engine from the first vehicle state, then makes, each
+cycle, the blocks `metor_sdr::ahead` says it owes. It times them by the
+cycle's clock, so a simulated clock works. `GpsSimStatus` now says how much
+signal was made, and how much of it was stale. `no_truth` is raised while the
+radio asks for blocks and the vehicle's state is over 50 ms old, armed or not.
+Its pack is Apache-2.0, with no `gps_arm`.
+
+The bench moved with it, as the pack it used was gone: `check` reads the radio's
+state, and counts a starved block as running out of signal. `Publish` lists
+its ports, which was step 5's.
+
+A cycle 40 ms late is the whole lead, and the block that leaves then is
+skipped, as it could not be sent in time. The lead covers a cycle 20 ms late.
 
 - **The same motion gives the same samples, byte for byte, as
   `Engine::step`.**
