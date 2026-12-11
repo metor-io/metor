@@ -72,7 +72,23 @@ had no noise:
   C/N0. **Neither has azimuth or elevation.**
 - It does not stop when its FIFO ends, and writes files where it is run.
 
-Not yet known, so step 1 measures it: how late a cycle can be.
+Step 1 ran the engine in a cycle, at 100 Hz, and sent its blocks to the B200
+as zeros with no gain, for ten minutes each way:
+
+| | Idle | Every core busy |
+|---|---|---|
+| Least signal waiting | 27 ms | -7 ms |
+| Longest cycle | 10.9 ms | 37 ms |
+| Blocks missing when they had to be sent | 0 | 13, once |
+| Underruns | 0 | 1 |
+
+- The simulator is meant to have a computer to itself, so idle is what counts.
+- The underrun under load was not the split's: 24 ms was waiting when it came.
+  Today's design underran under the same load.
+- The engine, unoptimized in the probe, took 1.6 ms of each 10 ms cycle.
+- **An array field of 8,000 samples is too big for fsw3.** It describes each
+  element, so the pack's descriptor passed fsw3's 1 MiB limit. `FrameBytes`
+  carries the samples as one field.
 
 ## The model
 
@@ -165,8 +181,8 @@ pub struct IqBlock {
     pub first: u64,
     /// `1` if it may be sent.
     pub valid: u64,
-    /// I and Q in turn.
-    pub samples: [i16; 8_000],
+    /// I and Q in turn, as `i16`, in the machine's byte order.
+    pub samples: FrameBytes<16_000>,
 }
 
 #[frame(name = "radio_state")]
@@ -211,9 +227,9 @@ of the program.
 Each is a commit. **Only steps 6 and 9 send RF**, and each needs the wiring
 confirmed first. Steps 7 and 8 use no hardware, and need not wait for 6.
 
-### 1. Find out whether it keeps up
+### 1. Find out whether it keeps up — done
 
-Throwaway code: a system that makes blocks as the engine would, and one that
+See [the facts](#facts-the-plan-relies-on). Throwaway code: a system that makes blocks as the engine would, and one that
 queues them for the B200. Ten minutes idle, then ten with every core busy.
 
 - The radio is never starved, and never has under 10 ms waiting.
@@ -294,7 +310,7 @@ runs it with the GNSS-SDR that `just gps-check` uses.
 
 | Risk | How it shows | Response |
 |---|---|---|
-| A late cycle starves the radio | Step 1's waiting time falls | Step 1's choices. A fault is safe, but ends a run |
+| A late cycle starves the radio | The Starved fault | Run on a computer that does nothing else. A fault is safe, but ends a run |
 | The signal changes in the move | Step 4's bytes differ | Nothing else in steps 2 to 5 changes the engine |
 | Arming is weakened in the move | A test in step 2 or 3 fails | Today's tests move before the code does |
 | L5 is too much for a cycle | At 5 times the rate, 5 ms of each 10 ms | Run the engine on a thread, which costs a cycle |
