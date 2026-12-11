@@ -316,9 +316,22 @@ so that samples are not recorded: an hour of them is 58 GB.
 - `just gps-check` and the bench's tests pass.
 - The bench runs for ten minutes on the B200, silent, with no fault.
 
-### 6. Loopback — RF
+### 6. Loopback — RF — done
 
 Confirm the wiring first. Run the loopback test as it was run before the split.
+
+Run on 2026-12-11, `TX/RX` through 15 dB and 15 dB to `RX2`, with a gain of
+36.0 dB and the receiver's at 60 dB:
+
+| | |
+|---|---|
+| Heard before, armed, after | -52.3, -35.4, -52.3 dBFS |
+| Fixes within 10 m | 45 of 45, the worst 5.4 m off |
+| C/N0 of nine satellites, sent at 45 dB-Hz | 44.0 to 44.2 dB-Hz |
+| Missing blocks or underruns while armed | None |
+
+The test had never sent RF before the split, so there is no earlier run to
+compare.
 
 - It passes, with its fixes and C/N0 no worse than before.
 
