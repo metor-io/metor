@@ -174,7 +174,7 @@ fn entering_a_page_slides_it_in_from_the_right_and_leaving_from_the_left(
         })
     });
     assert!(page(cx) > settled, "a page entered comes in from the right");
-    std::thread::sleep(Duration::from_millis(250));
+    cx.executor().advance_clock(Duration::from_millis(250));
     page(cx);
     assert_eq!(page(cx), settled);
 
@@ -183,7 +183,7 @@ fn entering_a_page_slides_it_in_from_the_right_and_leaving_from_the_left(
         page(cx) < settled,
         "a page returned to comes in from the left"
     );
-    std::thread::sleep(Duration::from_millis(250));
+    cx.executor().advance_clock(Duration::from_millis(250));
     page(cx);
     assert_eq!(page(cx), settled);
 }

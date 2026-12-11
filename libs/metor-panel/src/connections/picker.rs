@@ -362,7 +362,10 @@ impl ConnectionPicker {
                     "escape" => self.leave_manual_address(),
                     "enter" | "return" => self.submit_manual_address(window, cx),
                     _ => {
-                        self.search.handle_key_down(event, cx);
+                        if self.search.handle_key_down(event, cx) {
+                            // Or the platform inserts the key's text again.
+                            cx.stop_propagation();
+                        }
                     }
                 }
                 cx.notify();
@@ -409,6 +412,8 @@ impl ConnectionPicker {
             "enter" | "return" => self.activate_selected(window, cx),
             _ => {
                 if self.search.handle_key_down(event, cx) {
+                    // Or the platform inserts the key's text again.
+                    cx.stop_propagation();
                     self.selected = 0;
                     let len = self.slots(cx).len();
                     self.clamp_selection(len);
@@ -1547,5 +1552,40 @@ impl Render for ConnectionPicker {
             .shadow_sm();
 
         deferred(centered).with_priority(1).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn typing_in_the_search_inserts_each_key_once(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| {
+            cx.set_global(metor_gpui::ActiveTheme(std::sync::Arc::new(
+                metor_gpui::DARK.clone(),
+            )));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
+            });
+            crate::PanelApp::choose_session().prepare_connections(false, cx)
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| ConnectionPicker::new(store, true, cx));
+        cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("a b c");
+        cx.update(|_, cx| assert_eq!(picker.read(cx).search.text, "abc"));
+
+        picker.update(cx, |picker, cx| {
+            picker.search.clear();
+            picker.phase = Phase::ManualAddress { error: None };
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a b c");
+        cx.update(|_, cx| assert_eq!(picker.read(cx).search.text, "abc"));
     }
 }

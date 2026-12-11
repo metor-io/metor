@@ -16,6 +16,10 @@ use crate::{Theme, ui_px};
 /// the knob slides without overshooting.
 const SLIDE: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
 
+/// A monospace glyph's advance as a share of the text size: the bundled
+/// IoskeleyMono's, 600 units to the em.
+const MONO_ADVANCE: f32 = 0.6;
+
 /// Called with the position a click on a labelled switch picked.
 pub type OnPick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
@@ -35,6 +39,9 @@ pub struct Switch {
     /// A colour per position for the knob to take there, or the light knob
     /// where `None`.
     colors: Vec<Option<Hsla>>,
+    /// Size each labelled position to its label, with equal padding, rather
+    /// than sharing the track in equal columns.
+    fit: bool,
     on_pick: Option<OnPick>,
 }
 
@@ -53,6 +60,7 @@ impl Switch {
             track: None,
             knob: None,
             colors: Vec::new(),
+            fit: false,
             on_pick: None,
         }
     }
@@ -103,6 +111,25 @@ impl Switch {
     pub fn colors(mut self, colors: Vec<Option<Hsla>>) -> Self {
         self.colors = colors;
         self
+    }
+
+    /// Size each labelled position to its label with the same padding on
+    /// every side, for tabs whose labels differ in length. Widths follow the
+    /// label's characters at the monospace advance of the bundled font.
+    pub fn fit(mut self) -> Self {
+        self.fit = true;
+        self
+    }
+
+    /// The widths of the labelled positions when fitted, in the switch's
+    /// units.
+    fn fitted_widths(&self) -> Vec<f32> {
+        let text = self.height * 11.0 / 24.0;
+        let pad = self.height / 3.0;
+        self.labels
+            .iter()
+            .map(|label| label.chars().count() as f32 * text * MONO_ADVANCE + 2.0 * pad)
+            .collect()
     }
 
     /// Let a click on a labelled position pick it.
@@ -187,12 +214,16 @@ impl Switch {
             .absolute()
             .top_0()
             .bottom_0()
-            .rounded(self.len(self.height / 7.0))
+            // The track's radius less its inset, so the corners nest.
+            .rounded(self.len(self.height * 3.0 / 14.0 - self.height / 7.0))
             .bg(fill);
         if self.labels.is_empty() {
             let knob_w = self.height * 5.0 / 7.0;
             let travel = self.height * 11.0 / 7.0 - 2.0 * self.height / 7.0 - knob_w;
             return lane.child(knob.w(self.len(knob_w)).left(self.len(travel * at)));
+        }
+        if self.fit {
+            return self.fitted_lane(lane, knob, at, on_knob, theme);
         }
         // Equal columns, so the knob is one column wide and slides by whole
         // columns whatever the labels say.
@@ -205,42 +236,98 @@ impl Switch {
             .when(self.chosen.is_some(), |lane| {
                 lane.child(knob.w(relative(column)).left(relative(at * column)))
             });
-        let labels = self.labels.iter().enumerate().map(|(i, text)| {
-            let covered = match self.chosen {
-                Some(_) => (1.0 - (at - i as f32).abs()).clamp(0.0, 1.0),
-                None => 0.0,
-            };
-            let pick = self.on_pick.clone().filter(|_| self.chosen != Some(i));
-            div()
-                .debug_selector({
-                    let text = text.clone();
-                    move || format!("switch-label-{text}")
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .h_full()
-                .min_w_0()
-                .px(self.len(self.height / 3.0))
-                .text_size(self.len(self.height * 11.0 / 24.0))
-                .line_height(relative(1.0))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_color(mix(theme.text_secondary, on_knob, covered))
-                .when_some(pick, |label, pick| {
-                    let hover = theme.text_primary;
-                    label
-                        .cursor_pointer()
-                        .hover(move |style| style.text_color(hover))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            pick(i, window, cx);
-                            cx.stop_propagation();
-                        })
-                })
-                .child(text.clone())
-        });
-        lane.children(labels.collect::<Vec<_>>())
+        let labels = (0..self.labels.len())
+            .map(|i| self.label(i, at, on_knob, theme))
+            .collect::<Vec<_>>();
+        lane.children(labels)
+    }
+
+    /// The lane of a fitted switch: positions as wide as their labels, the
+    /// knob sliding and stretching between them.
+    fn fitted_lane(
+        &self,
+        lane: gpui::Div,
+        knob: gpui::Div,
+        at: f32,
+        on_knob: Hsla,
+        theme: &Theme,
+    ) -> gpui::Div {
+        let widths = self.fitted_widths();
+        let starts: Vec<f32> = widths
+            .iter()
+            .scan(0.0, |left, w| {
+                let start = *left;
+                *left += w;
+                Some(start)
+            })
+            .collect();
+        let last = widths.len().saturating_sub(1);
+        let from = (at.floor().max(0.0) as usize).min(last);
+        let to = (from + 1).min(last);
+        let t = (at - from as f32).clamp(0.0, 1.0);
+        let left = starts[from] + (starts[to] - starts[from]) * t;
+        let width = widths[from] + (widths[to] - widths[from]) * t;
+        let lane = lane
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(self.len(widths.iter().sum()))
+            .when(self.chosen.is_some(), |lane| {
+                lane.child(knob.w(self.len(width)).left(self.len(left)))
+            });
+        let labels = widths
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                self.label(i, at, on_knob, theme)
+                    .flex_none()
+                    .w(self.len(*w))
+            })
+            .collect::<Vec<_>>();
+        lane.children(labels)
+    }
+
+    /// The label of position `i`, in the knob's colours as far as the knob
+    /// `at` a position covers it.
+    fn label(&self, i: usize, at: f32, on_knob: Hsla, theme: &Theme) -> gpui::Div {
+        let text = &self.labels[i];
+        let covered = match self.chosen {
+            Some(_) => (1.0 - (at - i as f32).abs()).clamp(0.0, 1.0),
+            None => 0.0,
+        };
+        let pick = self.on_pick.clone().filter(|_| self.chosen != Some(i));
+        div()
+            .debug_selector({
+                let text = text.clone();
+                move || format!("switch-label-{text}")
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .h_full()
+            .min_w_0()
+            .px(self.len(self.height / 3.0))
+            .text_size(self.len(self.height * 11.0 / 24.0))
+            .line_height(relative(1.0))
+            // Centered within the label too: a fitted position is sized from the bundled
+            // font's advance, and any other font would otherwise leave all the slack on the
+            // right.
+            .text_center()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_color(mix(theme.text_secondary, on_knob, covered))
+            .when_some(pick, |label, pick| {
+                let hover = theme.text_primary;
+                label
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        pick(i, window, cx);
+                        cx.stop_propagation();
+                    })
+            })
+            .child(text.clone())
     }
 }
 
@@ -262,7 +349,7 @@ fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
 mod tests {
     use gpui::{Bounds, Context, Pixels, Render, Window, div, prelude::*};
 
-    use super::Switch;
+    use super::{MONO_ADVANCE, Switch};
 
     struct Rig {
         on: bool,
@@ -309,10 +396,12 @@ mod tests {
             moving.origin.x < off.origin.x + gpui::px(8.0),
             "it starts where it was"
         );
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(30));
         let partway = knob(cx);
         assert!(partway.origin.x > off.origin.x, "and moves toward on");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
         knob(cx);
         let on = knob(cx);
         assert_eq!(
@@ -331,6 +420,38 @@ mod tests {
         assert_eq!(off.size.width, on.size.width);
         assert_eq!(knob.size.width, off.size.width);
         assert_eq!(knob.origin.x, off.origin.x);
+    }
+
+    struct Fitted;
+
+    impl Render for Fitted {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = crate::theme(cx);
+            let switch = Switch::choice(
+                vec!["Graph".into(), "Identity providers".into()],
+                Some(1),
+                24.0,
+                cx,
+            )
+            .fit();
+            div().flex().child(switch.apply(div().id("fitted"), &theme))
+        }
+    }
+
+    #[gpui::test]
+    fn fitted_positions_follow_their_labels(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::set_theme(cx, std::sync::Arc::new(crate::DARK.clone())));
+        let (_, cx) = cx.add_window_view(|_, _| Fitted);
+        let knob = knob(cx);
+        let short = cx.debug_bounds("switch-label-Graph").unwrap();
+        let long = cx.debug_bounds("switch-label-Identity providers").unwrap();
+        assert!(long.size.width > short.size.width * 2.0);
+        // Equal padding: widths differ by the text alone.
+        let advance = 24.0 * 11.0 / 24.0 * MONO_ADVANCE;
+        let diff = f32::from(long.size.width - short.size.width);
+        assert!((diff - 13.0 * advance).abs() < 1.0, "{diff}");
+        assert_eq!(knob.origin.x, long.origin.x);
+        assert_eq!(knob.size.width, long.size.width);
     }
 
     struct Choice {

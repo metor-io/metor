@@ -190,13 +190,6 @@ impl Zoomed {
     }
 }
 
-impl IntoElement for Zoomed {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Zoomed {
     type RequestLayoutState = ();
     type PrepaintState = ();

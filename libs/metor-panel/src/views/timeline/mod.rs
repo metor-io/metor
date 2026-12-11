@@ -454,7 +454,7 @@ impl Render for Timeline {
                 MouseButton::Middle,
                 cx.listener(|this, _: &gpui::MouseUpEvent, window, cx| this.release(window, cx)),
             )
-            .on_scroll_wheel(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
+            .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_key_down(cx.listener(Self::key_down))
             .child(painter)
     }

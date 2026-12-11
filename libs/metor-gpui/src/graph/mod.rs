@@ -10,16 +10,17 @@
 //! needs is then one node of the outer graph.
 
 mod layout;
+mod route;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
 };
 
-pub use layout::{Layout, NodeSpec, Placement, Route, Spacing};
+pub use layout::{Arrow, EdgeSpec, Layout, NodeSpec, Placement, Route, Segment, Spacing};
 
 use crate::viewport::{Viewport, Zoomed, wheel_zoom_factor};
 use crate::{CONTROL_RADIUS, StateTone, Theme, theme, ui_px};
@@ -86,6 +87,14 @@ pub enum EdgeStyle {
     Dashed,
 }
 
+impl EdgeStyle {
+    /// The layout's bundle key for edges of this style, so edges merge only with their own
+    /// style (D255).
+    fn bundle(self) -> u32 {
+        self as u32
+    }
+}
+
 /// An edge from one node id to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GraphEdge {
@@ -149,22 +158,37 @@ fn hash_graph(nodes: &[GraphNode], edges: &[GraphEdge], hasher: &mut DefaultHash
     }
     edges.len().hash(hasher);
     for edge in edges {
-        (edge.from, edge.to).hash(hasher);
+        (edge.from, edge.to, edge.style).hash(hasher);
     }
+}
+
+/// A node's layout spec: its size, with edges attached at its middle.
+fn node_spec(node: &GraphNode) -> NodeSpec {
+    let height = node.size.height.into();
+    NodeSpec {
+        id: node.id,
+        width: node.size.width.into(),
+        height,
+        port: height / 2.0,
+    }
+}
+
+/// The layout's edges, bundled by style.
+fn edge_specs(edges: &[GraphEdge]) -> Vec<EdgeSpec> {
+    edges
+        .iter()
+        .map(|e| EdgeSpec {
+            from: e.from,
+            to: e.to,
+            bundle: e.style.bundle(),
+        })
+        .collect()
 }
 
 /// Lays out one flat graph.
 fn layout_graph(nodes: &[GraphNode], edges: &[GraphEdge]) -> Layout {
-    let nodes: Vec<NodeSpec> = nodes
-        .iter()
-        .map(|node| NodeSpec {
-            id: node.id,
-            width: node.size.width.into(),
-            height: node.size.height.into(),
-        })
-        .collect();
-    let edges: Vec<(u64, u64)> = edges.iter().map(|e| (e.from, e.to)).collect();
-    Layout::compute(&nodes, &edges, Spacing::default())
+    let nodes: Vec<NodeSpec> = nodes.iter().map(node_spec).collect();
+    Layout::compute(&nodes, &edge_specs(edges), Spacing::default())
 }
 
 impl GraphModel {
@@ -194,23 +218,20 @@ impl GraphModel {
         let specs: Vec<NodeSpec> = self
             .nodes
             .iter()
-            .map(|node| NodeSpec {
-                id: node.id,
-                width: node.size.width.into(),
-                height: node.size.height.into(),
-            })
+            .map(node_spec)
             .chain(self.groups.iter().zip(&inner).map(|(g, inner)| {
                 let (width, height) = group_size(inner.as_ref());
+                // Edges meet a box in its header row, which stays put as the box expands (D259).
                 NodeSpec {
                     id: g.id,
                     width,
                     height,
+                    port: HEADER / 2.0,
                 }
             }))
             .collect();
-        let edges: Vec<(u64, u64)> = self.edges.iter().map(|e| (e.from, e.to)).collect();
         Drawing {
-            outer: Layout::compute(&specs, &edges, Spacing::default()),
+            outer: Layout::compute(&specs, &edge_specs(&self.edges), Spacing::default()),
             inner,
         }
     }
@@ -343,12 +364,15 @@ pub enum GraphEvent {
     GroupClicked(u64),
     /// A group's collapse toggle was clicked. The app flips [`GraphGroup::collapsed`].
     GroupToggled(u64),
+    /// A group's header was right-clicked at this window position, for a context menu.
+    GroupMenu(u64, Point<Pixels>),
 }
 
 /// A graph laid out left to right, with drag to pan, wheel or pinch to zoom around the cursor,
 /// and arrow keys to move the selection along edges.
 ///
-/// It fits the whole graph into view the first time it is drawn, and again on [`fit`].
+/// It fits the whole graph into view the first time it is drawn, whenever its view changes
+/// size until the user pans or zooms, and again on [`fit`].
 ///
 /// [`fit`]: GraphView::fit
 pub struct GraphView {
@@ -359,6 +383,8 @@ pub struct GraphView {
     /// The view's bounds from the last paint, in window coordinates.
     bounds: Option<Bounds<Pixels>>,
     needs_fit: bool,
+    /// The user has panned or zoomed since the last fit, so resizing keeps their view.
+    moved: bool,
     selected: Option<u64>,
     hovered: Option<u64>,
     highlighted: Option<u64>,
@@ -385,6 +411,7 @@ impl GraphView {
             viewport: Viewport::with_zoom_range(MIN_ZOOM, MAX_ZOOM),
             bounds: None,
             needs_fit: true,
+            moved: false,
             selected: None,
             hovered: None,
             highlighted: None,
@@ -453,6 +480,7 @@ impl GraphView {
     /// Zooms and scrolls so the whole graph shows.
     pub fn fit(&mut self, cx: &mut Context<Self>) {
         self.needs_fit = true;
+        self.moved = false;
         cx.notify();
     }
 
@@ -474,7 +502,9 @@ impl GraphView {
     /// What is under `position`, in window coordinates.
     fn hit_at(&self, position: Point<Pixels>) -> Option<Hit> {
         let local = position - self.bounds?.origin;
-        let canvas = self.viewport.to_canvas(point(local.x.into(), local.y.into()));
+        let canvas = self
+            .viewport
+            .to_canvas(point(local.x.into(), local.y.into()));
         self.drawing.hit(&self.model, (canvas.x, canvas.y))
     }
 
@@ -504,6 +534,21 @@ impl GraphView {
         cx.notify();
     }
 
+    /// A right-click on a group's header asks for its menu; elsewhere it does nothing.
+    fn on_secondary_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Hit::Header(id) | Hit::Toggle(id)) = self.hit_at(event.position) {
+            self.selected = Some(id);
+            cx.emit(GraphEvent::GroupMenu(id, event.position));
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(last) = self.pan {
             if event.pressed_button != Some(MouseButton::Left) {
@@ -513,6 +558,7 @@ impl GraphView {
             let delta = event.position - last;
             self.viewport.scroll.x += f32::from(delta.x);
             self.viewport.scroll.y += f32::from(delta.y);
+            self.moved |= delta != Point::default();
             self.pan = Some(event.position);
             cx.notify();
             return;
@@ -532,6 +578,7 @@ impl GraphView {
             return;
         };
         let anchor = position - bounds.origin;
+        self.moved = true;
         self.viewport.zoom_around(
             self.viewport.zoom * factor,
             point(anchor.x.into(), anchor.y.into()),
@@ -539,7 +586,7 @@ impl GraphView {
         cx.notify();
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         self.zoom_at(wheel_zoom_factor(delta.y.into()), event.position, cx);
     }
@@ -707,9 +754,9 @@ impl GraphView {
     /// The border color of an item, by focus and then by `state`.
     fn border(&self, id: u64, state: Option<StateTone>, theme: &Theme) -> Hsla {
         if self.highlighted == Some(id) {
-            theme.line_color
+            theme.focus_ring()
         } else if self.selected == Some(id) {
-            theme.text_secondary
+            theme.text_tertiary
         } else if let Some(tone) = state {
             theme.state_color(tone)
         } else {
@@ -827,45 +874,77 @@ impl GraphView {
             .collect()
     }
 
-    /// Each route as it is painted, styled by its edge and by whether it touches the focus:
-    /// the top level's, then each expanded group's, offset into its box.
-    fn strokes(&self, theme: &Theme) -> Vec<Stroke> {
+    /// The edges as they are painted, in view-local screen pixels: every layout's segments and
+    /// arrows once, dim, then the full routes of the edges touching the focus on top, brighter
+    /// (D264, D265). The top level comes first, then each expanded group's, offset into its box.
+    fn edge_paint(&self, theme: &Theme) -> EdgePaint {
         let styles = self.model.edge_styles();
         let focus = self.hovered.or(self.selected);
         let top = self.model.nodes.len();
         let offset = |g: usize| self.drawing.inner_origin(top, g);
-        let routes = self
-            .drawing
-            .outer
-            .routes
-            .iter()
-            .map(|route| (route, (0.0, 0.0)))
-            .chain(
-                self.drawing
-                    .inner
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(g, inner)| Some((inner.as_ref()?, offset(g))))
-                    .flat_map(|(inner, at)| inner.routes.iter().map(move |r| (r, at))),
-            );
-        routes
-            .map(|(route, (dx, dy))| {
-                let touches_focus = focus.is_some_and(|id| route.from == id || route.to == id);
-                Stroke {
-                    points: route
-                        .points
+        let layouts: Vec<(&Layout, (f32, f32))> =
+            std::iter::once((&self.drawing.outer, (0.0, 0.0)))
+                .chain(
+                    self.drawing
+                        .inner
                         .iter()
-                        .map(|&(x, y)| self.viewport.to_screen(point(x + dx, y + dy)))
-                        .collect(),
-                    dashed: styles.get(&(route.from, route.to)) == Some(&EdgeStyle::Dashed),
-                    color: if touches_focus {
-                        theme.text_secondary
-                    } else {
-                        theme.axis_color
-                    },
+                        .enumerate()
+                        .filter_map(|(g, inner)| Some((inner.as_ref()?, offset(g)))),
+                )
+                .collect();
+        let screen = |points: &[(f32, f32)], (dx, dy): (f32, f32)| {
+            points
+                .iter()
+                .map(|&(x, y)| self.viewport.to_screen(point(x + dx, y + dy)))
+                .collect::<Vec<_>>()
+        };
+        let dashed = |bundle: u32| bundle == EdgeStyle::Dashed.bundle();
+        let mut paint = EdgePaint::default();
+        for &(layout, at) in &layouts {
+            paint
+                .dim
+                .lines
+                .extend(layout.segments.iter().map(|s| Stroke {
+                    points: screen(&s.points, at),
+                    dashed: dashed(s.bundle),
+                    color: theme.axis_color,
+                }));
+            paint
+                .dim
+                .arrows
+                .extend(layout.arrows.iter().map(|a| ArrowMark {
+                    tip: screen(&[a.at], at)[0],
+                    color: theme.axis_color,
+                }));
+        }
+        let Some(focus) = focus else {
+            return paint;
+        };
+        for &(layout, at) in &layouts {
+            for route in layout
+                .routes
+                .iter()
+                .filter(|r| r.from == focus || r.to == focus)
+            {
+                let style = styles
+                    .get(&(route.from, route.to))
+                    .copied()
+                    .unwrap_or_default();
+                let points = screen(&route.points, at);
+                if let Some(&tip) = points.last() {
+                    paint.focus.arrows.push(ArrowMark {
+                        tip,
+                        color: theme.text_secondary,
+                    });
                 }
-            })
-            .collect()
+                paint.focus.lines.push(Stroke {
+                    points,
+                    dashed: style == EdgeStyle::Dashed,
+                    color: theme.text_secondary,
+                });
+            }
+        }
+        paint
     }
 }
 
@@ -880,10 +959,30 @@ impl GraphModel {
     }
 }
 
-/// One edge as it is painted: its polyline in view-local screen pixels.
+/// The edges as they are painted: every edge dim, then the focused node's edges on top.
+#[derive(Default)]
+struct EdgePaint {
+    dim: EdgeLayer,
+    focus: EdgeLayer,
+}
+
+/// Lines, then the arrowheads over their ends.
+#[derive(Default)]
+struct EdgeLayer {
+    lines: Vec<Stroke>,
+    arrows: Vec<ArrowMark>,
+}
+
+/// One polyline as it is painted, in view-local screen pixels, its corners rounded.
 struct Stroke {
     points: Vec<Point<f32>>,
     dashed: bool,
+    color: Hsla,
+}
+
+/// An arrowhead pointing right, its tip on a target's port.
+struct ArrowMark {
+    tip: Point<f32>,
     color: Hsla,
 }
 
@@ -954,45 +1053,80 @@ fn step(layout: &Layout, ids: &[u64], from: usize, direction: Step) -> Option<us
     }
 }
 
-/// Paints `stroke` offset by `origin`: a smooth curve through its points, leaving and entering
-/// each point horizontally, and an arrowhead at the end.
-fn paint_stroke(stroke: &Stroke, origin: Point<Pixels>, zoom: f32, window: &mut Window) {
-    let [first, .., last] = stroke.points.as_slice() else {
+/// How far along a quarter circle's tangent its cubic Bézier control points sit, as a fraction
+/// of the radius.
+const ARC_HANDLE: f32 = 0.5523;
+
+/// Paints `lines` offset by `origin`, batching neighbours of one look into one path.
+fn paint_lines(lines: &[Stroke], origin: Point<Pixels>, zoom: f32, window: &mut Window) {
+    let width = px((1.5 * zoom).clamp(1.0, 2.0));
+    let radius = Spacing::default().corner * zoom;
+    for batch in lines.chunk_by(|a, b| a.dashed == b.dashed && a.color == b.color) {
+        let mut path = PathBuilder::stroke(width);
+        if batch[0].dashed {
+            path = path.dash_array(&[px(4.0), px(3.0)]);
+        }
+        for line in batch {
+            trace(&mut path, &line.points, radius, origin);
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, batch[0].color);
+        }
+    }
+}
+
+/// Adds an orthogonal polyline to `path`, each corner an arc of up to `radius` (D258).
+///
+/// An arc takes at most half of a piece that has corners at both ends, and all of an end piece,
+/// so a corner piece whose legs are its radius rounds fully.
+fn trace(path: &mut PathBuilder, points: &[Point<f32>], radius: f32, origin: Point<Pixels>) {
+    let [first, .., last] = points else {
         return;
     };
     let at = |p: Point<f32>| origin + point(px(p.x), px(p.y));
-    let width = px((1.5 * zoom).clamp(1.0, 2.0));
-    let mut path = PathBuilder::stroke(width);
-    if stroke.dashed {
-        path = path.dash_array(&[px(4.0), px(3.0)]);
-    }
+    let length = |a: Point<f32>, b: Point<f32>| (b.x - a.x).abs() + (b.y - a.y).abs();
+    let toward = |a: Point<f32>, b: Point<f32>| {
+        let l = length(a, b).max(f32::EPSILON);
+        point((b.x - a.x) / l, (b.y - a.y) / l)
+    };
     path.move_to(at(*first));
-    for pair in stroke.points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let reach = (b.x - a.x) / 2.0;
+    let n = points.len();
+    for i in 1..n - 1 {
+        let (prev, here, next) = (points[i - 1], points[i], points[i + 1]);
+        let share = |end: bool| if end { 1.0 } else { 0.5 };
+        let r = radius
+            .min(length(prev, here) * share(i == 1))
+            .min(length(here, next) * share(i + 1 == n - 1));
+        let (din, dout) = (toward(prev, here), toward(here, next));
+        let a = point(here.x - din.x * r, here.y - din.y * r);
+        let b = point(here.x + dout.x * r, here.y + dout.y * r);
+        path.line_to(at(a));
+        let k = r * ARC_HANDLE;
         path.cubic_bezier_to(
             at(b),
-            at(point(a.x + reach, a.y)),
-            at(point(b.x - reach, b.y)),
+            at(point(a.x + din.x * k, a.y + din.y * k)),
+            at(point(b.x - dout.x * k, b.y - dout.y * k)),
         );
     }
-    if let Ok(path) = path.build() {
-        window.paint_path(path, stroke.color);
-    }
-    let previous = stroke.points[stroke.points.len() - 2];
-    let pointing = if last.x >= previous.x { 1.0 } else { -1.0 };
+    path.line_to(at(*last));
+}
+
+/// Paints an arrowhead pointing right with its tip at `mark.tip`, offset by `origin`.
+fn paint_arrow(mark: &ArrowMark, origin: Point<Pixels>, zoom: f32, window: &mut Window) {
+    let at = |p: Point<f32>| origin + point(px(p.x), px(p.y));
     let length = ARROW * zoom.clamp(0.5, 1.0);
+    let tip = mark.tip;
     let mut head = PathBuilder::fill();
     head.add_polygon(
         &[
-            at(*last),
-            at(point(last.x - pointing * length, last.y - length / 2.0)),
-            at(point(last.x - pointing * length, last.y + length / 2.0)),
+            at(tip),
+            at(point(tip.x - length, tip.y - length / 2.0)),
+            at(point(tip.x - length, tip.y + length / 2.0)),
         ],
         true,
     );
     if let Ok(head) = head.build() {
-        window.paint_path(head, stroke.color);
+        window.paint_path(head, mark.color);
     }
 }
 
@@ -1002,8 +1136,8 @@ impl Render for GraphView {
         let zoom = self.viewport.zoom;
         // Until the canvas has measured the view and fitted the graph to it, the viewport is a
         // placeholder: drawing with it would flash the graph in the corner for a frame.
-        let (strokes, fills, groups, nodes) = if self.needs_fit {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        let (edges, fills, groups, nodes) = if self.needs_fit {
+            (EdgePaint::default(), Vec::new(), Vec::new(), Vec::new())
         } else {
             // Group boxes first, so the nodes inside them draw on top.
             let groups: Vec<_> = (0..self.model.groups.len())
@@ -1014,7 +1148,12 @@ impl Render for GraphView {
                 .into_iter()
                 .filter_map(|(node, rect)| self.render_node(node, rect, &theme))
                 .collect();
-            (self.strokes(&theme), self.group_fills(&theme), groups, nodes)
+            (
+                self.edge_paint(&theme),
+                self.group_fills(&theme),
+                groups,
+                nodes,
+            )
         };
         let view = cx.entity().downgrade();
         div()
@@ -1025,12 +1164,13 @@ impl Render for GraphView {
             .overflow_hidden()
             .bg(theme.bg_secondary)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_secondary_down))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.pan = None),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
@@ -1042,6 +1182,11 @@ impl Render for GraphView {
                                     size(bounds.size.width.into(), bounds.size.height.into());
                                 let resized = view.bounds.map(|b| b.size) != Some(bounds.size);
                                 view.bounds = Some(bounds);
+                                // A window resize or a panel opening beside the graph fits it
+                                // again, unless the user has moved the view since.
+                                if resized && !view.moved {
+                                    view.needs_fit = true;
+                                }
                                 if view.needs_fit && size.width > 0.0 {
                                     view.apply_fit(size);
                                     return true;
@@ -1068,8 +1213,11 @@ impl Render for GraphView {
                             );
                             window.paint_quad(gpui::fill(bounds, *color).corner_radii(radius));
                         }
-                        for stroke in &strokes {
-                            paint_stroke(stroke, origin, zoom, window);
+                        for layer in [&edges.dim, &edges.focus] {
+                            paint_lines(&layer.lines, origin, zoom, window);
+                            for arrow in &layer.arrows {
+                                paint_arrow(arrow, origin, zoom, window);
+                            }
                         }
                     },
                 )
@@ -1097,10 +1245,15 @@ mod tests {
                 id,
                 width: 100.0,
                 height: 30.0,
+                port: 15.0,
             })
             .to_vec();
         // 10 -> 20 -> 40 and 10 -> 30 -> 40: two nodes share the middle layer.
-        let edges = [(10, 20), (10, 30), (20, 40), (30, 40)];
+        let edges = [(10, 20), (10, 30), (20, 40), (30, 40)].map(|(from, to)| EdgeSpec {
+            from,
+            to,
+            bundle: 0,
+        });
         Layout::compute(&nodes, &edges, Spacing::default())
     }
 
@@ -1176,10 +1329,7 @@ mod tests {
             Some(Hit::Header(2))
         );
         // Empty room inside the box is background, so a drag there pans.
-        assert_eq!(
-            d.hit(&model, (job.x + 2.0, job.y + job.height - 2.0)),
-            None
-        );
+        assert_eq!(d.hit(&model, (job.x + 2.0, job.y + job.height - 2.0)), None);
         assert_eq!(
             d.hit(&model, center(Rect::from(d.outer.nodes[0]))),
             Some(Hit::Node(1))
@@ -1202,7 +1352,10 @@ mod tests {
         let mut collapsed = model.clone();
         collapsed.groups[0].collapsed = true;
         assert_ne!(model.structure_hash(), collapsed.structure_hash());
-        assert!(collapsed.contains(11), "a collapsed group's nodes still belong to it");
+        assert!(
+            collapsed.contains(11),
+            "a collapsed group's nodes still belong to it"
+        );
     }
 
     #[test]

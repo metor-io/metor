@@ -86,7 +86,7 @@ pub(crate) fn begin(title: SharedString, width: Option<Pixels>, window: &Window,
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 native::overlay(window);
                 native::pin(window, grab);
                 cx.new(|_| DragChip {
@@ -96,17 +96,22 @@ pub(crate) fn begin(title: SharedString, width: Option<Pixels>, window: &Window,
                 })
             },
         );
-        let Ok(opened) = opened else {
-            return;
-        };
-        let current = cx
-            .try_global::<Riding>()
-            .is_some_and(|riding| riding.source == source && riding.window.is_none());
-        if current {
-            cx.global_mut::<Riding>().window = Some(opened.into());
-        } else {
-            close(opened.into(), cx);
-        }
+        cx.spawn(async move |cx| {
+            let Ok(opened) = opened.await else {
+                return;
+            };
+            cx.update(|cx| {
+                let current = cx
+                    .try_global::<Riding>()
+                    .is_some_and(|riding| riding.source == source && riding.window.is_none());
+                if current {
+                    cx.global_mut::<Riding>().window = Some(opened.into());
+                } else {
+                    close(opened.into(), cx);
+                }
+            });
+        })
+        .detach();
     });
 }
 

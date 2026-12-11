@@ -2,18 +2,32 @@
 //! muted subtitle, right-aligned metadata and a chevron that expands the row in place.
 //!
 //! Like [`Table`](crate::Table), the list is generic over a delegate that owns the rows. Rows
-//! may differ in height, since an expanded row shows its detail under it, so the list is a
-//! scrolling column rather than a uniform list; hosts page long lists.
+//! may differ in height, since an expanded row shows its detail under it, so the list uses
+//! gpui's variable-height [`list`](gpui::list): only the rows in view are built and laid out,
+//! and the heights of the rest are remembered from when they were last seen.
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, Hsla, KeyDownEvent, Render,
-    ScrollHandle, SharedString, Stateful, Window, div, prelude::*,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Stateful, Window,
+    div, list, prelude::*,
 };
 
 use crate::{Icon, StateTone, Theme, theme, ui_px};
 
 /// Height of a row's line, borders included: the job page's task rows'.
 const ROW_HEIGHT: f32 = 34.0;
+
+/// The space between row cards.
+const ROW_GAP: f32 = 4.0;
+
+/// The list's padding around its rows.
+const PADDING: f32 = 16.0;
+
+/// How far past the viewport rows are built, so they don't pop in while scrolling.
+const OVERDRAW: f32 = 400.0;
+
+/// The hover group of a row card, which shows its actions.
+const ROW_GROUP: &str = "list-row";
 
 /// One row as a [`List`] draws it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,6 +42,11 @@ pub struct ListRow {
     /// Named values shown as pills after the subtitle, such as a run's arguments. They are
     /// clipped first when the line runs short.
     pub args: Vec<(SharedString, SharedString)>,
+    /// Labels drawn as pills after the arguments, such as a commit or a coverage figure; they
+    /// clip with the arguments.
+    pub tags: Vec<crate::Pill>,
+    /// How far the row's work has got, drawn before the meta with its `finished/total`.
+    pub progress: Option<crate::ProgressBar>,
     /// Right-aligned values, such as a runner, a duration and an age.
     pub meta: Vec<SharedString>,
     /// `None` for a row with nothing to expand; otherwise whether it is expanded.
@@ -54,15 +73,10 @@ pub fn state_icon(tone: StateTone) -> Icon {
         StateTone::Queued => Icon::Pause,
         StateTone::Cancelled => Icon::Cancel,
         StateTone::Skipped => Icon::SkipForward,
+        StateTone::Allowed => Icon::Close,
         StateTone::Idle => Icon::Dot,
     }
 }
-
-/// How strongly a row card is tinted in its state's color: lighter than a pill's
-/// [`ACCENT_FILL`](crate::row::ACCENT_FILL), since a card covers far more area.
-const CARD_FILL: f32 = 0.10;
-/// How strongly a row card's border shows its state's color.
-const CARD_BORDER: f32 = 0.45;
 
 /// A state as a square badge `size` tall: the state's icon on a dimmed fill of its color, like
 /// the alarm panel's acknowledge button.
@@ -77,31 +91,6 @@ pub fn state_badge(tone: StateTone, size: f32, theme: &Theme) -> gpui::Div {
         .rounded(ui_px(crate::CONTROL_RADIUS))
         .bg(Theme::dim(color, 0.25))
         .child(state_icon(tone).svg(size * 0.55, color))
-}
-
-/// A named value as a pill: the name muted, the value in full text color, on the tag pills'
-/// fill. A run's arguments look like this wherever they are shown.
-pub fn arg_pill(
-    key: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    theme: &Theme,
-) -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(ui_px(4.0))
-        .px(ui_px(6.0))
-        .rounded(ui_px(crate::row::PILL_RADIUS))
-        .bg(theme.pill_bg)
-        .border_1()
-        .border_color(theme.pill_border)
-        .text_size(ui_px(11.0))
-        .line_height(gpui::relative(1.4))
-        .whitespace_nowrap()
-        .child(div().text_color(theme.text_tertiary).child(key.into()))
-        .child(div().text_color(theme.text_primary).child(value.into()))
 }
 
 /// The data behind a [`List`].
@@ -121,6 +110,26 @@ pub trait ListDelegate: Sized + 'static {
     fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<List<Self>>);
     /// The row's chevron was clicked.
     fn toggle(&mut self, _ix: usize, _cx: &mut Context<List<Self>>) {}
+    /// The row was right-clicked at `position`, in window coordinates, for a context menu.
+    fn menu(
+        &mut self,
+        _ix: usize,
+        _position: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) {
+    }
+    /// Buttons shown at the row's end while it is hovered, before the chevron, such as a
+    /// re-run and a `⋯` that opens [`menu`](Self::menu). They should stop their clicks'
+    /// propagation, so the row doesn't open.
+    fn actions(
+        &mut self,
+        _ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<List<Self>>,
+    ) -> Option<AnyElement> {
+        None
+    }
     /// What to show when there are no rows.
     fn empty(&self) -> Option<SharedString> {
         None
@@ -142,7 +151,9 @@ pub struct List<D: ListDelegate> {
     delegate: D,
     selected: Option<usize>,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    /// The rows' measured heights and the scroll position. Its items are the delegate's rows
+    /// followed by one for the footer.
+    rows: ListState,
 }
 
 impl<D: ListDelegate> Focusable for List<D> {
@@ -157,7 +168,8 @@ impl<D: ListDelegate> List<D> {
             delegate,
             selected: None,
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            rows: ListState::new(1, ListAlignment::Top, gpui::px(OVERDRAW))
+                .with_uniform_item_height(gpui::px(ROW_HEIGHT + ROW_GAP)),
         }
     }
 
@@ -186,7 +198,7 @@ impl<D: ListDelegate> List<D> {
             Some(at) => (at as isize + by).clamp(0, n as isize - 1) as usize,
         };
         self.selected = Some(next);
-        self.scroll.scroll_to_item(next);
+        self.rows.scroll_to_reveal_item(next);
         cx.notify();
     }
 
@@ -233,6 +245,7 @@ impl<D: ListDelegate> List<D> {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.delegate.toggle(ix, cx);
+                    this.rows.remeasure_items(ix..ix + 1);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -240,9 +253,43 @@ impl<D: ListDelegate> List<D> {
         let detail = (row.expanded == Some(true))
             .then(|| self.delegate.detail(ix, window, cx))
             .flatten();
+        // Hover actions sit before the chevron and show only while the row is hovered.
+        let trailing = match self.delegate.actions(ix, window, cx) {
+            Some(actions) => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(ui_px(4.0))
+                    .child(
+                        div()
+                            .invisible()
+                            .group_hover(ROW_GROUP, |s| s.visible())
+                            .child(actions),
+                    )
+                    .children(chevron)
+                    .into_any_element(),
+            ),
+            None => chevron,
+        };
         let section = row.section.take();
         let card = row
-            .card(("list-row", ix), self.selected == Some(ix), chevron, &theme)
+            .card(
+                ("list-row", ix),
+                self.selected == Some(ix),
+                trailing,
+                &theme,
+            )
+            .group(ROW_GROUP)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.selected = Some(ix);
+                    this.delegate.menu(ix, event.position, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .children(detail.map(|d| div().pl(ui_px(28.0)).pb(ui_px(6.0)).child(d)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = Some(ix);
@@ -279,15 +326,35 @@ impl ListRow {
         trailing: Option<AnyElement>,
         theme: &Theme,
     ) -> Stateful<Div> {
-        // A row with a state is tinted in its color, a pill's look at a card's scale.
-        let accent = self.state.map(|tone| theme.state_color(tone));
-        let (fill, rest, strong): (Hsla, Hsla, Hsla) = match accent {
-            Some(c) => (Theme::dim(c, CARD_FILL), Theme::dim(c, CARD_BORDER), c),
-            None => (theme.bg_elevated, theme.border_primary, theme.text_tertiary),
-        };
+        // Rows stay neutral: only the state badge carries color, so the few rows that need
+        // attention aren't lost among tinted ones. Cards are raised to `bg_primary` above the
+        // `bg_secondary` base, as a selected side tab is.
+        let (fill, rest, strong) = (theme.bg_primary, theme.border_primary, theme.text_tertiary);
         let glyph = self.state.map(|tone| state_badge(tone, 20.0, theme));
+        let progress = self.progress.filter(|p| p.total() > 0).map(|p| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(6.0))
+                .child(p.render(64.0, theme))
+                .child(
+                    div()
+                        .text_size(ui_px(12.0))
+                        .text_color(theme.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(p.label()),
+                )
+        });
         let meta = self.meta.into_iter().fold(
-            div().flex().flex_row().items_center().gap(ui_px(14.0)),
+            div()
+                .flex_none()
+                .ml_auto()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(ui_px(14.0))
+                .children(progress),
             |m, v| {
                 m.child(
                     div()
@@ -300,7 +367,7 @@ impl ListRow {
         );
         // One line, like the job page's task rows: the title and badge keep their room, the
         // subtitle and then the arguments give way, clipped, when the line runs short.
-        let args = self.args.into_iter().fold(
+        let args = self.args.into_iter().enumerate().fold(
             div()
                 .flex_1()
                 .min_w_0()
@@ -309,34 +376,42 @@ impl ListRow {
                 .flex_row()
                 .items_center()
                 .gap(ui_px(4.0)),
-            |line, (key, value)| line.child(arg_pill(key, value, theme)),
+            |line, (ix, (key, value))| {
+                line.child(
+                    crate::Pill::new(value)
+                        .key(key)
+                        .render(("meta-arg", ix), theme),
+                )
+            },
         );
+        let args = self.tags.iter().enumerate().fold(args, |line, (ix, tag)| {
+            line.child(tag.render(("meta-tag", ix), theme))
+        });
+        // The line wraps when it can't hold the title and the meta together, as on a phone:
+        // the meta and chevron move under the title instead of running past the card.
         let head = div()
-            .h(ui_px(ROW_HEIGHT - 2.0))
+            .min_h(ui_px(ROW_HEIGHT - 2.0))
+            .py(ui_px(5.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap(ui_px(10.0))
+            .gap_x(ui_px(10.0))
+            .gap_y(ui_px(4.0))
             .children(glyph)
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink(1.0)
+                    .min_w(ui_px(48.0))
                     .max_w(ui_px(320.0))
                     .truncate()
                     .text_color(theme.text_primary)
                     .child(self.title),
             )
-            .children(self.badge.map(|b| {
-                div()
-                    .flex_none()
-                    .px(ui_px(6.0))
-                    .rounded(ui_px(crate::row::PILL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border_primary)
-                    .text_size(ui_px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(b)
-            }))
+            .children(
+                self.badge
+                    .map(|b| crate::Pill::new(b).render("meta-badge", theme)),
+            )
             .children(self.subtitle.map(|s| {
                 div()
                     .flex_shrink(1.0)
@@ -365,37 +440,68 @@ impl ListRow {
     }
 }
 
+impl<D: ListDelegate> List<D> {
+    /// Item `ix` of the list element: row `ix` with the gap under it, or the footer after the
+    /// last row.
+    fn render_item(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let n = self.delegate.rows_count();
+        if ix >= n {
+            return div()
+                .children(self.delegate.footer(window, cx))
+                .into_any_element();
+        }
+        let row = self.delegate.row(ix, cx);
+        div()
+            .pb(ui_px(ROW_GAP))
+            .child(self.render_row(ix, row, window, cx))
+            .into_any_element()
+    }
+
+    /// Matches the list state's item count to the delegate's rows plus the footer. Rows are
+    /// added or dropped at the end, which keeps the scroll position; rows still in place are
+    /// remeasured when they are next in view.
+    fn sync_count(&mut self, n: usize) {
+        let old = self.rows.item_count();
+        let new = n + 1;
+        if new > old {
+            self.rows.splice(old..old, new - old);
+        } else if new < old {
+            self.rows.splice(new..old, 0);
+        }
+    }
+}
+
 impl<D: ListDelegate> Render for List<D> {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.before_render(cx);
         let theme = theme(cx);
         let n = self.delegate.rows_count();
         if self.selected.is_some_and(|s| s >= n) {
             self.selected = None;
         }
-        let rows: Vec<AnyElement> = (0..n)
-            .map(|ix| {
-                let row = self.delegate.row(ix, cx);
-                self.render_row(ix, row, window, cx)
-            })
-            .collect();
-        let empty = (n == 0).then(|| self.delegate.empty()).flatten();
-        let footer = self.delegate.footer(window, cx);
-        div()
+        self.sync_count(n);
+        let body = (n == 0).then(|| self.delegate.empty()).flatten();
+        let frame = div()
             .id("list")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .gap(ui_px(4.0))
-            .p(ui_px(16.0))
-            .text_size(ui_px(13.0))
-            .children(empty.map(|e| div().text_color(theme.text_tertiary).child(e)))
-            .children(rows)
-            .children(footer)
+            .text_size(ui_px(13.0));
+        if let Some(empty) = body {
+            return frame
+                .p(ui_px(PADDING))
+                .child(div().text_color(theme.text_tertiary).child(empty));
+        }
+        frame.child(
+            list(self.rows.clone(), cx.processor(Self::render_item))
+                .size_full()
+                .p(ui_px(PADDING)),
+        )
     }
 }
 

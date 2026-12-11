@@ -23,8 +23,8 @@ use crate::tiles::{
 };
 use crate::views::dashboard::{DashboardPanel, deserialize_dashboard};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, MouseUpEvent,
-    Pixels, Point, Render, SharedString, Window, actions, div, point, prelude::*, px, size,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, MouseUpEvent, Pixels, Point,
+    Render, SharedString, Task, Window, actions, div, point, prelude::*, px, size,
 };
 use metor_db::{DB, Server};
 use metor_gpui::Icon;
@@ -557,7 +557,7 @@ impl AppRoot {
             let Some(tiles) = tiles else {
                 return;
             };
-            crate::workspace::open_panel_window(
+            let opened = crate::workspace::open_panel_window(
                 db,
                 Some(Bounds {
                     origin,
@@ -567,7 +567,14 @@ impl AppRoot {
                 false,
                 cx,
             );
-            close_if_emptied(drag.source_window, cx);
+            // Only once the new window is up: where the app quits with its last
+            // window, closing the source first could end it.
+            let source = drag.source_window;
+            cx.spawn(async move |cx| {
+                opened.await;
+                cx.update(|cx| close_if_emptied(source, cx));
+            })
+            .detach();
         });
     }
 
@@ -1529,7 +1536,7 @@ impl PanelApp {
         db: Arc<DB>,
         target: ConnectionTarget,
         cx: &mut App,
-    ) {
+    ) -> Task<()> {
         if self.workspace.is_none() {
             self.workspace = crate::connections::persist::load_layout(&target.id);
         }
@@ -1537,7 +1544,7 @@ impl PanelApp {
         // builder defaults; it must be the first producer for this recording.
         self.auto_connect = vec![target.id.clone()];
         self.targets.push(target);
-        self.start_session(storage, db, cx);
+        self.start_session(storage, db, cx)
     }
 
     pub(crate) fn start_session(
@@ -1545,10 +1552,10 @@ impl PanelApp {
         storage: crate::session::SessionStorage,
         db: Arc<DB>,
         cx: &mut App,
-    ) {
+    ) -> Task<()> {
         self.db = Some(db);
         self.session = Some(storage);
-        self.start(cx);
+        self.start(cx)
     }
 
     /// Open a recording in a temporary offline working copy at startup.
@@ -1573,10 +1580,10 @@ impl PanelApp {
         db: Arc<DB>,
         workspace: Option<String>,
         cx: &mut App,
-    ) {
+    ) -> Task<()> {
         self.offline = true;
         self.workspace = self.workspace.take().or(workspace);
-        self.start_session(storage, db, cx);
+        self.start_session(storage, db, cx)
     }
 
     /// Load a layout document (a tile layout or a workspace) into the first
@@ -1814,21 +1821,21 @@ impl PanelApp {
                     .try_global::<RunningDatabase>()
                     .map(|state| (state.0.clone(), state.1))
             {
-                crate::workspace::open_panel_window(db, None, None, !offline, cx);
+                crate::workspace::open_panel_window(db, None, None, !offline, cx).detach();
             }
         });
         app.run(move |cx| {
             let themes = std::mem::take(&mut self.themes);
             initialize_appearance(themes, self.default_theme.as_deref(), cx);
             if self.db.is_some() {
-                self.start(cx);
+                self.start(cx).detach();
             } else if let Some(addr) = self.deferred_peer.take() {
                 let selected =
                     crate::session::select_for_peer(addr, self.storage.clone(), Default::default());
                 cx.spawn(async move |cx| {
                     let selected = selected.await;
                     cx.update(|cx| match selected {
-                        Ok((storage, db)) => self.start_session(storage, db, cx),
+                        Ok((storage, db)) => self.start_session(storage, db, cx).detach(),
                         // No session exists yet, so there is nothing to shut down.
                         Err(error) => {
                             eprintln!("Could not create the session database: {error}");
@@ -1852,7 +1859,9 @@ impl PanelApp {
         });
     }
 
-    fn start(self, cx: &mut App) {
+    /// Start the session's services and open its first window. The task ends once the window
+    /// is open.
+    fn start(self, cx: &mut App) -> Task<()> {
         let PanelApp {
             db,
             session,
@@ -2025,11 +2034,16 @@ impl PanelApp {
             ]),
         ]);
         cx.bind_keys([
-            KeyBinding::new("secondary-s", crate::session::SaveSnapshot, None),
-            KeyBinding::new("secondary-shift-s", crate::session::SaveSnapshotAs, None),
-            KeyBinding::new("secondary-o", crate::session::OpenRecording, None),
-            KeyBinding::new("secondary-q", crate::session::QuitPanel, None),
-            KeyBinding::new("secondary-p", OpenPalette, None),
+            key_binding("secondary-s", crate::session::SaveSnapshot, None, cx),
+            key_binding(
+                "secondary-shift-s",
+                crate::session::SaveSnapshotAs,
+                None,
+                cx,
+            ),
+            key_binding("secondary-o", crate::session::OpenRecording, None, cx),
+            key_binding("secondary-q", crate::session::QuitPanel, None, cx),
+            key_binding("secondary-p", OpenPalette, None, cx),
             // The leader opens the transient chord menu, and it is a
             // bare key — `space` by default — so anything typing into
             // it must say so. `TextInput` is that: every host owning
@@ -2037,36 +2051,40 @@ impl PanelApp {
             // one negation covers all of them, including ones that do
             // not exist yet. Naming the panes individually is what let
             // the program pane swallow its own spacebar.
-            KeyBinding::new(leader.as_str(), OpenLeader, Some(NOT_TYPING)),
-            KeyBinding::new("ctrl-tab", CycleTabForward, None),
-            KeyBinding::new("shift-ctrl-tab", CycleTabBackward, None),
-            KeyBinding::new("secondary-w", ClosePane, None),
-            KeyBinding::new("secondary-t", NewTab, None),
-            KeyBinding::new("escape", crate::tiles::ExitZoom, Some(EXIT_ZOOM)),
-            KeyBinding::new("secondary-l", ToggleCmdLock, None),
-            KeyBinding::new("secondary-i", ShowInspector, None),
-            KeyBinding::new(
+            key_binding(&leader, OpenLeader, Some(NOT_TYPING), cx),
+            key_binding("ctrl-tab", CycleTabForward, None, cx),
+            key_binding("shift-ctrl-tab", CycleTabBackward, None, cx),
+            key_binding("secondary-w", ClosePane, None, cx),
+            key_binding("secondary-t", NewTab, None, cx),
+            key_binding("escape", crate::tiles::ExitZoom, Some(EXIT_ZOOM), cx),
+            key_binding("secondary-l", ToggleCmdLock, None, cx),
+            key_binding("secondary-i", ShowInspector, None, cx),
+            key_binding(
                 "backspace",
                 crate::views::dashboard::DeleteSelected,
                 Some("Dashboard"),
+                cx,
             ),
-            KeyBinding::new(
+            key_binding(
                 "delete",
                 crate::views::dashboard::DeleteSelected,
                 Some("Dashboard"),
+                cx,
             ),
-            KeyBinding::new("secondary-shift-e", OpenReviewEdits, None),
+            key_binding("secondary-shift-e", OpenReviewEdits, None, cx),
             // Scoped to a focused browser: the bar is per pane, and
             // nothing else claims the find chord yet.
-            KeyBinding::new(
+            key_binding(
                 "secondary-f",
                 crate::views::column_browser::ToggleFilterBar,
                 Some("ColumnBrowser"),
+                cx,
             ),
-            KeyBinding::new(
+            key_binding(
                 "secondary-f",
                 crate::views::column_browser::ToggleFilterBar,
                 Some("ComponentOutline"),
+                cx,
             ),
         ]);
 
@@ -2084,12 +2102,31 @@ impl PanelApp {
         register_shutdown(db.clone(), tasks, cx);
 
         let window = crate::workspace::open_panel_window(db.clone(), None, None, !offline, cx);
-        if let (Some(window), Some(workspace)) = (window, workspace) {
-            let _ = window.update(cx, |_, window, cx| {
-                crate::workspace::restore_workspace(&workspace, window, cx, db.clone());
-            });
-        }
+        cx.spawn(async move |cx| {
+            if let (Some(window), Some(workspace)) = (window.await, workspace) {
+                let _ = window.update(cx, |_, window, cx| {
+                    crate::workspace::restore_workspace(&workspace, window, cx, db);
+                });
+            }
+        })
     }
+}
+
+/// A key binding whose keys may come from the user's config and may name the platform's
+/// `secondary-` modifier, which [`gpui::KeyBinding::new`] rejects. Panics if they don't parse.
+pub(crate) fn key_binding(
+    keys: &str,
+    action: impl gpui::Action,
+    context: Option<&str>,
+    cx: &App,
+) -> gpui::KeyBinding {
+    let context = context.map(|context| {
+        gpui::KeyBindingContextPredicate::parse(context)
+            .expect("key context parses")
+            .into()
+    });
+    gpui::KeyBinding::load(keys, Box::new(action), context, false, None, cx)
+        .expect("key binding parses")
 }
 
 struct RunningDatabase(Arc<DB>, bool);
@@ -2452,7 +2489,7 @@ mod window_tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
-        let (tiles, window) = cx.update(|cx| {
+        let (tiles, opened) = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
                 font_family: "monospace".into(),
@@ -2462,7 +2499,7 @@ mod window_tests {
             cx.set_global(crate::tiles::ItemRegistry::default());
             crate::inspector::edits::init(cx);
             crate::temporal::TemporalController::init(db.clone(), cx);
-            cx.bind_keys([KeyBinding::new("secondary-w", ClosePane, None)]);
+            cx.bind_keys([key_binding("secondary-w", ClosePane, None, cx)]);
             let tiles = cx.new(|cx| {
                 let items = (0..tabs).map(|_| item("tab", cx)).collect();
                 let mut tiles = TileGroup::new(items, cx);
@@ -2471,11 +2508,11 @@ mod window_tests {
                 tiles.split_pane(&first, right, SplitDirection::Right, cx);
                 tiles
             });
-            let window =
-                crate::workspace::open_panel_window(db, bounds, Some(tiles.clone()), false, cx)
-                    .unwrap();
-            (tiles, window)
+            let opened =
+                crate::workspace::open_panel_window(db, bounds, Some(tiles.clone()), false, cx);
+            (tiles, opened)
         });
+        let window = cx.foreground_executor().block_test(opened).unwrap();
         (tiles, window, directory)
     }
 
