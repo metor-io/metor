@@ -1,4 +1,6 @@
 [toolchain]
 channel = "1.100.0"
+# trybuild's expected output quotes the standard library's source.
+components = [ "rust-src" ]
 targets = [ "wasm32-unknown-unknown", "thumbv7em-none-eabihf" ]
 profile = "default"

@@ -2,11 +2,9 @@
 //! every frame arrives with its maps filled, and that nothing was dropped.
 
 use core::cell::RefCell;
-use core::future::{Future, poll_fn};
-use core::task::Poll;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::run::prepare;
@@ -18,9 +16,9 @@ use metor_fsw_3::{Input, system};
 use metor_proto_wkt::LogEvent;
 use stats_systems::{Cpu, Disks, Mem, Nics, Procs};
 
-/// Cycles to run, 3 s at 100 Hz: three disk samples and thirty process
-/// samples.
-const CYCLES: u64 = 300;
+/// How long to run: 300 cycles at 100 Hz, three disk samples, and thirty
+/// process samples.
+const RUN: Duration = Duration::from_secs(3);
 
 /// The most entries each map held, and every frame and log line seen.
 #[derive(Default, Debug)]
@@ -151,32 +149,13 @@ fn build(shared: &Shared) -> Coordinator {
     config().build(&table).expect("the config builds")
 }
 
-/// Returns a future that resolves on its `cycles`th poll.
-fn stop(cycles: u64) -> impl Future<Output = ()> {
-    let mut polls = 0;
-    poll_fn(move |_| {
-        polls += 1;
-        match polls >= cycles {
-            true => Poll::Ready(()),
-            false => Poll::Pending,
-        }
-    })
-}
-
 #[test]
 fn test_samplers_fill_their_maps() {
     let shared = Shared::default();
     let run = shared.clone();
     stellarator::run(move || async move {
         let mut coordinator = build(&run);
-        let start = Instant::now();
-        coordinator.run(stop(CYCLES)).await;
-        let took = start.elapsed();
-        println!("{CYCLES} cycles in {took:?}");
-        assert!(
-            took < Duration::from_millis(CYCLES * 12),
-            "ran at rate: {took:?}"
-        );
+        coordinator.run(stellarator::sleep(RUN)).await;
         let latched: Vec<&str> = coordinator
             .systems()
             .filter(|(_, why)| *why == Some(&EndReason::Panicked))

@@ -16,6 +16,8 @@ help: the trait `Param<Notifier>` is not implemented for `metor_fsw_3::Input<Imu
 note: required by a bound in `metor_fsw_3::FnSignature::Params`
   --> src/fn_system/mod.rs
    |
+   | pub trait FnSignature: Sized + 'static {
+...
    |     type Params: Param<Self::Wake>;
    |                  ^^^^^^^^^^^^^^^^^ required by this bound in `FnSignature::Params`
    = note: this error originates in the attribute macro `system` (in Nightly builds, run with -Z macro-backtrace for more info)
