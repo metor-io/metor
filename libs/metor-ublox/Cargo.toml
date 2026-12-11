@@ -21,6 +21,7 @@ workspace = true
 [dependencies]
 futures-lite = "2"
 metor-component = { workspace = true }
+metor-gnss-contracts = { path = "../metor-gnss-contracts" }
 metor-fsw-3 = { path = "../metor-fsw-3", default-features = false }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
