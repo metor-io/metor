@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 libloading = "0.8"
 metor-gps-sim = { path = ".." }
+metor-sdr = { path = "../../metor-sdr" }
 thiserror = "2.0"
 
 [dev-dependencies]

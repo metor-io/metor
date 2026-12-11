@@ -15,14 +15,14 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use metor_gps_sim::engine::{SAMPLE_RATE, STEP_SAMPLES};
+use metor_gps_sim::engine::{SAMPLE_RATE, SIGNAL_DBFS, STEP_SAMPLES};
 use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::power::PowerPlan;
 use metor_gps_sim::rf_thread::{RfConfig, RfThread};
 use metor_gps_sim::stream::{Input, Session, Status};
-use metor_gps_sim::timebase::HostTime;
 use metor_gps_sim::{Broadcast, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
 use metor_gps_sim_uhd::{B200Receiver, Options, open_loopback};
+use metor_sdr::power::PowerPlan;
+use metor_sdr::timebase::HostTime;
 use receiver::{Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
 
 const RINEX: &str = include_str!("../../tests/data/brdc0010.22n");
@@ -63,7 +63,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(gain: f64, out: &Path) -> Self {
+    fn new(power: PowerPlan, out: &Path) -> Self {
         let place = site(PLACE);
         let state = VehicleState {
             pos_ecef: place.to_ecef(),
@@ -78,7 +78,7 @@ impl Rig {
             engine,
             broadcast: Broadcast::from_rinex(RINEX).unwrap(),
             start: Epoch::from_gpst_seconds(START),
-            gain,
+            power,
         };
         let (radio, monitor, receiver) = open_loopback(&Options::default(), RX_GAIN).unwrap();
         let recording = Recording::start(receiver, out);
@@ -120,11 +120,11 @@ impl Rig {
             self.rf.send(Input::Armed(session, now));
         }
         self.status = self.rf.report().unwrap().or(self.status);
-        let status = self.status.map(|status| status.rf);
+        let status = self.status.map(|status| status.radio.rf);
         if session.is_some() && self.began.elapsed() > Duration::from_secs(10) {
             assert_eq!(status, Some(Ok(())), "the RF is not on");
         }
-        assert_eq!(self.status.map_or(0, |status| status.underruns), 0);
+        assert_eq!(self.status.map_or(0, |status| status.radio.underruns), 0);
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -224,7 +224,13 @@ fn scratch(name: &str) -> (Scratch, PathBuf) {
 #[ignore = "needs a B200"]
 fn test_silent_loopback_keeps_up() {
     let (_dir, file) = scratch("silent");
-    let mut rig = Rig::new(0.0, &file);
+    // It is never armed, so the gain stays at zero.
+    let plan = PowerPlan {
+        attenuation: 30.0,
+        level: LEVEL,
+        signal: SIGNAL_DBFS,
+    };
+    let mut rig = Rig::new(plan, &file);
     let power = rig.run(SILENT, None);
     println!("heard {:.1} dB below full scale", -level(power));
     rig.finish();
@@ -243,12 +249,13 @@ fn test_loopback_is_decoded() {
     let plan = PowerPlan {
         attenuation: attenuation.expect("METOR_GPS_ATTENUATION should say what is fitted (dB)"),
         level: LEVEL,
+        signal: SIGNAL_DBFS,
     };
     let gain = plan.gain().unwrap();
     println!("sending with a gain of {gain:.1} dB");
 
     let (dir, file) = scratch("loopback");
-    let mut rig = Rig::new(gain, &file);
+    let mut rig = Rig::new(plan, &file);
     let before = rig.run(BEFORE, None);
     let during = rig.run(ARMED, Some(Session(1)));
     let after = rig.run(AFTER, None);

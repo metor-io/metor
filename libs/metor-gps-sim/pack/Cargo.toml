@@ -22,6 +22,7 @@ workspace = true
 hifitime = "4.0"
 metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features = ["threads"] }
 metor-gps-sim = { path = ".." }
+metor-sdr = { path = "../../metor-sdr" }
 metor-gps-sim-contracts = { path = "../contracts" }
 metor-gps-sim-uhd = { path = "../uhd" }
 schemars = "1"

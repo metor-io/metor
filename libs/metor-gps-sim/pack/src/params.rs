@@ -4,9 +4,10 @@ use std::str::FromStr;
 
 use hifitime::{Epoch, TimeUnits};
 use metor_gps_sim::broadcast::Klobuchar;
-use metor_gps_sim::power::PowerPlan;
+use metor_gps_sim::engine::SIGNAL_DBFS;
 use metor_gps_sim::rf_thread::RfConfig;
 use metor_gps_sim::{Broadcast, EngineConfig, GainPattern, Prn, V3};
+use metor_sdr::power::PowerPlan;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -89,10 +90,12 @@ impl GpsSimParams {
         let plan = PowerPlan {
             attenuation: self.attenuation_db,
             level: self.level_dbm,
+            signal: SIGNAL_DBFS,
         };
+        plan.gain().map_err(|error| error.to_string())?;
         let start = start(&self.start)?;
         Ok(RfConfig {
-            gain: plan.gain().map_err(|error| error.to_string())?,
+            power: plan,
             engine: self.engine()?,
             broadcast: self.broadcast(start)?,
             start,
@@ -188,7 +191,7 @@ mod tests {
     #[test]
     fn test_defaults() {
         let rf = rf(json!({})).unwrap();
-        assert!((rf.gain - 36.05).abs() < 1e-9);
+        assert!((rf.power.gain().unwrap() - 36.05).abs() < 1e-9);
         assert_eq!(rf.engine.noise, Some(0));
         assert_eq!(rf.broadcast.klobuchar.alpha, [0.0; 4]);
     }

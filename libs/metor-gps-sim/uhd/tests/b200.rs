@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use metor_gps_sim::Iq16;
 use metor_gps_sim::engine::STEP_SAMPLES;
-use metor_gps_sim::radio::{Monitor, RadioEvent, Transmitter};
-use metor_gps_sim::timebase::HostTime;
 use metor_gps_sim_uhd::{B200, B200Monitor, Options, UhdError, open};
+use metor_sdr::radio::{Monitor, RadioEvent, Transmitter};
+use metor_sdr::timebase::HostTime;
 
 const RUN: Duration = Duration::from_secs(60);
 /// The radio's clock and the host's must be this close (ppm).

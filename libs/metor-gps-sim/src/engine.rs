@@ -14,6 +14,14 @@ use crate::{Antenna, Broadcast, Epoch, Faults, Prn, V3, VehicleState};
 pub const SAMPLE_RATE: usize = 4_000_000;
 /// Samples in the millisecond each step fills.
 pub const STEP_SAMPLES: usize = SAMPLE_RATE / 1_000;
+/// The signal's mean power against full scale (dBFS), with noise. Without,
+/// it is far less.
+pub const SIGNAL_DBFS: f64 = -21.3;
+
+const _: () = assert!(
+    SAMPLE_RATE == metor_sdr::SAMPLE_RATE && STEP_SAMPLES == metor_sdr::BLOCK_SAMPLES,
+    "a step must be a radio's block"
+);
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -676,5 +684,28 @@ mod tests {
         let mut short = vec![Iq16::default(); 10];
         let error = engine.step(&state(reference.site), &Faults::default(), &mut short);
         assert_eq!(error, Err(EngineError::BufferLength(10)));
+    }
+
+    #[test]
+    fn test_the_signal_is_at_its_stated_level() {
+        let amplitude = f64::from(DEVIATION) * 2f64.sqrt();
+        let against_full_scale = 20.0 * (amplitude / 32_768.0).log10();
+        approx::assert_abs_diff_eq!(SIGNAL_DBFS, against_full_scale, epsilon = 0.05);
+
+        let config = EngineConfig {
+            noise: Some(1),
+            ..Default::default()
+        };
+        let reference::Reference { time, site, .. } = reference::load();
+        let state = VehicleState {
+            pos_ecef: site,
+            body_to_ecef: Quat::identity(),
+        };
+        let mut engine = Engine::new(&config, &reference::broadcast(), time, &state).unwrap();
+        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        engine.step(&state, &Faults::default(), &mut iq).unwrap();
+        // The satellites add a little to the noise.
+        let level = metor_sdr::power::dbfs(&iq);
+        approx::assert_abs_diff_eq!(level, SIGNAL_DBFS, epsilon = 0.5);
     }
 }

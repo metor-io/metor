@@ -8,9 +8,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::radio::{Monitor, RadioError, Transmitter};
+use metor_sdr::power::PowerPlan;
+use metor_sdr::radio::{Monitor, RadioError, Transmitter};
+use metor_sdr::timebase::{HostTime, Reading};
+
 use crate::stream::{Input, Status, Stream};
-use crate::timebase::{HostTime, Reading};
 use crate::{Broadcast, Engine, EngineConfig, Epoch, Motion};
 
 /// Inputs that may wait for the thread.
@@ -31,8 +33,7 @@ pub struct RfConfig {
     pub broadcast: Broadcast,
     /// GPS time when the stream begins.
     pub start: Epoch,
-    /// The radio's gain (dB) while the RF is on.
-    pub gain: f64,
+    pub power: PowerPlan,
 }
 
 /// A running stream. Dropping it mutes the radio and waits for its threads.
@@ -141,18 +142,19 @@ fn transmit<T: Transmitter>(
         engine,
         broadcast,
         start,
-        gain,
+        power,
     } = config;
     let engine = Engine::new(&engine, &broadcast, start, &motion.state)
         .map_err(|error| error.to_string())?;
-    let mut stream = Stream::new(radio, engine, gain, motion);
+    let mut stream =
+        Stream::new(radio, engine, &power, motion).map_err(|error| error.to_string())?;
     for step in 0usize.. {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         inputs.try_iter().take(INPUTS).for_each(|i| stream.apply(i));
         let now = HostTime::now();
-        if !stream.step(now) {
+        if !stream.step(now).map_err(|error| error.to_string())? {
             thread::sleep(IDLE);
         }
         if step % REPORT_STEPS == 0 {
@@ -222,17 +224,17 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use crate::fake_radio::Fake;
-    use crate::radio::RadioEvent;
     use crate::reference;
     use crate::stream::{Fault, Muted, Session, tests};
+    use metor_sdr::fake::Fake;
+    use metor_sdr::radio::RadioEvent;
 
     fn config() -> RfConfig {
         RfConfig {
             engine: EngineConfig::default(),
             broadcast: reference::broadcast(),
             start: reference::load().time,
-            gain: 36.0,
+            power: tests::PLAN,
         }
     }
 
@@ -269,17 +271,17 @@ mod tests {
     fn test_it_arms_faults_and_mutes() {
         let radio = Fake::default();
         let mut rf = spawn(&radio);
-        run_until(&mut rf, None, |s| s.rf == Err(Muted::NotArmed));
+        run_until(&mut rf, None, |s| s.radio.rf == Err(Muted::NotArmed));
         assert!(!radio.loud());
-        run_until(&mut rf, Some(Session(1)), |s| s.rf.is_ok());
+        run_until(&mut rf, Some(Session(1)), |s| s.radio.rf.is_ok());
         assert!(radio.loud());
 
         radio.log().event = Some(RadioEvent::Underrun);
         let fault = Muted::Fault(Fault::Underrun);
-        run_until(&mut rf, Some(Session(1)), |s| s.rf == Err(fault));
+        run_until(&mut rf, Some(Session(1)), |s| s.radio.rf == Err(fault));
         assert!(!radio.loud());
 
-        run_until(&mut rf, Some(Session(2)), |s| s.rf.is_ok());
+        run_until(&mut rf, Some(Session(2)), |s| s.radio.rf.is_ok());
         assert!(radio.loud());
         drop(rf);
         assert_eq!(radio.log().gain, Some(0.0));

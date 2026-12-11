@@ -237,10 +237,16 @@ queues them for the B200. Ten minutes idle, then ten with every core busy.
 **If it fails, stop and choose**: be further ahead, at the cost of latency;
 have fsw3 join two threaded systems directly; or keep today's design.
 
-### 2. `metor-sdr`
+### 2. `metor-sdr` — done
 
 Move the code, and split `stream.rs`. The radio takes blocks where it used to
 call the engine.
+
+`stream.rs` is now `metor_sdr::sender::Sender`, which keeps the RF safe, and
+`metor_gps_sim::signal::Signal`, which makes blocks. Until step 4, `Stream`
+runs the two on today's RF thread, which stays in `metor-gps-sim` for now. The
+power plan takes the signal's level, `SIGNAL_DBFS` for the engine, and allows
+a block 3 dB above it. The satellites put the engine 0.3 dB above.
 
 - Today's arming tests pass on the new type.
 - A missing block, one out of order, and one from another run are each sent as

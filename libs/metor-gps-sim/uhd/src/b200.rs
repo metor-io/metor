@@ -9,8 +9,8 @@ use std::time::Duration;
 use metor_gps_sim::Iq16;
 use metor_gps_sim::consts::L1_HZ;
 use metor_gps_sim::engine::SAMPLE_RATE;
-use metor_gps_sim::radio::{Monitor, RadioError, RadioEvent, Transmitter};
-use metor_gps_sim::timebase::RadioTime;
+use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Transmitter};
+use metor_sdr::timebase::RadioTime;
 
 use crate::ffi::{EventCode, Part, ReadCode, RxStreamer, Streamer, Time, UhdError, Usrp};
 
