@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_diag() {
-        let out = Matrix::<f32, 3, 3, _>::from_diag(tensor![1.0, 4.0, 8.0].into());
+        let out = Matrix::<f32, 3, 3, _>::from_diag(tensor![1.0, 4.0, 8.0]);
         assert_eq!(
             out,
             tensor![[1.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 8.0]]
@@ -170,9 +170,9 @@ mod tests {
     #[test]
     fn test_from_rows() {
         let out = Matrix::<f32, 3, 3, _>::from_rows([
-            tensor![1.0, 2.0, 3.0].into(),
-            tensor![4.0, 5.0, 6.0].into(),
-            tensor![7.0, 8.0, 9.0].into(),
+            tensor![1.0, 2.0, 3.0],
+            tensor![4.0, 5.0, 6.0],
+            tensor![7.0, 8.0, 9.0],
         ]);
         assert_eq!(
             out,

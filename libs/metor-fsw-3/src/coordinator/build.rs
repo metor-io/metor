@@ -1105,7 +1105,7 @@ mod tests {
             systems: vec![unknown_type],
             ..Default::default()
         };
-        let error = build(config).err().expect("an unknown type");
+        let error = build(config).expect_err("an unknown type");
         assert_eq!(
             error.to_string(),
             "target.py:3: system `imu` has unregistered type `gyro`"

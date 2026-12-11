@@ -132,7 +132,7 @@ impl<T: Payload + ?Sized, W: WakeSource> Output<T, W> {
         if result.is_err() {
             let _ = self
                 .dropped
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
         }
         result
     }

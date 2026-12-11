@@ -234,7 +234,7 @@ impl Drop for UringOs {
 
 /// What finished op `id` gives back, from the kernel's result `res`.
 fn finished(slots: &mut [Slot], id: OpId, res: i32) -> Result<Out, IoError> {
-    let slot = slots.get_mut(usize::from(id.index()));
+    let mut slot = slots.get_mut(usize::from(id.index()));
     let new_fd = slot.as_deref_mut().map(|s| core::mem::take(&mut s.new_fd));
     match (res, new_fd) {
         (..0, _) if res == -libc::ECANCELED => Err(IoError::Canceled),

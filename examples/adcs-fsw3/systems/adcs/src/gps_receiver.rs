@@ -151,7 +151,7 @@ async fn logs(
             model.outage = fault.outage != 0;
         }
         let due = match truth.latest() {
-            Ok(Some(body)) => model.update(&body, &mut line),
+            Ok(Some(body)) => model.update(body, &mut line),
             _ => None,
         };
         match due {

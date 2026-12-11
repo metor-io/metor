@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     crane.url = "github:ipetkov/crane";
     systems.url = "github:nix-systems/default";
     rust-overlay = {
@@ -19,38 +19,28 @@
     rust-overlay,
     flake-utils,
     ...
-  }: let
-    rustToolchain = p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-    metorOverlay = final: prev: {
-      metor = {
-        memserve = final.callPackage ./nix/pkgs/memserve.nix {inherit crane rustToolchain;};
-        metor-cli = final.callPackage ./nix/pkgs/metor-cli.nix {inherit crane rustToolchain;};
-        metor-py = final.callPackage ./nix/pkgs/metor-py.nix {inherit crane rustToolchain;};
-        metor-db = final.callPackage ./images/aleph/pkgs/metor-db.nix {inherit crane rustToolchain;};
-      };
-    };
-  in
+  }:
     flake-utils.lib.eachDefaultSystem (
       system: let
-        pkgs = (nixpkgs.legacyPackages.${system}.extend rust-overlay.overlays.default).extend metorOverlay;
-        config.packages = pkgs.metor;
-        docs-image = pkgs.callPackage ./nix/docs.nix {inherit config;};
-        devShells = pkgs.callPackage ./nix/shell.nix {inherit config rustToolchain;};
+        pkgs = nixpkgs.legacyPackages.${system}.extend rust-overlay.overlays.default;
+        rustToolchain = p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        package = args: pkgs.callPackage ./nix/package.nix ({inherit crane rustToolchain;} // args);
       in {
-        packages = with pkgs.metor;
-          {
-            inherit memserve metor-db metor-cli metor-py;
-          }
-          // pkgs.lib.attrsets.optionalAttrs pkgs.stdenv.isLinux {
-            inherit docs-image;
+        packages = {
+          # The `metor` CLI.
+          metor = package {
+            crate = "metor-fsw-3";
+            bin = "metor";
           };
-        devShells = with devShells;
-          {
-            inherit c ops python nix-tools writing docs;
-          }
-          // pkgs.lib.attrsets.optionalAttrs pkgs.stdenv.isLinux {
-            inherit rust;
+          metor-db = package {
+            crate = "metor-db";
+            bin = "metor-db";
           };
+        };
+        devShells = import ./nix/shell.nix {
+          inherit pkgs rustToolchain;
+          inherit (pkgs) lib;
+        };
       }
     );
 }

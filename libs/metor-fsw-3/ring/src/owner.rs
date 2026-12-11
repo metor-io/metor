@@ -227,6 +227,7 @@ mod tests {
 
         // SAFETY: counted retains the initialized region for both attachments.
         let first = unsafe { RingBuffer::attach_owned(base, len, owner) }?;
+        // SAFETY: as for `first`.
         let second = unsafe { RingBuffer::attach_owned(base, len, owner) }?;
         let clone = first.clone();
         assert_eq!(counted.retains.load(Relaxed), 3);

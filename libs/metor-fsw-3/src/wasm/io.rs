@@ -246,9 +246,10 @@ mod tests {
         for (slot, ok) in [(4, true), (5, false)] {
             let token = rig.submit(slot, Op::Recv, Span::new(3, 8));
             rig.copy.submissions().unwrap();
-            let cqe = match ok {
-                true => Cqe::ok(token, 0),
-                false => Cqe::err(token, IoError::Canceled),
+            let cqe = if ok {
+                Cqe::ok(token, 0)
+            } else {
+                Cqe::err(token, IoError::Canceled)
             };
             rig.cq.write(&cqe).unwrap();
             rig.copy.completions().unwrap();

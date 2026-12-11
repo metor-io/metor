@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::run::prepare;
+use metor_fsw_3::cli::ui::Ui;
 use metor_fsw_3::coordinator::{
     Coordinator, CoordinatorConfig, EndReason, InputConfig, PortRef, SystemConfig,
 };
@@ -106,7 +107,8 @@ const SAMPLERS: [&str; 5] = ["cpu", "mem", "nics", "procs", "disks"];
 /// `sim.py`'s target with its publish link and db swapped for [`watch`].
 fn config() -> CoordinatorConfig {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let deployment = prepare(Some(&manifest.join("sim.py"))).expect("sim.py evaluates");
+    let deployment =
+        prepare(Some(&manifest.join("sim.py")), &Ui::silent()).expect("sim.py evaluates");
     let mut config = deployment
         .targets
         .into_iter()

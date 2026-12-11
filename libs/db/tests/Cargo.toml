@@ -17,3 +17,6 @@ zerocopy = "0.8"
 arrow.version = "54"
 postcard-schema = "0.2"
 postcard = "1"
+
+[lints]
+workspace = true

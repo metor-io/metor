@@ -11,6 +11,7 @@ use std::time::Duration;
 use metor_fsw_3::Timestamp;
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::run::prepare;
+use metor_fsw_3::cli::ui::Ui;
 use metor_fsw_3::coordinator::CoordinatorConfig;
 use metor_proto::types::ComponentId;
 use metor_proto_stellar::Client;
@@ -26,7 +27,8 @@ fn manifest() -> &'static Path {
 
 /// `sim.py`'s target with its db on `db` and stored under `path`.
 fn config(db: SocketAddr, path: &Path) -> CoordinatorConfig {
-    let deployment = prepare(Some(&manifest().join("sim.py"))).expect("sim.py evaluates");
+    let deployment =
+        prepare(Some(&manifest().join("sim.py")), &Ui::silent()).expect("sim.py evaluates");
     let mut config = deployment
         .targets
         .into_iter()

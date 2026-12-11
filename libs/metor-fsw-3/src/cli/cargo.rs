@@ -380,7 +380,7 @@ mod tests {
             .split(|&b| b == b'\n')
             .filter_map(CargoMessage::parse)
             .filter_map(|m| m.cdylib_file(pick))
-            .last()
+            .next_back()
     }
 
     #[test]

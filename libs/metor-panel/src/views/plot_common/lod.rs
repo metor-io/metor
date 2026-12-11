@@ -68,6 +68,7 @@ impl LodTracking {
     /// nothing about what computing it would pull. Each input sample is
     /// charged as one raw output sample — an unclocked system emits at most
     /// one frame per input sample read.
+    #[allow(clippy::too_many_arguments)]
     pub fn select(
         &mut self,
         db: &DB,

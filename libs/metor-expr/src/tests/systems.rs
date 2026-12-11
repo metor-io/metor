@@ -178,8 +178,10 @@ impl Run {
         let mut bytes = vec![0u8; count * 8];
         memory.read(&self.store, at as usize, &mut bytes).unwrap();
         bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
             .collect()
     }
 

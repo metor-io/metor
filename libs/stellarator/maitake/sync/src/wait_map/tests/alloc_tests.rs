@@ -2,7 +2,7 @@ use super::super::*;
 use crate::loom::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::{FutureExt, future::poll_fn, pin_mut, select_biased};
-use tokio_test::{assert_pending, assert_ready, assert_ready_err, task};
+use tokio_test::{assert_pending, assert_ready, task};
 
 #[test]
 fn enqueue() {
@@ -104,7 +104,7 @@ fn duplicate() {
 
     // Tick once, we can see the second task moved into the enqueued state
     assert_pending!(waiter1.poll());
-    let err = assert_ready_err!(waiter2.poll());
+    let err = assert_ready!(waiter2.poll()).expect_err("the key is already waiting");
     assert!(matches!(err, WaitError::Duplicate));
     assert_eq!(COMPLETED.load(Ordering::Relaxed), 0);
     assert_eq!(ENQUEUED.load(Ordering::Relaxed), 1);

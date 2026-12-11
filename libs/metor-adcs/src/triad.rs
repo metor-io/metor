@@ -19,6 +19,8 @@ pub fn triad(
 
 #[cfg(test)]
 mod tests {
+    use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+
     use nox::tensor;
     use nox::{ArrayRepr, Matrix, Quaternion, Vector};
 
@@ -51,12 +53,12 @@ mod tests {
         }
 
         let q: Quaternion<f64, ArrayRepr> =
-            Quaternion::from_axis_angle(Vector::z_axis(), 3.14 / 4.0);
+            Quaternion::from_axis_angle(Vector::z_axis(), FRAC_PI_4);
         let dcm = test_triad_inner(q);
         approx::assert_relative_eq!(
             tensor![
-                [0.70738827, 0.70682518, 0.],
-                [-0.70682518, 0.70738827, 0.],
+                [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.],
+                [-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.],
                 [0., 0., 1.]
             ],
             dcm,
