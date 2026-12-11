@@ -624,9 +624,16 @@ mod tests {
         };
         let vtable_stream = VTableStream { id: vtable_id };
         tx_client.send(&msg).await.0.unwrap();
-        sleep(Duration::from_millis(50)).await;
+        // The reply means the server has handled the vtable.
+        tx_client
+            .request(&GetSchema { component_id })
+            .await
+            .unwrap();
         let mut sub = rx_client.stream(&vtable_stream).await.unwrap();
 
+        let StreamReply::VTable(_) = sub.next().await.unwrap() else {
+            panic!("unexpected reply type");
+        };
         spawn(async move {
             for i in 0..5 {
                 sleep(Duration::from_millis(50)).await;
@@ -636,9 +643,6 @@ mod tests {
                 tx_client.send(pkt).await.0.unwrap();
             }
         });
-        let StreamReply::VTable(_) = sub.next().await.unwrap() else {
-            panic!("unexpected reply type");
-        };
         for i in 0..5 {
             let StreamReply::Table(table) = sub.next().await.unwrap() else {
                 panic!("unexpected reply type");

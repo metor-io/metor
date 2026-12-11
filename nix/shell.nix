@@ -51,6 +51,8 @@
         # `metor` builds packs and evaluates targets with these.
         python3
         uv
+        # The typing tests run pyright.
+        nodejs
       ];
       buildInputs = with pkgs;
         runtimeLibs
@@ -60,11 +62,11 @@
           udev
           fontconfig
           freetype
-          xorg.libX11
-          xorg.libxcb
-          xorg.libXcursor
-          xorg.libXi
-          xorg.libXrandr
+          libx11
+          libxcb
+          libxcursor
+          libxi
+          libxrandr
           ffmpeg_7
           gst_all_1.gstreamer
           gst_all_1.gst-plugins-base

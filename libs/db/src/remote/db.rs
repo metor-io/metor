@@ -494,6 +494,8 @@ mod tests {
         let a = ComponentId::new("a");
         let series = |db: &DB| db.with_state(|s| s.get_component(a).map(|c| c.time_series.clone()));
         assert!(series(&peer).unwrap().manifest().spans.is_empty());
+        // A listing reads what the peer has persisted.
+        peer.flush().unwrap();
 
         let addr = serve(peer.clone());
         let mirror = Arc::new(crate::DB::create(dir.path().join("mirror")).unwrap());

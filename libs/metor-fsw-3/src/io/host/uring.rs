@@ -57,6 +57,16 @@ pub struct UringOs {
     done: Vec<OsDone>,
 }
 
+impl core::fmt::Debug for UringOs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UringOs")
+            .field("in_flight", &self.in_flight)
+            .field("closing", &self.closing.len())
+            .field("done", &self.done.len())
+            .finish()
+    }
+}
+
 impl UringOs {
     /// A backend for at most `ops` ops in flight.
     pub fn new(ops: usize) -> std::io::Result<Self> {
