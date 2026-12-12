@@ -1,0 +1,16 @@
+# The entry job for CI on this repository, as in metor-io/ci. The metor-ci cluster's `github`
+# webhook creates it from the pushed commit with GITHUB_REPOSITORY, GITHUB_SHA and GITHUB_REF
+# set, and it runs pipeline.py, which creates the jobs that lint and test. To run it by hand:
+#   metor-ci job create -f .ci/main.toml \
+#     --env GITHUB_REPOSITORY=metor-io/metor --env GITHUB_SHA=$(git rev-parse HEAD) --env GITHUB_REF=refs/heads/main
+name = "pipeline"
+runner_selector = { kind = "contains", key = "tags", value = "k8s" }
+
+[[tasks]]
+id = "pipeline"
+cmds = [
+  "git init -q src",
+  "git -C src fetch -q --depth 1 \"https://github.com/$GITHUB_REPOSITORY.git\" \"$GITHUB_SHA\"",
+  "git -C src checkout -q FETCH_HEAD",
+  "cd src && python3 .ci/pipeline.py",
+]
