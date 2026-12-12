@@ -5369,10 +5369,13 @@ dependencies = [
  "metor-gnss-contracts",
  "metor-gps-sim",
  "metor-gps-sim-contracts",
+ "metor-proto-stellar",
+ "metor-proto-wkt",
  "metor-sdr-contracts",
  "schemars",
  "serde",
  "serde_json",
+ "stellarator",
  "zerocopy",
 ]
 

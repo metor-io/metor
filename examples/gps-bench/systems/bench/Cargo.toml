@@ -30,4 +30,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
 metor-fsw-3 = { path = "../../../../libs/metor-fsw-3" }
+metor-proto-stellar = { path = "../../../../libs/metor-proto/stellar" }
+metor-proto-wkt = { path = "../../../../libs/metor-proto/wkt" }
 serde_json = "1"
+stellarator = { path = "../../../../libs/stellarator" }
