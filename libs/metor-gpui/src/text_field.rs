@@ -3,12 +3,12 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, DispatchPhase, FocusHandle, HitboxBehavior, Hsla, InputHandler,
+    App, Bounds, ClipboardItem, DispatchPhase, ParentElement, FocusHandle, HitboxBehavior, Hsla, InputHandler,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas,
     fill, point, px, size,
@@ -145,8 +145,6 @@ pub struct TextField {
     /// paint placed it — the anchor a completion popup hangs from. Packed
     /// f32 bits so the paint closure can write it without a lock.
     caret_px: Arc<AtomicU64>,
-    /// A wrapped multiline field's height at its last paint, as f32 bits.
-    wrapped_height: Arc<AtomicU32>,
     /// Text an input method is composing, as a byte range of `text`. It is replaced when the
     /// composition commits or changes.
     marked: Option<Range<usize>>,
@@ -175,7 +173,6 @@ impl TextField {
             scroll_line: 0,
             rows: Arc::new(AtomicUsize::new(1)),
             caret_px: Arc::new(AtomicU64::new(0)),
-            wrapped_height: Arc::new(AtomicU32::new(0)),
             marked: None,
             platform_input: Cell::new(false),
             drag: None,
@@ -893,8 +890,8 @@ impl TextField {
     /// A multiline field drawn as the input handler: its lines wrap at the field's width, and
     /// the field grows to hold them.
     ///
-    /// The height comes from the last paint, which shapes at the laid-out width; a paint that
-    /// finds a different height stores it and asks for another frame.
+    /// Its height comes from an invisible copy of the text, wrapped by layout at the same width
+    /// and line height, so the field is the right height in its first frame.
     fn wrapped_element(&self, input: Interactive) -> impl IntoElement {
         let text = self.text.clone();
         let placeholder = self.placeholder.clone();
@@ -908,12 +905,14 @@ impl TextField {
         let selection_color = self.style.selection_color;
         let blink = self.blink.clone();
         let caret_seen = self.caret_px.clone();
-        let height_seen = self.wrapped_height.clone();
         let snapshot = (self.text.len(), cursor, mark);
-        let lines = self.text.split('\n').count().max(1) as f32;
-        let height = px(f32::from_bits(height_seen.load(Ordering::Relaxed))).max(line_height * lines);
+        // A trailing newline, or nothing, still takes a line.
+        let sizer = match self.text.is_empty() || self.text.ends_with('\n') {
+            true => format!("{} ", self.text),
+            false => self.text.clone(),
+        };
 
-        canvas(
+        let canvas = canvas(
             move |bounds, window, _cx| {
                 let font = window.text_style().font();
                 let showing_placeholder = text.is_empty();
@@ -948,16 +947,6 @@ impl TextField {
                         shaped.push((at, wrapped));
                     }
                     at += paragraph.len() + 1;
-                }
-                let total = shaped
-                    .iter()
-                    .map(|(_, line)| line.size(line_height).height)
-                    .fold(px(0.0), |a, b| a + b)
-                    .max(line_height);
-                if height_seen.swap(f32::from(total).to_bits(), Ordering::Relaxed)
-                    != f32::from(total).to_bits()
-                {
-                    window.refresh();
                 }
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 (shaped, showing_placeholder, hitbox)
@@ -1061,8 +1050,18 @@ impl TextField {
                 }
             },
         )
-        .w_full()
-        .h(height)
+        .size_full();
+        gpui::div()
+            .relative()
+            .w_full()
+            .child(
+                gpui::div()
+                    .text_size(font_size)
+                    .line_height(line_height)
+                    .text_color(gpui::transparent_black())
+                    .child(sizer),
+            )
+            .child(gpui::div().absolute().top_0().left_0().size_full().child(canvas))
     }
 
     fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
