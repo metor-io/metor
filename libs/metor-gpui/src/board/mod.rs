@@ -25,13 +25,14 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    AnyElement, Axis, ClickEvent, Context, CursorStyle, DragMoveEvent, ElementId, Empty, EntityId,
-    EventEmitter, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, canvas, div, prelude::*, px,
+    AnyElement, Axis, ClickEvent, Context, CursorStyle, Div, DragMoveEvent, ElementId, Empty,
+    EntityId, EventEmitter, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, ScrollHandle, SharedString, Subscription, WeakEntity, Window, canvas, div, prelude::*,
+    px,
 };
 
 use crate::drag::EdgeScroll;
-use crate::{CONTROL_RADIUS, font_family, theme, ui_px, ui_scale};
+use crate::{CONTROL_RADIUS, Theme, font_family, theme, ui_px, ui_scale};
 use geometry::{CAPTION_HEIGHT, Columns, Lanes, Metrics, OVERDRAW};
 
 /// The corner radius of a card, which the drag preview's stack follows.
@@ -40,6 +41,9 @@ const CARD_RADIUS: f32 = 6.0;
 /// How transparent a dragged card's source is, so it holds its place without reading as there.
 /// How long a card takes to slide to a new place, as a drag opens and closes gaps.
 const SLIDE: Duration = Duration::from_millis(150);
+/// How strongly a lane's card shows the elevated surface over the board, so it holds its
+/// cells without competing with the cards in them.
+const LANE_ALPHA: f32 = 0.5;
 /// The group a cell's hover action shows with.
 const CELL_GROUP: &str = "board-cell";
 
@@ -142,7 +146,9 @@ pub trait BoardDelegate: Sized + 'static {
 
     /// Draws `column`'s header, filling a box [`HEADER_HEIGHT`](geometry::HEADER_HEIGHT) tall,
     /// or, when `folded`, its rail: a box [`RAIL_WIDTH`](geometry::RAIL_WIDTH) wide down the
-    /// board's height. Fold and unfold buttons are the delegate's to draw and handle.
+    /// board's height. With lanes the rail sits in the header row, a header tall, and each lane
+    /// shows the folded column as a plain strip, so a rail drawn with lanes should fit that
+    /// box. Fold and unfold buttons are the delegate's to draw and handle.
     fn render_header(
         &mut self,
         column: usize,
@@ -152,7 +158,8 @@ pub trait BoardDelegate: Sized + 'static {
     ) -> AnyElement;
 
     /// Draws `lane`'s band, filling a box [`HEADER_HEIGHT`](geometry::HEADER_HEIGHT) tall and
-    /// as wide as the board's viewport, which stays at the left edge as the board scrolls.
+    /// as wide as the board's viewport, which stays at the left edge as the board scrolls. It
+    /// sits at the top of the lane's card, which the board draws, so it needs no fill of its own.
     fn render_lane(
         &mut self,
         _lane: usize,
@@ -174,7 +181,7 @@ pub trait BoardDelegate: Sized + 'static {
     }
 
     /// Whether `cards` may be dropped into the cell at `lane` and `column`. A refused cell
-    /// opens no gap, draws no tint, shows a not-allowed cursor, and ignores the drop.
+    /// opens no gap, draws no outline, shows a not-allowed cursor, and ignores the drop.
     fn can_drop(&self, _cards: &[Self::Card], _lane: usize, _column: usize) -> bool {
         true
     }
@@ -291,6 +298,9 @@ struct Layout {
     /// The caption row's height, zero when no column has a caption.
     caption: f32,
     captions: Vec<Caption>,
+    /// How far the columns sit in from the board's left edge: a gutter with lanes, so the
+    /// lanes' cards hold their cells with room to spare, and nothing without.
+    inset: f32,
     /// `None` on a board without lanes.
     lanes: Option<Lanes>,
     lane_folded: Vec<bool>,
@@ -339,6 +349,7 @@ impl<D: BoardDelegate> Board<D> {
                 columns: Columns::default(),
                 caption: 0.0,
                 captions: Vec::new(),
+                inset: 0.0,
                 lanes: None,
                 lane_folded: Vec::new(),
                 scale: 1.0,
@@ -397,7 +408,7 @@ impl<D: BoardDelegate> Board<D> {
                     ))
                 })
                 .collect();
-            Lanes::new(heights, metrics.header)
+            Lanes::new(heights, &metrics)
         });
         let space: Vec<f32> = (0..folded.len())
             .map(|c| f32::from(d.column_space(c)) * scale)
@@ -424,6 +435,7 @@ impl<D: BoardDelegate> Board<D> {
         for (caption, end) in captions.iter_mut().zip(ends) {
             caption.width = end - caption.left;
         }
+        let inset = if lanes.is_some() { metrics.gutter } else { 0.0 };
         Layout {
             caption: if captions.is_empty() {
                 0.0
@@ -432,6 +444,7 @@ impl<D: BoardDelegate> Board<D> {
             },
             captions,
             columns,
+            inset,
             metrics,
             lanes,
             lane_folded,
@@ -454,7 +467,7 @@ impl<D: BoardDelegate> Board<D> {
         let layout = &self.layout;
         let column = layout
             .columns
-            .at(f32::from(pointer.x - bounds.origin.x - offset.x))?;
+            .at(f32::from(pointer.x - bounds.origin.x - offset.x) - layout.inset)?;
         let column_folded = layout.columns.folded[column];
         match &layout.lanes {
             None => {
@@ -622,7 +635,7 @@ impl<D: BoardDelegate> Board<D> {
         }
         self.reveal = None;
         let m = layout.metrics;
-        let left = layout.columns.left[column];
+        let left = layout.inset + layout.columns.left[column];
         let right = left + layout.columns.width[column];
         let offset = self.scroll.offset();
         let x = geometry::reveal(
@@ -869,8 +882,8 @@ impl<D: BoardDelegate> Board<D> {
     }
 
     /// Whether the cell at `lane` and `column` is a drop target that takes the drag, and so is
-    /// tinted.
-    fn tinted(&self, lane: usize, column: usize) -> bool {
+    /// outlined.
+    fn outlined(&self, lane: usize, column: usize) -> bool {
         self.target_in(lane, column).is_some_and(|t| t.allowed)
     }
 
@@ -940,7 +953,7 @@ impl<D: BoardDelegate> Board<D> {
         for column in 0..columns.len() {
             let width = px(columns.width[column]);
             let space = px(columns.space_before(column));
-            let tint = self.tinted(0, column).then_some(theme.drop_target);
+            let outline = self.outlined(0, column).then(|| drop_outline(&theme));
             if columns.folded[column] {
                 let rail = self.delegate.render_header(column, true, window, cx);
                 row = row.child(
@@ -949,8 +962,9 @@ impl<D: BoardDelegate> Board<D> {
                         .ml(space)
                         .w(width)
                         .h_full()
-                        .when_some(tint, |d, tint| d.bg(tint))
-                        .child(rail),
+                        .relative()
+                        .child(rail)
+                        .children(outline),
                 );
                 continue;
             }
@@ -983,7 +997,6 @@ impl<D: BoardDelegate> Board<D> {
                 .w_full()
                 .overflow_y_scroll()
                 .track_scroll(&handle)
-                .when_some(tint, |d, tint| d.bg(tint))
                 .child(div().w_full().h(px(m.cell_height(prefix, len))))
                 .children(cell);
             row = row.child(
@@ -992,8 +1005,11 @@ impl<D: BoardDelegate> Board<D> {
                     .ml(space)
                     .flex()
                     .flex_col()
+                    .relative()
                     .w(width)
                     .h_full()
+                    // Behind the body rather than in it, so it stays put as the body scrolls.
+                    .children(outline.map(|o| o.top(px(m.header))))
                     .child(div().flex_none().h(px(m.header)).w_full().child(header))
                     .child(body),
             );
@@ -1018,6 +1034,10 @@ impl<D: BoardDelegate> Board<D> {
 
     /// A board with lanes: one viewport scrolling both ways, the column headers held at its
     /// top and the lanes' bands at its left.
+    ///
+    /// Each lane is a card holding its band and its row of cells, a gap from the next. A folded
+    /// column's rail is drawn once, in the header row, and each lane shows the column as a
+    /// plain strip, so nothing runs across the lanes' cards.
     fn render_lanes(
         &mut self,
         lanes: &Lanes,
@@ -1026,6 +1046,7 @@ impl<D: BoardDelegate> Board<D> {
     ) -> AnyElement {
         let theme = theme(cx);
         let m = self.layout.metrics;
+        let inset = self.layout.inset;
         let columns = self.layout.columns.clone();
         let viewport = self.scroll.bounds();
         let fallback = window.viewport_size();
@@ -1039,65 +1060,75 @@ impl<D: BoardDelegate> Board<D> {
             h if h > 0.0 => h,
             _ => f32::from(fallback.height),
         };
-        let visible_columns = columns.visible(scroll_x - OVERDRAW, scroll_x + view_w + OVERDRAW);
+        let visible_columns = columns.visible(
+            scroll_x - inset - OVERDRAW,
+            scroll_x - inset + view_w + OVERDRAW,
+        );
         let visible_lanes = lanes.visible(scroll_y - OVERDRAW, scroll_y + view_h + OVERDRAW);
+        let width = columns.total() + 2.0 * inset;
 
-        // The headers sit outside the viewport, moved sideways with it.
+        // The headers sit outside the viewport, moved sideways with it. Folded columns' rails
+        // are here too, a header tall.
         let mut headers = div()
             .absolute()
             .top_0()
-            .left(px(-scroll_x))
+            .left(px(inset - scroll_x))
             .h_full()
             .w(px(columns.total()))
             .flex()
             .flex_row();
         for column in 0..columns.len() {
-            let width = px(columns.width[column]);
-            let header = (!columns.folded[column])
-                .then(|| self.delegate.render_header(column, false, window, cx));
+            let header = self
+                .delegate
+                .render_header(column, columns.folded[column], window, cx);
             headers = headers.child(
                 div()
                     .flex_none()
                     .ml(px(columns.space_before(column)))
-                    .w(width)
+                    .w(px(columns.width[column]))
                     .h_full()
-                    .children(header),
+                    .child(header),
             );
         }
 
-        let mut body = div().relative().w(px(columns.total())).h(px(lanes.total()));
-        // Rails run down the viewport, under the bands.
-        for column in 0..columns.len() {
-            if !columns.folded[column] {
-                continue;
-            }
-            let rail = self.delegate.render_header(column, true, window, cx);
+        let mut body = div().relative().w(px(width)).h(px(lanes.total()));
+        for lane in visible_lanes {
+            let cells_top = lanes.cells_top(lane);
+            let folded = self.layout.lane_folded[lane];
+            let card_outline = folded
+                && self
+                    .drop_target()
+                    .is_some_and(|t| t.lane == lane && t.allowed);
             body = body.child(
                 div()
                     .absolute()
-                    .left(px(columns.left[column]))
-                    .top(px(scroll_y))
-                    .w(px(columns.width[column]))
-                    .h(px(view_h))
-                    .child(rail),
+                    .left_0()
+                    .top(px(lanes.top[lane]))
+                    .w(px(width))
+                    .h(px(lanes.height(lane)))
+                    .rounded(ui_px(CARD_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .bg(Theme::dim(theme.bg_elevated, LANE_ALPHA))
+                    .children(card_outline.then(|| drop_outline(&theme))),
             );
-        }
-        for lane in visible_lanes {
-            let cells_top = lanes.cells_top(lane);
-            if !self.layout.lane_folded[lane] {
+            if !folded {
                 for column in visible_columns.clone() {
+                    let left = inset + columns.left[column];
+                    let outline = self.outlined(lane, column).then(|| drop_outline(&theme));
                     if columns.folded[column] {
-                        if self.tinted(lane, column) {
-                            body = body.child(
-                                div()
-                                    .absolute()
-                                    .left(px(columns.left[column]))
-                                    .top(px(cells_top))
-                                    .w(px(columns.width[column]))
-                                    .h(px(lanes.cells[lane]))
-                                    .bg(theme.drop_target),
-                            );
-                        }
+                        // A plain strip under the rail: the column's name is in the header row.
+                        body = body.child(
+                            div()
+                                .absolute()
+                                .left(px(left))
+                                .top(px(cells_top + m.gutter))
+                                .w(px(columns.width[column]))
+                                .h(px((lanes.cells[lane] - 2.0 * m.gutter).max(0.0)))
+                                .rounded(ui_px(CARD_RADIUS))
+                                .bg(theme.bg_secondary)
+                                .children(outline),
+                        );
                         continue;
                     }
                     let len = self.shown_len(lane, column);
@@ -1109,7 +1140,6 @@ impl<D: BoardDelegate> Board<D> {
                         m.pitch(),
                         scroll_y - OVERDRAW..scroll_y + view_h + OVERDRAW,
                     );
-                    let tint = self.tinted(lane, column).then_some(theme.drop_target);
                     let cell = self.render_cell(lane, column, rows, window, cx);
                     body = body.child(
                         div()
@@ -1119,26 +1149,24 @@ impl<D: BoardDelegate> Board<D> {
                             ))
                             .group(CELL_GROUP)
                             .absolute()
-                            .left(px(columns.left[column]))
+                            .left(px(left))
                             .top(px(cells_top))
                             .w(px(columns.width[column]))
                             .h(px(lanes.cells[lane]))
-                            .when_some(tint, |d, tint| d.bg(tint))
+                            .children(outline)
                             .children(cell),
                     );
                 }
             }
+            // The band's content holds to the viewport's left edge, within the lane's card.
             let band = self.delegate.render_lane(lane, window, cx);
             body = body.child(
                 div()
                     .absolute()
                     .left(px(scroll_x))
                     .top(px(lanes.top[lane]))
-                    .w(px(view_w))
+                    .w(px(view_w.min(width - scroll_x).max(0.0)))
                     .h(px(lanes.band))
-                    .bg(theme.bg_secondary)
-                    .border_b_1()
-                    .border_color(theme.border_primary)
                     .child(band),
             );
         }
@@ -1147,7 +1175,7 @@ impl<D: BoardDelegate> Board<D> {
             .flex()
             .flex_col()
             .size_full()
-            .children(self.render_captions(-scroll_x, cx))
+            .children(self.render_captions(inset - scroll_x, cx))
             .child(
                 div()
                     .relative()
@@ -1155,8 +1183,6 @@ impl<D: BoardDelegate> Board<D> {
                     .w_full()
                     .h(px(m.header))
                     .overflow_hidden()
-                    .border_b_1()
-                    .border_color(theme.border_primary)
                     .child(headers),
             )
             .child(
@@ -1289,4 +1315,16 @@ impl<D: BoardDelegate> Render for CardPreview<D> {
                 )
             })
     }
+}
+
+/// The outline over a cell that would take the drag, filling its parent: a hairline in the
+/// theme's [`drop_outline`](Theme::drop_outline) round a faint fill, at a card's radius.
+fn drop_outline(theme: &Theme) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(ui_px(CARD_RADIUS))
+        .border_1()
+        .border_color(theme.drop_outline())
+        .bg(theme.drop_fill())
 }

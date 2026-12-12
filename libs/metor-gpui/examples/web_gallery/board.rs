@@ -350,6 +350,34 @@ impl BoardDelegate for Issues {
     ) -> AnyElement {
         let theme = theme(cx);
         let count = self.count(column);
+        if folded && self.lanes {
+            // With lanes the rail is a header tall: the swatch and the count, the name on hover.
+            let name = STATUSES[column];
+            return div()
+                .id(("rail", column))
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(ui_px(2.0))
+                .rounded(ui_px(6.0))
+                .bg(theme.bg_secondary)
+                .cursor_pointer()
+                .tooltip(move |_, cx| metor_gpui::TooltipText::build(name.into(), cx))
+                .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
+                    board.delegate_mut().folded[column] = false;
+                    cx.notify();
+                }))
+                .child(swatch(column, cx))
+                .child(
+                    div()
+                        .text_size(ui_px(SMALL))
+                        .text_color(theme.text_tertiary)
+                        .child(count.to_string()),
+                )
+                .into_any_element();
+        }
         if folded {
             // The rail: the swatch, the count, then the name a letter a line.
             return div()
@@ -456,18 +484,19 @@ impl BoardDelegate for Issues {
             .flex_row()
             .items_center()
             .gap(ui_px(6.0))
-            .px(ui_px(8.0))
+            .px(ui_px(12.0))
+            .text_color(theme.text_secondary)
             .cursor_pointer()
             .on_click(cx.listener(move |board, _: &ClickEvent, _, cx| {
                 let folded = &mut board.delegate_mut().lane_folded[lane];
                 *folded = !*folded;
                 cx.notify();
             }))
-            .child(icon.svg(12.0, theme.text_secondary))
-            .child(div().text_color(theme.text_primary).child(PRIORITIES[lane]))
+            // Muted, as a list heads its groups: the lane's card sets it apart.
+            .child(icon.svg(10.0, theme.text_tertiary))
+            .child(PRIORITIES[lane])
             .child(
                 div()
-                    .text_size(ui_px(SMALL))
                     .text_color(theme.text_tertiary)
                     .child(count.to_string()),
             )

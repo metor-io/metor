@@ -247,6 +247,18 @@ impl Theme {
         }
     }
 
+    /// The outline of a place that would take what is being dragged, such as a board's cell:
+    /// the text selection's hue at full strength, so it reads as "here" without borrowing the
+    /// accent that marks running work. [`drop_target`](Self::drop_target) fills instead.
+    pub fn drop_outline(&self) -> Hsla {
+        Self::dim(self.text_selection, 1.0)
+    }
+
+    /// The faint fill inside a [`drop_outline`](Self::drop_outline).
+    pub fn drop_fill(&self) -> Hsla {
+        Self::dim(self.text_selection, 0.12)
+    }
+
     /// The dimming laid over a page behind a modal dialog.
     pub fn scrim(&self) -> Hsla {
         Self::dim(self.bg_primary, 0.6)

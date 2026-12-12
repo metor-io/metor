@@ -19,6 +19,8 @@ pub const CAPTION_HEIGHT: f32 = 24.0;
 pub const GUTTER: f32 = 4.0;
 /// The space between two cards in a cell.
 pub const CARD_GAP: f32 = 8.0;
+/// The space between two lanes.
+pub const LANE_GAP: f32 = 8.0;
 /// How far past the viewport cards are built, so they don't pop in while scrolling.
 pub const OVERDRAW: f32 = 200.0;
 
@@ -31,6 +33,8 @@ pub struct Metrics {
     pub gutter: f32,
     pub gap: f32,
     pub card: f32,
+    /// The space between two lanes.
+    pub lane_gap: f32,
 }
 
 impl Metrics {
@@ -43,6 +47,7 @@ impl Metrics {
             gutter: GUTTER * scale,
             gap: CARD_GAP * scale,
             card: card * scale,
+            lane_gap: LANE_GAP * scale,
         }
     }
 
@@ -158,27 +163,46 @@ impl Columns {
     }
 }
 
-/// The lanes' vertical extents, top to bottom: each a band over its cells.
+/// The lanes' vertical extents, top to bottom. Each lane is drawn as a card: a band over its
+/// cells and, unless the lane is folded, a foot below them. Lanes sit a gap apart.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lanes {
-    /// Each lane's band's top.
+    /// Each lane's band's top, which is its card's top.
     pub top: Vec<f32>,
     /// Each lane's cells' height under its band; 0 when the lane is folded.
     pub cells: Vec<f32>,
     /// The band's height.
     pub band: f32,
+    /// The space under an unfolded lane's cells, inside its card, so a drop target's outline
+    /// clears the card's edge.
+    pub foot: f32,
+    /// The space between two lanes' cards.
+    pub gap: f32,
 }
 
 impl Lanes {
-    /// Lays out lanes whose cells are `cells` tall, under bands `band` tall.
-    pub fn new(cells: Vec<f32>, band: f32) -> Self {
-        let mut top = Vec::with_capacity(cells.len());
+    /// Lays out lanes whose cells are `cells` tall, with `m`'s bands, feet and gaps.
+    pub fn new(cells: Vec<f32>, m: &Metrics) -> Self {
+        let mut lanes = Self {
+            top: Vec::with_capacity(cells.len()),
+            cells: Vec::new(),
+            band: m.header,
+            foot: m.gutter,
+            gap: m.lane_gap,
+        };
         let mut y = 0.0;
         for &h in &cells {
-            top.push(y);
-            y += band + h;
+            lanes.top.push(y);
+            y += lanes.height_over(h) + lanes.gap;
         }
-        Self { top, cells, band }
+        lanes.cells = cells;
+        lanes
+    }
+
+    /// The height of a lane's card over cells `cells` tall.
+    fn height_over(&self, cells: f32) -> f32 {
+        let foot = if cells > 0.0 { self.foot } else { 0.0 };
+        self.band + cells + foot
     }
 
     pub fn len(&self) -> usize {
@@ -189,12 +213,16 @@ impl Lanes {
         self.top.is_empty()
     }
 
-    /// The height of every lane together.
+    /// The height of lane `lane`'s card: its band, its cells and, unless folded, its foot.
+    pub fn height(&self, lane: usize) -> f32 {
+        self.height_over(self.cells[lane])
+    }
+
+    /// The height of every lane together, from the first card's top to the last one's bottom.
     pub fn total(&self) -> f32 {
         self.top
             .last()
-            .zip(self.cells.last())
-            .map_or(0.0, |(t, h)| t + self.band + h)
+            .map_or(0.0, |t| t + self.height(self.len() - 1))
     }
 
     /// The top of lane `lane`'s cells.
@@ -202,7 +230,8 @@ impl Lanes {
         self.top[lane] + self.band
     }
 
-    /// The lane under `y`, band or cells, measured from the first lane's top.
+    /// The lane under `y`, measured from the first lane's top. The foot and the gap below a
+    /// lane belong to it, so a drag never falls between lanes.
     pub fn at(&self, y: f32) -> Option<usize> {
         if y < 0.0 || y >= self.total() {
             return None;
@@ -210,10 +239,10 @@ impl Lanes {
         Some(self.top.partition_point(|&t| t <= y) - 1)
     }
 
-    /// The lanes that reach into `top..bottom`.
+    /// The lanes whose cards reach into `top..bottom`.
     pub fn visible(&self, top: f32, bottom: f32) -> Range<usize> {
         let start = (0..self.len())
-            .find(|&l| self.cells_top(l) + self.cells[l] > top)
+            .find(|&l| self.top[l] + self.height(l) > top)
             .unwrap_or(self.len());
         let end = self.top.partition_point(|&t| t < bottom).max(start);
         start..end
@@ -345,19 +374,25 @@ mod tests {
 
     #[test]
     fn lanes_are_found_by_y_band_or_cells() {
-        // Three lanes, the second folded, under bands 36 tall.
-        let lanes = Lanes::new(vec![200.0, 0.0, 100.0], 36.0);
-        assert_eq!(lanes.top, vec![0.0, 236.0, 272.0]);
-        assert_eq!(lanes.total(), 408.0);
-        assert_eq!(lanes.cells_top(2), 308.0);
+        // Three lanes, the second folded, under bands 36 tall, with a 4px foot under an open
+        // lane's cells and 8px between lanes.
+        let m = Metrics::new(300.0, 80.0, 1.0);
+        let lanes = Lanes::new(vec![200.0, 0.0, 100.0], &m);
+        assert_eq!(lanes.top, vec![0.0, 248.0, 292.0]);
+        assert_eq!(lanes.height(0), 240.0);
+        assert_eq!(lanes.height(1), 36.0);
+        assert_eq!(lanes.total(), 432.0);
+        assert_eq!(lanes.cells_top(2), 328.0);
         assert_eq!(lanes.at(10.0), Some(0));
-        assert_eq!(lanes.at(235.0), Some(0));
+        // Lane 0's foot and the gap below it are still lane 0's.
+        assert_eq!(lanes.at(238.0), Some(0));
+        assert_eq!(lanes.at(245.0), Some(0));
         assert_eq!(lanes.at(250.0), Some(1));
         assert_eq!(lanes.at(300.0), Some(2));
-        assert_eq!(lanes.at(408.0), None);
+        assert_eq!(lanes.at(432.0), None);
         assert_eq!(lanes.visible(0.0, 100.0), 0..1);
-        assert_eq!(lanes.visible(240.0, 280.0), 1..3);
-        assert_eq!(lanes.visible(400.0, 900.0), 2..3);
+        assert_eq!(lanes.visible(250.0, 300.0), 1..3);
+        assert_eq!(lanes.visible(420.0, 900.0), 2..3);
     }
 
     #[test]

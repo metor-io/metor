@@ -331,9 +331,10 @@ fn escape_cancels_the_drag(cx: &mut gpui::TestAppContext) {
 fn lanes_drop_into_the_lane_under_the_pointer(cx: &mut gpui::TestAppContext) {
     let mut h = harness(cx, |r| Cards::new(3, 3, 2, r));
     let m = Metrics::new(geometry::COLUMN_WIDTH, CARD_HEIGHT, 1.0);
-    // Each lane's cells hold two cards; lane 1's band starts below lane 0's.
+    // Each lane's cells hold two cards; lane 1's band starts a foot and a gap below lane 0's
+    // cells.
     let lane_cells = m.cell_height(0.0, 2);
-    let lane1_cells_top = m.header + lane_cells + m.header;
+    let lane1_cells_top = m.header + lane_cells + m.gutter + m.lane_gap + m.header;
     // The header strip sits above the viewport.
     let to = point(
         px(2.5 * m.column),
