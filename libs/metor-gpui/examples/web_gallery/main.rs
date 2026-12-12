@@ -1,6 +1,6 @@
 //! A gallery of metor-gpui elements that runs in the browser: a sidebar of side tabs, a table,
 //! a kanban board with clamped titles and edge scrolling,
-//! a graph, a Gantt chart, pickers, a
+//! a graph, a Gantt chart, a planning Gantt, pickers, a
 //! command palette, a banner and a modal.
 //!
 //! Build it for the web with `just gpui-gallery` and serve `target/web_gallery`, or run it
@@ -9,6 +9,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod board;
+mod plan;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Focusable, SharedString, Window, WindowBounds,
@@ -34,6 +35,7 @@ enum Page {
     EdgeScroll,
     Graph,
     Timeline,
+    Planning,
     Pickers,
 }
 
@@ -283,6 +285,7 @@ struct Gallery {
     edge: Entity<board::EdgePage>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
+    plan: Entity<plan::PlanPage>,
     labels: Entity<Inspector>,
     due: Entity<DatePicker>,
     palette: Option<Entity<Inspector>>,
@@ -305,6 +308,7 @@ impl Gallery {
             edge: cx.new(|_| board::EdgePage::new()),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
+            plan: cx.new(plan::PlanPage::new),
             labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
             due: cx.new(|cx| DatePicker::new(None, cx)),
             palette: None,
@@ -392,6 +396,7 @@ impl Render for Gallery {
             Page::EdgeScroll => self.edge.clone().into_any_element(),
             Page::Graph => self.graph.clone().into_any_element(),
             Page::Timeline => self.gantt.clone().into_any_element(),
+            Page::Planning => self.plan.clone().into_any_element(),
             Page::Pickers => self.pickers(cx),
         };
         let sidebar = side_tabs(cx)
@@ -404,6 +409,7 @@ impl Render for Gallery {
             .child(self.tab(Page::EdgeScroll, "Edge scroll", Icon::VerticalChevrons, cx))
             .child(self.tab(Page::Graph, "Graph", Icon::Dag, cx))
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
+            .child(self.tab(Page::Planning, "Planning", Icon::Gantt, cx))
             .child(self.tab(Page::Pickers, "Pickers", Icon::Search, cx))
             .child(
                 side_tab("Palette", "Command palette…")
