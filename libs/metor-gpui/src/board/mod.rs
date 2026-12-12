@@ -15,7 +15,14 @@ pub mod geometry;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashSet, hash::Hash, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    ops::Range,
+    time::Duration,
+};
+
+use web_time::Instant;
 
 use gpui::{
     AnyElement, Axis, ClickEvent, Context, CursorStyle, DragMoveEvent, ElementId, Empty, EntityId,
@@ -25,13 +32,14 @@ use gpui::{
 
 use crate::drag::EdgeScroll;
 use crate::{CONTROL_RADIUS, font_family, theme, ui_px, ui_scale};
-use geometry::{Columns, LINE_WIDTH, Lanes, Metrics, OVERDRAW};
+use geometry::{Columns, Lanes, Metrics, OVERDRAW};
 
 /// The corner radius of a card, which the drag preview's stack follows.
 const CARD_RADIUS: f32 = 6.0;
 
 /// How transparent a dragged card's source is, so it holds its place without reading as there.
-const DRAGGED_OPACITY: f32 = 0.4;
+/// How long a card takes to slide to a new place, as a drag opens and closes gaps.
+const SLIDE: Duration = Duration::from_millis(150);
 
 /// The data behind a [`Board`].
 ///
@@ -139,7 +147,7 @@ pub trait BoardDelegate: Sized + 'static {
     }
 
     /// Whether `cards` may be dropped into the cell at `lane` and `column`. A refused cell
-    /// draws no insertion line or tint, shows a not-allowed cursor, and ignores the drop.
+    /// opens no gap, draws no tint, shows a not-allowed cursor, and ignores the drop.
     fn can_drop(&self, _cards: &[Self::Card], _lane: usize, _column: usize) -> bool {
         true
     }
@@ -191,9 +199,8 @@ pub struct DropTarget {
     pub column: usize,
     /// The slot, counted without the dragged cards, as [`BoardEvent::Drop`] reports it.
     pub slot: usize,
-    /// The slot counted with the dragged cards, where the insertion line is drawn, or `None`
-    /// over a folded column or lane, which draws none.
-    pub line: Option<usize>,
+    /// Whether the cell opens a gap at the slot: `false` over a folded column or lane.
+    pub gap: bool,
     /// The delegate's [`can_drop`](BoardDelegate::can_drop) for the cell.
     pub allowed: bool,
 }
@@ -223,6 +230,24 @@ struct Drag<C> {
     asked: Option<((usize, usize), bool)>,
 }
 
+/// A card sliding to its place in a cell, eased out over [`SLIDE`].
+#[derive(Clone, Copy, Debug)]
+struct Slide {
+    cell: (usize, usize),
+    from: f32,
+    to: f32,
+    started: Instant,
+}
+
+impl Slide {
+    fn at(&self, now: Instant) -> f32 {
+        let t = (now.saturating_duration_since(self.started).as_secs_f32() / SLIDE.as_secs_f32())
+            .min(1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.from + (self.to - self.from) * eased
+    }
+}
+
 /// The layout of the last render, which pointer arithmetic between renders reads.
 #[derive(Clone, Debug)]
 struct Layout {
@@ -250,6 +275,10 @@ pub struct Board<D: BoardDelegate> {
     /// A card to scroll into view at the next render, once the layout is known.
     reveal: Option<(usize, usize, usize)>,
     layout: Layout,
+    /// Each card's slide to its place, as drawn this render.
+    slides: HashMap<D::Card, Slide>,
+    /// The slides of the last render, which this one continues. Only drawn cards are kept.
+    drawn: HashMap<D::Card, Slide>,
 }
 
 impl<D: BoardDelegate> EventEmitter<BoardEvent<D::Card>> for Board<D> {}
@@ -265,6 +294,8 @@ impl<D: BoardDelegate> Board<D> {
             edge_x: EdgeScroll::new(Axis::Horizontal),
             edge_y: EdgeScroll::new(Axis::Vertical),
             reveal: None,
+            slides: HashMap::new(),
+            drawn: HashMap::new(),
             layout: Layout {
                 metrics: Metrics::new(geometry::COLUMN_WIDTH, 0.0, 1.0),
                 columns: Columns::default(),
@@ -321,7 +352,7 @@ impl<D: BoardDelegate> Board<D> {
                     metrics.lane_height(folded.iter().enumerate().filter(|(_, f)| !**f).map(
                         |(column, _)| {
                             let prefix = f32::from(d.prefix_height(lane, column)) * scale;
-                            (prefix, d.cell(lane, column).len())
+                            (prefix, self.shown_len(lane, column))
                         },
                     ))
                 })
@@ -381,13 +412,18 @@ impl<D: BoardDelegate> Board<D> {
         let prefix = self.prefix(hit.lane, hit.column);
         let metrics = self.layout.metrics;
         let drag = self.drag.as_mut()?;
-        let (line, slot) = match hit.y {
-            None => (None, 0),
+        // The dragged cards are lifted out of their cells, so the slot is read against the
+        // others where they sit closed up. The gap a slot opens doesn't move the slots, so the
+        // gap stays put under a still pointer.
+        let (gap, slot) = match hit.y {
+            None => (false, 0),
             Some(y) => {
                 let cell = self.delegate.cell(hit.lane, hit.column);
-                let full = geometry::slot_at(y - metrics.card_top(prefix, 0), cell.len(), &metrics);
-                let slot = geometry::slot_without(full, cell.iter().map(|c| drag.set.contains(c)));
-                (Some(full), slot)
+                let rest = cell.iter().filter(|c| !drag.set.contains(c)).count();
+                (
+                    true,
+                    geometry::slot_at(y - metrics.card_top(prefix, 0), rest, &metrics),
+                )
             }
         };
         let key = (hit.lane, hit.column);
@@ -403,7 +439,7 @@ impl<D: BoardDelegate> Board<D> {
             lane: hit.lane,
             column: hit.column,
             slot,
-            line,
+            gap,
             allowed,
         })
     }
@@ -552,19 +588,19 @@ impl<D: BoardDelegate> Board<D> {
         }
     }
 
-    /// Card `ix` of the cell at `lane` and `column`, placed in the cell.
+    /// Card `ix` of the cell at `lane` and `column`, drawn at `place` in its stack.
     fn render_card_at(
         &mut self,
         lane: usize,
         column: usize,
-        ix: usize,
+        (ix, place): (usize, usize),
         card: D::Card,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let m = self.layout.metrics;
-        let top = m.card_top(self.prefix(lane, column), ix);
-        let dragged = self.drag.as_ref().is_some_and(|d| d.set.contains(&card));
+        let to = m.card_top(self.prefix(lane, column), place);
+        let top = self.slide(&card, (lane, column), to, window, cx);
         let draggable = self.delegate.can_drag(&card);
         let content = self.delegate.render_card(&card, window, cx);
         let (width, height) = (px(m.card_width()), px(m.card));
@@ -601,9 +637,6 @@ impl<D: BoardDelegate> Board<D> {
                     });
                 })
             });
-        if dragged {
-            el = el.opacity(DRAGGED_OPACITY);
-        }
         if draggable {
             let board = cx.weak_entity();
             el = el.on_drag(
@@ -628,8 +661,8 @@ impl<D: BoardDelegate> Board<D> {
         el.into_any_element()
     }
 
-    /// The contents of the cell at `lane` and `column` whose cards in `rows` are in view: its
-    /// tint when it is the drop target, its prefix, those cards and the insertion line.
+    /// The contents of the cell at `lane` and `column` whose places in `rows` are in view: its
+    /// prefix and those cards, closed up around the dragged ones and opened at the drop slot.
     fn render_cell(
         &mut self,
         lane: usize,
@@ -638,7 +671,6 @@ impl<D: BoardDelegate> Board<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme = theme(cx);
         let m = self.layout.metrics;
         let prefix = self.prefix(lane, column);
         let mut out = Vec::with_capacity(rows.len() + 2);
@@ -656,29 +688,93 @@ impl<D: BoardDelegate> Board<D> {
                     .into_any_element(),
             );
         }
-        let cards: Vec<D::Card> = self.delegate.cell(lane, column)[rows.clone()].to_vec();
-        for (ix, card) in rows.zip(cards) {
-            out.push(self.render_card_at(lane, column, ix, card, window, cx));
-        }
-        if let Some(DropTarget {
-            line: Some(full),
-            allowed: true,
-            ..
-        }) = self.target_in(lane, column)
-        {
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(m.gutter))
-                    .w(px(m.card_width()))
-                    .top(px(m.line_top(prefix, full)))
-                    .h(px(LINE_WIDTH))
-                    .rounded(px(1.0))
-                    .bg(theme.control_active)
-                    .into_any_element(),
-            );
+        let cards: Vec<(usize, usize, D::Card)> = self
+            .arranged(lane, column)
+            .into_iter()
+            .filter(|(_, place)| rows.contains(place))
+            .map(|(ix, place)| (ix, place, self.delegate.cell(lane, column)[ix].clone()))
+            .collect();
+        for (ix, place, card) in cards {
+            out.push(self.render_card_at(lane, column, (ix, place), card, window, cx));
         }
         out
+    }
+
+    /// Where each card of the cell at `lane` and `column` is drawn: its index in the cell and
+    /// its place in the stack. During a drag the dragged cards are lifted out, so the rest
+    /// close up, and the cell under the pointer opens a gap at the drop slot.
+    fn arranged(&self, lane: usize, column: usize) -> Vec<(usize, usize)> {
+        let cell = self.delegate.cell(lane, column);
+        let Some(drag) = &self.drag else {
+            return (0..cell.len()).map(|ix| (ix, ix)).collect();
+        };
+        let gap = self
+            .target_in(lane, column)
+            .filter(|t| t.allowed && t.gap)
+            .map(|t| t.slot);
+        cell.iter()
+            .enumerate()
+            .filter(|(_, c)| !drag.set.contains(c))
+            .enumerate()
+            .map(|(place, (ix, _))| {
+                (
+                    ix,
+                    if gap.is_some_and(|g| place >= g) {
+                        place + 1
+                    } else {
+                        place
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// How many card places the cell at `lane` and `column` takes as drawn: its cards less the
+    /// lifted ones, plus the gap.
+    fn shown_len(&self, lane: usize, column: usize) -> usize {
+        let cell = self.delegate.cell(lane, column);
+        let Some(drag) = &self.drag else {
+            return cell.len();
+        };
+        let rest = cell.iter().filter(|c| !drag.set.contains(c)).count();
+        let gap = self
+            .target_in(lane, column)
+            .is_some_and(|t| t.allowed && t.gap);
+        rest + usize::from(gap)
+    }
+
+    /// The top `card` is drawn at this frame, sliding to `to` from where it was drawn last.
+    /// A card new to its cell, or under reduced motion, is drawn at `to` at once.
+    fn slide(
+        &mut self,
+        card: &D::Card,
+        cell: (usize, usize),
+        to: f32,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> f32 {
+        let now = Instant::now();
+        let slide = match self.drawn.get(card) {
+            Some(s) if s.cell == cell && s.to != to && crate::motion::enabled(cx) => Slide {
+                cell,
+                from: s.at(now),
+                to,
+                started: now,
+            },
+            Some(s) if s.cell == cell && s.to == to => *s,
+            _ => Slide {
+                cell,
+                from: to,
+                to,
+                started: now,
+            },
+        };
+        let top = slide.at(now);
+        if top != to {
+            window.request_animation_frame();
+        }
+        self.slides.insert(card.clone(), slide);
+        top
     }
 
     /// The drop target, if it is in the cell at `lane` and `column`.
@@ -724,7 +820,7 @@ impl<D: BoardDelegate> Board<D> {
             }
             let header = self.delegate.render_header(column, false, window, cx);
             let handle = self.column_scroll[column].clone();
-            let len = self.delegate.cell(0, column).len();
+            let len = self.shown_len(0, column);
             let prefix = self.prefix(0, column);
             let view_h = match f32::from(handle.bounds().size.height) {
                 h if h > 0.0 => h,
@@ -851,7 +947,7 @@ impl<D: BoardDelegate> Board<D> {
                         }
                         continue;
                     }
-                    let len = self.delegate.cell(lane, column).len();
+                    let len = self.shown_len(lane, column);
                     let prefix = self.prefix(lane, column);
                     let first = cells_top + m.card_top(prefix, 0);
                     let rows = geometry::visible_cards(
@@ -926,6 +1022,7 @@ impl<D: BoardDelegate> Render for Board<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.before_render(cx);
         self.layout = self.layout(ui_scale(window));
+        self.drawn = std::mem::take(&mut self.slides);
         let columns = self.layout.columns.len();
         self.column_scroll.resize_with(columns, ScrollHandle::new);
         self.apply_reveal(window, cx);

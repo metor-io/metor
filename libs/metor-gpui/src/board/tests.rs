@@ -232,10 +232,15 @@ fn a_drop_lands_at_the_slot_under_the_pointer(cx: &mut gpui::TestAppContext) {
             lane: 0,
             column: 1,
             slot: 2,
-            line: Some(2),
+            gap: true,
             allowed: true,
         })
     );
+    // The dragged card is lifted out of its column, which closes up, and the target opens a
+    // gap at the slot: card 2 moves down a place.
+    assert_eq!(h.read(|b| (b.shown_len(0, 0), b.shown_len(0, 1))), (19, 21));
+    assert!(h.read(|b| b.arranged(0, 1).contains(&(2, 3))));
+    assert!(h.read(|b| b.arranged(0, 0).iter().all(|(ix, _)| *ix != 0)));
     assert_eq!(h.read(|b| b.dragging().map(<[u32]>::to_vec)), Some(vec![0]));
     h.release(to);
     assert_eq!(
@@ -257,8 +262,9 @@ fn a_marked_drag_carries_the_set_and_counts_slots_without_it(cx: &mut gpui::Test
         cards.marked = vec![1, 3];
         cards
     });
-    // Within column 0, between cards 4 and 5: full slot 5, but 1 and 3 come out, so slot 3.
-    let to = h.card_center(0, 5) - point(px(0.0), px(CARD_HEIGHT / 2.0 + 2.0));
+    // Within column 0: 1 and 3 lift out and the rest close up, so the boundary above the
+    // fourth place is slot 3.
+    let to = h.card_center(0, 3) - point(px(0.0), px(CARD_HEIGHT / 2.0 + 2.0));
     h.drag(h.card_center(0, 3), to);
     h.release(to);
     assert_eq!(

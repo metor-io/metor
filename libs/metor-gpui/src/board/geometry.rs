@@ -19,8 +19,6 @@ pub const GUTTER: f32 = 4.0;
 pub const CARD_GAP: f32 = 8.0;
 /// How far past the viewport cards are built, so they don't pop in while scrolling.
 pub const OVERDRAW: f32 = 200.0;
-/// The thickness of the insertion line a drag draws.
-pub const LINE_WIDTH: f32 = 2.0;
 
 /// The sizes a board lays out with, scaled.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,13 +75,6 @@ impl Metrics {
             .into_iter()
             .map(|(prefix, len)| self.cell_height(prefix, len))
             .fold(self.cell_height(0.0, 1), f32::max)
-    }
-
-    /// Where the insertion line for full slot `slot` is drawn, from the cell's top: centred in
-    /// the gap above card `slot`, or under the last card when `slot` is the end.
-    pub fn line_top(&self, prefix: f32, slot: usize) -> f32 {
-        let gap = if slot == 0 { self.gutter } else { self.gap };
-        (self.card_top(prefix, slot) - (gap + LINE_WIDTH) / 2.0).max(0.0)
     }
 }
 
@@ -236,12 +227,6 @@ pub fn slot_at(y: f32, len: usize, m: &Metrics) -> usize {
     ((past / m.pitch()).ceil() as usize).min(len)
 }
 
-/// Full slot `full` counted without the dragged cards: how many of the cards before it are not
-/// being dragged. `dragged` says, for each card in order, whether it is.
-pub fn slot_without(full: usize, dragged: impl IntoIterator<Item = bool>) -> usize {
-    dragged.into_iter().take(full).filter(|d| !d).count()
-}
-
 /// The scroll position, from the top, that shows `item` within a viewport `view` tall now
 /// scrolled to `scroll`: unchanged when it is already in full view, else the least movement
 /// that brings it in, its top first when it is taller than the viewport.
@@ -300,30 +285,6 @@ mod tests {
         assert_eq!(slot_at(4.0 * 108.0 + 51.0, 5, &m), 5);
         assert_eq!(slot_at(10_000.0, 5, &m), 5);
         assert_eq!(slot_at(500.0, 0, &m), 0);
-    }
-
-    #[test]
-    fn slots_are_counted_without_the_dragged_cards() {
-        // Cards a, B, c, D, e with B and D dragged.
-        let dragged = [false, true, false, true, false];
-        assert_eq!(slot_without(0, dragged), 0);
-        // Either side of B is the same slot: after a.
-        assert_eq!(slot_without(1, dragged), 1);
-        assert_eq!(slot_without(2, dragged), 1);
-        assert_eq!(slot_without(3, dragged), 2);
-        assert_eq!(slot_without(4, dragged), 2);
-        assert_eq!(slot_without(5, dragged), 3);
-    }
-
-    #[test]
-    fn the_insertion_line_sits_in_the_gap_above_its_card() {
-        let m = metrics();
-        // Centred in the 4px gutter above the first card: 4 - 3 = 1.
-        assert_eq!(m.line_top(0.0, 0), 1.0);
-        // Centred in the 8px gap above card 2: 4 + 216 - 5.
-        assert_eq!(m.line_top(0.0, 2), 215.0);
-        // The end slot of three cards sits in the gap a fourth card would have above it.
-        assert_eq!(m.line_top(0.0, 3), 4.0 + 324.0 - 5.0);
     }
 
     #[test]
