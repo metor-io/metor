@@ -14,11 +14,13 @@ use gpui::{
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
 use metor_gpui::{
-    Avatar, Banner, Column, ColumnSort, DatePicker, Icon, IconAssets, Leading, List, ListDelegate,
-    ListRow, Modal, Palette, Picker, PickerEvent, PickerItem, StateTone, Tab, Table, TableDelegate,
+    Avatar, Banner, Column, ColumnSort, CommandRow, DatePicker, Icon, IconAssets, Inspector,
+    InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table, TableDelegate,
     Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
+use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use smallvec::smallvec;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -273,9 +275,9 @@ struct Gallery {
     list: Entity<List<JobList>>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
-    labels: Entity<Picker>,
+    labels: Entity<Inspector>,
     due: Entity<DatePicker>,
-    palette: Option<Entity<Picker>>,
+    palette: Option<Entity<Inspector>>,
     tab: usize,
     confirming: bool,
 }
@@ -293,7 +295,7 @@ impl Gallery {
             list: cx.new(|cx| List::new(JobList { open: None }, cx)),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
-            labels: cx.new(|cx| Picker::new("Labels", label_items(), cx).multiple()),
+            labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
             due: cx.new(|cx| DatePicker::new(None, cx)),
             palette: None,
             tab: 0,
@@ -302,21 +304,14 @@ impl Gallery {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picker = cx.new(|cx| Picker::new("Type a command…", commands(), cx).width(520.0));
-        cx.subscribe(&picker, |this, _, event: &PickerEvent, cx| {
-            match event {
-                PickerEvent::Picked(id) => {
-                    Toasts::push(StateTone::Success, format!("ran {id}"), cx);
-                }
-                PickerEvent::Dismissed => {}
-                _ => return,
-            };
+        let palette = cx.new(|cx| Inspector::new(commands(), InspectorMode::Centered, cx));
+        cx.subscribe(&palette, |this, _, _: &metor_gpui::motion::Closed, cx| {
             this.palette = None;
             cx.notify();
         })
         .detach();
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        self.palette = Some(picker);
+        palette.focus_handle(cx).focus(window, cx);
+        self.palette = Some(palette);
         cx.notify();
     }
 
@@ -443,14 +438,12 @@ impl Render for Gallery {
                     cx.listener(Self::close_confirm),
                 ))
             })
-            .when_some(self.palette.clone(), |root, picker| {
-                root.child(Palette::new(picker))
-            })
+            .children(self.palette.clone())
             .children(Toasts::render(window, cx))
     }
 }
 
-fn label_items() -> Vec<PickerItem> {
+fn label_rows() -> Vec<Box<dyn InspectorRow>> {
     let theme = metor_gpui::DARK.clone();
     [
         ("bug", 0),
@@ -460,31 +453,38 @@ fn label_items() -> Vec<PickerItem> {
         ("wontfix", 4),
     ]
     .into_iter()
-    .map(|(name, c)| PickerItem::new(name, name).leading(Leading::Swatch(theme.line_colors[c])))
+    .map(|(name, c)| {
+        let row = CommandRow::toggle(name, false, Arc::new(|_, _, _| {}))
+            .with_leading(Leading::Swatch(theme.line_colors[c]));
+        Box::new(row) as Box<dyn InspectorRow>
+    })
     .collect()
 }
 
-fn commands() -> Vec<PickerItem> {
-    let nav = |id: &str, label: &str, key: &str| {
-        PickerItem::new(id.to_string(), label.to_string())
-            .section("Navigate")
-            .hint(key.to_string())
-    };
-    let act = |id: &str, label: &str, key: &str| {
-        PickerItem::new(id.to_string(), label.to_string())
-            .section("Issue")
-            .hint(key.to_string())
+fn commands() -> Vec<Box<dyn InspectorRow>> {
+    let run = |label: &'static str, key: &'static str| {
+        let row = CommandRow::new(
+            label,
+            Arc::new(move |_, cx| {
+                Toasts::push(StateTone::Success, format!("ran {label}"), cx);
+            }),
+        );
+        Box::new(row.with_tag(key)) as Box<dyn InspectorRow>
     };
     vec![
-        act("status", "Change status…", "S"),
-        act("assign", "Assign to…", "A"),
-        act("labels", "Change labels…", "L"),
-        act("due", "Set due date…", "D"),
-        nav("issues", "Go to issues", "G I"),
-        nav("settings", "Go to settings", "G S"),
-        PickerItem::new("sphw", "sphw")
-            .section("People")
-            .leading(Leading::Avatar(Avatar::new("sphw"))),
+        Box::new(HeaderRow::new("Issue")),
+        run("Change status…", "S"),
+        run("Assign to…", "A"),
+        run("Change labels…", "L"),
+        run("Set due date…", "D"),
+        Box::new(HeaderRow::new("Navigate")),
+        run("Go to issues", "G I"),
+        run("Go to settings", "G S"),
+        Box::new(HeaderRow::new("People")),
+        Box::new(
+            CommandRow::new("sphw", Arc::new(|_, _| {}))
+                .with_leading(Leading::Avatar(Avatar::new("sphw"))),
+        ),
     ]
 }
 

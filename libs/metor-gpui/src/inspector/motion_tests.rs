@@ -187,3 +187,35 @@ fn entering_a_page_slides_it_in_from_the_right_and_leaving_from_the_left(
     page(cx);
     assert_eq!(page(cx), settled);
 }
+
+/// A toggle row flips its check, says so, and leaves the inspector open for the next.
+#[gpui::test]
+fn toggle_rows_flip_and_stay_open(cx: &mut gpui::TestAppContext) {
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
+        let toggle = |label: &'static str, checked: bool| {
+            let seen = seen.clone();
+            Box::new(rows::CommandRow::toggle(
+                label,
+                checked,
+                Arc::new(move |on, _, _| seen.borrow_mut().push((label, on))),
+            )) as Box<dyn rows::InspectorRow>
+        };
+        let inspector = cx.new(|cx| {
+            Inspector::new(
+                vec![toggle("bug", false), toggle("docs", true)],
+                InspectorMode::Centered,
+                cx,
+            )
+        });
+        inspector.update(cx, |inspector, cx| {
+            inspector.activate_label("bug", 0, window, cx);
+            inspector.activate_label("docs", 0, window, cx);
+            inspector.activate_label("bug", 0, window, cx);
+            assert!(!inspector.dismissed);
+        });
+    });
+    assert_eq!(*seen.borrow(), [("bug", true), ("docs", false), ("bug", false)]);
+}

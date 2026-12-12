@@ -285,6 +285,12 @@ impl Inspector {
         self.parent_focus = Some(handle);
     }
 
+    /// Sets what the search shows while empty, for a menu whose rows don't
+    /// say. A page change sets it again from that page's rows.
+    pub fn set_placeholder(&mut self, text: &str) {
+        self.search.set_placeholder(text);
+    }
+
     /// Make the inspector a passive overlay: no focus capture, no
     /// click-outside dismissal. The caller becomes responsible for the
     /// lifecycle (typically dropping the entity on some external signal).
@@ -787,6 +793,7 @@ impl Inspector {
                     if !self.pop_page(cx) {
                         self.dismiss(window, cx);
                     }
+                    cx.stop_propagation();
                     cx.notify();
                 }
                 "backspace" if self.pages.len() > 1 => {
@@ -801,11 +808,13 @@ impl Inspector {
             match key {
                 "escape" => {
                     self.editing = None;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "enter" | "return" => {
                     self.commit_edit(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -827,17 +836,20 @@ impl Inspector {
                 if !self.pop_page(cx) {
                     self.dismiss(window, cx);
                 }
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
             "backspace" => {
                 if self.search.text.is_empty() && self.pages.len() > 1 {
                     self.pop_page(cx);
+                    cx.stop_propagation();
                     return;
                 }
             }
             "up" | "down" => {
                 self.step_selection(key == "down");
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -851,12 +863,14 @@ impl Inspector {
                         .and_then(|rows| rows.get_mut(row_idx))
                     && row.nudge(direction, fine, window, cx)
                 {
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
             }
             "enter" | "return" => {
                 self.confirm(window, cx);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -867,6 +881,7 @@ impl Inspector {
                 {
                     self.insert_row(row_idx, window, cx);
                 }
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }

@@ -28,7 +28,7 @@ pub use crate::row::{
 pub use crate::{TextAlign, TextField};
 pub use bool::BoolRow;
 pub use color::ColorRow;
-pub use command::CommandRow;
+pub use command::{CommandRow, Leading};
 pub use default_action::DefaultActionRow;
 pub use enum_::EnumRow;
 pub use header::HeaderRow;
