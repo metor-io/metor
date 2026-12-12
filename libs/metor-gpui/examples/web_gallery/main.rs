@@ -1,5 +1,6 @@
 //! A gallery of metor-gpui elements that runs in the browser: a sidebar of side tabs, a table,
-//! a graph, a Gantt chart, a banner and a modal.
+//! a graph, a Gantt chart, pickers, a
+//! command palette, a banner and a modal.
 //!
 //! Build it for the web with `just gpui-gallery` and serve `target/web_gallery`, or run it
 //! natively with `cargo run -p metor-gpui --example web_gallery`.
@@ -7,14 +8,15 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, SharedString, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Entity, Focusable, SharedString, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
 use metor_gpui::{
-    Banner, Column, ColumnSort, Icon, IconAssets, List, ListDelegate, ListRow, Modal, StateTone,
-    Table, TableDelegate, font_family, side_tab, side_tabs, theme,
+    Avatar, Banner, Column, ColumnSort, DatePicker, Icon, IconAssets, Leading, List, ListDelegate,
+    ListRow, Modal, Palette, Picker, PickerEvent, PickerItem, StateTone, Tab, Table, TableDelegate,
+    Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
 use smallvec::smallvec;
 
@@ -24,6 +26,7 @@ enum Page {
     List,
     Graph,
     Timeline,
+    Pickers,
 }
 
 const JOBS: [(&str, StateTone, &str); 6] = [
@@ -270,6 +273,10 @@ struct Gallery {
     list: Entity<List<JobList>>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
+    labels: Entity<Picker>,
+    due: Entity<DatePicker>,
+    palette: Option<Entity<Picker>>,
+    tab: usize,
     confirming: bool,
 }
 
@@ -286,8 +293,70 @@ impl Gallery {
             list: cx.new(|cx| List::new(JobList { open: None }, cx)),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
+            labels: cx.new(|cx| Picker::new("Labels", label_items(), cx).multiple()),
+            due: cx.new(|cx| DatePicker::new(None, cx)),
+            palette: None,
+            tab: 0,
             confirming: false,
         }
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.new(|cx| Picker::new("Type a command…", commands(), cx).width(520.0));
+        cx.subscribe(&picker, |this, _, event: &PickerEvent, cx| {
+            match event {
+                PickerEvent::Picked(id) => {
+                    Toasts::push(StateTone::Success, format!("ran {id}"), cx);
+                }
+                PickerEvent::Dismissed => {}
+                _ => return,
+            };
+            this.palette = None;
+            cx.notify();
+        })
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        self.palette = Some(picker);
+        cx.notify();
+    }
+
+    fn pickers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let avatars = ["sphw", "Ada Lovelace", "dependabot[bot]", "grace", "linus"]
+            .map(|n| Avatar::new(n).size(24.0));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(16.0))
+            .child(
+                Tabs::new(
+                    "gallery-tabs",
+                    vec![
+                        Tab::new("Active").count(12),
+                        Tab::new("Backlog").count(40),
+                        Tab::new("All"),
+                    ],
+                    self.tab,
+                )
+                .on_select({
+                    let select = cx.listener(|this, ix: &usize, _, cx| {
+                        this.tab = *ix;
+                        cx.notify();
+                    });
+                    move |ix, window, cx| select(&ix, window, cx)
+                }),
+            )
+            .child(div().flex().flex_row().gap(px(8.0)).children(avatars))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(16.0))
+                    .child(self.labels.clone())
+                    .child(self.due.clone()),
+            )
+            .into_any_element()
     }
 
     fn tab(
@@ -308,13 +377,14 @@ impl Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let page: AnyElement = match self.page {
             Page::Jobs => self.jobs.clone().into_any_element(),
             Page::List => self.list.clone().into_any_element(),
             Page::Graph => self.graph.clone().into_any_element(),
             Page::Timeline => self.gantt.clone().into_any_element(),
+            Page::Pickers => self.pickers(cx),
         };
         let sidebar = side_tabs(cx)
             .w(px(200.0))
@@ -323,6 +393,12 @@ impl Render for Gallery {
             .child(self.tab(Page::List, "List", Icon::Queue, cx))
             .child(self.tab(Page::Graph, "Graph", Icon::Dag, cx))
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
+            .child(self.tab(Page::Pickers, "Pickers", Icon::Search, cx))
+            .child(
+                side_tab("Palette", "Command palette…")
+                    .icon(Icon::Search)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+            )
             .child(
                 side_tab("Webhooks", "Webhooks")
                     .icon(Icon::Webhook)
@@ -367,7 +443,49 @@ impl Render for Gallery {
                     cx.listener(Self::close_confirm),
                 ))
             })
+            .when_some(self.palette.clone(), |root, picker| {
+                root.child(Palette::new(picker))
+            })
+            .children(Toasts::render(window, cx))
     }
+}
+
+fn label_items() -> Vec<PickerItem> {
+    let theme = metor_gpui::DARK.clone();
+    [
+        ("bug", 0),
+        ("docs", 1),
+        ("enhancement", 2),
+        ("good first issue", 3),
+        ("wontfix", 4),
+    ]
+    .into_iter()
+    .map(|(name, c)| PickerItem::new(name, name).leading(Leading::Swatch(theme.line_colors[c])))
+    .collect()
+}
+
+fn commands() -> Vec<PickerItem> {
+    let nav = |id: &str, label: &str, key: &str| {
+        PickerItem::new(id.to_string(), label.to_string())
+            .section("Navigate")
+            .hint(key.to_string())
+    };
+    let act = |id: &str, label: &str, key: &str| {
+        PickerItem::new(id.to_string(), label.to_string())
+            .section("Issue")
+            .hint(key.to_string())
+    };
+    vec![
+        act("status", "Change status…", "S"),
+        act("assign", "Assign to…", "A"),
+        act("labels", "Change labels…", "L"),
+        act("due", "Set due date…", "D"),
+        nav("issues", "Go to issues", "G I"),
+        nav("settings", "Go to settings", "G S"),
+        PickerItem::new("sphw", "sphw")
+            .section("People")
+            .leading(Leading::Avatar(Avatar::new("sphw"))),
+    ]
 }
 
 fn run() {

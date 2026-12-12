@@ -9,10 +9,13 @@
 
 #![allow(clippy::type_complexity)]
 
+mod avatar;
 mod banner;
 pub mod button;
 pub mod chord;
+mod date_picker;
 mod fonts;
+pub mod fuzzy;
 pub mod gantt;
 pub mod graph;
 mod icons;
@@ -22,6 +25,7 @@ pub mod menu;
 mod modal;
 pub mod motion;
 mod page_header;
+pub mod picker;
 pub mod pill;
 pub mod popover;
 mod progress;
@@ -31,6 +35,7 @@ pub mod selection;
 mod side_tabs;
 mod switch;
 pub mod table;
+mod tabs;
 mod text_field;
 mod theme;
 pub mod timeline;
@@ -41,7 +46,9 @@ pub mod viewport;
 
 use gpui::{App, Modifiers};
 
+pub use avatar::Avatar;
 pub use banner::Banner;
+pub use date_picker::{DatePicker, DatePickerEvent};
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
 pub use list::{List, ListDelegate, ListRow, state_badge, state_icon};
@@ -49,6 +56,7 @@ pub use markdown::Markdown;
 pub use modal::{DialogButton, Modal};
 pub use motion::{Fade, MotionPreference, Reveal};
 pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
+pub use picker::{Leading, Palette, Picker, PickerEvent, PickerItem};
 pub use pill::{Pill, PillKind};
 pub use progress::ProgressBar;
 pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
@@ -58,6 +66,7 @@ pub use side_tabs::{
 };
 pub use switch::{OnPick, Switch};
 pub use table::{Column, ColumnSort, Table, TableDelegate};
+pub use tabs::{Tab, Tabs};
 pub use text_field::{TextAlign, TextField, TextFieldHost, TextFieldStyle};
 pub use theme::*;
 pub use toast::Toasts;
