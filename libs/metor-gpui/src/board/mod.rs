@@ -27,12 +27,12 @@ use web_time::Instant;
 use gpui::{
     AnyElement, Axis, ClickEvent, Context, CursorStyle, DragMoveEvent, ElementId, Empty, EntityId,
     EventEmitter, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    ScrollHandle, Subscription, WeakEntity, Window, canvas, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, canvas, div, prelude::*, px,
 };
 
 use crate::drag::EdgeScroll;
 use crate::{CONTROL_RADIUS, font_family, theme, ui_px, ui_scale};
-use geometry::{Columns, Lanes, Metrics, OVERDRAW};
+use geometry::{CAPTION_HEIGHT, Columns, Lanes, Metrics, OVERDRAW};
 
 /// The corner radius of a card, which the drag preview's stack follows.
 const CARD_RADIUS: f32 = 6.0;
@@ -40,6 +40,8 @@ const CARD_RADIUS: f32 = 6.0;
 /// How transparent a dragged card's source is, so it holds its place without reading as there.
 /// How long a card takes to slide to a new place, as a drag opens and closes gaps.
 const SLIDE: Duration = Duration::from_millis(150);
+/// The group a cell's hover action shows with.
+const CELL_GROUP: &str = "board-cell";
 
 /// The data behind a [`Board`].
 ///
@@ -82,6 +84,31 @@ pub trait BoardDelegate: Sized + 'static {
     /// Whether `lane` is folded to its band. A folded lane shows no cells.
     fn lane_folded(&self, _lane: usize) -> bool {
         false
+    }
+
+    /// The space, in unscaled pixels, left of `column` beyond the gutters, such as wider space
+    /// between groups of columns. The first column's is ignored.
+    fn column_space(&self, _column: usize) -> Pixels {
+        px(0.0)
+    }
+
+    /// The caption over the columns from `column` up to the next captioned one, such as the
+    /// name of a group of columns. A board with any caption draws a row of them above the
+    /// headers, [`CAPTION_HEIGHT`](geometry::CAPTION_HEIGHT) tall.
+    fn caption(&self, _column: usize) -> Option<SharedString> {
+        None
+    }
+
+    /// What the cell at `lane` and `column` shows in its top right corner while hovered and no
+    /// drag is under way, such as a button that adds a card there.
+    fn render_cell_action(
+        &mut self,
+        _lane: usize,
+        _column: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Board<Self>>,
+    ) -> Option<AnyElement> {
+        None
     }
 
     /// The height, in unscaled pixels, of what the cell at `lane` and `column` shows above its
@@ -248,11 +275,22 @@ impl Slide {
     }
 }
 
+/// A caption over a run of columns, from the first column's left edge.
+#[derive(Clone, Debug)]
+struct Caption {
+    left: f32,
+    width: f32,
+    text: SharedString,
+}
+
 /// The layout of the last render, which pointer arithmetic between renders reads.
 #[derive(Clone, Debug)]
 struct Layout {
     metrics: Metrics,
     columns: Columns,
+    /// The caption row's height, zero when no column has a caption.
+    caption: f32,
+    captions: Vec<Caption>,
     /// `None` on a board without lanes.
     lanes: Option<Lanes>,
     lane_folded: Vec<bool>,
@@ -299,6 +337,8 @@ impl<D: BoardDelegate> Board<D> {
             layout: Layout {
                 metrics: Metrics::new(geometry::COLUMN_WIDTH, 0.0, 1.0),
                 columns: Columns::default(),
+                caption: 0.0,
+                captions: Vec::new(),
                 lanes: None,
                 lane_folded: Vec::new(),
                 scale: 1.0,
@@ -359,8 +399,39 @@ impl<D: BoardDelegate> Board<D> {
                 .collect();
             Lanes::new(heights, metrics.header)
         });
+        let space: Vec<f32> = (0..folded.len())
+            .map(|c| f32::from(d.column_space(c)) * scale)
+            .collect();
+        let columns = Columns::new(folded, &space, &metrics);
+        let mut captions: Vec<Caption> = columns
+            .left
+            .iter()
+            .enumerate()
+            .filter_map(|(c, &left)| {
+                d.caption(c).map(|text| Caption {
+                    left,
+                    width: 0.0,
+                    text,
+                })
+            })
+            .collect();
+        let ends: Vec<f32> = captions
+            .iter()
+            .skip(1)
+            .map(|c| c.left)
+            .chain([columns.total()])
+            .collect();
+        for (caption, end) in captions.iter_mut().zip(ends) {
+            caption.width = end - caption.left;
+        }
         Layout {
-            columns: Columns::new(folded, &metrics),
+            caption: if captions.is_empty() {
+                0.0
+            } else {
+                CAPTION_HEIGHT * scale
+            },
+            captions,
+            columns,
             metrics,
             lanes,
             lane_folded,
@@ -697,6 +768,20 @@ impl<D: BoardDelegate> Board<D> {
         for (ix, place, card) in cards {
             out.push(self.render_card_at(lane, column, (ix, place), card, window, cx));
         }
+        if self.drag.is_none()
+            && let Some(action) = self.delegate.render_cell_action(lane, column, window, cx)
+        {
+            out.push(
+                div()
+                    .absolute()
+                    .top(px(m.gutter + prefix + 4.0 * self.layout.scale))
+                    .right(px(2.0 * m.gutter))
+                    .invisible()
+                    .group_hover(CELL_GROUP, |s| s.visible())
+                    .child(action)
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -789,6 +874,50 @@ impl<D: BoardDelegate> Board<D> {
         self.target_in(lane, column).is_some_and(|t| t.allowed)
     }
 
+    /// The caption row, its runs `left` pixels in from its own left edge, or `None` when no
+    /// column has a caption.
+    fn render_captions(&self, left: f32, cx: &gpui::App) -> Option<AnyElement> {
+        let layout = &self.layout;
+        if layout.captions.is_empty() {
+            return None;
+        }
+        let theme = theme(cx);
+        let mut runs = div()
+            .absolute()
+            .top_0()
+            .left(px(left))
+            .h_full()
+            .w(px(layout.columns.total()));
+        for caption in &layout.captions {
+            runs = runs.child(
+                div()
+                    .absolute()
+                    .left(px(caption.left))
+                    .w(px(caption.width))
+                    .h_full()
+                    .flex()
+                    .items_end()
+                    .px(px(2.0 * layout.metrics.gutter))
+                    .pb(ui_px(2.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(ui_px(11.0))
+                    .text_color(theme.text_tertiary)
+                    .child(caption.text.clone()),
+            );
+        }
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(layout.caption))
+                .overflow_hidden()
+                .child(runs)
+                .into_any_element(),
+        )
+    }
+
     /// A board without lanes: columns side by side, each scrolling on its own under its header.
     fn render_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme(cx);
@@ -802,15 +931,22 @@ impl<D: BoardDelegate> Board<D> {
             _ => f32::from(fallback.width),
         };
         let visible = columns.visible(scroll_x - OVERDRAW, scroll_x + view_w + OVERDRAW);
-        let mut row = div().flex().flex_row().h_full().w(px(columns.total()));
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w(px(columns.total()));
         for column in 0..columns.len() {
             let width = px(columns.width[column]);
+            let space = px(columns.space_before(column));
             let tint = self.tinted(0, column).then_some(theme.drop_target);
             if columns.folded[column] {
                 let rail = self.delegate.render_header(column, true, window, cx);
                 row = row.child(
                     div()
                         .flex_none()
+                        .ml(space)
                         .w(width)
                         .h_full()
                         .when_some(tint, |d, tint| d.bg(tint))
@@ -841,6 +977,7 @@ impl<D: BoardDelegate> Board<D> {
             let body = div()
                 .id(ElementId::named_usize("board-column", column))
                 .relative()
+                .group(CELL_GROUP)
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -852,6 +989,7 @@ impl<D: BoardDelegate> Board<D> {
             row = row.child(
                 div()
                     .flex_none()
+                    .ml(space)
                     .flex()
                     .flex_col()
                     .w(width)
@@ -865,7 +1003,15 @@ impl<D: BoardDelegate> Board<D> {
             .size_full()
             .overflow_x_scroll()
             .track_scroll(&self.scroll)
-            .child(row);
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .w(px(columns.total()))
+                    .children(self.render_captions(0.0, cx))
+                    .child(row),
+            );
         scroller.style().restrict_scroll_to_axis = Some(true);
         scroller.into_any_element()
     }
@@ -909,7 +1055,14 @@ impl<D: BoardDelegate> Board<D> {
             let width = px(columns.width[column]);
             let header = (!columns.folded[column])
                 .then(|| self.delegate.render_header(column, false, window, cx));
-            headers = headers.child(div().flex_none().w(width).h_full().children(header));
+            headers = headers.child(
+                div()
+                    .flex_none()
+                    .ml(px(columns.space_before(column)))
+                    .w(width)
+                    .h_full()
+                    .children(header),
+            );
         }
 
         let mut body = div().relative().w(px(columns.total())).h(px(lanes.total()));
@@ -964,6 +1117,7 @@ impl<D: BoardDelegate> Board<D> {
                                 "board-cell",
                                 lane * columns.len() + column,
                             ))
+                            .group(CELL_GROUP)
                             .absolute()
                             .left(px(columns.left[column]))
                             .top(px(cells_top))
@@ -993,6 +1147,7 @@ impl<D: BoardDelegate> Board<D> {
             .flex()
             .flex_col()
             .size_full()
+            .children(self.render_captions(-scroll_x, cx))
             .child(
                 div()
                     .relative()

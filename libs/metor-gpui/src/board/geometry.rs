@@ -13,6 +13,8 @@ pub const COLUMN_WIDTH: f32 = 300.0;
 pub const RAIL_WIDTH: f32 = 36.0;
 /// The height of the column headers and of a lane's band.
 pub const HEADER_HEIGHT: f32 = 36.0;
+/// The height of the caption row above the headers, when there is one.
+pub const CAPTION_HEIGHT: f32 = 24.0;
 /// The space between a card and its column's edges, and above the first card in a cell.
 pub const GUTTER: f32 = 4.0;
 /// The space between two cards in a cell.
@@ -88,13 +90,17 @@ pub struct Columns {
 }
 
 impl Columns {
-    /// Lays out columns folded as `folded`, unfolded ones `m.column` wide and rails `m.rail`.
-    pub fn new(folded: Vec<bool>, m: &Metrics) -> Self {
+    /// Lays out columns folded as `folded`, unfolded ones `m.column` wide and rails `m.rail`,
+    /// each `space[i]` (scaled, zero when missing) right of the one before.
+    pub fn new(folded: Vec<bool>, space: &[f32], m: &Metrics) -> Self {
         let mut left = Vec::with_capacity(folded.len());
         let mut width = Vec::with_capacity(folded.len());
         let mut x = 0.0;
-        for &f in &folded {
+        for (i, &f) in folded.iter().enumerate() {
             let w = if f { m.rail } else { m.column };
+            if i > 0 {
+                x += space.get(i).copied().unwrap_or(0.0);
+            }
             left.push(x);
             width.push(w);
             x += w;
@@ -114,6 +120,14 @@ impl Columns {
         self.left.is_empty()
     }
 
+    /// The space between `column` and the one left of it.
+    pub fn space_before(&self, column: usize) -> f32 {
+        match column {
+            0 => 0.0,
+            c => self.left[c] - self.left[c - 1] - self.width[c - 1],
+        }
+    }
+
     /// The width of every column together.
     pub fn total(&self) -> f32 {
         self.left
@@ -122,7 +136,8 @@ impl Columns {
             .map_or(0.0, |(l, w)| l + w)
     }
 
-    /// The column under `x`, measured from the first column's left edge.
+    /// The column under `x`, measured from the first column's left edge. The space before a
+    /// column belongs to the one left of it, so a drag never falls between columns.
     pub fn at(&self, x: f32) -> Option<usize> {
         if x < 0.0 || x >= self.total() {
             return None;
@@ -305,7 +320,7 @@ mod tests {
     #[test]
     fn columns_and_rails_are_found_by_x() {
         let m = metrics();
-        let cols = Columns::new(vec![false, true, false, false], &m);
+        let cols = Columns::new(vec![false, true, false, false], &[], &m);
         assert_eq!(cols.left, vec![0.0, 300.0, 336.0, 636.0]);
         assert_eq!(cols.total(), 936.0);
         assert_eq!(cols.at(-1.0), None);
@@ -318,6 +333,13 @@ mod tests {
         assert_eq!(cols.visible(0.0, 320.0), 0..2);
         assert_eq!(cols.visible(310.0, 700.0), 1..4);
         assert_eq!(cols.visible(650.0, 2000.0), 3..4);
+
+        // 16px before column 2: the space belongs to column 1.
+        let spaced = Columns::new(vec![false, true, false], &[0.0, 0.0, 16.0], &m);
+        assert_eq!(spaced.left, vec![0.0, 300.0, 352.0]);
+        assert_eq!(spaced.at(340.0), Some(1));
+        assert_eq!(spaced.at(352.0), Some(2));
+        assert_eq!(spaced.total(), 652.0);
         assert_eq!(cols.visible(2000.0, 3000.0), 4..4);
     }
 
