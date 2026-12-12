@@ -6,7 +6,7 @@ This repository's CI runs on the metor-ci cluster that runs metor-io/ci's
 - **[`terraform/`](terraform/main.tf)** creates the `metor` project, its `github` spec
   ([`github.star`](terraform/github.star)) and its `github` webhook
   ([`webhook_when.star`](terraform/webhook_when.star), [`webhook_args.star`](terraform/webhook_args.star)).
-  It has its own secret, and its own Terraform state (`secret_suffix = "metor"`) beside metor-io/ci's.
+  It has its own secret, and its own Terraform state (`secret_suffix = "metor"`) beside metor-io/ci's. The `mci` provider comes from the Terraform registry.
 - A push to any branch of metor-io/metor runs the spec's job, which creates
   [`main.toml`](main.toml) from the pushed commit. That job runs [`pipeline.py`](pipeline.py), which
   creates the jobs. Jobs land in `metor` because the runner sets `METOR_CI_PROJECT` in every task.
@@ -29,8 +29,9 @@ Run these once, from a machine that can reach the cluster.
    ```sh
    export KUBE_CONFIG_PATH=~/.kube/config   # the backend keeps state in metor-ci-terraform
    export METOR_CI_API_URL=https://ci.metor.io METOR_CI_TOKEN=<admin token>
-   .ci/terraform/tf.sh apply
-   .ci/terraform/tf.sh output -raw webhook_url  # https://ci.metor.io/hooks/metor/github
+   terraform -chdir=.ci/terraform init
+   terraform -chdir=.ci/terraform apply
+   terraform -chdir=.ci/terraform output -raw webhook_url  # https://ci.metor.io/hooks/metor/github
    ```
 
 2. **Add the GitHub webhook** in metor-io/metor's Settings → Webhooks: Payload URL from the
