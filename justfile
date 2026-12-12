@@ -1,6 +1,10 @@
 #! /usr/bin/env nix
 #! nix develop .#ops --command just --justfile
 
+# GNSS-SDR 0.0.21, from nixos-unstable: 26.11's does not build, and 0.0.19
+# stops reading a FIFO.
+gnss_sdr := "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884#gnss-sdr"
+
 install:
   @echo "🚧 Installing metor and metor-db to ~/.local/bin"
   cargo build --release --package metor --package metor-db
@@ -23,7 +27,7 @@ gpui-gallery:
 
 # Decode the GPS simulator's signal with GNSS-SDR. Takes a few GB of disk while it runs.
 gps-check:
-  nix shell --inputs-from . nixpkgs#gnss-sdr -c \
+  nix shell {{ gnss_sdr }} -c \
     cargo test --release -p metor-gps-sim --test gnss_sdr -- --ignored --test-threads 3
 
 # Check that a B200 can stream. It sends only zeros, with no gain, for a minute.
@@ -35,7 +39,7 @@ gps-b200:
 gps-loopback ATTENUATION:
   METOR_GPS_ATTENUATION="{{ATTENUATION}}" \
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
-    nix shell --inputs-from . nixpkgs#gnss-sdr -c \
+    nix shell {{ gnss_sdr }} -c \
     cargo test --release -p metor-sdr-uhd --test loopback -- --ignored --exact --nocapture test_loopback_is_decoded
 
 # Check that a B200 can send and hear at once. It sends only zeros, with no gain.
