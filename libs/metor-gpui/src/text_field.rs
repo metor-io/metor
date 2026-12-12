@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -145,6 +145,8 @@ pub struct TextField {
     /// paint placed it — the anchor a completion popup hangs from. Packed
     /// f32 bits so the paint closure can write it without a lock.
     caret_px: Arc<AtomicU64>,
+    /// A wrapped multiline field's height at its last paint, as f32 bits.
+    wrapped_height: Arc<AtomicU32>,
     /// Text an input method is composing, as a byte range of `text`. It is replaced when the
     /// composition commits or changes.
     marked: Option<Range<usize>>,
@@ -173,6 +175,7 @@ impl TextField {
             scroll_line: 0,
             rows: Arc::new(AtomicUsize::new(1)),
             caret_px: Arc::new(AtomicU64::new(0)),
+            wrapped_height: Arc::new(AtomicU32::new(0)),
             marked: None,
             platform_input: Cell::new(false),
             drag: None,
@@ -876,11 +879,190 @@ impl TextField {
                 }
             });
         });
-        self.render_element(Some(Interactive {
+        let input = Interactive {
             focus: focus.clone(),
             register,
             edit,
-        }), true)
+        };
+        match self.multiline {
+            true => self.wrapped_element(input).into_any_element(),
+            false => self.render_element(Some(input), true).into_any_element(),
+        }
+    }
+
+    /// A multiline field drawn as the input handler: its lines wrap at the field's width, and
+    /// the field grows to hold them.
+    ///
+    /// The height comes from the last paint, which shapes at the laid-out width; a paint that
+    /// finds a different height stores it and asks for another frame.
+    fn wrapped_element(&self, input: Interactive) -> impl IntoElement {
+        let text = self.text.clone();
+        let placeholder = self.placeholder.clone();
+        let cursor = self.cursor;
+        let mark = self.mark;
+        let font_size = self.style.font_size;
+        let line_height = self.style.line_height;
+        let text_color = self.style.text_color;
+        let placeholder_color = self.style.placeholder_color;
+        let cursor_color = self.style.cursor_color;
+        let selection_color = self.style.selection_color;
+        let blink = self.blink.clone();
+        let caret_seen = self.caret_px.clone();
+        let height_seen = self.wrapped_height.clone();
+        let snapshot = (self.text.len(), cursor, mark);
+        let lines = self.text.split('\n').count().max(1) as f32;
+        let height = px(f32::from_bits(height_seen.load(Ordering::Relaxed))).max(line_height * lines);
+
+        canvas(
+            move |bounds, window, _cx| {
+                let font = window.text_style().font();
+                let showing_placeholder = text.is_empty();
+                let (body, color) = match showing_placeholder {
+                    true => (placeholder.clone(), placeholder_color),
+                    false => (text.clone(), text_color),
+                };
+                // One wrapped line per paragraph, with its start in the text.
+                let mut shaped = Vec::new();
+                let mut at = 0usize;
+                for paragraph in body.split('\n') {
+                    let run = TextRun {
+                        len: paragraph.len(),
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let wrapped = window
+                        .text_system()
+                        .shape_text(
+                            SharedString::from(paragraph.to_string()),
+                            font_size,
+                            &[run],
+                            Some(bounds.size.width),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|mut lines| lines.pop());
+                    if let Some(wrapped) = wrapped {
+                        shaped.push((at, wrapped));
+                    }
+                    at += paragraph.len() + 1;
+                }
+                let total = shaped
+                    .iter()
+                    .map(|(_, line)| line.size(line_height).height)
+                    .fold(px(0.0), |a, b| a + b)
+                    .max(line_height);
+                if height_seen.swap(f32::from(total).to_bits(), Ordering::Relaxed)
+                    != f32::from(total).to_bits()
+                {
+                    window.refresh();
+                }
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                (shaped, showing_placeholder, hitbox)
+            },
+            move |bounds, (shaped, showing_placeholder, hitbox), window, cx| {
+                let focused = input.focus.is_focused(window);
+                let show_caret = caret_visible(&blink, focused, snapshot, &input.edit, cx);
+                (input.register)(bounds, window, cx);
+
+                // Each paragraph's top, for hit tests and painting.
+                let mut y = bounds.origin.y;
+                let laid: Rc<Vec<(usize, Pixels, gpui::WrappedLine)>> = Rc::new(
+                    shaped
+                        .into_iter()
+                        .map(|(start, line)| {
+                            let top = y;
+                            y += line.size(line_height).height;
+                            (start, top, line)
+                        })
+                        .collect(),
+                );
+                let hits = laid.clone();
+                let origin_x = bounds.origin.x;
+                let offset_at: Rc<dyn Fn(Point<Pixels>) -> usize> = Rc::new(move |p| {
+                    if showing_placeholder {
+                        return 0;
+                    }
+                    let Some((start, top, line)) = hits
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| p.y >= *top)
+                        .or(hits.first())
+                    else {
+                        return 0;
+                    };
+                    let local = point(p.x - origin_x, (p.y - *top).max(px(0.0)));
+                    let index = line
+                        .closest_index_for_position(local, line_height)
+                        .unwrap_or_else(|end| end);
+                    start + index.min(line.len())
+                });
+                listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
+
+                // Where an offset into a paragraph sits, relative to the paragraph's origin.
+                let position = |line: &gpui::WrappedLine, index: usize| {
+                    line.position_for_index(index, line_height)
+                        .unwrap_or_else(|| point(line.width(), line.size(line_height).height - line_height))
+                };
+                let selection = mark.min(cursor)..mark.max(cursor);
+                for (start, top, line) in laid.iter() {
+                    let origin = point(bounds.origin.x, *top);
+                    let end = start + line.len();
+                    if !showing_placeholder && !selection.is_empty()
+                        && selection.start <= end && selection.end >= *start
+                    {
+                        // The selection, one visual row at a time.
+                        let from = position(line, selection.start.max(*start) - start);
+                        let to = match selection.end > end {
+                            true => point(line.width() + px(4.0), line.size(line_height).height - line_height),
+                            false => position(line, selection.end - start),
+                        };
+                        let mut row_y = from.y;
+                        while row_y <= to.y {
+                            let left = if row_y == from.y { from.x } else { px(0.0) };
+                            let right = if row_y == to.y { to.x } else { bounds.size.width };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(origin.x + left, origin.y + row_y),
+                                    size(right - left, line_height),
+                                ),
+                                selection_color,
+                            ));
+                            row_y += line_height;
+                        }
+                    }
+                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+
+                    let holds_caret = match showing_placeholder {
+                        true => *start == 0,
+                        false => (*start..=end).contains(&cursor),
+                    };
+                    if holds_caret {
+                        let at = match showing_placeholder {
+                            true => point(px(0.0), px(0.0)),
+                            false => position(line, cursor - start),
+                        };
+                        let caret = point(origin.x + at.x, origin.y + at.y);
+                        let packed = ((f32::from(caret.x).to_bits() as u64) << 32)
+                            | f32::from(caret.y + line_height).to_bits() as u64;
+                        caret_seen.store(packed, Ordering::Relaxed);
+                        if show_caret {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(caret.x - cursor_width() / 2.0, caret.y),
+                                    size(cursor_width(), line_height),
+                                ),
+                                cursor_color,
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w_full()
+        .h(height)
     }
 
     fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
@@ -980,7 +1162,9 @@ impl TextField {
                     };
                     *painted.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout.clone());
                     (input.register)(bounds, window, cx);
-                    listen_for_mouse(input.focus, input.edit, hitbox, layout, window);
+                    let offset_at: Rc<dyn Fn(Point<Pixels>) -> usize> =
+                        Rc::new(move |p| layout.offset_for_x(p.x));
+                    listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
                 }
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
@@ -1094,11 +1278,11 @@ fn listen_for_mouse(
     focus: FocusHandle,
     edit: EditField,
     hitbox: gpui::Hitbox,
-    layout: Painted,
+    offset_at: Rc<dyn Fn(Point<Pixels>) -> usize>,
     window: &mut Window,
 ) {
     let press_edit = edit.clone();
-    let press_layout = layout.clone();
+    let press_offset = offset_at.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
@@ -1107,7 +1291,7 @@ fn listen_for_mouse(
             return;
         }
         window.focus(&focus, cx);
-        let offset = press_layout.offset_for_x(event.position.x);
+        let offset = press_offset(event.position);
         press_edit(cx, &mut |field| {
             field.press(offset, event.click_count, event.modifiers.shift);
             true
@@ -1118,7 +1302,7 @@ fn listen_for_mouse(
         if phase != DispatchPhase::Bubble {
             return;
         }
-        let offset = layout.offset_for_x(event.position.x);
+        let offset = offset_at(event.position);
         let held = event.pressed_button == Some(MouseButton::Left);
         move_edit(cx, &mut |field| match held {
             true => field.drag_to(offset),
