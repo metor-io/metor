@@ -44,6 +44,9 @@ const SLIDE: Duration = Duration::from_millis(150);
 /// How strongly a lane's card shows the elevated surface over the board, so it holds its
 /// cells without competing with the cards in them.
 const LANE_ALPHA: f32 = 0.5;
+/// How strongly a folded column's strip shows in each lane: enough to mark the slot, not so
+/// much it reads as a dark bar running down the lane.
+const FOLDED_STRIP_ALPHA: f32 = 0.4;
 /// The group a cell's hover action shows with.
 const CELL_GROUP: &str = "board-cell";
 
@@ -103,8 +106,10 @@ pub trait BoardDelegate: Sized + 'static {
         None
     }
 
-    /// What the cell at `lane` and `column` shows in its top right corner while hovered and no
-    /// drag is under way, such as a button that adds a card there.
+    /// What the cell at `lane` and `column` offers while no drag is under way, such as a button
+    /// that adds a card there. Without lanes it shows in the cell's top right corner while the
+    /// cell is hovered; with lanes it sits in the lane's band at the column's right edge, in line
+    /// with the lane's header, and always shows.
     fn render_cell_action(
         &mut self,
         _lane: usize,
@@ -782,6 +787,7 @@ impl<D: BoardDelegate> Board<D> {
             out.push(self.render_card_at(lane, column, (ix, place), card, window, cx));
         }
         if self.drag.is_none()
+            && self.layout.lanes.is_none()
             && let Some(action) = self.delegate.render_cell_action(lane, column, window, cx)
         {
             out.push(
@@ -962,6 +968,7 @@ impl<D: BoardDelegate> Board<D> {
                         .ml(space)
                         .w(width)
                         .h_full()
+                        .px(px(m.gutter))
                         .relative()
                         .child(rail)
                         .children(outline),
@@ -1087,6 +1094,7 @@ impl<D: BoardDelegate> Board<D> {
                     .ml(px(columns.space_before(column)))
                     .w(px(columns.width[column]))
                     .h_full()
+                    .when(columns.folded[column], |d| d.px(px(m.gutter)))
                     .child(header),
             );
         }
@@ -1121,12 +1129,12 @@ impl<D: BoardDelegate> Board<D> {
                         body = body.child(
                             div()
                                 .absolute()
-                                .left(px(left))
+                                .left(px(left + m.gutter))
                                 .top(px(cells_top + m.gutter))
-                                .w(px(columns.width[column]))
+                                .w(px(columns.width[column] - 2.0 * m.gutter))
                                 .h(px((lanes.cells[lane] - 2.0 * m.gutter).max(0.0)))
                                 .rounded(ui_px(CARD_RADIUS))
-                                .bg(theme.bg_secondary)
+                                .bg(Theme::dim(theme.bg_secondary, FOLDED_STRIP_ALPHA))
                                 .children(outline),
                         );
                         continue;
@@ -1169,6 +1177,31 @@ impl<D: BoardDelegate> Board<D> {
                     .h(px(lanes.band))
                     .child(band),
             );
+            // Each column's action, in line with the band and above it.
+            if !folded && self.drag.is_none() {
+                for column in visible_columns.clone() {
+                    if columns.folded[column] {
+                        continue;
+                    }
+                    let Some(action) = self.delegate.render_cell_action(lane, column, window, cx)
+                    else {
+                        continue;
+                    };
+                    body = body.child(
+                        div()
+                            .absolute()
+                            .left(px(inset + columns.left[column]))
+                            .top(px(lanes.top[lane]))
+                            .w(px(columns.width[column]))
+                            .h(px(lanes.band))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .pr(px(2.0 * m.gutter))
+                            .child(action),
+                    );
+                }
+            }
         }
 
         div()

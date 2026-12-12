@@ -9,8 +9,9 @@ use std::ops::Range;
 
 /// The width of an unfolded column, in unscaled pixels, unless the delegate says otherwise.
 pub const COLUMN_WIDTH: f32 = 300.0;
-/// The width of a folded column's rail.
-pub const RAIL_WIDTH: f32 = 36.0;
+/// The width of a folded column, its rail and a [`GUTTER`] either side, so rails side by side
+/// keep the gap cards keep.
+pub const RAIL_WIDTH: f32 = 44.0;
 /// The height of the column headers and of a lane's band.
 pub const HEADER_HEIGHT: f32 = 36.0;
 /// The height of the caption row above the headers, when there is one.
@@ -350,25 +351,25 @@ mod tests {
     fn columns_and_rails_are_found_by_x() {
         let m = metrics();
         let cols = Columns::new(vec![false, true, false, false], &[], &m);
-        assert_eq!(cols.left, vec![0.0, 300.0, 336.0, 636.0]);
-        assert_eq!(cols.total(), 936.0);
+        assert_eq!(cols.left, vec![0.0, 300.0, 344.0, 644.0]);
+        assert_eq!(cols.total(), 944.0);
         assert_eq!(cols.at(-1.0), None);
         assert_eq!(cols.at(0.0), Some(0));
         assert_eq!(cols.at(299.0), Some(0));
         assert_eq!(cols.at(300.0), Some(1));
-        assert_eq!(cols.at(340.0), Some(2));
+        assert_eq!(cols.at(350.0), Some(2));
         assert_eq!(cols.at(935.0), Some(3));
-        assert_eq!(cols.at(936.0), None);
+        assert_eq!(cols.at(944.0), None);
         assert_eq!(cols.visible(0.0, 320.0), 0..2);
         assert_eq!(cols.visible(310.0, 700.0), 1..4);
         assert_eq!(cols.visible(650.0, 2000.0), 3..4);
 
         // 16px before column 2: the space belongs to column 1.
         let spaced = Columns::new(vec![false, true, false], &[0.0, 0.0, 16.0], &m);
-        assert_eq!(spaced.left, vec![0.0, 300.0, 352.0]);
-        assert_eq!(spaced.at(340.0), Some(1));
-        assert_eq!(spaced.at(352.0), Some(2));
-        assert_eq!(spaced.total(), 652.0);
+        assert_eq!(spaced.left, vec![0.0, 300.0, 360.0]);
+        assert_eq!(spaced.at(350.0), Some(1));
+        assert_eq!(spaced.at(360.0), Some(2));
+        assert_eq!(spaced.total(), 660.0);
         assert_eq!(cols.visible(2000.0, 3000.0), 4..4);
     }
 
