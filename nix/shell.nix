@@ -2,6 +2,7 @@
   pkgs,
   lib,
   rustToolchain,
+  terraform,
 }:
 {
   ops = pkgs.mkShell {
@@ -12,6 +13,7 @@
       just
       docker
       kubectl
+      terraform
       jq
       yq
       git-filter-repo

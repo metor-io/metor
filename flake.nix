@@ -25,6 +25,7 @@
         pkgs = nixpkgs.legacyPackages.${system}.extend rust-overlay.overlays.default;
         rustToolchain = p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         package = args: pkgs.callPackage ./nix/package.nix ({inherit crane rustToolchain;} // args);
+        terraform = pkgs.callPackage ./nix/terraform.nix {};
       in {
         packages = {
           # The `metor` CLI.
@@ -36,9 +37,11 @@
             crate = "metor-db";
             bin = "metor-db";
           };
+          # CI's .ci/terraform/ applies with it.
+          inherit terraform;
         };
         devShells = import ./nix/shell.nix {
-          inherit pkgs rustToolchain;
+          inherit pkgs rustToolchain terraform;
           inherit (pkgs) lib;
         };
       }

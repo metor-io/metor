@@ -38,8 +38,8 @@ cargo nextest run -p adcs-fsw3 --locked --no-fail-fast --profile ci-adcs"""
 # pushes to main, and plans it for other branches. It runs on metor-io/ci's deployer, whose
 # environment holds the admin token as TF_VAR_token and whose ServiceAccount may keep the state in
 # metor-ci-terraform. Without the token the task says so and succeeds, so the pipeline still runs
-# elsewhere. The mci provider comes from the Terraform registry; terraform itself from the flake's
-# nixpkgs, where it's unfree.
+# elsewhere. The mci provider comes from the Terraform registry, terraform from the flake
+# (nix/terraform.nix).
 TERRAFORM = """\
 set -euo pipefail
 if [ -z "${TF_VAR_token:-}" ]; then
@@ -47,10 +47,10 @@ if [ -z "${TF_VAR_token:-}" ]; then
     exit 0
 fi
 cd src
-export KUBE_IN_CLUSTER_CONFIG=true TF_IN_AUTOMATION=1 TF_INPUT=0 NIXPKGS_ALLOW_UNFREE=1
+export KUBE_IN_CLUSTER_CONFIG=true TF_IN_AUTOMATION=1 TF_INPUT=0
 export TF_VAR_endpoint=http://metor-ci-server.metor-ci.svc:8420
 terraform() {
-    nix shell --impure --inputs-from . nixpkgs#terraform -c terraform -chdir=.ci/terraform "$@"
+    nix shell .#terraform -c terraform -chdir=.ci/terraform "$@"
 }
 terraform init
 if [ "$GITHUB_REF" = refs/heads/main ]; then

@@ -29,6 +29,7 @@ Run these once, from a machine that can reach the cluster.
    ```sh
    export KUBE_CONFIG_PATH=~/.kube/config   # the backend keeps state in metor-ci-terraform
    export METOR_CI_API_URL=https://ci.metor.io METOR_CI_TOKEN=<admin token>
+   nix develop .#ops   # has terraform (nix/terraform.nix)
    terraform -chdir=.ci/terraform init
    terraform -chdir=.ci/terraform apply
    terraform -chdir=.ci/terraform output -raw webhook_url  # https://ci.metor.io/hooks/metor/github
