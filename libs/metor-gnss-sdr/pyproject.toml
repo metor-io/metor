@@ -1,0 +1,27 @@
+# The gnss_sdr pack as a Python distribution. `uv sync` runs the build
+# backend, which writes the typed module and the host library to
+# `.metor/gnss_sdr_pack/` and adds it to the venv.
+
+[project]
+name = "gnss-sdr-pack"
+version = "0.1.0"
+description = "GNSS-SDR as a receiver of what a radio hears"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["metor-build"]
+build-backend = "metor_build"
+
+[tool.metor.pack]
+id = "gnss_sdr"
+
+[tool.uv.sources]
+metor-build = { path = "../metor-fsw-3/python/metor-build" }
+
+# Rebuild when the pack changes.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*" },
+]
