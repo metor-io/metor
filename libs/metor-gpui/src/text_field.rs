@@ -198,6 +198,14 @@ impl TextField {
         self
     }
 
+    /// Draw the text at `size`, for a field that edits a title or other text shown larger than
+    /// a label. The line height keeps the default's proportion.
+    pub fn font_size(mut self, size: Pixels) -> Self {
+        self.style.line_height = size * (20.0 / 12.0);
+        self.style.font_size = size;
+        self
+    }
+
     /// Replaces the text, keeping the cursor where it still fits.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
@@ -835,7 +843,14 @@ impl TextField {
     /// The field as an element that takes keys only through its host's key handler.
     pub fn element(&self) -> impl IntoElement {
         self.platform_input.set(false);
-        self.render_element(None)
+        self.render_element(None, true)
+    }
+
+    /// The field's text, or its placeholder, as [`element`](Self::element) draws it but
+    /// without a caret: a field shown while another has the keys.
+    pub fn static_element(&self) -> impl IntoElement {
+        self.platform_input.set(false);
+        self.render_element(None, false)
     }
 
     /// The field as an element that is also the window's input handler while `focus` is
@@ -865,10 +880,10 @@ impl TextField {
             focus: focus.clone(),
             register,
             edit,
-        }))
+        }), true)
     }
 
-    fn render_element(&self, input: Option<Interactive>) -> impl IntoElement {
+    fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
         let text = self.text.clone();
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
@@ -921,7 +936,7 @@ impl TextField {
                 // A field drawn as the input handler shows its caret only while focused, blinking
                 // while idle; one drawn plainly is drawn by its host only while it is being edited.
                 let show_caret = match &input {
-                    None => true,
+                    None => caret,
                     Some(input) => {
                         let focused = input.focus.is_focused(window);
                         caret_visible(&blink, focused, snapshot, &input.edit, cx)
