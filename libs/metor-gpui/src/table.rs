@@ -10,7 +10,7 @@ use crate::Scrollbar;
 
 use crate::Icon;
 use crate::row::measure;
-use crate::{theme, ui_px, ui_scale};
+use crate::{font_family, theme, ui_px, ui_scale};
 
 /// Text size and horizontal padding of a header label, and the room a
 /// sortable header keeps for its chevron and the gap before it.
@@ -223,6 +223,9 @@ impl Render for ColumnDrag {
 pub fn drag_chip(label: SharedString, cx: &App) -> impl IntoElement {
     let theme = theme(cx);
     div()
+        // A drag preview is drawn as its own root, so it inherits no font: without one it
+        // falls back to the platform default, which the web doesn't have.
+        .font_family(font_family(cx))
         .bg(theme.bg_primary)
         .border_1()
         .border_color(theme.border_primary)

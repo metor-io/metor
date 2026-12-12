@@ -24,7 +24,7 @@ use gpui::{
 };
 
 use crate::drag::EdgeScroll;
-use crate::{CONTROL_RADIUS, theme, ui_px, ui_scale};
+use crate::{CONTROL_RADIUS, font_family, theme, ui_px, ui_scale};
 use geometry::{Columns, LINE_WIDTH, Lanes, Metrics, OVERDRAW};
 
 /// The corner radius of a card, which the drag preview's stack follows.
@@ -994,6 +994,11 @@ impl<D: BoardDelegate> Render for CardPreview<D> {
             .ok();
         let several = self.count > 1;
         div()
+            // Drawn as its own root, the preview inherits nothing: without the app's font it
+            // falls back to the platform default, which the web doesn't have.
+            .font_family(font_family(cx))
+            .text_size(ui_px(12.0))
+            .text_color(theme.text_primary)
             .relative()
             .w(self.width)
             .h(self.height)
