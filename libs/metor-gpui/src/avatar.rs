@@ -1,5 +1,6 @@
 //! A user's avatar: their picture when it loads, and otherwise their initials on a color picked
-//! from their name, so the same person always looks the same before the picture arrives.
+//! from their name, so the same person always looks the same before the picture arrives. It is a
+//! rounded square, like the state badges, rather than a circle.
 
 use gpui::{
     App, IntoElement, RenderOnce, SharedString, SharedUri, StyledImage, Window, div, img,
@@ -33,7 +34,7 @@ impl Avatar {
         self
     }
 
-    /// The diameter in pixels.
+    /// The width and height in pixels.
     #[must_use]
     pub fn size(mut self, size: f32) -> Self {
         self.size = size;
@@ -72,13 +73,15 @@ impl RenderOnce for Avatar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
         let size = px(self.size);
+        // The control radius on a 20px avatar, scaled with it.
+        let radius = px(self.size * 0.2);
         let initials = div()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
+            .rounded(radius)
             .bg(theme.line_colors[self.color_index()])
             .text_size(px((self.size * 0.42).max(8.0)))
             .text_color(theme.bg_primary)
@@ -87,7 +90,7 @@ impl RenderOnce for Avatar {
             .relative()
             .flex_none()
             .size(size)
-            .rounded_full()
+            .rounded(radius)
             .overflow_hidden()
             .child(initials)
             .when_some(self.url, |el, url| {
@@ -96,7 +99,7 @@ impl RenderOnce for Avatar {
                         .absolute()
                         .inset_0()
                         .size(size)
-                        .rounded_full()
+                        .rounded(radius)
                         .with_fallback(|| div().into_any_element()),
                 )
             })
