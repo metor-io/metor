@@ -21,6 +21,12 @@ B200 TX/RX ── 30 dB attenuator ── DC block ── NEO-M9N antenna input
   on it.
 - The DC block keeps the receiver's antenna supply out of the B200.
 
+For `loopback`, the B200 hears itself instead, and GNSS-SDR is the receiver:
+
+```
+B200 TX/RX ── 30 dB attenuator ── B200 RX2
+```
+
 ## Running
 
 ```
@@ -34,6 +40,7 @@ it, reset it, and start it again.
 
 | Variable | Is | Or else |
 |---|---|---|
+| `METOR_GPS_BENCH` | `loopback` for the B200 to hear itself through GNSS-SDR | `hardware`, the NEO-M9N |
 | `METOR_GPS_BENCH_RECEIVER` | The receiver's serial port | `/dev/ttyACM0` |
 | `METOR_GPS_BENCH_DB` | Where to keep the recording | It is deleted at the end |
 | `METOR_GPS_BENCH_PORTS` | The publish and db ports | `2240,2250` |

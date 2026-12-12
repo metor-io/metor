@@ -52,7 +52,8 @@ gps-loopback-silent:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
     cargo test --release -p metor-sdr-uhd --test loopback -- --ignored --exact --nocapture test_silent_loopback_keeps_up
 
-# Run the GPS bench. It sends nothing until a panel starts the `gps` channel. See examples/gps-bench.
+# Run the GPS bench. It sends nothing until a panel starts the `gps` channel. With METOR_GPS_BENCH=loopback, the B200 hears itself, through GNSS-SDR. See examples/gps-bench.
 gps-bench *ARGS:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
+    nix shell {{ gnss_sdr }} -c \
     cargo run -p metor-fsw-3 --bin metor -- run examples/gps-bench/bench.py {{ARGS}}

@@ -3,9 +3,17 @@ name = "gps-bench"
 version = "0.1.0"
 description = "A GPS receiver on a bench, fed simulated signals"
 requires-python = ">=3.11"
-dependencies = ["gps-bench-pack", "gps-sim-pack", "metor-config", "radio-pack", "ublox-pack"]
+dependencies = [
+    "gnss-sdr-pack",
+    "gps-bench-pack",
+    "gps-sim-pack",
+    "metor-config",
+    "radio-pack",
+    "ublox-pack",
+]
 
 [tool.uv.sources]
+gnss-sdr-pack = { path = "../../libs/metor-gnss-sdr", editable = true }
 gps-bench-pack = { path = "systems/bench", editable = true }
 gps-sim-pack = { path = "../../libs/metor-gps-sim/pack", editable = true }
 radio-pack = { path = "../../libs/metor-sdr/pack", editable = true }

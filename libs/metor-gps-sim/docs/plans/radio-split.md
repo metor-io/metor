@@ -224,8 +224,9 @@ of the program.
 
 ## Steps
 
-Each is a commit. **Only steps 6 and 9 send RF**, and each needs the wiring
-confirmed first. Steps 7 and 8 use no hardware, and need not wait for 6.
+Each is a commit. **Only steps 6 and 8 send RF**, and each needs the wiring
+confirmed first. The hardware came first, so the loopback bench is step 8 and
+the software bench step 9.
 
 ### 1. Find out whether it keeps up — done
 
@@ -335,34 +336,53 @@ compare.
 
 - It passes, with its fixes and C/N0 no worse than before.
 
-### 7. The receiver system
+### 7. The receiver system — done
 
-`metor-gnss-contracts`, and `gnss_sdr`.
+`metor-gnss-contracts`, `radio`'s `receive`, and `gnss_sdr`, in
+`metor-gnss-sdr`.
 
-- The u-blox driver's tests pass, and its recordings have the same schema.
+With `receive`, `radio` hears `RX2` on a thread of its own and writes each
+millisecond to `received`, numbered by when the B200 heard it, so a gap
+shows. `RadioState` says how much was heard, and how often samples were lost
+on the way.
+
+`gnss_sdr` runs GNSS-SDR 0.0.21: 0.0.19 stops reading a FIFO 39 s in. The
+flake's nixpkgs, now 26.11, cannot build 0.0.21, so the justfile takes it
+from a pinned nixos-unstable. The test signal had noise at 45 dB-Hz.
+
+- The u-blox driver's tests pass, and its frames are unchanged.
 - A captured UDP packet gives the right fix and velocity. A cut short or
   unknown one is dropped, and counted.
 - With a script in place of GNSS-SDR: missing samples arrive as zeros, a slow
   one never holds up a cycle, and one that exits is started again.
 - Stopping the target leaves no GNSS-SDR running.
+- `just gps-gnss-sdr` fed it the signal live: the first fix came at 36.5 s,
+  600 of 600 fixes in the next minute were within 10 m, the worst 6.1 m, and
+  C/N0 was 44.0 to 44.8 dB-Hz for nine satellites.
 
-### 8. The software bench
+### 8. The loopback bench — RF
 
-`sim_radio`, and a switch in `bench.py` between the three. `just gps-software`
-runs it with the GNSS-SDR that `just gps-check` uses.
+`METOR_GPS_BENCH=loopback` has `radio` receive, and GNSS-SDR in place of the
+NEO-M9N. First silent, then armed.
 
-- `gps_sim` stays 40 ms ahead of `sim_radio`, as it does of `radio`.
-- With noise at 45 dB-Hz, the first fix comes within 90 s. Of the next 60 s of
-  fixes, 90% are within 10 m, and C/N0 is within 3 dB.
-- A fault sent to the engine, such as a lost satellite, shows in `gnss_sky`.
-
-### 9. The loopback bench — RF
-
-`radio` receives. First silent for ten minutes, then armed.
+Silent, 608 s on the B200: the radio sent 608.2 s and heard 608.3 s, with
+no underrun, no block starved or unheard, and its gain at zero. GNSS-SDR
+was fed 608.2 s, with no zeros, drop, restart, or bad packet, and made no
+fix. `gps_sim` made 608.2 s, none stale. At least 22.8 ms was waiting to
+leave. No alarm was raised, and stopping left no GNSS-SDR running.
 
 - Silent: no block is lost, the B200 never underruns, and there is no fix.
-- Armed: step 8's checks of fixes and C/N0 pass.
+- Armed: with noise at 45 dB-Hz, the first fix comes within 90 s. Of the next
+  60 s of fixes, 90% are within 10 m, and C/N0 is within 3 dB.
 - Stop loses every satellite.
+
+### 9. The software bench
+
+`sim_radio`, and a third way to run `bench.py`. `just gps-software` runs it.
+
+- `gps_sim` stays 40 ms ahead of `sim_radio`, as it does of `radio`.
+- Step 8's checks of fixes and C/N0 pass.
+- A fault sent to the engine, such as a lost satellite, shows in `gnss_sky`.
 
 ## Risks
 
@@ -374,8 +394,8 @@ runs it with the GNSS-SDR that `just gps-check` uses.
 | L5 is too much for a cycle | At 5 times the rate, 5 ms of each 10 ms | Run the engine on a thread, which costs a cycle |
 | Later loud signals | The Loud fault | `signal_dbfs` is set for each signal |
 
-| Receiving as well as sending starves the B200 | Step 9's silent run | Receive at a lower rate, which GNSS-SDR allows |
-| A new GNSS-SDR changes its UDP | Step 8 gets no fix | Nix pins it, and step 7 keeps captured packets |
+| Receiving as well as sending starves the B200 | Step 8's silent run | Receive at a lower rate, which GNSS-SDR allows |
+| A new GNSS-SDR changes its UDP | Step 7's tests fail | The justfile pins it, and step 7 keeps captured packets |
 
 ## Not in this plan
 
