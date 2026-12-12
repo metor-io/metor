@@ -119,3 +119,35 @@ fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
     send(&mut radio);
     assert_eq!(monitor.event(wait).unwrap(), Some(RadioEvent::Underrun));
 }
+
+/// A stream ended as soon as it faults does not fault the next, however
+/// little it was sent.
+#[test]
+#[ignore = "needs a B200"]
+fn test_a_stream_after_an_underrun_does_not_underrun() {
+    let (mut radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
+    let zeros = [Iq16::default(); BLOCK_SAMPLES];
+    let wait = Duration::from_millis(100);
+    radio.start().unwrap();
+    for _ in 0..500 {
+        radio.send(&zeros).unwrap();
+    }
+    thread::sleep(wait);
+    radio.send(&zeros).unwrap();
+    assert_eq!(monitor.event(wait).unwrap(), Some(RadioEvent::Underrun));
+    radio.stop().unwrap();
+
+    for _ in 0..3 {
+        thread::sleep(Duration::from_secs(1));
+        radio.start().unwrap();
+        radio.send(&zeros).unwrap();
+        radio.stop().unwrap();
+        assert_eq!(monitor.event(wait).unwrap(), None);
+    }
+    thread::sleep(Duration::from_secs(1));
+    radio.start().unwrap();
+    for _ in 0..500 {
+        radio.send(&zeros).unwrap();
+    }
+    assert_eq!(monitor.event(wait).unwrap(), None);
+}

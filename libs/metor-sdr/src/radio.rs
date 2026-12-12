@@ -29,6 +29,10 @@ pub trait Transmitter: Send {
     /// sent will leave.
     fn start(&mut self) -> Result<RadioTime, RadioError>;
 
+    /// Ends the stream, if there is one, so that what is queued plays out
+    /// and stops, and does not run dry.
+    fn stop(&mut self) -> Result<(), RadioError>;
+
     /// Queues samples, waiting while the queue is full.
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError>;
 

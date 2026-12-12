@@ -301,10 +301,14 @@ impl<T: Transmitter> Sender<T> {
         self.arming.trip(fault);
     }
 
-    /// Mutes, and has the radio start over.
+    /// Mutes, and has the radio start over. The stream is ended at once, as
+    /// one left to run dry would underrun, and fault the next.
     fn stop(&mut self, fault: Fault) {
         self.arming.trip(fault);
-        self.run = None;
+        if self.run.take().is_some() {
+            // If it cannot be ended now, the next start ends it.
+            let _ = self.radio.stop();
+        }
     }
 
     /// Starts the radio, unless it is streaming or just tried.

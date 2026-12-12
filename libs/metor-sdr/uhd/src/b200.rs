@@ -123,11 +123,20 @@ pub struct B200 {
 impl B200 {
     /// Ends the stream, so that the radio does not call that an underrun.
     fn end(&mut self) -> Result<(), RadioError> {
-        let ended = match self.next.take() {
-            Some(Part::Middle) => self.streamer.send(&[], Part::End, SEND_WAIT),
-            _ => Ok(0),
-        };
-        ended.map(drop).map_err(radio_error)
+        if let Some(Part::Middle) = self.next {
+            self.streamer
+                .send(&[], Part::End, SEND_WAIT)
+                .map_err(radio_error)?;
+        }
+        self.next = None;
+        Ok(())
+    }
+
+    /// Drops what the radio said of earlier streams, lest it be taken as
+    /// news of the next.
+    fn forget(&mut self) -> Result<(), RadioError> {
+        while self.streamer.event().map_err(radio_error)?.is_some() {}
+        Ok(())
     }
 
     /// Passes on what the radio has said.
@@ -144,10 +153,15 @@ impl B200 {
 impl Transmitter for B200 {
     fn start(&mut self) -> Result<RadioTime, RadioError> {
         self.end()?;
+        self.forget()?;
         let now = nanos(lock(&self.controls).now().map_err(radio_error)?);
         let start = RadioTime(now.0 + LEAD);
         self.next = Some(Part::First(time(start)));
         Ok(start)
+    }
+
+    fn stop(&mut self) -> Result<(), RadioError> {
+        self.end()
     }
 
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {

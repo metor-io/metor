@@ -73,6 +73,10 @@ impl Transmitter for Quiet {
         Ok(RadioTime(0))
     }
 
+    fn stop(&mut self) -> Result<(), RadioError> {
+        Ok(())
+    }
+
     fn send(&mut self, _: &[Iq16]) -> Result<(), RadioError> {
         Ok(())
     }

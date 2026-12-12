@@ -211,6 +211,24 @@ fn test_radio_events_are_faults() {
 }
 
 #[test]
+fn test_a_fault_ends_the_stream_once() {
+    let mut bench = Bench::armed();
+    for _ in 0..2 {
+        bench.sender.apply(Input::Event(RadioEvent::Underrun));
+    }
+    assert_eq!(bench.radio.log().stops, 1);
+}
+
+#[test]
+fn test_a_stream_that_cannot_be_ended_is_still_left() {
+    let mut bench = Bench::armed();
+    bench.radio.log().stop_fails = true;
+    bench.sender.apply(Input::Event(RadioEvent::Underrun));
+    assert_eq!(bench.sender.next(bench.now()), None);
+    bench.assert_faulted(Fault::Underrun);
+}
+
+#[test]
 fn test_radio_errors_are_faults() {
     let error = RadioError::Driver(7);
     let mut bench = Bench::armed();
