@@ -81,6 +81,10 @@ impl RenderOnce for Avatar {
             .flex()
             .items_center()
             .justify_center()
+            // Initials are capitals, which the font sits a little up and left of the line's middle:
+            // half a pixel down and right on a 20px avatar centers them.
+            .pl(px(self.size * 0.05))
+            .pt(px(self.size * 0.05))
             .rounded(radius)
             .bg(theme.line_colors[self.color_index()])
             .text_size(px((self.size * 0.42).max(8.0)))
