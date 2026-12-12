@@ -1437,14 +1437,13 @@ impl Render for Inspector {
         }
         let panel = self.render_panel(window, cx);
         if self.dismissed {
+            // `panel_bounds` is in window coordinates, so the fading panel is anchored there: an
+            // absolute offset would count from wherever the host draws the inspector.
             let bounds = self.panel_bounds.unwrap_or_default();
             return deferred(
-                div()
-                    .absolute()
-                    .left(bounds.origin.x)
-                    .top(bounds.origin.y)
-                    .opacity(opacity)
-                    .child(panel),
+                anchored()
+                    .position(bounds.origin)
+                    .child(div().opacity(opacity).child(panel)),
             )
             .with_priority(1)
             .into_any_element();
