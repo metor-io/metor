@@ -7672,6 +7672,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-gnss-sdr"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-gnss-contracts",
+ "metor-gps-sim",
+ "metor-sdr",
+ "metor-sdr-contracts",
+ "prost",
+ "rustix 1.1.4",
+ "schemars",
+ "serde",
+ "tempfile",
+ "zerocopy",
+]
+
+[[package]]
 name = "metor-gps-sim"
 version = "0.14.2"
 dependencies = [

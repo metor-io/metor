@@ -30,6 +30,11 @@ gps-check:
   nix shell {{ gnss_sdr }} -c \
     cargo test --release -p metor-gps-sim --test gnss_sdr -- --ignored --test-threads 3
 
+# Run GNSS-SDR as the `gnss_sdr` system, fed the simulator's signal live. Takes two and a half minutes.
+gps-gnss-sdr:
+  nix shell {{ gnss_sdr }} -c \
+    cargo test --release -p metor-gnss-sdr --test pack -- --ignored --nocapture
+
 # Check that a B200 can stream. It sends only zeros, with no gain, for a minute.
 gps-b200:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
