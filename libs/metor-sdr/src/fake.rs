@@ -22,10 +22,12 @@ pub struct Log {
     pub pace: Option<Pace>,
     pub gain: Option<f64>,
     pub starts: usize,
+    pub stops: usize,
     pub last: Vec<Iq16>,
     pub event: Option<RadioEvent>,
     pub send_fails: bool,
     pub start_fails: bool,
+    pub stop_fails: bool,
     pub gain_fails: bool,
 }
 
@@ -82,6 +84,12 @@ impl Transmitter for Fake {
             sent: 0,
         };
         Ok(RadioTime(pace.start))
+    }
+
+    fn stop(&mut self) -> Result<(), RadioError> {
+        let mut log = self.log();
+        log.stops += 1;
+        result(log.stop_fails)
     }
 
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {
