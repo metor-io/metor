@@ -38,6 +38,13 @@ The whole network can reach that port, so run this only on one you trust.
 Stopping or aborting it stops the signal. After a fault, stop
 it, reset it, and start it again.
 
+Without a panel, the `channel` example commands it through the db, as a panel
+would. Starting it turns the RF on:
+
+```
+cargo run -p gps-bench-systems --example channel -- 127.0.0.1:2250 gps start
+```
+
 | Variable | Is | Or else |
 |---|---|---|
 | `METOR_GPS_BENCH` | `loopback` for the B200 to hear itself through GNSS-SDR | `hardware`, the NEO-M9N |
