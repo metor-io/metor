@@ -1,4 +1,5 @@
 //! A gallery of metor-gpui elements that runs in the browser: a sidebar of side tabs, a table,
+//! a kanban board with clamped titles and edge scrolling,
 //! a graph, a Gantt chart, pickers, a
 //! command palette, a banner and a modal.
 //!
@@ -7,18 +8,20 @@
 
 #![cfg_attr(target_family = "wasm", no_main)]
 
+mod board;
+
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Focusable, SharedString, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
+use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use metor_gpui::{
     Avatar, Banner, Column, ColumnSort, CommandRow, DatePicker, Icon, IconAssets, Inspector,
-    InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table, TableDelegate,
-    Tabs, Toasts, font_family, side_tab, side_tabs, theme,
+    InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table,
+    TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
-use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use smallvec::smallvec;
 use std::sync::Arc;
 
@@ -26,6 +29,9 @@ use std::sync::Arc;
 enum Page {
     Jobs,
     List,
+    Board,
+    Text,
+    EdgeScroll,
     Graph,
     Timeline,
     Pickers,
@@ -273,6 +279,8 @@ struct Gallery {
     page: Page,
     jobs: Entity<Table<Jobs>>,
     list: Entity<List<JobList>>,
+    board: Entity<board::BoardPage>,
+    edge: Entity<board::EdgePage>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
     labels: Entity<Inspector>,
@@ -293,6 +301,8 @@ impl Gallery {
             page: Page::Jobs,
             jobs: cx.new(|_| Table::new(Jobs)),
             list: cx.new(|cx| List::new(JobList { open: None }, cx)),
+            board: cx.new(board::BoardPage::new),
+            edge: cx.new(|_| board::EdgePage::new()),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
             labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
@@ -377,6 +387,9 @@ impl Render for Gallery {
         let page: AnyElement = match self.page {
             Page::Jobs => self.jobs.clone().into_any_element(),
             Page::List => self.list.clone().into_any_element(),
+            Page::Board => self.board.clone().into_any_element(),
+            Page::Text => board::clamped_text_page(cx),
+            Page::EdgeScroll => self.edge.clone().into_any_element(),
             Page::Graph => self.graph.clone().into_any_element(),
             Page::Timeline => self.gantt.clone().into_any_element(),
             Page::Pickers => self.pickers(cx),
@@ -386,6 +399,9 @@ impl Render for Gallery {
             .h_full()
             .child(self.tab(Page::Jobs, "Jobs", Icon::Job, cx))
             .child(self.tab(Page::List, "List", Icon::Queue, cx))
+            .child(self.tab(Page::Board, "Board", Icon::Dashboard, cx))
+            .child(self.tab(Page::Text, "Clamped text", Icon::Label, cx))
+            .child(self.tab(Page::EdgeScroll, "Edge scroll", Icon::VerticalChevrons, cx))
             .child(self.tab(Page::Graph, "Graph", Icon::Dag, cx))
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
             .child(self.tab(Page::Pickers, "Pickers", Icon::Search, cx))
