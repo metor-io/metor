@@ -51,7 +51,7 @@ custom panel view.
 | Test vehicle | A simple aircraft, in a new example |
 | Errors | C/N0 and noise, ionosphere scaled by altitude, troposphere, commanded faults |
 | RF path | Cabled, armed by the operator, with a power cap |
-| Validation | GNSS-SDR on IQ files, run locally, then a real receiver |
+| Validation | GNSS-SDR on IQ files, then live on the B200's own signal, then a real receiver |
 | Panel | Existing widgets and a preset |
 
 ## Prior art
@@ -84,9 +84,13 @@ quarter of the 19 cm L1 wavelength. This design steps every 1 ms.
 | `metor-sdr-contracts` | The frames a radio shares with other systems | Apache-2.0 |
 | `metor-sdr-uhd` | The B200 radio, over UHD's C API | GPL-3.0-or-later |
 | `metor-sdr-pack` | The `radio` system, and `rf_arm` | GPL-3.0-or-later |
+| `metor-gnss-contracts` | The frames any GNSS receiver writes | Apache-2.0 |
+| `metor-gnss-sdr` | The `gnss_sdr` system, which runs GNSS-SDR as a receiver | Apache-2.0 |
 
-The radio is being split from `gps_sim`, as [the plan](docs/plans/radio-split.md)
-says. Until it is, `gps_sim` drives the B200 itself.
+[The split plan](docs/plans/radio-split.md) moved the radio out of `gps_sim`
+and added GNSS-SDR as a receiver. GNSS-SDR is GPL-3.0 too, but it runs as a
+program of its own, fed through a FIFO and heard over UDP, so
+`metor-gnss-sdr` links none of it.
 
 The [`uhd`](https://docs.rs/uhd) crate's own docs say sending samples is not
 implemented, so `metor-sdr-uhd` carries its own bindings.
@@ -116,6 +120,11 @@ the gateway's db for commands.
 Both are cyclic rather than async because an async system cannot be behind a
 channel or raise alarms, and its adapter adds up to a cycle of delay. Only the
 RF thread can block, so a slow SDR never delays a cycle.
+
+With `receive`, `radio` also hears its own `RX2` port and writes what it
+hears to `received`. **`gnss_sdr`** feeds that to GNSS-SDR, and writes the
+same `GnssFix` and `GnssSky` as the u-blox driver, so a bench can check
+either. GNSS-SDR does not give azimuth or elevation, so those are NaN.
 
 ## Signal path
 

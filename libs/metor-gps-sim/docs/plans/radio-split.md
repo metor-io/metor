@@ -371,10 +371,32 @@ was fed 608.2 s, with no zeros, drop, restart, or bad packet, and made no
 fix. `gps_sim` made 608.2 s, none stale. At least 22.8 ms was waiting to
 leave. No alarm was raised, and stopping left no GNSS-SDR running.
 
+Armed, 2026-12-12, wired as in step 6 with a gain of 36.05 dB: the RF was on
+for 789 s. The first fix came 36.9 s after it, and `check` passed a minute
+later:
+
+| | |
+|---|---|
+| Fixes in the checked minute within 10 m | All of them, the worst 7.6 m off |
+| C/N0, less what was sent | -0.3 to -1.0 dB, then -0.3 to -1.1 dB |
+| Satellites in the fix, and PDOP | 7 or 8, and 1.6 to 1.9 |
+| Underruns, or blocks starved or unheard | None |
+| GNSS-SDR's zeros, drops, restarts, or bad packets | None |
+
+An earlier armed run, while the computer was also compiling, underran 17.7 s
+in, and faulted as it should. The radio then never recovered: a stream left
+open after a fault ran dry a second later, and the B200's report of that
+faulted the next stream after its first block. A faulted stream is now ended
+at once, and the B200 forgets old reports when it starts a stream. Silent,
+under a minute's full load, the radio underran 52 times and then streamed
+on, muted until armed again.
+
 - Silent: no block is lost, the B200 never underruns, and there is no fix.
 - Armed: with noise at 45 dB-Hz, the first fix comes within 90 s. Of the next
   60 s of fixes, 90% are within 10 m, and C/N0 is within 3 dB.
-- Stop loses every satellite.
+- After an underrun the radio streams again, and does not underrun.
+- Stop loses every satellite. Not yet run: the armed run above ended with
+  the RF on.
 
 ### 9. The software bench
 
