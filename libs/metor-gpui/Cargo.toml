@@ -15,6 +15,12 @@ jiff = "0.2"
 smallvec = "1"
 # Markdown documents (`Markdown`). No default features: the HTML writer and CLI aren't needed.
 pulldown-cmark = { version = "0.13", default-features = false }
+# The inspector's fuzzy filter.
+nucleo-matcher = "0.3"
+
+[features]
+# Inspector accessors for hosts' tests: its visible rows, selection and search field.
+test-support = []
 
 [dev-dependencies]
 gpui_platform.workspace = true

@@ -17,7 +17,7 @@ use super::view::ImageView;
 use crate::inspector::rows::{
     AccessorySpec, CommandRow, InspectorRow, RowAction, boxed_row, row_box,
 };
-use crate::views::value_box::ValueBox;
+use metor_gpui::inspector::value_box::ValueBox;
 use metor_gpui::{Theme, theme};
 
 /// Stretch presets: a label and the levels it sets.

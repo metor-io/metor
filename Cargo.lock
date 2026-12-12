@@ -7785,6 +7785,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "jiff",
+ "nucleo-matcher",
  "pulldown-cmark",
  "serde",
  "serde_json",

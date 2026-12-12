@@ -36,12 +36,6 @@ pub trait PanelThemeExt {
     /// (the hue `drop_target` tints with) at full strength.
     fn selection_ring(&self) -> Hsla;
 
-    /// The filled part of a scrubber, over its `bg_secondary` box. Derived
-    /// from the text colour so it reads against the box and against the
-    /// surfaces around it (an inspector's `bg_elevated`, a selected row's
-    /// `selection_bg`) in light themes and dark.
-    fn scrub_fill(&self) -> Hsla;
-
     /// Semi-transparent `bg_secondary` for plot chrome strips — the legend,
     /// the axis fills and a pane header laid over a plot — which dims the
     /// data running on beneath. Derived so it tracks whatever `bg_secondary`
@@ -179,10 +173,6 @@ impl PanelThemeExt for Theme {
             a: 1.0,
             ..self.drop_target
         }
-    }
-
-    fn scrub_fill(&self) -> Hsla {
-        Self::dim(self.text_primary, 0.2)
     }
 
     fn plot_chrome_bg(&self) -> Hsla {

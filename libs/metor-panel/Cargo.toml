@@ -138,3 +138,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+metor-gpui = { path = "../metor-gpui", features = ["test-support"] }

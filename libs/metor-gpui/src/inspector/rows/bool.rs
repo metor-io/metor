@@ -3,9 +3,9 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, MouseMoveEvent, SharedString, Window, prelude::*};
 
 use super::{InspectorRow, RowAction, row_base, row_label};
+use crate::Switch;
 use crate::inspector::drag_paint;
-use metor_gpui::Switch;
-use metor_gpui::theme;
+use crate::theme;
 
 /// Inspector row for a `bool` field, rendered as a [`Switch`].
 ///

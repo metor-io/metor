@@ -2,7 +2,6 @@
 //! the value by how far the pointer travels (ten times slower with Shift),
 //! and a fill and a hover handle show where the value sits in its range.
 
-use crate::theme::PanelThemeExt;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -11,12 +10,11 @@ use gpui::{
     Window, canvas, div, fill, prelude::*, px, relative, size,
 };
 
-use crate::views::value_box::{HEIGHT, HOVER_GROUP};
-use crate::views::value_strip::BOX_RADIUS;
-use metor_gpui::Theme;
+use crate::Theme;
+use crate::inspector::value_box::{BOX_RADIUS, HEIGHT, HOVER_GROUP};
 
 /// Called with each new value while the scrubber is dragged.
-pub(crate) type OnScrub = Arc<dyn Fn(f64, &mut Window, &mut App)>;
+pub type OnScrub = Arc<dyn Fn(f64, &mut Window, &mut App)>;
 
 /// Inset of the handle's track from the box's edges.
 const INSET: f32 = HEIGHT / 7.0;
@@ -24,7 +22,7 @@ const HANDLE_WIDTH: f32 = HEIGHT / 5.0;
 
 /// A value in `min..=max` and how a drag or an arrow key changes it.
 #[derive(Clone)]
-pub(crate) struct Scrubber {
+pub struct Scrubber {
     value: f64,
     min: f64,
     max: f64,
@@ -36,7 +34,7 @@ impl Scrubber {
     /// With `integer` every value stays whole: the step is at least one and
     /// Shift doesn't make it finer. Without `on_change` the box only shows
     /// where the value sits.
-    pub(crate) fn new(
+    pub fn new(
         value: f64,
         (min, max): (f64, f64),
         integer: bool,
@@ -57,13 +55,13 @@ impl Scrubber {
     }
 
     /// Whether a drag can change the value.
-    pub(crate) fn scrubs(&self) -> bool {
+    pub fn scrubs(&self) -> bool {
         self.ranged() && self.on_change.is_some()
     }
 
     /// The power of ten nearest a hundredth of the range (0.01 across
     /// `0..1`, 10 across `0..1000`), and at least one for an integer.
-    pub(crate) fn step(&self) -> f64 {
+    pub fn step(&self) -> f64 {
         let step = match self.ranged() {
             true => 10f64.powf(((self.max - self.min) / 100.0).log10().floor()),
             false => 1.0,
@@ -80,7 +78,7 @@ impl Scrubber {
     }
 
     /// The value as text, to the step's decimal places.
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         format_value(self.value, self.step())
     }
 
@@ -102,7 +100,7 @@ impl Scrubber {
 
     /// The value one step from the current one, up for a positive
     /// `direction`: what an arrow key does.
-    pub(crate) fn nudged(&self, direction: f64, fine: bool) -> f64 {
+    pub fn nudged(&self, direction: f64, fine: bool) -> f64 {
         let step = self.step_for(fine);
         self.settle(self.start() + direction.signum() * step, step)
     }
@@ -126,7 +124,7 @@ impl Scrubber {
 
     /// The box's fill, from its left edge to the value's fraction of its
     /// width.
-    pub(crate) fn fill(&self, theme: &Theme) -> impl IntoElement + use<> {
+    pub fn fill(&self, theme: &Theme) -> impl IntoElement + use<> {
         let (fraction, color) = (self.fraction(), theme.scrub_fill());
         canvas(
             |_, _, _| {},
@@ -160,7 +158,7 @@ impl Scrubber {
     }
 
     /// A thin handle at the value's place, shown while the box is hovered.
-    pub(crate) fn handle(&self, theme: &Theme) -> impl IntoElement + use<> {
+    pub fn handle(&self, theme: &Theme) -> impl IntoElement + use<> {
         let handle = div()
             .debug_selector(|| "scrubber-handle".into())
             .absolute()
@@ -182,7 +180,7 @@ impl Scrubber {
     }
 
     /// Make a drag across `el` scrub the value.
-    pub(crate) fn attach(self, el: Stateful<gpui::Div>) -> Stateful<gpui::Div> {
+    pub fn attach(self, el: Stateful<gpui::Div>) -> Stateful<gpui::Div> {
         let Some(on_change) = self.on_change.clone() else {
             return el;
         };

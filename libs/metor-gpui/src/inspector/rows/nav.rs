@@ -1,8 +1,8 @@
 use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
 
 use super::{InspectorRow, RowAction, row_base};
-use metor_gpui::Icon;
-use metor_gpui::theme;
+use crate::Icon;
+use crate::theme;
 
 /// Drill-down row whose child page is rebuilt from scratch on every
 /// activation.
@@ -97,7 +97,9 @@ impl NavRow {
         self
     }
 
-    pub(crate) fn with_identity(mut self, identity: SharedString) -> Self {
+    /// Key the row by `identity` rather than its label, for rows whose label
+    /// can repeat or change while a live palette rebuilds.
+    pub fn with_identity(mut self, identity: SharedString) -> Self {
         self.identity = Some(identity);
         self
     }

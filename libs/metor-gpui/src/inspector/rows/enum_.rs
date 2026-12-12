@@ -3,8 +3,8 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
 
 use super::{CommandRow, InspectorRow, RowAction, row_base, row_label, row_value};
-use metor_gpui::Icon;
-use metor_gpui::theme;
+use crate::Icon;
+use crate::theme;
 
 /// Inspector row for an enum field.
 ///
