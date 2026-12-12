@@ -1,11 +1,13 @@
 """Sends a u-blox receiver the GPS signals of a site, over a cable, and checks
-the fixes it makes of them.
+the fixes it makes of them. With `METOR_GPS_BENCH=loopback`, the B200 hears
+itself instead, and GNSS-SDR is the receiver.
 
 The RF is off until `rf_arm` is started on the `gps` channel, from a panel on
 2250. See the README before connecting anything."""
 
 import os
 
+from gnss_sdr_pack import GnssSdr
 from gps_bench_pack import Check, Site
 from gps_sim_pack import GpsSim
 from metor_config import (
@@ -26,6 +28,7 @@ from ublox_pack import Ublox
 # `METOR_GPS_BENCH_PORTS=pub,db` moves the two ports.
 p_pub, p_db = os.environ.get("METOR_GPS_BENCH_PORTS", "2240,2250").split(",")
 port = os.environ.get("METOR_GPS_BENCH_RECEIVER", "/dev/ttyACM0")
+loopback = os.environ.get("METOR_GPS_BENCH", "hardware") == "loopback"
 
 # The attenuators fitted between the B200 and the receiver.
 ATTENUATION_DB = 30.0
@@ -56,11 +59,18 @@ radio = bench.add(
         frequency_hz=L1_HZ,
         attenuation_db=ATTENUATION_DB,
         signal_dbfs=GPS_SIGNAL_DBFS,
+        receive=loopback,
     ),
 )
 radio_state.connect(radio.state)
-uart = bench.resource("receiver", Tty(port, baud=115_200))
-receiver = bench.add("receiver", Ublox(uart=uart, cold_start=True, gps_only=True))
+if loopback:
+    receiver = bench.add("receiver", GnssSdr(received=radio.received))
+    # GNSS-SDR's fixes are not a u-blox's: a minute of them, 90% within 10 m.
+    limits = dict(run_for=60.0, max_error=20.0, usual_error=10.0, usual_share=0.9)
+else:
+    uart = bench.resource("receiver", Tty(port, baud=115_200))
+    receiver = bench.add("receiver", Ublox(uart=uart, cold_start=True, gps_only=True))
+    limits = {}
 check = bench.add(
     "check",
     Check(
@@ -69,13 +79,15 @@ check = bench.add(
         sim_sky=sim.sky,
         gnss_fix=receiver.gnss_fix,
         gnss_sky=receiver.gnss_sky,
+        **limits,
     ),
 )
 channels = bench.add("channels", ChannelRegistry())
 
-# Everything but the samples, which would be 58 GB an hour.
+# Everything but the samples, which would be 58 GB an hour each way.
 published = [site, arm, sim.sim_status, sim.sky, sim.alarm_raised, sim.alarm_cleared, sim.log]
-published += [sim.status, radio, receiver, check, channels]
+published += [sim.status, radio.state, radio.alarm_raised, radio.alarm_cleared, radio.log]
+published += [radio.status, receiver, check, channels]
 # The db serves the whole network, and anyone who reaches it can turn the RF on.
 pub = bench.add("pub", Publish(published, transport=Listen(f"127.0.0.1:{p_pub}")))
 ground = Target(cycle_rate=100.0, namespace="ground")
