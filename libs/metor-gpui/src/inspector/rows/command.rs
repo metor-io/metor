@@ -13,7 +13,7 @@ use crate::{Avatar, Icon, Theme, theme};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Leading {
     Icon(Icon, Hsla),
-    /// A filled dot, such as a label's color.
+    /// A small filled square, such as a label's color.
     Swatch(Hsla),
     /// A user's avatar, drawn 16 pixels across.
     Avatar(Avatar),
@@ -25,7 +25,7 @@ impl Leading {
             Self::Icon(icon, color) => icon.svg(14.0, color).into_any_element(),
             Self::Swatch(color) => div()
                 .size(px(10.0))
-                .rounded_full()
+                .rounded(px(2.0))
                 .bg(color)
                 .border_1()
                 .border_color(Theme::dim(theme.text_primary, 0.2))
