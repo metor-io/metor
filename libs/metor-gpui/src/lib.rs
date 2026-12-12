@@ -11,9 +11,12 @@
 
 mod avatar;
 mod banner;
+pub mod board;
 pub mod button;
 pub mod chord;
+mod clamped_text;
 mod date_picker;
+pub mod drag;
 mod fonts;
 pub mod fuzzy;
 pub mod gantt;
@@ -48,16 +51,18 @@ use gpui::{App, Modifiers};
 
 pub use avatar::Avatar;
 pub use banner::Banner;
+pub use board::{Board, BoardDelegate, BoardEvent};
+pub use clamped_text::ClampedText;
 pub use date_picker::{DatePicker, DatePickerEvent};
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
+pub use inspector::rows::{CommandRow, Leading};
 pub use inspector::{Inspector, InspectorMode};
 pub use list::{List, ListDelegate, ListRow, state_badge, state_icon};
 pub use markdown::Markdown;
 pub use modal::{DialogButton, Modal};
 pub use motion::{Fade, MotionPreference, Reveal};
 pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
-pub use inspector::rows::{CommandRow, Leading};
 pub use pill::{Pill, PillKind};
 pub use progress::ProgressBar;
 pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
