@@ -411,18 +411,32 @@ impl<K: Hash + Eq + Clone> Glide<K> {
         held: bool,
         cx: &App,
     ) -> bool {
-        self.step(spans, held || !enabled(cx), Instant::now())
+        let held = held || !enabled(cx);
+        self.step(spans.into_iter().map(|(k, s)| (k, s, held)), Instant::now())
+    }
+
+    /// As [`track`](Self::track), with each span held or not on its own, as a dragged row
+    /// follows the pointer while the rows around it ease out of its way.
+    pub fn track_each(
+        &mut self,
+        spans: impl IntoIterator<Item = (K, (f32, f32), bool)>,
+        cx: &App,
+    ) -> bool {
+        let still = !enabled(cx);
+        self.step(
+            spans.into_iter().map(|(k, s, held)| (k, s, held || still)),
+            Instant::now(),
+        )
     }
 
     fn step(
         &mut self,
-        spans: impl IntoIterator<Item = (K, (f32, f32))>,
-        held: bool,
+        spans: impl IntoIterator<Item = (K, (f32, f32), bool)>,
         now: Instant,
     ) -> bool {
         let mut shown = HashMap::new();
         let mut moving = HashMap::new();
-        for (key, target) in spans {
+        for (key, target, held) in spans {
             match self.shown.get(&key) {
                 Some(&old) if old != target && !held => {
                     moving.insert(key.clone(), (self.sample(&key, old, now), now));
@@ -512,15 +526,15 @@ mod tests {
     fn a_glide_eases_a_changed_span_from_where_it_was_drawn() {
         let start = Instant::now();
         let mut glide = Glide::default();
-        assert!(!glide.step([("a", (0.0, 4.0))], false, start));
-        assert!(glide.step([("a", (10.0, 14.0))], false, start));
+        assert!(!glide.step([("a", (0.0, 4.0), false)], start));
+        assert!(glide.step([("a", (10.0, 14.0), false)], start));
         assert_eq!(glide.value(&"a", (10.0, 14.0)), (0.0, 4.0));
         let mid = start + ROW_SLIDE / 2;
-        glide.step([("a", (10.0, 14.0))], false, mid);
+        glide.step([("a", (10.0, 14.0), false)], mid);
         let (s, _) = glide.value(&"a", (10.0, 14.0));
         assert!(s > 5.0 && s < 10.0);
-        assert!(!glide.step([("a", (10.0, 14.0))], false, start + ROW_SLIDE));
-        assert!(!glide.step([("a", (20.0, 24.0))], true, start + ROW_SLIDE));
+        assert!(!glide.step([("a", (10.0, 14.0), false)], start + ROW_SLIDE));
+        assert!(!glide.step([("a", (20.0, 24.0), true)], start + ROW_SLIDE));
         assert_eq!(glide.value(&"a", (20.0, 24.0)), (20.0, 24.0));
     }
 

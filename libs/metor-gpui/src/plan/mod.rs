@@ -15,7 +15,7 @@ mod geometry;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 use std::time::Duration;
@@ -37,7 +37,7 @@ pub use geometry::{
 use crate::drag::EdgeScroll;
 use crate::row::{ACCENT_FILL, PILL_RADIUS, measure};
 use crate::{CONTROL_RADIUS, Glide, Slide, Theme, theme, ui_px, ui_scale};
-use geometry::{Anchor, LINK_RADIUS, Place};
+use geometry::{Anchor, LINK_RADIUS};
 
 /// How far the pointer moves before a press becomes a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
@@ -281,11 +281,21 @@ enum Gesture<R> {
         end: End,
         to: Option<(R, End)>,
     },
+    /// Rows lifted by their labels: the others part to open a gap where they would land, as a
+    /// board's cards make room.
     Reorder {
         rows: Vec<R>,
         target: Option<(RowTarget<R>, bool)>,
-        /// The row index and place, for drawing.
-        at: Option<(usize, Place)>,
+        /// The gap's place among the rows not dragged.
+        slot: usize,
+        /// The slot the rows were lifted from, where a drop changes nothing.
+        home: usize,
+        /// The row a drop into would nest them under, by index.
+        into: Option<usize>,
+        /// How far below the first dragged row's top the press was, in pixels.
+        grab: f32,
+        /// Whether the rows have lifted: once the delegate takes a place for them.
+        lifted: bool,
     },
     Label {
         width: f32,
@@ -305,6 +315,14 @@ struct Hover {
     /// The day under the pointer on an undated row.
     undated: Option<i32>,
     link: Option<u64>,
+}
+
+/// Where a reorder aims: the gap's slot, the row a drop into would nest under, and what a
+/// drop would report.
+struct Aim<R> {
+    slot: usize,
+    into: Option<usize>,
+    target: Option<RowTarget<R>>,
 }
 
 /// A planning Gantt over a [`PlanDelegate`].
@@ -337,6 +355,8 @@ pub struct Plan<D: PlanDelegate> {
     slide: Slide<D::Row>,
     /// Bars easing to new days as their dates change.
     glide: Glide<D::Row>,
+    /// Rows parting around lifted ones, and the lifted ones following the pointer, in rows.
+    lift: Glide<D::Row>,
     focus: FocusHandle,
 }
 
@@ -372,6 +392,7 @@ impl<D: PlanDelegate> Plan<D> {
             edge: None,
             slide: Slide::default(),
             glide: Glide::default(),
+            lift: Glide::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -907,11 +928,28 @@ impl<D: PlanDelegate> Plan<D> {
                     end,
                     to: None,
                 },
-                Press::Label(row) => Gesture::Reorder {
-                    rows: self.delegate.drag_rows(&row),
-                    target: None,
-                    at: None,
-                },
+                Press::Label(row) => {
+                    let dragged = self.delegate.drag_rows(&row);
+                    let first = rows
+                        .iter()
+                        .position(|r| dragged.contains(&r.id))
+                        .unwrap_or(0);
+                    let home = self
+                        .others(&dragged)
+                        .iter()
+                        .take_while(|&&i| i < first)
+                        .count();
+                    let (_, ay) = self.local(*at);
+                    Gesture::Reorder {
+                        rows: dragged,
+                        target: None,
+                        slot: home,
+                        home,
+                        into: None,
+                        grab: ay + self.top - first as f32 * self.row_height(),
+                        lifted: false,
+                    }
+                }
                 Press::LabelEdge => Gesture::Label {
                     width: self.label_width,
                     at: at.x,
@@ -932,8 +970,10 @@ impl<D: PlanDelegate> Plan<D> {
             Some(Gesture::Link { from, .. }) => self.link_target(x, y, from),
             _ => None,
         };
-        let reorder_at =
-            geometry::drop_at(y + self.top, self.row_height(), self.delegate.rows().len());
+        let aim = match &self.gesture {
+            Some(Gesture::Reorder { rows, slot, .. }) => Some(self.aim(rows, *slot, y + self.top)),
+            _ => None,
+        };
         let ui = self.ui;
         let day_width = self.day_width();
         let mut emit = None;
@@ -972,22 +1012,19 @@ impl<D: PlanDelegate> Plan<D> {
                     });
                 }
             }
-            Some(Gesture::Reorder { rows, target, at }) => {
-                let rows_all = self.delegate.rows();
-                *at = reorder_at;
-                *target = reorder_at.and_then(|(ix, place)| {
-                    let id = rows_all[ix].id.clone();
-                    if rows.contains(&id) {
-                        return None;
-                    }
-                    let t = match place {
-                        Place::Before => RowTarget::Before(id),
-                        Place::After => RowTarget::After(id),
-                        Place::Into => RowTarget::Into(id),
-                    };
-                    let allowed = self.delegate.can_reorder(rows, &t);
-                    Some((t, allowed))
-                });
+            Some(Gesture::Reorder {
+                target,
+                slot,
+                into,
+                lifted,
+                ..
+            }) => {
+                if let Some(aim) = aim {
+                    *slot = aim.slot;
+                    *into = aim.into;
+                    *lifted |= aim.target.is_some();
+                    *target = aim.target.map(|t| (t, true));
+                }
             }
             Some(Gesture::Label { width, at }) => {
                 let dx = f32::from(pointer.x - *at) / ui;
@@ -1061,11 +1098,15 @@ impl<D: PlanDelegate> Plan<D> {
                 },
                 None => PlanEvent::Canceled,
             }),
+            // Dropped where they were lifted from, the rows stay put.
             Gesture::Reorder {
                 rows,
                 target: Some((target, true)),
+                slot,
+                home,
+                into,
                 ..
-            } => cx.emit(PlanEvent::Reordered { rows, target }),
+            } if into.is_some() || slot != home => cx.emit(PlanEvent::Reordered { rows, target }),
             Gesture::Reorder { .. } | Gesture::Label { .. } | Gesture::Pan { .. } => {}
         }
         cx.notify();
@@ -1113,15 +1154,142 @@ impl<D: PlanDelegate> Plan<D> {
 
     /// The top of row `ix` of `rows` in plot coordinates, where it is sliding to.
     fn row_top(&self, ix: usize, rows: &[PlanRow<D::Row>]) -> f32 {
-        let offset = rows.get(ix).map_or(0.0, |r| self.slide.offset(&r.id));
+        let offset = rows.get(ix).map_or(0.0, |r| {
+            self.slide.offset(&r.id) + self.lift.value(&r.id, (0.0, 0.0)).0
+        });
         (ix as f32 + offset) * self.row_height() - self.top
     }
 
-    /// `visible` widened by the rows sliding in from outside it.
+    /// `visible` widened by the rows sliding in from outside it, or parting for lifted ones.
     fn widen(&self, visible: Range<usize>) -> Range<usize> {
-        let reach = self.slide.reach();
+        let lifted = match &self.gesture {
+            Some(Gesture::Reorder { rows, .. }) => rows.len(),
+            _ => 0,
+        };
+        let reach = self.slide.reach() + lifted;
         let len = self.delegate.rows().len();
         visible.start.saturating_sub(reach)..(visible.end + reach).min(len)
+    }
+
+    /// The indices of the rows not among `dragged`, in order.
+    fn others(&self, dragged: &[D::Row]) -> Vec<usize> {
+        let dragged: HashSet<&D::Row> = dragged.iter().collect();
+        let rows = self.delegate.rows();
+        (0..rows.len())
+            .filter(|&ix| !dragged.contains(&rows[ix].id))
+            .collect()
+    }
+
+    /// Where a reorder of `dragged`, its gap at `slot`, aims with the pointer at content y `y`.
+    ///
+    /// The pointer is read against the rows as they are drawn, parted around the gap, so the gap
+    /// holds still under it. The top or bottom quarter of a row moves the gap before or after
+    /// it; its middle aims a drop into it, the gap staying put. A place the delegate refuses
+    /// leaves the gap where it was.
+    fn aim(&self, dragged: &[D::Row], slot: usize, y: f32) -> Aim<D::Row> {
+        let rows = self.delegate.rows();
+        let others = self.others(dragged);
+        let m = others.len();
+        let h = self.row_height();
+        let n = dragged.len() as f32;
+        let allowed = |t: &RowTarget<D::Row>| self.delegate.can_reorder(dragged, t);
+        // A gap is before the row under it or, where the delegate refuses that (a section
+        // header, say), after the row over it.
+        let place = |s: usize| {
+            let before = others
+                .get(s)
+                .map(|&ix| RowTarget::Before(rows[ix].id.clone()));
+            let after = s
+                .checked_sub(1)
+                .and_then(|a| others.get(a))
+                .map(|&ix| RowTarget::After(rows[ix].id.clone()));
+            [before, after].into_iter().flatten().find(|t| allowed(t))
+        };
+        let stay = Aim {
+            slot,
+            into: None,
+            target: place(slot),
+        };
+        let gap = (slot as f32 * h, (slot as f32 + n) * h);
+        if m == 0 || (gap.0..gap.1).contains(&y) {
+            return stay;
+        }
+        // The row under the pointer, among the others, and how far down it the pointer is.
+        let at = if y < gap.0 { y / h } else { y / h - n }.max(0.0);
+        let p = at.floor() as usize;
+        let within = at - at.floor();
+        let next = if p >= m {
+            m
+        } else if within < 0.25 {
+            p
+        } else if within > 0.75 {
+            p + 1
+        } else {
+            let into = RowTarget::Into(rows[others[p]].id.clone());
+            if !allowed(&into) {
+                return stay;
+            }
+            return Aim {
+                slot,
+                into: Some(others[p]),
+                target: Some(into),
+            };
+        };
+        match place(next) {
+            Some(target) => Aim {
+                slot: next,
+                into: None,
+                target: Some(target),
+            },
+            None => stay,
+        }
+    }
+
+    /// How far each of `shown` is displaced this frame while rows are lifted, in rows, and
+    /// whether it follows the pointer rather than easing: the lifted rows hang under the
+    /// pointer, and the others part around the gap.
+    fn lift(&self, shown: &[usize]) -> Vec<(D::Row, (f32, f32), bool)> {
+        let rows = self.delegate.rows();
+        let lifted = match &self.gesture {
+            Some(Gesture::Reorder {
+                rows: dragged,
+                slot,
+                grab,
+                lifted: true,
+                ..
+            }) => Some((dragged, *slot, *grab)),
+            _ => None,
+        };
+        let Some((dragged, slot, grab)) = lifted else {
+            return shown
+                .iter()
+                .map(|&ix| (rows[ix].id.clone(), (0.0, 0.0), false))
+                .collect();
+        };
+        let h = self.row_height();
+        let mut at: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| dragged.contains(&r.id))
+            .map(|(ix, _)| ix)
+            .collect();
+        at.sort_unstable();
+        let pointer = (self.local(self.pointer).1 + self.top - grab) / h;
+        let n = dragged.len();
+        shown
+            .iter()
+            .map(|&ix| {
+                let id = rows[ix].id.clone();
+                if let Some(k) = dragged.iter().position(|d| *d == id) {
+                    let d = pointer + k as f32 - ix as f32;
+                    return (id, (d, d), true);
+                }
+                let p = ix - at.partition_point(|&a| a < ix);
+                let v = if p >= slot { p + n } else { p };
+                let d = v as f32 - ix as f32;
+                (id, (d, d), false)
+            })
+            .collect()
     }
 
     /// The ruler's two rows of unit labels and the today marker.
@@ -1207,16 +1375,26 @@ impl<D: PlanDelegate> Plan<D> {
     /// The labels of `rows` at their places, `visible` of them.
     fn labels(
         &mut self,
-        visible: Range<usize>,
+        shown: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = theme(cx);
         let h = self.row_height();
-        let rows: Vec<PlanRow<D::Row>> = self.delegate.rows()[visible.clone()].to_vec();
+        let rows: Vec<PlanRow<D::Row>> = shown
+            .iter()
+            .map(|&ix| self.delegate.rows()[ix].clone())
+            .collect();
+        let lifted = match &self.gesture {
+            Some(Gesture::Reorder {
+                rows, lifted: true, ..
+            }) => rows.clone(),
+            _ => Vec::new(),
+        };
         let mut out = Vec::with_capacity(rows.len());
-        for (ix, row) in visible.zip(rows) {
+        for (&ix, row) in shown.iter().zip(rows) {
             let selected = self.selected.as_ref() == Some(&row.id);
+            let raised = lifted.contains(&row.id);
             let content = match &row.span {
                 Span::Section(text) => div()
                     .text_size(ui_px(11.0))
@@ -1239,32 +1417,41 @@ impl<D: PlanDelegate> Plan<D> {
                     .pr(ui_px(8.0))
                     .opacity(self.slide.opacity(&row.id))
                     .when(selected, |d| d.bg(theme.selection_bg))
+                    // A lifted row is raised, as a dragged card is.
+                    .when(raised, |d| {
+                        d.bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_primary)
+                            .rounded(ui_px(CONTROL_RADIUS))
+                    })
                     .child(content)
                     .into_any_element(),
             );
         }
         if let Some(Gesture::Reorder {
-            at: Some((ix, place)),
-            target: Some((_, true)),
+            into: Some(ix),
+            lifted: true,
             ..
         }) = &self.gesture
         {
-            let y = *ix as f32 * h - self.top;
-            let marker = match place {
-                Place::Into => div().top(px(y)).h(px(h)).bg(theme.drop_fill()),
-                Place::Before => div().top(px(y - 1.0)).h(px(2.0)).bg(theme.drop_outline()),
-                Place::After => div()
-                    .top(px(y + h - 1.0))
-                    .h(px(2.0))
-                    .bg(theme.drop_outline()),
-            };
-            out.push(marker.absolute().left_0().right_0().into_any_element());
+            let y = self.row_top(*ix, self.delegate.rows());
+            out.insert(
+                0,
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(y))
+                    .h(px(h))
+                    .bg(theme.drop_fill())
+                    .into_any_element(),
+            );
         }
         out
     }
 
     /// What the plot paints this frame, in plot coordinates.
-    fn scene(&self, visible: Range<usize>, theme: &Theme) -> Scene {
+    fn scene(&self, shown: &[usize], theme: &Theme) -> Scene {
         let rows = self.delegate.rows();
         let h = self.row_height();
         let width = self.plot_width();
@@ -1284,9 +1471,18 @@ impl<D: PlanDelegate> Plan<D> {
                 .filter(|x| (0.0..width).contains(x)),
             ..Scene::default()
         };
-        for ix in visible {
+        let lifted = match &self.gesture {
+            Some(Gesture::Reorder {
+                rows, lifted: true, ..
+            }) => rows.as_slice(),
+            _ => &[],
+        };
+        for &ix in shown {
             let row = &rows[ix];
             let y = self.row_top(ix, rows);
+            if lifted.contains(&row.id) {
+                scene.raised.push((y, h));
+            }
             let shown = self.slide.opacity(&row.id);
             let centre = y + h / 2.0;
             let selected = self.selected.as_ref() == Some(&row.id);
@@ -1356,17 +1552,12 @@ impl<D: PlanDelegate> Plan<D> {
             scene.drawing = Some(((x, y), self.local(self.pointer)));
         }
         if let Some(Gesture::Reorder {
-            at: Some((ix, place)),
-            target: Some((_, true)),
+            into: Some(ix),
+            lifted: true,
             ..
         }) = &self.gesture
         {
-            let y = *ix as f32 * h - self.top;
-            scene.reorder = Some(match place {
-                Place::Into => (y, h, true),
-                Place::Before => (y - 1.0, 2.0, false),
-                Place::After => (y + h - 1.0, 2.0, false),
-            });
+            scene.into = Some((self.row_top(*ix, rows), h));
         }
         scene
     }
@@ -1440,8 +1631,10 @@ struct Scene {
     links: Vec<LinkShape>,
     /// A link being drawn, from its anchor to the pointer.
     drawing: Option<((f32, f32), (f32, f32))>,
-    /// A reorder marker: top, height, and whether it tints a row rather than drawing a line.
-    reorder: Option<(f32, f32, bool)>,
+    /// The row a drop into would nest lifted rows under: top and height.
+    into: Option<(f32, f32)>,
+    /// Lifted rows' tops and heights, drawn raised under their bars.
+    raised: Vec<(f32, f32)>,
 }
 
 impl Scene {
@@ -1454,7 +1647,7 @@ impl Scene {
         if let Some((y, h)) = self.select {
             window.paint_quad(fill(rect(0.0, y, width, h), theme.selection_bg));
         }
-        if let Some((y, h, true)) = self.reorder {
+        if let Some((y, h)) = self.into {
             window.paint_quad(fill(rect(0.0, y, width, h), theme.drop_fill()));
         }
         for &x in &self.grid {
@@ -1522,6 +1715,17 @@ impl Scene {
                 color,
             ));
         }
+        // A lifted row rides raised across the plot, as its label does, under its bar.
+        for &(y, h) in &self.raised {
+            window.paint_quad(quad(
+                rect(0.0, y, width, h),
+                px(CONTROL_RADIUS * ui),
+                theme.bg_elevated,
+                px(1.0),
+                theme.border_primary,
+                BorderStyle::Solid,
+            ));
+        }
         for bar in &self.bars {
             let (x, y, w, h) = bar.bounds;
             let border = if bar.selected { 1.5 } else { 1.0 };
@@ -1556,9 +1760,6 @@ impl Scene {
             if let Ok(path) = path.build() {
                 window.paint_path(path, theme.drop_outline());
             }
-        }
-        if let Some((y, h, false)) = self.reorder {
-            window.paint_quad(fill(rect(0.0, y, width, h), theme.drop_outline()));
         }
         if let Some(x) = self.today {
             window.paint_quad(fill(
@@ -1600,8 +1801,26 @@ impl<D: PlanDelegate> Render for Plan<D> {
         if self.glide.track(spans, self.gesture.is_some(), cx) {
             window.request_animation_frame();
         }
-        let labels = self.labels(visible.clone(), window, cx);
-        let scene = self.scene(visible, &theme);
+        // Lifted rows draw wherever they are in the list, and last, so they ride above the rest.
+        let lifted: Vec<D::Row> = match &self.gesture {
+            Some(Gesture::Reorder {
+                rows, lifted: true, ..
+            }) => rows.clone(),
+            _ => Vec::new(),
+        };
+        let mut shown: Vec<usize> = visible
+            .filter(|&ix| !lifted.contains(&self.delegate.rows()[ix].id))
+            .collect();
+        shown.extend(
+            lifted
+                .iter()
+                .filter_map(|id| self.delegate.rows().iter().position(|r| r.id == *id)),
+        );
+        if self.lift.track_each(self.lift(&shown), cx) {
+            window.request_animation_frame();
+        }
+        let labels = self.labels(&shown, window, cx);
+        let scene = self.scene(&shown, &theme);
         let ruler = self.ruler(self.plot_width(), &theme, window);
         let label_width = ui_px(self.label_width);
         let entity = cx.entity().downgrade();

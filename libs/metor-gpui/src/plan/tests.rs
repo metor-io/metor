@@ -414,3 +414,40 @@ fn reordered_rows_slide_from_their_old_places(cx: &mut gpui::TestAppContext) {
     let top = h.read(|p| p.row_top(0, p.delegate.rows()));
     assert!(top > 0.0, "row 1 jumped to the top");
 }
+
+#[gpui::test]
+fn a_lifted_row_opens_a_gap_where_it_would_land(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, Rows::new());
+    let row = h.read(|p| p.row_height());
+    // Into the bottom quarter of row 2, drawn a row lower while row 0 is lifted out above it.
+    let from = h.label(0);
+    let to = h.label(2) + point(px(0.0), px(0.4 * row));
+    h.drag(from, to, 8, true);
+    let (slot, lifted) = h.read(|p| match &p.gesture {
+        Some(Gesture::Reorder { slot, lifted, .. }) => (*slot, *lifted),
+        _ => (usize::MAX, false),
+    });
+    assert_eq!((slot, lifted), (2, true));
+    h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    h.cx.refresh().unwrap();
+    assert_eq!(
+        h.events().last(),
+        Some(&PlanEvent::Reordered {
+            rows: vec![0],
+            target: RowTarget::Before(3)
+        })
+    );
+}
+
+#[gpui::test]
+fn a_row_dropped_where_it_was_lifted_from_stays(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, Rows::new());
+    let from = h.label(1);
+    let to = from + point(px(0.0), px(8.0));
+    h.drag(from, to, 4, false);
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, PlanEvent::Reordered { .. }))
+    );
+}

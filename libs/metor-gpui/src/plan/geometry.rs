@@ -206,36 +206,6 @@ pub fn row_at(y: f32, height: f32, len: usize) -> Option<usize> {
     (ix < len).then_some(ix)
 }
 
-/// Where a label dropped at content y `y` lands among `len` rows: before a row in its upper
-/// quarter, after it in its lower quarter, and into it between. Below the last row is after it.
-pub fn drop_at(y: f32, height: f32, len: usize) -> Option<(usize, Place)> {
-    if len == 0 || height <= 0.0 {
-        return None;
-    }
-    let y = y.max(0.0);
-    let ix = (y / height) as usize;
-    if ix >= len {
-        return Some((len - 1, Place::After));
-    }
-    let within = y / height - ix as f32;
-    let place = if within < 0.25 {
-        Place::Before
-    } else if within > 0.75 {
-        Place::After
-    } else {
-        Place::Into
-    };
-    Some((ix, place))
-}
-
-/// Where a dragged label lands relative to a row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    Before,
-    After,
-    Into,
-}
-
 /// Which end of a bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum End {
@@ -427,15 +397,6 @@ mod tests {
         assert_eq!(row_at(-1.0, 32.0, 5), None);
         assert_eq!(row_at(40.0, 32.0, 5), Some(1));
         assert_eq!(row_at(160.0, 32.0, 5), None);
-    }
-
-    #[test]
-    fn a_label_drops_before_into_or_after_a_row() {
-        assert_eq!(drop_at(33.0, 32.0, 5), Some((1, Place::Before)));
-        assert_eq!(drop_at(48.0, 32.0, 5), Some((1, Place::Into)));
-        assert_eq!(drop_at(62.0, 32.0, 5), Some((1, Place::After)));
-        assert_eq!(drop_at(999.0, 32.0, 5), Some((4, Place::After)));
-        assert_eq!(drop_at(0.0, 32.0, 0), None);
     }
 
     #[test]
