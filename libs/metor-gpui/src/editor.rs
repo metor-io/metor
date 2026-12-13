@@ -8,6 +8,7 @@
 //! document, and takes the editor's changes with [`TextField::take_edits`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -17,11 +18,11 @@ use gpui::{
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels,
     Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, WeakEntity, Window,
-    WrappedLine, fill, point, px, relative, size,
+    WindowTextSystem, WrappedLine, fill, point, px, relative, size,
 };
 
 use crate::markdown::Highlight;
-use crate::markdown::highlight::{LineKind, Style as RunStyle};
+use crate::markdown::highlight::{Line, LineKind, Style as RunStyle};
 use crate::row::PILL_RADIUS;
 use crate::text_field::{Interactive, caret_visible, cursor_width, listen_for_mouse};
 use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, TextField, TextFieldHost, theme};
@@ -117,15 +118,15 @@ impl Editor {
         self
     }
 
-    /// The highlight of the current text, computed once per change.
+    /// The highlight of the current text, computed once per change from the last one.
     pub fn highlight(&self) -> Rc<Highlight> {
         let mut cache = self.cache.borrow_mut();
-        if let Some((text, highlight)) = cache.as_ref()
-            && *text == self.field.text
-        {
-            return highlight.clone();
-        }
-        let highlight = Rc::new(Highlight::new(&self.field.text));
+        let highlight = match cache.as_ref() {
+            Some((text, highlight)) if *text == self.field.text => return highlight.clone(),
+            Some((text, highlight)) => highlight.edited(text, &self.field.text),
+            None => Highlight::new(&self.field.text),
+        };
+        let highlight = Rc::new(highlight);
         *cache = Some((self.field.text.clone(), highlight.clone()));
         highlight
     }
@@ -441,9 +442,65 @@ struct Row {
     range: Range<usize>,
     /// Where the gutter ends and the wrapped content starts.
     split: usize,
+    top: Pixels,
+    shape: Rc<Shape>,
+}
+
+/// What a line's shapes depend on besides the layout's [`Env`]: a later layout reuses the
+/// shapes of a line whose key is unchanged.
+#[derive(PartialEq, Eq, Hash)]
+struct RowKey {
+    text: SharedString,
     kind: LineKind,
     quote: u8,
-    top: Pixels,
+    gutter: usize,
+    /// The highlight's runs over the line, relative to its start.
+    styles: Vec<(usize, usize, RunStyle)>,
+}
+
+impl RowKey {
+    fn new(inputs: &Inputs, line: &Line) -> Self {
+        Self {
+            text: SharedString::from(inputs.text[line.range.clone()].to_string()),
+            kind: line.kind,
+            quote: line.quote,
+            gutter: line.gutter,
+            styles: Self::styles(inputs, line).collect(),
+        }
+    }
+
+    /// The highlight's runs over `line`, relative to its start.
+    fn styles(inputs: &Inputs, line: &Line) -> impl Iterator<Item = (usize, usize, RunStyle)> {
+        let runs = &inputs.highlight.runs;
+        let range = line.range.clone();
+        let first = runs.partition_point(|r| r.range.end <= range.start);
+        runs[first..]
+            .iter()
+            .take_while(move |r| r.range.start < range.end)
+            .map(move |r| {
+                (
+                    r.range.start.max(range.start) - range.start,
+                    r.range.end.min(range.end) - range.start,
+                    r.style,
+                )
+            })
+    }
+
+    /// Whether `line` has this key, compared without building its key.
+    fn matches(&self, inputs: &Inputs, line: &Line) -> bool {
+        self.kind == line.kind
+            && self.quote == line.quote
+            && self.gutter == line.gutter
+            && *self.text == inputs.text[line.range.clone()]
+            && self.styles.iter().copied().eq(Self::styles(inputs, line))
+    }
+}
+
+/// A line's shaped gutter and body, shared by every layout that reuses them.
+struct Shape {
+    key: RowKey,
+    kind: LineKind,
+    quote: u8,
     line_height: Pixels,
     height: Pixels,
     /// Where the gutter starts: past quote bars and inside a code background.
@@ -457,38 +514,56 @@ struct Row {
 impl Row {
     /// Where `offset` sits in this row, relative to the row's top left of the editor.
     fn position(&self, offset: usize) -> Point<Pixels> {
+        let shape = &self.shape;
         let offset = offset.clamp(self.range.start, self.range.end);
         if offset < self.split {
             return point(
-                self.inset + self.gutter.x_for_index(offset - self.range.start),
+                shape.inset + shape.gutter.x_for_index(offset - self.range.start),
                 px(0.0),
             );
         }
         let index = offset - self.split;
-        let at = self
+        let at = shape
             .body
-            .position_for_index(index, self.line_height)
-            .unwrap_or_else(|| point(self.body.width(), self.height - self.line_height));
-        point(self.body_x + at.x, at.y)
+            .position_for_index(index, shape.line_height)
+            .unwrap_or_else(|| point(shape.body.width(), shape.height - shape.line_height));
+        point(shape.body_x + at.x, at.y)
     }
 
     /// The offset closest to `local`, relative to the row's top left.
     fn offset_at(&self, local: Point<Pixels>) -> usize {
-        if local.x < self.body_x && local.y < self.line_height && self.split > self.range.start {
-            let index = self.gutter.closest_index_for_x(local.x - self.inset);
+        let shape = &self.shape;
+        if local.x < shape.body_x && local.y < shape.line_height && self.split > self.range.start {
+            let index = shape.gutter.closest_index_for_x(local.x - shape.inset);
             return self.range.start + index.min(self.split - self.range.start);
         }
-        let local = point((local.x - self.body_x).max(px(0.0)), local.y.max(px(0.0)));
-        let index = self
+        let local = point((local.x - shape.body_x).max(px(0.0)), local.y.max(px(0.0)));
+        let index = shape
             .body
-            .closest_index_for_position(local, self.line_height)
+            .closest_index_for_position(local, shape.line_height)
             .unwrap_or_else(|end| end);
         (self.split + index).min(self.range.end)
     }
 }
 
+/// Everything a layout depends on besides its text: a layout reuses another's shapes only
+/// when these match.
+#[derive(Clone, PartialEq)]
+struct Env {
+    base: Font,
+    text: Hsla,
+    marker: Hsla,
+    quote: Hsla,
+    link: Hsla,
+    width: Pixels,
+    scale: Scale,
+}
+
 /// The editor's text laid out at a width.
 struct Layout {
+    /// What it was laid out from, so a second request for the same frame reuses it whole.
+    inputs: Rc<Inputs>,
+    env: Env,
     rows: Vec<Row>,
     width: Pixels,
     height: Pixels,
@@ -497,11 +572,50 @@ struct Layout {
 }
 
 impl Layout {
+    /// The layout of `inputs`: the one in `cell` if it was laid out from the same inputs in
+    /// the same environment, else a new one, which reuses the unchanged lines of the one in
+    /// `cell` and replaces it.
+    ///
     /// `base` is the font the element's text style gives, read while that style applies:
     /// layout's measure callback runs outside it, where only gpui's default font is set.
-    fn new(inputs: &Inputs, base: &Font, width: Pixels, window: &mut Window, cx: &App) -> Self {
-        let colors = Colors::new(cx);
-        let base = base.clone();
+    fn cached(
+        cell: &RefCell<Option<Rc<Layout>>>,
+        inputs: &Rc<Inputs>,
+        base: &Font,
+        colors: &Colors,
+        width: Pixels,
+        text_system: &WindowTextSystem,
+    ) -> Rc<Layout> {
+        let env = Env {
+            base: base.clone(),
+            text: colors.text,
+            marker: colors.marker,
+            quote: colors.quote,
+            link: colors.link,
+            width,
+            scale: inputs.scale,
+        };
+        let prev = cell.borrow().clone();
+        if let Some(prev) = &prev
+            && Rc::ptr_eq(&prev.inputs, inputs)
+            && prev.env == env
+        {
+            return prev.clone();
+        }
+        let laid = Rc::new(Self::new(inputs, env, colors, prev.as_deref(), text_system));
+        *cell.borrow_mut() = Some(laid.clone());
+        laid
+    }
+
+    fn new(
+        inputs: &Rc<Inputs>,
+        env: Env,
+        colors: &Colors,
+        prev: Option<&Layout>,
+        text_system: &WindowTextSystem,
+    ) -> Self {
+        let base = env.base.clone();
+        let width = env.width;
         let placeholder = inputs.text.is_empty();
         let mut rows = Vec::with_capacity(inputs.highlight.lines.len());
         let mut top = px(0.0);
@@ -516,76 +630,100 @@ impl Layout {
                 underline: None,
                 strikethrough: None,
             };
-            let body = shape(window, &inputs.placeholder, size, &[run], width);
+            let body = shape(text_system, &inputs.placeholder, size, &[run], width);
             let height = body.size(line_height).height.max(line_height);
             rows.push(Row {
                 range: 0..0,
                 split: 0,
-                kind: LineKind::Text,
-                quote: 0,
                 top,
-                line_height,
-                height,
-                inset: px(0.0),
-                gutter: window
-                    .text_system()
-                    .shape_line(SharedString::default(), size, &[], None),
-                body,
-                body_x: px(0.0),
+                shape: Rc::new(Shape {
+                    key: RowKey {
+                        text: SharedString::default(),
+                        kind: LineKind::Text,
+                        quote: 0,
+                        gutter: 0,
+                        styles: Vec::new(),
+                    },
+                    kind: LineKind::Text,
+                    quote: 0,
+                    line_height,
+                    height,
+                    inset: px(0.0),
+                    gutter: text_system.shape_line(SharedString::default(), size, &[], None),
+                    body,
+                    body_x: px(0.0),
+                }),
             });
             return Self {
+                inputs: inputs.clone(),
+                env,
                 rows,
                 width,
                 height,
                 placeholder,
             };
         }
-        for line in &inputs.highlight.lines {
-            let size = inputs.scale.size(line.kind);
-            let line_height = Scale::line_height(size);
-            let inset = match line.kind {
-                LineKind::Code => px(CODE_INSET),
-                _ => px(QUOTE_STEP * line.quote as f32),
-            };
+        // The previous layout's rows, when it was laid out the same way. A line is matched
+        // first with the row at its index and the row as far from the end, which covers the
+        // lines before and after an edit, and only then looked up by key.
+        let prev = prev
+            .filter(|prev| prev.env == env && !prev.placeholder)
+            .map_or(&[][..], |prev| &prev.rows[..]);
+        let count = inputs.highlight.lines.len();
+        let mut by_key: Option<HashMap<&RowKey, &Rc<Shape>>> = None;
+        for (ix, line) in inputs.highlight.lines.iter().enumerate() {
             let split = line.range.start + line.gutter;
-            let runs = |range: Range<usize>| text_runs(inputs, range, line.kind, &base, &colors);
-            let gutter = window.text_system().shape_line(
-                SharedString::from(inputs.text[line.range.start..split].to_string()),
-                size,
-                &runs(line.range.start..split),
-                None,
-            );
-            let body_x = inset + gutter.width;
-            let body_text = &inputs.text[split..line.range.end];
-            let body = shape(
-                window,
-                body_text,
-                size,
-                &runs(split..line.range.end),
-                (width - body_x).max(px(1.0)),
-            );
-            let height = body.size(line_height).height.max(line_height);
+            let from_end = (prev.len() + ix).checked_sub(count);
+            let near = [Some(ix), from_end]
+                .into_iter()
+                .flatten()
+                .filter_map(|ix| prev.get(ix))
+                .find(|row| row.shape.key.matches(inputs, line));
+            let shape = match near {
+                Some(row) => row.shape.clone(),
+                None => {
+                    let key = RowKey::new(inputs, line);
+                    let by_key = by_key.get_or_insert_with(|| {
+                        prev.iter().map(|r| (&r.shape.key, &r.shape)).collect()
+                    });
+                    match by_key.get(&key) {
+                        Some(&shape) => shape.clone(),
+                        None => Rc::new(Shape::new(
+                            inputs,
+                            line,
+                            key,
+                            &base,
+                            colors,
+                            width,
+                            text_system,
+                        )),
+                    }
+                }
+            };
+            let height = shape.height;
             rows.push(Row {
                 range: line.range.clone(),
                 split,
-                kind: line.kind,
-                quote: line.quote,
                 top,
-                line_height,
-                height,
-                inset,
-                gutter,
-                body,
-                body_x,
+                shape,
             });
             top += height;
         }
         Self {
+            inputs: inputs.clone(),
+            env,
             rows,
             width,
             height: top,
             placeholder,
         }
+    }
+
+    /// The rows that intersect `top..bottom`, relative to the editor's top.
+    fn rows_between(&self, top: Pixels, bottom: Pixels) -> Range<usize> {
+        let from = self.rows.partition_point(|r| r.top + r.shape.height <= top);
+        let to = self.rows.partition_point(|r| r.top < bottom);
+        from..to.max(from)
     }
 
     /// The row holding `offset`: the last that starts at or before it.
@@ -598,10 +736,10 @@ impl Layout {
     fn position(&self, offset: usize) -> (Point<Pixels>, Pixels) {
         let row = self.row_of(offset);
         if self.placeholder {
-            return (point(px(0.0), row.top), row.line_height);
+            return (point(px(0.0), row.top), row.shape.line_height);
         }
         let at = row.position(offset);
-        (point(at.x, row.top + at.y), row.line_height)
+        (point(at.x, row.top + at.y), row.shape.line_height)
     }
 
     /// The offset closest to `p`, relative to the editor's top left.
@@ -625,9 +763,10 @@ impl Layout {
         if range.is_empty() || self.placeholder {
             return rects;
         }
-        for row in &self.rows {
-            if row.range.end < range.start || row.range.start > range.end {
-                continue;
+        let first = self.rows.partition_point(|r| r.range.end < range.start);
+        for row in &self.rows[first..] {
+            if row.range.start > range.end {
+                break;
             }
             if row.range.start == range.end && range.end != row.range.end {
                 continue;
@@ -637,36 +776,87 @@ impl Layout {
             let to = row.position(range.end.min(row.range.end));
             let mut y = from.y;
             while y <= to.y {
-                let left = if y == from.y { from.x } else { row.body_x };
+                let left = if y == from.y {
+                    from.x
+                } else {
+                    row.shape.body_x
+                };
                 let right = match (y == to.y, past_end && to_edge) {
                     (true, false) => to.x,
                     (true, true) => to.x + px(4.0),
                     (false, true) => self.width,
-                    (false, false) => row.body_x + row.body.width(),
+                    (false, false) => row.shape.body_x + row.shape.body.width(),
                 };
                 if right > left {
                     rects.push(Bounds::new(
                         point(left, row.top + y),
-                        size(right - left, row.line_height),
+                        size(right - left, row.shape.line_height),
                     ));
                 }
-                y += row.line_height;
+                y += row.shape.line_height;
             }
         }
         rects
     }
 }
 
+impl Shape {
+    /// Shapes `line`, whose key is `key`.
+    fn new(
+        inputs: &Inputs,
+        line: &Line,
+        key: RowKey,
+        base: &Font,
+        colors: &Colors,
+        width: Pixels,
+        text_system: &WindowTextSystem,
+    ) -> Self {
+        let size = inputs.scale.size(line.kind);
+        let line_height = Scale::line_height(size);
+        let inset = match line.kind {
+            LineKind::Code => px(CODE_INSET),
+            _ => px(QUOTE_STEP * line.quote as f32),
+        };
+        let split = line.range.start + line.gutter;
+        let runs = |range: Range<usize>| text_runs(inputs, range, line.kind, base, colors);
+        let gutter = text_system.shape_line(
+            SharedString::from(inputs.text[line.range.start..split].to_string()),
+            size,
+            &runs(line.range.start..split),
+            None,
+        );
+        let body_x = inset + gutter.width;
+        let body = shape(
+            text_system,
+            &inputs.text[split..line.range.end],
+            size,
+            &runs(split..line.range.end),
+            (width - body_x).max(px(1.0)),
+        );
+        let height = body.size(line_height).height.max(line_height);
+        Self {
+            key,
+            kind: line.kind,
+            quote: line.quote,
+            line_height,
+            height,
+            inset,
+            gutter,
+            body,
+            body_x,
+        }
+    }
+}
+
 /// Shapes one line of text, wrapped at `width`.
 fn shape(
-    window: &mut Window,
+    text_system: &WindowTextSystem,
     text: &str,
     size: Pixels,
     runs: &[TextRun],
     width: Pixels,
 ) -> WrappedLine {
-    window
-        .text_system()
+    text_system
         .shape_text(
             SharedString::from(text.to_string()),
             size,
@@ -788,6 +978,7 @@ impl Element for EditorElement {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
         let inputs = self.inputs.clone();
+        let cell = self.laid.clone();
         let font = window.text_style().font();
         self.font = Some(font.clone());
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
@@ -795,7 +986,14 @@ impl Element for EditorElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(10_000.0),
             });
-            let laid = Layout::new(&inputs, &font, width, window, cx);
+            let laid = Layout::cached(
+                &cell,
+                &inputs,
+                &font,
+                &Colors::new(cx),
+                width,
+                window.text_system(),
+            );
             Size::new(width, laid.height)
         });
         (layout, ())
@@ -814,14 +1012,14 @@ impl Element for EditorElement {
             .font
             .clone()
             .unwrap_or_else(|| window.text_style().font());
-        let laid = Rc::new(Layout::new(
+        let laid = Layout::cached(
+            &self.laid,
             &self.inputs,
             &font,
+            &Colors::new(cx),
             bounds.size.width,
-            window,
-            cx,
-        ));
-        *self.laid.borrow_mut() = Some(laid.clone());
+            window.text_system(),
+        );
         let hitbox = match self.mode {
             Mode::Static => None,
             _ => Some(window.insert_hitbox(bounds, HitboxBehavior::Normal)),
@@ -844,6 +1042,14 @@ impl Element for EditorElement {
         let origin = bounds.origin;
         let at = |p: Point<Pixels>| point(origin.x + p.x, origin.y + p.y);
         let mode = std::mem::replace(&mut self.mode, Mode::Static);
+        // Only the rows the content mask shows are drawn: most of a long document is off
+        // screen.
+        let mask = window.content_mask().bounds;
+        let visible = laid.rows_between(
+            mask.origin.y - origin.y,
+            mask.origin.y + mask.size.height - origin.y,
+        );
+        let shown = &laid.rows[visible.clone()];
 
         if let Some(hitbox) = hitbox.clone() {
             // Idle, a plain click opens a link; editing, a plain click places the caret, so
@@ -933,13 +1139,18 @@ impl Element for EditorElement {
             }
         }
 
-        // Code blocks' backgrounds, one per run of code lines, and quote bars.
-        let mut ix = 0;
-        while ix < laid.rows.len() {
+        // Code blocks' backgrounds, one per run of code lines, and quote bars. A block that
+        // starts above the window is drawn from its start.
+        let is_code = |ix: usize| laid.rows[ix].shape.kind == LineKind::Code;
+        let mut ix = visible.start;
+        while ix > 0 && ix < laid.rows.len() && is_code(ix) && is_code(ix - 1) {
+            ix -= 1;
+        }
+        while ix < visible.end {
             let row = &laid.rows[ix];
-            if row.kind == LineKind::Code {
+            if row.shape.kind == LineKind::Code {
                 let first = row.top;
-                while ix + 1 < laid.rows.len() && laid.rows[ix + 1].kind == LineKind::Code {
+                while ix + 1 < laid.rows.len() && is_code(ix + 1) {
                     ix += 1;
                 }
                 let last = &laid.rows[ix];
@@ -947,7 +1158,7 @@ impl Element for EditorElement {
                     fill(
                         Bounds::new(
                             at(point(px(0.0), first)),
-                            size(laid.width, last.top + last.height - first),
+                            size(laid.width, last.top + last.shape.height - first),
                         ),
                         colors.code,
                     )
@@ -956,13 +1167,13 @@ impl Element for EditorElement {
             }
             ix += 1;
         }
-        for row in &laid.rows {
-            for level in 0..row.quote {
+        for row in shown {
+            for level in 0..row.shape.quote {
                 window.paint_quad(
                     fill(
                         Bounds::new(
                             at(point(px(QUOTE_STEP * level as f32), row.top)),
-                            size(px(2.0), row.height),
+                            size(px(2.0), row.shape.height),
                         ),
                         colors.rule,
                     )
@@ -971,8 +1182,18 @@ impl Element for EditorElement {
             }
         }
 
-        // Inline code backgrounds.
-        for run in self.inputs.highlight.runs.iter().filter(|r| r.style.code) {
+        // Inline code backgrounds, for the runs in the rows shown.
+        let runs = &self.inputs.highlight.runs;
+        let span = match (shown.first(), shown.last()) {
+            (Some(first), Some(last)) => first.range.start..last.range.end,
+            _ => 0..0,
+        };
+        let first_run = runs.partition_point(|r| r.range.end <= span.start);
+        for run in runs[first_run..]
+            .iter()
+            .take_while(|r| r.range.start < span.end)
+            .filter(|r| r.style.code)
+        {
             for rect in laid.rects(run.range.clone(), false) {
                 let rect = Bounds::new(at(rect.origin), rect.size).dilate(px(1.0));
                 window.paint_quad(
@@ -1015,31 +1236,31 @@ impl Element for EditorElement {
             }
         }
 
-        for row in &laid.rows {
-            let top = at(point(row.inset, row.top));
-            let _ = row.gutter.paint(
+        for row in shown {
+            let top = at(point(row.shape.inset, row.top));
+            let _ = row.shape.gutter.paint(
                 top,
-                row.line_height,
+                row.shape.line_height,
                 gpui::TextAlign::Left,
                 None,
                 window,
                 cx,
             );
-            let body = at(point(row.body_x, row.top));
-            let _ = row.body.paint(
+            let body = at(point(row.shape.body_x, row.top));
+            let _ = row.shape.body.paint(
                 body,
-                row.line_height,
+                row.shape.line_height,
                 gpui::TextAlign::Left,
                 None,
                 window,
                 cx,
             );
-            if row.kind == LineKind::Rule {
-                let from = row.body_x + row.body.width() + px(8.0);
+            if row.shape.kind == LineKind::Rule {
+                let from = row.shape.body_x + row.shape.body.width() + px(8.0);
                 if from < laid.width {
                     window.paint_quad(fill(
                         Bounds::new(
-                            at(point(from, row.top + row.line_height / 2.0)),
+                            at(point(from, row.top + row.shape.line_height / 2.0)),
                             size(laid.width - from, px(1.0)),
                         ),
                         colors.rule,
@@ -1199,6 +1420,178 @@ mod tests {
         assert_eq!(p("-a"), None);
         assert_eq!(p("2023. was"), Some((6, "2024. ".into(), true)));
         assert_eq!(p("plain"), None);
+    }
+
+    /// The editor's per-keystroke cost on long documents (plan 14 §5 of Circular).
+    ///
+    /// Run with `cargo test -p metor-gpui --release --lib editor_scale -- --ignored
+    /// --nocapture`. Set `METOR_EDITOR_CORPUS` to a Markdown file to measure real text; it is
+    /// repeated or cut to each size. Without it, a synthetic document is used.
+    #[test]
+    #[ignore]
+    fn editor_scale() {
+        use std::time::{Duration, Instant};
+
+        let corpus = std::env::var("METOR_EDITOR_CORPUS")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_else(|| {
+                let mut s = String::new();
+                for i in 0..200 {
+                    s.push_str(&format!(
+                        "## Section {i}\n\nSome **bold** text, some *emphasis*, `code` and a \
+                         [link](https://example.com/{i}). A sentence long enough to wrap at \
+                         the editor's width, so layout has real work to do on each line.\n\n\
+                         - a list item\n- another, with `code`\n  - nested\n\n> a quote\n\n\
+                         ```rust\nfn main() {{ println!(\"{i}\"); }}\n```\n\n"
+                    ));
+                }
+                s
+            });
+        let text_system =
+            std::sync::Arc::new(gpui::TextSystem::new(gpui_platform::bench_text_system()));
+        text_system
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Regular.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Bold.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Italic.ttf"
+                )),
+            ])
+            .unwrap();
+        let base = gpui::font(crate::BUNDLED_FAMILY);
+        let colors = Colors {
+            text: gpui::black(),
+            marker: gpui::black(),
+            quote: gpui::black(),
+            link: gpui::black(),
+            code: gpui::black(),
+            rule: gpui::black(),
+        };
+        let width = px(760.0);
+        let inputs = |text: &str| {
+            Rc::new(Inputs {
+                text: text.to_string(),
+                placeholder: String::new(),
+                highlight: Rc::new(Highlight::new(text)),
+                scale: Scale::default(),
+                remote: Vec::new(),
+            })
+        };
+        let time = |runs: u32, mut f: Box<dyn FnMut() + '_>| {
+            let start = Instant::now();
+            for _ in 0..runs {
+                f();
+            }
+            start.elapsed() / runs
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "{:>6} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "KB", "lines", "parse", "cold", "warm", "key", "enter"
+        );
+        for kb in [10usize, 50, 100, 200, 500] {
+            let mut text = String::new();
+            while text.len() < kb * 1024 {
+                text.push_str(&corpus);
+            }
+            let mut cut = kb * 1024;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            let lines = text.lines().count();
+            let parse = time(5, Box::new(|| drop(Highlight::new(&text))));
+            let first = inputs(&text);
+            // Cold: every line shaped, as on the first frame.
+            let cold = time(
+                3,
+                Box::new(|| {
+                    let ts = gpui::WindowTextSystem::new(text_system.clone());
+                    let cell = RefCell::new(None);
+                    drop(Layout::cached(&cell, &first, &base, &colors, width, &ts));
+                }),
+            );
+            // Warm: the same text in new inputs, as the next frame renders it.
+            let ts = gpui::WindowTextSystem::new(text_system.clone());
+            let cell = RefCell::new(None);
+            drop(Layout::cached(&cell, &first, &base, &colors, width, &ts));
+            let warm = time(
+                5,
+                Box::new(|| {
+                    let again = Rc::new(Inputs {
+                        text: text.clone(),
+                        placeholder: String::new(),
+                        highlight: first.highlight.clone(),
+                        scale: Scale::default(),
+                        remote: Vec::new(),
+                    });
+                    drop(Layout::cached(&cell, &again, &base, &colors, width, &ts));
+                }),
+            );
+            // A keystroke in the middle: parse, then lay out twice (measure and prepaint),
+            // with every other line served from the cache.
+            let mid = {
+                let mut at = text.len() / 2;
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let mut prev = first.clone();
+            let mut n = 0;
+            let key = time(
+                10,
+                Box::new(|| {
+                    let mut edited = prev.text.clone();
+                    edited.insert(mid + n, 'x');
+                    n += 1;
+                    let next = Rc::new(Inputs {
+                        highlight: Rc::new(prev.highlight.edited(&prev.text, &edited)),
+                        text: edited,
+                        placeholder: String::new(),
+                        scale: Scale::default(),
+                        remote: Vec::new(),
+                    });
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    prev = next;
+                }),
+            );
+            let mut prev = first.clone();
+            let mut n = 0;
+            let enter = time(
+                10,
+                Box::new(|| {
+                    let mut edited = prev.text.clone();
+                    edited.insert(mid + n, '\n');
+                    n += 1;
+                    let next = Rc::new(Inputs {
+                        highlight: Rc::new(prev.highlight.edited(&prev.text, &edited)),
+                        text: edited,
+                        placeholder: String::new(),
+                        scale: Scale::default(),
+                        remote: Vec::new(),
+                    });
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    prev = next;
+                }),
+            );
+            eprintln!(
+                "{kb:>6} {lines:>6} {:>8.2}ms {:>8.2}ms {:>8.2}ms {:>8.2}ms {:>8.2}ms",
+                ms(parse),
+                ms(cold),
+                ms(warm),
+                ms(key),
+                ms(enter)
+            );
+        }
     }
 
     fn editor(text: &str, cursor: usize, cx: &mut App) -> Editor {

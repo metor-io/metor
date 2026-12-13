@@ -1,15 +1,15 @@
 //! Markdown source highlighting: the source stays as typed, with its markers dimmed and its
 //! content styled, as [`Editor`](crate::editor::Editor) draws it.
 //!
-//! Each change re-parses the whole text with pulldown-cmark. A description is small enough that
-//! incremental parsing would buy nothing.
+//! [`Highlight::new`] parses a whole text with pulldown-cmark. [`Highlight::edited`] parses again
+//! only the blocks a change touches, which keeps typing in a long document cheap.
 
 use std::ops::Range;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// How a source line is laid out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LineKind {
     #[default]
     Text,
@@ -36,7 +36,7 @@ pub struct Line {
 }
 
 /// How a run of source text is drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Style {
     /// Syntax rather than content: drawn dimmed, at full width.
     pub marker: bool,
@@ -90,6 +90,10 @@ pub struct Highlight {
     pub runs: Vec<Run>,
     pub links: Vec<Link>,
     pub tasks: Vec<Task>,
+    /// Whether every block's styles depend only on its own lines, so [`Highlight::edited`]
+    /// may parse a change's blocks alone: false when the text holds an HTML block or a link
+    /// reference definition.
+    local: bool,
 }
 
 const MARKER: u8 = 1;
@@ -144,6 +148,7 @@ impl Highlight {
         let mut tasks = Vec::new();
         let mut items = Vec::new();
         let mut stack: Vec<Open> = Vec::new();
+        let mut html = false;
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
         for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -153,11 +158,14 @@ impl Highlight {
                 open.first_child = Some(range.start);
             }
             match event {
-                Event::Start(tag) => stack.push(Open {
-                    tag: tag.into_static(),
-                    start: range.start,
-                    first_child: None,
-                }),
+                Event::Start(tag) => {
+                    html |= matches!(tag, Tag::HtmlBlock);
+                    stack.push(Open {
+                        tag: tag.into_static(),
+                        start: range.start,
+                        first_child: None,
+                    })
+                }
                 Event::End(end) => {
                     let Some(open) = stack.pop() else { continue };
                     let span = open.start..range.end.max(open.start);
@@ -231,12 +239,186 @@ impl Highlight {
                 .count();
         }
         links.sort_by_key(|l: &Link| l.range.start);
+        let definitions = lines.iter().any(|l| {
+            let line = text[l.range.clone()].trim_start();
+            line.starts_with('[') && line.contains("]:")
+        });
         Self {
             lines,
             runs: runs(&bits),
             links,
             tasks,
+            local: !html && !definitions,
         }
+    }
+
+    /// The highlight of `new`, where `self` is the highlight of `old`. Only the blocks the
+    /// change touches are parsed again: from the blank line before it to the blank line after
+    /// it, each where the next line starts a block afresh.
+    ///
+    /// A change that could reach past its blocks is parsed whole: one to a line with a fence,
+    /// HTML or a link reference definition, or any change to a document holding an HTML block
+    /// or a definition, since those can span blank lines or apply anywhere.
+    pub fn edited(&self, old: &str, new: &str) -> Self {
+        if !self.local || self.lines.is_empty() {
+            return Self::new(new);
+        }
+        let (old_b, new_b) = (old.as_bytes(), new.as_bytes());
+        let mut prefix = old_b.iter().zip(new_b).take_while(|(a, b)| a == b).count();
+        while !new.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        let most = old.len().min(new.len()) - prefix;
+        let mut suffix = old_b
+            .iter()
+            .rev()
+            .zip(new_b.iter().rev())
+            .take(most)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !new.is_char_boundary(new.len() - suffix) || !old.is_char_boundary(old.len() - suffix)
+        {
+            suffix -= 1;
+        }
+        let old_end = old.len() - suffix;
+        let new_end = new.len() - suffix;
+        let whole_lines = |text: &str, range: Range<usize>| {
+            let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let end = text[range.end..]
+                .find('\n')
+                .map_or(text.len(), |i| range.end + i);
+            start..end
+        };
+        let reaches = |text: &str| {
+            text.contains("```")
+                || text.contains("~~~")
+                || text.contains('<')
+                || text.contains("]:")
+        };
+        if reaches(&old[whole_lines(old, prefix..old_end)])
+            || reaches(&new[whole_lines(new, prefix..new_end)])
+        {
+            return Self::new(new);
+        }
+
+        let lines = &self.lines;
+        let blank = |ix: usize| old[lines[ix].range.clone()].trim().is_empty();
+        let code = |ix: usize| lines[ix].kind == LineKind::Code;
+        // A line that starts a block afresh after a blank line: not indented, which would
+        // continue a list item or start indented code, and not a list marker, since a list
+        // continues across blank lines to its next item.
+        let starts_block = |text: &str, at: usize| {
+            text[at..].chars().next().is_some_and(|c| {
+                !c.is_whitespace() && !matches!(c, '-' | '*' | '+') && !c.is_ascii_digit()
+            })
+        };
+        // The first line: one after a blank line that isn't code, starting a block.
+        let mut first = lines.partition_point(|l| l.range.end < prefix);
+        while first > 0
+            && !(blank(first - 1)
+                && !code(first - 1)
+                && !code(first)
+                && starts_block(new, lines[first].range.start))
+        {
+            first -= 1;
+        }
+        // The last line: a blank one past the change, before a line that starts a block.
+        let mut last = lines.partition_point(|l| l.range.end < old_end) + 1;
+        while last < lines.len()
+            && !(blank(last)
+                && !code(last)
+                && last + 1 < lines.len()
+                && !code(last + 1)
+                && starts_block(old, lines[last + 1].range.start))
+        {
+            last += 1;
+        }
+        let a = lines[first].range.start;
+        let (old_z, rest) = match lines.get(last) {
+            Some(line) => (line.range.end, last + 1),
+            None => (old.len(), lines.len()),
+        };
+        let new_z = old_z + new.len() - old.len();
+        if self.runs.iter().any(|r| {
+            (r.range.start < a && r.range.end > a) || (r.range.start < old_z && r.range.end > old_z)
+        }) {
+            return Self::new(new);
+        }
+        let span = Self::new(&new[a..new_z]);
+        if !span.local {
+            return Self::new(new);
+        }
+
+        let moved = |range: &Range<usize>, by: usize, back: usize| {
+            range.start + by - back..range.end + by - back
+        };
+        let (grow, shrink) = match new.len() >= old.len() {
+            true => (new.len() - old.len(), 0),
+            false => (0, old.len() - new.len()),
+        };
+        let mut out = Self {
+            lines: Vec::with_capacity(lines.len() + span.lines.len()),
+            runs: Vec::with_capacity(self.runs.len() + span.runs.len()),
+            links: Vec::new(),
+            tasks: Vec::new(),
+            local: true,
+        };
+        out.lines.extend_from_slice(&lines[..first]);
+        out.lines.extend(span.lines.into_iter().map(|l| Line {
+            range: moved(&l.range, a, 0),
+            ..l
+        }));
+        out.lines.extend(lines[rest..].iter().map(|l| Line {
+            range: moved(&l.range, grow, shrink),
+            ..l.clone()
+        }));
+
+        let before = self.runs.partition_point(|r| r.range.end <= a);
+        let after = self.runs.partition_point(|r| r.range.start < old_z);
+        let runs = self.runs[..before]
+            .iter()
+            .cloned()
+            .chain(span.runs.into_iter().map(|r| Run {
+                range: moved(&r.range, a, 0),
+                ..r
+            }))
+            .chain(self.runs[after..].iter().map(|r| Run {
+                range: moved(&r.range, grow, shrink),
+                ..r.clone()
+            }));
+        for run in runs {
+            match out.runs.last_mut() {
+                Some(prev) if prev.range.end == run.range.start && prev.style == run.style => {
+                    prev.range.end = run.range.end;
+                }
+                _ => out.runs.push(run),
+            }
+        }
+
+        let before = self.links.partition_point(|l| l.range.start < a);
+        let after = self.links.partition_point(|l| l.range.start < old_z);
+        out.links.extend_from_slice(&self.links[..before]);
+        out.links.extend(span.links.into_iter().map(|l| Link {
+            range: moved(&l.range, a, 0),
+            ..l
+        }));
+        out.links.extend(self.links[after..].iter().map(|l| Link {
+            range: moved(&l.range, grow, shrink),
+            ..l.clone()
+        }));
+
+        let before = self.tasks.partition_point(|t| t.range.start < a);
+        let after = self.tasks.partition_point(|t| t.range.start < old_z);
+        out.tasks.extend_from_slice(&self.tasks[..before]);
+        out.tasks.extend(span.tasks.into_iter().map(|t| Task {
+            range: moved(&t.range, a, 0),
+            ..t
+        }));
+        out.tasks.extend(self.tasks[after..].iter().map(|t| Task {
+            range: moved(&t.range, grow, shrink),
+            ..t.clone()
+        }));
+        out
     }
 
     /// The lines of `text`, each without its `\n` or `\r\n`.
@@ -492,6 +674,58 @@ mod tests {
             last_end = run.range.end;
         }
         out
+    }
+
+    /// Random edits to real Markdown: the incremental highlight always equals a full parse.
+    #[test]
+    fn edits_match_a_full_parse() {
+        let start = String::from(
+            "# Title\n\nA paragraph with **bold**, *em*, `code` and a [link](https://a.b).\n\
+             Its second line, #12 and @who.\n\n- one\n- two\n  - nested [ ] not a task\n\n\
+             1. first\n2. second\n\n> quoted\n> still\n\n```rust\nfn x() {}\n\nlet y;\n```\n\n\
+             | a | b |\n| - | - |\n| 1 | 2 |\n\n- [ ] task\n- [x] done\n\n    indented code\n\n\
+             Setext\n---\n\n***\n\nLast ~~line~~.\n",
+        )
+        .repeat(4);
+        let mut text = start.clone();
+        let pieces = [
+            "a", " ", "\n", "\n\n", "- ", "* ", "1. ", "> ", "#", "## ", "**", "*", "`", "``", "[",
+            "](", ")", "~~", "|", "    ", "- [ ] ", "x", "é", "---", "\t",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut highlight = Highlight::new(&text);
+        for step in 0..6000 {
+            let boundary = |text: &str, mut at: usize| {
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let at = boundary(&text, next(text.len() + 1));
+            let mut edited = text.clone();
+            if next(3) == 0 && at < text.len() {
+                let end = boundary(&text, (at + 1 + next(4)).min(text.len()));
+                edited.replace_range(at..end.max(at), "");
+            } else {
+                edited.insert_str(at, pieces[next(pieces.len())]);
+            }
+            let fast = highlight.edited(&text, &edited);
+            let full = Highlight::new(&edited);
+            assert_eq!(fast, full, "step {step}: {text:?} -> {edited:?}");
+            text = edited;
+            highlight = fast;
+            // Keep about a document's worth of text.
+            if text.len() < start.len() / 2 || text.len() > start.len() * 2 {
+                text = start.clone();
+                highlight = Highlight::new(&text);
+            }
+        }
     }
 
     #[test]

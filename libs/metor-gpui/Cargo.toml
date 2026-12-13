@@ -32,6 +32,8 @@ gpui_platform.workspace = true
 # test-support pulls in proptest, which does not build for wasm32.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+# Real shaping for the editor benchmark, without a display.
+gpui_platform = { workspace = true, features = ["bench-support"] }
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 wasm-bindgen = "0.2"
