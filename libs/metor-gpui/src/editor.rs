@@ -59,15 +59,36 @@ impl Scale {
     }
 }
 
+/// A collaborator's name flag: its height and text size.
+const FLAG_HEIGHT: f32 = 14.0;
+const FLAG_TEXT: f32 = 10.0;
+
 /// How far a code block's text sits inside its background.
 const CODE_INSET: f32 = 8.0;
 /// How far each quote level indents, with its bar at the left of the step.
 const QUOTE_STEP: f32 = 10.0;
 
+/// A collaborator's selection and caret, drawn in their color. Offsets are into the editor's
+/// text; ones past its end are clamped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    /// What they have selected; empty for a bare caret.
+    pub range: Range<usize>,
+    /// Their caret: one end of `range`.
+    pub caret: usize,
+    pub color: Hsla,
+    /// Shown in a flag over the caret while `flag` is set.
+    pub name: SharedString,
+    /// Whether to show the name: a host sets it while they are typing.
+    pub flag: bool,
+}
+
 /// A Markdown editor over a multiline [`TextField`]. See the module docs.
 pub struct Editor {
     /// The text, selection and typing. A host's [`TextFieldHost::text_field`] returns it.
     pub field: TextField,
+    /// Collaborators' selections, which the host keeps current.
+    pub remote: Vec<Remote>,
     scale: Scale,
     /// The text last highlighted, and its highlight.
     cache: RefCell<Option<(String, Rc<Highlight>)>>,
@@ -82,6 +103,7 @@ impl Editor {
     pub fn new(placeholder: impl Into<String>, cx: &App) -> Self {
         Self {
             field: TextField::new(placeholder, cx).multiline().recording(),
+            remote: Vec::new(),
             scale: Scale::default(),
             cache: RefCell::default(),
             laid: Rc::default(),
@@ -276,6 +298,7 @@ impl Editor {
             placeholder: self.field.placeholder.clone(),
             highlight: self.highlight(),
             scale: self.scale,
+            remote: self.remote.clone(),
         })
     }
 
@@ -385,6 +408,7 @@ struct Inputs {
     placeholder: String,
     highlight: Rc<Highlight>,
     scale: Scale,
+    remote: Vec<Remote>,
 }
 
 /// The theme's colors for the parts of a document.
@@ -923,6 +947,28 @@ impl Element for EditorElement {
             }
         }
 
+        // Collaborators' selections, under the text as the local one is.
+        let clamp = |offset: usize| {
+            let text = &self.inputs.text;
+            let mut offset = offset.min(text.len());
+            while !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        for remote in &self.inputs.remote {
+            let range = clamp(remote.range.start)..clamp(remote.range.end);
+            if range.is_empty() {
+                continue;
+            }
+            for rect in laid.rects(range, true) {
+                window.paint_quad(fill(
+                    Bounds::new(at(rect.origin), rect.size),
+                    remote.color.opacity(0.25),
+                ));
+            }
+        }
+
         if let Mode::Input(live) = &mode
             && live.cursor != live.mark
         {
@@ -966,6 +1012,51 @@ impl Element for EditorElement {
                     ));
                 }
             }
+        }
+
+        // Collaborators' carets, and the names of those typing.
+        let font = self
+            .font
+            .clone()
+            .unwrap_or_else(|| window.text_style().font());
+        for remote in &self.inputs.remote {
+            let (caret, line_height) = laid.position(clamp(remote.caret));
+            let caret = at(caret);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(caret.x - px(1.0), caret.y),
+                    size(px(2.0), line_height),
+                ),
+                remote.color,
+            ));
+            if !remote.flag {
+                continue;
+            }
+            let run = TextRun {
+                len: remote.name.len(),
+                font: font.clone(),
+                color: theme.bg_primary,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let name =
+                window
+                    .text_system()
+                    .shape_line(remote.name.clone(), px(FLAG_TEXT), &[run], None);
+            let flag = Bounds::new(
+                point(caret.x - px(1.0), caret.y - px(FLAG_HEIGHT)),
+                size(name.width + px(8.0), px(FLAG_HEIGHT)),
+            );
+            window.paint_quad(fill(flag, remote.color).corner_radii(Corners::all(px(PILL_RADIUS))));
+            let _ = name.paint(
+                point(flag.origin.x + px(4.0), flag.origin.y),
+                px(FLAG_HEIGHT),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
 
         let Mode::Input(live) = mode else {
