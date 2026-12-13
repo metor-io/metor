@@ -17,7 +17,7 @@ use web_time::Instant;
 
 use crate::{Theme, theme};
 
-fn cursor_width() -> Pixels {
+pub(crate) fn cursor_width() -> Pixels {
     px(1.5)
 }
 
@@ -48,7 +48,7 @@ struct Drag {
 
 /// The caret's blink, kept between paints.
 #[derive(Default)]
-struct Blink {
+pub(crate) struct Blink {
     /// The text length, cursor and mark at the last paint, so an edit or a move restarts the
     /// blink with the caret on.
     seen: Option<(usize, usize, usize)>,
@@ -79,7 +79,26 @@ impl Painted {
 
 /// Runs an edit on the host's field and repaints the host when the edit says it changed
 /// something. Built by [`TextField::input_element`] from the host's [`TextFieldHost`] impl.
-type EditField = Rc<dyn Fn(&mut App, &mut dyn FnMut(&mut TextField) -> bool)>;
+pub(crate) type EditField = Rc<dyn Fn(&mut App, &mut dyn FnMut(&mut TextField) -> bool)>;
+
+/// One change to a field's text: `range`, in the text as it was, became `text`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+impl Edit {
+    /// Where `offset` lands once this edit is made. An offset inside the replaced range moves to
+    /// its end, and one at an insertion point moves past the inserted text.
+    pub fn shift(&self, offset: usize) -> usize {
+        match offset {
+            o if o < self.range.start => o,
+            o if o >= self.range.end => o - self.range.len() + self.text.len(),
+            _ => self.range.start + self.text.len(),
+        }
+    }
+}
 
 /// Colors and metrics a [`TextField`] paints with, taken from the theme.
 pub struct TextFieldStyle {
@@ -126,8 +145,8 @@ pub struct TextField {
     pub cursor: usize,
     /// The other end of the selection; equal to `cursor` when nothing is selected.
     pub mark: usize,
-    placeholder: String,
-    style: TextFieldStyle,
+    pub(crate) placeholder: String,
+    pub(crate) style: TextFieldStyle,
     align: TextAlign,
     /// Newlines are text rather than a submit gesture, and the field paints every line instead
     /// of scrolling one horizontally.
@@ -144,18 +163,20 @@ pub struct TextField {
     /// Where the caret's baseline landed, in window coordinates, as the last
     /// paint placed it — the anchor a completion popup hangs from. Packed
     /// f32 bits so the paint closure can write it without a lock.
-    caret_px: Arc<AtomicU64>,
+    pub(crate) caret_px: Arc<AtomicU64>,
     /// Text an input method is composing, as a byte range of `text`. It is replaced when the
     /// composition commits or changes.
-    marked: Option<Range<usize>>,
+    pub(crate) marked: Option<Range<usize>>,
     /// Whether the last paint registered this field as the window's input handler, through
     /// [`input_element`](Self::input_element). Pasting then arrives as a paste event on the web.
     platform_input: Cell<bool>,
     /// The mouse press being dragged, if any.
     drag: Option<Drag>,
-    blink: Arc<Mutex<Blink>>,
+    pub(crate) blink: Arc<Mutex<Blink>>,
     /// The line as last painted, for [`InputHandler::character_index_for_point`].
     painted: Arc<Mutex<Option<Painted>>>,
+    /// Edits made since the host last took them, while [`recording`](Self::recording).
+    edits: Option<Vec<Edit>>,
 }
 
 impl TextField {
@@ -178,6 +199,7 @@ impl TextField {
             drag: None,
             blink: Arc::default(),
             painted: Arc::default(),
+            edits: None,
         }
     }
 
@@ -204,6 +226,67 @@ impl TextField {
         self.style.line_height = size * (20.0 / 12.0);
         self.style.font_size = size;
         self
+    }
+
+    /// Records every edit typing, pasting and input methods make, for the host to take with
+    /// [`take_edits`](Self::take_edits): what a collaborative document sends. Setting or
+    /// clearing the text is not recorded, nor is [`apply`](Self::apply).
+    pub fn recording(mut self) -> Self {
+        self.edits = Some(Vec::new());
+        self
+    }
+
+    /// The edits recorded since the last call, oldest first.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        self.edits.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Every change to the text goes through here, so a recording field sees it.
+    fn splice(&mut self, range: Range<usize>, text: &str) {
+        self.text.replace_range(range.clone(), text);
+        if let Some(edits) = &mut self.edits {
+            edits.push(Edit {
+                range,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    /// Replaces `range` with `text` as typing would, recorded, keeping the selection on the
+    /// text it was on.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let edit = Edit {
+            range: range.clone(),
+            text: text.to_string(),
+        };
+        self.splice(range, text);
+        self.follow(&edit);
+    }
+
+    /// Makes edits that came from elsewhere, such as a collaborator, without recording them.
+    /// The selection and any composition move with the text around them.
+    pub fn apply(&mut self, edits: &[Edit]) {
+        for edit in edits {
+            if edit.range.end > self.text.len()
+                || !self.text.is_char_boundary(edit.range.start)
+                || !self.text.is_char_boundary(edit.range.end)
+            {
+                continue;
+            }
+            self.text.replace_range(edit.range.clone(), &edit.text);
+            self.follow(edit);
+        }
+    }
+
+    /// Moves the selection and composition across `edit`.
+    fn follow(&mut self, edit: &Edit) {
+        self.cursor = edit.shift(self.cursor);
+        self.mark = edit.shift(self.mark);
+        self.marked = self
+            .marked
+            .take()
+            .map(|m| edit.shift(m.start)..edit.shift(m.end))
+            .filter(|m| !m.is_empty());
     }
 
     /// Replaces the text, keeping the cursor where it still fits.
@@ -283,7 +366,7 @@ impl TextField {
         self.mark != self.cursor
     }
 
-    fn selection_range(&self) -> std::ops::Range<usize> {
+    pub(crate) fn selection_range(&self) -> std::ops::Range<usize> {
         let start = self.mark.min(self.cursor);
         let end = self.mark.max(self.cursor);
         start..end
@@ -311,7 +394,7 @@ impl TextField {
 
     fn delete_selection(&mut self) {
         let range = self.selection_range();
-        self.text.replace_range(range.clone(), "");
+        self.splice(range.clone(), "");
         self.cursor = range.start;
         self.mark = self.cursor;
     }
@@ -320,7 +403,7 @@ impl TextField {
         if self.has_selection() {
             self.delete_selection();
         }
-        self.text.insert_str(self.cursor, s);
+        self.splice(self.cursor..self.cursor, s);
         self.cursor += s.len();
         self.mark = self.cursor;
     }
@@ -350,7 +433,7 @@ impl TextField {
         }
     }
 
-    fn move_cursor(&mut self, offset: usize, extend_selection: bool) {
+    pub(crate) fn move_cursor(&mut self, offset: usize, extend_selection: bool) {
         self.cursor = offset;
         if !extend_selection {
             self.mark = self.cursor;
@@ -576,7 +659,7 @@ impl TextField {
                     if self.has_selection() {
                         self.delete_selection();
                     } else if self.cursor > 0 {
-                        self.text.replace_range(0..self.cursor, "");
+                        self.splice(0..self.cursor, "");
                         self.cursor = 0;
                         self.mark = 0;
                     }
@@ -618,7 +701,7 @@ impl TextField {
                         self.delete_selection();
                     } else if self.cursor < self.text.len() {
                         let next = self.next_char_boundary(self.cursor);
-                        self.text.replace_range(self.cursor..next, "");
+                        self.splice(self.cursor..next, "");
                     }
                     return true;
                 }
@@ -630,7 +713,7 @@ impl TextField {
                     if self.cursor < end {
                         let killed = self.text[self.cursor..end].to_string();
                         cx.write_to_clipboard(ClipboardItem::new_string(killed));
-                        self.text.replace_range(self.cursor..end, "");
+                        self.splice(self.cursor..end, "");
                         self.mark = self.cursor;
                     }
                     return true;
@@ -645,7 +728,7 @@ impl TextField {
                     self.delete_selection();
                 } else if self.cursor > 0 {
                     let prev = self.prev_char_boundary(self.cursor);
-                    self.text.replace_range(prev..self.cursor, "");
+                    self.splice(prev..self.cursor, "");
                     self.cursor = prev;
                     self.mark = self.cursor;
                 } else {
@@ -659,7 +742,7 @@ impl TextField {
                     self.delete_selection();
                 } else if self.cursor < self.text.len() {
                     let next = self.next_char_boundary(self.cursor);
-                    self.text.replace_range(self.cursor..next, "");
+                    self.splice(self.cursor..next, "");
                 }
                 true
             }
@@ -863,6 +946,20 @@ impl TextField {
         focus: &FocusHandle,
         view: WeakEntity<V>,
     ) -> impl IntoElement {
+        let input = self.interactive(focus, view);
+        match self.multiline {
+            true => self.wrapped_element(input).into_any_element(),
+            false => self.render_element(Some(input), true).into_any_element(),
+        }
+    }
+
+    /// What drawing the field as the input handler needs: registering it, and editing it
+    /// through the host from mouse events.
+    pub(crate) fn interactive<V: TextFieldHost>(
+        &self,
+        focus: &FocusHandle,
+        view: WeakEntity<V>,
+    ) -> Interactive {
         self.platform_input.set(true);
         let handle = focus.clone();
         let host = view.clone();
@@ -876,14 +973,10 @@ impl TextField {
                 }
             });
         });
-        let input = Interactive {
+        Interactive {
             focus: focus.clone(),
             register,
             edit,
-        };
-        match self.multiline {
-            true => self.wrapped_element(input).into_any_element(),
-            false => self.render_element(Some(input), true).into_any_element(),
         }
     }
 
@@ -1221,20 +1314,20 @@ impl TextField {
 }
 
 /// Registers a field's input handler from its paint, with the field's bounds.
-type RegisterInput = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+pub(crate) type RegisterInput = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
 
 /// What a field drawn with [`TextField::input_element`] needs to take input.
-struct Interactive {
-    focus: FocusHandle,
-    register: RegisterInput,
-    edit: EditField,
+pub(crate) struct Interactive {
+    pub(crate) focus: FocusHandle,
+    pub(crate) register: RegisterInput,
+    pub(crate) edit: EditField,
 }
 
 /// Whether the caret shows in this paint, and schedules the repaint for its next toggle.
 ///
 /// The caret stays on for a blink interval after each edit, move or focus, then blinks, or stays
 /// on under reduced motion.
-fn caret_visible(
+pub(crate) fn caret_visible(
     blink: &Mutex<Blink>,
     focused: bool,
     snapshot: (usize, usize, usize),
@@ -1273,7 +1366,7 @@ fn caret_visible(
 }
 
 /// Mouse presses and drags on a field place the cursor and select, through `edit`.
-fn listen_for_mouse(
+pub(crate) fn listen_for_mouse(
     focus: FocusHandle,
     edit: EditField,
     hitbox: gpui::Hitbox,
@@ -1389,7 +1482,7 @@ impl TextField {
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection_range());
         let text = self.accepted(text);
-        self.text.replace_range(range.clone(), &text);
+        self.splice(range.clone(), &text);
         self.cursor = range.start + text.len();
         self.mark = self.cursor;
         self.marked = None;
@@ -1408,7 +1501,7 @@ impl TextField {
             .or(self.marked.clone())
             .unwrap_or_else(|| self.selection_range());
         let text = self.accepted(text);
-        self.text.replace_range(range.clone(), &text);
+        self.splice(range.clone(), &text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         let start_utf16 = self.offset_to_utf16(range.start);
         match selected_utf16 {

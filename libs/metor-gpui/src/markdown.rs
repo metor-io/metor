@@ -19,6 +19,10 @@ use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, SelectableText, theme};
 
 /// How deep block quotes and lists nest before deeper ones are flattened.
+pub mod highlight;
+
+pub use highlight::Highlight;
+
 pub const MAX_DEPTH: usize = 12;
 
 /// A parsed document, cheap to clone. Parse it once and keep it, rather than on every frame.
