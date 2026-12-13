@@ -846,14 +846,47 @@ impl Element for EditorElement {
         let mode = std::mem::replace(&mut self.mode, Mode::Static);
 
         if let Some(hitbox) = hitbox.clone() {
-            window.set_cursor_style(CursorStyle::IBeam, &hitbox);
-            listen_for_links(
-                laid.clone(),
-                self.inputs.highlight.clone(),
-                origin,
-                hitbox.clone(),
-                window,
+            // Idle, a plain click opens a link; editing, a plain click places the caret, so
+            // a link takes the primary modifier.
+            let plain = matches!(mode, Mode::Idle(_));
+            let link_at = {
+                let (laid, highlight) = (laid.clone(), self.inputs.highlight.clone());
+                Rc::new(move |p: Point<Pixels>| {
+                    let offset = laid.offset_at(point(p.x - origin.x, p.y - origin.y));
+                    highlight.link_at(offset).map(|l| l.url.clone())
+                })
+            };
+            let over_link = |window: &Window, link_at: &dyn Fn(Point<Pixels>) -> Option<String>| {
+                hitbox.is_hovered(window)
+                    && (plain || crate::primary_modifier(&window.modifiers()))
+                    && link_at(window.mouse_position()).is_some()
+            };
+            let hand = over_link(window, &*link_at);
+            window.set_cursor_style(
+                if hand {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                },
+                &hitbox,
             );
+            // Repaint when the pointer crosses a link's edge, so the cursor follows.
+            {
+                let link_at = link_at.clone();
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let now = hitbox.is_hovered(window)
+                        && (plain || crate::primary_modifier(&window.modifiers()))
+                        && link_at(window.mouse_position()).is_some();
+                    if now != hand {
+                        window.refresh();
+                    }
+                });
+            }
+            listen_for_links(link_at.clone(), plain, hitbox.clone(), window);
             match &mode {
                 Mode::Idle(on_press) => {
                     let (laid, on_press) = (laid.clone(), on_press.clone());
@@ -862,6 +895,7 @@ impl Element for EditorElement {
                             || event.button != MouseButton::Left
                             || !hitbox.is_hovered(window)
                             || crate::primary_modifier(&event.modifiers)
+                            || link_at(event.position).is_some()
                         {
                             return;
                         }
@@ -1095,11 +1129,11 @@ impl Element for EditorElement {
     }
 }
 
-/// ⌘-clicking a link opens it.
+/// Opens the link under a click: any click when `plain`, otherwise one with the primary
+/// modifier.
 fn listen_for_links(
-    laid: Rc<Layout>,
-    highlight: Rc<Highlight>,
-    origin: Point<Pixels>,
+    link_at: Rc<dyn Fn(Point<Pixels>) -> Option<String>>,
+    plain: bool,
     hitbox: Hitbox,
     window: &mut Window,
 ) {
@@ -1107,16 +1141,13 @@ fn listen_for_links(
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
             || !hitbox.is_hovered(window)
-            || !crate::primary_modifier(&event.modifiers)
+            || !(plain || crate::primary_modifier(&event.modifiers))
         {
             return;
         }
-        let offset = laid.offset_at(point(
-            event.position.x - origin.x,
-            event.position.y - origin.y,
-        ));
-        if let Some(link) = highlight.link_at(offset) {
-            cx.open_url(&link.url);
+        if let Some(url) = link_at(event.position) {
+            cx.open_url(&url);
+            cx.stop_propagation();
         }
     });
 }

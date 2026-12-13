@@ -95,17 +95,31 @@ pub fn init(cx: &mut App) {
     cx.default_global::<UiSettings>();
 }
 
-/// Whether `modifiers` hold the platform's primary shortcut modifier: cmd on macOS and ctrl
-/// elsewhere.
+/// Whether the user is on an Apple platform: built for macOS, or in a browser running on one.
+/// Shortcuts follow it: ⌘ is primary there, and ⌃ keeps its readline meanings.
+pub fn is_mac() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        thread_local! {
+            static MAC: bool = web_sys::window()
+                .and_then(|w| w.navigator().platform().ok())
+                .is_some_and(|p| p.starts_with("Mac") || p.starts_with("iP"));
+        }
+        MAC.with(|mac| *mac)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
+/// Whether `modifiers` hold the platform's primary shortcut modifier: cmd on Apple platforms
+/// ([`is_mac`], which a browser build asks at run time) and ctrl elsewhere.
 ///
-/// `platform` off macOS is the Win/Super key, which the OS mostly reserves for itself. A wasm
-/// build can't tell which OS the browser runs on, so either key counts there.
+/// `platform` elsewhere is the Win/Super key, which the OS mostly reserves for itself.
 pub fn primary_modifier(modifiers: &Modifiers) -> bool {
-    if cfg!(target_family = "wasm") {
-        modifiers.platform || modifiers.control
-    } else if cfg!(target_os = "macos") {
-        modifiers.platform
-    } else {
-        modifiers.control
+    match is_mac() {
+        true => modifiers.platform,
+        false => modifiers.control,
     }
 }

@@ -7792,6 +7792,7 @@ dependencies = [
  "smallvec 1.16.0",
  "tracing",
  "wasm-bindgen",
+ "web-sys",
  "web-time",
 ]
 

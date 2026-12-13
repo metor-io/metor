@@ -669,8 +669,7 @@ impl TextField {
             }
         }
 
-        #[cfg(target_os = "macos")]
-        if mods.control {
+        if crate::is_mac() && mods.control {
             match key {
                 "a" => {
                     let at = match self.multiline {

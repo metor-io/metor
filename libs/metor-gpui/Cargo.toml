@@ -18,6 +18,10 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # The inspector's fuzzy filter.
 nucleo-matcher = "0.3"
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+# The browser's platform, for `is_mac`.
+web-sys = { version = "0.3", features = ["Window", "Navigator"] }
+
 [features]
 # Inspector accessors for hosts' tests: its visible rows, selection and search field.
 test-support = []
