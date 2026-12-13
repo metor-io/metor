@@ -4,8 +4,9 @@
 //! [`Plan`] draws what a [`PlanDelegate`] holds: rows in display order, each a bar, a summary
 //! bracket, an undated row or a section header, and links between rows. It never changes them.
 //! Drags come back as [`PlanEvent`]s, and the owner decides what to write and what the delegate
-//! holds next. While a drag is under way the owner can show where other rows would go with
-//! [`Plan::set_ghosts`]; ghosts stay until cleared, so a preview can outlive the gesture.
+//! holds next. While a drag is under way the owner can show where rows would go with
+//! [`Plan::set_ghosts`]: a ghosted row draws its bar there, dimmed, in place of where it is, and
+//! its links follow. Ghosts stay until cleared, so a preview can outlive the gesture.
 //!
 //! Hit testing is arithmetic: rows are one height and days one width, so the widget keeps its
 //! own scroll offsets rather than a scroll container's.
@@ -550,8 +551,22 @@ impl<D: PlanDelegate> Plan<D> {
     fn days_of(&self, row: &PlanRow<D::Row>) -> Option<(i32, i32)> {
         match &self.gesture {
             Some(Gesture::Bar { row: r, days, .. }) if *r == row.id => Some(*days),
-            _ => row.span.days(),
+            _ => self.ghost_of(&row.id).or_else(|| row.span.days()),
         }
+    }
+
+    /// Where a ghost puts `row`, if one does.
+    fn ghost_of(&self, row: &D::Row) -> Option<(i32, i32)> {
+        self.ghosts
+            .iter()
+            .find(|g| g.row == *row)
+            .map(|g| (day(g.start), day(g.end)))
+    }
+
+    /// Whether `row` is shown where it would go rather than where it is: dragged, or ghosted.
+    fn proposed(&self, row: &D::Row) -> bool {
+        matches!(&self.gesture, Some(Gesture::Bar { row: r, .. }) if r == row)
+            || self.ghost_of(row).is_some()
     }
 
     /// Keeps the view inside the plan's extent and its rows.
@@ -1205,11 +1220,6 @@ impl<D: PlanDelegate> Plan<D> {
                 .filter(|x| (0.0..width).contains(x)),
             ..Scene::default()
         };
-        let ghosts: HashMap<&D::Row, (i32, i32)> = self
-            .ghosts
-            .iter()
-            .map(|g| (&g.row, (day(g.start), day(g.end))))
-            .collect();
         for ix in visible {
             let row = &rows[ix];
             let y = ix as f32 * h - self.top;
@@ -1229,10 +1239,11 @@ impl<D: PlanDelegate> Plan<D> {
                     scene.summaries.push((x0, x1, centre));
                 } else {
                     // As the lists draw their pills: a dim fill inside a brighter border in the
-                    // row's own color, brighter still while hovered or selected.
+                    // row's own color, brighter still while hovered or selected. A bar shown where it
+                    // would go, dragged or waiting on the owner, is dimmed until it lands.
                     let lit = selected || (hovered && self.hover.part.is_some());
-                    let (fill, border) = match (row.faint, lit) {
-                        (true, _) => (0.08, 0.3),
+                    let (fill, border) = match (row.faint || self.proposed(&row.id), lit) {
+                        (true, _) => (0.08, 0.35),
                         (false, false) => (ACCENT_FILL, 0.6),
                         (false, true) => (ACCENT_FILL + 0.1, 1.0),
                     };
@@ -1256,12 +1267,6 @@ impl<D: PlanDelegate> Plan<D> {
             {
                 let (x0, x1) = (self.x_of(d), self.x_of(d + 1));
                 scene.phantom = Some((x0, centre - bar_h / 2.0, x1 - x0, bar_h));
-            }
-            if let Some(&(s, e)) = ghosts.get(&row.id) {
-                let (x0, x1) = (self.x_of(s), self.x_of(e + 1));
-                scene
-                    .ghosts
-                    .push(((x0, centre - bar_h / 2.0, x1 - x0, bar_h), row.color));
             }
         }
         for (id, points, state) in self.routes() {
@@ -1368,8 +1373,6 @@ struct Scene {
     phantom: Option<(f32, f32, f32, f32)>,
     /// Link handles: left, top and side.
     handles: Vec<(f32, f32, f32)>,
-    /// Where the owner's preview puts rows: bounds and the row's color.
-    ghosts: Vec<((f32, f32, f32, f32), Hsla)>,
     links: Vec<LinkShape>,
     /// A link being drawn, from its anchor to the pointer.
     drawing: Option<((f32, f32), (f32, f32))>,
@@ -1471,10 +1474,6 @@ impl Scene {
             window.paint_quad(
                 fill(rect(x, y, w, h), Theme::dim(theme.text_tertiary, 0.25)).corner_radii(radius),
             );
-        }
-        // A ghost is the bar where it would go, faint and borderless.
-        for &((x, y, w, h), color) in &self.ghosts {
-            window.paint_quad(fill(rect(x, y, w, h), Theme::dim(color, 0.3)).corner_radii(radius));
         }
         for &(x, y, side) in &self.handles {
             window.paint_quad(quad(
