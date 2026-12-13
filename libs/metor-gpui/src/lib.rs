@@ -62,7 +62,7 @@ pub use inspector::{Inspector, InspectorMode};
 pub use list::{List, ListDelegate, ListRow, state_badge, state_icon};
 pub use markdown::Markdown;
 pub use modal::{DialogButton, Modal};
-pub use motion::{Fade, MotionPreference, Reveal};
+pub use motion::{Fade, MotionPreference, Reveal, Slide};
 pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
 pub use pill::{Pill, PillKind};
 pub use plan::{Plan, PlanDelegate, PlanEvent};

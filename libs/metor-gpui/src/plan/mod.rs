@@ -35,8 +35,8 @@ pub use geometry::{
 };
 
 use crate::drag::EdgeScroll;
-use crate::row::{ACCENT_FILL, PILL_RADIUS};
-use crate::{CONTROL_RADIUS, Theme, theme, ui_px, ui_scale};
+use crate::row::{ACCENT_FILL, PILL_RADIUS, measure};
+use crate::{CONTROL_RADIUS, Slide, Theme, theme, ui_px, ui_scale};
 use geometry::{Anchor, LINK_RADIUS, Place};
 
 /// How far the pointer moves before a press becomes a drag.
@@ -333,6 +333,8 @@ pub struct Plan<D: PlanDelegate> {
     zoom: f32,
     /// When the edge scroll last stepped.
     edge: Option<Instant>,
+    /// Rows sliding to new places after a fold, set by the owner with [`Plan::slide_from`].
+    slide: Slide<D::Row>,
     focus: FocusHandle,
 }
 
@@ -366,6 +368,7 @@ impl<D: PlanDelegate> Plan<D> {
             placed: false,
             zoom: 0.0,
             edge: None,
+            slide: Slide::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -377,6 +380,14 @@ impl<D: PlanDelegate> Plan<D> {
     /// The delegate, to change what it holds. Call `cx.notify()` after.
     pub fn delegate_mut(&mut self) -> &mut D {
         &mut self.delegate
+    }
+
+    /// Slides the rows from their order in `before`, their ids before the delegate changed, to
+    /// where they are now, as a fold or unfold opens or closes rows. Call it after changing the
+    /// delegate.
+    pub fn slide_from(&mut self, before: &[D::Row]) {
+        let after: Vec<D::Row> = self.delegate.rows().iter().map(|r| r.id.clone()).collect();
+        self.slide.start(before, &after);
     }
 
     pub fn scale(&self) -> Scale {
@@ -651,7 +662,12 @@ impl<D: PlanDelegate> Plan<D> {
     fn routes(&self) -> Vec<(u64, Vec<(f32, f32)>, LinkState)> {
         let rows = self.delegate.rows();
         let h = self.row_height();
-        let visible = geometry::visible_rows(self.top, self.plot_height(), h, rows.len());
+        let visible = self.widen(geometry::visible_rows(
+            self.top,
+            self.plot_height(),
+            h,
+            rows.len(),
+        ));
         let index: HashMap<&D::Row, usize> =
             rows.iter().enumerate().map(|(ix, r)| (&r.id, ix)).collect();
         let anchor = |ix: usize| -> Option<Anchor> {
@@ -659,7 +675,7 @@ impl<D: PlanDelegate> Plan<D> {
             Some(Anchor {
                 left: self.x_of(s),
                 right: self.x_of(e + 1),
-                y: ix as f32 * h - self.top + h / 2.0,
+                y: self.row_top(ix, rows) + h / 2.0,
             })
         };
         self.delegate
@@ -1074,8 +1090,21 @@ impl<D: PlanDelegate> Plan<D> {
         window.request_animation_frame();
     }
 
+    /// The top of row `ix` of `rows` in plot coordinates, where it is sliding to.
+    fn row_top(&self, ix: usize, rows: &[PlanRow<D::Row>]) -> f32 {
+        let offset = rows.get(ix).map_or(0.0, |r| self.slide.offset(&r.id));
+        (ix as f32 + offset) * self.row_height() - self.top
+    }
+
+    /// `visible` widened by the rows sliding in from outside it.
+    fn widen(&self, visible: Range<usize>) -> Range<usize> {
+        let reach = self.slide.reach();
+        let len = self.delegate.rows().len();
+        visible.start.saturating_sub(reach)..(visible.end + reach).min(len)
+    }
+
     /// The ruler's two rows of unit labels and the today marker.
-    fn ruler(&self, width: f32, theme: &Theme) -> AnyElement {
+    fn ruler(&self, width: f32, theme: &Theme, window: &Window) -> AnyElement {
         let view_days = width / self.day_width();
         let (from, to) = (
             self.left.floor() as i32,
@@ -1083,36 +1112,49 @@ impl<D: PlanDelegate> Plan<D> {
         );
         let (upper, lower) = self.scale.units();
         let half = RULER_HEIGHT / 2.0;
+        let size = ui_px(11.0);
+        let gap = 6.0 * self.ui;
         let mut ruler = div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .text_size(ui_px(11.0))
+            .text_size(size)
             .text_color(theme.text_tertiary);
         let starts = upper.starts(from, to);
         for (i, &d) in starts.iter().enumerate() {
-            // A unit that began off the left keeps its label at the edge until the next.
+            // A unit that began off the left keeps its label at the edge until the next unit's
+            // label pushes it out, measured so the two never overlap.
+            let label = upper.label(date_of(d), false);
+            let w = f32::from(measure(&label, px(11.0 * self.ui), window));
             let next = starts.get(i + 1).map_or(f32::MAX, |&n| self.x_of(n));
-            let x = self.x_of(d).max(0.0).min(next - 80.0 * self.ui);
+            let x = self.x_of(d).max(0.0).min(next - w - 2.0 * gap);
             ruler = ruler.child(
                 div()
                     .absolute()
-                    .left(px(x + 6.0 * self.ui))
+                    .left(px(x + gap))
                     .top(ui_px(4.0))
                     .h(ui_px(half - 4.0))
                     .whitespace_nowrap()
                     .text_color(theme.text_secondary)
-                    .child(upper.label(date_of(d), false)),
+                    .child(label),
             );
         }
+        // A lower label that would run into the one before it is left out.
+        let mut clear = f32::MIN;
         for d in lower.starts(from, to) {
+            let label = lower.label(date_of(d), true);
+            let x = self.x_of(d) + 4.0 * self.ui;
+            if x < clear {
+                continue;
+            }
+            clear = x + f32::from(measure(&label, px(11.0 * self.ui), window)) + gap;
             ruler = ruler.child(
                 div()
                     .absolute()
-                    .left(px(self.x_of(d) + 4.0 * self.ui))
+                    .left(px(x))
                     .top(ui_px(half + 4.0))
                     .whitespace_nowrap()
-                    .child(lower.label(date_of(d), true)),
+                    .child(label),
             );
         }
         // Today is a small tag on the upper row, clear of the day labels, centred on its day
@@ -1167,13 +1209,14 @@ impl<D: PlanDelegate> Plan<D> {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(ix as f32 * h - self.top))
+                    .top(px(self.row_top(ix, self.delegate.rows())))
                     .h(px(h))
                     .flex()
                     .items_center()
                     .overflow_hidden()
                     .pl(ui_px(8.0 + f32::from(row.depth) * INDENT))
                     .pr(ui_px(8.0))
+                    .opacity(self.slide.opacity(&row.id))
                     .when(selected, |d| d.bg(theme.selection_bg))
                     .child(content)
                     .into_any_element(),
@@ -1222,7 +1265,8 @@ impl<D: PlanDelegate> Plan<D> {
         };
         for ix in visible {
             let row = &rows[ix];
-            let y = ix as f32 * h - self.top;
+            let y = self.row_top(ix, rows);
+            let shown = self.slide.opacity(&row.id);
             let centre = y + h / 2.0;
             let selected = self.selected.as_ref() == Some(&row.id);
             if selected {
@@ -1249,8 +1293,8 @@ impl<D: PlanDelegate> Plan<D> {
                     };
                     scene.bars.push(BarShape {
                         bounds: (x0, centre - bar_h / 2.0, (x1 - x0).max(2.0), bar_h),
-                        fill: Theme::dim(row.color, fill),
-                        border: Theme::dim(row.color, border),
+                        fill: Theme::dim(row.color, fill * shown),
+                        border: Theme::dim(row.color, border * shown),
                         selected,
                     });
                     let linking = matches!(&self.gesture, Some(Gesture::Link { from, .. }) if *from == row.id);
@@ -1518,11 +1562,16 @@ impl<D: PlanDelegate> Render for Plan<D> {
         self.edge_scroll(window, cx);
         let theme = theme(cx);
         let h = self.row_height();
-        let visible =
-            geometry::visible_rows(self.top, self.plot_height(), h, self.delegate.rows().len());
+        self.slide.tick(window, cx);
+        let visible = self.widen(geometry::visible_rows(
+            self.top,
+            self.plot_height(),
+            h,
+            self.delegate.rows().len(),
+        ));
         let labels = self.labels(visible.clone(), window, cx);
         let scene = self.scene(visible, &theme);
-        let ruler = self.ruler(self.plot_width(), &theme);
+        let ruler = self.ruler(self.plot_width(), &theme, window);
         let label_width = ui_px(self.label_width);
         let entity = cx.entity().downgrade();
         let paint_theme = theme.clone();

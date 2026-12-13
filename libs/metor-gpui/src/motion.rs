@@ -1,6 +1,8 @@
 //! Short opacity and height transitions whose lifetime follows their owning view.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -245,9 +247,131 @@ impl Reveal {
     }
 }
 
+/// How long rows take to slide to their places after rows above them are shown or hidden.
+pub const ROW_SLIDE: Duration = SECTION_SLIDE;
+
+/// Rows of a list sliding from their old places to their new ones as a part of it folds or
+/// unfolds.
+///
+/// The owner hands the rows' keys before and after the change to [`start`](Self::start), calls
+/// [`tick`](Self::tick) once a frame, and draws each row [`offset`](Self::offset) rows from its
+/// place at [`opacity`](Self::opacity). Rows that weren't there before start tucked under the
+/// row above them and fade in, so an unfolding section opens out of its header; a folding one
+/// closes as the rows below slide up over the gap.
+pub struct Slide<K> {
+    /// How far each moving row starts from its new place, in rows.
+    from: HashMap<K, f32>,
+    /// The rows that weren't shown before.
+    fresh: HashSet<K>,
+    started: Option<Instant>,
+    /// The eased progress at the last [`tick`](Self::tick), from 0 to 1.
+    progress: f32,
+    /// The largest start distance, in rows.
+    reach: f32,
+}
+
+impl<K> Default for Slide<K> {
+    fn default() -> Self {
+        Self {
+            from: HashMap::new(),
+            fresh: HashSet::new(),
+            started: None,
+            progress: 1.0,
+            reach: 0.0,
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> Slide<K> {
+    /// Slides the rows from their order in `before` to their order in `after`, starting from
+    /// wherever a slide already under way has them.
+    pub fn start(&mut self, before: &[K], after: &[K]) {
+        let old: HashMap<&K, usize> = before.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut from = HashMap::new();
+        let mut fresh = HashSet::new();
+        let mut run = 0.0;
+        for (i, k) in after.iter().enumerate() {
+            let start = match old.get(k) {
+                Some(&o) => {
+                    run = 0.0;
+                    o as f32 + self.offset(k) - i as f32
+                }
+                None => {
+                    run += 1.0;
+                    fresh.insert(k.clone());
+                    -run
+                }
+            };
+            if start != 0.0 {
+                from.insert(k.clone(), start);
+            }
+        }
+        self.reach = from.values().fold(0.0, |m: f32, d| m.max(d.abs()));
+        self.from = from;
+        self.fresh = fresh;
+        self.started = Some(Instant::now());
+        self.progress = 0.0;
+    }
+
+    /// Advances the slide to now, asking for another frame while it runs. Returns whether it
+    /// is still running.
+    pub fn tick(&mut self, window: &Window, cx: &App) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        let t = started.elapsed().as_secs_f32() / ROW_SLIDE.as_secs_f32();
+        if t >= 1.0 || !enabled(cx) {
+            *self = Self::default();
+            return false;
+        }
+        self.progress = 1.0 - (1.0 - t).powi(3);
+        window.request_animation_frame();
+        true
+    }
+
+    /// How far `key`'s row is from its place now, in rows: positive while it is below it.
+    pub fn offset(&self, key: &K) -> f32 {
+        self.from
+            .get(key)
+            .map_or(0.0, |d| d * (1.0 - self.progress))
+    }
+
+    /// The opacity of `key`'s row now: rows new to the list fade in.
+    pub fn opacity(&self, key: &K) -> f32 {
+        if self.fresh.contains(key) {
+            self.progress
+        } else {
+            1.0
+        }
+    }
+
+    /// The most rows any row is from its place now, so the owner draws rows sliding in from
+    /// outside the range it would show.
+    pub fn reach(&self) -> usize {
+        (self.reach * (1.0 - self.progress)).ceil() as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding_slides_the_rows_below_and_unfolding_opens_from_the_header() {
+        let mut slide = Slide::default();
+        slide.start(&["a", "b", "c", "d"], &["a", "d"]);
+        assert_eq!(slide.offset(&"a"), 0.0);
+        assert_eq!(slide.offset(&"d"), 2.0);
+        assert_eq!(slide.reach(), 2);
+        let mut slide = Slide::default();
+        slide.start(&["a", "d"], &["a", "b", "c", "d"]);
+        assert_eq!(
+            ["a", "b", "c", "d"].map(|k| slide.offset(&k)),
+            [0.0, -1.0, -2.0, -2.0]
+        );
+        assert_eq!(slide.opacity(&"b"), 0.0);
+        assert_eq!(slide.opacity(&"d"), 1.0);
+    }
 
     #[test]
     fn interrupted_entry_exits_from_its_current_opacity() {
