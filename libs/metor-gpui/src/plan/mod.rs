@@ -36,7 +36,7 @@ pub use geometry::{
 
 use crate::drag::EdgeScroll;
 use crate::row::{ACCENT_FILL, PILL_RADIUS, measure};
-use crate::{CONTROL_RADIUS, Slide, Theme, theme, ui_px, ui_scale};
+use crate::{CONTROL_RADIUS, Glide, Slide, Theme, theme, ui_px, ui_scale};
 use geometry::{Anchor, LINK_RADIUS, Place};
 
 /// How far the pointer moves before a press becomes a drag.
@@ -335,6 +335,8 @@ pub struct Plan<D: PlanDelegate> {
     edge: Option<Instant>,
     /// Rows sliding to new places after a fold, set by the owner with [`Plan::slide_from`].
     slide: Slide<D::Row>,
+    /// Bars easing to new days as their dates change.
+    glide: Glide<D::Row>,
     focus: FocusHandle,
 }
 
@@ -369,6 +371,7 @@ impl<D: PlanDelegate> Plan<D> {
             zoom: 0.0,
             edge: None,
             slide: Slide::default(),
+            glide: Glide::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -544,6 +547,19 @@ impl<D: PlanDelegate> Plan<D> {
         (d as f32 - self.left) * self.day_width()
     }
 
+    /// The plot x of the left edge of the fractional day `d`.
+    fn x_at(&self, d: f32) -> f32 {
+        (d - self.left) * self.day_width()
+    }
+
+    /// The plot x of `row`'s bar ends as drawn: at its days, or easing there after they
+    /// changed.
+    fn edges(&self, row: &PlanRow<D::Row>) -> Option<(f32, f32)> {
+        let (s, e) = self.days_of(row)?;
+        let (s, e) = self.glide.value(&row.id, (s as f32, e as f32));
+        Some((self.x_at(s), self.x_at(e + 1.0)))
+    }
+
     /// The fractional day at plot x `x`.
     fn day_at(&self, x: f32) -> f32 {
         self.left + x / self.day_width()
@@ -671,10 +687,10 @@ impl<D: PlanDelegate> Plan<D> {
         let index: HashMap<&D::Row, usize> =
             rows.iter().enumerate().map(|(ix, r)| (&r.id, ix)).collect();
         let anchor = |ix: usize| -> Option<Anchor> {
-            let (s, e) = self.days_of(&rows[ix])?;
+            let (left, right) = self.edges(&rows[ix])?;
             Some(Anchor {
-                left: self.x_of(s),
-                right: self.x_of(e + 1),
+                left,
+                right,
                 y: self.row_top(ix, rows) + h / 2.0,
             })
         };
@@ -1277,8 +1293,7 @@ impl<D: PlanDelegate> Plan<D> {
                 continue;
             }
             let hovered = self.hover.row == Some(ix);
-            if let Some((s, e)) = self.days_of(row) {
-                let (x0, x1) = (self.x_of(s), self.x_of(e + 1));
+            if let Some((x0, x1)) = self.edges(row) {
                 if let Span::Summary { .. } = row.span {
                     scene.summaries.push((x0, x1, centre));
                 } else {
@@ -1569,6 +1584,17 @@ impl<D: PlanDelegate> Render for Plan<D> {
             h,
             self.delegate.rows().len(),
         ));
+        // Bars whose days changed ease there, except while a gesture moves them live.
+        let spans: Vec<_> = self.delegate.rows()[visible.clone()]
+            .iter()
+            .filter_map(|r| {
+                let (s, e) = self.days_of(r)?;
+                Some((r.id.clone(), (s as f32, e as f32)))
+            })
+            .collect();
+        if self.glide.track(spans, self.gesture.is_some(), cx) {
+            window.request_animation_frame();
+        }
         let labels = self.labels(visible.clone(), window, cx);
         let scene = self.scene(visible, &theme);
         let ruler = self.ruler(self.plot_width(), &theme, window);

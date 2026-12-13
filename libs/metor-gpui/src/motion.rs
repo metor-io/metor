@@ -250,6 +250,10 @@ impl Reveal {
 /// How long rows take to slide to their places after rows above them are shown or hidden.
 pub const ROW_SLIDE: Duration = SECTION_SLIDE;
 
+/// The furthest a row slides, in rows: one moving further starts this far from its place, so
+/// it doesn't streak across the whole list.
+const SLIDE_REACH: f32 = 20.0;
+
 /// Rows of a list sliding from their old places to their new ones as a part of it folds or
 /// unfolds.
 ///
@@ -286,6 +290,9 @@ impl<K: Hash + Eq + Clone> Slide<K> {
     /// Slides the rows from their order in `before` to their order in `after`, starting from
     /// wherever a slide already under way has them.
     pub fn start(&mut self, before: &[K], after: &[K]) {
+        if before == after {
+            return;
+        }
         let old: HashMap<&K, usize> = before.iter().enumerate().map(|(i, k)| (k, i)).collect();
         let mut from = HashMap::new();
         let mut fresh = HashSet::new();
@@ -294,7 +301,7 @@ impl<K: Hash + Eq + Clone> Slide<K> {
             let start = match old.get(k) {
                 Some(&o) => {
                     run = 0.0;
-                    o as f32 + self.offset(k) - i as f32
+                    (o as f32 + self.offset(k) - i as f32).clamp(-SLIDE_REACH, SLIDE_REACH)
                 }
                 None => {
                     run += 1.0;
@@ -306,11 +313,23 @@ impl<K: Hash + Eq + Clone> Slide<K> {
                 from.insert(k.clone(), start);
             }
         }
+        if from.is_empty() && fresh.is_empty() {
+            *self = Self::default();
+            return;
+        }
         self.reach = from.values().fold(0.0, |m: f32, d| m.max(d.abs()));
         self.from = from;
         self.fresh = fresh;
         self.started = Some(Instant::now());
         self.progress = 0.0;
+    }
+
+    /// Whether going from `before` to `after` replaces most of the rows, as a new query or a
+    /// first layout does. Such a change reads better shown at once than slid.
+    pub fn replaces_most(before: &[K], after: &[K]) -> bool {
+        let old: HashSet<&K> = before.iter().collect();
+        let kept = after.iter().filter(|k| old.contains(k)).count();
+        kept * 2 < before.len().max(after.len())
     }
 
     /// Advances the slide to now, asking for another frame while it runs. Returns whether it
@@ -352,6 +371,95 @@ impl<K: Hash + Eq + Clone> Slide<K> {
     }
 }
 
+/// Spans easing to new values as they change, such as a timeline's bars when their dates do.
+///
+/// The owner notes each shown span's target once a frame with [`track`](Self::track), then
+/// draws it at [`value`](Self::value). A span that changes eases from wherever it was drawn;
+/// one that comes into view, or changes while the owner says it is held, takes its value at
+/// once.
+pub struct Glide<K> {
+    /// Each span's target at the last frame.
+    shown: HashMap<K, (f32, f32)>,
+    /// The spans easing: where each started from and when.
+    moving: HashMap<K, ((f32, f32), Instant)>,
+    /// The time of the last [`track`](Self::track).
+    frame: Instant,
+}
+
+impl<K> Default for Glide<K> {
+    fn default() -> Self {
+        Self {
+            shown: HashMap::new(),
+            moving: HashMap::new(),
+            frame: Instant::now(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> Glide<K> {
+    /// Notes the spans shown this frame. Ones that changed since the last frame start easing,
+    /// unless `held`, as while the user drags them. Returns whether any is still easing, so
+    /// the owner asks for another frame.
+    pub fn track(
+        &mut self,
+        spans: impl IntoIterator<Item = (K, (f32, f32))>,
+        held: bool,
+        cx: &App,
+    ) -> bool {
+        self.step(spans, held || !enabled(cx), Instant::now())
+    }
+
+    fn step(
+        &mut self,
+        spans: impl IntoIterator<Item = (K, (f32, f32))>,
+        held: bool,
+        now: Instant,
+    ) -> bool {
+        let mut shown = HashMap::new();
+        let mut moving = HashMap::new();
+        for (key, target) in spans {
+            match self.shown.get(&key) {
+                Some(&old) if old != target && !held => {
+                    moving.insert(key.clone(), (self.sample(&key, old, now), now));
+                }
+                Some(&old) if old == target && !held => {
+                    if let Some(&m) = self.moving.get(&key)
+                        && now.saturating_duration_since(m.1) < ROW_SLIDE
+                    {
+                        moving.insert(key.clone(), m);
+                    }
+                }
+                _ => {}
+            }
+            shown.insert(key, target);
+        }
+        self.shown = shown;
+        self.moving = moving;
+        self.frame = now;
+        !self.moving.is_empty()
+    }
+
+    /// Where `key`'s span, headed for `target`, is drawn this frame.
+    pub fn value(&self, key: &K, target: (f32, f32)) -> (f32, f32) {
+        self.sample(key, target, self.frame)
+    }
+
+    fn sample(&self, key: &K, target: (f32, f32), now: Instant) -> (f32, f32) {
+        let Some(&(from, started)) = self.moving.get(key) else {
+            return target;
+        };
+        let t = now.saturating_duration_since(started).as_secs_f32() / ROW_SLIDE.as_secs_f32();
+        if t >= 1.0 {
+            return target;
+        }
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (
+            from.0 + (target.0 - from.0) * eased,
+            from.1 + (target.1 - from.1) * eased,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +479,39 @@ mod tests {
         );
         assert_eq!(slide.opacity(&"b"), 0.0);
         assert_eq!(slide.opacity(&"d"), 1.0);
+    }
+
+    #[test]
+    fn a_moved_row_slides_at_most_its_reach_and_an_unchanged_order_does_nothing() {
+        let before: Vec<u32> = (0..50).collect();
+        let mut after = before.clone();
+        let last = after.pop().unwrap();
+        after.insert(0, last);
+        let mut slide = Slide::default();
+        slide.start(&before, &after);
+        assert_eq!(slide.offset(&49), SLIDE_REACH);
+        assert_eq!(slide.offset(&0), -1.0);
+        assert!(!Slide::replaces_most(&before, &after));
+        assert!(Slide::replaces_most(&before, &[0, 1, 99]));
+        let mut still = Slide::default();
+        still.start(&before, &before);
+        assert!(still.started.is_none());
+    }
+
+    #[test]
+    fn a_glide_eases_a_changed_span_from_where_it_was_drawn() {
+        let start = Instant::now();
+        let mut glide = Glide::default();
+        assert!(!glide.step([("a", (0.0, 4.0))], false, start));
+        assert!(glide.step([("a", (10.0, 14.0))], false, start));
+        assert_eq!(glide.value(&"a", (10.0, 14.0)), (0.0, 4.0));
+        let mid = start + ROW_SLIDE / 2;
+        glide.step([("a", (10.0, 14.0))], false, mid);
+        let (s, _) = glide.value(&"a", (10.0, 14.0));
+        assert!(s > 5.0 && s < 10.0);
+        assert!(!glide.step([("a", (10.0, 14.0))], false, start + ROW_SLIDE));
+        assert!(!glide.step([("a", (20.0, 24.0))], true, start + ROW_SLIDE));
+        assert_eq!(glide.value(&"a", (20.0, 24.0)), (20.0, 24.0));
     }
 
     #[test]
