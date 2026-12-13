@@ -36,7 +36,7 @@ pub use geometry::{
 use crate::drag::EdgeScroll;
 use crate::row::{ACCENT_FILL, PILL_RADIUS};
 use crate::{CONTROL_RADIUS, Theme, theme, ui_px, ui_scale};
-use geometry::{Anchor, Place};
+use geometry::{Anchor, LINK_RADIUS, Place};
 
 /// How far the pointer moves before a press becomes a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
@@ -660,6 +660,7 @@ impl<D: PlanDelegate> Plan<D> {
                     anchor(a)?,
                     anchor(b)?,
                     h,
+                    geometry::BAR_HEIGHT * self.ui,
                     geometry::LINK_STUB * self.ui,
                 );
                 Some((link.id, points, link.state))
@@ -1099,7 +1100,8 @@ impl<D: PlanDelegate> Plan<D> {
                     .child(lower.label(date_of(d), true)),
             );
         }
-        // Today is a small tag on the lower row, centred on its day, above the plot's faint line.
+        // Today is a small tag on the upper row, clear of the day labels, centred on its day
+        // above the plot's faint line.
         let today = self.x_of(day(self.today));
         if (0.0..width).contains(&today) {
             let tag = 40.0 * self.ui;
@@ -1107,7 +1109,7 @@ impl<D: PlanDelegate> Plan<D> {
                 div()
                     .absolute()
                     .left(px(today + self.day_width() / 2.0 - tag / 2.0))
-                    .top(ui_px(half + 2.0))
+                    .top(ui_px(3.0))
                     .w(px(tag))
                     .h(ui_px(half - 6.0))
                     .flex()
@@ -1199,7 +1201,8 @@ impl<D: PlanDelegate> Plan<D> {
                 .into_iter()
                 .map(|d| self.x_of(d))
                 .collect(),
-            today: Some(self.x_of(day(self.today))).filter(|x| (0.0..width).contains(x)),
+            today: Some(self.x_of(day(self.today)) + self.day_width() / 2.0)
+                .filter(|x| (0.0..width).contains(x)),
             ..Scene::default()
         };
         let ghosts: HashMap<&D::Row, (i32, i32)> = self
@@ -1398,24 +1401,43 @@ impl Scene {
             if link.dashed {
                 path = path.dash_array(&[px(4.0), px(3.0)]);
             }
-            let mut points = link.points.iter();
-            if let Some(&(x, y)) = points.next() {
+            // Corners are lightly rounded: each bend is cut short and joined by a curve.
+            let pts = &link.points;
+            if let Some(&(x, y)) = pts.first() {
                 path.move_to(at(x, y));
             }
-            for &(x, y) in points {
-                path.line_to(at(x, y));
+            for i in 1..pts.len() {
+                let (x, y) = pts[i];
+                let Some(&(nx, ny)) = pts.get(i + 1) else {
+                    path.line_to(at(x, y));
+                    break;
+                };
+                let (px_, py_) = pts[i - 1];
+                let (la, lb) = ((x - px_).hypot(y - py_), (nx - x).hypot(ny - y));
+                let r = (LINK_RADIUS * ui).min(la / 2.0).min(lb / 2.0);
+                if r <= 0.0 {
+                    path.line_to(at(x, y));
+                    continue;
+                }
+                let into = (x - (x - px_) / la * r, y - (y - py_) / la * r);
+                let out = (x + (nx - x) / lb * r, y + (ny - y) / lb * r);
+                path.line_to(at(into.0, into.1));
+                path.curve_to(at(out.0, out.1), at(x, y));
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, link.color);
             }
             if let [.., before, (x, y)] = link.points[..] {
-                // An arrowhead into the bar, pointing the way the last segment runs.
-                let dir = if x >= before.0 { 1.0 } else { -1.0 };
+                // An arrowhead into the bar, pointing the way the last segment runs: across into
+                // an end, or down or up onto an edge.
+                let (dx, dy) = (x - before.0, y - before.1);
+                let len_ = dx.hypot(dy).max(f32::EPSILON);
+                let (ux, uy) = (dx / len_, dy / len_);
                 let (len, half) = (5.0 * ui, 3.5 * ui);
                 let mut head = PathBuilder::fill();
                 head.move_to(at(x, y));
-                head.line_to(at(x - dir * len, y - half));
-                head.line_to(at(x - dir * len, y + half));
+                head.line_to(at(x - ux * len - uy * half, y - uy * len + ux * half));
+                head.line_to(at(x - ux * len + uy * half, y - uy * len - ux * half));
                 head.close();
                 if let Ok(head) = head.build() {
                     window.paint_path(head, link.color);

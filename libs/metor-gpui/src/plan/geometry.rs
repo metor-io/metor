@@ -30,6 +30,8 @@ pub const HANDLE: f32 = 8.0;
 pub const HANDLE_GAP: f32 = 4.0;
 /// How far a link runs straight out of and into a bar before it turns, at UI scale 1.
 pub const LINK_STUB: f32 = 8.0;
+/// How round a link's bends are.
+pub const LINK_RADIUS: f32 = 4.0;
 /// How far past the rows in view rows are built, so they don't pop in while scrolling.
 pub const OVERDRAW: f32 = 200.0;
 /// The days the plot reaches before the first bar and after the last.
@@ -296,9 +298,18 @@ impl Anchor {
 
 /// A link's path from the predecessor `from` to the successor `to`, as orthogonal points: out of
 /// the predecessor's end by `stub`, along, and into the successor's end from its outside. When
-/// one vertical can't serve both, the path runs along the row boundary next to the successor,
-/// on the predecessor's side. The last point is the successor's end, where the arrowhead goes.
-pub fn route(kind: LinkKind, from: Anchor, to: Anchor, row: f32, stub: f32) -> Vec<(f32, f32)> {
+/// one vertical can't serve both, as when the successor starts right where the predecessor ends,
+/// the path drops onto the successor's bar from above or below, `stub` inside its end, rather
+/// than doubling back. Only when that misses the bar does it run along the row boundary next to
+/// the successor. The last point is where the arrowhead goes; `bar` is the bars' height.
+pub fn route(
+    kind: LinkKind,
+    from: Anchor,
+    to: Anchor,
+    row: f32,
+    bar: f32,
+    stub: f32,
+) -> Vec<(f32, f32)> {
     let (out_end, in_end) = kind.ends();
     let (ax, bx) = (from.x(out_end), to.x(in_end));
     // Out of a finish goes right; out of a start goes left. Into a start comes from the left.
@@ -320,6 +331,17 @@ pub fn route(kind: LinkKind, from: Anchor, to: Anchor, row: f32, stub: f32) -> V
     };
     if let Some(v) = single {
         return vec![p0, (v, from.y), (v, to.y), p_end];
+    }
+    // Onto the bar's top or bottom edge, a stub inside the end it links to.
+    let inside = bx - side * stub;
+    let v = if out > 0.0 {
+        (ax + stub).max(inside)
+    } else {
+        (ax - stub).min(inside)
+    };
+    let edge = (to.y - from.y).signum() * bar / 2.0;
+    if to.y != from.y && (to.left + 2.0..=to.right - 2.0).contains(&v) {
+        return vec![p0, (v, from.y), (v, to.y - edge)];
     }
     let lane = if to.y >= from.y {
         to.y - row / 2.0
@@ -438,17 +460,17 @@ mod tests {
         };
         // Finish to start with room between: one vertical just before the successor.
         assert_eq!(
-            route(LinkKind::Fs, a, b, 32.0, 8.0),
+            route(LinkKind::Fs, a, b, 32.0, 20.0, 8.0),
             [(100.0, 16.0), (192.0, 16.0), (192.0, 80.0), (200.0, 80.0)]
         );
         // Start to start: one vertical left of both.
         assert_eq!(
-            route(LinkKind::Ss, a, b, 32.0, 8.0),
+            route(LinkKind::Ss, a, b, 32.0, 20.0, 8.0),
             [(0.0, 16.0), (-8.0, 16.0), (-8.0, 80.0), (200.0, 80.0)]
         );
         // Finish to finish: one vertical right of both.
         assert_eq!(
-            route(LinkKind::Ff, a, b, 32.0, 8.0),
+            route(LinkKind::Ff, a, b, 32.0, 20.0, 8.0),
             [(100.0, 16.0), (308.0, 16.0), (308.0, 80.0), (300.0, 80.0)]
         );
         // Finish to start with the successor starting earlier: along the boundary above it.
@@ -458,7 +480,7 @@ mod tests {
             y: 80.0,
         };
         assert_eq!(
-            route(LinkKind::Fs, a, early, 32.0, 8.0),
+            route(LinkKind::Fs, a, early, 32.0, 20.0, 8.0),
             [
                 (100.0, 16.0),
                 (108.0, 16.0),
@@ -468,6 +490,22 @@ mod tests {
                 (40.0, 80.0)
             ]
         );
+        // Finish to start, back to back: down onto the successor's top, a stub inside its start.
+        let next = Anchor {
+            left: 100.0,
+            right: 160.0,
+            y: 80.0,
+        };
+        assert_eq!(
+            route(LinkKind::Fs, a, next, 32.0, 20.0, 8.0),
+            [(100.0, 16.0), (108.0, 16.0), (108.0, 70.0)]
+        );
+        // The same from below: onto its bottom edge.
+        let above = Anchor { y: -48.0, ..next };
+        assert_eq!(
+            route(LinkKind::Fs, a, above, 32.0, 20.0, 8.0),
+            [(100.0, 16.0), (108.0, 16.0), (108.0, -38.0)]
+        );
         // Start to finish with room: one vertical just right of the successor's finish.
         let before = Anchor {
             left: -300.0,
@@ -475,7 +513,7 @@ mod tests {
             y: 80.0,
         };
         assert_eq!(
-            route(LinkKind::Sf, a, before, 32.0, 8.0),
+            route(LinkKind::Sf, a, before, 32.0, 20.0, 8.0),
             [(0.0, 16.0), (-192.0, 16.0), (-192.0, 80.0), (-200.0, 80.0)]
         );
     }
