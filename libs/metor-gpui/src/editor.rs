@@ -284,6 +284,7 @@ impl Editor {
     pub fn static_element(&self) -> impl IntoElement {
         EditorElement {
             inputs: self.inputs(),
+            font: None,
             laid: self.laid.clone(),
             mode: Mode::Static,
         }
@@ -297,6 +298,7 @@ impl Editor {
     ) -> impl IntoElement {
         EditorElement {
             inputs: self.inputs(),
+            font: None,
             laid: self.laid.clone(),
             mode: Mode::Idle(Rc::new(on_press)),
         }
@@ -312,6 +314,7 @@ impl Editor {
         let field = &self.field;
         EditorElement {
             inputs: self.inputs(),
+            font: None,
             laid: self.laid.clone(),
             mode: Mode::Input(Box::new(Live {
                 interactive: field.interactive(focus, view),
@@ -470,9 +473,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(inputs: &Inputs, width: Pixels, window: &mut Window, cx: &App) -> Self {
+    /// `base` is the font the element's text style gives, read while that style applies:
+    /// layout's measure callback runs outside it, where only gpui's default font is set.
+    fn new(inputs: &Inputs, base: &Font, width: Pixels, window: &mut Window, cx: &App) -> Self {
         let colors = Colors::new(cx);
-        let base = window.text_style().font();
+        let base = base.clone();
         let placeholder = inputs.text.is_empty();
         let mut rows = Vec::with_capacity(inputs.highlight.lines.len());
         let mut top = px(0.0);
@@ -731,6 +736,8 @@ struct Live {
 
 struct EditorElement {
     inputs: Rc<Inputs>,
+    /// The font from the element's text style, read in `request_layout`.
+    font: Option<Font>,
     laid: Rc<RefCell<Option<Rc<Layout>>>>,
     mode: Mode,
 }
@@ -757,12 +764,14 @@ impl Element for EditorElement {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
         let inputs = self.inputs.clone();
+        let font = window.text_style().font();
+        self.font = Some(font.clone());
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.unwrap_or(match available.width {
                 AvailableSpace::Definite(width) => width,
                 _ => px(10_000.0),
             });
-            let laid = Layout::new(&inputs, width, window, cx);
+            let laid = Layout::new(&inputs, &font, width, window, cx);
             Size::new(width, laid.height)
         });
         (layout, ())
@@ -777,7 +786,17 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (Rc<Layout>, Option<Hitbox>) {
-        let laid = Rc::new(Layout::new(&self.inputs, bounds.size.width, window, cx));
+        let font = self
+            .font
+            .clone()
+            .unwrap_or_else(|| window.text_style().font());
+        let laid = Rc::new(Layout::new(
+            &self.inputs,
+            &font,
+            bounds.size.width,
+            window,
+            cx,
+        ));
         *self.laid.borrow_mut() = Some(laid.clone());
         let hitbox = match self.mode {
             Mode::Static => None,
