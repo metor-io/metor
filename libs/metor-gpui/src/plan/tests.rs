@@ -428,6 +428,9 @@ fn a_lifted_row_opens_a_gap_where_it_would_land(cx: &mut gpui::TestAppContext) {
         _ => (usize::MAX, false),
     });
     assert_eq!((slot, lifted), (2, true));
+    // Row 1, passed, is drawn moving up into the place row 0 left.
+    let (top, rest) = h.read(|p| (p.row_top(1, p.delegate.rows()), row - p.top));
+    assert!(top < rest - 1.0, "row 1 stayed at {top}");
     h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
     h.cx.refresh().unwrap();
     assert_eq!(

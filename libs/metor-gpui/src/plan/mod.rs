@@ -1155,7 +1155,7 @@ impl<D: PlanDelegate> Plan<D> {
     /// The top of row `ix` of `rows` in plot coordinates, where it is sliding to.
     fn row_top(&self, ix: usize, rows: &[PlanRow<D::Row>]) -> f32 {
         let offset = rows.get(ix).map_or(0.0, |r| {
-            self.slide.offset(&r.id) + self.lift.value(&r.id, (0.0, 0.0)).0
+            self.slide.offset(&r.id) + self.lift.current(&r.id).map_or(0.0, |d| d.0)
         });
         (ix as f32 + offset) * self.row_height() - self.top
     }

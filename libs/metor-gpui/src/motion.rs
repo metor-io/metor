@@ -463,6 +463,13 @@ impl<K: Hash + Eq + Clone> Glide<K> {
         !self.moving.is_empty()
     }
 
+    /// Where `key`'s span is drawn this frame, headed for the value it was last tracked with,
+    /// or `None` if it wasn't.
+    pub fn current(&self, key: &K) -> Option<(f32, f32)> {
+        let target = *self.shown.get(key)?;
+        Some(self.sample(key, target, self.frame))
+    }
+
     /// Where `key`'s span, headed for `target`, is drawn this frame.
     pub fn value(&self, key: &K, target: (f32, f32)) -> (f32, f32) {
         self.sample(key, target, self.frame)
