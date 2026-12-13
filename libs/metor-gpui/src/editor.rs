@@ -7,7 +7,7 @@
 //! edit moves nothing. It keeps no undo history: a collaborative host keeps that with its
 //! document, and takes the editor's changes with [`TextField::take_edits`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -97,7 +97,15 @@ pub struct Editor {
     laid: Rc<RefCell<Option<Rc<Layout>>>>,
     /// The x Up and Down keep to across lines of different lengths.
     goal_x: Option<Pixels>,
+    /// Where the last paint put the editor's top left, in window coordinates.
+    origin: Rc<Cell<Option<Point<Pixels>>>>,
+    /// Claims clicked links before the browser opens them; see [`Self::on_link`].
+    links: Option<LinkHandler>,
 }
+
+/// A host's handler for a clicked link's URL. Returns whether it handled the link; when it
+/// didn't, the link opens as a URL.
+pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 
 impl Editor {
     /// An empty editor showing `placeholder`, recording its edits.
@@ -109,7 +117,24 @@ impl Editor {
             cache: RefCell::default(),
             laid: Rc::default(),
             goal_x: None,
+            origin: Rc::default(),
+            links: None,
         }
+    }
+
+    /// Lets `handler` claim clicked links first, such as a relative link the host opens
+    /// itself.
+    pub fn on_link(&mut self, handler: LinkHandler) {
+        self.links = Some(handler);
+    }
+
+    /// Where `offset` was drawn by the last paint, in window coordinates: the top left of its
+    /// line at its x. `None` before the first paint.
+    pub fn point_of(&self, offset: usize) -> Option<Point<Pixels>> {
+        let origin = self.origin.get()?;
+        let laid = self.laid.borrow().clone()?;
+        let (at, _) = laid.position(offset.min(self.field.text.len()));
+        Some(point(origin.x + at.x, origin.y + at.y))
     }
 
     /// Lays lines out at `scale`'s sizes.
@@ -310,6 +335,8 @@ impl Editor {
             inputs: self.inputs(),
             font: None,
             laid: self.laid.clone(),
+            origin: self.origin.clone(),
+            links: self.links.clone(),
             mode: Mode::Static,
         }
     }
@@ -324,6 +351,8 @@ impl Editor {
             inputs: self.inputs(),
             font: None,
             laid: self.laid.clone(),
+            origin: self.origin.clone(),
+            links: self.links.clone(),
             mode: Mode::Idle(Rc::new(on_press)),
         }
     }
@@ -340,6 +369,8 @@ impl Editor {
             inputs: self.inputs(),
             font: None,
             laid: self.laid.clone(),
+            origin: self.origin.clone(),
+            links: self.links.clone(),
             mode: Mode::Input(Box::new(Live {
                 interactive: field.interactive(focus, view),
                 cursor: field.cursor,
@@ -953,6 +984,8 @@ struct EditorElement {
     /// The font from the element's text style, read in `request_layout`.
     font: Option<Font>,
     laid: Rc<RefCell<Option<Rc<Layout>>>>,
+    origin: Rc<Cell<Option<Point<Pixels>>>>,
+    links: Option<LinkHandler>,
     mode: Mode,
 }
 
@@ -1040,6 +1073,7 @@ impl Element for EditorElement {
         let colors = Colors::new(cx);
         let theme = theme(cx);
         let origin = bounds.origin;
+        self.origin.set(Some(origin));
         let at = |p: Point<Pixels>| point(origin.x + p.x, origin.y + p.y);
         let mode = std::mem::replace(&mut self.mode, Mode::Static);
         // Only the rows the content mask shows are drawn: most of a long document is off
@@ -1092,7 +1126,13 @@ impl Element for EditorElement {
                     }
                 });
             }
-            listen_for_links(link_at.clone(), plain, hitbox.clone(), window);
+            listen_for_links(
+                link_at.clone(),
+                plain,
+                hitbox.clone(),
+                self.links.clone(),
+                window,
+            );
             match &mode {
                 Mode::Idle(on_press) => {
                     let (laid, on_press) = (laid.clone(), on_press.clone());
@@ -1356,6 +1396,7 @@ fn listen_for_links(
     link_at: Rc<dyn Fn(Point<Pixels>) -> Option<String>>,
     plain: bool,
     hitbox: Hitbox,
+    links: Option<LinkHandler>,
     window: &mut Window,
 ) {
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -1367,7 +1408,9 @@ fn listen_for_links(
             return;
         }
         if let Some(url) = link_at(event.position) {
-            cx.open_url(&url);
+            if !links.as_ref().is_some_and(|claim| claim(&url, window, cx)) {
+                cx.open_url(&url);
+            }
             cx.stop_propagation();
         }
     });

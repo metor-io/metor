@@ -56,7 +56,7 @@ pub use banner::Banner;
 pub use board::{Board, BoardDelegate, BoardEvent};
 pub use clamped_text::ClampedText;
 pub use date_picker::{DatePicker, DatePickerEvent};
-pub use editor::{Editor, Remote};
+pub use editor::{Editor, LinkHandler, Remote};
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
 pub use inspector::rows::{CommandRow, Leading};
