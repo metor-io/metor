@@ -385,6 +385,11 @@ impl<D: PlanDelegate> Plan<D> {
         &mut self.delegate
     }
 
+    /// Whether rows are still sliding or bars gliding to their places.
+    pub fn in_motion(&self) -> bool {
+        self.slide.running() || self.glide.running()
+    }
+
     /// Slides the rows from their order in `before`, their ids before the delegate changed, to
     /// where they are now, as a fold or unfold opens or closes rows. Call it after changing the
     /// delegate.

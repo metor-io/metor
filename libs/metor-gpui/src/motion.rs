@@ -332,6 +332,11 @@ impl<K: Hash + Eq + Clone> Slide<K> {
         kept * 2 < before.len().max(after.len())
     }
 
+    /// Whether a slide is under way.
+    pub fn running(&self) -> bool {
+        self.started.is_some()
+    }
+
     /// Advances the slide to now, asking for another frame while it runs. Returns whether it
     /// is still running.
     pub fn tick(&mut self, window: &Window, cx: &App) -> bool {
@@ -436,6 +441,11 @@ impl<K: Hash + Eq + Clone> Glide<K> {
         self.shown = shown;
         self.moving = moving;
         self.frame = now;
+        !self.moving.is_empty()
+    }
+
+    /// Whether any span is still easing.
+    pub fn running(&self) -> bool {
         !self.moving.is_empty()
     }
 

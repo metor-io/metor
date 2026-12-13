@@ -375,3 +375,42 @@ fn a_right_click_on_a_link_names_it(cx: &mut gpui::TestAppContext) {
         })
     ));
 }
+
+#[gpui::test]
+fn a_bar_whose_dates_change_glides_there(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, Rows::new());
+    let plan = h.plan.clone();
+    let before = h.read(|p| p.edges(&p.delegate.rows()[1]).unwrap());
+    h.cx.update(|_, cx| {
+        plan.update(cx, |p, cx| {
+            p.delegate_mut().rows[1].span = Span::Bar {
+                start: date(2026, 12, 20),
+                end: date(2026, 12, 22),
+            };
+            cx.notify();
+        })
+    });
+    h.cx.refresh().unwrap();
+    let (now, target) = h.read(|p| {
+        let row = &p.delegate.rows()[1];
+        (p.edges(row).unwrap().0, p.x_of(day(date(2026, 12, 20))))
+    });
+    assert!(now < target, "the bar jumped to {target} from {}", before.0);
+}
+
+#[gpui::test]
+fn reordered_rows_slide_from_their_old_places(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, Rows::new());
+    let plan = h.plan.clone();
+    h.cx.update(|_, cx| {
+        plan.update(cx, |p, cx| {
+            let before: Vec<u32> = p.delegate.rows().iter().map(|r| r.id).collect();
+            p.delegate_mut().rows.swap(0, 1);
+            p.slide_from(&before);
+            cx.notify();
+        })
+    });
+    h.cx.refresh().unwrap();
+    let top = h.read(|p| p.row_top(0, p.delegate.rows()));
+    assert!(top > 0.0, "row 1 jumped to the top");
+}
