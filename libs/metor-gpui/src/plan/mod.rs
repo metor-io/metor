@@ -34,6 +34,7 @@ pub use geometry::{
 };
 
 use crate::drag::EdgeScroll;
+use crate::row::{ACCENT_FILL, PILL_RADIUS};
 use crate::{CONTROL_RADIUS, Theme, theme, ui_px, ui_scale};
 use geometry::{Anchor, Place};
 
@@ -1098,16 +1099,26 @@ impl<D: PlanDelegate> Plan<D> {
                     .child(lower.label(date_of(d), true)),
             );
         }
+        // Today is a small tag on the lower row, centred on its day, above the plot's faint line.
         let today = self.x_of(day(self.today));
         if (0.0..width).contains(&today) {
+            let tag = 40.0 * self.ui;
             ruler = ruler.child(
                 div()
                     .absolute()
-                    .left(px(today))
-                    .top(ui_px(half))
-                    .w(px(1.0))
-                    .h(ui_px(half))
-                    .bg(theme.control_active),
+                    .left(px(today + self.day_width() / 2.0 - tag / 2.0))
+                    .top(ui_px(half + 2.0))
+                    .w(px(tag))
+                    .h(ui_px(half - 6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(ui_px(PILL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .bg(theme.bg_elevated)
+                    .text_color(theme.text_primary)
+                    .child("Today"),
             );
         }
         ruler.into_any_element()
@@ -1159,12 +1170,12 @@ impl<D: PlanDelegate> Plan<D> {
         {
             let y = *ix as f32 * h - self.top;
             let marker = match place {
-                Place::Into => div().top(px(y)).h(px(h)).bg(theme.drop_target),
-                Place::Before => div().top(px(y - 1.0)).h(px(2.0)).bg(theme.control_active),
+                Place::Into => div().top(px(y)).h(px(h)).bg(theme.drop_fill()),
+                Place::Before => div().top(px(y - 1.0)).h(px(2.0)).bg(theme.drop_outline()),
                 Place::After => div()
                     .top(px(y + h - 1.0))
                     .h(px(2.0))
-                    .bg(theme.control_active),
+                    .bg(theme.drop_outline()),
             };
             out.push(marker.absolute().left_0().right_0().into_any_element());
         }
@@ -1214,13 +1225,18 @@ impl<D: PlanDelegate> Plan<D> {
                 if let Span::Summary { .. } = row.span {
                     scene.summaries.push((x0, x1, centre));
                 } else {
-                    let mut color = Theme::dim(row.color, if row.faint { 0.4 } else { 0.85 });
-                    if hovered && self.hover.part.is_some() {
-                        color = Theme::dim(row.color, 1.0);
-                    }
+                    // As the lists draw their pills: a dim fill inside a brighter border in the
+                    // row's own color, brighter still while hovered or selected.
+                    let lit = selected || (hovered && self.hover.part.is_some());
+                    let (fill, border) = match (row.faint, lit) {
+                        (true, _) => (0.08, 0.3),
+                        (false, false) => (ACCENT_FILL, 0.6),
+                        (false, true) => (ACCENT_FILL + 0.1, 1.0),
+                    };
                     scene.bars.push(BarShape {
                         bounds: (x0, centre - bar_h / 2.0, (x1 - x0).max(2.0), bar_h),
-                        color,
+                        fill: Theme::dim(row.color, fill),
+                        border: Theme::dim(row.color, border),
                         selected,
                     });
                     let linking = matches!(&self.gesture, Some(Gesture::Link { from, .. }) if *from == row.id);
@@ -1242,7 +1258,7 @@ impl<D: PlanDelegate> Plan<D> {
                 let (x0, x1) = (self.x_of(s), self.x_of(e + 1));
                 scene
                     .ghosts
-                    .push((x0, centre - bar_h / 2.0 - 2.0, x1 - x0, bar_h + 4.0));
+                    .push(((x0, centre - bar_h / 2.0, x1 - x0, bar_h), row.color));
             }
         }
         for (id, points, state) in self.routes() {
@@ -1320,7 +1336,9 @@ impl<D: PlanDelegate> Plan<D> {
 #[derive(Clone, Debug)]
 struct BarShape {
     bounds: (f32, f32, f32, f32),
-    color: Hsla,
+    fill: Hsla,
+    border: Hsla,
+    /// Selected bars draw a heavier border.
     selected: bool,
 }
 
@@ -1347,7 +1365,8 @@ struct Scene {
     phantom: Option<(f32, f32, f32, f32)>,
     /// Link handles: left, top and side.
     handles: Vec<(f32, f32, f32)>,
-    ghosts: Vec<(f32, f32, f32, f32)>,
+    /// Where the owner's preview puts rows: bounds and the row's color.
+    ghosts: Vec<((f32, f32, f32, f32), Hsla)>,
     links: Vec<LinkShape>,
     /// A link being drawn, from its anchor to the pointer.
     drawing: Option<((f32, f32), (f32, f32))>,
@@ -1366,7 +1385,7 @@ impl Scene {
             window.paint_quad(fill(rect(0.0, y, width, h), theme.selection_bg));
         }
         if let Some((y, h, true)) = self.reorder {
-            window.paint_quad(fill(rect(0.0, y, width, h), theme.drop_target));
+            window.paint_quad(fill(rect(0.0, y, width, h), theme.drop_fill()));
         }
         for &x in &self.grid {
             window.paint_quad(fill(rect(x, 0.0, 1.0, height), theme.grid_color));
@@ -1416,13 +1435,13 @@ impl Scene {
         }
         for bar in &self.bars {
             let (x, y, w, h) = bar.bounds;
-            let border = if bar.selected { 1.0 } else { 0.0 };
+            let border = if bar.selected { 1.5 } else { 1.0 };
             window.paint_quad(quad(
                 rect(x, y, w, h),
                 radius,
-                bar.color,
+                bar.fill,
                 px(border),
-                theme.control_active,
+                bar.border,
                 BorderStyle::Solid,
             ));
         }
@@ -1431,15 +1450,9 @@ impl Scene {
                 fill(rect(x, y, w, h), Theme::dim(theme.text_tertiary, 0.25)).corner_radii(radius),
             );
         }
-        for &(x, y, w, h) in &self.ghosts {
-            window.paint_quad(quad(
-                rect(x, y, w, h),
-                radius,
-                gpui::transparent_black(),
-                px(1.0),
-                theme.control_active,
-                BorderStyle::Dashed,
-            ));
+        // A ghost is the bar where it would go, faint and borderless.
+        for &((x, y, w, h), color) in &self.ghosts {
+            window.paint_quad(fill(rect(x, y, w, h), Theme::dim(color, 0.3)).corner_radii(radius));
         }
         for &(x, y, side) in &self.handles {
             window.paint_quad(quad(
@@ -1456,14 +1469,17 @@ impl Scene {
             path.move_to(at(x0, y0));
             path.line_to(at(x1, y1));
             if let Ok(path) = path.build() {
-                window.paint_path(path, theme.control_active);
+                window.paint_path(path, theme.drop_outline());
             }
         }
         if let Some((y, h, false)) = self.reorder {
-            window.paint_quad(fill(rect(0.0, y, width, h), theme.control_active));
+            window.paint_quad(fill(rect(0.0, y, width, h), theme.drop_outline()));
         }
         if let Some(x) = self.today {
-            window.paint_quad(fill(rect(x, 0.0, 1.0, height), theme.control_active));
+            window.paint_quad(fill(
+                rect(x, 0.0, 1.0, height),
+                Theme::dim(theme.text_tertiary, 0.35),
+            ));
         }
     }
 }
