@@ -11,7 +11,7 @@
 //!
 //! - **Fenced code** is colored by its language's grammar (feature `syntax`).
 //! - **Tables** keep every pipe, but each cell sits at its column's x, a column as wide as its
-//!   widest cell. Tab moves between cells, and Enter in the last row adds one.
+//!   widest cell. When that is too wide, the wide columns share the room and their cells wrap. Tab moves between cells, and Enter in the last row adds one.
 //! - **Mermaid diagrams** (feature `mermaid`) stand in for their fence while the caret is
 //!   outside it, and show under their source while it is inside. A diagram is laid out again
 //!   once its source rests, keeping its last good drawing, dimmed, while the source is broken.
@@ -89,6 +89,9 @@ const DIAGRAM_REST: Duration = Duration::from_millis(250);
 /// Tables longer than this keep their source's own spacing: every column's width depends on
 /// every row.
 const MAX_TABLE_ROWS: usize = 200;
+/// The narrowest a wrapping table column gets, in ems. A table whose columns can't all be this
+/// wide keeps its source's spacing.
+const MIN_COLUMN_EMS: f32 = 4.0;
 
 /// A collaborator's selection and caret, drawn in their color. Offsets are into the editor's
 /// text; ones past its end are clamped.
@@ -410,11 +413,20 @@ impl Editor {
             true => at.y + line_height + px(1.0),
             false => at.y - px(1.0),
         };
-        let offset = match (y < px(0.0), y >= laid.height) {
+        let at_y = |y: Pixels| match (y < px(0.0), y >= laid.height) {
             (true, _) => 0,
             (_, true) => self.field.text.len(),
             _ => laid.offset_at(point(x, y)),
         };
+        let mut offset = at_y(y);
+        if offset == self.field.cursor {
+            // In a table row taller than the cell the caret is in, step past the row.
+            let row = laid.row_of(self.field.cursor);
+            offset = at_y(match down {
+                true => row.top + row.height,
+                false => row.top - px(1.0),
+            });
+        }
         self.field.move_cursor(offset, extend);
         true
     }
@@ -595,7 +607,8 @@ struct Row {
 struct Columns {
     /// Where each column's cells start.
     xs: Vec<Pixels>,
-    /// Each column's width: its widest cell's.
+    /// Each column's width: its widest cell's, or less when the table is wider than the
+    /// editor and its cells wrap.
     widths: Vec<Pixels>,
     /// Each column's alignment, from the delimiter row.
     aligns: Vec<Align>,
@@ -622,7 +635,8 @@ impl Align {
 
 impl Columns {
     /// The columns of a table's `lines`, or `None` when it keeps its source's spacing: inside
-    /// a list or quote, longer than [`MAX_TABLE_ROWS`] or wider than `width`.
+    /// a list or quote, longer than [`MAX_TABLE_ROWS`], or too wide for `width` even with
+    /// every column wrapped to [`MIN_COLUMN_EMS`].
     fn measure(
         inputs: &Inputs,
         lines: &[Line],
@@ -658,13 +672,43 @@ impl Columns {
                 }
             }
         }
+        let pipes = pipe * widths.len().saturating_sub(1) as f32;
+        let room = width - pipes;
+        if widths.iter().copied().sum::<Pixels>() > room {
+            widths = Self::share(&widths, room, size * MIN_COLUMN_EMS)?;
+        }
         let mut xs = Vec::with_capacity(widths.len());
         let mut x = px(0.0);
         for w in &widths {
             xs.push(x);
             x += *w + pipe;
         }
-        (x - pipe <= width).then_some(Self { xs, widths, aligns })
+        Some(Self { xs, widths, aligns })
+    }
+
+    /// Widths for columns whose natural widths are `natural`, summing to `room`: a column
+    /// narrower than an even share keeps its width, and the wider ones split what is left.
+    /// `None` when that share is under `min`.
+    fn share(natural: &[Pixels], room: Pixels, min: Pixels) -> Option<Vec<Pixels>> {
+        let mut order: Vec<usize> = (0..natural.len()).collect();
+        order.sort_by(|a, b| f32::from(natural[*a]).total_cmp(&f32::from(natural[*b])));
+        let mut widths = natural.to_vec();
+        let mut left = room;
+        for (k, &column) in order.iter().enumerate() {
+            let share = left / (order.len() - k) as f32;
+            if natural[column] <= share {
+                left -= natural[column];
+                continue;
+            }
+            if share < min {
+                return None;
+            }
+            for &wide in &order[k..] {
+                widths[wide] = share.floor();
+            }
+            break;
+        }
+        Some(widths)
     }
 
     /// The columns as a row's key: a row's shape depends on them.
@@ -725,7 +769,7 @@ fn table_cells(line: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Shapes one table cell or pipe, unwrapped.
+/// Shapes one table cell or pipe on one line, to measure it.
 fn shape_cell(
     inputs: &Inputs,
     range: Range<usize>,
@@ -743,28 +787,61 @@ fn shape_cell(
     )
 }
 
-/// A table row's segment, placed at its column.
+/// A table row's cell or pipe, placed at its column and wrapped to its width.
 struct TableCell {
     /// Its bytes, relative to the line's start.
     range: Range<usize>,
     x: Pixels,
-    line: ShapedLine,
+    /// Its column's width, or a pipe's own.
+    width: Pixels,
+    pipe: bool,
+    line: WrappedLine,
 }
 
 impl TableCell {
-    /// The index in the cell drawn nearest `x`, relative to the cell. Measured with the same
-    /// [`ShapedLine::x_for_index`] the caret is drawn with, so a click lands where a caret
-    /// shows, even past glyphs a shaper leaves out, such as a trailing space's.
-    fn index_at(&self, x: Pixels) -> usize {
+    /// How many visual lines the cell takes.
+    fn lines(&self) -> usize {
+        self.line.wrap_boundaries().len() + 1
+    }
+
+    /// Where index `index` of the cell is drawn, relative to the cell.
+    fn position(&self, index: usize, line_height: Pixels) -> Point<Pixels> {
+        self.line
+            .position_for_index(index, line_height)
+            .unwrap_or_else(|| point(self.line.width(), line_height * (self.lines() - 1) as f32))
+    }
+
+    /// The index in the cell drawn nearest `local`, relative to the cell, on the visual line
+    /// `local` is on or the cell's last. Measured with the same positions the caret is drawn
+    /// at, so a click lands where a caret shows, even past glyphs a shaper leaves out, such as
+    /// a trailing space's.
+    fn index_at(&self, local: Point<Pixels>, line_height: Pixels) -> usize {
+        let last = self.lines() - 1;
+        let line = ((local.y / line_height).max(0.0) as usize).min(last);
+        let y = line_height * line as f32;
+        // A wrapped line starts at its boundary's glyph, which `position_for_index` places at
+        // the end of the line before.
+        let start = match line {
+            0 => 0,
+            _ => {
+                let b = self.line.wrap_boundaries()[line - 1];
+                self.line.runs()[b.run_ix].glyphs[b.glyph_ix].index
+            }
+        };
         let text = &self.line.text;
-        text.char_indices()
+        let candidates = text
+            .char_indices()
             .map(|(i, _)| i)
             .chain(std::iter::once(text.len()))
-            .min_by(|a, b| {
-                let d = |i: &usize| f32::from((self.line.x_for_index(*i) - x).abs());
+            .map(|i| (i, self.position(i, line_height)))
+            .filter(|(_, at)| at.y == y)
+            .chain(std::iter::once((start, point(px(0.0), y))));
+        candidates
+            .min_by(|(_, a), (_, b)| {
+                let d = |p: &Point<Pixels>| f32::from((p.x - local.x).abs());
                 d(a).total_cmp(&d(b))
             })
-            .unwrap_or(0)
+            .map_or(start, |(i, _)| i)
     }
 }
 
@@ -851,7 +928,8 @@ impl Row {
                 .find(|c| c.range.start <= index && index <= c.range.end)
                 .or(cells.last());
             return cell.map_or(point(px(0.0), px(0.0)), |c| {
-                point(c.x + c.line.x_for_index(index - c.range.start), px(0.0))
+                let at = c.position(index - c.range.start, shape.line_height);
+                point(c.x + at.x, at.y)
             });
         }
         if offset < self.split {
@@ -875,7 +953,7 @@ impl Row {
             let Some(cell) = cells.iter().rev().find(|c| c.x <= local.x).or(cells.first()) else {
                 return self.range.start;
             };
-            let index = cell.index_at(local.x - cell.x);
+            let index = cell.index_at(point(local.x - cell.x, local.y), shape.line_height);
             return self.range.start + (cell.range.start + index).min(cell.range.end);
         }
         if local.x < shape.body_x && local.y < shape.line_height && self.split > self.range.start {
@@ -1376,6 +1454,35 @@ impl Layout {
             if row.range.start == range.end && range.end != row.range.end {
                 continue;
             }
+            if let Some(cells) = &row.shape.cells {
+                let line_height = row.shape.line_height;
+                for cell in cells {
+                    let start = row.range.start + cell.range.start;
+                    let end = row.range.start + cell.range.end;
+                    let (from, to) = (range.start.max(start), range.end.min(end));
+                    if from > to || (from == to && !(to_edge && range.end > end)) {
+                        continue;
+                    }
+                    let a = cell.position(from - start, line_height);
+                    let b = cell.position(to - start, line_height);
+                    let mut y = a.y;
+                    while y <= b.y {
+                        let left = if y == a.y { a.x } else { px(0.0) };
+                        let right = match (y == b.y, to_edge && range.end > to) {
+                            (true, false) => b.x,
+                            _ => cell.width.max(b.x),
+                        };
+                        if right > left {
+                            rects.push(Bounds::new(
+                                point(cell.x + left, row.top + y),
+                                size(right - left, line_height),
+                            ));
+                        }
+                        y += line_height;
+                    }
+                }
+                continue;
+            }
             let from = row.position(range.start.max(row.range.start));
             let past_end = range.end > row.range.end;
             let to = row.position(range.end.min(row.range.end));
@@ -1422,34 +1529,51 @@ impl Shape {
         let line_height = Scale::line_height(size);
         if let Some((columns, delimiter)) = columns {
             let source = &inputs.text[line.range.clone()];
-            let cells = table_segments(source)
+            let cells: Vec<TableCell> = table_segments(source)
                 .into_iter()
                 .enumerate()
                 .map(|(k, range)| {
                     let at = line.range.start + range.start..line.range.start + range.end;
-                    let shaped = shape_cell(inputs, at, size, base, colors, text_system);
+                    let pipe = k % 2 == 1;
                     let column = k / 2;
                     let (start, width) = (columns.xs[column], columns.widths[column]);
-                    let x = match (k % 2, columns.aligns[column]) {
-                        (1, _) => start + width,
+                    let wrap = match pipe {
+                        true => Pixels::MAX,
+                        false => width.max(px(1.0)),
+                    };
+                    let runs = text_runs(inputs, at.clone(), LineKind::Table, base, colors);
+                    let shaped = shape(text_system, &inputs.text[at], size, &runs, wrap);
+                    // A wrapped cell fills its column, so only a cell on one line aligns.
+                    let room = match shaped.wrap_boundaries().is_empty() {
+                        true => (width - shaped.unwrapped_layout.width).max(px(0.0)),
+                        false => px(0.0),
+                    };
+                    let x = match (pipe, columns.aligns[column]) {
+                        (true, _) => start + width,
                         (_, _) if delimiter => start,
                         (_, Align::Left) => start,
-                        (_, Align::Center) => start + ((width - shaped.width) / 2.0).max(px(0.0)),
-                        (_, Align::Right) => start + (width - shaped.width).max(px(0.0)),
+                        (_, Align::Center) => start + room / 2.0,
+                        (_, Align::Right) => start + room,
                     };
                     TableCell {
                         range,
                         x,
+                        width: match pipe {
+                            true => shaped.unwrapped_layout.width,
+                            false => width,
+                        },
+                        pipe,
                         line: shaped,
                     }
                 })
                 .collect();
+            let lines = cells.iter().map(TableCell::lines).max().unwrap_or(1);
             return Self {
                 key,
                 kind: line.kind,
                 quote: line.quote,
                 line_height,
-                height: line_height,
+                height: line_height * lines as f32,
                 inset: px(0.0),
                 gutter: text_system.shape_line(SharedString::default(), size, &[], None),
                 body: WrappedLine::default(),
@@ -1968,15 +2092,21 @@ impl Element for EditorElement {
 
         for row in shown.iter().filter(|r| r.height > px(0.0)) {
             if let Some(cells) = &row.shape.cells {
+                let line_height = row.shape.line_height;
+                let lines = (row.height / line_height).round() as usize;
                 for cell in cells {
-                    let _ = cell.line.paint(
-                        at(point(cell.x, row.top)),
-                        row.shape.line_height,
-                        gpui::TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                    // A pipe repeats down a row its neighbours wrap, so columns stay ruled.
+                    let copies = if cell.pipe { lines.max(1) } else { 1 };
+                    for copy in 0..copies {
+                        let _ = cell.line.paint(
+                            at(point(cell.x, row.top + line_height * copy as f32)),
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 continue;
             }
@@ -2413,6 +2543,15 @@ mod tests {
 
     /// `text` laid out at 760 wide, with diagrams when `diagrams` is given.
     fn lay_out(text: &str, caret: Option<usize>, diagrams: Option<&RefCell<Diagrams>>) -> Layout {
+        lay_out_at(text, caret, diagrams, px(760.0))
+    }
+
+    fn lay_out_at(
+        text: &str,
+        caret: Option<usize>,
+        diagrams: Option<&RefCell<Diagrams>>,
+        width: Pixels,
+    ) -> Layout {
         let shared = bench_text_system();
         let text_system = WindowTextSystem::new(shared.clone());
         let colors = test_colors();
@@ -2432,7 +2571,7 @@ mod tests {
             quote: colors.quote,
             link: colors.link,
             syntax: colors.syntax,
-            width: px(760.0),
+            width,
             scale: Scale::default(),
         };
         let diagram_env = diagrams.map(|diagrams| DiagramEnv {
@@ -2474,6 +2613,43 @@ mod tests {
         assert!(pipe_after - at.x < px(20.0) && at.x < pipe_after, "{at:?} {pipe_after:?}");
         // A click where an offset is drawn puts the caret there again.
         for offset in 0..text.find("after").unwrap() {
+            if !text.is_char_boundary(offset) || text.as_bytes().get(offset) == Some(&b'\n') {
+                continue;
+            }
+            let (p, line_height) = laid.position(offset);
+            let back = laid.offset_at(point(p.x + px(0.5), p.y + line_height / 2.0));
+            assert_eq!(laid.position(back).0, p, "offset {offset} came back as {back}");
+        }
+    }
+
+    #[test]
+    fn narrow_columns_keep_their_width_and_wide_ones_share() {
+        let w = |v: &[f32]| v.iter().map(|x| px(*x)).collect::<Vec<_>>();
+        let shared = Columns::share(&w(&[10.0, 300.0, 40.0, 500.0]), px(400.0), px(48.0));
+        assert_eq!(shared, Some(w(&[10.0, 175.0, 40.0, 175.0])));
+        assert_eq!(Columns::share(&w(&[300.0, 300.0]), px(80.0), px(48.0)), None, "too narrow to wrap");
+    }
+
+    #[test]
+    fn wide_tables_wrap_inside_their_columns() {
+        let text = "| System | Frame | Linux |\n| --- | --- | --- |\n| `cpu` | `FrameMap<u16, CoreStats>` plus totals and a good deal more prose | `/proc/stat` |\n| `mem` | fixed | `/proc/meminfo` |";
+        let width = px(400.0);
+        let laid = lay_out_at(text, None, None, width);
+        let rows = &laid.rows;
+        let line_height = rows[0].shape.line_height;
+        let pipes = |row: &Row| -> Vec<Pixels> {
+            let cells = row.shape.cells.as_ref().expect("a wide table still lays out in columns");
+            cells.iter().filter(|c| c.pipe).map(|c| c.x).collect()
+        };
+        for row in &rows[1..] {
+            assert_eq!(pipes(row), pipes(&rows[0]), "every row's pipes sit at the same columns");
+        }
+        let cells = rows[2].shape.cells.as_ref().unwrap();
+        assert!(cells.iter().all(|c| c.x + c.line.width() <= width + px(1.0)), "nothing runs past the edge");
+        assert!(rows[2].height > line_height, "the long row wraps");
+        assert_eq!(rows[3].height, line_height, "a short row doesn't");
+        assert_eq!(rows[3].top, rows[2].top + rows[2].height);
+        for offset in 0..text.len() {
             if !text.is_char_boundary(offset) || text.as_bytes().get(offset) == Some(&b'\n') {
                 continue;
             }
