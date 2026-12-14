@@ -540,6 +540,22 @@ impl<D: DiffDelegate> DiffView<D> {
         cx.notify();
     }
 
+    /// Places the cursor on `row` and shows it, as the arrow keys do, without telling the
+    /// host: for a host's own keys that jump, such as to the next change.
+    pub fn set_cursor(&mut self, row: usize, cx: &mut Context<Self>) {
+        if row >= self.delegate.rows_count() {
+            return;
+        }
+        self.lit = true;
+        self.selection = Some(DiffSelection::at(row));
+        self.reveal(row, cx);
+    }
+
+    /// Whether the cursor shows: keys moved it last.
+    pub fn is_lit(&self) -> bool {
+        self.lit && self.selection.is_some()
+    }
+
     /// The header row of the file at the top of the view.
     pub fn top_file(&self) -> Option<usize> {
         self.top_file
