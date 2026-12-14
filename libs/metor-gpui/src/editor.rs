@@ -613,6 +613,8 @@ struct Columns {
     widths: Vec<Pixels>,
     /// Each column's alignment, from the delimiter row.
     aligns: Vec<Align>,
+    /// Each column's widest cell, which `widths` is under when the column wraps.
+    natural: Vec<Pixels>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,6 +677,7 @@ impl Columns {
         }
         let pipes = pipe * widths.len().saturating_sub(1) as f32;
         let room = width - pipes;
+        let natural = widths.clone();
         if widths.iter().copied().sum::<Pixels>() > room {
             widths = Self::share(&widths, room, size * MIN_COLUMN_EMS)?;
         }
@@ -684,7 +687,12 @@ impl Columns {
             xs.push(x);
             x += *w + pipe;
         }
-        Some(Self { xs, widths, aligns })
+        Some(Self {
+            xs,
+            widths,
+            aligns,
+            natural,
+        })
     }
 
     /// Widths for columns whose natural widths are `natural`, summing to `room`: a column
@@ -719,6 +727,7 @@ impl Columns {
         std::iter::once(u32::from(delimiter))
             .chain(self.xs.iter().map(bits))
             .chain(self.widths.iter().map(bits))
+            .chain(self.natural.iter().map(bits))
             .chain(aligns)
             .collect()
     }
@@ -796,6 +805,11 @@ struct TableCell {
     /// Its column's width, or a pipe's own.
     width: Pixels,
     pipe: bool,
+    /// The bytes of the cell's leading whitespace, which `line` leaves out.
+    lead: usize,
+    /// The leading whitespace's width: where `line` starts, on each of its visual lines.
+    pad: Pixels,
+    /// The cell past its leading whitespace.
     line: WrappedLine,
 }
 
@@ -807,16 +821,37 @@ impl TableCell {
 
     /// Where index `index` of the cell is drawn, relative to the cell.
     fn position(&self, index: usize, line_height: Pixels) -> Point<Pixels> {
+        if index < self.lead {
+            return point(self.pad * (index as f32 / self.lead as f32), px(0.0));
+        }
+        let at = self
+            .line
+            .position_for_index(index - self.lead, line_height)
+            .unwrap_or_else(|| point(self.line.width(), line_height * (self.lines() - 1) as f32));
+        point(self.pad + at.x, at.y)
+    }
+
+    /// The index in the cell drawn nearest `local`, relative to the cell.
+    fn index_at(&self, local: Point<Pixels>, line_height: Pixels) -> usize {
+        if self.lead > 0 && local.y < line_height && local.x < self.pad {
+            return ((local.x / self.pad).max(0.0) * self.lead as f32).round() as usize;
+        }
+        let local = point(local.x - self.pad, local.y);
+        self.lead + self.content_index_at(local, line_height)
+    }
+
+    /// Where index `index` of [`Self::line`] is drawn, relative to it.
+    fn content_position(&self, index: usize, line_height: Pixels) -> Point<Pixels> {
         self.line
             .position_for_index(index, line_height)
             .unwrap_or_else(|| point(self.line.width(), line_height * (self.lines() - 1) as f32))
     }
 
-    /// The index in the cell drawn nearest `local`, relative to the cell, on the visual line
+    /// The index in [`Self::line`] drawn nearest `local`, relative to it, on the visual line
     /// `local` is on or the cell's last. Measured with the same positions the caret is drawn
     /// at, so a click lands where a caret shows, even past glyphs a shaper leaves out, such as
     /// a trailing space's.
-    fn index_at(&self, local: Point<Pixels>, line_height: Pixels) -> usize {
+    fn content_index_at(&self, local: Point<Pixels>, line_height: Pixels) -> usize {
         let last = self.lines() - 1;
         let line = ((local.y / line_height).max(0.0) as usize).min(last);
         let y = line_height * line as f32;
@@ -834,7 +869,7 @@ impl TableCell {
             .char_indices()
             .map(|(i, _)| i)
             .chain(std::iter::once(text.len()))
-            .map(|i| (i, self.position(i, line_height)))
+            .map(|i| (i, self.content_position(i, line_height)))
             .filter(|(_, at)| at.y == y)
             .chain(std::iter::once((start, point(px(0.0), y))));
         candidates
@@ -1323,6 +1358,14 @@ impl Layout {
             };
             let shown = !hidden.contains(&ix);
             let height = if shown { shape.height } else { px(0.0) };
+            // A code block is padded above and below as on its sides.
+            let code = shown && line.kind == LineKind::Code;
+            let code_at = |ix: usize| {
+                lines.get(ix).is_some_and(|l| l.kind == LineKind::Code) && !hidden.contains(&ix)
+            };
+            if code && (ix == 0 || !code_at(ix - 1)) {
+                top += px(CODE_INSET);
+            }
             let row_top = match shown {
                 true => top,
                 false => blocks.last().map_or(top, |b| b.top),
@@ -1335,6 +1378,9 @@ impl Layout {
                 shape,
             });
             top += height;
+            if code && !code_at(ix + 1) {
+                top += px(CODE_INSET);
+            }
             if under.as_ref().is_some_and(|(end, _)| *end == ix + 1) {
                 let (_, mut block) = under.take().expect("checked above");
                 block.top = top;
@@ -1538,15 +1584,24 @@ impl Shape {
                     let pipe = k % 2 == 1;
                     let column = k / 2;
                     let (start, width) = (columns.xs[column], columns.widths[column]);
-                    let wrap = match pipe {
-                        true => Pixels::MAX,
-                        false => width.max(px(1.0)),
+                    // The leading whitespace pads every visual line of the cell, and a wrapping
+                    // cell keeps as much clear before the next pipe.
+                    let text = &inputs.text[at.clone()];
+                    let lead = if pipe { 0 } else { text.len() - text.trim_start().len() };
+                    let pad = match lead {
+                        0 => px(0.0),
+                        _ => shape_cell(inputs, at.start..at.start + lead, size, base, colors, text_system).width,
                     };
-                    let runs = text_runs(inputs, at.clone(), LineKind::Table, base, colors);
-                    let shaped = shape(text_system, &inputs.text[at], size, &runs, wrap);
+                    let wrap = match !pipe && width < columns.natural[column] {
+                        true => (width - pad * 2.0).max(px(1.0)),
+                        false => Pixels::MAX,
+                    };
+                    let body = at.start + lead..at.end;
+                    let runs = text_runs(inputs, body.clone(), LineKind::Table, base, colors);
+                    let shaped = shape(text_system, &inputs.text[body], size, &runs, wrap);
                     // A wrapped cell fills its column, so only a cell on one line aligns.
                     let room = match shaped.wrap_boundaries().is_empty() {
-                        true => (width - shaped.unwrapped_layout.width).max(px(0.0)),
+                        true => (width - pad - shaped.unwrapped_layout.width).max(px(0.0)),
                         false => px(0.0),
                     };
                     let x = match (pipe, columns.aligns[column]) {
@@ -1564,6 +1619,8 @@ impl Shape {
                             false => width,
                         },
                         pipe,
+                        lead,
+                        pad,
                         line: shaped,
                     }
                 })
@@ -1600,7 +1657,8 @@ impl Shape {
             &inputs.text[split..line.range.end],
             size,
             &runs(split..line.range.end),
-            (width - body_x).max(px(1.0)),
+            // Code wraps short of the right edge by its left inset.
+            (width - body_x - if line.kind == LineKind::Code { inset } else { px(0.0) }).max(px(1.0)),
         );
         let height = body.size(line_height).height.max(line_height);
         Self {
@@ -1953,8 +2011,8 @@ impl Element for EditorElement {
                 window.paint_quad(
                     fill(
                         Bounds::new(
-                            at(point(px(0.0), first)),
-                            size(laid.width, last.top + last.height - first),
+                            at(point(px(0.0), first - px(CODE_INSET))),
+                            size(laid.width, last.top + last.height - first + px(CODE_INSET * 2.0)),
                         ),
                         colors.code,
                     )
@@ -2100,7 +2158,7 @@ impl Element for EditorElement {
                     let copies = if cell.pipe { lines.max(1) } else { 1 };
                     for copy in 0..copies {
                         let _ = cell.line.paint(
-                            at(point(cell.x, row.top + line_height * copy as f32)),
+                            at(point(cell.x + cell.pad, row.top + line_height * copy as f32)),
                             line_height,
                             gpui::TextAlign::Left,
                             None,
@@ -2646,7 +2704,11 @@ mod tests {
             assert_eq!(pipes(row), pipes(&rows[0]), "every row's pipes sit at the same columns");
         }
         let cells = rows[2].shape.cells.as_ref().unwrap();
-        assert!(cells.iter().all(|c| c.x + c.line.width() <= width + px(1.0)), "nothing runs past the edge");
+        assert!(cells.iter().all(|c| c.x + c.pad + c.line.width() <= width + px(1.0)), "nothing runs past the edge");
+        let wrapped = cells.iter().find(|c| c.lines() > 1).expect("a cell wraps");
+        assert!(wrapped.pad > px(0.0), "a wrapped cell's lines start past the pipe");
+        let second = wrapped.position(wrapped.lead + wrapped.line.len(), line_height);
+        assert!(second.x > wrapped.pad && second.y > px(0.0));
         assert!(rows[2].height > line_height, "the long row wraps");
         assert_eq!(rows[3].height, line_height, "a short row doesn't");
         assert_eq!(rows[3].top, rows[2].top + rows[2].height);
@@ -2707,7 +2769,11 @@ mod tests {
         let block = &open.blocks[0];
         assert!(block.open);
         assert!(open.rows.iter().all(|r| r.height > px(0.0)), "the source shows");
-        assert_eq!(block.top, open.rows[5].top + open.rows[5].height, "the diagram sits under its source");
+        assert_eq!(
+            block.top,
+            open.rows[5].top + open.rows[5].height + px(CODE_INSET),
+            "the diagram sits under its source, past the code block's padding"
+        );
 
         // A broken diagram keeps the last good drawing, dimmed, with the error, once its source
         // has rested.
