@@ -48,6 +48,12 @@ impl Limits {
                 return Err(format!("`{name}` is {value}"));
             }
         }
+        if self.usual_error > self.max_error {
+            return Err(format!(
+                "`usual_error` ({}) exceeds `max_error` ({})",
+                self.usual_error, self.max_error
+            ));
+        }
         if !(0.0..=1.0).contains(&self.usual_share) {
             return Err(format!("`usual_share` is {}", self.usual_share));
         }
@@ -106,7 +112,7 @@ pub struct Score {
     radio: RadioState,
     /// When the RF came on.
     began: f64,
-    /// When the first and the last good fixes were.
+    /// When the first and the last valid fixes were.
     first: Option<f64>,
     last: Option<f64>,
     pub fixes: u64,
@@ -183,7 +189,11 @@ impl Score {
         self.last = Some(now);
         self.fixes += 1;
         self.usual += u64::from(error <= self.limits.usual_error);
-        self.worst = self.worst.max(error);
+        self.worst = if error.is_nan() {
+            f64::NAN
+        } else {
+            self.worst.max(error)
+        };
         if error.is_nan() || error > self.limits.max_error {
             self.fail(Failure::FarOff);
         }
@@ -278,6 +288,9 @@ mod tests {
             let mut score = begun();
             score.fix(error, 31.0);
             assert_eq!(score.verdict(), Verdict::Failed(Failure::FarOff));
+            if error.is_nan() {
+                assert!(score.worst.is_nan());
+            }
         }
     }
 
@@ -376,6 +389,11 @@ mod tests {
             },
             Limits {
                 usual_share: 95.0,
+                ..limits()
+            },
+            Limits {
+                usual_error: 15.0,
+                max_error: 10.0,
                 ..limits()
             },
         ] {

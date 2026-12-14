@@ -63,20 +63,32 @@ impl Check {
             truth: None,
             sent: Vec::with_capacity(32),
             error_enu: V3::zeros(),
-            cn0_error: 0.0,
+            cn0_error: f64::NAN,
             strangers: 0,
         })
+    }
+
+    fn radio(&mut self, radio: RadioState, now: f64) {
+        let was_running = self.score.verdict() == Verdict::Running;
+        self.score.radio(radio, now);
+        if !was_running && self.score.verdict() == Verdict::Running {
+            self.error_enu = V3::zeros();
+        }
     }
 
     fn fix(&mut self, fix: &GnssFix, now: f64) {
         let Some(truth) = self.truth.filter(|_| fix.valid != 0) else {
             return;
         };
-        let place = Geodetic {
-            latitude: fix.latitude.to_radians(),
-            longitude: fix.longitude.to_radians(),
-            altitude: fix.height,
-        };
+        let valid_coords = (-90.0..=90.0).contains(&fix.latitude)
+            && (-180.0..=180.0).contains(&fix.longitude)
+            && fix.height.is_finite();
+        if !valid_coords {
+            self.error_enu = V3::from_buf([f64::NAN; 3]);
+            self.score.fix(f64::NAN, now);
+            return;
+        }
+        let place = Geodetic::from_degrees(fix.latitude, fix.longitude, fix.height);
         let from_truth = place.to_ecef() - truth;
         let to_enu = Geodetic::from_ecef(&truth).enu_to_ecef().inverse();
         self.error_enu = to_enu * from_truth;
@@ -99,7 +111,7 @@ impl Check {
         self.cn0_error = if matched > 0 {
             total / f64::from(matched)
         } else {
-            0.0
+            f64::NAN
         };
     }
 
@@ -169,9 +181,9 @@ pub fn check(
     for state in radio_state.drain().flatten() {
         let radio = RadioState {
             on: state.rf_on != 0,
-            underruns: state.underruns + state.starved,
+            underruns: state.underruns.saturating_add(state.starved),
         };
-        s.score.radio(radio, seconds);
+        s.radio(radio, seconds);
     }
     for fix in gnss_fix.drain().flatten() {
         s.fix(fix, seconds);
