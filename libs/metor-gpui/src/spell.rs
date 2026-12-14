@@ -4,7 +4,9 @@
 //! each misspelled word of prose, leaving code, links, markers and identifier-like words
 //! alone, and reports a right-click on one to its [`SpellHandler`]. The words come from the
 //! bundled en_US Hunspell dictionary (SCOWL, `assets/dictionaries`), read by `spellbook`
-//! (feature `spell`). Without the feature, every word is spelled right.
+//! (feature `spell`), and a list of technical words it lacks: cspell's software terms, with
+//! flight software, aerospace and robotics terms added. Without the feature, every word is
+//! spelled right.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -12,6 +14,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{App, Global, Pixels, Point, Window};
+
+/// Technical words, one per line with en_US affix flags; `#` starts a comment line.
+#[cfg(feature = "spell")]
+const TECHNICAL: &str = include_str!("../assets/dictionaries/technical.txt");
 
 /// The most suggestions a misspelling offers.
 const MAX_SUGGESTIONS: usize = 6;
@@ -24,17 +30,35 @@ pub struct Speller {
 }
 
 impl Speller {
-    /// The bundled American English dictionary.
+    /// The bundled American English dictionary, with technical words.
     pub fn english() -> Self {
-        Self {
-            #[cfg(feature = "spell")]
-            dictionary: spellbook::Dictionary::new(
+        #[cfg(feature = "spell")]
+        let dictionary = {
+            let mut dictionary = spellbook::Dictionary::new(
                 include_str!("../assets/dictionaries/en_US.aff"),
                 include_str!("../assets/dictionaries/en_US.dic"),
             )
-            .expect("the bundled dictionary parses"),
+            .expect("the bundled dictionary parses");
+            for entry in Self::technical() {
+                // A test checks that every entry parses.
+                let _ = dictionary.add(entry);
+            }
+            dictionary
+        };
+        Self {
+            #[cfg(feature = "spell")]
+            dictionary,
             added: HashSet::new(),
         }
+    }
+
+    /// The technical words' entries, flags included.
+    #[cfg(feature = "spell")]
+    fn technical() -> impl Iterator<Item = &'static str> {
+        TECHNICAL
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
     }
 
     /// Whether `word` is spelled right.
@@ -248,6 +272,21 @@ mod tests {
 
     #[cfg(feature = "spell")]
     #[test]
+    fn every_technical_entry_parses() {
+        let mut dictionary = spellbook::Dictionary::new(
+            include_str!("../assets/dictionaries/en_US.aff"),
+            include_str!("../assets/dictionaries/en_US.dic"),
+        )
+        .unwrap();
+        for entry in Speller::technical() {
+            dictionary.add(entry).unwrap_or_else(|e| panic!("{entry}: {e}"));
+            let word = entry.split('/').next().unwrap();
+            assert!(dictionary.check(word), "{word}");
+        }
+    }
+
+    #[cfg(feature = "spell")]
+    #[test]
     fn the_dictionary_checks_and_suggests() {
         let start = std::time::Instant::now();
         let mut speller = Speller::english();
@@ -259,6 +298,10 @@ mod tests {
         eprintln!("suggested in {:?}", start.elapsed());
         assert!(suggestions.iter().any(|s| s == "the"), "{suggestions:?}");
         assert!(!speller.check("metor"));
+        for word in ["config", "configs", "async", "designator", "designators", "rebased", "rebasing", "Telemetry", "websockets", "quaternions", "unwrapped", "Kubernetes"] {
+            assert!(speller.check(word), "{word}");
+        }
+        assert!(!speller.check("rebaseing") && !speller.check("configz") && !speller.check("kubernetes"), "a name keeps its capital");
         assert!(speller.add("metor"));
         assert!(speller.check("metor") && speller.check("Metor"));
     }
