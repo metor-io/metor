@@ -11,6 +11,8 @@ tracing = "0.1"
 serde_json = "1"
 web-time = "1"
 serde = { version = "1", features = ["derive"] }
+# Spell checking (feature `spell`): Hunspell dictionaries, read in pure Rust.
+spellbook = { version = "0.4.2", optional = true }
 jiff = "0.2"
 smallvec = "1"
 # Markdown documents (`Markdown`). No default features: the HTML writer and CLI aren't needed.
@@ -37,6 +39,8 @@ merman = { version = "0.12.4", optional = true, default-features = false, featur
 web-sys = { version = "0.3", features = ["Window", "Navigator"] }
 
 [features]
+# Spell checking of prose, with the bundled en_US dictionary.
+spell = ["dep:spellbook"]
 # Syntax highlighting of fenced code blocks.
 syntax = ["dep:arborium", "dep:arborium-theme"]
 # Mermaid diagrams in place of their fenced source.

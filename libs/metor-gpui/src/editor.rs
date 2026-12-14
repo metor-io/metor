@@ -29,7 +29,7 @@ use gpui::{
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels,
     Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, TextSystem,
-    WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative, size,
+    UnderlineStyle, WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative, size,
 };
 use web_time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ use crate::markdown::Highlight;
 use crate::markdown::diagram::Diagram;
 use crate::markdown::highlight::{Line, LineKind, Style as RunStyle};
 use crate::row::PILL_RADIUS;
+use crate::spell::{self, Check, Misspelling, SpellHandler, Speller, Spelling};
 use crate::text_field::{Interactive, caret_visible, cursor_width, listen_for_mouse};
 use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, SyntaxColors, TextField, TextFieldHost, Theme, theme};
 
@@ -128,6 +129,8 @@ pub struct Editor {
     links: Option<LinkHandler>,
     /// The Mermaid diagrams last laid out, by their order in the text.
     diagrams: Rc<RefCell<Diagrams>>,
+    /// Takes right-clicks on misspelled words; see [`Self::on_misspelling`].
+    spelling: Option<SpellHandler>,
 }
 
 /// A host's handler for a clicked link's URL. Returns whether it handled the link; when it
@@ -147,7 +150,13 @@ impl Editor {
             origin: Rc::default(),
             links: None,
             diagrams: Rc::default(),
+            spelling: None,
         }
+    }
+
+    /// Hands right-clicks on misspelled words to `handler`, while [`Spelling`] is on.
+    pub fn on_misspelling(&mut self, handler: SpellHandler) {
+        self.spelling = Some(handler);
     }
 
     /// Lets `handler` claim clicked links first, such as a relative link the host opens
@@ -455,6 +464,7 @@ impl Editor {
             origin: self.origin.clone(),
             links: self.links.clone(),
             diagrams: self.diagrams.clone(),
+            spelling: self.spelling.clone(),
             mode: Mode::Static,
         }
     }
@@ -472,6 +482,7 @@ impl Editor {
             origin: self.origin.clone(),
             links: self.links.clone(),
             diagrams: self.diagrams.clone(),
+            spelling: self.spelling.clone(),
             mode: Mode::Idle(Rc::new(on_press)),
         }
     }
@@ -491,6 +502,7 @@ impl Editor {
             origin: self.origin.clone(),
             links: self.links.clone(),
             diagrams: self.diagrams.clone(),
+            spelling: self.spelling.clone(),
             mode: Mode::Input(Box::new(Live {
                 interactive: field.interactive(focus, view),
                 cursor: field.cursor,
@@ -574,6 +586,8 @@ struct Colors {
     code: Hsla,
     rule: Hsla,
     syntax: SyntaxColors,
+    /// What misspellings are checked with, while spell checking is on.
+    spell: Option<Check>,
 }
 
 impl Colors {
@@ -587,6 +601,7 @@ impl Colors {
             code: theme.bg_secondary,
             rule: theme.border_primary,
             syntax: theme.syntax_colors(),
+            spell: Spelling::current(cx),
         }
     }
 }
@@ -950,6 +965,8 @@ struct Shape {
     body_x: Pixels,
     /// A table row's cells and pipes at their columns, drawn instead of the gutter and body.
     cells: Option<Vec<TableCell>>,
+    /// Misspelled words, relative to the line's start.
+    misspelled: Vec<Range<usize>>,
 }
 
 impl Row {
@@ -1015,6 +1032,7 @@ struct Env {
     quote: Hsla,
     link: Hsla,
     syntax: SyntaxColors,
+    spell: Option<Check>,
     width: Pixels,
     scale: Scale,
 }
@@ -1196,6 +1214,7 @@ impl Layout {
             quote: colors.quote,
             link: colors.link,
             syntax: colors.syntax,
+            spell: colors.spell.clone(),
             width,
             scale: inputs.scale,
         };
@@ -1266,6 +1285,7 @@ impl Layout {
                     body,
                     body_x: px(0.0),
                     cells: None,
+                    misspelled: Vec::new(),
                 }),
                 height,
             });
@@ -1448,6 +1468,20 @@ impl Layout {
         &self.rows[ix.saturating_sub(1)]
     }
 
+    /// The misspelled word at `offset`, ends included.
+    fn misspelling_at(&self, offset: usize) -> Option<Range<usize>> {
+        if self.placeholder {
+            return None;
+        }
+        let row = self.row_of(offset);
+        let at = offset.checked_sub(row.range.start)?;
+        row.shape
+            .misspelled
+            .iter()
+            .find(|r| r.start <= at && at <= r.end)
+            .map(|r| row.range.start + r.start..row.range.start + r.end)
+    }
+
     /// Where `offset` sits, and its line's height.
     fn position(&self, offset: usize) -> (Point<Pixels>, Pixels) {
         let row = self.row_of(offset);
@@ -1574,6 +1608,10 @@ impl Shape {
     ) -> Self {
         let size = inputs.scale.size(line.kind);
         let line_height = Scale::line_height(size);
+        let misspelled = colors
+            .spell
+            .as_ref()
+            .map_or_else(Vec::new, |check| Self::misspelled(inputs, line, &check.speller.borrow()));
         if let Some((columns, delimiter)) = columns {
             let source = &inputs.text[line.range.clone()];
             let cells: Vec<TableCell> = table_segments(source)
@@ -1637,6 +1675,7 @@ impl Shape {
                 body: WrappedLine::default(),
                 body_x: px(0.0),
                 cells: Some(cells),
+                misspelled,
             };
         }
         let inset = match line.kind {
@@ -1672,7 +1711,34 @@ impl Shape {
             body,
             body_x,
             cells: None,
+            misspelled,
         }
+    }
+
+    /// The misspelled words of `line`'s prose, relative to its start. Code, links, markers
+    /// and a list's or quote's gutter aren't prose.
+    fn misspelled(inputs: &Inputs, line: &Line, speller: &Speller) -> Vec<Range<usize>> {
+        if matches!(line.kind, LineKind::Code | LineKind::Rule) {
+            return Vec::new();
+        }
+        let range = line.range.clone();
+        let mut prose = vec![true; range.len()];
+        prose[..line.gutter.min(range.len())].fill(false);
+        let runs = &inputs.highlight.runs;
+        let first = runs.partition_point(|r| r.range.end <= range.start);
+        for run in runs[first..].iter().take_while(|r| r.range.start < range.end) {
+            let style = run.style;
+            if style.marker || style.code || style.link || style.token.is_some() {
+                let from = run.range.start.max(range.start) - range.start;
+                let to = run.range.end.min(range.end) - range.start;
+                prose[from..to].fill(false);
+            }
+        }
+        let text = &inputs.text[range];
+        spell::words(text, |i| prose[i])
+            .into_iter()
+            .filter(|word| !speller.check(&text[word.clone()]))
+            .collect()
     }
 }
 
@@ -1785,6 +1851,7 @@ struct EditorElement {
     origin: Rc<Cell<Option<Point<Pixels>>>>,
     links: Option<LinkHandler>,
     diagrams: Rc<RefCell<Diagrams>>,
+    spelling: Option<SpellHandler>,
     mode: Mode,
 }
 
@@ -1945,6 +2012,11 @@ impl Element for EditorElement {
                 self.links.clone(),
                 window,
             );
+            if let (Some(handler), Some(check)) = (self.spelling.clone(), colors.spell.clone())
+                && !matches!(mode, Mode::Static)
+            {
+                listen_for_misspellings(laid.clone(), origin, hitbox.clone(), check, handler, window);
+            }
             match &mode {
                 Mode::Idle(on_press) => {
                     let (laid, on_press) = (laid.clone(), on_press.clone());
@@ -2201,6 +2273,31 @@ impl Element for EditorElement {
             }
         }
 
+        // Misspellings, except the word being typed.
+        let caret = match &mode {
+            Mode::Input(live) => Some(live.cursor),
+            _ => None,
+        };
+        for row in shown.iter().filter(|r| r.height > px(0.0)) {
+            for word in &row.shape.misspelled {
+                let word = row.range.start + word.start..row.range.start + word.end;
+                if caret.is_some_and(|c| word.start <= c && c <= word.end) {
+                    continue;
+                }
+                for rect in laid.rects(word, false) {
+                    window.paint_underline(
+                        at(point(rect.origin.x, rect.origin.y + rect.size.height - px(4.0))),
+                        rect.size.width,
+                        &UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(theme.error_accent),
+                            wavy: true,
+                        },
+                    );
+                }
+            }
+        }
+
         // Collaborators' carets, and the names of those typing.
         let font = self
             .font
@@ -2305,6 +2402,38 @@ fn listen_for_links(
             }
             cx.stop_propagation();
         }
+    });
+}
+
+/// A right-click on a misspelled word goes to the host's handler, with suggestions.
+fn listen_for_misspellings(
+    laid: Rc<Layout>,
+    origin: Point<Pixels>,
+    hitbox: Hitbox,
+    check: Check,
+    handler: SpellHandler,
+    window: &mut Window,
+) {
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble
+            || event.button != MouseButton::Right
+            || !hitbox.is_hovered(window)
+        {
+            return;
+        }
+        let p = point(event.position.x - origin.x, event.position.y - origin.y);
+        let Some(range) = laid.misspelling_at(laid.offset_at(p)) else {
+            return;
+        };
+        let word = laid.inputs.text[range.clone()].to_owned();
+        let suggestions = check.speller.borrow().suggest(&word);
+        let misspelling = Misspelling {
+            range,
+            word,
+            suggestions,
+        };
+        handler(misspelling, event.position, window, cx);
+        cx.stop_propagation();
     });
 }
 
@@ -2597,12 +2726,13 @@ mod tests {
             code: gpui::black(),
             rule: gpui::black(),
             syntax: crate::DARK.syntax_colors(),
+            spell: None,
         }
     }
 
     /// `text` laid out at 760 wide, with diagrams when `diagrams` is given.
     fn lay_out(text: &str, caret: Option<usize>, diagrams: Option<&RefCell<Diagrams>>) -> Layout {
-        lay_out_at(text, caret, diagrams, px(760.0))
+        lay_out_at(text, caret, diagrams, px(760.0), None)
     }
 
     fn lay_out_at(
@@ -2610,10 +2740,14 @@ mod tests {
         caret: Option<usize>,
         diagrams: Option<&RefCell<Diagrams>>,
         width: Pixels,
+        spell: Option<Check>,
     ) -> Layout {
         let shared = bench_text_system();
         let text_system = WindowTextSystem::new(shared.clone());
-        let colors = test_colors();
+        let colors = Colors {
+            spell,
+            ..test_colors()
+        };
         let base = gpui::font(crate::BUNDLED_FAMILY);
         let inputs = Rc::new(Inputs {
             text: text.to_string(),
@@ -2630,6 +2764,7 @@ mod tests {
             quote: colors.quote,
             link: colors.link,
             syntax: colors.syntax,
+            spell: colors.spell.clone(),
             width,
             scale: Scale::default(),
         };
@@ -2681,6 +2816,26 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "spell")]
+    #[test]
+    fn misspellings_are_found_in_prose_only() {
+        let text = "Teh title\n\nA mispeled word, `mispeled` code and [mispeled](https://x.y).\n\n```\nmispeled\n```\n- mispeled item";
+        let check = Check {
+            speller: Rc::new(RefCell::new(Speller::english())),
+            generation: 0,
+        };
+        let laid = lay_out_at(text, None, None, px(760.0), Some(check));
+        let found: Vec<&str> = laid
+            .rows
+            .iter()
+            .flat_map(|row| row.shape.misspelled.iter().map(|r| &text[row.range.start + r.start..row.range.start + r.end]))
+            .collect();
+        assert_eq!(found, ["Teh", "mispeled", "mispeled"], "the heading, the prose and the list item");
+        let at = text.find("mispeled").unwrap();
+        assert_eq!(laid.misspelling_at(at + 3), Some(at..at + 8));
+        assert_eq!(laid.misspelling_at(text.find("word").unwrap()), None);
+    }
+
     #[test]
     fn narrow_columns_keep_their_width_and_wide_ones_share() {
         let w = |v: &[f32]| v.iter().map(|x| px(*x)).collect::<Vec<_>>();
@@ -2693,7 +2848,7 @@ mod tests {
     fn wide_tables_wrap_inside_their_columns() {
         let text = "| System | Frame | Linux |\n| --- | --- | --- |\n| `cpu` | `FrameMap<u16, CoreStats>` plus totals and a good deal more prose | `/proc/stat` |\n| `mem` | fixed | `/proc/meminfo` |";
         let width = px(400.0);
-        let laid = lay_out_at(text, None, None, width);
+        let laid = lay_out_at(text, None, None, width, None);
         let rows = &laid.rows;
         let line_height = rows[0].shape.line_height;
         let pipes = |row: &Row| -> Vec<Pixels> {
