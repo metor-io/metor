@@ -104,11 +104,18 @@ impl Engine {
             i: vec![0.0; STEP_SAMPLES],
             q: vec![0.0; STEP_SAMPLES],
         };
-        engine.channels = Prn::all().map(|prn| engine.channel(prn)).collect();
+        engine.channels = Prn::all()
+            .map(|prn| {
+                engine
+                    .broadcast
+                    .nearest(prn, engine.now)
+                    .map(|eph| engine.channel(eph))
+            })
+            .collect();
         if !engine.any_in_view(state) {
             return Err(EngineError::NoSatellites);
         }
-        engine.add_satellites(state, &Faults::default());
+        engine.add_satellites(state, &Faults::default(), false);
         Ok(engine)
     }
 
@@ -132,12 +139,13 @@ impl Engine {
         if self.millis % FRAME_MS == 0 {
             self.update_ephemerides();
         }
-        self.fill_background();
-        self.add_satellites(end, faults);
         if faults.mute {
+            self.add_satellites(end, faults, false);
             iq.fill(Iq16::default());
             return Ok(());
         }
+        self.fill_background();
+        self.add_satellites(end, faults, true);
         for ((out, &i), &q) in iq.iter_mut().zip(&self.i).zip(&self.q) {
             *out = Iq16 {
                 i: to_sample(i),
@@ -147,8 +155,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Adds what is heard by the time the vehicle is at `end`.
-    fn add_satellites(&mut self, end: &VehicleState, faults: &Faults) {
+    /// Advances each satellite to `end`, synthesizing IQ when `synthesize` is true.
+    fn add_satellites(&mut self, end: &VehicleState, faults: &Faults, synthesize: bool) {
         let pose = self.antenna.pose(end);
         let lowest = self.lowest_elevation(&pose.pos);
         for channel in self.channels.iter_mut().flatten() {
@@ -161,7 +169,9 @@ impl Engine {
                 .gain(&pose, &seen.line)
                 .filter(|_| in_view && !fault.silent);
             let cn0 = gain.map(|gain| self.cn0 + gain + fault.cn0);
-            if let (Some(phases), Some(cn0)) = (channel.advance(&seen, cn0, self.millis), cn0) {
+            if let (Some(phases), Some(cn0)) = (channel.advance(&seen, cn0, self.millis), cn0)
+                && synthesize
+            {
                 channel.add(phases, amplitude(cn0), &mut self.i, &mut self.q);
             }
         }
@@ -178,26 +188,30 @@ impl Engine {
         channels.any(|channel| elevation(channel) >= lowest)
     }
 
-    /// A channel for a satellite, if it has an ephemeris.
-    fn channel(&self, prn: Prn) -> Option<Channel> {
-        let ephemeris = self.broadcast.nearest(prn, self.now)?;
+    /// A channel for `ephemeris`.
+    fn channel(&self, ephemeris: &crate::Ephemeris) -> Channel {
         let message = NavMessage {
             ephemeris: ephemeris.clone(),
             klobuchar: self.broadcast.klobuchar,
             utc: self.broadcast.utc,
             iono_page: self.iono_page,
         };
-        Some(Channel::new(message, self.millis))
+        Channel::new(message, self.millis)
     }
 
     /// Gives each satellite the ephemeris for the frame that starts now.
     fn update_ephemerides(&mut self) {
         for prn in Prn::all() {
             let ephemeris = self.broadcast.nearest(prn, self.now);
-            match (ephemeris, &mut self.channels[prn.index()]) {
-                (Some(ephemeris), Some(channel)) => channel.update(ephemeris, self.millis),
-                _ => self.channels[prn.index()] = self.channel(prn),
-            }
+            let next = match (ephemeris, &mut self.channels[prn.index()]) {
+                (Some(ephemeris), Some(channel)) => {
+                    channel.update(ephemeris, self.millis);
+                    continue;
+                }
+                (Some(ephemeris), None) => Some(self.channel(ephemeris)),
+                (None, _) => None,
+            };
+            self.channels[prn.index()] = next;
         }
     }
 

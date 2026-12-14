@@ -79,7 +79,7 @@ quarter of the 19 cm L1 wavelength. This design steps every 1 ms.
 |---|---|---|
 | `metor-gps-sim` | The engine: ephemeris, observables, LNAV, IQ, file output | Apache-2.0 |
 | `metor-gps-sim-contracts` | The frames shared with other targets | Apache-2.0 |
-| `metor-gps-sim-pack` | The fsw3 systems and the panel preset | GPL-3.0-or-later |
+| `metor-gps-sim-pack` | The fsw3 systems and the panel preset | Apache-2.0 |
 | `metor-sdr` | Sends samples to a radio, and keeps the RF safe | Apache-2.0 |
 | `metor-sdr-contracts` | The frames a radio shares with other systems | Apache-2.0 |
 | `metor-sdr-uhd` | The B200 radio, over UHD's C API | GPL-3.0-or-later |

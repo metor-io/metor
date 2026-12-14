@@ -16,11 +16,7 @@ pub type Fixes = BTreeMap<u32, V3>;
 pub type Strengths = BTreeMap<(Prn, u32), f64>;
 
 pub fn site([latitude, longitude, altitude]: [f64; 3]) -> Geodetic {
-    Geodetic {
-        latitude: latitude.to_radians(),
-        longitude: longitude.to_radians(),
-        altitude,
-    }
+    Geodetic::from_degrees(latitude, longitude, altitude)
 }
 
 /// A directory that is deleted when done, as a signal is over a gigabyte.
@@ -97,20 +93,27 @@ fn day_second(fields: Vec<f64>) -> Option<u32> {
 
 /// Each satellite's C/N0, by the second since `start`, a second of the day.
 pub fn read_strengths(observations: &str, start: u32) -> Strengths {
+    const DAY_SECONDS: u32 = 86_400;
     let mut second = None;
     let mut strengths = Strengths::new();
     for line in observations.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if let [">", _, _, _, time @ .., _, _] = &fields[..] {
-            second = time.iter().map(|field| field.parse().ok()).collect();
+        if let [">", _, _, _, hours, minutes, secs, ..] = &fields[..] {
+            second = [hours, minutes, secs]
+                .into_iter()
+                .map(|field| field.parse().ok())
+                .collect();
             continue;
         }
         let of_day = second.clone().and_then(day_second);
         let prn = line.strip_prefix('G').and_then(|rest| rest.get(..2));
         let prn = prn.and_then(|prn| Prn::new(prn.trim().parse().ok()?).ok());
-        let cn0 = fields.last().and_then(|field| field.parse().ok());
+        // RINEX 3 fixed columns: 3-char SV + three 16-char obs (C1C, L1C, D1C)
+        // followed by 14-char S1C value at columns 51..65.
+        let cn0 = line.get(51..65).and_then(|field| field.trim().parse().ok());
         if let (Some(of_day), Some(prn), Some(cn0)) = (of_day, prn, cn0) {
-            strengths.insert((prn, of_day.abs_diff(start)), cn0);
+            let elapsed = (of_day + DAY_SECONDS - start % DAY_SECONDS) % DAY_SECONDS;
+            strengths.insert((prn, elapsed), cn0);
         }
     }
     strengths

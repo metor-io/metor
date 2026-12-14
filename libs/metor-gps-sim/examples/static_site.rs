@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let [rinex, start, latitude, longitude, altitude, seconds, out] = &args[..] else {
         return Err(USAGE.into());
     };
-    let site = Geodetic {
-        latitude: f64::from_str(latitude)?.to_radians(),
-        longitude: f64::from_str(longitude)?.to_radians(),
-        altitude: altitude.parse()?,
-    };
+    let site = Geodetic::from_degrees(
+        f64::from_str(latitude)?,
+        f64::from_str(longitude)?,
+        altitude.parse()?,
+    );
     let seconds: u32 = seconds.parse()?;
+    if seconds == 0 {
+        return Err("seconds must be positive".into());
+    }
+    let steps = u64::from(seconds) * 1_000;
     let broadcast = Broadcast::from_rinex(&fs::read_to_string(rinex)?)?;
     let state = VehicleState {
         pos_ecef: site.to_ecef(),
@@ -39,12 +43,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let faults = Faults::default();
     let mut iq = vec![Iq16::default(); STEP_SAMPLES];
     let mut busy = Duration::ZERO;
-    for _ in 0..seconds * 1_000 {
+    for _ in 0..steps {
         let began = Instant::now();
         engine.step(&state, &faults, &mut iq)?;
         busy += began.elapsed();
         write_iq(&mut out, &iq)?;
     }
+    out.flush()?;
     let load = 100.0 * busy.as_secs_f64() / f64::from(seconds);
     println!("{} satellites, {load:.1}% of a core", engine.sky().count());
     Ok(())

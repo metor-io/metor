@@ -7,14 +7,13 @@ use crate::engine::STEP_SAMPLES;
 use crate::{Engine, EngineError, Faults, Iq16, Motion, SatelliteView, VehicleState};
 
 /// How old (ns) the vehicle's state may be.
-const STATE_AGE: i64 = 50_000_000;
+pub const STATE_AGE_NANOS: i64 = 50_000_000;
 const STEP_NANOS: i64 = metor_sdr::BLOCK_NANOS;
 
 /// The engine, and where the vehicle is.
 pub struct Signal {
     engine: Engine,
     motion: Motion,
-    faults: Faults,
     iq: Vec<Iq16>,
 }
 
@@ -23,7 +22,6 @@ impl Signal {
         Self {
             engine,
             motion,
-            faults: Faults::default(),
             iq: vec![Iq16::default(); STEP_SAMPLES],
         }
     }
@@ -40,7 +38,7 @@ impl Signal {
     pub fn make(&mut self, now: WallTime, next: &Next) -> Result<Block<'_>, EngineError> {
         let fresh = self.is_fresh(now);
         let end = self.vehicle(now, next.leaves);
-        self.engine.step(&end, &self.faults, &mut self.iq)?;
+        self.engine.step(&end, &Faults::default(), &mut self.iq)?;
         Ok(Block {
             run: next.run,
             first: next.first,
@@ -54,7 +52,7 @@ impl Signal {
     }
 
     fn is_fresh(&self, now: WallTime) -> bool {
-        (now.0 - self.motion.time.0).abs() <= STATE_AGE
+        now.0.abs_diff(self.motion.time.0) <= STATE_AGE_NANOS as u64
     }
 
     /// The vehicle when the block's last sample leaves, if the block's first

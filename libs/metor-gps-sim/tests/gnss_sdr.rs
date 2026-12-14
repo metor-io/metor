@@ -280,17 +280,18 @@ fn compare(
     if fixes.len() < MIN_FIXES {
         return Err(format!("only {} fixes", fixes.len()));
     }
-    /// How far UTC is behind GPS time (s).
-    const LEAP_SECONDS: f64 = 18.0;
-    let utc_start = f64::from(SECOND) % DAY - LEAP_SECONDS;
+    let leap_seconds = f64::from(scenario.broadcast.utc.leap_seconds);
+    let utc_start = (f64::from(SECOND) - leap_seconds).rem_euclid(DAY);
     let error = |(second, fix): (&u32, &V3)| -> f64 {
-        let elapsed = f64::from(*second) - utc_start;
+        let elapsed = (f64::from(*second) - utc_start).rem_euclid(DAY);
         (*fix - truth(elapsed)).norm().into_buf()
     };
     let errors: Vec<f64> = fixes.iter().map(error).collect();
     let close = errors.iter().filter(|error| **error <= scenario.tolerance);
     let (close, all) = (close.count(), errors.len());
-    let worst = errors.into_iter().fold(0.0, f64::max);
+    let worst = errors
+        .into_iter()
+        .fold(0.0_f64, |a, b| if b.is_nan() { f64::NAN } else { a.max(b) });
     let summary = format!(
         "{close} of {all} fixes within {} m, the worst {worst:.1} m off",
         scenario.tolerance
@@ -309,8 +310,11 @@ fn check_strengths(heard: &Strengths, sent: &Strengths) {
     }
     assert!(errors.len() >= 4, "only {} satellites", errors.len());
     for (prn, errors) in errors {
+        assert!(errors.len() >= 10, "{prn}: only {} samples", errors.len());
         let mean = errors.iter().sum::<f64>() / errors.len() as f64;
-        println!("{prn}: {mean:+.1} dB over {} s", errors.len());
-        assert!(mean.abs() < CN0_TOLERANCE, "{prn}: {mean:+.1} dB");
+        let rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
+        println!("{prn}: {mean:+.1} dB mean, {rms:.1} dB rms over {} s", errors.len());
+        assert!(mean.abs() < CN0_TOLERANCE, "{prn}: {mean:+.1} dB mean");
+        assert!(rms < CN0_TOLERANCE * 1.5, "{prn}: {rms:.1} dB rms");
     }
 }

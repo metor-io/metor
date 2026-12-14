@@ -228,8 +228,18 @@ fn ephemeris(record: &[Line], layout: &Layout) -> Result<Ephemeris, RinexError> 
         });
     }
     let n = |row: usize, column, what| record[row].number(layout.columns(row, column), what);
-    let week = n(5, 2, "week")? as u32;
-    let toe_ns = n(3, 0, "reference time")? as u64 * 1_000_000_000;
+    let week_raw = n(5, 2, "week")?;
+    if !(0.0..=f64::from(u32::MAX)).contains(&week_raw) {
+        return Err(record[5].invalid("week", &week_raw.to_string()));
+    }
+    let week = week_raw as u32;
+    let toe_raw = n(3, 0, "reference time")?;
+    if !(0.0..=604_800.0).contains(&toe_raw) {
+        return Err(record[3].invalid("reference time", &toe_raw.to_string()));
+    }
+    let toe_ns = (toe_raw.round() as u64)
+        .checked_mul(1_000_000_000)
+        .ok_or_else(|| record[3].invalid("reference time", &toe_raw.to_string()))?;
     Ok(Ephemeris {
         prn: prn(first, layout)?,
         toe: Epoch::from_time_of_week(week, toe_ns, TimeScale::GPST),
@@ -416,6 +426,14 @@ mod tests {
         assert!(matches!(
             error(&blank),
             RinexError::Invalid { line: 10, .. }
+        ));
+        let huge_toe = V2_FILE.replacen("0.518400000000D+06", "0.999999999999D+20", 1);
+        assert!(matches!(
+            error(&huge_toe),
+            RinexError::Invalid {
+                what: "reference time",
+                ..
+            }
         ));
     }
 

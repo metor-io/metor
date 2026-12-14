@@ -12,7 +12,7 @@ use metor_gps_sim::{
 use metor_sdr::power::PowerPlan;
 use metor_sdr::radio::{RadioError, Transmitter};
 use metor_sdr::sender::{Input, Sender, Session};
-use metor_sdr::timebase::{HostTime, RadioTime, Reading};
+use metor_sdr::timebase::{HostTime, RadioTime, Reading, WallTime};
 
 struct Counting;
 
@@ -100,11 +100,17 @@ fn check_signal_and_sender() {
         level: -85.0,
         signal: SIGNAL_DBFS,
     };
-    let mut signal = Signal::new(engine(), motion());
+    let mut step = 0i64;
+    let host_at = |step: i64| HostTime {
+        wall: WallTime(1_700_000_000_000_000_000 + step * 1_000_000),
+        steady: step * 1_000_000,
+    };
+    let mut signal = Signal::new(engine(), motion(host_at(0).wall));
     let mut sender = Sender::new(Quiet, &plan).unwrap();
     assert_no_allocations(|| {
-        let now = HostTime::now();
-        signal.apply(motion());
+        let now = host_at(step);
+        step += 1;
+        signal.apply(motion(now.wall));
         sender.apply(Input::Armed(Session(1), now));
         sender.apply(Input::Clock(Reading {
             before: now,
@@ -118,9 +124,9 @@ fn check_signal_and_sender() {
     });
 }
 
-fn motion() -> Motion {
+fn motion(time: WallTime) -> Motion {
     Motion {
-        time: HostTime::now().wall,
+        time,
         state: site(),
         vel_ecef: V3::from_buf([0.0; 3]),
         rate_body: V3::from_buf([0.0; 3]),

@@ -148,9 +148,16 @@ impl Channel {
     /// Adds the signal from one phase to another.
     pub fn add(&mut self, [start, end]: [Phase; 2], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
         let samples = i.len() as f64;
+        let periods = start.periods_to(&end);
+        let code_step = to_chips(periods / samples);
+        // A non-finite or huge positive range jump can stall or reverse the
+        // code; skip this step rather than dividing by zero in `div_ceil`.
+        if !periods.is_finite() || !amplitude.is_finite() || code_step == 0 {
+            return;
+        }
         let mut tone = Tone {
             code: to_chips(start.fraction),
-            code_step: to_chips(start.periods_to(&end) / samples),
+            code_step,
             carrier: to_turns(start.carrier),
             carrier_step: to_turns((end.carrier - start.carrier) / samples),
         };
@@ -276,6 +283,8 @@ impl Block {
     ) {
         let mut chips = [0.0; LANES];
         for (chip, phase) in chips.iter_mut().zip(&mut self.code) {
+            // Valid lanes stay below `CHIPS`; unused tail lanes wrap into the
+            // zero-padded slot at `code[CHIPS]`, avoiding a bounds check.
             *chip = code[(*phase >> CHIP_BITS) as usize & CHIPS];
             *phase = phase.wrapping_add(self.code_step);
         }
@@ -427,5 +436,30 @@ mod tests {
         tone.code = PERIOD;
         assert_eq!(tone.samples_to_wrap(), 0);
         assert!(tone.advance(0));
+    }
+
+    #[test]
+    fn test_huge_or_nan_delay_jump_does_not_panic() {
+        let (mut channel, _) = before_changeover();
+        let start = Phase {
+            millis: CHANGEOVER,
+            fraction: 0.25,
+            carrier: 0.0,
+        };
+        for end in [
+            Phase {
+                millis: CHANGEOVER - 1,
+                ..start
+            },
+            Phase {
+                fraction: f64::NAN,
+                ..start
+            },
+        ] {
+            let (mut i, mut q) = ([0.0; 64], [0.0; 64]);
+            channel.add([start, end], 100.0, &mut i, &mut q);
+            assert_eq!(i, [0.0; 64]);
+            assert_eq!(q, [0.0; 64]);
+        }
     }
 }
