@@ -6,8 +6,9 @@ use metor_fsw_3::Timestamp;
 use metor_gnss_contracts::{GnssFix, GnssSatellite};
 use prost::Message;
 
-/// How long (µs) a satellite is heard after its last word.
-const FORGET: i64 = 1_000_000;
+/// How long (µs) a satellite is heard after its last word. Exceeds the 1 s
+/// `Monitor.decimation_factor` cadence so scheduling jitter never drops a SV.
+const FORGET: i64 = 2_500_000;
 
 /// GNSS-SDR's `MonitorPvt`, ten times a second: what is used of it.
 #[derive(Clone, PartialEq, Message)]
@@ -72,6 +73,9 @@ pub struct GnssSynchro {
 
 /// The fix in a packet, or none if it cannot be read.
 pub fn fix(packet: &[u8], now: Timestamp) -> Option<GnssFix> {
+    if packet.is_empty() {
+        return None;
+    }
     let pvt = MonitorPvt::decode(packet).ok()?;
     let [east, north, up] = enu_variances(&pvt);
     Some(GnssFix {
@@ -82,8 +86,8 @@ pub fn fix(packet: &[u8], now: Timestamp) -> Option<GnssFix> {
         longitude: pvt.longitude,
         height: pvt.height,
         vel_ned: [pvt.vel_n, pvt.vel_e, -pvt.vel_u],
-        horizontal_error: (east + north).sqrt(),
-        vertical_error: up.sqrt(),
+        horizontal_error: (east + north).max(0.0).sqrt(),
+        vertical_error: up.max(0.0).sqrt(),
         speed_error: f64::NAN,
         pdop: pvt.pdop,
         satellites: pvt.valid_sats.into(),
@@ -134,6 +138,9 @@ pub struct Sky {
 impl Sky {
     /// Adds what a packet says, and returns false if it cannot be read.
     pub fn hear(&mut self, packet: &[u8], now: Timestamp) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
         let Ok(observables) = Observables::decode(packet) else {
             return false;
         };
@@ -145,9 +152,8 @@ impl Sky {
     }
 
     fn add(&mut self, synchro: GnssSynchro, now: Timestamp) {
-        let prn = u8::try_from(synchro.prn).ok();
-        match prn {
-            Some(prn) if synchro.system == "G" => {
+        if synchro.system == "G" {
+            if let Ok(prn) = u8::try_from(synchro.prn) {
                 let heard = Heard {
                     cn0: synchro.cn0_db_hz,
                     used: synchro.flag_valid_pseudorange,
@@ -155,15 +161,14 @@ impl Sky {
                 };
                 self.gps.insert(prn, heard);
             }
-            _ => {
-                self.others.insert((synchro.system, synchro.prn), now);
-            }
+            return;
         }
+        self.others.insert((synchro.system, synchro.prn), now);
     }
 
-    /// Forgets what was last heard over a second before `now`.
+    /// Forgets what was last heard over `FORGET` µs before `now`.
     pub fn forget(&mut self, now: Timestamp) {
-        let recent = |at: Timestamp| now.0 - at.0 <= FORGET;
+        let recent = |at: Timestamp| now.0.saturating_sub(at.0) <= FORGET;
         self.gps.retain(|_, heard| recent(heard.at));
         self.others.retain(|_, at| recent(*at));
     }

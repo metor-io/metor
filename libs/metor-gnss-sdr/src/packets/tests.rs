@@ -55,9 +55,11 @@ fn test_errors_come_from_the_covariance() {
 
 #[test]
 fn test_a_packet_cut_short_or_unknown_is_dropped() {
+    assert!(fix(&[], NOW).is_none());
     assert!(fix(&FIX[..FIX.len() - 3], NOW).is_none());
     assert!(fix(&[0xff; 40], NOW).is_none());
     assert!(fix(SKY, NOW).is_none());
+    assert!(!Sky::default().hear(&[], NOW));
     assert!(!Sky::default().hear(&SKY[..SKY.len() - 3], NOW));
     assert!(!Sky::default().hear(FIX, NOW));
 }
@@ -100,13 +102,28 @@ fn test_only_tracked_satellites_are_heard() {
 }
 
 #[test]
-fn test_satellites_not_heard_for_a_second_are_forgotten() {
+fn test_satellites_not_heard_are_forgotten_with_jitter_margin() {
     let mut sky = Sky::default();
     sky.hear(&synchro("G", 3, true), NOW);
     sky.hear(&synchro("G", 9, true), Timestamp(NOW.0 + 500_000));
-    sky.forget(Timestamp(NOW.0 + 1_000_000));
+    sky.forget(Timestamp(NOW.0 + FORGET));
     assert_eq!(sky.gps().len(), 2);
-    sky.forget(Timestamp(NOW.0 + 1_000_001));
+    sky.forget(Timestamp(NOW.0 + FORGET + 1));
     let left: Vec<_> = sky.gps().map(|(prn, _)| prn).collect();
     assert_eq!(left, [9]);
+}
+
+#[test]
+fn test_negative_rounding_variance_clamps_to_zero() {
+    let pvt = MonitorPvt {
+        cov_xx: -1e-18,
+        cov_yy: -1e-18,
+        cov_zz: -1e-18,
+        valid_sats: 4,
+        solution_status: 5,
+        ..MonitorPvt::default()
+    };
+    let decoded = fix(&pvt.encode_to_vec(), NOW).unwrap();
+    assert_eq!(decoded.horizontal_error, 0.0);
+    assert_eq!(decoded.vertical_error, 0.0);
 }

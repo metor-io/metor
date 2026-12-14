@@ -26,9 +26,7 @@ fn default_doppler() -> f64 {
 }
 
 impl GnssSdrParams {
-    /// GNSS-SDR's config, with `FIFO` for the samples' path, or what is wrong
-    /// with these.
-    pub(crate) fn config(&self, fix_port: u16, sky_port: u16) -> Result<String, String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if !DOPPLER.contains(&self.doppler_max_hz) {
             let (low, high) = (DOPPLER.start(), DOPPLER.end());
             let doppler = self.doppler_max_hz;
@@ -36,6 +34,13 @@ impl GnssSdrParams {
                 "`doppler_max_hz` must be {low} to {high}, not {doppler}"
             ));
         }
+        Ok(())
+    }
+
+    /// GNSS-SDR's config, with `FIFO` for the samples' path, or what is wrong
+    /// with these.
+    pub(crate) fn config(&self, fix_port: u16, sky_port: u16) -> Result<String, String> {
+        self.validate()?;
         let doppler = self.doppler_max_hz.round() as u32;
         Ok(include_str!("gnss-sdr.conf")
             .replace("DOPPLER_MAX", &doppler.to_string())

@@ -27,6 +27,9 @@ pub struct Order {
 
 impl Order {
     pub fn step(&mut self, run: u64, first: u64, samples: u64) -> Step {
+        let Some(end) = first.checked_add(samples) else {
+            return Step::Restart;
+        };
         let step = match self.next {
             None => Step::Send { zeros: 0 },
             Some((was, _)) if was != run => Step::Restart,
@@ -37,7 +40,7 @@ impl Order {
             },
         };
         if let Step::Send { .. } = step {
-            self.next = Some((run, first + samples));
+            self.next = Some((run, end));
         }
         step
     }
