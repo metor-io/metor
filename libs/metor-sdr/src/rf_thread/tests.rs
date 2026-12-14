@@ -54,7 +54,7 @@ fn test_the_queue_drops_other_runs() {
 fn test_the_queue_is_bounded() {
     let mut queue = Queue::default();
     queue.extend((0..QUEUED as u64 + 2).map(|block| queued(1, block)));
-    assert_eq!(queue.0.len(), QUEUED);
+    assert_eq!(queue.blocks.len(), QUEUED);
     assert_eq!(queue.take(&next(1, 0)), None);
     assert_eq!(queue.take(&next(1, 2)), Some(queued(1, 2)));
 }

@@ -6,6 +6,8 @@ use serde::Deserialize;
 
 /// The frequencies (Hz) a B200 can be tuned to.
 const TUNABLE: std::ops::RangeInclusive<f64> = 70e6..=6e9;
+/// The receive gain range (dB) of a B200.
+const RECEIVE_GAIN: std::ops::RangeInclusive<f64> = 0.0..=76.0;
 
 #[derive(Deserialize, JsonSchema, Clone, Debug)]
 pub struct RadioParams {
@@ -52,6 +54,13 @@ impl RadioParams {
             let frequency = self.frequency_hz;
             return Err(format!(
                 "`frequency_hz` must be {low} to {high}, not {frequency}"
+            ));
+        }
+        if !RECEIVE_GAIN.contains(&self.receive_gain_db) {
+            let (low, high) = (RECEIVE_GAIN.start(), RECEIVE_GAIN.end());
+            let gain = self.receive_gain_db;
+            return Err(format!(
+                "`receive_gain_db` must be {low} to {high}, not {gain}"
             ));
         }
         let plan = PowerPlan {
@@ -131,6 +140,15 @@ mod tests {
             assert_refused(json!({"frequency_hz": frequency}), "frequency_hz");
         }
         assert!(plan(json!({"frequency_hz": 70e6})).is_ok());
+    }
+
+    #[test]
+    fn test_bad_receive_gain_is_refused() {
+        for gain in [-1.0, 76.1, 100.0] {
+            assert_refused(json!({"receive_gain_db": gain}), "receive_gain_db");
+        }
+        assert!(plan(json!({"receive_gain_db": 0.0})).is_ok());
+        assert!(plan(json!({"receive_gain_db": 76.0})).is_ok());
     }
 
     #[test]

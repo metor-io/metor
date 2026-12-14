@@ -167,7 +167,9 @@ impl Transmitter for B200 {
     fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError> {
         let part = self.next.unwrap_or(Part::Middle);
         let sent = self.streamer.send(iq, part, SEND_WAIT);
-        self.next = Some(Part::Middle);
+        if sent.is_ok() {
+            self.next = Some(Part::Middle);
+        }
         self.listen()?;
         if sent.map_err(radio_error)? < iq.len() {
             return Err(RadioError::Timeout);

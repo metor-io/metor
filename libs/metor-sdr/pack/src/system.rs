@@ -119,7 +119,8 @@ impl Radio {
             return;
         };
         for block in thread.take() {
-            let _ = received.write(&heard(block, now));
+            let _ = received.write(&heard(&block, now));
+            thread.recycle(block.samples);
         }
         if let Some(why) = thread.ended() {
             log.fault("receive_lost", why.clone());
@@ -159,7 +160,9 @@ impl Radio {
         let Rf::Running(thread) = &self.rf else {
             return;
         };
-        let dropped = blocks.filter(|block| !thread.queue(queued(block))).count();
+        let dropped = blocks
+            .filter(|block| !thread.queue(queued(block, thread.take_buffer())))
+            .count();
         if dropped > 0 {
             log.warn(format!("the RF thread had no room for {dropped} blocks"));
         }
@@ -251,8 +254,7 @@ pub fn radio(
     s.check(alarms);
 }
 
-fn queued(block: &IqBlock) -> Queued {
-    let mut samples = vec![Iq16::default(); BLOCK_SAMPLES];
+fn queued(block: &IqBlock, mut samples: Vec<Iq16>) -> Queued {
     samples.as_mut_bytes().copy_from_slice(&block.samples.0);
     Queued {
         run: block.run,
@@ -263,7 +265,7 @@ fn queued(block: &IqBlock) -> Queued {
 }
 
 /// What the radio heard, as a block of its one stream.
-fn heard(block: HeardBlock, now: Timestamp) -> IqBlock {
+fn heard(block: &HeardBlock, now: Timestamp) -> IqBlock {
     let mut heard = IqBlock {
         timestamp: now,
         run: 1,
