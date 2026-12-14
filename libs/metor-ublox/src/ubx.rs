@@ -1,7 +1,7 @@
 //! UBX messages, as bytes on a serial line.
 
-/// The longest payload taken. `NAV-SAT` with 80 satellites fits.
-pub const MAX_PAYLOAD: usize = 1024;
+/// The longest payload taken. Fits multi-constellation `NAV-SAT` (up to 170 SVs).
+pub const MAX_PAYLOAD: usize = 2048;
 /// The most bytes pushed at once.
 pub const MAX_PUSH: usize = 512;
 
@@ -44,7 +44,8 @@ impl Message<'_> {
 pub fn encode(kind: Kind, payload: &[u8]) -> Vec<u8> {
     let len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
     let payload = &payload[..usize::from(len)];
-    let mut bytes = SYNC.to_vec();
+    let mut bytes = Vec::with_capacity(HEADER + payload.len() + CHECKSUM);
+    bytes.extend_from_slice(&SYNC);
     bytes.extend([kind.class, kind.id]);
     bytes.extend(len.to_le_bytes());
     bytes.extend(payload);
@@ -71,6 +72,8 @@ pub struct Deframer {
 impl Default for Deframer {
     fn default() -> Self {
         Self {
+            // Holds a maximum-length incomplete frame plus one full `MAX_PUSH`
+            // read without reallocating.
             bytes: Vec::with_capacity(HEADER + MAX_PAYLOAD + CHECKSUM + MAX_PUSH),
             taken: 0,
         }
@@ -207,11 +210,11 @@ mod tests {
         for spoiled in 2..good.len() {
             let mut bad = good.clone();
             bad[spoiled] ^= 1;
-            // The good one is long enough to end what a bad length begins.
-            let filler = vec![0; 2 * MAX_PAYLOAD / 8];
+            // Filler guarantees a corrupted length still terminates before `good`.
+            let filler = vec![0; MAX_PAYLOAD + HEADER + CHECKSUM];
             let bytes = [bad, filler, good.clone()].concat();
             let seen = deframe(&bytes);
-            assert!(seen.len() <= 1, "{seen:?}");
+            assert_eq!(seen, [(ACK, vec![6, 4])], "spoiled byte {spoiled}");
         }
         let mut bad = good.clone();
         bad[7] ^= 1;

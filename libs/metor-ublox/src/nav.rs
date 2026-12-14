@@ -38,6 +38,8 @@ impl Pvt {
         let bytes = |at: usize| [0, 1, 2, 3].map(|n| payload[at + n]);
         let unsigned = |at| f64::from(u32::from_le_bytes(bytes(at)));
         let signed = |at| f64::from(i32::from_le_bytes(bytes(at)));
+        // UBX-NAV-PVT offsets: fixType (20), flags (21, bit 0 = gnssFixOK),
+        // flags3 (78, bit 0 = invalidLlh).
         let (kind, flags, flags3) = (payload[20], payload[21], payload[78]);
         let three_dimensions = kind == 3 || kind == 4;
         Some(Self {
@@ -72,22 +74,31 @@ pub struct Satellite {
     pub used: bool,
 }
 
-/// The satellites in a `NAV-SAT` payload that are heard at all.
-pub fn satellites(payload: &[u8]) -> impl Iterator<Item = Satellite> + Clone {
-    let entries = payload.get(SAT_START..).unwrap_or_default();
-    entries
-        .as_chunks::<SAT>()
-        .0
-        .iter()
-        .map(|entry| Satellite {
-            gps: entry[0] == 0,
-            id: entry[1],
-            cn0: entry[2],
-            elevation: entry[3] as i8,
-            azimuth: i16::from_le_bytes([entry[4], entry[5]]),
-            used: entry[8] & 0b1000 != 0,
-        })
-        .filter(|satellite| satellite.cn0 > 0)
+/// The satellites in a `NAV-SAT` payload that are heard at all, or none if the
+/// header version or length is invalid.
+pub fn satellites(payload: &[u8]) -> Option<impl Iterator<Item = Satellite> + Clone> {
+    let header = payload.get(..SAT_START)?;
+    let (version, count) = (header[4], usize::from(header[5]));
+    if version != 1 || payload.len() != SAT_START + count * SAT {
+        return None;
+    }
+    let entries = &payload[SAT_START..];
+    Some(
+        entries
+            .as_chunks::<SAT>()
+            .0
+            .iter()
+            .map(|entry| Satellite {
+                // gnssId 0 = GPS; flags (byte 8) bit 3 = svUsed.
+                gps: entry[0] == 0,
+                id: entry[1],
+                cn0: entry[2],
+                elevation: entry[3] as i8,
+                azimuth: i16::from_le_bytes([entry[4], entry[5]]),
+                used: entry[8] & 0b1000 != 0,
+            })
+            .filter(|satellite| satellite.cn0 > 0),
+    )
 }
 
 #[cfg(test)]
@@ -170,11 +181,11 @@ mod tests {
 
     #[test]
     fn test_satellites_decode() {
-        let mut payload = vec![0; SAT_START];
+        let mut payload = vec![0, 0, 0, 0, 1, 3, 0, 0];
         payload.extend([0, 24, 45, 60, 0x2c, 0x01, 0, 0, 0b1000, 0, 0, 0]);
         payload.extend([2, 7, 30, 0xfb, 0x0a, 0x00, 0, 0, 0, 0, 0, 0]);
         payload.extend([0, 9, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let seen: Vec<_> = satellites(&payload).collect();
+        let seen: Vec<_> = satellites(&payload).unwrap().collect();
         let gps = Satellite {
             gps: true,
             id: 24,
@@ -195,9 +206,13 @@ mod tests {
     }
 
     #[test]
-    fn test_short_lists_of_satellites_are_empty() {
+    fn test_malformed_satellites_do_not_decode() {
         for len in 0..SAT_START + SAT {
-            assert_eq!(satellites(&vec![1; len]).count(), 0);
+            assert!(satellites(&vec![1; len]).is_none());
         }
+        // Wrong version.
+        assert!(satellites(&[0, 0, 0, 0, 2, 0, 0, 0]).is_none());
+        // Valid empty list.
+        assert_eq!(satellites(&[0, 0, 0, 0, 1, 0, 0, 0]).unwrap().count(), 0);
     }
 }
