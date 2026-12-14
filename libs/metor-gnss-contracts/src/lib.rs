@@ -26,11 +26,13 @@ pub struct GnssFix {
     /// North, east, and down.
     #[fsw(unit = "m/s")]
     pub vel_ned: [f64; 3],
-    /// The receiver's estimate of its horizontal error.
+    /// The receiver's estimate of its horizontal error (1-sigma / 2D DRMS).
     #[fsw(unit = "m")]
     pub horizontal_error: f64,
+    /// The receiver's estimate of its vertical error (1-sigma).
     #[fsw(unit = "m")]
     pub vertical_error: f64,
+    /// The receiver's estimate of its speed error, or `NaN` if unsupported.
     #[fsw(unit = "m/s")]
     pub speed_error: f64,
     /// Position dilution of precision.
@@ -57,8 +59,10 @@ pub struct GnssSky {
 pub struct GnssSatellite {
     #[fsw(unit = "dB-Hz")]
     pub cn0: f64,
+    /// Clockwise from north, or `NaN` if the receiver does not report angles.
     #[fsw(unit = "deg")]
     pub azimuth: f64,
+    /// Above the horizon, or `NaN` if the receiver does not report angles.
     #[fsw(unit = "deg")]
     pub elevation: f64,
     /// `1` if it is used in the fix.

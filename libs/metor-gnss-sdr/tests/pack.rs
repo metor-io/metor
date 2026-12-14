@@ -227,7 +227,7 @@ impl Rig {
     }
 }
 
-const SECOND: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(5);
 
 #[test]
 fn test_what_the_radio_heard_is_fed_with_zeros_for_a_gap() {
@@ -235,11 +235,11 @@ fn test_what_the_radio_heard_is_fed_with_zeros_for_a_gap() {
     let out = dir.path().join("heard");
     let body = format!("exec cat \"$fifo\" > {}", out.display());
     let mut rig = Rig::scripted(dir.path(), &body);
-    rig.run_until("running", SECOND, |rig| {
+    rig.run_until("running", WAIT, |rig| {
         rig.seen.status.get().is_some_and(|s| s.running == 1)
     });
     rig.skip.set(50);
-    rig.run_until("fed", SECOND, |rig| rig.status().fed > 0.3);
+    rig.run_until("fed", WAIT, |rig| rig.status().fed > 0.3);
     assert!(
         (rig.status().zeros - 0.05).abs() < 1e-9,
         "{:?}",
@@ -253,8 +253,8 @@ fn test_what_the_radio_heard_is_fed_with_zeros_for_a_gap() {
 fn test_one_that_exits_alarms_and_is_started_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::scripted(dir.path(), "exec 3<\"$fifo\"\nexit 3");
-    rig.run_until("down", SECOND, |rig| rig.alarmed("+receiver.receiver_down"));
-    rig.run_until("started again", SECOND, |rig| {
+    rig.run_until("down", WAIT, |rig| rig.alarmed("+receiver.receiver_down"));
+    rig.run_until("started again", WAIT, |rig| {
         rig.seen.status.get().is_some_and(|s| s.restarts >= 2)
     });
 }
@@ -263,7 +263,7 @@ fn test_one_that_exits_alarms_and_is_started_again() {
 fn test_a_missing_program_alarms() {
     let params = json!({"program": "/no/such/gnss-sdr"});
     let mut rig = Rig::build(None, params).unwrap();
-    rig.run_until("down", SECOND, |rig| rig.alarmed("+receiver.receiver_down"));
+    rig.run_until("down", WAIT, |rig| rig.alarmed("+receiver.receiver_down"));
 }
 
 #[test]

@@ -89,7 +89,7 @@ pub struct GnssSdr {
 
 impl GnssSdr {
     pub(crate) fn new(params: GnssSdrParams) -> Result<Self, MakeError> {
-        params.config(0, 0).map_err(ParamError::Decode)?;
+        params.validate().map_err(ParamError::Decode)?;
         Ok(Self {
             run: Run::Ready(params),
             ports: None,
@@ -121,12 +121,14 @@ impl GnssSdr {
         let port = |socket: &UdpSocket| socket.local_addr().map(|address| address.port());
         let fix = port(&ports.fix).map_err(|error| error.to_string())?;
         let sky = port(&ports.sky).map_err(|error| error.to_string())?;
-        self.ports = Some(ports);
         let program = Program {
             path: params.program.clone(),
             config: params.config(fix, sky)?,
         };
-        Runner::start(program).map_err(|error| format!("GNSS-SDR could not start: {error}"))
+        let runner =
+            Runner::start(program).map_err(|error| format!("GNSS-SDR could not start: {error}"))?;
+        self.ports = Some(ports);
+        Ok(runner)
     }
 
     fn feed<'a>(&mut self, blocks: impl Iterator<Item = &'a IqBlock>) {
@@ -179,11 +181,16 @@ impl GnssSdr {
         }
     }
 
-    /// Writes the status ten times a second.
-    fn report(&mut self, now: Timestamp, out: &mut Output<GnssSdrStatus>) {
+    /// Writes the status and tracked sky ten times a second.
+    fn report(
+        &mut self,
+        now: Timestamp,
+        out: &mut Output<GnssSdrStatus>,
+        sky: &mut Output<GnssSky>,
+    ) {
         let due = self
             .reported
-            .is_none_or(|last| now.0 - last.0 >= REPORT_PERIOD);
+            .is_none_or(|last| now.0 < last.0 || now.0.saturating_sub(last.0) >= REPORT_PERIOD);
         if !due {
             return;
         }
@@ -199,6 +206,9 @@ impl GnssSdr {
             restarts: status.restarts,
             bad_packets: self.bad_packets,
         });
+        if self.sky.gps().len() > 0 || self.sky.others() > 0 {
+            write_sky(&self.sky, now, sky);
+        }
     }
 
     fn check(&mut self, alarms: &mut Alarms, log: &mut Log) {
@@ -261,6 +271,6 @@ pub fn gnss_sdr(
     s.feed(received.drain().flatten());
     s.hear(now);
     s.fix(now, gnss_fix, gnss_sky);
-    s.report(now, receiver_status);
+    s.report(now, receiver_status, gnss_sky);
     s.check(alarms, log);
 }
