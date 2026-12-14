@@ -9309,7 +9309,6 @@ version = "0.14.2"
 dependencies = [
  "futures-lite",
  "libc",
- "metor-component",
  "metor-fsw-3",
  "metor-gnss-contracts",
  "schemars",
@@ -9317,7 +9316,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
- "zerocopy",
 ]
 
 [[package]]

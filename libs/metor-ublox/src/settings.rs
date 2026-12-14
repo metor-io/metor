@@ -59,7 +59,7 @@ impl DynamicModel {
 #[derive(Clone, Copy, Debug)]
 struct Key(u32);
 
-/// Which constellations to hear.
+/// `CFG-SIGNAL-*_ENA` keys (u-blox 9 interface description).
 const GPS: Key = Key(0x1031_001f);
 const SBAS: Key = Key(0x1031_0020);
 const GALILEO: Key = Key(0x1031_0021);
@@ -67,18 +67,20 @@ const BEIDOU: Key = Key(0x1031_0022);
 const QZSS: Key = Key(0x1031_0024);
 const GLONASS: Key = Key(0x1031_0025);
 
-/// What to send on the USB port, and on the first UART.
+/// `CFG-{USB,UART1}OUTPROT-{UBX,NMEA}` keys.
 const UBX_OUT: [Key; 2] = [Key(0x1078_0001), Key(0x1074_0001)];
 const NMEA_OUT: [Key; 2] = [Key(0x1078_0002), Key(0x1074_0002)];
-/// How many fixes there are between each message.
+/// `CFG-MSGOUT-UBX_NAV_{PVT,SAT}_{USB,UART1}` keys (fixes per message).
 const PVT_OUT: [Key; 2] = [Key(0x2091_0009), Key(0x2091_0007)];
 const SAT_OUT: [Key; 2] = [Key(0x2091_0018), Key(0x2091_0016)];
 
+/// `CFG-RATE-MEAS` (ms) and `CFG-NAVSPG-DYNMODEL`.
 const PERIOD: Key = Key(0x3021_0001);
 const DYNAMIC_MODEL: Key = Key(0x2011_0021);
 
 impl Key {
-    /// The value's length in bytes.
+    /// Value size in bytes, encoded in bits 28..31 per u-blox `CFG-VALSET`
+    /// (1=L, 2=1B, 3=2B, 4=4B, 5=8B).
     fn len(self) -> usize {
         match (self.0 >> 28) & 7 {
             3 => 2,
@@ -144,7 +146,8 @@ fn set(values: impl IntoIterator<Item = (Key, u16)>) -> Vec<u8> {
     ubx::encode(CFG_VALSET, &payload)
 }
 
-/// Has the receiver start over, but keep its settings.
+/// Controlled GNSS-only cold start (`resetMode = 2`) so RAM-layer `CFG-VALSET`
+/// settings survive while BBR ephemeris, almanac, position, and time are cleared.
 fn cold_start() -> Vec<u8> {
     const EVERYTHING: [u8; 2] = [0xff, 0xff];
     const GNSS_ONLY: u8 = 2;

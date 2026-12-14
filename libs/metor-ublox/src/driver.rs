@@ -64,10 +64,8 @@ enum SetupError {
     Refused,
     #[error("the port is lost")]
     Lost,
-    #[error("only part of a message was sent")]
-    Partial,
-    #[error("the send buffer is taken")]
-    NoBuffer,
+    #[error("the port took zero bytes")]
+    ZeroWrite,
     #[error(transparent)]
     Io(#[from] IoError),
 }
@@ -94,11 +92,7 @@ pub async fn ublox(
                 s.deframer.clear();
                 let reading = read(seq, &port, rx, &mut s.deframer, &mut out, &link, s.quiet);
                 let writing = set_up(seq, &port, tx, &s.settings, &link);
-                let (read, written) = future::zip(reading, writing).await;
-                let Some(written) = written else {
-                    return Err(SeqError::Failed("the send buffer is lost".into()));
-                };
-                (rx, tx) = (read, written);
+                (rx, tx) = future::zip(reading, writing).await;
                 if link.ready.get() {
                     backoff.reset();
                 }
@@ -121,12 +115,14 @@ async fn read(
     link: &Link,
     quiet: Duration,
 ) -> Buf {
+    let quiet_us = i64::try_from(quiet.as_micros()).unwrap_or(i64::MAX);
     let mut heard = seq.now();
     loop {
         let (read, back) = port.read(rx).await;
         rx = back;
+        let is_quiet = seq.now().0.saturating_sub(heard.0) > quiet_us;
         match read {
-            Ok(0) if seconds(heard, seq.now()) > quiet.as_secs_f64() => {
+            Ok(0) if is_quiet => {
                 Log.fault("ublox_quiet", "the receiver has gone quiet");
                 break;
             }
@@ -143,6 +139,9 @@ async fn read(
             }
             Err(error) => {
                 Log.fault("ublox_read", error);
+                if is_quiet {
+                    break;
+                }
                 seq.next_cycle().await;
             }
         }
@@ -152,10 +151,6 @@ async fn read(
     }
     link.lost.set(true);
     rx
-}
-
-fn seconds(from: Timestamp, to: Timestamp) -> f64 {
-    (to.0 - from.0) as f64 * 1e-6
 }
 
 /// Acts on a message. Fixes from before the receiver was set up are not of
@@ -187,7 +182,9 @@ impl Outputs<'_> {
     }
 
     fn write_sky(&mut self, payload: &[u8], now: Timestamp) {
-        let heard = satellites(payload);
+        let Some(heard) = satellites(payload) else {
+            return;
+        };
         let gps = || heard.clone().filter(|satellite| satellite.gps);
         let fixed = GnssSky {
             timestamp: now,
@@ -213,78 +210,116 @@ impl Outputs<'_> {
 async fn set_up(
     seq: &Seq<'_>,
     port: &Handle<Uart>,
-    tx: Buf,
+    mut tx: Buf,
     settings: &Settings,
     link: &Link,
-) -> Option<Buf> {
-    let mut sender = Sender { port, tx: Some(tx) };
+) -> Buf {
     while !link.lost.get() {
-        match sender.try_set_up(seq, settings, link).await {
+        let result;
+        (result, tx) = try_set_up(seq, port, tx, settings, link).await;
+        match result {
             Ok(()) => {
                 link.ready.set(true);
                 break;
             }
-            Err(error) => Log.fault("ublox_setup", error.to_string()),
+            Err(SetupError::Lost) => break,
+            Err(error) if !link.lost.get() => Log.fault("ublox_setup", error.to_string()),
+            Err(_) => break,
         }
         let _ = seq.wait_for(RETRY, || link.lost.get()).await;
     }
-    sender.tx
+    tx
 }
 
-struct Sender<'a> {
-    port: &'a Handle<Uart>,
-    /// Absent only while it is being written.
-    tx: Option<Buf>,
+async fn try_set_up(
+    seq: &Seq<'_>,
+    port: &Handle<Uart>,
+    mut tx: Buf,
+    settings: &Settings,
+    link: &Link,
+) -> (Result<(), SetupError>, Buf) {
+    for message in &settings.answered {
+        let result;
+        (result, tx) = ask(seq, port, tx, message, link).await;
+        if let Err(error) = result {
+            return (Err(error), tx);
+        }
+        if let Err(error) = pause(seq, SETTLE, link).await {
+            return (Err(error), tx);
+        }
+    }
+    if let Some(restart) = &settings.restart {
+        let result;
+        (result, tx) = send(seq, port, tx, restart, link).await;
+        if let Err(error) = result {
+            return (Err(error), tx);
+        }
+        if let Err(error) = pause(seq, SETTLE, link).await {
+            return (Err(error), tx);
+        }
+    }
+    (Ok(()), tx)
 }
 
-impl Sender<'_> {
-    async fn try_set_up(
-        &mut self,
-        seq: &Seq<'_>,
-        settings: &Settings,
-        link: &Link,
-    ) -> Result<(), SetupError> {
-        for message in &settings.answered {
-            self.ask(seq, message, link).await?;
-            self.pause(seq, SETTLE, link).await?;
-        }
-        if let Some(restart) = &settings.restart {
-            self.send(restart).await?;
-            self.pause(seq, SETTLE, link).await?;
-        }
-        Ok(())
+/// Sends a message, and waits for the receiver to agree to it.
+async fn ask(
+    seq: &Seq<'_>,
+    port: &Handle<Uart>,
+    tx: Buf,
+    message: &[u8],
+    link: &Link,
+) -> (Result<(), SetupError>, Buf) {
+    link.answer.set(None);
+    let (sent, tx) = send(seq, port, tx, message, link).await;
+    if let Err(error) = sent {
+        return (Err(error), tx);
     }
+    let answered = || link.lost.get() || link.answer.get().is_some();
+    let _ = seq.wait_for(ANSWER, answered).await;
+    let result = match link.answer.get() {
+        Some(true) => Ok(()),
+        Some(false) => Err(SetupError::Refused),
+        None if link.lost.get() => Err(SetupError::Lost),
+        None => Err(SetupError::NoAnswer),
+    };
+    (result, tx)
+}
 
-    /// Sends a message, and waits for the receiver to agree to it.
-    async fn ask(&mut self, seq: &Seq<'_>, message: &[u8], link: &Link) -> Result<(), SetupError> {
-        link.answer.set(None);
-        self.send(message).await?;
-        let answered = || link.lost.get() || link.answer.get().is_some();
-        let _ = seq.wait_for(ANSWER, answered).await;
-        match link.answer.get() {
-            Some(true) => Ok(()),
-            Some(false) => Err(SetupError::Refused),
-            None if link.lost.get() => Err(SetupError::Lost),
-            None => Err(SetupError::NoAnswer),
-        }
+async fn pause(seq: &Seq<'_>, time: Duration, link: &Link) -> Result<(), SetupError> {
+    let _ = seq.wait_for(time, || link.lost.get()).await;
+    if link.lost.get() {
+        return Err(SetupError::Lost);
     }
+    Ok(())
+}
 
-    async fn pause(&self, seq: &Seq<'_>, time: Duration, link: &Link) -> Result<(), SetupError> {
-        let _ = seq.wait_for(time, || link.lost.get()).await;
-        if link.lost.get() {
-            return Err(SetupError::Lost);
+/// Sends every byte of `message`, canceling cleanly if the port is lost.
+async fn send(
+    seq: &Seq<'_>,
+    port: &Handle<Uart>,
+    mut tx: Buf,
+    mut rest: &[u8],
+    link: &Link,
+) -> (Result<(), SetupError>, Buf) {
+    while !rest.is_empty() {
+        tx.fill(rest);
+        let mut pending = port.write(tx);
+        let (sent, back) = loop {
+            if let Some(done) = pending.poll() {
+                break done;
+            }
+            if link.lost.get() {
+                pending.cancel();
+            }
+            seq.next_cycle().await;
+        };
+        tx = back;
+        match sent {
+            Ok(0) => return (Err(SetupError::ZeroWrite), tx),
+            Ok(n) => rest = &rest[n.min(rest.len())..],
+            Err(_) if link.lost.get() => return (Err(SetupError::Lost), tx),
+            Err(error) => return (Err(error.into()), tx),
         }
-        Ok(())
     }
-
-    async fn send(&mut self, message: &[u8]) -> Result<(), SetupError> {
-        let mut tx = self.tx.take().ok_or(SetupError::NoBuffer)?;
-        tx.fill(message);
-        let (sent, tx) = self.port.write(tx).await;
-        self.tx = Some(tx);
-        if sent? < message.len() {
-            return Err(SetupError::Partial);
-        }
-        Ok(())
-    }
+    (Ok(()), tx)
 }
