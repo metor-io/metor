@@ -80,6 +80,17 @@ const FLAG_TEXT: f32 = 10.0;
 
 /// How far a code block's text sits inside its background.
 const CODE_INSET: f32 = 8.0;
+
+/// The padding under a code block whose last line is `last`. A closing fence's backticks sit
+/// at the top of their line, which leaves as much room under them as the inset does, so a
+/// fenced block takes none.
+fn code_bottom(last: &str) -> Pixels {
+    let last = last.trim_start();
+    match last.starts_with("```") || last.starts_with("~~~") {
+        true => px(0.0),
+        false => px(CODE_INSET),
+    }
+}
 /// How far each quote level indents, with its bar at the left of the step.
 const QUOTE_STEP: f32 = 10.0;
 /// How far a diagram sits inside its card.
@@ -1399,7 +1410,7 @@ impl Layout {
             });
             top += height;
             if code && !code_at(ix + 1) {
-                top += px(CODE_INSET);
+                top += code_bottom(&inputs.text[line.range.clone()]);
             }
             if under.as_ref().is_some_and(|(end, _)| *end == ix + 1) {
                 let (_, mut block) = under.take().expect("checked above");
@@ -2084,7 +2095,12 @@ impl Element for EditorElement {
                     fill(
                         Bounds::new(
                             at(point(px(0.0), first - px(CODE_INSET))),
-                            size(laid.width, last.top + last.height - first + px(CODE_INSET * 2.0)),
+                            size(
+                                laid.width,
+                                last.top + last.height - first
+                                    + px(CODE_INSET)
+                                    + code_bottom(&laid.inputs.text[last.range.clone()]),
+                            ),
                         ),
                         colors.code,
                     )
@@ -2926,8 +2942,8 @@ mod tests {
         assert!(open.rows.iter().all(|r| r.height > px(0.0)), "the source shows");
         assert_eq!(
             block.top,
-            open.rows[5].top + open.rows[5].height + px(CODE_INSET),
-            "the diagram sits under its source, past the code block's padding"
+            open.rows[5].top + open.rows[5].height,
+            "the diagram sits under its closing fence"
         );
 
         // A broken diagram keeps the last good drawing, dimmed, with the error, once its source
