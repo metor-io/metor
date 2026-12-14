@@ -20,15 +20,14 @@ workspace = true
 
 [dependencies]
 hifitime = "4.0"
-metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false, features = ["threads"] }
+metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false }
 metor-gps-sim = { path = ".." }
 metor-sdr = { path = "../../metor-sdr" }
 metor-gps-sim-contracts = { path = "../contracts" }
 metor-sdr-contracts = { path = "../../metor-sdr/contracts" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-zerocopy = { version = "0.8", features = ["derive"] }
+zerocopy = "0.8"
 
 [dev-dependencies]
 metor-fsw-3 = { path = "../../metor-fsw-3" }
-serde_json = "1"

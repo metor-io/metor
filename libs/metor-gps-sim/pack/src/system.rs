@@ -5,8 +5,8 @@ use metor_fsw_3::{
     Timestamp, system,
 };
 use metor_gps_sim::engine::STEP_SAMPLES;
-use metor_gps_sim::signal::Signal;
-use metor_gps_sim::{Iq16, Motion, SatelliteView, VehicleState};
+use metor_gps_sim::signal::{STATE_AGE_NANOS, Signal};
+use metor_gps_sim::{Iq16, Motion, Prn, SatelliteView, VehicleState};
 use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Satellite};
 use metor_sdr::ahead::{Ahead, Mark};
 use metor_sdr::sender::Block;
@@ -27,7 +27,9 @@ const ENGINE_FAILED: AlarmSpec = AlarmSpec::critical("engine_failed");
 /// How far ahead (ns) of the radio blocks are made.
 const LEAD: i64 = 40_000_000;
 /// How old (µs) the vehicle's state may be.
-const STATE_AGE: i64 = 50_000;
+const STATE_AGE: i64 = STATE_AGE_NANOS / 1_000;
+/// How long (s) one block lasts.
+const BLOCK_SECONDS: f64 = metor_sdr::BLOCK_NANOS as f64 * 1e-9;
 /// How often (µs) the status and sky are written.
 const REPORT_PERIOD: i64 = 100_000;
 
@@ -49,6 +51,8 @@ pub struct GpsSim {
     /// Blocks made, and of them those that were not valid.
     made: u64,
     stale: u64,
+    /// Scratch buffer for reporting the sky without allocating per cycle.
+    views: Vec<SatelliteView>,
     reported: Option<Timestamp>,
     no_truth: AlarmCell,
     engine_failed: AlarmCell,
@@ -64,6 +68,7 @@ impl GpsSim {
             asked: false,
             made: 0,
             stale: 0,
+            views: Vec::with_capacity(Prn::COUNT),
             reported: None,
             no_truth: AlarmCell::default(),
             engine_failed: AlarmCell::default(),
@@ -117,7 +122,10 @@ impl GpsSim {
             };
             self.made += 1;
             self.stale += u64::from(!block.valid);
-            let _ = out.write(&frame(&block, now));
+            if let Err(error) = out.write(&frame(&block, now)) {
+                log.warn(format!("dropped IQ block: {error}"));
+                break;
+            }
         }
     }
 
@@ -127,27 +135,30 @@ impl GpsSim {
         status: &mut Output<GpsSimStatus>,
         sky: &mut Output<GpsSky>,
     ) {
-        if self.reported.is_some_and(|at| now.0 - at.0 < REPORT_PERIOD) {
+        if self
+            .reported
+            .is_some_and(|at| now.0 >= at.0 && now.0.saturating_sub(at.0) < REPORT_PERIOD)
+        {
             return;
         }
         self.reported = Some(now);
-        let views: Vec<SatelliteView> = match &self.maker {
-            Maker::Making(signal) => signal.sky().collect(),
-            Maker::Waiting(_) | Maker::Failed(_) => Vec::new(),
-        };
+        self.views.clear();
+        if let Maker::Making(signal) = &self.maker {
+            self.views.extend(signal.sky());
+        }
         let _ = status.write(&GpsSimStatus {
             timestamp: now,
-            made: self.made as f64 * 1e-3,
-            stale: self.stale as f64 * 1e-3,
-            satellites: views.len() as u64,
+            made: self.made as f64 * BLOCK_SECONDS,
+            stale: self.stale as f64 * BLOCK_SECONDS,
+            satellites: self.views.len() as u64,
         });
-        write_sky(&views, now, sky);
+        write_sky(&self.views, now, sky);
     }
 
     fn check(&mut self, now: Timestamp, alarms: &mut Alarms) {
         let fresh = self
             .heard
-            .is_some_and(|at| (now.0 - at.0).abs() <= STATE_AGE);
+            .is_some_and(|at| now.0.abs_diff(at.0) <= STATE_AGE as u64);
         alarms.check(&mut self.no_truth, &NO_TRUTH, self.asked && !fresh);
         let failed = match &self.maker {
             Maker::Failed(why) => Some(why.as_str()),
@@ -182,8 +193,9 @@ pub fn gps_sim(
     if let Some(truth) = truth.drain().flatten().last() {
         s.follow(truth, log);
     }
-    if let Ok(Some(state)) = radio_state.latest() {
-        s.make(state, now, blocks, log);
+    match radio_state.drain().flatten().last() {
+        Some(state) => s.make(state, now, blocks, log),
+        None => s.asked = false,
     }
     s.report(now, sim_status, sky);
     s.check(now, alarms);
