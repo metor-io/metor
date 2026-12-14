@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 
-use crate::row::PILL_RADIUS;
 use crate::{CONTROL_HEIGHT, Theme, TooltipText, theme, ui_px};
 
 /// Called with the range a click picked, as `(left, right)` chip indices.
@@ -109,37 +108,37 @@ impl RenderOnce for RangeStrip {
             self.range.0.max(self.range.1),
         );
         let count = self.chips.len();
-        let tint = Theme::dim(theme.text_selection, 0.35);
-        let radius = ui_px(PILL_RADIUS + 2.0);
+        // Drawn as the selector is (a `Switch::choice` sunk into the header): a track, with the
+        // range's ends raised as its knob and the revisions between them on a fainter band.
+        let height = CONTROL_HEIGHT - 4.0;
+        let inset = height / 7.0;
+        let knob_radius = ui_px(height * 3.0 / 14.0 - inset);
+        let band = Theme::dim(theme.bg_primary, 0.5);
         let chips = self.chips.into_iter().enumerate().map(|(ix, chip)| {
             let inside = (left..=right).contains(&ix);
             let handle = ix == left || ix == right;
             let on_pick = self.on_pick.clone();
             let range = self.range;
-            let hover = theme.selection_bg;
-            let text = match (chip.fresh, handle, inside) {
-                (true, _, _) => theme.line_color,
-                (_, true, _) => theme.text_primary,
-                (_, _, true) => theme.text_secondary,
-                _ => theme.text_tertiary,
+            let hover = theme.text_primary;
+            let text = match (chip.fresh, inside) {
+                (true, _) => theme.line_color,
+                (_, true) => theme.text_primary,
+                _ => theme.text_secondary,
             };
             let mut label = div()
                 .id(ix)
-                .h(ui_px(CONTROL_HEIGHT - 8.0))
-                .px(ui_px(6.0))
+                .h_full()
+                .px(ui_px(height / 3.0))
                 .flex()
                 .items_center()
-                .rounded(ui_px(PILL_RADIUS))
-                .border_1()
-                .border_color(match handle {
-                    true => theme.focus_ring(),
-                    false => gpui::transparent_black(),
-                })
-                .when(handle, |d| d.bg(theme.bg_elevated))
+                .when(handle, |d| d.bg(theme.bg_primary))
+                .when(inside && !handle, |d| d.bg(band))
+                .when(ix == left, |d| d.rounded_l(knob_radius))
+                .when(ix == right, |d| d.rounded_r(knob_radius))
                 .text_color(text)
                 .when(chip.struck, |d| d.line_through())
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .hover(move |s| s.text_color(hover))
                 .child(chip.label);
             if let Some(tip) = chip.tooltip {
                 label = label.tooltip(move |_, cx| TooltipText::build(tip.clone(), cx));
@@ -150,24 +149,20 @@ impl RenderOnce for RangeStrip {
                     on_pick(Self::pick(range, ix, shift, count), window, cx)
                 });
             }
-            // The span between the handles is one tinted band: each chip's cell is tinted,
-            // rounded only at the band's ends.
-            div()
-                .flex()
-                .items_center()
-                .h(ui_px(CONTROL_HEIGHT - 4.0))
-                .px(ui_px(2.0))
-                .when(inside && left != right, |d| d.bg(tint))
-                .when(ix == left, |d| d.rounded_l(radius))
-                .when(ix == right, |d| d.rounded_r(radius))
-                .child(label)
+            label
         });
         div()
             .id(self.id)
             .flex()
             .flex_row()
-            .items_center()
-            .text_size(ui_px(11.0))
+            .flex_none()
+            .h(ui_px(height))
+            .p(ui_px(inset))
+            .rounded(ui_px(height * 3.0 / 14.0))
+            .bg(theme.bg_secondary)
+            .text_size(ui_px(height * 11.0 / 24.0))
+            .line_height(gpui::relative(1.0))
+            .whitespace_nowrap()
             .children(chips)
     }
 }
