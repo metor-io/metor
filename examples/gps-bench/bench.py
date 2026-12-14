@@ -28,7 +28,10 @@ from ublox_pack import Ublox
 # `METOR_GPS_BENCH_PORTS=pub,db` moves the two ports.
 p_pub, p_db = os.environ.get("METOR_GPS_BENCH_PORTS", "2240,2250").split(",")
 port = os.environ.get("METOR_GPS_BENCH_RECEIVER", "/dev/ttyACM0")
-loopback = os.environ.get("METOR_GPS_BENCH", "hardware") == "loopback"
+mode = os.environ.get("METOR_GPS_BENCH", "hardware")
+if mode not in ("hardware", "loopback"):
+    raise ValueError(f"METOR_GPS_BENCH must be 'hardware' or 'loopback', not {mode!r}")
+loopback = mode == "loopback"
 
 # The attenuators fitted between the B200 and the receiver.
 ATTENUATION_DB = 30.0
@@ -65,7 +68,7 @@ radio = bench.add(
 radio_state.connect(radio.state)
 if loopback:
     receiver = bench.add("receiver", GnssSdr(received=radio.received))
-    # GNSS-SDR's fixes are not a u-blox's: a minute of them, 90% within 10 m.
+    # GNSS-SDR's fixes are noisier than a u-blox's: 60 s, 90% within 10 m, max 20 m.
     limits = dict(run_for=60.0, max_error=20.0, usual_error=10.0, usual_share=0.9)
 else:
     uart = bench.resource("receiver", Tty(port, baud=115_200))
