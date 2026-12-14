@@ -2,7 +2,7 @@
 
 Status: proposal, revision 2.
 
-## Goal
+# Goal
 
 Let a frame carry a runtime-varying set of keyed values, such as one entry
 per NIC, process, or disk, at 100 Hz. Record size must track the entries
@@ -16,7 +16,7 @@ macOS.
 struct Nics {
     #[frame(timestamp)]
     timestamp: Timestamp,
-    nics: FrameMap<String, NicStats>,
+    nics: FrameMap<String, NicState>,
 }
 
 #[derive(Fields)]
@@ -308,6 +308,8 @@ Keys repeat in every record and are a large share of the map bytes.
 | `nics` | `FrameMap<String, NicStats>` with nested `ethtool` | `/sys/class/net/*/statistics`, `SIOCETHTOOL` | `getifaddrs` `if_data` |
 | `procs` | `FrameMap<u32, ProcStats>` | `/proc/<pid>/{stat,status,io}` | `libproc` |
 | `disks` | `FrameMap<String, DiskStats>` with nested `smart: FrameMap<String, u64>` | `/proc/diskstats`, NVMe admin ioctl | IOKit block storage statistics |
+|  |  |  |  |
 
 SMART needs root or `CAP_SYS_RAWIO` on Linux. macOS exposes little of it
 outside private NVMe interfaces.
+
