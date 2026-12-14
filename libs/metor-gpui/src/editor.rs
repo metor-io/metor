@@ -11,7 +11,8 @@
 //!
 //! - **Fenced code** is colored by its language's grammar (feature `syntax`).
 //! - **Tables** keep every pipe, but each cell sits at its column's x, a column as wide as its
-//!   widest cell. When that is too wide, the wide columns share the room and their cells wrap. Tab moves between cells, and Enter in the last row adds one.
+//!   widest cell. When that is too wide, the wide columns share the room and their cells
+//!   wrap. Tab moves between cells, and Enter in the last row adds one.
 //! - **Mermaid diagrams** (feature `mermaid`) stand in for their fence while the caret is
 //!   outside it, and show under their source while it is inside. A diagram is laid out again
 //!   once its source rests, keeping its last good drawing, dimmed, while the source is broken.
