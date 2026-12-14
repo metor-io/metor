@@ -100,13 +100,16 @@ impl GpsSimParams {
 
     fn engine_config(&self) -> Result<EngineConfig, String> {
         let defaults = EngineConfig::default();
-        for (name, value) in [
-            ("cn0", self.cn0),
-            ("elevation_mask_deg", self.elevation_mask_deg),
-        ] {
-            if !value.is_finite() {
-                return Err(format!("`{name}` is {value}"));
-            }
+        if !(self.cn0.is_finite() && (-100.0..=100.0).contains(&self.cn0)) {
+            return Err(format!("`cn0` must be -100 to 100 dB-Hz, not {}", self.cn0));
+        }
+        if !(self.elevation_mask_deg.is_finite()
+            && (0.0..90.0).contains(&self.elevation_mask_deg))
+        {
+            return Err(format!(
+                "`elevation_mask_deg` must be 0 to under 90, not {}",
+                self.elevation_mask_deg
+            ));
         }
         let antenna = self.antenna.as_ref().map(Antenna::build).transpose()?;
         Ok(EngineConfig {
@@ -119,9 +122,12 @@ impl GpsSimParams {
     }
 
     fn broadcast(&self, start: Epoch) -> Result<Broadcast, String> {
+        if self.rinex.is_some() && self.ionosphere.is_some() {
+            return Err("`ionosphere` cannot be set together with `rinex`".into());
+        }
         let broadcast = match &self.rinex {
             Some(path) => read_rinex(path)?,
-            None => Broadcast::synthetic(start..start + SYNTHETIC_DAYS.days(), self.klobuchar()),
+            None => Broadcast::synthetic(start..start + SYNTHETIC_DAYS.days(), self.klobuchar()?),
         };
         let mut prns = Prn::all();
         if !prns.any(|prn| broadcast.nearest(prn, start).is_some()) {
@@ -130,17 +136,28 @@ impl GpsSimParams {
         Ok(broadcast)
     }
 
-    fn klobuchar(&self) -> Klobuchar {
-        let (alpha, beta) = match &self.ionosphere {
-            Some(terms) => (terms.alpha, terms.beta),
-            None => ([0.0; 4], [0.0; 4]),
+    fn klobuchar(&self) -> Result<Klobuchar, String> {
+        let Some(terms) = &self.ionosphere else {
+            return Ok(Klobuchar {
+                alpha: [0.0; 4],
+                beta: [0.0; 4],
+            });
         };
-        Klobuchar { alpha, beta }
+        if !terms.alpha.iter().chain(&terms.beta).all(|v| v.is_finite()) {
+            return Err("`ionosphere` has a non-finite term".into());
+        }
+        Ok(Klobuchar {
+            alpha: terms.alpha,
+            beta: terms.beta,
+        })
     }
 }
 
 impl Antenna {
     fn build(&self) -> Result<metor_gps_sim::Antenna, String> {
+        if !self.lever_arm.iter().all(|v| v.is_finite()) {
+            return Err("`antenna`: `lever_arm` is not finite".into());
+        }
         let radians = |&[angle, gain]: &[f64; 2]| (angle.to_radians(), gain);
         let build = || {
             let gain = GainPattern::new(self.gain.iter().map(radians).collect())?;
@@ -153,7 +170,11 @@ impl Antenna {
 
 fn start(text: &str) -> Result<Epoch, String> {
     let start = Epoch::from_str(text).map_err(|error| format!("`start`: {error}"))?;
-    if start.to_gpst_duration().total_nanoseconds() % 1_000_000 != 0 {
+    let nanos = start.to_gpst_duration().total_nanoseconds();
+    if nanos < 0 {
+        return Err(format!("`start`: {text} is before the GPS epoch"));
+    }
+    if nanos % 1_000_000 != 0 {
         return Err(format!("`start`: {text} is not on a millisecond"));
     }
     Ok(start)
@@ -209,6 +230,20 @@ mod tests {
         assert_refused(json!({"start": "noon"}), "start");
         let start = "2026-12-10T12:00:00.0005 GPST";
         assert_refused(json!({"start": start}), "millisecond");
+        assert_refused(json!({"start": "1979-12-31T00:00:00 GPST"}), "GPS epoch");
+    }
+
+    #[test]
+    fn test_out_of_range_and_conflicting_params_are_refused() {
+        assert_refused(json!({"elevation_mask_deg": -5.0}), "elevation_mask_deg");
+        assert_refused(json!({"elevation_mask_deg": 90.0}), "elevation_mask_deg");
+        assert_refused(json!({"cn0": 200.0}), "cn0");
+        let rinex = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/brdc0010.22n");
+        let iono = json!({"alpha": [0.0, 0.0, 0.0, 0.0], "beta": [0.0, 0.0, 0.0, 0.0]});
+        assert_refused(
+            json!({"rinex": rinex, "start": "2022-01-01T01:00:00 GPST", "ionosphere": iono}),
+            "ionosphere",
+        );
     }
 
     #[test]

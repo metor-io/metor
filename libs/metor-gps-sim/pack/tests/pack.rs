@@ -9,7 +9,7 @@ use metor_fsw_3::coordinator::{Coordinator, CoordinatorConfig, InputConfig, Syst
 use metor_fsw_3::serde_json::{Value, from_value, json};
 use metor_fsw_3::{Input, Output, Timestamp, system};
 use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::{Faults, Iq16, Quat as SimQuat, VehicleState};
+use metor_gps_sim::{Faults, Iq16, VehicleState};
 use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Quat, V3};
 use metor_gps_sim_pack::GpsSimParams;
 use metor_sdr::BLOCK_SAMPLES;
@@ -39,6 +39,7 @@ struct Got {
 #[derive(Clone, Default)]
 struct Script {
     vehicle: Rc<Cell<bool>>,
+    radio_alive: Rc<Cell<bool>>,
     /// The radio's run, and when its first sample leaves (µs).
     run: Rc<Cell<(u64, i64)>>,
     blocks: Rc<RefCell<Vec<Got>>>,
@@ -78,6 +79,9 @@ fn radio(
             samples: block.samples.0.to_vec(),
         }));
     let (run, leaves) = s.run.get();
+    if !s.radio_alive.get() {
+        return;
+    }
     let _ = state.write(&RadioState {
         timestamp: now,
         run,
@@ -169,6 +173,7 @@ impl Rig {
     fn build(params: Value) -> Result<Self, String> {
         let script = Script::default();
         script.vehicle.set(true);
+        script.radio_alive.set(true);
         script.run.set((1, EPOCH + 100 * MS));
         let mut table = metor_gps_sim_pack::pack();
         let s = script.clone();
@@ -245,7 +250,7 @@ fn test_the_samples_are_the_engines() {
     rig.run(300);
     let site = VehicleState {
         pos_ecef: SITE.to_ecef(),
-        body_to_ecef: SimQuat::identity(),
+        body_to_ecef: Quat::identity(),
     };
     let params: GpsSimParams = from_value(params()).unwrap();
     let mut engine = params.engine(&site).unwrap();
@@ -330,4 +335,19 @@ fn test_with_no_run_nothing_is_made_or_missed() {
 fn test_bad_params_fail_the_build() {
     let error = Rig::build(json!({"start": "noon"})).err().unwrap();
     assert!(error.contains("start"), "{error}");
+}
+
+#[test]
+fn test_stopping_radio_state_stops_block_generation() {
+    let mut rig = Rig::new();
+    rig.run(200);
+    rig.script.radio_alive.set(false);
+    rig.script.vehicle.set(false);
+    // One more cycle drains the last RadioState written before the radio stopped.
+    rig.step(10);
+    let stopped = rig.script.blocks.borrow().len();
+    assert!(stopped > 100);
+    rig.run(200);
+    assert_eq!(rig.script.blocks.borrow().len(), stopped);
+    assert!(!rig.alarmed("+gps.no_truth"));
 }

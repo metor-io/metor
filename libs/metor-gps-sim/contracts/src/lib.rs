@@ -4,8 +4,6 @@
 use metor_fsw_3::{Fields, Frame, FrameMap, Timestamp};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-pub use metor_sdr_contracts::RfEnable;
-
 pub type V3 = nox::Vector<f64, 3, nox::ArrayRepr>;
 pub type Quat = nox::Quaternion<f64, nox::ArrayRepr>;
 
@@ -44,7 +42,7 @@ pub struct GpsSimStatus {
     pub satellites: u64,
 }
 
-/// The satellites heard, by PRN.
+/// The simulated satellites in view, by PRN.
 #[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes)]
 #[repr(C)]
 #[frame(name = "gps_sky", max_len = 4 * 1024)]

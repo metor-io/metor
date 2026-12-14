@@ -9074,7 +9074,6 @@ version = "0.14.2"
 dependencies = [
  "metor-component",
  "metor-fsw-3",
- "metor-sdr-contracts",
  "nox",
  "zerocopy",
 ]
@@ -9091,7 +9090,6 @@ dependencies = [
  "metor-sdr-contracts",
  "schemars",
  "serde",
- "serde_json",
  "zerocopy",
 ]
 
