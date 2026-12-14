@@ -145,6 +145,84 @@ pub struct Theme {
     /// Colors for the lifecycle states of jobs, tasks and sequences, or `None` to derive them
     /// from the accents above (see [`StateColors::derive`]).
     pub state: Option<StateColors>,
+    /// Colors for highlighted code, or `None` to derive them from the categorical palette (see
+    /// [`SyntaxColors::derive`]).
+    pub syntax: Option<SyntaxColors>,
+}
+
+/// A kind of token in highlighted code: the few a reader tells apart at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Token {
+    Keyword,
+    String,
+    Comment,
+    /// Functions, methods, macros and constructors.
+    Function,
+    /// Types, modules and tags.
+    Type,
+    Number,
+    /// Constants, booleans and labels.
+    Constant,
+    Operator,
+    Punctuation,
+    /// A diff's added line.
+    Inserted,
+    /// A diff's removed line.
+    Deleted,
+}
+
+/// The color of each [`Token`] in one palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxColors {
+    pub keyword: Hsla,
+    pub string: Hsla,
+    pub comment: Hsla,
+    pub function: Hsla,
+    pub type_: Hsla,
+    pub number: Hsla,
+    pub constant: Hsla,
+    pub operator: Hsla,
+    pub punctuation: Hsla,
+    pub inserted: Hsla,
+    pub deleted: Hsla,
+}
+
+impl SyntaxColors {
+    /// Syntax colors derived from a palette's categorical colors, which every palette already
+    /// tunes to read on its background, with comments and punctuation in the text tones.
+    pub fn derive(theme: &Theme) -> Self {
+        let [orange, blue, green, _red, purple, cyan, _yellow, _pink] = theme.line_colors;
+        Self {
+            keyword: purple,
+            string: green,
+            comment: theme.text_tertiary,
+            function: blue,
+            type_: cyan,
+            number: orange,
+            constant: orange,
+            operator: theme.text_secondary,
+            punctuation: theme.text_secondary,
+            inserted: theme.control_active,
+            deleted: theme.error_accent,
+        }
+    }
+
+    /// The color of `token`.
+    pub fn color(&self, token: Token) -> Hsla {
+        match token {
+            Token::Keyword => self.keyword,
+            Token::String => self.string,
+            Token::Comment => self.comment,
+            Token::Function => self.function,
+            Token::Type => self.type_,
+            Token::Number => self.number,
+            Token::Constant => self.constant,
+            Token::Operator => self.operator,
+            Token::Punctuation => self.punctuation,
+            Token::Inserted => self.inserted,
+            Token::Deleted => self.deleted,
+        }
+    }
 }
 
 /// A generic lifecycle state, drawn in its [`StateColors`] color.
@@ -272,6 +350,11 @@ impl Theme {
     /// The colors of the lifecycle states.
     pub fn state_colors(&self) -> StateColors {
         self.state.unwrap_or_else(|| StateColors::derive(self))
+    }
+
+    /// The colors of highlighted code.
+    pub fn syntax_colors(&self) -> SyntaxColors {
+        self.syntax.unwrap_or_else(|| SyntaxColors::derive(self))
     }
 
     /// The color of a lifecycle state.
@@ -485,6 +568,7 @@ pub static DARK: Theme = Theme {
     control_active: hex(0x40b060, 1.0),
     error_accent: hex(0xe04040, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static CATPPUCCIN_MOCHA: Theme = Theme {
@@ -534,6 +618,7 @@ pub static CATPPUCCIN_MOCHA: Theme = Theme {
     control_active: hex(0xa6e3a1, 1.0),
     error_accent: hex(0xf38ba8, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static CATPPUCCIN_MACCHIATO: Theme = Theme {
@@ -583,6 +668,7 @@ pub static CATPPUCCIN_MACCHIATO: Theme = Theme {
     control_active: hex(0xa6da95, 1.0),
     error_accent: hex(0xed8796, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static CATPPUCCIN_LATTE: Theme = Theme {
@@ -632,6 +718,7 @@ pub static CATPPUCCIN_LATTE: Theme = Theme {
     control_active: hex(0x40a02b, 1.0),
     error_accent: hex(0xd20f39, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static AYU_DARK: Theme = Theme {
@@ -681,6 +768,7 @@ pub static AYU_DARK: Theme = Theme {
     control_active: hex(0x7fd962, 1.0),
     error_accent: hex(0xff3333, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static EVERFOREST_DARK: Theme = Theme {
@@ -730,6 +818,7 @@ pub static EVERFOREST_DARK: Theme = Theme {
     control_active: hex(0xa7c080, 1.0),
     error_accent: hex(0xe67e80, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static EVERFOREST_LIGHT: Theme = Theme {
@@ -779,6 +868,7 @@ pub static EVERFOREST_LIGHT: Theme = Theme {
     control_active: hex(0x8da101, 1.0),
     error_accent: hex(0xf85552, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static ROSE_PINE: Theme = Theme {
@@ -828,6 +918,7 @@ pub static ROSE_PINE: Theme = Theme {
     control_active: hex(0x9ccfd8, 1.0),
     error_accent: hex(0xeb6f92, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static ROSE_PINE_MOON: Theme = Theme {
@@ -877,6 +968,7 @@ pub static ROSE_PINE_MOON: Theme = Theme {
     control_active: hex(0x9ccfd8, 1.0),
     error_accent: hex(0xeb6f92, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static ROSE_PINE_DAWN: Theme = Theme {
@@ -926,6 +1018,7 @@ pub static ROSE_PINE_DAWN: Theme = Theme {
     control_active: hex(0x56949f, 1.0),
     error_accent: hex(0xb4637a, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static MAKING_SOFTWARE: Theme = Theme {
@@ -975,6 +1068,7 @@ pub static MAKING_SOFTWARE: Theme = Theme {
     control_active: hex(0x1342ff, 1.0),
     error_accent: hex(0xc02434, 1.0),
     state: None,
+    syntax: None,
 };
 
 pub static DEPARTURE: Theme = Theme {
@@ -1024,6 +1118,7 @@ pub static DEPARTURE: Theme = Theme {
     control_active: hex(0xf0a040, 1.0),
     error_accent: hex(0xe05050, 1.0),
     state: None,
+    syntax: None,
 };
 
 /// Port of the "Kintsugi" VS Code theme (github.com/ahatem/vscode-kintsugi),
@@ -1079,6 +1174,7 @@ pub static KINTSUGI: Theme = Theme {
     control_active: hex(0xdbad49, 1.0),
     error_accent: hex(0xd66848, 1.0),
     state: None,
+    syntax: None,
 };
 
 /// The rem gpui starts every window at. Outside a zoomed view one rem is always this many

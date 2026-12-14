@@ -6,26 +6,38 @@
 //! their decorations. Idle, it draws the same layout without a caret, so starting or ending an
 //! edit moves nothing. It keeps no undo history: a collaborative host keeps that with its
 //! document, and takes the editor's changes with [`TextField::take_edits`].
+//!
+//! Three blocks are drawn richer than their source, which stays as typed:
+//!
+//! - **Fenced code** is colored by its language's grammar (feature `syntax`).
+//! - **Tables** keep every pipe, but each cell sits at its column's x, a column as wide as its
+//!   widest cell. Tab moves between cells, and Enter in the last row adds one.
+//! - **Mermaid diagrams** (feature `mermaid`) stand in for their fence while the caret is
+//!   outside it, and show under their source while it is inside. A diagram is laid out again
+//!   once its source rests, keeping its last good drawing, dimmed, while the source is broken.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui::{
     App, AvailableSpace, Bounds, Corners, CursorStyle, DispatchPhase, Element, ElementId,
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels,
-    Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, WeakEntity, Window,
-    WindowTextSystem, WrappedLine, fill, point, px, relative, size,
+    Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, TextSystem,
+    WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative, size,
 };
+use web_time::{Duration, Instant};
 
 use crate::markdown::Highlight;
+use crate::markdown::diagram::Diagram;
 use crate::markdown::highlight::{Line, LineKind, Style as RunStyle};
 use crate::row::PILL_RADIUS;
 use crate::text_field::{Interactive, caret_visible, cursor_width, listen_for_mouse};
-use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, TextField, TextFieldHost, theme};
+use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, SyntaxColors, TextField, TextFieldHost, Theme, theme};
 
 /// The font sizes an editor lays its lines out at.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +80,15 @@ const FLAG_TEXT: f32 = 10.0;
 const CODE_INSET: f32 = 8.0;
 /// How far each quote level indents, with its bar at the left of the step.
 const QUOTE_STEP: f32 = 10.0;
+/// How far a diagram sits inside its card.
+const DIAGRAM_INSET: f32 = 12.0;
+/// The size of a diagram's error, under it.
+const DIAGRAM_ERROR_TEXT: f32 = 11.0;
+/// How long a diagram's source rests before the diagram is laid out again.
+const DIAGRAM_REST: Duration = Duration::from_millis(250);
+/// Tables longer than this keep their source's own spacing: every column's width depends on
+/// every row.
+const MAX_TABLE_ROWS: usize = 200;
 
 /// A collaborator's selection and caret, drawn in their color. Offsets are into the editor's
 /// text; ones past its end are clamped.
@@ -101,6 +122,8 @@ pub struct Editor {
     origin: Rc<Cell<Option<Point<Pixels>>>>,
     /// Claims clicked links before the browser opens them; see [`Self::on_link`].
     links: Option<LinkHandler>,
+    /// The Mermaid diagrams last laid out, by their order in the text.
+    diagrams: Rc<RefCell<Diagrams>>,
 }
 
 /// A host's handler for a clicked link's URL. Returns whether it handled the link; when it
@@ -119,6 +142,7 @@ impl Editor {
             goal_x: None,
             origin: Rc::default(),
             links: None,
+            diagrams: Rc::default(),
         }
     }
 
@@ -179,8 +203,12 @@ impl Editor {
                 self.link();
                 true
             }
-            (false, "enter") if !mods.shift && !mods.alt && !mods.control => self.continue_block(),
-            (false, "tab") if !mods.alt && !mods.control => self.indent(!mods.shift),
+            (false, "enter") if !mods.shift && !mods.alt && !mods.control => {
+                self.add_table_row() || self.continue_block()
+            }
+            (false, "tab") if !mods.alt && !mods.control => {
+                self.next_cell(!mods.shift) || self.indent(!mods.shift)
+            }
             (false, "up") if vertical => self.move_vertically(false, mods.shift),
             (false, "down") if vertical => self.move_vertically(true, mods.shift),
             _ => false,
@@ -261,6 +289,79 @@ impl Editor {
         true
     }
 
+    /// The table around the cursor: its lines' indices in the highlight.
+    fn table_lines(&self) -> Option<(Rc<Highlight>, Range<usize>)> {
+        let highlight = self.highlight();
+        let lines = &highlight.lines;
+        let ix = lines.partition_point(|l| l.range.end < self.field.cursor);
+        if lines.get(ix)?.kind != LineKind::Table {
+            return None;
+        }
+        let is_table = |i: &usize| lines[*i].kind == LineKind::Table;
+        let first = (0..ix).rev().take_while(is_table).last().unwrap_or(ix);
+        let end = (ix..lines.len()).take_while(is_table).last().unwrap_or(ix) + 1;
+        Some((highlight, first..end))
+    }
+
+    /// Tab and ⇧Tab in a table move to the next or previous cell, skipping the delimiter row.
+    /// Past either end of the table they are left to the host.
+    fn next_cell(&mut self, forward: bool) -> bool {
+        let Some((highlight, table)) = self.table_lines() else {
+            return false;
+        };
+        let text = &self.field.text;
+        let mut starts = Vec::new();
+        for (n, line) in highlight.lines[table].iter().enumerate() {
+            if n == 1 {
+                continue;
+            }
+            let source = &text[line.range.clone()];
+            for cell in table_cells(source) {
+                let skip = usize::from(source[cell.clone()].starts_with(' ') && cell.len() > 1);
+                starts.push(line.range.start + cell.start + skip);
+            }
+        }
+        let cursor = self.field.cursor;
+        let current = starts.iter().rev().find(|s| **s <= cursor).copied();
+        let target = match forward {
+            true => starts.iter().find(|s| **s > cursor).copied(),
+            false => starts
+                .iter()
+                .rev()
+                .find(|s| current.is_none_or(|c| **s < c))
+                .copied(),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.field.move_cursor(target, false);
+        true
+    }
+
+    /// Enter in a table's last row starts a new row with as many cells; Enter in an empty last
+    /// row removes it, ending the table.
+    fn add_table_row(&mut self) -> bool {
+        if self.field.has_selection() {
+            return false;
+        }
+        let Some((highlight, table)) = self.table_lines() else {
+            return false;
+        };
+        let line = highlight.lines[table.end - 1].range.clone();
+        if !line.contains(&self.field.cursor) && line.end != self.field.cursor {
+            return false;
+        }
+        let source = &self.field.text[line.clone()];
+        if table.len() > 2 && source.chars().all(|c| c == '|' || c.is_whitespace()) {
+            self.field.replace(line, "");
+            return true;
+        }
+        let cells = table_cells(source).len().max(1);
+        self.field.replace(line.end..line.end, &format!("\n|{}", "  |".repeat(cells)));
+        self.field.move_cursor(line.end + 3, false);
+        true
+    }
+
     /// Tab and ⇧Tab indent and outdent the list lines the selection touches by two spaces.
     /// Outside lists Tab is left to the host.
     fn indent(&mut self, deeper: bool) -> bool {
@@ -318,13 +419,16 @@ impl Editor {
         true
     }
 
-    fn inputs(&self) -> Rc<Inputs> {
+    /// What a layout is computed from. `caret` is where the local caret is, which opens the
+    /// diagram block around it; `None` when nobody here is editing.
+    fn inputs(&self, caret: Option<usize>) -> Rc<Inputs> {
         Rc::new(Inputs {
             text: self.field.text.clone(),
             placeholder: self.field.placeholder.clone(),
             highlight: self.highlight(),
             scale: self.scale,
             remote: self.remote.clone(),
+            caret,
         })
     }
 
@@ -332,11 +436,12 @@ impl Editor {
     /// nobody is editing it.
     pub fn static_element(&self) -> impl IntoElement {
         EditorElement {
-            inputs: self.inputs(),
+            inputs: self.inputs(None),
             font: None,
             laid: self.laid.clone(),
             origin: self.origin.clone(),
             links: self.links.clone(),
+            diagrams: self.diagrams.clone(),
             mode: Mode::Static,
         }
     }
@@ -348,11 +453,12 @@ impl Editor {
         on_press: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         EditorElement {
-            inputs: self.inputs(),
+            inputs: self.inputs(None),
             font: None,
             laid: self.laid.clone(),
             origin: self.origin.clone(),
             links: self.links.clone(),
+            diagrams: self.diagrams.clone(),
             mode: Mode::Idle(Rc::new(on_press)),
         }
     }
@@ -366,11 +472,12 @@ impl Editor {
     ) -> impl IntoElement {
         let field = &self.field;
         EditorElement {
-            inputs: self.inputs(),
+            inputs: self.inputs(Some(field.cursor)),
             font: None,
             laid: self.laid.clone(),
             origin: self.origin.clone(),
             links: self.links.clone(),
+            diagrams: self.diagrams.clone(),
             mode: Mode::Input(Box::new(Live {
                 interactive: field.interactive(focus, view),
                 cursor: field.cursor,
@@ -441,6 +548,8 @@ struct Inputs {
     highlight: Rc<Highlight>,
     scale: Scale,
     remote: Vec<Remote>,
+    /// The local caret while editing: the diagram block around it shows its source.
+    caret: Option<usize>,
 }
 
 /// The theme's colors for the parts of a document.
@@ -451,6 +560,7 @@ struct Colors {
     link: Hsla,
     code: Hsla,
     rule: Hsla,
+    syntax: SyntaxColors,
 }
 
 impl Colors {
@@ -463,6 +573,7 @@ impl Colors {
             link: theme.state_color(crate::StateTone::Active),
             code: theme.bg_secondary,
             rule: theme.border_primary,
+            syntax: theme.syntax_colors(),
         }
     }
 }
@@ -474,7 +585,187 @@ struct Row {
     /// Where the gutter ends and the wrapped content starts.
     split: usize,
     top: Pixels,
+    /// The shape's height, or zero for a line a diagram stands in for.
+    height: Pixels,
     shape: Rc<Shape>,
+}
+
+/// A table's columns, measured over all its rows.
+#[derive(Debug, PartialEq)]
+struct Columns {
+    /// Where each column's cells start.
+    xs: Vec<Pixels>,
+    /// Each column's width: its widest cell's.
+    widths: Vec<Pixels>,
+    /// Each column's alignment, from the delimiter row.
+    aligns: Vec<Align>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    /// A delimiter row cell's alignment: `:-:` centers and `-:` aligns right.
+    fn of(cell: &str) -> Self {
+        let cell = cell.trim();
+        match (cell.starts_with(':'), cell.ends_with(':') && cell.len() > 1) {
+            (true, true) => Self::Center,
+            (false, true) => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+
+impl Columns {
+    /// The columns of a table's `lines`, or `None` when it keeps its source's spacing: inside
+    /// a list or quote, longer than [`MAX_TABLE_ROWS`] or wider than `width`.
+    fn measure(
+        inputs: &Inputs,
+        lines: &[Line],
+        base: &Font,
+        colors: &Colors,
+        width: Pixels,
+        text_system: &WindowTextSystem,
+    ) -> Option<Self> {
+        if lines.len() > MAX_TABLE_ROWS || lines.iter().any(|l| l.gutter > 0 || l.quote > 0) {
+            return None;
+        }
+        let size = inputs.scale.text;
+        let mut widths: Vec<Pixels> = Vec::new();
+        let mut aligns: Vec<Align> = Vec::new();
+        let mut pipe = px(0.0);
+        for (n, line) in lines.iter().enumerate() {
+            let source = &inputs.text[line.range.clone()];
+            for (k, segment) in table_segments(source).into_iter().enumerate() {
+                let range = line.range.start + segment.start..line.range.start + segment.end;
+                let w = shape_cell(inputs, range.clone(), size, base, colors, text_system).width;
+                if k % 2 == 1 {
+                    pipe = pipe.max(w);
+                    continue;
+                }
+                let column = k / 2;
+                if widths.len() <= column {
+                    widths.resize(column + 1, px(0.0));
+                    aligns.resize(column + 1, Align::Left);
+                }
+                widths[column] = widths[column].max(w);
+                if n == 1 {
+                    aligns[column] = Align::of(&inputs.text[range]);
+                }
+            }
+        }
+        let mut xs = Vec::with_capacity(widths.len());
+        let mut x = px(0.0);
+        for w in &widths {
+            xs.push(x);
+            x += *w + pipe;
+        }
+        (x - pipe <= width).then_some(Self { xs, widths, aligns })
+    }
+
+    /// The columns as a row's key: a row's shape depends on them.
+    fn key(&self, delimiter: bool) -> Vec<u32> {
+        let bits = |p: &Pixels| f32::from(*p).to_bits();
+        let aligns = self.aligns.iter().map(|a| *a as u32);
+        std::iter::once(u32::from(delimiter))
+            .chain(self.xs.iter().map(bits))
+            .chain(self.widths.iter().map(bits))
+            .chain(aligns)
+            .collect()
+    }
+}
+
+/// A table line's cells and the pipes between them, alternating and starting with a cell, as
+/// byte ranges relative to the line. A pipe escaped or inside inline code splits nothing.
+fn table_segments(line: &str) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut ticks = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'`' => {
+                let n = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                ticks = match ticks {
+                    0 => n,
+                    t if t == n => 0,
+                    t => t,
+                };
+                i += n;
+                continue;
+            }
+            b'|' if ticks == 0 => {
+                out.push(start..i);
+                out.push(i..i + 1);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(start..bytes.len());
+    out
+}
+
+/// A table line's cells, without the empty ones outside a leading or trailing pipe.
+fn table_cells(line: &str) -> Vec<Range<usize>> {
+    let segments = table_segments(line);
+    let count = segments.len();
+    segments
+        .into_iter()
+        .enumerate()
+        .filter(|(k, s)| k % 2 == 0 && !((*k == 0 || *k == count - 1) && s.is_empty()))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// Shapes one table cell or pipe, unwrapped.
+fn shape_cell(
+    inputs: &Inputs,
+    range: Range<usize>,
+    size: Pixels,
+    base: &Font,
+    colors: &Colors,
+    text_system: &WindowTextSystem,
+) -> ShapedLine {
+    let runs = text_runs(inputs, range.clone(), LineKind::Table, base, colors);
+    text_system.shape_line(
+        SharedString::from(inputs.text[range].to_string()),
+        size,
+        &runs,
+        None,
+    )
+}
+
+/// A table row's segment, placed at its column.
+struct TableCell {
+    /// Its bytes, relative to the line's start.
+    range: Range<usize>,
+    x: Pixels,
+    line: ShapedLine,
+}
+
+impl TableCell {
+    /// The index in the cell drawn nearest `x`, relative to the cell. Measured with the same
+    /// [`ShapedLine::x_for_index`] the caret is drawn with, so a click lands where a caret
+    /// shows, even past glyphs a shaper leaves out, such as a trailing space's.
+    fn index_at(&self, x: Pixels) -> usize {
+        let text = &self.line.text;
+        text.char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .min_by(|a, b| {
+                let d = |i: &usize| f32::from((self.line.x_for_index(*i) - x).abs());
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap_or(0)
+    }
 }
 
 /// What a line's shapes depend on besides the layout's [`Env`]: a later layout reuses the
@@ -487,16 +778,19 @@ struct RowKey {
     gutter: usize,
     /// The highlight's runs over the line, relative to its start.
     styles: Vec<(usize, usize, RunStyle)>,
+    /// A table row's columns ([`Columns::key`]); empty for other lines.
+    columns: Vec<u32>,
 }
 
 impl RowKey {
-    fn new(inputs: &Inputs, line: &Line) -> Self {
+    fn new(inputs: &Inputs, line: &Line, columns: Vec<u32>) -> Self {
         Self {
             text: SharedString::from(inputs.text[line.range.clone()].to_string()),
             kind: line.kind,
             quote: line.quote,
             gutter: line.gutter,
             styles: Self::styles(inputs, line).collect(),
+            columns,
         }
     }
 
@@ -518,8 +812,9 @@ impl RowKey {
     }
 
     /// Whether `line` has this key, compared without building its key.
-    fn matches(&self, inputs: &Inputs, line: &Line) -> bool {
-        self.kind == line.kind
+    fn matches(&self, inputs: &Inputs, line: &Line, columns: &[u32]) -> bool {
+        self.columns == columns
+            && self.kind == line.kind
             && self.quote == line.quote
             && self.gutter == line.gutter
             && *self.text == inputs.text[line.range.clone()]
@@ -540,6 +835,8 @@ struct Shape {
     body: WrappedLine,
     /// Where the content starts.
     body_x: Pixels,
+    /// A table row's cells and pipes at their columns, drawn instead of the gutter and body.
+    cells: Option<Vec<TableCell>>,
 }
 
 impl Row {
@@ -547,6 +844,16 @@ impl Row {
     fn position(&self, offset: usize) -> Point<Pixels> {
         let shape = &self.shape;
         let offset = offset.clamp(self.range.start, self.range.end);
+        if let Some(cells) = &shape.cells {
+            let index = offset - self.range.start;
+            let cell = cells
+                .iter()
+                .find(|c| c.range.start <= index && index <= c.range.end)
+                .or(cells.last());
+            return cell.map_or(point(px(0.0), px(0.0)), |c| {
+                point(c.x + c.line.x_for_index(index - c.range.start), px(0.0))
+            });
+        }
         if offset < self.split {
             return point(
                 shape.inset + shape.gutter.x_for_index(offset - self.range.start),
@@ -564,6 +871,13 @@ impl Row {
     /// The offset closest to `local`, relative to the row's top left.
     fn offset_at(&self, local: Point<Pixels>) -> usize {
         let shape = &self.shape;
+        if let Some(cells) = &shape.cells {
+            let Some(cell) = cells.iter().rev().find(|c| c.x <= local.x).or(cells.first()) else {
+                return self.range.start;
+            };
+            let index = cell.index_at(local.x - cell.x);
+            return self.range.start + (cell.range.start + index).min(cell.range.end);
+        }
         if local.x < shape.body_x && local.y < shape.line_height && self.split > self.range.start {
             let index = shape.gutter.closest_index_for_x(local.x - shape.inset);
             return self.range.start + index.min(self.split - self.range.start);
@@ -586,6 +900,7 @@ struct Env {
     marker: Hsla,
     quote: Hsla,
     link: Hsla,
+    syntax: SyntaxColors,
     width: Pixels,
     scale: Scale,
 }
@@ -596,10 +911,152 @@ struct Layout {
     inputs: Rc<Inputs>,
     env: Env,
     rows: Vec<Row>,
+    /// Mermaid diagrams, each in place of its source or under it.
+    blocks: Vec<Block>,
     width: Pixels,
     height: Pixels,
     /// The placeholder is shown: every offset is 0.
     placeholder: bool,
+    /// A diagram waits to be laid out again, so the editor paints again next frame.
+    animating: bool,
+}
+
+/// What laying out diagrams needs from the app, and the editor's diagrams.
+struct DiagramEnv<'a> {
+    theme: Arc<Theme>,
+    text_system: Arc<TextSystem>,
+    diagrams: &'a RefCell<Diagrams>,
+}
+
+/// An editor's diagrams by their order in the text. Each is laid out again only once its source
+/// has rested for [`DIAGRAM_REST`], and keeps showing its last good drawing meanwhile.
+#[derive(Default)]
+struct Diagrams {
+    /// The theme and font the slots were laid out in.
+    key: String,
+    slots: Vec<Slot>,
+}
+
+struct Slot {
+    /// The source last seen, and when it changed.
+    source: String,
+    changed: Instant,
+    /// The source last laid out.
+    rendered: Option<String>,
+    /// The last diagram that laid out.
+    diagram: Option<Rc<Diagram>>,
+    /// Why `rendered` didn't lay out.
+    error: Option<String>,
+}
+
+/// What a diagram block shows.
+#[derive(Clone)]
+struct View {
+    diagram: Option<Rc<Diagram>>,
+    error: Option<String>,
+    /// The drawing is older than the source: dimmed.
+    stale: bool,
+    /// The source hasn't been laid out yet.
+    pending: bool,
+}
+
+impl Diagrams {
+    /// What the `ordinal`th diagram, whose source is `source`, shows now.
+    fn view(
+        &mut self,
+        ordinal: usize,
+        source: &str,
+        env: &DiagramEnv,
+        font: &Font,
+        now: Instant,
+    ) -> View {
+        let key = format!("{}\u{0}{}", env.theme.name, font.family);
+        if self.key != key {
+            self.key = key;
+            self.slots.clear();
+        }
+        // A diagram already laid out from this source, as after one above it was added.
+        let known = self
+            .slots
+            .iter()
+            .find(|s| s.rendered.as_deref() == Some(source) && s.error.is_none())
+            .and_then(|s| s.diagram.clone());
+        if self.slots.len() <= ordinal {
+            self.slots.resize_with(ordinal + 1, || Slot {
+                source: String::new(),
+                changed: now,
+                rendered: None,
+                diagram: None,
+                error: None,
+            });
+        }
+        let slot = &mut self.slots[ordinal];
+        if slot.source != source {
+            slot.source = source.to_owned();
+            slot.changed = now;
+        }
+        if let Some(diagram) = known {
+            slot.rendered = Some(source.to_owned());
+            slot.diagram = Some(diagram);
+            slot.error = None;
+        }
+        let fresh = slot.rendered.as_deref() == Some(source);
+        let first = slot.diagram.is_none() && slot.error.is_none();
+        if !fresh && (first || now.duration_since(slot.changed) >= DIAGRAM_REST) {
+            match Diagram::render(source, &env.theme, font, &env.text_system) {
+                Ok(diagram) => {
+                    slot.diagram = Some(Rc::new(diagram));
+                    slot.error = None;
+                }
+                Err(error) => slot.error = Some(error),
+            }
+            slot.rendered = Some(source.to_owned());
+        }
+        let pending = slot.rendered.as_deref() != Some(source);
+        View {
+            diagram: slot.diagram.clone(),
+            error: slot.error.clone(),
+            stale: pending || slot.error.is_some(),
+            pending,
+        }
+    }
+}
+
+/// A diagram block: in place of its fence's lines when `open` is false, else under them.
+struct Block {
+    /// The fence's source, fences included.
+    fence: Range<usize>,
+    top: Pixels,
+    height: Pixels,
+    open: bool,
+    /// How much the diagram is scaled down to fit the width.
+    scale: f32,
+    view: View,
+}
+
+impl Block {
+    fn new(fence: Range<usize>, open: bool, view: View, width: Pixels) -> Self {
+        let inset = px(DIAGRAM_INSET);
+        let (scale, mut height) = match &view.diagram {
+            Some(d) => {
+                let room = f32::from((width - inset * 2.0).max(px(1.0)));
+                let scale = (room / f32::from(d.size.width).max(1.0)).min(1.0);
+                (scale, d.size.height * scale + inset * 2.0)
+            }
+            None => (1.0, inset * 2.0),
+        };
+        if view.error.is_some() {
+            height += Scale::line_height(px(DIAGRAM_ERROR_TEXT));
+        }
+        Self {
+            fence,
+            top: px(0.0),
+            height,
+            open,
+            scale,
+            view,
+        }
+    }
 }
 
 impl Layout {
@@ -616,6 +1073,7 @@ impl Layout {
         colors: &Colors,
         width: Pixels,
         text_system: &WindowTextSystem,
+        diagrams: Option<&DiagramEnv>,
     ) -> Rc<Layout> {
         let env = Env {
             base: base.clone(),
@@ -623,6 +1081,7 @@ impl Layout {
             marker: colors.marker,
             quote: colors.quote,
             link: colors.link,
+            syntax: colors.syntax,
             width,
             scale: inputs.scale,
         };
@@ -633,7 +1092,14 @@ impl Layout {
         {
             return prev.clone();
         }
-        let laid = Rc::new(Self::new(inputs, env, colors, prev.as_deref(), text_system));
+        let laid = Rc::new(Self::new(
+            inputs,
+            env,
+            colors,
+            prev.as_deref(),
+            text_system,
+            diagrams,
+        ));
         *cell.borrow_mut() = Some(laid.clone());
         laid
     }
@@ -644,6 +1110,7 @@ impl Layout {
         colors: &Colors,
         prev: Option<&Layout>,
         text_system: &WindowTextSystem,
+        diagrams: Option<&DiagramEnv>,
     ) -> Self {
         let base = env.base.clone();
         let width = env.width;
@@ -674,6 +1141,7 @@ impl Layout {
                         quote: 0,
                         gutter: 0,
                         styles: Vec::new(),
+                        columns: Vec::new(),
                     },
                     kind: LineKind::Text,
                     quote: 0,
@@ -683,15 +1151,19 @@ impl Layout {
                     gutter: text_system.shape_line(SharedString::default(), size, &[], None),
                     body,
                     body_x: px(0.0),
+                    cells: None,
                 }),
+                height,
             });
             return Self {
                 inputs: inputs.clone(),
                 env,
                 rows,
+                blocks: Vec::new(),
                 width,
                 height,
                 placeholder,
+                animating: false,
             };
         }
         // The previous layout's rows, when it was laid out the same way. A line is matched
@@ -700,20 +1172,58 @@ impl Layout {
         let prev = prev
             .filter(|prev| prev.env == env && !prev.placeholder)
             .map_or(&[][..], |prev| &prev.rows[..]);
-        let count = inputs.highlight.lines.len();
+        let lines = &inputs.highlight.lines;
+        let count = lines.len();
         let mut by_key: Option<HashMap<&RowKey, &Rc<Shape>>> = None;
-        for (ix, line) in inputs.highlight.lines.iter().enumerate() {
+        let (mut planned, animating) = Self::plan_blocks(inputs, diagrams, &base, width);
+        planned.reverse();
+        let mut blocks: Vec<Block> = Vec::new();
+        // The lines a closed block stands in for, and a block that goes under its lines.
+        let mut hidden = 0..0;
+        let mut under: Option<(usize, Block)> = None;
+        let mut table: Option<(Range<usize>, Option<Rc<Columns>>)> = None;
+        for (ix, line) in lines.iter().enumerate() {
+            if planned.last().is_some_and(|(l, _)| l.start == ix) {
+                let (block_lines, mut block) = planned.pop().expect("checked above");
+                match block.open {
+                    true => under = Some((block_lines.end, block)),
+                    false => {
+                        block.top = top;
+                        top += block.height;
+                        hidden = block_lines;
+                        blocks.push(block);
+                    }
+                }
+            }
+            let columns = match line.kind {
+                LineKind::Table => {
+                    if !table.as_ref().is_some_and(|(r, _)| r.contains(&ix)) {
+                        let end = ix + lines[ix..]
+                            .iter()
+                            .take_while(|l| l.kind == LineKind::Table)
+                            .count();
+                        let columns =
+                            Columns::measure(inputs, &lines[ix..end], &base, colors, width, text_system);
+                        table = Some((ix..end, columns.map(Rc::new)));
+                    }
+                    table.as_ref().and_then(|(rows, columns)| {
+                        columns.clone().map(|c| (c, ix - rows.start == 1))
+                    })
+                }
+                _ => None,
+            };
+            let key_columns = columns.as_ref().map_or(Vec::new(), |(c, d)| c.key(*d));
             let split = line.range.start + line.gutter;
             let from_end = (prev.len() + ix).checked_sub(count);
             let near = [Some(ix), from_end]
                 .into_iter()
                 .flatten()
                 .filter_map(|ix| prev.get(ix))
-                .find(|row| row.shape.key.matches(inputs, line));
+                .find(|row| row.shape.key.matches(inputs, line, &key_columns));
             let shape = match near {
                 Some(row) => row.shape.clone(),
                 None => {
-                    let key = RowKey::new(inputs, line);
+                    let key = RowKey::new(inputs, line, key_columns);
                     let by_key = by_key.get_or_insert_with(|| {
                         prev.iter().map(|r| (&r.shape.key, &r.shape)).collect()
                     });
@@ -727,32 +1237,82 @@ impl Layout {
                             colors,
                             width,
                             text_system,
+                            columns.as_ref().map(|(c, d)| (&**c, *d)),
                         )),
                     }
                 }
             };
-            let height = shape.height;
+            let shown = !hidden.contains(&ix);
+            let height = if shown { shape.height } else { px(0.0) };
+            let row_top = match shown {
+                true => top,
+                false => blocks.last().map_or(top, |b| b.top),
+            };
             rows.push(Row {
                 range: line.range.clone(),
                 split,
-                top,
+                top: row_top,
+                height,
                 shape,
             });
             top += height;
+            if under.as_ref().is_some_and(|(end, _)| *end == ix + 1) {
+                let (_, mut block) = under.take().expect("checked above");
+                block.top = top;
+                top += block.height;
+                blocks.push(block);
+            }
         }
         Self {
             inputs: inputs.clone(),
             env,
             rows,
+            blocks,
             width,
             height: top,
             placeholder,
+            animating,
         }
+    }
+
+    /// The diagram blocks to lay out, each with the indices of its fence's lines, and whether
+    /// one waits to be laid out again.
+    fn plan_blocks(
+        inputs: &Inputs,
+        diagrams: Option<&DiagramEnv>,
+        base: &Font,
+        width: Pixels,
+    ) -> (Vec<(Range<usize>, Block)>, bool) {
+        let Some(env) = diagrams.filter(|_| Diagram::ENABLED) else {
+            return (Vec::new(), false);
+        };
+        let lines = &inputs.highlight.lines;
+        let now = Instant::now();
+        let mut state = env.diagrams.borrow_mut();
+        let mut animating = false;
+        let mut out = Vec::new();
+        let fences = inputs.highlight.fences.iter().filter(|f| f.language == "mermaid");
+        for (ordinal, fence) in fences.enumerate() {
+            let source = &inputs.text[fence.code.clone()];
+            let view = state.view(ordinal, source, env, base, now);
+            animating |= view.pending;
+            if view.diagram.is_none() && view.error.is_none() {
+                continue;
+            }
+            let first = lines.partition_point(|l| l.range.end < fence.range.start);
+            let end = lines.partition_point(|l| l.range.start < fence.range.end.max(fence.range.start + 1));
+            let caret_in = inputs
+                .caret
+                .is_some_and(|c| fence.range.start <= c && c <= fence.range.end);
+            let open = caret_in || view.diagram.is_none();
+            out.push((first..end.max(first + 1), Block::new(fence.range.clone(), open, view, width)));
+        }
+        (out, animating)
     }
 
     /// The rows that intersect `top..bottom`, relative to the editor's top.
     fn rows_between(&self, top: Pixels, bottom: Pixels) -> Range<usize> {
-        let from = self.rows.partition_point(|r| r.top + r.shape.height <= top);
+        let from = self.rows.partition_point(|r| r.top + r.height <= top);
         let to = self.rows.partition_point(|r| r.top < bottom);
         from..to.max(from)
     }
@@ -778,6 +1338,17 @@ impl Layout {
         if self.placeholder {
             return 0;
         }
+        // A diagram: in place of its source, its start; under its source, its end.
+        if let Some(block) = self
+            .blocks
+            .iter()
+            .find(|b| b.top <= p.y && p.y < b.top + b.height)
+        {
+            return match block.open {
+                true => block.fence.end,
+                false => block.fence.start,
+            };
+        }
         let ix = self
             .rows
             .partition_point(|r| r.top <= p.y)
@@ -798,6 +1369,9 @@ impl Layout {
         for row in &self.rows[first..] {
             if row.range.start > range.end {
                 break;
+            }
+            if row.height == px(0.0) {
+                continue;
             }
             if row.range.start == range.end && range.end != row.range.end {
                 continue;
@@ -833,6 +1407,7 @@ impl Layout {
 
 impl Shape {
     /// Shapes `line`, whose key is `key`.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inputs: &Inputs,
         line: &Line,
@@ -841,9 +1416,47 @@ impl Shape {
         colors: &Colors,
         width: Pixels,
         text_system: &WindowTextSystem,
+        columns: Option<(&Columns, bool)>,
     ) -> Self {
         let size = inputs.scale.size(line.kind);
         let line_height = Scale::line_height(size);
+        if let Some((columns, delimiter)) = columns {
+            let source = &inputs.text[line.range.clone()];
+            let cells = table_segments(source)
+                .into_iter()
+                .enumerate()
+                .map(|(k, range)| {
+                    let at = line.range.start + range.start..line.range.start + range.end;
+                    let shaped = shape_cell(inputs, at, size, base, colors, text_system);
+                    let column = k / 2;
+                    let (start, width) = (columns.xs[column], columns.widths[column]);
+                    let x = match (k % 2, columns.aligns[column]) {
+                        (1, _) => start + width,
+                        (_, _) if delimiter => start,
+                        (_, Align::Left) => start,
+                        (_, Align::Center) => start + ((width - shaped.width) / 2.0).max(px(0.0)),
+                        (_, Align::Right) => start + (width - shaped.width).max(px(0.0)),
+                    };
+                    TableCell {
+                        range,
+                        x,
+                        line: shaped,
+                    }
+                })
+                .collect();
+            return Self {
+                key,
+                kind: line.kind,
+                quote: line.quote,
+                line_height,
+                height: line_height,
+                inset: px(0.0),
+                gutter: text_system.shape_line(SharedString::default(), size, &[], None),
+                body: WrappedLine::default(),
+                body_x: px(0.0),
+                cells: Some(cells),
+            };
+        }
         let inset = match line.kind {
             LineKind::Code => px(CODE_INSET),
             _ => px(QUOTE_STEP * line.quote as f32),
@@ -875,6 +1488,7 @@ impl Shape {
             gutter,
             body,
             body_x,
+            cells: None,
         }
     }
 }
@@ -916,7 +1530,7 @@ fn text_runs(
             return;
         }
         let mut font = base.clone();
-        if matches!(kind, LineKind::Code | LineKind::Table) || style.code {
+        if kind == LineKind::Code || style.code {
             font.family = SharedString::new_static(BUNDLED_FAMILY);
         }
         font.weight = match (kind, style.strong) {
@@ -929,6 +1543,7 @@ fn text_runs(
         }
         let color = match () {
             _ if style.marker => colors.marker,
+            _ if let Some(token) = style.token => colors.syntax.color(token),
             _ if style.link => colors.link,
             _ if style.quote => colors.quote,
             _ => colors.text,
@@ -986,6 +1601,7 @@ struct EditorElement {
     laid: Rc<RefCell<Option<Rc<Layout>>>>,
     origin: Rc<Cell<Option<Point<Pixels>>>>,
     links: Option<LinkHandler>,
+    diagrams: Rc<RefCell<Diagrams>>,
     mode: Mode,
 }
 
@@ -1012,6 +1628,7 @@ impl Element for EditorElement {
         style.size.width = relative(1.0).into();
         let inputs = self.inputs.clone();
         let cell = self.laid.clone();
+        let diagrams = self.diagrams.clone();
         let font = window.text_style().font();
         self.font = Some(font.clone());
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
@@ -1019,6 +1636,11 @@ impl Element for EditorElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(10_000.0),
             });
+            let env = DiagramEnv {
+                theme: theme(cx),
+                text_system: cx.text_system().clone(),
+                diagrams: &diagrams,
+            };
             let laid = Layout::cached(
                 &cell,
                 &inputs,
@@ -1026,6 +1648,7 @@ impl Element for EditorElement {
                 &Colors::new(cx),
                 width,
                 window.text_system(),
+                Some(&env),
             );
             Size::new(width, laid.height)
         });
@@ -1045,6 +1668,11 @@ impl Element for EditorElement {
             .font
             .clone()
             .unwrap_or_else(|| window.text_style().font());
+        let env = DiagramEnv {
+            theme: theme(cx),
+            text_system: cx.text_system().clone(),
+            diagrams: &self.diagrams,
+        };
         let laid = Layout::cached(
             &self.laid,
             &self.inputs,
@@ -1052,6 +1680,7 @@ impl Element for EditorElement {
             &Colors::new(cx),
             bounds.size.width,
             window.text_system(),
+            Some(&env),
         );
         let hitbox = match self.mode {
             Mode::Static => None,
@@ -1181,15 +1810,17 @@ impl Element for EditorElement {
 
         // Code blocks' backgrounds, one per run of code lines, and quote bars. A block that
         // starts above the window is drawn from its start.
-        let is_code = |ix: usize| laid.rows[ix].shape.kind == LineKind::Code;
+        let is_code = |ix: usize| {
+            let row = &laid.rows[ix];
+            row.shape.kind == LineKind::Code && row.height > px(0.0)
+        };
         let mut ix = visible.start;
         while ix > 0 && ix < laid.rows.len() && is_code(ix) && is_code(ix - 1) {
             ix -= 1;
         }
         while ix < visible.end {
-            let row = &laid.rows[ix];
-            if row.shape.kind == LineKind::Code {
-                let first = row.top;
+            if is_code(ix) {
+                let first = laid.rows[ix].top;
                 while ix + 1 < laid.rows.len() && is_code(ix + 1) {
                     ix += 1;
                 }
@@ -1198,7 +1829,7 @@ impl Element for EditorElement {
                     fill(
                         Bounds::new(
                             at(point(px(0.0), first)),
-                            size(laid.width, last.top + last.shape.height - first),
+                            size(laid.width, last.top + last.height - first),
                         ),
                         colors.code,
                     )
@@ -1207,13 +1838,72 @@ impl Element for EditorElement {
             }
             ix += 1;
         }
+        // Diagram blocks: a card, the diagram centered on it, and any error under it.
+        let font = self
+            .font
+            .clone()
+            .unwrap_or_else(|| window.text_style().font());
+        let (mask_top, mask_bottom) = (
+            mask.origin.y - origin.y,
+            mask.origin.y + mask.size.height - origin.y,
+        );
+        for block in laid
+            .blocks
+            .iter()
+            .filter(|b| b.top < mask_bottom && b.top + b.height > mask_top)
+        {
+            window.paint_quad(
+                fill(
+                    Bounds::new(at(point(px(0.0), block.top)), size(laid.width, block.height)),
+                    colors.code,
+                )
+                .corner_radii(Corners::all(px(CONTROL_RADIUS))),
+            );
+            let inset = px(DIAGRAM_INSET);
+            let mut y = block.top + inset;
+            if let Some(diagram) = &block.view.diagram {
+                let drawn = diagram.size.width * block.scale;
+                let x = ((laid.width - drawn) / 2.0).max(inset);
+                let alpha = if block.view.stale { 0.5 } else { 1.0 };
+                diagram.paint(at(point(x, y)), block.scale, alpha, &font, window, cx);
+                y += diagram.size.height * block.scale;
+            }
+            if let Some(error) = &block.view.error {
+                let run = TextRun {
+                    len: error.len(),
+                    font: font.clone(),
+                    color: theme.error_accent,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(error.clone()),
+                    px(DIAGRAM_ERROR_TEXT),
+                    &[run],
+                    None,
+                );
+                let _ = line.paint(
+                    at(point(inset, y)),
+                    Scale::line_height(px(DIAGRAM_ERROR_TEXT)),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+        if laid.animating {
+            window.request_animation_frame();
+        }
+
         for row in shown {
             for level in 0..row.shape.quote {
                 window.paint_quad(
                     fill(
                         Bounds::new(
                             at(point(px(QUOTE_STEP * level as f32), row.top)),
-                            size(px(2.0), row.shape.height),
+                            size(px(2.0), row.height),
                         ),
                         colors.rule,
                     )
@@ -1276,7 +1966,20 @@ impl Element for EditorElement {
             }
         }
 
-        for row in shown {
+        for row in shown.iter().filter(|r| r.height > px(0.0)) {
+            if let Some(cells) = &row.shape.cells {
+                for cell in cells {
+                    let _ = cell.line.paint(
+                        at(point(cell.x, row.top)),
+                        row.shape.line_height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                continue;
+            }
             let top = at(point(row.shape.inset, row.top));
             let _ = row.shape.gutter.paint(
                 top,
@@ -1491,30 +2194,9 @@ mod tests {
                 }
                 s
             });
-        let text_system =
-            std::sync::Arc::new(gpui::TextSystem::new(gpui_platform::bench_text_system()));
-        text_system
-            .add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../assets/fonts/IoskeleyMonoNerdFont-Regular.ttf"
-                )),
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../assets/fonts/IoskeleyMonoNerdFont-Bold.ttf"
-                )),
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../assets/fonts/IoskeleyMonoNerdFont-Italic.ttf"
-                )),
-            ])
-            .unwrap();
+        let text_system = bench_text_system();
         let base = gpui::font(crate::BUNDLED_FAMILY);
-        let colors = Colors {
-            text: gpui::black(),
-            marker: gpui::black(),
-            quote: gpui::black(),
-            link: gpui::black(),
-            code: gpui::black(),
-            rule: gpui::black(),
-        };
+        let colors = test_colors();
         let width = px(760.0);
         let inputs = |text: &str| {
             Rc::new(Inputs {
@@ -1523,6 +2205,7 @@ mod tests {
                 highlight: Rc::new(Highlight::new(text)),
                 scale: Scale::default(),
                 remote: Vec::new(),
+                caret: None,
             })
         };
         let time = |runs: u32, mut f: Box<dyn FnMut() + '_>| {
@@ -1557,13 +2240,13 @@ mod tests {
                 Box::new(|| {
                     let ts = gpui::WindowTextSystem::new(text_system.clone());
                     let cell = RefCell::new(None);
-                    drop(Layout::cached(&cell, &first, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &first, &base, &colors, width, &ts, None));
                 }),
             );
             // Warm: the same text in new inputs, as the next frame renders it.
             let ts = gpui::WindowTextSystem::new(text_system.clone());
             let cell = RefCell::new(None);
-            drop(Layout::cached(&cell, &first, &base, &colors, width, &ts));
+            drop(Layout::cached(&cell, &first, &base, &colors, width, &ts, None));
             let warm = time(
                 5,
                 Box::new(|| {
@@ -1573,8 +2256,9 @@ mod tests {
                         highlight: first.highlight.clone(),
                         scale: Scale::default(),
                         remote: Vec::new(),
+                        caret: None,
                     });
-                    drop(Layout::cached(&cell, &again, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &again, &base, &colors, width, &ts, None));
                 }),
             );
             // A keystroke in the middle: parse, then lay out twice (measure and prepaint),
@@ -1600,9 +2284,10 @@ mod tests {
                         placeholder: String::new(),
                         scale: Scale::default(),
                         remote: Vec::new(),
+                        caret: None,
                     });
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
                     prev = next;
                 }),
             );
@@ -1620,9 +2305,10 @@ mod tests {
                         placeholder: String::new(),
                         scale: Scale::default(),
                         remote: Vec::new(),
+                        caret: None,
                     });
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
                     prev = next;
                 }),
             );
@@ -1692,6 +2378,170 @@ mod tests {
             let mut p = editor("text", 0, cx);
             assert!(!p.indent(true));
         });
+    }
+
+    /// A text system that shapes without a display, with the bundled font.
+    fn bench_text_system() -> Arc<TextSystem> {
+        let text_system = Arc::new(gpui::TextSystem::new(gpui_platform::bench_text_system()));
+        text_system
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Regular.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Bold.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/IoskeleyMonoNerdFont-Italic.ttf"
+                )),
+            ])
+            .unwrap();
+        text_system
+    }
+
+    fn test_colors() -> Colors {
+        Colors {
+            text: gpui::black(),
+            marker: gpui::black(),
+            quote: gpui::black(),
+            link: gpui::black(),
+            code: gpui::black(),
+            rule: gpui::black(),
+            syntax: crate::DARK.syntax_colors(),
+        }
+    }
+
+    /// `text` laid out at 760 wide, with diagrams when `diagrams` is given.
+    fn lay_out(text: &str, caret: Option<usize>, diagrams: Option<&RefCell<Diagrams>>) -> Layout {
+        let shared = bench_text_system();
+        let text_system = WindowTextSystem::new(shared.clone());
+        let colors = test_colors();
+        let base = gpui::font(crate::BUNDLED_FAMILY);
+        let inputs = Rc::new(Inputs {
+            text: text.to_string(),
+            placeholder: String::new(),
+            highlight: Rc::new(Highlight::new(text)),
+            scale: Scale::default(),
+            remote: Vec::new(),
+            caret,
+        });
+        let env = Env {
+            base: base.clone(),
+            text: colors.text,
+            marker: colors.marker,
+            quote: colors.quote,
+            link: colors.link,
+            syntax: colors.syntax,
+            width: px(760.0),
+            scale: Scale::default(),
+        };
+        let diagram_env = diagrams.map(|diagrams| DiagramEnv {
+            theme: Arc::new(crate::DARK.clone()),
+            text_system: shared,
+            diagrams,
+        });
+        Layout::new(&inputs, env, &colors, None, &text_system, diagram_env.as_ref())
+    }
+
+    #[test]
+    fn table_segments_skip_escaped_and_code_pipes() {
+        let line = r"| a \| b | `x|y` | c |";
+        let parts: Vec<&str> = table_segments(line).into_iter().map(|r| &line[r]).collect();
+        assert_eq!(parts, ["", "|", r" a \| b ", "|", " `x|y` ", "|", " c ", "|", ""]);
+        let cells: Vec<&str> = table_cells(line).into_iter().map(|r| &line[r]).collect();
+        assert_eq!(cells, [r" a \| b ", " `x|y` ", " c "], "edge cells outside the pipes drop");
+        assert_eq!(table_cells("a | b").len(), 2, "pipes at the edges are optional");
+    }
+
+    #[test]
+    fn table_columns_line_up_and_offsets_round_trip() {
+        let text = "| a | bbbbbbbb |\n| - | --: |\n| cccccccc | d |\n\nafter";
+        let laid = lay_out(text, None, None);
+        let pipes = |row: &Row| -> Vec<Pixels> {
+            let cells = row.shape.cells.as_ref().expect("a table row is laid out in columns");
+            cells.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, c)| c.x).collect()
+        };
+        let first = pipes(&laid.rows[0]);
+        assert_eq!(first.len(), 3);
+        for row in &laid.rows[1..3] {
+            assert_eq!(pipes(row), first, "every row's pipes sit at the same columns");
+        }
+        assert!(laid.rows.last().unwrap().shape.cells.is_none(), "a paragraph isn't a table");
+        // The right-aligned column puts `d` against the pipe after it.
+        let d = text.find('d').unwrap();
+        let at = laid.position(d).0;
+        let pipe_after = first[2];
+        assert!(pipe_after - at.x < px(20.0) && at.x < pipe_after, "{at:?} {pipe_after:?}");
+        // A click where an offset is drawn puts the caret there again.
+        for offset in 0..text.find("after").unwrap() {
+            if !text.is_char_boundary(offset) || text.as_bytes().get(offset) == Some(&b'\n') {
+                continue;
+            }
+            let (p, line_height) = laid.position(offset);
+            let back = laid.offset_at(point(p.x + px(0.5), p.y + line_height / 2.0));
+            assert_eq!(laid.position(back).0, p, "offset {offset} came back as {back}");
+        }
+    }
+
+    #[gpui::test]
+    fn tab_and_enter_move_through_and_grow_tables(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::install_themes(cx, Vec::new(), None);
+            let mut editor = Editor::new("", cx);
+            editor.field.set_text("| a | b |\n| - | - |\n| c | d |");
+            editor.field.move_cursor(2, false);
+            assert!(editor.next_cell(true));
+            assert_eq!(editor.field.cursor, 6, "to b");
+            assert!(editor.next_cell(true));
+            assert_eq!(&editor.field.text[editor.field.cursor..][..1], "c", "past the delimiter row");
+            assert!(editor.next_cell(false));
+            assert_eq!(editor.field.cursor, 6, "back to b");
+            let end = editor.field.text.len();
+            editor.field.move_cursor(end, false);
+            assert!(!editor.next_cell(true), "past the last cell, Tab is the host's");
+            assert!(editor.add_table_row());
+            assert_eq!(editor.field.text, "| a | b |\n| - | - |\n| c | d |\n|  |  |");
+            assert_eq!(editor.field.cursor, end + 3, "in the new row's first cell");
+            assert!(editor.add_table_row(), "Enter in an empty last row ends the table");
+            assert_eq!(editor.field.text, "| a | b |\n| - | - |\n| c | d |\n");
+            editor.field.move_cursor(2, false);
+            assert!(!editor.add_table_row(), "only the last row grows the table");
+        });
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn diagrams_stand_in_for_their_source_until_the_caret_enters() {
+        let text = "before\n\n```mermaid\nflowchart LR\nA[Start] --> B[Done]\n```\n\nafter";
+        let fence = text.find("```").unwrap();
+        let diagrams = RefCell::default();
+
+        let closed = lay_out(text, None, Some(&diagrams));
+        assert_eq!(closed.blocks.len(), 1);
+        let block = &closed.blocks[0];
+        assert!(!block.open && block.view.diagram.is_some(), "{:?}", block.view.error);
+        let hidden: Vec<usize> = closed.rows.iter().enumerate().filter(|(_, r)| r.height == px(0.0)).map(|(i, _)| i).collect();
+        assert_eq!(hidden, [2, 3, 4, 5], "the fence's lines take no room");
+        assert_eq!(closed.rows[2].top, block.top);
+        assert_eq!(closed.rows[6].top, block.top + block.height, "the next line follows the diagram");
+        assert_eq!(closed.offset_at(point(px(40.0), block.top + px(5.0))), fence, "a click opens the source");
+
+        let open = lay_out(text, Some(fence + 4), Some(&diagrams));
+        let block = &open.blocks[0];
+        assert!(block.open);
+        assert!(open.rows.iter().all(|r| r.height > px(0.0)), "the source shows");
+        assert_eq!(block.top, open.rows[5].top + open.rows[5].height, "the diagram sits under its source");
+
+        // A broken diagram keeps the last good drawing, dimmed, with the error, once its source
+        // has rested.
+        let broken = text.replace("-->", "--> -->");
+        let laid = lay_out(&broken, None, Some(&diagrams));
+        assert!(laid.animating && laid.blocks[0].view.stale, "waits for the source to rest");
+        std::thread::sleep(DIAGRAM_REST);
+        let laid = lay_out(&broken, None, Some(&diagrams));
+        let view = &laid.blocks[0].view;
+        assert!(view.diagram.is_some() && view.error.is_some() && view.stale, "{:?}", view.error);
+        assert!(!laid.animating);
     }
 
     #[test]

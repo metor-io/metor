@@ -17,12 +17,30 @@ smallvec = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 # The inspector's fuzzy filter.
 nucleo-matcher = "0.3"
+# Syntax highlighting of fenced code (feature `syntax`): tree-sitter grammars, compiled from C.
+# Building them for wasm32 needs a clang that targets it (`CC_wasm32_unknown_unknown`).
+arborium = { version = "2.18", optional = true, default-features = false, features = [
+    "lang-rust", "lang-toml", "lang-json", "lang-yaml", "lang-bash", "lang-python",
+    "lang-typescript", "lang-javascript", "lang-c", "lang-cpp", "lang-nix", "lang-diff",
+] }
+# Maps a grammar's capture names to a fixed set of slots.
+arborium-theme = { version = "2.18", optional = true }
+# Mermaid diagrams (feature `mermaid`): parse and lay out, drawn from merman's DrawList.
+# Dagre only: ELK is EPL-2.0.
+merman = { version = "0.12.4", optional = true, default-features = false, features = [
+    "draw-list", "layout-dagre", "diagram-flowchart", "diagram-sequence", "diagram-class",
+    "diagram-state", "diagram-er",
+] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The browser's platform, for `is_mac`.
 web-sys = { version = "0.3", features = ["Window", "Navigator"] }
 
 [features]
+# Syntax highlighting of fenced code blocks.
+syntax = ["dep:arborium", "dep:arborium-theme"]
+# Mermaid diagrams in place of their fenced source.
+mermaid = ["dep:merman"]
 # Inspector accessors for hosts' tests: its visible rows, selection and search field.
 test-support = []
 

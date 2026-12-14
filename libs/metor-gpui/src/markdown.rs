@@ -20,6 +20,8 @@ use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, SelectableText, theme};
 
 /// How deep block quotes and lists nest before deeper ones are flattened.
 pub mod highlight;
+pub mod diagram;
+pub mod syntax;
 
 pub use highlight::Highlight;
 
@@ -38,7 +40,11 @@ pub enum Block {
     /// A heading of level 1 to 6.
     Heading(u8, Inline),
     /// A fenced or indented code block, without its last newline.
-    Code(String),
+    Code {
+        /// The fence's language, lowercased, such as `rust`; empty when it names none.
+        language: String,
+        code: String,
+    },
     Quote(Vec<Block>),
     List {
         /// The first number of an ordered list; `None` for bullets.
@@ -125,7 +131,8 @@ struct Builder {
     inline: Option<(InlineKind, Inline)>,
     /// Open inline styles, with where they started; links carry their URL.
     open_spans: Vec<(Span, usize, Option<String>)>,
-    code: Option<String>,
+    /// The code block being read: its language and text.
+    code: Option<(String, String)>,
     table: Option<TableBuild>,
 }
 
@@ -182,7 +189,7 @@ impl Builder {
     }
 
     fn text(&mut self, text: &str) {
-        if let Some(code) = &mut self.code {
+        if let Some((_, code)) = &mut self.code {
             code.push_str(text);
             return;
         }
@@ -269,9 +276,17 @@ impl Builder {
                 self.flush_loose();
                 self.inline = Some((InlineKind::Heading(level as u8), Inline::default()));
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.flush_loose();
-                self.code = Some(String::new());
+                let language = match kind {
+                    pulldown_cmark::CodeBlockKind::Fenced(info) => info
+                        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                    pulldown_cmark::CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((language, String::new()));
             }
             Tag::HtmlBlock => self.flush_loose(),
             Tag::BlockQuote(_) => self.open_container(Frame::Quote(Vec::new())),
@@ -308,11 +323,11 @@ impl Builder {
         match tag {
             TagEnd::Paragraph | TagEnd::Heading(_) => self.end_inline(),
             TagEnd::CodeBlock => {
-                if let Some(mut code) = self.code.take() {
+                if let Some((language, mut code)) = self.code.take() {
                     if code.ends_with('\n') {
                         code.pop();
                     }
-                    self.push_block(Block::Code(code));
+                    self.push_block(Block::Code { language, code });
                 }
             }
             TagEnd::HtmlBlock => self.flush_loose(),
@@ -448,15 +463,28 @@ impl Render {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(self.inline(inline, cx)),
-            Block::Code(code) => div()
-                .p(px(8.0))
-                .rounded(px(CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.border_primary)
-                .bg(theme.bg_primary)
-                .font_family(BUNDLED_FAMILY)
-                .text_size(px(12.0))
-                .child(SelectableText::new(self.next_id(), code.clone())),
+            Block::Code { language, code } => {
+                let syntax = theme.syntax_colors();
+                let highlights = crate::Token::spans(language, code)
+                    .iter()
+                    .map(|(range, token)| {
+                        let style = HighlightStyle {
+                            color: Some(syntax.color(*token)),
+                            ..HighlightStyle::default()
+                        };
+                        (range.clone(), style)
+                    })
+                    .collect::<Vec<_>>();
+                div()
+                    .p(px(8.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border_primary)
+                    .bg(theme.bg_primary)
+                    .font_family(BUNDLED_FAMILY)
+                    .text_size(px(12.0))
+                    .child(SelectableText::new(self.next_id(), code.clone()).with_highlights(highlights))
+            }
             Block::Quote(blocks) => div()
                 .pl(px(10.0))
                 .border_l_2()
@@ -708,7 +736,13 @@ mod tests {
         assert!(
             matches!(&b[4], Block::Quote(q) if matches!(&q[0], Block::Paragraph(i) if i.text == "quoted"))
         );
-        assert_eq!(b[5], Block::Code("fn main() {}".into()));
+        assert_eq!(
+            b[5],
+            Block::Code {
+                language: "rust".into(),
+                code: "fn main() {}".into()
+            }
+        );
         let Block::Table { aligns, head, rows } = &b[6] else {
             panic!("{:?}", b[6]);
         };

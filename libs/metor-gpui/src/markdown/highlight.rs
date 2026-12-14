@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::Token;
 
 /// How a source line is laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -49,6 +51,8 @@ pub struct Style {
     pub link: bool,
     /// Inside a block quote.
     pub quote: bool,
+    /// A token of highlighted code, in a fenced block whose language has a grammar.
+    pub token: Option<Token>,
 }
 
 /// A styled run of source text. Runs are sorted and disjoint; text outside them is plain.
@@ -65,6 +69,18 @@ pub struct Link {
     pub range: Range<usize>,
     /// An `http`, `https` or `mailto` URL. Other schemes are styled but never open.
     pub url: String,
+}
+
+/// A fenced code block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fence {
+    /// The block's lines, fences included, without the last line ending.
+    pub range: Range<usize>,
+    /// The info string's first word, lowercased, such as `rust` or `mermaid`; empty when the
+    /// fence names none.
+    pub language: String,
+    /// The code between the fences.
+    pub code: Range<usize>,
 }
 
 /// A task list item's checkbox.
@@ -90,6 +106,9 @@ pub struct Highlight {
     pub runs: Vec<Run>,
     pub links: Vec<Link>,
     pub tasks: Vec<Task>,
+    /// Fenced code blocks whose code is one contiguous run of source: not inside a list item
+    /// or quote, whose markers interleave with it.
+    pub fences: Vec<Fence>,
     /// Whether every block's styles depend only on its own lines, so [`Highlight::edited`]
     /// may parse a change's blocks alone: false when the text holds an HTML block or a link
     /// reference definition.
@@ -105,8 +124,9 @@ const LINK: u8 = 1 << 5;
 const QUOTE: u8 = 1 << 6;
 
 impl Style {
-    fn from_bits(bits: u8) -> Self {
+    fn from_bits(bits: u8, token: Option<Token>) -> Self {
         Self {
+            token,
             marker: bits & MARKER != 0,
             strong: bits & STRONG != 0,
             emphasis: bits & EMPHASIS != 0,
@@ -127,6 +147,15 @@ struct Open {
 }
 
 /// A list item, applied once parsing ends so inner items override outer ones.
+/// A code block being parsed.
+struct Code {
+    start: usize,
+    language: Option<String>,
+    /// Where its code starts and ends, while its text events follow on from each other.
+    text: Option<Range<usize>>,
+    contiguous: bool,
+}
+
 struct Item {
     depth: usize,
     range: Range<usize>,
@@ -146,6 +175,9 @@ impl Highlight {
         }
         let mut links = Vec::new();
         let mut tasks = Vec::new();
+        let mut fences = Vec::new();
+        let mut tokens: Vec<Option<Token>> = Vec::new();
+        let mut code: Option<Code> = None;
         let mut items = Vec::new();
         let mut stack: Vec<Open> = Vec::new();
         let mut html = false;
@@ -160,6 +192,22 @@ impl Highlight {
             match event {
                 Event::Start(tag) => {
                     html |= matches!(tag, Tag::HtmlBlock);
+                    if let Tag::CodeBlock(kind) = &tag {
+                        code = Some(Code {
+                            start: range.start,
+                            language: match kind {
+                                CodeBlockKind::Fenced(info) => Some(
+                                    info.split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+                                        .next()
+                                        .unwrap_or_default()
+                                        .to_ascii_lowercase(),
+                                ),
+                                CodeBlockKind::Indented => None,
+                            },
+                            text: None,
+                            contiguous: true,
+                        });
+                    }
                     stack.push(Open {
                         tag: tag.into_static(),
                         start: range.start,
@@ -167,6 +215,12 @@ impl Highlight {
                     })
                 }
                 Event::End(end) => {
+                    if matches!(end, TagEnd::CodeBlock)
+                        && let Some(Code { start, language: Some(language), text: block, contiguous: true }) = code.take()
+                    {
+                        let block = block.unwrap_or(range.end..range.end);
+                        Self::fence(text, start..range.end, language, block, &mut fences, &mut tokens);
+                    }
                     let Some(open) = stack.pop() else { continue };
                     let span = open.start..range.end.max(open.start);
                     let depth = stack.len();
@@ -177,6 +231,13 @@ impl Highlight {
                 }
                 Event::Text(_) => {
                     clear(&mut bits, range.clone(), MARKER);
+                    if let Some(code) = &mut code {
+                        match &mut code.text {
+                            None => code.text = Some(range.clone()),
+                            Some(block) if block.end == range.start => block.end = range.end,
+                            Some(_) => code.contiguous = false,
+                        }
+                    }
                     let inside_link = stack
                         .iter()
                         .any(|o| matches!(o.tag, Tag::Link { .. } | Tag::Image { .. }));
@@ -245,11 +306,39 @@ impl Highlight {
         });
         Self {
             lines,
-            runs: runs(&bits),
+            runs: runs(&bits, &tokens),
             links,
             tasks,
+            fences,
             local: !html && !definitions,
         }
+    }
+
+    /// Records a fenced block and its code's tokens, growing `tokens` to the text's length
+    /// the first time a block has any.
+    fn fence(
+        text: &str,
+        span: Range<usize>,
+        language: String,
+        code: Range<usize>,
+        fences: &mut Vec<Fence>,
+        tokens: &mut Vec<Option<Token>>,
+    ) {
+        if !language.is_empty() && !code.is_empty() {
+            for (range, token) in Token::spans(&language, &text[code.clone()]).iter() {
+                if tokens.is_empty() {
+                    tokens.resize(text.len(), None);
+                }
+                for t in &mut tokens[code.start + range.start..code.start + range.end] {
+                    *t = Some(*token);
+                }
+            }
+        }
+        fences.push(Fence {
+            range: trim_end(text, span),
+            language,
+            code,
+        });
     }
 
     /// The highlight of `new`, where `self` is the highlight of `old`. Only the blocks the
@@ -361,6 +450,7 @@ impl Highlight {
             runs: Vec::with_capacity(self.runs.len() + span.runs.len()),
             links: Vec::new(),
             tasks: Vec::new(),
+            fences: Vec::new(),
             local: true,
         };
         out.lines.extend_from_slice(&lines[..first]);
@@ -417,6 +507,20 @@ impl Highlight {
         out.tasks.extend(self.tasks[after..].iter().map(|t| Task {
             range: moved(&t.range, grow, shrink),
             ..t.clone()
+        }));
+
+        let before = self.fences.partition_point(|f| f.range.start < a);
+        let after = self.fences.partition_point(|f| f.range.start < old_z);
+        out.fences.extend_from_slice(&self.fences[..before]);
+        out.fences.extend(span.fences.into_iter().map(|f| Fence {
+            range: moved(&f.range, a, 0),
+            code: moved(&f.code, a, 0),
+            ..f
+        }));
+        out.fences.extend(self.fences[after..].iter().map(|f| Fence {
+            range: moved(&f.range, grow, shrink),
+            code: moved(&f.code, grow, shrink),
+            ..f.clone()
         }));
         out
     }
@@ -640,17 +744,19 @@ fn clear(bits: &mut [u8], range: Range<usize>, bit: u8) {
     }
 }
 
-/// The per-byte styles as runs, leaving out plain text.
-fn runs(bits: &[u8]) -> Vec<Run> {
+/// The per-byte styles and tokens as runs, leaving out plain text. `tokens` is empty when no
+/// code was highlighted.
+fn runs(bits: &[u8], tokens: &[Option<Token>]) -> Vec<Run> {
+    let token = |i: usize| tokens.get(i).copied().flatten();
     let mut runs = Vec::new();
     let mut start = 0;
     while start < bits.len() {
-        let value = bits[start];
-        let end = start + bits[start..].iter().take_while(|b| **b == value).count();
-        if value != 0 {
+        let value = (bits[start], token(start));
+        let end = start + (start..bits.len()).take_while(|&i| (bits[i], token(i)) == value).count();
+        if value != (0, None) {
             runs.push(Run {
                 range: start..end,
-                style: Style::from_bits(value),
+                style: Style::from_bits(value.0, value.1),
             });
         }
         start = end;
@@ -802,6 +908,31 @@ mod tests {
                 .map(String::as_str),
             Some("```rust")
         );
+    }
+
+    #[test]
+    fn fences_record_their_language_and_code() {
+        let text = "```Rust ignore\nfn x() {}\n```\n\n```mermaid\nflowchart LR\n```\n\n- ```sh\n  ls\n  pwd\n  ```\n\n    indented\n";
+        let h = Highlight::new(text);
+        let fences: Vec<(&str, &str, &str)> = h
+            .fences
+            .iter()
+            .map(|f| (f.language.as_str(), &text[f.code.clone()], &text[f.range.clone()]))
+            .collect();
+        assert_eq!(
+            fences,
+            [
+                ("rust", "fn x() {}\n", "```Rust ignore\nfn x() {}\n```"),
+                ("mermaid", "flowchart LR\n", "```mermaid\nflowchart LR\n```"),
+            ],
+            "a fence in a list item interleaves with its indentation, and indented code has no fence"
+        );
+        let tokens = h.runs.iter().filter(|r| r.style.token.is_some()).count();
+        assert_eq!(tokens > 0, cfg!(feature = "syntax"), "{:?}", h.runs);
+        if cfg!(feature = "syntax") {
+            let keyword = h.runs.iter().find(|r| r.style.token == Some(Token::Keyword));
+            assert_eq!(keyword.map(|r| &text[r.range.clone()]), Some("fn"));
+        }
     }
 
     #[test]
