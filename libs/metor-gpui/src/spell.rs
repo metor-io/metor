@@ -81,20 +81,19 @@ pub struct Spelling {
 impl Global for Spelling {}
 
 impl Spelling {
-    /// Turns spell checking on, accepting `words` besides the dictionary's, or off. The
-    /// dictionary is read the first time it is turned on.
+    /// Turns spell checking on, accepting exactly `words` besides the dictionary's, or off.
+    /// The dictionary is read the first time it is turned on.
     pub fn set<'a>(cx: &mut App, enabled: bool, words: impl IntoIterator<Item = &'a str>) {
         if !enabled && !cx.has_global::<Self>() {
             return;
         }
         let spelling = cx.default_global::<Self>();
-        let mut changed = spelling.enabled != enabled;
-        spelling.enabled = enabled;
+        let words: HashSet<String> = words.into_iter().map(str::to_owned).collect();
         let mut speller = spelling.speller.borrow_mut();
-        for word in words {
-            changed |= speller.add(word);
-        }
+        let changed = spelling.enabled != enabled || speller.added != words;
+        speller.added = words;
         drop(speller);
+        spelling.enabled = enabled;
         if changed {
             spelling.generation += 1;
         }
