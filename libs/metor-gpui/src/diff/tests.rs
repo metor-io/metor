@@ -94,7 +94,7 @@ fn split_pairs_removed_lines_with_added_ones() {
 #[test]
 fn a_removal_after_additions_starts_a_new_pairing() {
     use LineKind::*;
-    let rows = vec![
+    let rows = [
         line(Added, 1, "a"),
         line(Removed, 1, "b"),
         line(Added, 2, "c"),
@@ -181,6 +181,7 @@ fn the_header_of_the_file_at_the_top_sticks() {
 }
 
 #[test]
+#[allow(clippy::single_range_in_vec_init)]
 fn runs_layer_tokens_words_and_finds() {
     // "let x = 1;": a keyword, a changed word over part of it and the space, and a find.
     let tokens = [(0..3, Token::Keyword), (8..9, Token::Number)];

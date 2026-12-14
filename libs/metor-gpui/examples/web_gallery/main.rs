@@ -10,6 +10,7 @@
 
 mod board;
 mod plan;
+mod review;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Focusable, SharedString, Window, WindowBounds,
@@ -37,6 +38,7 @@ enum Page {
     Timeline,
     Planning,
     Pickers,
+    Review,
 }
 
 const JOBS: [(&str, StateTone, &str); 6] = [
@@ -286,6 +288,7 @@ struct Gallery {
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
     plan: Entity<plan::PlanPage>,
+    review: Entity<review::ReviewPage>,
     labels: Entity<Inspector>,
     due: Entity<DatePicker>,
     palette: Option<Entity<Inspector>>,
@@ -309,6 +312,7 @@ impl Gallery {
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
             plan: cx.new(plan::PlanPage::new),
+            review: cx.new(review::ReviewPage::new),
             labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
             due: cx.new(|cx| DatePicker::new(None, cx)),
             palette: None,
@@ -398,6 +402,7 @@ impl Render for Gallery {
             Page::Timeline => self.gantt.clone().into_any_element(),
             Page::Planning => self.plan.clone().into_any_element(),
             Page::Pickers => self.pickers(cx),
+            Page::Review => self.review.clone().into_any_element(),
         };
         let sidebar = side_tabs(cx)
             .w(px(200.0))
@@ -411,6 +416,7 @@ impl Render for Gallery {
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
             .child(self.tab(Page::Planning, "Planning", Icon::Gantt, cx))
             .child(self.tab(Page::Pickers, "Pickers", Icon::Search, cx))
+            .child(self.tab(Page::Review, "Review", Icon::PullRequest, cx))
             .child(
                 side_tab("Palette", "Command palette…")
                     .icon(Icon::Search)

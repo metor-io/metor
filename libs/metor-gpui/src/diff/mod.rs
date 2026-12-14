@@ -516,12 +516,17 @@ impl<D: DiffDelegate> DiffView<D> {
         let Some(slot) = self.layout.slot_of.get(row).map(|s| *s as usize) else {
             return;
         };
-        let header = !matches!(self.delegate.row(row), DiffRow::File(_))
+        let under_header = !matches!(self.delegate.row(row), DiffRow::File(_))
             && self.layout.file_of(slot).is_some();
         self.list.scroll_to(ListOffset {
             item_ix: slot,
-            offset_in_item: if header { px(-HEADER_HEIGHT) } else { px(0.0) },
+            offset_in_item: px(0.0),
         });
+        // A negative offset into the slot would leave the list blank above it; scrolling back
+        // walks into the rows before.
+        if under_header {
+            self.list.scroll_by(px(-HEADER_HEIGHT));
+        }
         cx.notify();
     }
 
