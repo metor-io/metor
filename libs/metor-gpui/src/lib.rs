@@ -17,6 +17,7 @@ pub mod chord;
 mod clamped_text;
 mod date_picker;
 pub mod drag;
+pub mod diff;
 pub mod editor;
 mod fonts;
 pub mod fuzzy;

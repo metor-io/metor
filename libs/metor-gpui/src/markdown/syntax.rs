@@ -18,6 +18,60 @@ impl Token {
     pub fn spans(language: &str, code: &str) -> Spans {
         imp::spans(language, code)
     }
+
+    /// The tokens of each line of `text` in `language`, relative to the line's start, for a
+    /// view that draws lines apart, such as a diff.
+    ///
+    /// The text is highlighted whole, so a line inside a block comment or a multi-line string
+    /// is colored as the file has it, and a span across a line break is split at it. Lines end
+    /// at `\n`; a `\r` before it belongs to the line. Every line gets an entry, so the result
+    /// has one more than `text` has line breaks.
+    pub fn lines(language: &str, text: &str) -> Vec<Spans> {
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        let end_of = |line: usize| starts.get(line + 1).map_or(text.len(), |next| next - 1);
+        let mut lines: Vec<Vec<(Range<usize>, Token)>> = vec![Vec::new(); starts.len()];
+        for (range, token) in Self::spans(language, text).iter() {
+            let mut line = starts.partition_point(|&s| s <= range.start).saturating_sub(1);
+            while line < starts.len() && starts[line] < range.end {
+                let (start, end) = (starts[line], end_of(line));
+                let (s, e) = (range.start.max(start), range.end.min(end));
+                if s < e {
+                    lines[line].push((s - start..e - start, *token));
+                }
+                line += 1;
+            }
+        }
+        lines.into_iter().map(Rc::from).collect()
+    }
+
+    /// The fence name of the grammar for a file at `path`, from its extension or name, such
+    /// as `rust` for `src/lib.rs`. `None` for a file no bundled grammar reads, which draws
+    /// plain.
+    pub fn language_for_path(path: &str) -> Option<&'static str> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let ext = match name.rsplit_once('.') {
+            Some((_, ext)) => ext.to_ascii_lowercase(),
+            None => String::new(),
+        };
+        Some(match (name, ext.as_str()) {
+            (_, "rs") => "rust",
+            ("Cargo.lock" | "flake.lock", _) => return None,
+            (_, "toml") => "toml",
+            (_, "json" | "jsonc") => "json",
+            (_, "yaml" | "yml") => "yaml",
+            (_, "sh" | "bash" | "zsh") => "bash",
+            (_, "py" | "pyi") => "python",
+            (_, "ts" | "tsx" | "mts" | "cts") => "typescript",
+            (_, "js" | "jsx" | "mjs" | "cjs") => "javascript",
+            (_, "c" | "h") => "c",
+            (_, "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => "cpp",
+            (_, "nix") => "nix",
+            (_, "diff" | "patch") => "diff",
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(feature = "syntax")]
@@ -133,5 +187,39 @@ mod tests {
         // Aliases resolve, and the cache answers the second time.
         assert!(!Token::spans("rs", code).is_empty());
         assert!(Rc::ptr_eq(&Token::spans("rust", code), &spans));
+    }
+}
+
+#[cfg(all(test, feature = "syntax"))]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn a_block_comment_is_split_across_its_lines() {
+        let code = "let a = 1;\n/* one\ntwo */\nlet b = 2;";
+        let lines = Token::lines("rust", code);
+        assert_eq!(lines.len(), 4);
+        let text: Vec<&str> = code.split('\n').collect();
+        for (line, spans) in text.iter().zip(&lines) {
+            assert!(spans.iter().all(|(r, _)| r.end <= line.len()), "{line}: {spans:?}");
+        }
+        assert!(lines[1].iter().any(|(r, t)| *t == Token::Comment && &text[1][r.clone()] == "/* one"));
+        assert!(lines[2].iter().any(|(r, t)| *t == Token::Comment && &text[2][r.clone()] == "two */"));
+        assert!(lines[3].iter().any(|(_, t)| *t == Token::Keyword));
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use crate::Token;
+
+    #[test]
+    fn languages_come_from_extensions() {
+        assert_eq!(Token::language_for_path("crates/ui/src/lib.rs"), Some("rust"));
+        assert_eq!(Token::language_for_path("web/app.TSX"), Some("typescript"));
+        assert_eq!(Token::language_for_path("Cargo.toml"), Some("toml"));
+        assert_eq!(Token::language_for_path("Cargo.lock"), None);
+        assert_eq!(Token::language_for_path("README"), None);
+        assert_eq!(Token::language_for_path("docs/notes.md"), None);
     }
 }
