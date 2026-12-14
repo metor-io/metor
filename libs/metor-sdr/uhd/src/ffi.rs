@@ -149,8 +149,12 @@ impl Api {
         let error = |error: libloading::Error| UhdError::Load(error.to_string());
         // SAFETY: UHD may be loaded into any process.
         let library = unsafe { Library::new(path) }.map_err(error)?;
-        // SAFETY: the library is leaked, as UHD keeps threads running in it.
-        unsafe { Self::from(Box::leak(Box::new(library))) }.map_err(error)
+        // SAFETY: `library` is forgotten below if loading succeeds, so its
+        // symbols remain valid for the life of the process (UHD keeps threads
+        // running in it). On error, `library` drops cleanly without leaking.
+        let api = unsafe { Self::from(&library) }.map_err(error)?;
+        std::mem::forget(library);
+        Ok(api)
     }
 
     fn check(&self, call: &'static str, code: Code) -> Result<(), UhdError> {
@@ -268,9 +272,19 @@ impl Usrp {
             api: self.api.clone(),
             handle: null_mut(),
             event: null_mut(),
+            middle: null_mut(),
+            end: null_mut(),
         };
         call!(self.api, tx_streamer_make(&mut streamer.handle))?;
         call!(self.api, async_metadata_make(&mut streamer.event))?;
+        call!(
+            self.api,
+            tx_metadata_make(&mut streamer.middle, false, 0, 0.0, false, false)
+        )?;
+        call!(
+            self.api,
+            tx_metadata_make(&mut streamer.end, false, 0, 0.0, false, true)
+        )?;
         let mut channel = FIRST;
         let mut args = stream_args(&mut channel);
         call!(
@@ -396,6 +410,10 @@ pub(crate) struct Streamer {
     api: std::sync::Arc<Api>,
     handle: Handle,
     event: Handle,
+    /// Reusable metadata handles for middle and end-of-burst packets, avoiding
+    /// per-block allocations inside UHD.
+    middle: Handle,
+    end: Handle,
 }
 
 // SAFETY: UHD lets a streamer move between threads.
@@ -404,7 +422,11 @@ unsafe impl Send for Streamer {}
 impl Streamer {
     /// Queues samples, and returns how many were taken before `timeout` (s).
     pub fn send(&mut self, iq: &[Iq16], part: Part, timeout: f64) -> Result<usize, UhdError> {
-        let mut about = self.describe(part)?;
+        let (mut about, owned) = match part {
+            Part::First(time) => (self.describe_first(time)?, true),
+            Part::Middle => (self.middle, false),
+            Part::End => (self.end, false),
+        };
         let mut samples: *const c_void = if iq.is_empty() {
             null()
         } else {
@@ -422,7 +444,9 @@ impl Streamer {
                 &mut sent
             )
         );
-        let _ = call!(self.api, tx_metadata_free(&mut about));
+        if owned {
+            let _ = call!(self.api, tx_metadata_free(&mut about));
+        }
         result.map(|()| sent)
     }
 
@@ -441,20 +465,11 @@ impl Streamer {
         Ok(Some(EventCode(code)))
     }
 
-    fn describe(&self, part: Part) -> Result<Handle, UhdError> {
-        let (at, first, end) = match part {
-            Part::First(time) => (Some(time), true, false),
-            Part::Middle => (None, false, false),
-            Part::End => (None, false, true),
-        };
-        let Time { seconds, fraction } = at.unwrap_or(Time {
-            seconds: 0,
-            fraction: 0.0,
-        });
+    fn describe_first(&self, time: Time) -> Result<Handle, UhdError> {
         let mut about = null_mut();
         call!(
             self.api,
-            tx_metadata_make(&mut about, at.is_some(), seconds, fraction, first, end)
+            tx_metadata_make(&mut about, true, time.seconds, time.fraction, true, false)
         )?;
         Ok(about)
     }
@@ -462,6 +477,12 @@ impl Streamer {
 
 impl Drop for Streamer {
     fn drop(&mut self) {
+        if !self.end.is_null() {
+            let _ = call!(self.api, tx_metadata_free(&mut self.end));
+        }
+        if !self.middle.is_null() {
+            let _ = call!(self.api, tx_metadata_free(&mut self.middle));
+        }
         if !self.event.is_null() {
             let _ = call!(self.api, async_metadata_free(&mut self.event));
         }

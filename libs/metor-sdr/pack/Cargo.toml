@@ -25,7 +25,7 @@ metor-sdr-contracts = { path = "../contracts" }
 metor-sdr-uhd = { path = "../uhd" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-zerocopy = { version = "0.8", features = ["derive"] }
+zerocopy = "0.8"
 
 [dev-dependencies]
 metor-fsw-3 = { path = "../../metor-fsw-3" }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::Iq16;
+use crate::{BLOCK_SAMPLES, Iq16};
 use crate::ahead::Mark;
 use crate::power::PowerPlan;
 use crate::radio::{Monitor, RadioError, Transmitter};
@@ -73,6 +73,7 @@ type Slot = Arc<Mutex<Option<Report>>>;
 pub struct RfThread {
     inputs: SyncSender<Input>,
     blocks: SyncSender<Queued>,
+    free: Receiver<Vec<Iq16>>,
     report: Slot,
     /// None once its end has been reported.
     worker: Option<Worker<Result<(), String>>>,
@@ -91,6 +92,10 @@ impl RfThread {
     {
         let (inputs, heard) = sync_channel(INPUTS);
         let (blocks, queued) = sync_channel(BLOCKS);
+        let (recycle, free) = sync_channel(BLOCKS);
+        for _ in 0..BLOCKS {
+            let _ = recycle.try_send(vec![Iq16::default(); BLOCK_SAMPLES]);
+        }
         let report = Slot::default();
         let to_self = inputs.clone();
         let reports = report.clone();
@@ -99,15 +104,27 @@ impl RfThread {
             let sender = Sender::new(radio, &plan).map_err(|error| error.to_string())?;
             let _watch = Worker::spawn("rf-watch", move |stop| watch(monitor, &to_self, stop))
                 .map_err(|error| error.to_string())?;
-            transmit(sender, &heard, &queued, &reports, stop);
+            transmit(sender, &heard, &queued, &recycle, &reports, stop);
             Ok(())
         })?;
         Ok(Self {
             inputs,
             blocks,
+            free,
             report,
             worker: Some(worker),
         })
+    }
+
+    /// Returns a recycled sample buffer of length `BLOCK_SAMPLES` if available,
+    /// avoiding steady-state heap allocations on the cyclic thread.
+    pub fn take_buffer(&self) -> Vec<Iq16> {
+        let mut buf = self
+            .free
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(BLOCK_SAMPLES));
+        buf.resize(BLOCK_SAMPLES, Iq16::default());
+        buf
     }
 
     /// Never waits. Returns false if the thread is too far behind to take it.
@@ -141,10 +158,11 @@ fn transmit<T: Transmitter>(
     mut sender: Sender<T>,
     inputs: &Receiver<Input>,
     blocks: &Receiver<Queued>,
+    recycle: &SyncSender<Vec<Iq16>>,
     report: &Slot,
     stop: &AtomicBool,
 ) {
-    let mut queue = Queue::default();
+    let mut queue = Queue::with_recycle(recycle.clone());
     while !stop.load(Ordering::Relaxed) {
         inputs.try_iter().take(INPUTS).for_each(|i| sender.apply(i));
         queue.extend(blocks.try_iter().take(BLOCKS));
@@ -166,6 +184,9 @@ fn transmit<T: Transmitter>(
             continue;
         }
         sender.send(now, block.as_ref().map(Queued::block));
+        if let Some(block) = block {
+            let _ = recycle.try_send(block.samples);
+        }
     }
 }
 
@@ -179,16 +200,34 @@ fn mark(next: Next) -> Option<Mark> {
 
 /// Blocks in the order they came.
 #[derive(Default)]
-struct Queue(VecDeque<Queued>);
+struct Queue {
+    blocks: VecDeque<Queued>,
+    recycle: Option<SyncSender<Vec<Iq16>>>,
+}
 
 impl Queue {
+    fn with_recycle(recycle: SyncSender<Vec<Iq16>>) -> Self {
+        Self {
+            blocks: VecDeque::new(),
+            recycle: Some(recycle),
+        }
+    }
+
+    fn release(&self, block: Queued) {
+        if let Some(recycle) = &self.recycle {
+            let _ = recycle.try_send(block.samples);
+        }
+    }
+
     /// Adds blocks, dropping the oldest if there are too many.
     fn extend(&mut self, blocks: impl Iterator<Item = Queued>) {
         for block in blocks {
-            if self.0.len() == QUEUED {
-                self.0.pop_front();
+            if self.blocks.len() == QUEUED
+                && let Some(old) = self.blocks.pop_front()
+            {
+                self.release(old);
             }
-            self.0.push_back(block);
+            self.blocks.push_back(block);
         }
     }
 
@@ -196,11 +235,13 @@ impl Queue {
     /// are dropped.
     fn take(&mut self, next: &Next) -> Option<Queued> {
         let stale = |block: &Queued| block.run != next.run || block.first < next.first;
-        while self.0.front().is_some_and(stale) {
-            self.0.pop_front();
+        while self.blocks.front().is_some_and(stale) {
+            if let Some(old) = self.blocks.pop_front() {
+                self.release(old);
+            }
         }
-        let due = self.0.front()?.first == next.first;
-        due.then(|| self.0.pop_front()).flatten()
+        let due = self.blocks.front()?.first == next.first;
+        due.then(|| self.blocks.pop_front()).flatten()
     }
 }
 

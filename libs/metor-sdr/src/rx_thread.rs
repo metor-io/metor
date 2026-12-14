@@ -51,6 +51,7 @@ impl Counts {
 /// hearing, and waits for the thread.
 pub struct RxThread {
     blocks: Channel<HeardBlock>,
+    recycle: SyncSender<Vec<Iq16>>,
     counts: Arc<Counts>,
     /// None once its end has been reported.
     worker: Option<Worker<Result<(), String>>>,
@@ -59,11 +60,15 @@ pub struct RxThread {
 impl RxThread {
     pub fn spawn<R: Receiver + 'static>(radio: R) -> io::Result<Self> {
         let (heard, blocks) = sync_channel(BLOCKS);
+        let (recycle, free) = sync_channel(BLOCKS);
         let counts = Arc::new(Counts::default());
         let counted = counts.clone();
-        let worker = Worker::spawn("rx", move |stop| hear(radio, &heard, &counted, stop))?;
+        let worker = Worker::spawn("rx", move |stop| {
+            hear(radio, &heard, &free, &counted, stop)
+        })?;
         Ok(Self {
             blocks,
+            recycle,
             counts,
             worker: Some(worker),
         })
@@ -72,6 +77,12 @@ impl RxThread {
     /// The blocks heard since the last call, in order. Never waits.
     pub fn take(&self) -> impl Iterator<Item = HeardBlock> + '_ {
         self.blocks.try_iter()
+    }
+
+    /// Returns a consumed block's buffer to the RX thread for reuse.
+    pub fn recycle(&self, mut samples: Vec<Iq16>) {
+        samples.clear();
+        let _ = self.recycle.try_send(samples);
     }
 
     pub fn counts(&self) -> RxCounts {
@@ -98,13 +109,14 @@ impl RxThread {
 fn hear<R: Receiver>(
     mut radio: R,
     out: &SyncSender<HeardBlock>,
+    free: &Channel<Vec<Iq16>>,
     counts: &Counts,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     radio.start().map_err(|error| error.to_string())?;
     let mut read = vec![Iq16::default(); BLOCK_SAMPLES];
     let mut blocks = Blocks::default();
-    let mut pass_on = |block| {
+    let mut pass_on = |block: HeardBlock| {
         Counts::add(&counts.heard);
         if out.try_send(block).is_err() {
             Counts::add(&counts.dropped);
@@ -114,7 +126,15 @@ fn hear<R: Receiver>(
         match radio.read(&mut read).map_err(|error| error.to_string())? {
             Heard::Samples { count, at } => {
                 let samples = read.get(..count).unwrap_or(&read);
-                blocks.add(at, samples, &mut pass_on);
+                blocks.add_with(
+                    at,
+                    samples,
+                    || {
+                        free.try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(BLOCK_SAMPLES))
+                    },
+                    &mut pass_on,
+                );
             }
             Heard::Lost => Counts::add(&counts.lost),
             Heard::Nothing => {}
@@ -136,7 +156,23 @@ struct Blocks {
 impl Blocks {
     /// Adds samples, the first heard at `at`, and passes on each block they
     /// fill. A block left part filled by a gap is dropped.
-    fn add(&mut self, at: RadioTime, samples: &[Iq16], mut full: impl FnMut(HeardBlock)) {
+    #[cfg(test)]
+    fn add(&mut self, at: RadioTime, samples: &[Iq16], full: impl FnMut(HeardBlock)) {
+        self.add_with(
+            at,
+            samples,
+            || Vec::with_capacity(BLOCK_SAMPLES),
+            full,
+        );
+    }
+
+    fn add_with(
+        &mut self,
+        at: RadioTime,
+        samples: &[Iq16],
+        mut alloc: impl FnMut() -> Vec<Iq16>,
+        mut full: impl FnMut(HeardBlock),
+    ) {
         let zero = *self.zero.get_or_insert(at);
         let since = (at.0 - zero.0).max(0);
         let mut first = ((since + SAMPLE_NANOS / 2) / SAMPLE_NANOS) as u64;
@@ -146,9 +182,13 @@ impl Blocks {
         self.next = first + samples.len() as u64;
         let mut rest = samples;
         while !rest.is_empty() {
-            let block = self.filling.get_or_insert_with(|| HeardBlock {
-                first,
-                samples: Vec::with_capacity(BLOCK_SAMPLES),
+            let block = self.filling.get_or_insert_with(|| {
+                let mut buf = alloc();
+                buf.clear();
+                HeardBlock {
+                    first,
+                    samples: buf,
+                }
             });
             let room = BLOCK_SAMPLES - block.samples.len();
             let (now, later) = rest.split_at(room.min(rest.len()));
