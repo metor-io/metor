@@ -69,7 +69,7 @@ The pack `prop_pack` and its systems (`UbloxDriver`, `DaqDriver`, `Nav`,
 ...) are hypothetical. The sketches use `@composite`, `Scope`, and
 `Composite` from [composites](composites.md).
 
-## Leaves
+## L
 
 A leaf separates where a device is from what the software needs of it. The
 hardware config holds the path; the flight code holds the baud.
