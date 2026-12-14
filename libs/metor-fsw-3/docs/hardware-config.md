@@ -1,4 +1,4 @@
-# Hardware config: one target, many setups
+# Hardware Config: one target, many setups
 
 A target runs on several hardware setups: an in-process sim, VMs, the
 vehicle's computers with their ground equipment, and HITL rigs. Everything
