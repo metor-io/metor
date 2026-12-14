@@ -30,6 +30,14 @@ pub struct LookAngles {
 }
 
 impl Geodetic {
+    pub fn from_degrees(latitude_deg: f64, longitude_deg: f64, altitude: f64) -> Self {
+        Self {
+            latitude: latitude_deg.to_radians(),
+            longitude: longitude_deg.to_radians(),
+            altitude,
+        }
+    }
+
     /// The elevation (rad) of the Earth's edge, which is below the horizontal.
     pub fn earths_edge(&self) -> f64 {
         let altitude = self.altitude.max(0.0);

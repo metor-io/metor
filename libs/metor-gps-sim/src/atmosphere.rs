@@ -38,7 +38,10 @@ pub fn troposphere(receiver: &Geodetic, look: &LookAngles) -> f64 {
 /// The dry air's delay straight up (m).
 fn dry_zenith(receiver: &Geodetic) -> f64 {
     let altitude = receiver.altitude.max(0.0);
-    let thinning = (1.0 - 2.2557e-5 * altitude).max(0.0);
+    let thinning = 1.0 - 2.2557e-5 * altitude;
+    if thinning <= 0.0 {
+        return 0.0;
+    }
     let pressure = 1013.25 * thinning.powf(5.2568);
     let gravity = 1.0 - 0.00266 * (2.0 * receiver.latitude).cos() - 0.00028 * altitude / 1e3;
     0.0022768 * pressure / gravity
@@ -183,6 +186,26 @@ mod tests {
     fn test_troposphere_at_sea_level() {
         assert!((2.3..2.6).contains(&zenith(0.0)), "{}", zenith(0.0));
         assert_eq!(zenith(-50.0), zenith(0.0));
+    }
+
+    /// Standard Saastamoinen values (RTKLIB `tropmodel` at 45° latitude,
+    /// sea level, 15 °C, 70% RH, 1013.25 hPa: dry 2.3070 m + wet 0.1205 m).
+    #[test]
+    fn test_troposphere_matches_saastamoinen() {
+        let mid_lat = std::f64::consts::FRAC_PI_4;
+        assert_abs_diff_eq!(dry_zenith(&at(mid_lat, 0.0)), 2.3070, epsilon = 1e-3);
+        assert_abs_diff_eq!(wet_zenith(&at(mid_lat, 0.0)), 0.1205, epsilon = 1e-3);
+        assert_abs_diff_eq!(
+            troposphere(&at(mid_lat, 0.0), &UP) * SPEED_OF_LIGHT,
+            2.4275,
+            epsilon = 1e-3
+        );
+        assert_abs_diff_eq!(dry_zenith(&at(mid_lat, 1_000.0)), 2.0468, epsilon = 1e-3);
+        // At ~3,571 km altitude the Saastamoinen gravity denominator crosses
+        // zero; dry zenith must stay 0 rather than 0/0 = NaN.
+        for altitude in [50e3, 3_571_428.571_428_571, 20_200e3] {
+            assert_eq!(zenith(altitude), 0.0);
+        }
     }
 
     #[test]

@@ -27,8 +27,9 @@ impl Motion {
     pub fn is_finite(&self) -> bool {
         let vectors = [self.state.pos_ecef, self.vel_ecef, self.rate_body];
         let parts = self.state.body_to_ecef.0.into_buf();
+        let quat_norm_sq: f64 = parts.iter().map(|c| c * c).sum();
         let mut values = vectors.into_iter().flat_map(V3::into_buf).chain(parts);
-        values.all(f64::is_finite)
+        values.all(f64::is_finite) && quat_norm_sq.is_normal()
     }
 
     /// The vehicle at `time`, if its velocity and rate hold.
@@ -144,5 +145,12 @@ mod tests {
         let (ahead, exact) = (aircraft.at(after(0.03)), exact(0.03));
         assert_close(ahead.pos_ecef, exact.pos_ecef, 3e-3);
         assert_close(ahead.body_to_ecef * x(), exact.body_to_ecef * x(), 1e-9);
+    }
+
+    #[test]
+    fn test_zero_quaternion_is_not_valid_motion() {
+        let mut bad = motion(V3::zeros(), V3::zeros());
+        bad.state.body_to_ecef = Quat::new(0.0, 0.0, 0.0, 0.0);
+        assert!(!bad.is_finite());
     }
 }

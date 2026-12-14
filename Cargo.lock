@@ -9066,7 +9066,6 @@ dependencies = [
  "rand 0.9.5",
  "rand_distr 0.5.1",
  "thiserror 2.0.20",
- "zerocopy",
 ]
 
 [[package]]
