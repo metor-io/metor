@@ -1171,6 +1171,7 @@ impl TextField {
         let align = self.align;
         let blink = self.blink.clone();
         let painted = self.painted.clone();
+        let caret_seen = self.caret_px.clone();
         let snapshot = (self.text.len(), cursor, mark);
 
         canvas(
@@ -1293,6 +1294,12 @@ impl TextField {
                         );
                         window.paint_quad(fill(underline, cursor_color));
                     }
+
+                    // Where the caret is, blinking or not, for menus that open under it.
+                    let caret_x = bounds.origin.x + align_offset + cursor_x - scroll_offset;
+                    let packed = ((f32::from(caret_x).to_bits() as u64) << 32)
+                        | f32::from(base_y + line_height).to_bits() as u64;
+                    caret_seen.store(packed, Ordering::Relaxed);
 
                     if show_caret {
                         let cursor_screen_x = bounds.origin.x + align_offset + cursor_x
