@@ -418,6 +418,9 @@ impl<D: DiffDelegate> DiffView<D> {
         let layout = Self::lay_out(&self.delegate, self.mode);
         let (old, count) = Layout::changed(&self.layout, &layout, rows.clone(), added);
         self.list.splice(old, count);
+        // New rows have no height until drawn, so scrolling to a row past them would land at
+        // the first; a line's height stands in, as it does after a reset.
+        let _ = self.list.clone().with_uniform_item_height(px(LINE_HEIGHT));
         self.layout = layout;
         let shift = |row: usize| match row {
             r if r < rows.start => Some(r),
@@ -559,6 +562,15 @@ impl<D: DiffDelegate> DiffView<D> {
     /// The header row of the file at the top of the view.
     pub fn top_file(&self) -> Option<usize> {
         self.top_file
+    }
+
+    /// The row at the top of the view: the first of its slot's, which a split pair may
+    /// hold two of. For a host that checks where a jump landed.
+    pub fn top_row(&self) -> Option<usize> {
+        match *self.layout.slots.get(self.list.logical_scroll_top().item_ix)? {
+            Slot::Row(row) => Some(row),
+            Slot::Pair { left, right } => left.or(right),
+        }
     }
 
     /// The text of the selected lines, one per line, without numbers or signs.
