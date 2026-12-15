@@ -18,6 +18,19 @@ pub fn raise(priority: i32) -> io::Result<()> {
     }
 }
 
+/// As [`raise`], but threads and processes it starts run at normal priority.
+pub fn raise_alone(priority: i32) -> io::Result<()> {
+    let param = libc::sched_param {
+        sched_priority: priority,
+    };
+    let policy = libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK;
+    // SAFETY: `param` outlives the call, and 0 is the calling thread.
+    if unsafe { libc::sched_setscheduler(0, policy, &param) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Locks the process's memory, and all it maps from now on, so that none of
 /// it is paged out. Returns false, having done nothing, unless the process may
 /// lock memory without limit: under a limit, mapping past it would fail.
@@ -54,6 +67,12 @@ mod tests {
     #[test]
     fn test_an_impossible_priority_is_an_error() {
         let error = raise(1_000).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn test_an_impossible_priority_alone_is_an_error() {
+        let error = raise_alone(1_000).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     }
 
