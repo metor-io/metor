@@ -17,6 +17,8 @@ use metor_sdr_contracts::{IqBlock, RadioState};
 use zerocopy::IntoBytes;
 
 const MS: i64 = 1_000;
+/// How far ahead (ms) `gps_sim` keeps.
+const LEAD: u64 = 80;
 /// When the test begins (µs).
 const EPOCH: i64 = 1_800_000_000_000_000;
 const BLOCK: u64 = BLOCK_SAMPLES as u64;
@@ -275,16 +277,17 @@ fn test_it_stays_ahead_through_a_late_cycle_and_a_new_run() {
     for late in [0, 20, 0] {
         rig.step(10 + late);
         let ahead = rig.ahead();
-        assert!((39.0..40.0).contains(&ahead), "{ahead}");
+        assert!((LEAD as f64 - 1.0..LEAD as f64).contains(&ahead), "{ahead}");
     }
     let next = rig.t + 100 * MS;
     rig.script.run.set((2, next));
     rig.run(200);
-    assert!((39.0..40.0).contains(&rig.ahead()));
+    assert!((LEAD as f64 - 1.0..LEAD as f64).contains(&rig.ahead()));
     rig.assert_in_step();
     let blocks = rig.script.blocks.borrow();
-    assert_eq!(blocks.iter().filter(|b| b.run == 1).count(), 200);
-    assert_eq!(blocks.iter().filter(|b| b.run == 2).count(), 140);
+    let count = |run| blocks.iter().filter(|b| b.run == run).count() as u64;
+    assert_eq!(count(1), 160 + LEAD);
+    assert_eq!(count(2), 100 + LEAD);
 }
 
 #[test]

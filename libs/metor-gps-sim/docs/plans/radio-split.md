@@ -34,7 +34,7 @@ These are this plan's, and open to change:
 | Frames, not messages | Samples have a fixed size, and no encoding is needed |
 | Both systems are cyclic, and `radio` keeps its RF thread | See [the facts](#facts-the-plan-relies-on): an async system moves data no faster, and may not have alarms |
 | The radio alone decides whether the RF is on | What protects the receiver sits next to the hardware, and holds for any signal |
-| The engine is 40 ms ahead | Enough to miss two cycles |
+| The engine is 80 ms ahead | The B200 queues 64 ms, and a cycle may be 60 ms late. It was 40 ms, until a stall of the RF thread longer than the 16 ms then queued underran the B200 |
 | The radio code becomes `libs/metor-sdr` | Nothing in it is about GPS |
 | GNSS-SDR is the software receiver | It is proven on our signal, and not ours, so it does not share our mistakes |
 | GNSS-SDR runs as a program of its own | Its GPL stays out of our packs, and a crash is not the target's |
@@ -59,7 +59,7 @@ Measured:
   10 ms cycle.
 - The bench's longest cycle was 1.75 ms, with the engine on its own thread.
 - The samples are 16 MB/s. The ADCS example's star images are 21 MB/s.
-- The B200 queues 8 to 16 ms.
+- The B200 queued 16 ms, and now 64 ms.
 
 Of GNSS-SDR 0.0.21, given 90 s of ten satellites through a FIFO. The signal
 had no noise:
@@ -105,7 +105,7 @@ A **run** is one unbroken stream from the radio. The radio begins one by
 choosing when its sample 0 leaves, 100 ms ahead. Each cycle it says which run
 it is on, and when some sample of it leaves, by the host's clock.
 
-Each cycle the engine makes blocks until the last leaves 40 ms or more from
+Each cycle the engine makes blocks until the last leaves 80 ms or more from
 now, and works out from the same word when each leaves. The word is a cycle
 old, which at 2.6 ppm is nothing.
 
@@ -115,8 +115,8 @@ block, as it does today.
 | From the vehicle's state to the air | Today | Split |
 |---|---|---|
 | Waiting for a cycle | 10 ms | 10 ms |
-| Queued | 16 ms | 40 ms |
-| Error at 10 m/s² of acceleration | 3 mm | 13 mm |
+| Queued | 16 ms | 80 ms |
+| Error at 10 m/s² of acceleration | 3 mm | 40 mm |
 
 ### Arming
 
@@ -136,8 +136,8 @@ Today's faults stay, and there are two more:
 | Starved | The next block is missing when it must be sent | The radio sends zeros, so the B200 does not underrun |
 | Loud | A block's power is over what the config says | The power cap assumes the signal's level, and any system may now send one |
 
-Muting is as quick as today: the gain goes to zero, and at most 16 ms that is
-already queued goes out.
+Muting is as quick as today: the gain goes to zero, and at most 64 ms that is
+already queued goes out, with no gain.
 
 ### The receiver
 
@@ -402,7 +402,7 @@ on, muted until armed again.
 
 `sim_radio`, and a third way to run `bench.py`. `just gps-software` runs it.
 
-- `gps_sim` stays 40 ms ahead of `sim_radio`, as it does of `radio`.
+- `gps_sim` stays 80 ms ahead of `sim_radio`, as it does of `radio`.
 - Step 8's checks of fixes and C/N0 pass.
 - A fault sent to the engine, such as a lost satellite, shows in `gnss_sky`.
 

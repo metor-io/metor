@@ -52,7 +52,7 @@ impl Options {
 
     /// The radio to open, and how, as UHD writes it.
     fn args(&self) -> String {
-        let args = "type=b200,master_clock_rate=32e6,num_send_frames=32";
+        let args = "type=b200,master_clock_rate=32e6,num_send_frames=128";
         match &self.serial {
             Some(serial) => format!("{args},serial={serial}"),
             None => args.into(),

@@ -14,7 +14,7 @@ const PLAN: PowerPlan = PowerPlan {
 };
 /// About the plan's signal.
 const SAMPLE: Iq16 = Iq16 { i: 2_000, q: 2_000 };
-const LEAD: i64 = 40_000_000;
+const LEAD: i64 = 80_000_000;
 
 fn queued(run: u64, block: u64) -> Queued {
     Queued {
