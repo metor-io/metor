@@ -56,4 +56,4 @@ gps-loopback-silent:
 gps-bench *ARGS:
   METOR_UHD_LIB="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#uhd^out')/lib/libuhd.so" \
     nix shell {{ gnss_sdr }} -c \
-    cargo run -p metor-fsw-3 --bin metor -- run examples/gps-bench/bench.py {{ARGS}}
+    cargo run --release -p metor-fsw-3 --bin metor -- run examples/gps-bench/bench.py {{ARGS}}
