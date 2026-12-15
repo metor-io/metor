@@ -7,6 +7,7 @@ pub mod fake;
 pub mod iq;
 pub mod power;
 pub mod radio;
+pub mod realtime;
 pub mod rf_thread;
 pub mod rx_thread;
 pub mod sender;

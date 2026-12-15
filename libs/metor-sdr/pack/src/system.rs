@@ -1,13 +1,14 @@
 //! The `radio` system.
 
 use std::io;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{self, SyncSender, sync_channel};
 
 use metor_fsw_3::{
     AlarmCell, AlarmSpec, Alarms, FrameBytes, Input, Log, MakeError, Output, ParamError, Timestamp,
     system,
 };
-use metor_sdr::radio::{Monitor, Receiver, Transmitter};
+use metor_sdr::radio::{Heard, Monitor, RadioError, Receiver, Transmitter};
+use metor_sdr::realtime;
 use metor_sdr::rf_thread::{Queued, Report, RfThread};
 use metor_sdr::rx_thread::{HeardBlock, RxCounts, RxThread};
 use metor_sdr::sender::{Input as RfInput, Muted, Session};
@@ -28,6 +29,12 @@ const RF_FAULT: AlarmSpec = AlarmSpec::critical("rf_fault");
 const NO_SIGNAL: AlarmSpec = AlarmSpec::warning("no_signal");
 /// The radio was asked to hear its `RX2` port, and stopped.
 const RECEIVE_LOST: AlarmSpec = AlarmSpec::warning("receive_lost");
+
+/// The RF thread's real-time priority, and the receiving thread's.
+const RF_PRIORITY: i32 = 60;
+const RX_PRIORITY: i32 = 50;
+/// Notes that may wait to be logged.
+const NOTES: usize = 8;
 
 /// A session that starts this soon (µs) after the target is refused, as it is
 /// a channel's that starts by itself.
@@ -66,7 +73,12 @@ pub struct Radio {
     rf_fault: AlarmCell,
     no_signal: AlarmCell,
     receive_lost: AlarmCell,
+    /// What the threads have to say, which is a warning if an error.
+    notes: mpsc::Receiver<Note>,
 }
+
+/// Something to log: a warning if an error.
+type Note = Result<String, String>;
 
 impl Radio {
     pub(crate) fn new<T, M, R>(
@@ -79,6 +91,8 @@ impl Radio {
         R: Receiver + 'static,
     {
         let plan = params.plan().map_err(ParamError::Decode)?;
+        let (note, notes) = sync_channel(NOTES);
+        let _ = note.try_send(locked(realtime::lock_memory()));
         let (hand, take) = sync_channel(1);
         let rx = if params.receive {
             Rx::Waiting(Box::new(move || take.try_recv().ok().map(RxThread::spawn)))
@@ -86,9 +100,10 @@ impl Radio {
             Rx::Off
         };
         let opened = move || {
+            let _ = note.try_send(raised("the RF thread", RF_PRIORITY));
             let (radio, monitor, receiver) = open(&params)?;
             if let Some(receiver) = receiver {
-                let _ = hand.send(receiver);
+                let _ = hand.send(Raised { receiver, note });
             }
             Ok::<_, String>((radio, monitor))
         };
@@ -103,7 +118,17 @@ impl Radio {
             rf_fault: AlarmCell::default(),
             no_signal: AlarmCell::default(),
             receive_lost: AlarmCell::default(),
+            notes,
         })
+    }
+
+    fn tell(&self, log: &mut Log) {
+        for note in self.notes.try_iter() {
+            match note {
+                Ok(note) => log.info(note),
+                Err(note) => log.warn(note),
+            }
+        }
     }
 
     /// Passes on what the radio heard, once it hears.
@@ -241,6 +266,7 @@ pub fn radio(
 ) {
     s.boot.get_or_insert(now);
     s.start(log);
+    s.tell(log);
     s.queue(blocks.drain().flatten(), log);
     // Only what is new counts: `latest` would give an old word forever.
     if let Some(enable) = rf_enable.drain().flatten().last() {
@@ -252,6 +278,49 @@ pub fn radio(
         let _ = state.write(&describe(report, s.rx_counts(), now));
     }
     s.check(alarms);
+}
+
+/// A receiver that raises its thread's priority as it starts.
+struct Raised<R> {
+    receiver: R,
+    note: SyncSender<Note>,
+}
+
+impl<R: Receiver> Receiver for Raised<R> {
+    fn start(&mut self) -> Result<(), RadioError> {
+        let _ = self
+            .note
+            .try_send(raised("the receiving thread", RX_PRIORITY));
+        self.receiver.start()
+    }
+
+    fn read(&mut self, iq: &mut [Iq16]) -> Result<Heard, RadioError> {
+        self.receiver.read(iq)
+    }
+}
+
+/// Raises the calling thread's priority, and says how that went.
+fn raised(thread: &str, priority: i32) -> Note {
+    match realtime::raise(priority) {
+        Ok(()) => Ok(format!("{thread} runs at real-time priority {priority}")),
+        Err(error) => Err(format!(
+            "{thread} runs at normal priority, so a busy computer may stall it: \
+             real-time priority {priority} needs root or an rtprio limit ({error})"
+        )),
+    }
+}
+
+/// Says how locking memory went.
+fn locked(result: io::Result<bool>) -> Note {
+    match result {
+        Ok(true) => Ok("the target's memory is locked in RAM".into()),
+        Ok(false) => Err(
+            "the target's memory may be paged out: locking it needs root or an unlimited \
+             memlock limit"
+                .into(),
+        ),
+        Err(error) => Err(format!("the target's memory could not be locked: {error}")),
+    }
 }
 
 fn queued(block: &IqBlock, mut samples: Vec<Iq16>) -> Queued {

@@ -345,7 +345,10 @@ fn test_state_tells_of_the_stream_and_the_rf() {
     let lead = LEAD as f64 * 1e-6;
     assert!((0.0..lead).contains(&state.waiting), "{}", state.waiting);
     let leaves = state.leaves.0 - state.timestamp.0;
-    assert!((-10_000..LEAD / 1_000 + 10_000).contains(&leaves), "{leaves}");
+    assert!(
+        (-10_000..LEAD / 1_000 + 10_000).contains(&leaves),
+        "{leaves}"
+    );
 }
 
 #[test]
