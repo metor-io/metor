@@ -30,9 +30,11 @@ const NO_SIGNAL: AlarmSpec = AlarmSpec::warning("no_signal");
 /// The radio was asked to hear its `RX2` port, and stopped.
 const RECEIVE_LOST: AlarmSpec = AlarmSpec::warning("receive_lost");
 
-/// The RF thread's real-time priority, and the receiving thread's.
+/// The RF thread's real-time priority, the receiving thread's, and the
+/// target's cycle thread's, which makes the blocks.
 const RF_PRIORITY: i32 = 60;
 const RX_PRIORITY: i32 = 50;
+const CYCLE_PRIORITY: i32 = 40;
 /// Notes that may wait to be logged.
 const NOTES: usize = 8;
 
@@ -124,10 +126,7 @@ impl Radio {
 
     fn tell(&self, log: &mut Log) {
         for note in self.notes.try_iter() {
-            match note {
-                Ok(note) => log.info(note),
-                Err(note) => log.warn(note),
-            }
+            log_note(note, log);
         }
     }
 
@@ -253,6 +252,10 @@ impl Radio {
 /// Sends the blocks it is given from a radio while `rf_arm` runs, and says
 /// which it wants next. Their maker reads `state` a cycle late. With
 /// `receive`, it passes on what the radio hears. It needs a wall clock.
+///
+/// Where it may, it runs its threads at real-time priority, and the target's
+/// cycle thread too, as the blocks are made there, and locks the target's
+/// memory.
 #[allow(clippy::too_many_arguments)]
 pub fn radio(
     #[state] s: &mut Radio,
@@ -264,6 +267,9 @@ pub fn radio(
     alarms: &mut Alarms,
     log: &mut Log,
 ) {
+    if s.boot.is_none() {
+        log_note(raised_alone("the target's cycle thread", CYCLE_PRIORITY), log);
+    }
     s.boot.get_or_insert(now);
     s.start(log);
     s.tell(log);
@@ -299,9 +305,26 @@ impl<R: Receiver> Receiver for Raised<R> {
     }
 }
 
-/// Raises the calling thread's priority, and says how that went.
+fn log_note(note: Note, log: &mut Log) {
+    match note {
+        Ok(note) => log.info(note),
+        Err(note) => log.warn(note),
+    }
+}
+
+/// Raises the calling thread's priority, and says how that went. Threads it
+/// starts inherit it.
 fn raised(thread: &str, priority: i32) -> Note {
-    match realtime::raise(priority) {
+    said(thread, priority, realtime::raise(priority))
+}
+
+/// As [`raised`], but what it starts does not inherit it.
+fn raised_alone(thread: &str, priority: i32) -> Note {
+    said(thread, priority, realtime::raise_alone(priority))
+}
+
+fn said(thread: &str, priority: i32, result: io::Result<()>) -> Note {
+    match result {
         Ok(()) => Ok(format!("{thread} runs at real-time priority {priority}")),
         Err(error) => Err(format!(
             "{thread} runs at normal priority, so a busy computer may stall it: \

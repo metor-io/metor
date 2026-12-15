@@ -410,7 +410,7 @@ on, muted until armed again.
 
 | Risk | How it shows | Response |
 |---|---|---|
-| A late cycle starves the radio | The Starved fault | Run on a computer that does nothing else. A fault is safe, but ends a run |
+| A late cycle starves the radio | The Starved fault | The cycle and RF threads run at real-time priority, in locked memory, which needs root or `rtprio` and `memlock` limits. Under full load on every core, memory and disk for 3 minutes, at least 67.9 ms stayed queued. Without it, 8 ms was all that was left 20 times. A fault is safe, but ends a run |
 | The signal changes in the move | Step 4's bytes differ | Nothing else in steps 2 to 5 changes the engine |
 | Arming is weakened in the move | A test in step 2 or 3 fails | Today's tests move before the code does |
 | L5 is too much for a cycle | At 5 times the rate, 5 ms of each 10 ms | Run the engine on a thread, which costs a cycle |
