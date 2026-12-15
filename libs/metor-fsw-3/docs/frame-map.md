@@ -1,7 +1,5 @@
 # FrameMap: keyed dynamic fields in frames
 
-Status: proposal, revision 2.
-
 # Goal
 
 Let a frame carry a runtime-varying set of keyed values, such as one entry
