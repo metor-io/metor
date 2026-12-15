@@ -110,8 +110,8 @@ The `gps` target runs at 500 Hz. It subscribes to the plant's `body`, and to
 the gateway's db for commands.
 
 - **`gps_sim`** is a cyclic system. It reads `Body`, and the radio's state a
-  cycle late, and makes the blocks of samples the radio will send next, 40 ms
-  ahead.
+  cycle late, and makes the blocks of samples the radio will send next, 80 ms
+  ahead, so that the B200 can queue 64 ms.
 - **`radio`**, from `metor-sdr-pack`, sends those blocks from the B200 on its
   RF thread, while `RfEnable` says to and nothing is wrong.
 - **`rf_arm`** is a sequence on a channel. While it runs it writes `RfEnable`

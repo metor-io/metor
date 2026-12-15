@@ -28,7 +28,7 @@ const SAMPLE: Iq16 = Iq16 { i: 2_317, q: 2_317 };
 /// Samples 5 dB louder.
 const LOUD: Iq16 = Iq16 { i: 4_120, q: 4_120 };
 /// How far ahead the maker is (ns).
-const LEAD: i64 = 40_000_000;
+const LEAD: i64 = 80_000_000;
 
 /// What the test scripts, and what it sees.
 #[derive(Clone)]
@@ -342,9 +342,10 @@ fn test_state_tells_of_the_stream_and_the_rf() {
     assert_eq!((state.muted, state.underruns, state.starved), (0, 0, 0));
     assert_eq!(state.run, 1);
     assert_eq!(state.mark % BLOCK_SAMPLES as u64, 0);
-    assert!((0.0..40.0).contains(&state.waiting), "{}", state.waiting);
+    let lead = LEAD as f64 * 1e-6;
+    assert!((0.0..lead).contains(&state.waiting), "{}", state.waiting);
     let leaves = state.leaves.0 - state.timestamp.0;
-    assert!((-10_000..50_000).contains(&leaves), "{leaves}");
+    assert!((-10_000..LEAD / 1_000 + 10_000).contains(&leaves), "{leaves}");
 }
 
 #[test]

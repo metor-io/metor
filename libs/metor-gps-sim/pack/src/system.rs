@@ -25,7 +25,7 @@ const NO_TRUTH: AlarmSpec = AlarmSpec::warning("no_truth");
 const ENGINE_FAILED: AlarmSpec = AlarmSpec::critical("engine_failed");
 
 /// How far ahead (ns) of the radio blocks are made.
-const LEAD: i64 = 40_000_000;
+const LEAD: i64 = 80_000_000;
 /// How old (µs) the vehicle's state may be.
 const STATE_AGE: i64 = STATE_AGE_NANOS / 1_000;
 /// How long (s) one block lasts.
@@ -175,7 +175,7 @@ impl GpsSim {
 
 #[system]
 /// Makes the GPS signals the vehicle would hear, for the radio whose state it
-/// reads, a cycle late, and keeps 40 ms ahead of it. It needs a wall clock,
+/// reads, a cycle late, and keeps 80 ms ahead of it. It needs a wall clock,
 /// or one the radio's state keeps to.
 #[allow(clippy::too_many_arguments)]
 pub fn gps_sim(

@@ -57,7 +57,7 @@ const MIN_RISE: f64 = 3.0;
 /// Milliseconds of samples that may wait to be written.
 const WAITING: usize = 2_000;
 /// How far ahead (ns) of the radio blocks are made, as `gps_sim` makes them.
-const LEAD: i64 = 40_000_000;
+const LEAD: i64 = 80_000_000;
 
 /// A simulator, and what it heard itself say. It makes blocks and hands them
 /// to the radio as the `gps_sim` and `radio` systems do.

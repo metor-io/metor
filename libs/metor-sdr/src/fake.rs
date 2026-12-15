@@ -12,7 +12,7 @@ use crate::{BLOCK_NANOS, BLOCK_SAMPLES, Iq16};
 /// How long (ns) after it is started a paced radio's stream begins.
 const LEAD: i64 = 100_000_000;
 /// How much (ns) a paced radio queues.
-const QUEUE: i64 = 16_000_000;
+const QUEUE: i64 = 64_000_000;
 
 /// What the radio has been told, and how it should fail.
 #[derive(Default)]
