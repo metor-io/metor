@@ -140,6 +140,10 @@ pub struct Inspector {
     /// click-outside dismissal — together those keep the underlying
     /// surface fully interactive while the preview is up.
     dismiss_on_outside_click: bool,
+    /// A completion list under a host's own field: no search of its own,
+    /// and never focused, so typing stays in the host. See
+    /// [`Inspector::set_completion`].
+    completion: bool,
 }
 
 impl TextFieldHost for Inspector {
@@ -233,6 +237,7 @@ impl Inspector {
             page_turns: 0,
             turn_direction: 1.0,
             dismiss_on_outside_click: true,
+            completion: false,
         }
     }
 
@@ -297,6 +302,30 @@ impl Inspector {
     pub fn set_passive(&mut self) {
         self.dismiss_on_outside_click = false;
         self.fade = Fade::settled(1.0);
+    }
+
+    /// Make the inspector a completion list for a field the host owns, as a
+    /// search bar's suggestions: passive, with no search field, and a click
+    /// on a row activates it without taking focus from the host's field.
+    /// The host forwards the keys it wants the list to have (arrows,
+    /// Escape) to [`handle_key_down`](Self::handle_key_down), accepts with
+    /// [`confirm_selected`](Self::confirm_selected), and changes the rows
+    /// with [`follow`](Self::follow).
+    pub fn set_completion(&mut self) {
+        self.set_passive();
+        self.completion = true;
+    }
+
+    /// Activate the selected row, as Enter would.
+    pub fn confirm_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm(window, cx);
+        cx.notify();
+    }
+
+    /// The label of the row the keyboard selection is on.
+    pub fn selected_label(&self) -> Option<&str> {
+        let index = *self.filtered_indices().get(self.selected_index)?;
+        self.current_rows()?.get(index).map(|row| row.label())
     }
 
     /// Labels of the rows the panel shows, in order.
@@ -1035,7 +1064,7 @@ impl Inspector {
             .id("inspector-panel")
             // Names this subtree so a leader keybinding gated on `!Inspector`
             // is suppressed while the search field has focus.
-            .when(!self.dismissed, |frame| {
+            .when(!self.dismissed && !self.completion, |frame| {
                 frame
                     .key_context("Inspector TextInput")
                     .track_focus(&self.focus_handle)
@@ -1265,7 +1294,9 @@ impl Inspector {
                                         move |this, e: &gpui::MouseDownEvent, window, cx| {
                                             if e.button == gpui::MouseButton::Left {
                                                 this.selected_index = vis_ix;
-                                                this.focus_handle.focus(window, cx);
+                                                if !this.completion {
+                                                    this.focus_handle.focus(window, cx);
+                                                }
                                             }
                                         },
                                     );
@@ -1311,7 +1342,7 @@ impl Inspector {
         } else {
             frame.max_h(px(540.0))
         }
-        .child(self.render_input_bar(cx));
+        .when(!self.completion, |frame| frame.child(self.render_input_bar(cx)));
         if !matches!(self.mode, InspectorMode::Anchored(_)) && self.accessory.is_some() {
             frame = frame.child(self.render_accessory(cx));
         }
