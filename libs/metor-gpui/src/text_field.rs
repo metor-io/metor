@@ -213,6 +213,18 @@ impl TextField {
         point(px(x), px(y))
     }
 
+    /// Where `offset` sits in the window, at the top of its line, as a single-line field was
+    /// last drawn as the input handler; `None` before that. For menus that open under a word.
+    pub fn position_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
+        let painted = self.painted.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = painted.as_ref()?;
+        let x = match layout.placeholder {
+            true => px(0.0),
+            false => layout.line.x_for_index(offset.min(self.text.len())),
+        };
+        Some(point(layout.origin.x + x, layout.origin.y))
+    }
+
     /// Turn the field into an editor: Enter inserts a newline, Up and Down
     /// move by line, and paste keeps the newlines it was given.
     pub fn multiline(mut self) -> Self {
