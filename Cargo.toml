@@ -7,6 +7,16 @@ members = [
     "libs/metor-component/macros",
     "libs/metor-component/derive-impl",
     "libs/metor-adcs",
+    "libs/metor-gnss-contracts",
+    "libs/metor-gnss-sdr",
+    "libs/metor-gps-sim",
+    "libs/metor-gps-sim/contracts",
+    "libs/metor-gps-sim/pack",
+    "libs/metor-sdr",
+    "libs/metor-sdr/contracts",
+    "libs/metor-sdr/pack",
+    "libs/metor-sdr/uhd",
+    "libs/metor-ublox",
     "libs/metor-star",
     "libs/wmm",
     "libs/metor-proto",
@@ -33,6 +43,7 @@ members = [
     "examples/adcs-fsw3/systems/adcs",
     "examples/adcs-fsw3/systems/seqs",
     "examples/adcs-fsw3/systems/startracker-sim",
+    "examples/gps-bench/systems/bench",
     "examples/sysstats-fsw3",
     "examples/sysstats-fsw3/systems/stats",
     "libs/metor-fsw-3",
@@ -112,6 +123,10 @@ debug = true
 # slowing the workspace's own rebuild loop.
 # The star renderer is too slow unoptimized for a real-time sim test.
 [profile.dev.package.metor-star]
+opt-level = 3
+
+# It makes a signal in real time.
+[profile.dev.package.metor-gps-sim]
 opt-level = 3
 
 [profile.dev.package.libm]

@@ -1,0 +1,20 @@
+[package]
+name = "metor-sdr-uhd"
+license = "GPL-3.0-or-later"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "A USRP B200, as a software-defined radio"
+
+[lints]
+workspace = true
+
+[dependencies]
+libloading = "0.8"
+metor-sdr = { path = ".." }
+thiserror = "2.0"
+
+[dev-dependencies]
+metor-gps-sim = { path = "../../metor-gps-sim" }
+serde_json = "1.0"

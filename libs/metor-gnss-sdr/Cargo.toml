@@ -1,0 +1,36 @@
+[package]
+name = "metor-gnss-sdr"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The gnss_sdr pack: GNSS-SDR as a receiver of what a radio hears"
+
+# The `export` feature adds the C ABI, so crates that link this turn it off.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["export"]
+export = []
+
+[lints]
+workspace = true
+
+[dependencies]
+metor-fsw-3 = { path = "../metor-fsw-3", default-features = false }
+metor-gnss-contracts = { path = "../metor-gnss-contracts" }
+metor-sdr = { path = "../metor-sdr" }
+metor-sdr-contracts = { path = "../metor-sdr/contracts" }
+prost = "0.11"
+rustix = { version = "1", features = ["fs", "process"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+metor-fsw-3 = { path = "../metor-fsw-3" }
+metor-gps-sim = { path = "../metor-gps-sim" }
+tempfile = "3"
