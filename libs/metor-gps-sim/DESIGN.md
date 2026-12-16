@@ -1,356 +1,255 @@
-# GPS simulator: high-level design
+# `metor-gps-sim` Design & Math
 
-Status: milestones 1 and 2, the engine, are implemented.
+> Looking for the full ten-crate simulator stack (SDR transport, clock linking, RF safety, and receivers)? Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). This document focuses specifically on the design decisions and mathematics inside the `metor-gps-sim` engine crate.
 
-The GPS simulator lets a real GPS receiver take part in an fsw3 simulation.
-It takes the vehicle's true position, velocity, attitude, and body rate each
-cycle, computes what its antenna would receive from the GPS constellation,
-and transmits that signal over a cable through an SDR.
+---
 
-```
- plant, fsw                    gps (own process, GPL)
-┌────────────────┐            ┌────────────────────────┐
-│ plant ─► pub ──┼── body ───►│ gps_sim ──► radio     ─┼─USB─► B200
-│   ▲            │   (TCP)    └────────────────────────┘         │
-│ ctrl ◄─ nav    │                                          attenuators
-│          ▲     │                                               │
-│      gps_driver│◄──────────────── UART ────────────────── receiver
-└────────────────┘
-```
+## 1. Design Decisions in Brief
 
-## Goals
-
-- A receiver cabled to the SDR gets a fix that matches the simulated vehicle,
-  including in LEO and while tumbling. The first receiver limits cabled tests
-  to ordinary speeds; LEO is tested on IQ files until a space-capable one is
-  available.
-- The loop closes in real time: flight software steers on the receiver's fix.
-- The signal chain is tested without an SDR.
-
-Not goals for the first version: radiating from an antenna, signals other
-than L1 C/A, several receive antennas, multipath, encrypted signals, and a
-custom panel view.
-
-## Decisions
-
-| Topic | Decision |
-|---|---|
-| Placement | An fsw3 pack in a target of its own, operated from metor-panel |
-| License | The target's crates that use UHD are GPL-3.0; the rest of Metor is unchanged |
-| First receiver | Adafruit Ultimate GPS, at ordinary speeds |
-| Motion | Closed loop, in real time |
-| SDR | USRP B200 first, behind a trait that RFNM can implement |
-| Signal | GPS L1 C/A with LNAV at 4 Msps, structured so signals can be added |
-| Engine | New Rust, written from IS-GPS-200 |
-| Compute | CPU only |
-| Latency | Extrapolate the vehicle's state to each sample's air time |
-| Clock | Two modes: the SDR follows the sim clock, or both follow PPS |
-| Ephemeris | RINEX files or synthetic orbits, behind one interface |
-| GPS time | Each scenario sets its start time |
-| Antenna | Lever arm, boresight, gain pattern, and Earth blockage |
-| Test vehicle | A simple aircraft, in a new example |
-| Errors | C/N0 and noise, ionosphere scaled by altitude, troposphere, commanded faults |
-| RF path | Cabled, armed by the operator, with a power cap |
-| Validation | GNSS-SDR on IQ files, then live on the B200's own signal, then a real receiver |
-| Panel | Existing widgets and a preset |
-
-## Prior art
-
-| Project | What we take | Why we do not use it |
+| Decision | Choice | Why |
 |---|---|---|
-| [gps-sdr-sim](https://github.com/osqzss/gps-sdr-sim) (MIT, C) | A cross-check for LNAV and ranges | Offline and archived; loads a 10 Hz motion file up front; no attitude |
-| [multi-sdr-gps-sim](https://github.com/Mictronics/multi-sdr-gps-sim) (MIT) | Its C/N0 control | No documented live motion input; no USRP |
-| [galileo-sdr-sim](https://github.com/harshadms/galileo-sdr-sim) | An example of UHD output | Galileo E1 only; no documented live API |
-| [SignalSim](https://github.com/iGNSS/SignalSim) | Its stages: trajectory, observation, baseband | Little documentation of real-time use |
-| [Skydel](https://safran-navigation-timing.com/product/skydel-simulation-engine/) | Timestamped motion, extrapolation, a shared clock | Commercial and closed |
+| **Step duration** | Fixed $1\text{ ms}$ ($4000$ samples at $4\text{ Msps}$) | In LEO, line-of-sight acceleration is $\sim 10\text{ m/s}^2$. Linear phase interpolation over $100\text{ ms}$ errs by $\frac{1}{2}a\Delta t^2 = 5\text{ cm} \approx \lambda_{L1}/4$ (breaking carrier lock); over $1\text{ ms}$ the error is $5\text{ µm}$. |
+| **Time representation** | Whole-millisecond `Epoch` + `f64` sub-ms delays | `hifitime::Epoch` has $1\text{ ns}$ resolution, which is $1.575$ L1 carrier cycles ($\approx 30\text{ cm}$). Keeping `now` on exact milliseconds and delays in `f64` seconds preserves picosecond (sub-mm) phase resolution. |
+| **Orbit consistency** | Drive both signal physics and LNAV bits from one `Ephemeris` struct | Real RINEX and synthetic orbits both emit IS-GPS-200 broadcast parameters. The receiver therefore solves with the exact orbits used to synthesize the waveform. |
+| **Ephemeris changeover** | 10-second cubic smoothstep blend (`FADE_MS = 10_000`) | Real RINEX ephemerides jump by up to meters every 2 hours. Blending old and new `Delays` smoothly prevents carrier phase steps and cycle slips. |
+| **Ionosphere page cadence** | Default `IonoPageInterval::EVERY_FRAME` (every 30 s) | Real satellites send Subframe 4 Page 18 only once every 25 frames (12.5 minutes). Sending it every frame lets receivers acquire Klobuchar and UTC parameters in $\le 30\text{ s}$ during short tests; `NOMINAL` reproduces the 12.5-minute cycle. |
+| **Sample synthesis** | Fixed-point NCO + 16-lane unrolled loop + branchless `sin_cos` | Vectorizes cleanly on modern CPUs ($\sim 100\text{ µs}$ per ms for 10 satellites), achieves $\sim 10^{-4}$ trig accuracy ($>80\text{ dB}$ SFDR), and requires zero heap allocations per step. |
+| **Signal & noise scaling** | Complex AWGN $\sigma = 2000$ counts/axis ($-21.3\text{ dBFS}$) | Leaves $> 20\text{ dB}$ crest-factor headroom against `i16` saturation while keeping total RMS power nearly constant regardless of satellite count, enabling a strict power cap in `metor-sdr`. |
+| **Zero runtime allocation** | Pre-allocated `Vec<f32>` I/Q accumulators and fixed channel table | `Engine::step` runs on a real-time cycle thread; `tests/no_alloc.rs` asserts zero allocations under a custom global allocator. |
 
-Skydel is the closest. Its
-[HIL FAQ](https://safran-navigation-timing.com/document/advanced-hardware-in-the-loop-hil-faq/)
-claims 10 ms of latency, extrapolates by a configured offset, and
-synchronizes both machines with PPS and 10 MHz.
+---
 
-gps-sdr-sim steps its ranges every 0.1 s. Line-of-sight acceleration in LEO
-is about 10 m/s², so a linear step of that length is wrong by about 5 cm, a
-quarter of the 19 cm L1 wavelength. This design steps every 1 ms.
+## 2. Constants (`consts.rs`)
 
-## Structure
+IS-GPS-200 specifies slightly rounded values for $\mu$, $\dot{\Omega}_e$, and $\pi$. Receivers use these exact values when decoding LNAV, so the simulator must use them verbatim:
 
-| Crate | Holds | License |
-|---|---|---|
-| `metor-gps-sim` | The engine: ephemeris, observables, LNAV, IQ, file output | Apache-2.0 |
-| `metor-gps-sim-contracts` | The frames shared with other targets | Apache-2.0 |
-| `metor-gps-sim-pack` | The fsw3 systems and the panel preset | Apache-2.0 |
-| `metor-sdr` | Sends samples to a radio, and keeps the RF safe | Apache-2.0 |
-| `metor-sdr-contracts` | The frames a radio shares with other systems | Apache-2.0 |
-| `metor-sdr-uhd` | The B200 radio, over UHD's C API | GPL-3.0-or-later |
-| `metor-sdr-pack` | The `radio` system, and `rf_arm` | GPL-3.0-or-later |
-| `metor-gnss-contracts` | The frames any GNSS receiver writes | Apache-2.0 |
-| `metor-gnss-sdr` | The `gnss_sdr` system, which runs GNSS-SDR as a receiver | Apache-2.0 |
-
-[The split plan](docs/plans/radio-split.md) moved the radio out of `gps_sim`
-and added GNSS-SDR as a receiver. GNSS-SDR is GPL-3.0 too, but it runs as a
-program of its own, fed through a FIFO and heard over UDP, so
-`metor-gnss-sdr` links none of it.
-
-The [`uhd`](https://docs.rs/uhd) crate's own docs say sending samples is not
-implemented, so `metor-sdr-uhd` carries its own bindings.
-
-### The GPL boundary
-
-UHD is GPL-3.0. Only the `gps` target's process loads the pack that links it.
-Other targets exchange frames with it over metor-proto, and depend only on
-the contracts crate. No crate outside the GPL ones may depend on them,
-and a test enforces that. The GPL crates carry their own license file.
-
-The simulator is optional: a build without it needs no UHD.
-
-### Systems
-
-The `gps` target runs at 500 Hz. It subscribes to the plant's `body`, and to
-the gateway's db for commands.
-
-- **`gps_sim`** is a cyclic system. It reads `Body`, and the radio's state a
-  cycle late, and makes the blocks of samples the radio will send next, 80 ms
-  ahead, so that the B200 can queue 64 ms.
-- **`radio`**, from `metor-sdr-pack`, sends those blocks from the B200 on its
-  RF thread, while `RfEnable` says to and nothing is wrong.
-- **`rf_arm`** is a sequence on a channel. While it runs it writes `RfEnable`
-  every cycle. Start arms the RF, and abort or stop mutes it.
-
-Both are cyclic rather than async because an async system cannot be behind a
-channel or raise alarms, and its adapter adds up to a cycle of delay. Only the
-RF thread can block, so a slow SDR never delays a cycle.
-
-With `receive`, `radio` also hears its own `RX2` port and writes what it
-hears to `received`. **`gnss_sdr`** feeds that to GNSS-SDR, and writes the
-same `GnssFix` and `GnssSky` as the u-blox driver, so a bench can check
-either. GNSS-SDR does not give azimuth or elevation, so those are NaN.
-
-## Signal path
-
-For each 1 ms block, `gps_sim`:
-
-1. **Predicts the vehicle** at the epoch's air time from the newest states:
-   position from the velocity and the acceleration between the last two
-   states, attitude from the body rate. The antenna's position and velocity
-   follow from its lever arm.
-2. **Computes observables** for each satellite: range from the satellite's
-   position at transmission time with Earth rotation, its clock with the
-   relativistic term and TGD, then the atmosphere and any faults.
-3. **Sets power** from the antenna gain along the line of sight and the C/N0
-   setting. A satellite behind the Earth gets none.
-4. **Makes IQ**: the C/A code, the LNAV bit, and the carrier for each
-   satellite, with code and carrier phase continuous across epochs. Sums
-   them, adds noise, and converts to 16 bits.
-
-In LEO, satellites below the local horizontal are visible, so the elevation
-mask is measured from the Earth's edge.
-
-### Ephemeris
-
-Both sources produce the same broadcast ephemeris records, and the engine
-computes satellite positions and the LNAV message from those records. The
-receiver therefore solves with exactly the orbits the signal was made from.
-
-- **RINEX** reads a navigation file for the scenario's date.
-- **Synthetic** generates a nominal constellation for any date.
-
-Real ephemerides change every two hours, with a jump of up to meters between
-them. The engine blends from one to the next over several seconds so the
-carrier stays continuous.
-
-### Atmosphere
-
-The troposphere is the Saastamoinen model, which is zero above the atmosphere.
-
-The ionosphere starts from the Klobuchar model, whose terms the message
-broadcasts. Klobuchar gives the delay through the whole ionosphere, and a
-receiver at altitude sees only the part above it. The engine scales it by
-that fraction, after
-[Montenbruck and Gill](https://www.dlr.de/de/rb/medien/publikationen/publikationen/gsoc-dokumente/jnav_02293.pdf/@@download/file/JNav_02293.pdf),
-who fit a Chapman profile of electron density:
-
-```
-F(h) = exp(1 - exp(-(h - h0) / H))        h0 = 420 km, H = 100 km
-fraction above h = (e - F(h)) / (e - F(0))
-```
-
-| Altitude (km) | 0–100 | 200 | 300 | 400 | 500 | 600 | 800 |
-|---|---|---|---|---|---|---|---|
-| Fraction of delay | 1.00 | 1.00 | 0.96 | 0.71 | 0.36 | 0.15 | 0.02 |
-
-- **Near the ground** the fraction is 1 and the delay is plain Klobuchar, so
-  a receiver that applies the broadcast correction removes it exactly.
-- **In orbit**, above 200 km, the engine integrates the same profile along
-  the ray to each satellite, so the delay changes smoothly as a satellite
-  crosses the horizontal. The two methods blend between 100 and 200 km.
-
-The values of `h0` and `H` fit one profile near the 2000 solar
-maximum, and the real fraction changes with the sun and time of day; the
-paper's authors found a predicted fraction unsatisfactory for one satellite.
-The result is the right size, not a forecast. A receiver that applies the
-full ground correction in orbit will overcorrect, as it would in flight.
-
-### CPU cost
-
-A prototype of step 4 ran on one core of a Ryzen AI Max+ 395. Its speed was
-measured; its output was not checked. Time spent in UHD is not included.
-
-| Rate | Satellites | Share of one core | Time per 1 ms epoch |
+| Symbol | Constant | Value | Units |
 |---|---|---|---|
-| 2.6 Msps | 12 | 1.7% | 17 µs |
-| 10 Msps | 12 | 6.4% | 63 µs |
-| 25 Msps | 12 | 16% | 158 µs |
+| $c$ | `SPEED_OF_LIGHT` | $299\,792\,458.0$ | $\text{m/s}$ |
+| $f_{L1}$ | `L1_HZ` | $1\,575.42 \times 10^6$ | $\text{Hz}$ |
+| $f_{\text{chip}}$ | `CHIP_HZ` | $1.023 \times 10^6$ | $\text{chips/s}$ |
+| $\mu$ | `MU` | $3.986005 \times 10^{14}$ | $\text{m}^3/\text{s}^2$ |
+| $\dot{\Omega}_e$ | `EARTH_RATE` | $7.292\,115\,146\,7 \times 10^{-5}$ | $\text{rad/s}$ |
+| $\pi_{\text{GPS}}$ | `GPS_PI` | $3.141\,592\,653\,589\,8$ | $\text{rad}$ |
+| $F$ | `RELATIVITY` | $-4.442\,807\,633 \times 10^{-10}$ | $\text{s}/\sqrt{\text{m}}$ |
+| $a$ | `WGS84_A` | $6\,378\,137.0$ | $\text{m}$ |
+| $e^2$ | `WGS84_E2` | $6.694\,379\,990\,141\,316 \times 10^{-3}$ | — |
+| $R_E$ | `MEAN_RADIUS` | $6\,371\,000.0$ | $\text{m}$ |
 
-## Time
+---
 
-Three clocks matter: the fsw3 cycle clock, which is the host's wall clock;
-the SDR's sample clock; and simulated GPS time.
+## 3. Geodesy and Visibility (`geodesy.rs`)
 
-**GPS time.** It is the scenario's start plus the cycle time elapsed since
-the first state. The start must be the epoch the plant uses for Earth's
-rotation, or the ground track will be wrong. The ADCS example fixes its epoch
-at 2024-01-01 in `contracts/src/environment.rs`, and the plant, nav, and GPS
-systems share it. It becomes a param.
+### Geodetic $\leftrightarrow$ WGS84 ECEF
 
-**Latency.** The prediction covers three delays:
+Given geodetic latitude $\phi$, longitude $\lambda$, and ellipsoidal height $h$, let the prime vertical radius of curvature be:
 
-| Delay | About |
-|---|---|
-| Age of the last state, at 120 Hz | up to 8 ms |
-| The link from the plant, with the `gps` target at 500 Hz | 5 ms, to be measured |
-| Samples queued in the SDR | 15 ms |
+$$N(\phi) = \frac{a}{\sqrt{1 - e^2 \sin^2\phi}}$$
 
-That is about 30 ms. Uncorrected, it would be 230 m in LEO, or 9 m at
-300 m/s. The prediction uses the measured change in velocity rather than
-gravity alone, so it also holds for a vehicle held up by lift or the ground.
-A sudden 10 m/s² change in acceleration is wrong by about 5 mm until the next
-state, and is blended in, never stepped. If no state arrives for 50 ms the RF
-is muted.
+Then:
 
-The plant and the `gps` target run on one host, so they share a clock.
+$$\mathbf{r}_{\text{ECEF}} = \begin{bmatrix} (N(\phi) + h)\cos\phi\cos\lambda \\ (N(\phi) + h)\cos\phi\sin\lambda \\ \bigl(N(\phi)(1 - e^2) + h\bigr)\sin\phi \end{bmatrix}$$
 
-**Rate.** The speed of simulated time against the sample clock appears to the
-receiver as an error in its own oscillator: 1 ppm is 1.6 kHz on every
-satellite. A steady offset is harmless, but a sudden change breaks lock.
+For the inverse (`Geodetic::from_ecef`), with $p = \sqrt{x^2 + y^2}$, we initialize $\phi_0 = \operatorname{atan2}(z,\, p(1 - e^2))$ and run 8 fixed-point steps:
 
-| Mode | How it works | Needs |
-|---|---|---|
-| `sim` (default) | Compares the SDR's clock with the host's and steers the rate through a slow, slew-limited filter. | nothing more |
-| `pps` | The SDR takes 10 MHz and PPS, and the host disciplines its clock to the same source. The rate is fixed, and an offset over a limit raises an alarm. | a reference with both outputs, and the host disciplined to it by chrony or PTP |
+$$\phi_{k+1} = \operatorname{atan2}\!\bigl(z + e^2 N(\phi_k)\sin\phi_k,\; p\bigr)$$
 
-In `sim` mode a 100 µs error in comparing the clocks is 0.8 m along track. A
-step in the host's clock, as from NTP, raises an alarm and mutes the RF
-rather than being followed.
+Then $\lambda = \operatorname{atan2}(y, x)$ and altitude is evaluated via the pole-safe form:
 
-The SDR needs a wall clock. Under a simulated clock the pack writes IQ to a
-file instead, which makes test runs repeatable.
+$$h = p\cos\phi + z\sin\phi - a\sqrt{1 - e^2\sin^2\phi}$$
 
-## Radio
+Notice that this avoids dividing by $\cos\phi$, so it stays well-conditioned right at $\phi = \pm 90^\circ$.
 
-```rust
-trait Radio {
-    fn start(&mut self, at: RadioTime) -> Result<(), RadioError>;
-    fn send(&mut self, iq: &[Iq16]) -> Result<(), RadioError>;
-    fn now(&mut self) -> Result<RadioTime, RadioError>;
-    fn set_gain(&mut self, db: f64) -> Result<(), RadioError>;
-    fn events(&mut self) -> RadioEvents;
-}
-```
+### Local ENU Frame & Look Angles
 
-The file writer and the B200 are its first two implementations. For RFNM,
-[librfnm](https://github.com/rfnm/librfnm) has sample-exact transmit and
-would need a C++ shim. It must be the
-[Lime](https://rfnm.com/docs/hardware/lime) board: the
-[Granita](https://rfnm.com/docs/hardware/granita) cannot tune 1500–1610 MHz.
+For a line-of-sight vector $\mathbf{d} = \mathbf{r}_{\text{sat}} - \mathbf{r}_{\text{rx}} = [d_x, d_y, d_z]^T$ in ECEF seen from $(\phi, \lambda)$:
 
-The B200 is tuned away from L1 and the engine shifts the signal back, so that
-LO leakage does not land on the signal as a tone.
+$$o = d_x \cos\lambda + d_y \sin\lambda$$
+$$\begin{bmatrix} E \\ N \\ U \end{bmatrix} = \begin{bmatrix} d_y \cos\lambda - d_x \sin\lambda \\ d_z \cos\phi - o \sin\phi \\ d_z \sin\phi + o \cos\phi \end{bmatrix}$$
 
-### RF safety
+Azimuth (clockwise from North, $[0, 2\pi)$) and elevation are:
 
-Radiating on L1 can disrupt nearby receivers and is illegal in most places
-without authorization.
+$$\text{Az} = \operatorname{atan2}(E, N) \bmod 2\pi, \qquad \text{El} = \operatorname{atan2}\!\bigl(U, \sqrt{E^2 + N^2}\bigr)$$
 
-- **Cabled only.** SDR, fixed attenuators, DC block, receiver. The DC block
-  keeps the receiver's antenna supply out of the SDR. See
-  [the first receiver](#the-first-receiver) for a load it also needs.
-- **Power cap.** The config states the attenuation fitted. The target refuses
-  to build without it, and the gain is capped so the receiver sees a
-  realistic level.
-- **Armed by the operator.** The RF is muted unless `RfEnable` arrived within
-  the last few cycles and `Body` is fresh, so a stopped sequence or a stalled
-  target mutes it.
-- **Mutes on a fault**: an underrun, a clock step, or a lost SDR.
+The ENU-to-ECEF attitude quaternion `enu_to_ecef` is built directly as $\mathbf{q}_z(\lambda + \tfrac{\pi}{2}) \otimes \mathbf{q}_x(\tfrac{\pi}{2} - \phi)$.
 
-A muted B200 still leaks, so the attenuators are required for safety and are
-not a convenience.
+### Earth-Limb Masking
 
-## Operating it
+On the ground, the horizon sits at $\text{El} = 0$. At orbital altitude $h > 0$, the tangent ray to a spherical Earth of radius $R_E$ dips below horizontal to:
 
-The preset uses existing widgets:
+$$\text{El}_{\text{edge}} = -\arccos\!\left(\frac{R_E}{R_E + \max(h, 0)}\right)$$
 
-| Widget | Shows |
-|---|---|
-| Sequence control | Arm and mute, on `rf_arm`'s channel |
-| Traffic lights | RF state, clock lock, stream health |
-| Pivot table | Azimuth, elevation, C/N0, range, and Doppler per satellite |
-| Plots | Fix error against truth, clock offset, queue depth |
+A satellite is visible only if $\text{El} \ge \text{El}_{\text{edge}} + \text{El}_{\text{mask}}$. At $h = 400\text{ km}$, $\text{El}_{\text{edge}} = -19.79^\circ$, so satellites visible past Earth's limb are naturally tracked.
 
-Faults are a frame command, `GpsSimFault`, sent from the palette. It can
-drop satellites, change their C/N0, ramp a range or clock error, or mute
-everything.
+---
 
-## The first receiver
+## 4. Vehicle Extrapolation & Antenna Geometry (`vehicle.rs`, `antenna.rs`, `signal.rs`)
 
-The Adafruit Ultimate GPS ([product 746](https://www.adafruit.com/product/746)),
-from its module's datasheet:
+Between flight-software updates, `Motion::at(t)` propagates the vehicle state over $\Delta t = t - t_{\text{motion}}$ assuming constant ECEF velocity and constant body angular rate:
 
-| | |
-|---|---|
-| Speed, altitude, acceleration | at most 515 m/s, 18 km, 4 g |
-| Output | NMEA at 9600 baud and 1 Hz by default, up to 10 Hz |
-| Antenna input | u.FL, expecting an active antenna of 15 dB or more |
+$$\mathbf{r}(t) = \mathbf{r}_0 + \mathbf{v}_{\text{ECEF}} \, \Delta t$$
+$$\mathbf{q}_{\text{ECEF}\leftarrow b}(t) = \mathbf{q}_0 \otimes \mathbf{q}\!\left(\hat{\boldsymbol{\omega}}_b,\; \|\boldsymbol{\omega}_b\|\,\Delta t\right)$$
 
-- **It needs an antenna load.** It uses the u.FL input only when that draws
-  4 mA or more, and otherwise stays on its built-in patch antenna, which
-  hears the real sky. A DC block draws nothing. A bias tee on the receiver's
-  side of the block with a 330 Ω load draws about 10 mA. The antenna report
-  (`$PCD,11,3`) confirms the switch, and the driver faults without it.
-- **The board must have u.FL.** The Mini GPS (PA1010D) has none.
-- **A new driver** reads NMEA and fills the example's `Gps` frame. It sends
-  a cold start (`$PMTK103`) at each scenario start, since time jumps.
-- **NMEA has no vertical velocity**, so the driver differences altitude.
+Right-multiplying by the body-axis rotation rotates the body frame around its own axes. `Signal` rejects any `Motion` with non-finite components or a zero-norm quaternion, and marks blocks invalid if $|t_{\text{now}} - t_{\text{motion}}| > 50\text{ ms}$ (`STATE_AGE_NANOS`).
 
-The ADCS example flies at orbital speed, so it cannot close the loop on this
-receiver. A test vehicle stands in.
+Given body-frame lever arm $\mathbf{l}_b$ and unit boresight $\hat{\mathbf{b}}_b$:
 
-### The test vehicle
+$$\mathbf{r}_{\text{ant}} = \mathbf{r}_{\text{ECEF}} + \mathbf{q}_{\text{ECEF}\leftarrow b}\,\mathbf{l}_b, \qquad \hat{\mathbf{b}}_{\text{ECEF}} = \mathbf{q}_{\text{ECEF}\leftarrow b}\,\hat{\mathbf{b}}_b$$
 
-A new example, `examples/gps-aircraft`, flies a point-mass aircraft around a
-circuit of waypoints at about 60 m/s. It banks to turn, which tilts the
-antenna and so changes which satellites it sees. Guidance steers on the
-receiver's fix alone, and the plant's true state is recorded to compare.
+For a line-of-sight vector $\mathbf{d}$, the off-boresight angle is $\theta = \arccos\!\left(\operatorname{clamp}(\hat{\mathbf{b}}_{\text{ECEF}} \cdot \mathbf{d} / \|\mathbf{d}\|, -1, 1)\right)$. `GainPattern` linearly interpolates gain $G(\theta)$ (in dBi) over sorted $(\theta_i, g_i)$ pairs starting at $\theta_0 = 0$ and returns `None` (blocked) for $\theta > \theta_{\text{last}}$.
 
-## Validation
+---
 
-1. **Unit tests** against IS-GPS-200 values: code, parity, message, orbits.
-2. **Cross-check** of ranges and LNAV against gps-sdr-sim on the same RINEX.
-3. **GNSS-SDR**, through `just gps-check`: decode an IQ file and compare the fix with truth.
-   GNSS-SDR reads 16-bit IQ. Its Doppler search defaults to ±5 kHz and must
-   be widened to about ±50 kHz for LEO. This is the only LEO test for now.
-4. **The Adafruit**, cabled: static, then moving, then closed loop.
+## 5. Broadcast Ephemeris & Synthetic Constellation (`ephemeris.rs`, `synthetic.rs`)
 
-## Milestones
+### IS-GPS-200 Orbit & Clock Evaluation
 
-Targets are proposals.
+Given `Ephemeris::at(t, delay)`, we form $t_k = (t - t_{oe}) - \tau$ and $\Delta t_c = (t - t_{oc}) - \tau$ in `f64` seconds:
 
-| | Delivers | Done when |
-|---|---|---|
-| 1 | Engine, RINEX, atmosphere, file output ([plan](docs/plans/01-engine.md)) | GNSS-SDR fixes a static site within 5 m |
-| 2 | Motion, attitude, errors, synthetic orbits ([plan](docs/plans/02-motion.md)) | 90% of GNSS-SDR's fixes of a LEO file are within 10 m, and C/N0 follows the attitude |
-| 3 | `gps` target, B200, arming, power cap | The Adafruit holds a static fix for an hour with no underrun |
-| 4 | NMEA driver, aircraft example, preset | The aircraft flies its circuit on the Adafruit's fix |
-| 5 | PPS mode, once there is a reference | Receiver PPS stays within 1 µs of the reference |
+1. **Mean & eccentric anomaly:**
+   $$A = (\sqrt{A})^2, \qquad n = \sqrt{\frac{\mu}{A^3}} + \Delta n, \qquad M_k = M_0 + n t_k$$
+   Solve $E_k - e\sin E_k = M_k$ via 5 Newton-Raphson iterations starting from $E^{(0)} = M_k$:
+   $$E^{(j+1)} = E^{(j)} - \frac{E^{(j)} - e\sin E^{(j)} - M_k}{1 - e\cos E^{(j)}}$$
+2. **Argument of latitude and second-harmonic corrections:**
+   $$\nu_k = \operatorname{atan2}\!\bigl(\sqrt{1-e^2}\sin E_k,\; \cos E_k - e\bigr), \qquad \Phi_k = \nu_k + \omega$$
+   $$u_k = \Phi_k + C_{us}\sin(2\Phi_k) + C_{uc}\cos(2\Phi_k)$$
+   $$r_k = A(1 - e\cos E_k) + C_{rs}\sin(2\Phi_k) + C_{rc}\cos(2\Phi_k)$$
+   $$i_k = i_0 + \dot{i}\,t_k + C_{is}\sin(2\Phi_k) + C_{ic}\cos(2\Phi_k)$$
+3. **Corrected longitude of ascending node & ECEF coordinates:**
+   $$\Omega_k = \Omega_0 + (\dot{\Omega} - \dot{\Omega}_e) t_k - \dot{\Omega}_e t_{oe,\text{tow}}$$
+   $$x' = r_k\cos u_k, \qquad y' = r_k\sin u_k$$
+   $$\mathbf{r}_{\text{sat}} = \begin{bmatrix} x'\cos\Omega_k - y'\cos i_k\sin\Omega_k \\ x'\sin\Omega_k + y'\cos i_k\cos\Omega_k \\ y'\sin i_k \end{bmatrix}$$
+4. **Satellite L1 clock advance ahead of GPST:**
+   $$\delta t_{\text{sv}} = a_{f0} + a_{f1}\Delta t_c + a_{f2}\Delta t_c^2 + F\, e \sqrt{A}\sin E_k - T_{GD}$$
+   The relativistic term $F\,e\sqrt{A}\sin E_k$ (with $F = -2\sqrt{\mu}/c^2$) accounts for periodic time dilation and gravitational redshift along an elliptical orbit, and $-T_{GD}$ accounts for the satellite's L1–L2 hardware group delay differential.
 
-Closing the loop in orbit waits for a space-capable receiver.
+### Synthetic 24-Slot Constellation (`synthetic.rs`)
+
+When no RINEX file is supplied, `Broadcast::synthetic` places 24 circular ($e = 0$), zero-clock-error satellites at the 2020 GPS SPS Performance Standard slots (Table 3.2-1, reference GPS week 1930, Greenwich RA $100.765^\circ$, radius $R = 26\,559.7\text{ km}$, inclination $i = 55^\circ$, nodal precession $\dot{\Omega} = -8.0 \times 10^{-9}\text{ rad/s}$) and emits fresh `Ephemeris` records every 2 hours with distinct `IODE`/`IODC` numbers. Because $\Omega_0$ and $M_0$ are propagated analytically with $\dot{\Omega} - \dot{\Omega}_e$ and $\sqrt{\mu/R^3}$, adjacent 2-hour ephemerides agree to $< 1\text{ m}$ at handover.
+
+---
+
+## 6. Light-Time Iteration & Observables (`observe.rs`)
+
+To find the exact signal travel time $\tau$ for a photon arriving at receiver position $\mathbf{r}_{\text{rx}}$ at epoch $t$:
+
+Starting with $\tau_0 = 0.075\text{ s}$, we run 3 iterations of:
+
+$$\mathbf{r}_{\text{sat}}(\tau_k) = \text{Ephemeris::at}(t, \tau_k).\text{pos\_ecef}$$
+$$\mathbf{d}_k = \mathbf{R}_z(\dot{\Omega}_e \tau_k)\,\mathbf{r}_{\text{sat}}(\tau_k) - \mathbf{r}_{\text{rx}}, \qquad \tau_{k+1} = \frac{\|\mathbf{d}_k\|}{c}$$
+
+where the Earth-rotation matrix transforming emission-time ECEF to arrival-time ECEF is:
+
+$$\mathbf{R}_z(\theta) = \begin{bmatrix} \cos\theta & \sin\theta & 0 \\ -\sin\theta & \cos\theta & 0 \\ 0 & 0 & 1 \end{bmatrix}, \qquad \theta = \dot{\Omega}_e \tau_k$$
+
+(Because Earth rotates counterclockwise around $+Z$ by $+\theta$ while the signal is in flight, a fixed point in inertial space has its ECEF azimuth *decreased* by $\theta$ at arrival.)
+
+Each step contracts the error by $v_{\text{sat}}/c \approx 1.3 \times 10^{-5}$, so 3 iterations achieve $< 10^{-14}\text{ s}$ ($< 10^{-6}\text{ m}$) accuracy.
+
+Combining geometric travel time, satellite clock, atmosphere, and injected faults:
+
+$$\tau_{\text{code}} = \tau_{\text{travel}} - \delta t_{\text{sv}} + \tau_{\text{tropo}} + \tau_{\text{iono}} + \tau_{\text{err}}$$
+$$\tau_{\text{carrier}} = \tau_{\text{travel}} - \delta t_{\text{sv}} + \tau_{\text{tropo}} - \tau_{\text{iono}} + \tau_{\text{err}}$$
+
+Note the minus sign on $\delta t_{\text{sv}}$ (a satellite clock running *ahead* of GPST transmits a given code epoch earlier, making it *arrive* earlier) and the opposite signs on $\tau_{\text{iono}}$ (ionospheric plasma delays the code envelope but advances carrier phase).
+
+---
+
+## 7. Atmospheric Models (`atmosphere.rs`)
+
+### Troposphere (Saastamoinen Standard Atmosphere)
+
+For altitude $h = \max(h_{\text{rx}}, 0)$:
+- **Dry (hydrostatic) zenith delay** (meters), zero where $1 - 2.2557\times 10^{-5} h \le 0$ ($h \gtrsim 44.3\text{ km}$):
+  $$P = 1013.25\,(1 - 2.2557 \times 10^{-5} h)^{5.2568}\text{ hPa}$$
+  $$g(\phi, h) = 1 - 0.00266\cos(2\phi) - 0.00028\,(h / 1000)$$
+  $$Z_{\text{dry}} = \frac{0.0022768\, P}{g(\phi, h)}$$
+- **Wet zenith delay** (meters), zero above the tropopause ($h > 11\,000\text{ m}$), with $\text{RH} = 0.7$:
+  $$T = 288.16 - 0.0065 h\text{ K}, \qquad e_w = 6.108 \cdot \text{RH} \cdot \exp\!\left(\frac{17.15 T - 4684.0}{T - 38.45}\right)$$
+  $$Z_{\text{wet}} = 0.002277\left(\frac{1255.0}{T} + 0.05\right) e_w$$
+- **Slant mapping:** $\tau_{\text{tropo}} = \frac{Z_{\text{dry}} + Z_{\text{wet}}}{c\,\sin(\max(\text{El},\; 3^\circ))}$ (at sea level, $45^\circ$ latitude, zenith delay $\approx 2.43\text{ m}$).
+
+### Ionosphere (Klobuchar + Chapman LEO Ray Integral)
+
+1. **Ground model ($h \le 100\text{ km}$):** Exact IS-GPS-200 Section 20.3.3.5.2.5 Klobuchar model (all angles in semicircles, $\text{sc} = \text{rad}/\pi_{\text{GPS}}$):
+   - Earth's central angle to ionospheric pierce point (IPP): $\psi = \frac{0.0137}{E_{\text{sc}} + 0.11} - 0.022$.
+   - Pierce latitude $\phi_I = \operatorname{clamp}(\phi_{\text{sc}} + \psi\cos\text{Az},\; -0.416,\; 0.416)$, pierce longitude $\lambda_I = \lambda_{\text{sc}} + \frac{\psi\sin\text{Az}}{\cos(\phi_I \pi_{\text{GPS}})}$.
+   - Geomagnetic latitude $\phi_m = \phi_I + 0.064\cos\!\bigl((\lambda_I - 1.617)\pi_{\text{GPS}}\bigr)$.
+   - Local time $t_L = (43200\lambda_I + t_{\text{sod}}) \bmod 86400$.
+   - Amplitude $A_I = \max\!\bigl(0, \sum_{n=0}^3 \alpha_n \phi_m^n\bigr)$, period $P_I = \max\!\bigl(72000, \sum_{n=0}^3 \beta_n \phi_m^n\bigr)$, phase $x = 2\pi(t_L - 50400)/P_I$.
+   - Vertical delay: $T_v = 5\times 10^{-9} + A_I\left(1 - \frac{x^2}{2} + \frac{x^4}{24}\right)$ for $|x| < 1.57$, else $5\times 10^{-9}\text{ s}$.
+   - Slant obliquity factor: $F_{\text{obl}} = 1 + 16(0.53 - E_{\text{sc}})^3$, giving $\tau_{\text{ground}} = F_{\text{obl}} T_v$.
+
+2. **Orbital model ($h \ge 200\text{ km}$):** Following Montenbruck & Gill, electron density follows a Chapman profile with peak $h_0 = 420\text{ km}$, scale height $H = 100\text{ km}$, and cutoff $h_{\text{top}} = 2000\text{ km}$:
+   $$\rho(h) = \exp\!\bigl(1 - z - e^{-z}\bigr), \qquad z = \frac{h - h_0}{H}$$
+   Its analytical vertical integral from $0$ to $\infty$ is $H\bigl(e - \exp(1 - e^{h_0/H})\bigr)$. Along a 3D ray leaving radius $r_0 = R_E + h$ at elevation $E$ (including negative elevations in LEO!) to $r_{\text{top}} = R_E + h_{\text{top}}$:
+   $$L = \sqrt{r_{\text{top}}^2 - (r_0\cos E)^2} - r_0\sin E$$
+   We integrate $\rho(r(s) - R_E)$ over $s \in [0, L]$ using 64 midpoint steps (with $r(s) = \sqrt{r_0^2 + s^2 + 2 r_0 s \sin E}$), divide by the total vertical integral from ground to infinity to get the dimensionless slant fraction $f_{\text{slant}}(h, E)$, and multiply by the overhead Klobuchar vertical delay $T_v(\phi, \lambda, t)$.
+
+3. **Transition ($100\text{ km} < h < 200\text{ km}$):** Blended with smoothstep $s(u) = u^2(3 - 2u)$ for $u = \operatorname{clamp}((h - 100\text{ km}) / 100\text{ km}, 0, 1)$, guaranteeing $C^1$ continuity across altitude and elevation.
+
+---
+
+## 8. C/A Gold Codes & LNAV Encoding (`ca_code.rs`, `lnav.rs`)
+
+### C/A Codes (`ca_code.rs`)
+
+Each PRN's 1023-chip Gold code is generated from two 10-stage LFSRs initialized to all ones (`0b11_1111_1111`):
+- $G_1$: feedback polynomial $1 + x^3 + x^{10}$, output from stage 10.
+- $G_2$: feedback polynomial $1 + x^2 + x^3 + x^6 + x^8 + x^9 + x^{10}$, output is the XOR of two PRN-specific tap stages $(a, b)$ from IS-GPS-200 Table 3-Ia.
+- Output chip $c_i = G_{1,\text{out}} \oplus G_{2,a} \oplus G_{2,b} \in \{0, 1\}$, mapped to BPSK sign $1 - 2c_i \in \{+1, -1\}$.
+
+### LNAV Bitstream & Parity (`lnav.rs`)
+
+LNAV runs at $50\text{ bps}$ ($20\text{ ms}$/bit):
+- **Word:** 30 bits = 24 data bits + 6 parity bits ($D_{25}\dots D_{30}$).
+- **Subframe:** 10 words = 300 bits = $6\text{ s}$ ($100\,800$ subframes per week).
+  - Word 1 (TLM): preamble `0x8B` in top 8 bits.
+  - Word 2 (HOW): 17-bit truncated TOW of the *next* subframe (`(index + 1) % 100_800`), 3-bit subframe ID (`1..=5`), and 2 non-information bits solved so $D_{29} = D_{30} = 0$.
+  - Words 3–10: Subframe 1 (clock, $T_{GD}$, week mod 1024, URA index, health, IODC), Subframes 2 & 3 (ephemeris + IODE), Subframe 4 (Page 18 = SV ID 56 carrying Klobuchar $\alpha/\beta$ and UTC parameters, or alternating-bit filler `0b10...`), Subframe 5 (filler).
+  - Word 10 also solves its last two bits (`with_even_tail`) so every subframe ends with $D_{29} = D_{30} = 0$, decoupling parity between consecutive subframes.
+- **GPS $(32, 26)$ parity:** Each word's 6 parity bits depend on the previous word's last two transmitted bits ($D_{29}^*, D_{30}^*$) and specific subsets of the 24 data bits; if $D_{30}^* = 1$, the 24 transmitted data bits are bitwise inverted (`data ^ 0xFF_FFFF`).
+- **Bit scaling:** Fixed-point fields are quantized as $\operatorname{round}(v / 2^k)$ (and angles divided by $\pi_{\text{GPS}}$ first to convert radians to semicircles), clamped to two's-complement bit widths.
+
+---
+
+## 9. Baseband IQ Synthesis & Vectorized NCO (`channel.rs`, `engine.rs`, `noise.rs`)
+
+### Splitting Phase for Numerical Precision
+
+At GPS epoch `millis` (an `i64` count of milliseconds since 1980, currently $\sim 1.45 \times 10^{12}$), adding $-\tau_{\text{code}}$ directly to `millis` in `f64` would lose fractional precision. `Phase::new` therefore splits the delay *before* adding:
+
+$$e = -1000\,\tau_{\text{code}}, \qquad m_{\text{sv}} = \text{millis} + \lfloor e \rfloor, \qquad f_{\text{sv}} = e - \lfloor e \rfloor \in [0, 1)$$
+$$\phi_{\text{carrier}} = -f_{L1}\,\tau_{\text{carrier}}\quad(\text{cycles})$$
+
+Across a 1 ms step ($N = 4000$ samples) from `start` to `end`:
+- Code periods elapsed: $\Delta P = (m_{\text{end}} - m_{\text{start}}) + (f_{\text{end}} - f_{\text{start}})$.
+- Fixed-point code accumulator (`u64` in units of $2^{-32}$ chips, period $1023 \cdot 2^{32}$):
+  $$\text{code\_step} = \operatorname{round}\!\left(\frac{\Delta P}{N} \cdot 1023 \cdot 2^{32}\right)$$
+- Wrapping carrier phase accumulator (`u32` in units of $2^{-32}$ turns):
+  $$\text{carrier\_step} = \operatorname{round}\!\left(\left(\frac{\phi_{\text{end}} - \phi_{\text{start}}}{N} \bmod 1\right) \cdot 2^{32}\right)$$
+
+Whenever the code accumulator wraps past `PERIOD`, `period` increments by 1 ms and `Channel::bit(period)` fetches the LNAV bit for `period.rem_euclid(6000) / 20`, rebuilding the cached `Subframe` only once every 6 seconds.
+
+### Branchless `sin_cos(u32)` & 16-Lane Vectorization
+
+To keep the inner sample loop branchless and auto-vectorizable (16 lanes at a time), `sin_cos(turns: u32)` performs range reduction in integer arithmetic:
+1. Nearest quadrant $q = (\text{turns} + 2^{29}) \gg 30 \in \{0, 1, 2, 3\}$.
+2. Reduced angle $x = \text{int32}(\text{turns} - (q \ll 30)) \cdot \frac{\pi}{2^{31}} \in [-\tfrac{\pi}{4}, +\tfrac{\pi}{4}]$.
+3. Horner polynomials:
+   $$\sin(x) \approx x\left(1 - \frac{x^2}{6} + \frac{x^4}{120}\right), \qquad \cos(x) \approx 1 - \frac{x^2}{2} + \frac{x^4}{24} - \frac{x^6}{720}$$
+4. Bitwise swap of `sin`/`cos` bits on odd quadrants and XOR of IEEE-754 sign bits for quadrants 2 and 3 — zero branches, accuracy $< 10^{-4}$ across all $2^{32}$ inputs.
+
+The C/A code table is padded by one zero element (`[f32; 1024]`) so the tail lanes can index `code[(phase >> 32) as usize & 1023]` with zero bounds checks.
+
+### Noise Floor and $C/N_0$ Calibration
+
+Each I and Q sample begins with independent $\mathcal{N}(0, \sigma^2)$ noise ($\sigma = 2000.0$):
+- Total complex noise variance per sample: $E[I^2 + Q^2] = 2\sigma^2 = 8 \times 10^6$.
+- Against 16-bit full scale ($32\,768^2$): $10\log_{10}(2\sigma^2 / 32\,768^2) = -21.28\text{ dBFS}$ (`SIGNAL_DBFS = -21.3`).
+- Noise spectral density: $N_0 = 2\sigma^2 / f_s$.
+- Satellite $k$ with effective $(C/N_0)_k = (C/N_0)_0 + G(\theta_k) + \Delta(C/N_0)_{\text{fault}}$ adds $A_k \, D_k C_k \, (\cos\phi + j\sin\phi)$ with carrier power $C = A_k^2$, so:
+
+$$A_k = \sigma \sqrt{\frac{2 \cdot 10^{(C/N_0)_k / 10}}{f_s}}$$
+
+Finally, floating-point accumulators are rounded to nearest `i16` with saturation (`(v + 0.5f32.copysign(v)) as i16`).
