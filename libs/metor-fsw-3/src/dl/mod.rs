@@ -23,8 +23,8 @@ use crate::pack::def::{Instance, PackDef, PackSystemDef};
 use crate::system::SystemDef;
 use crate::wasm::{Trap, WasmError, WasmPack};
 
-pub(crate) use pack::{is_loaded, is_verified, mark_verified};
 pub use pack::{DlPack, DlStep};
+pub(crate) use pack::{is_loaded, is_verified, mark_verified};
 pub use pack_ref::{PackKind, PackRef, WASM_TRIPLE, cdylib_name, triple, wasm_name};
 
 /// An error from opening a pack.

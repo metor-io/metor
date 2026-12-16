@@ -44,7 +44,12 @@ pub fn frame(input: TokenStream) -> TokenStream {
     let frame_name = crate::record_name(&raw.ident, raw.name);
     let depth = crate::depth_const(raw.depth);
 
-    let stamp = match crate::single_timestamp(&fields, "#[fsw(timestamp)]", |f| f.timestamp, |f| &f.ident) {
+    let stamp = match crate::single_timestamp(
+        &fields,
+        "#[fsw(timestamp)]",
+        |f| f.timestamp,
+        |f| &f.ident,
+    ) {
         Ok(Some(stamp)) => stamp,
         Ok(None) => {
             return syn::Error::new_spanned(

@@ -152,7 +152,15 @@ pub unsafe fn def(
     crate::panic::catch(|| {
         with_table(build, |table| {
             // SAFETY: the caller's contract.
-            unsafe { write_json(dst, capacity, written, &PackDef::from_table(table), DefStatus::Ok) }
+            unsafe {
+                write_json(
+                    dst,
+                    capacity,
+                    written,
+                    &PackDef::from_table(table),
+                    DefStatus::Ok,
+                )
+            }
         })
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -186,7 +194,9 @@ pub unsafe fn system_def(
             // SAFETY: the caller's contract.
             Ok(def) => unsafe { write_json(dst, capacity, written, &def, DefStatus::Ok) },
             // SAFETY: the caller's contract.
-            Err(source) => unsafe { write_json(dst, capacity, written, &source, DefStatus::Refused) },
+            Err(source) => unsafe {
+                write_json(dst, capacity, written, &source, DefStatus::Refused)
+            },
         }
     })
     .unwrap_or(DefStatus::Panicked) as u32
@@ -395,7 +405,11 @@ fn make_step(
         let mut threads = Threads::deterministic();
         let step = make(&mut threads)?;
         let groups: Vec<TurnedGroup> = threads.into_turned().collect();
-        if groups.is_empty() { Ok(step) } else { Ok(Box::new(Turning { groups, step })) }
+        if groups.is_empty() {
+            Ok(step)
+        } else {
+            Ok(Box::new(Turning { groups, step }))
+        }
     })
 }
 

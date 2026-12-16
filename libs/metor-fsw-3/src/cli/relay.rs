@@ -99,8 +99,9 @@ impl Relay {
                 line,
             } => {
                 let at = file.zip(line).map(|(file, line)| Location { file, line });
-                self.ui
-                    .emit(Event::Diagnostic(&*diagnostic::from_parts(code, message, help, at)));
+                self.ui.emit(Event::Diagnostic(&*diagnostic::from_parts(
+                    code, message, help, at,
+                )));
             }
             WireEvent::Ended { targets } => {
                 let rows: Vec<TargetSummary> = targets

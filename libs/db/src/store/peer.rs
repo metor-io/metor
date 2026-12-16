@@ -117,7 +117,8 @@ impl PeerStore {
             Some(client) => client,
             None => {
                 let (client, info) = self.dial().await?;
-                let heads = info.protocol_version >= 8 && info.features & FEATURE_UNSEALED_HEAD != 0;
+                let heads =
+                    info.protocol_version >= 8 && info.features & FEATURE_UNSEALED_HEAD != 0;
                 self.heads.store(heads, Ordering::Relaxed);
                 client
             }
@@ -303,7 +304,11 @@ impl NodeStore for PeerStore {
                     offset: chunk.offset,
                     payload: chunk.bytes.to_vec(),
                 };
-                match bounded(REPLY_TIMEOUT, client.send((&msg).with_request_id(BULK_REQ_ID))).await
+                match bounded(
+                    REPLY_TIMEOUT,
+                    client.send((&msg).with_request_id(BULK_REQ_ID)),
+                )
+                .await
                 {
                     Ok((Ok(()), _)) => {}
                     Ok((Err(err), _)) => return Err(unavailable(err)),
@@ -339,7 +344,12 @@ impl NodeStore for PeerStore {
                 start_ts: key.start_ts,
                 chunk_bytes: CHUNK_BYTES as u32,
             };
-            match bounded(REPLY_TIMEOUT, client.send((&req).with_request_id(BULK_REQ_ID))).await {
+            match bounded(
+                REPLY_TIMEOUT,
+                client.send((&req).with_request_id(BULK_REQ_ID)),
+            )
+            .await
+            {
                 Ok((Ok(()), _)) => {}
                 Ok((Err(err), _)) => return Err(unavailable(err)),
                 Err(timeout) => return Err(unavailable(timeout)),

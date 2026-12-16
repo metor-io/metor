@@ -283,7 +283,11 @@ fn render_template(
 
 /// Renders `metor_config/_generated.py` from the built-in systems in `table`.
 pub fn render_builtins(table: &SystemTable) -> Result<String, PackDevError> {
-    render_template("builtins", BUILTINS_TEMPLATE, builtin_view(&PackDef::from_table(table)))
+    render_template(
+        "builtins",
+        BUILTINS_TEMPLATE,
+        builtin_view(&PackDef::from_table(table)),
+    )
 }
 
 fn builtin_view(def: &PackDef) -> BuiltinModule {
@@ -1044,7 +1048,10 @@ mod tests {
         crate::builtins::register_builtins(&mut table).expect("the builtins register");
         let text = render_builtins(&table).expect("renders");
         assert!(
-            text.contains(&format!("CONFIG_VERSION = {}\n", crate::deploy::CONFIG_VERSION)),
+            text.contains(&format!(
+                "CONFIG_VERSION = {}\n",
+                crate::deploy::CONFIG_VERSION
+            )),
             "{text}"
         );
         assert!(
@@ -1083,10 +1090,7 @@ mod tests {
         assert!(!dylib.contains("wasm"), "{dylib}");
         reference.kind = PackKind::Wasm(Default::default());
         let wasm = render(&reference, &def).expect("renders");
-        assert!(
-            wasm.contains("    wasm=True,\n)"),
-            "{wasm}"
-        );
+        assert!(wasm.contains("    wasm=True,\n)"), "{wasm}");
     }
 
     #[test]

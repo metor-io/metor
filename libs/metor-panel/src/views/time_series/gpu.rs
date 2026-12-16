@@ -1419,8 +1419,10 @@ impl PlotRenderState {
                 return None;
             }
             self.in_flight.store(true, Ordering::Release);
-            if let Pending::Readback { staging, .. } = &pending {
-                gpu.pending_maps.push(staging.clone());
+            match &pending {
+                Pending::Readback { staging, .. } => gpu.pending_maps.push(staging.clone()),
+                #[cfg(target_os = "macos")]
+                Pending::Surface(_) => {}
             }
             Some(ReadbackHandle {
                 pending,
@@ -3204,8 +3206,9 @@ mod tests {
                 msaa_view(&device, w, h),
             );
             let span = 60_000_000_i64;
-            let (mut submit, mut readback, mut image, mut upload, mut surface) =
-                (0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut submit, mut readback, mut image, mut upload) = (0.0, 0.0, 0.0, 0.0);
+            #[cfg(target_os = "macos")]
+            let mut surface = 0.0;
             let frames = 60;
             for f in 0..frames {
                 let min_x = start_us + 100_000_000 + f * 100_000;

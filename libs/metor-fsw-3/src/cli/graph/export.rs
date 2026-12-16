@@ -80,7 +80,11 @@ pub fn json(targets: &[Target<'_>], links: &[Link]) -> Value {
 /// `port`, or `output → input` where the names differ.
 fn label(wiring: &Wiring<'_>, edge: &Edge) -> String {
     let (output, input) = wiring.ports(edge);
-    if output == input { output.to_string() } else { format!("{output} → {input}") }
+    if output == input {
+        output.to_string()
+    } else {
+        format!("{output} → {input}")
+    }
 }
 
 /// Text safe inside a Mermaid string or edge label.

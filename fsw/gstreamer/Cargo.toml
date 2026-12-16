@@ -33,3 +33,6 @@ enabled = false
 install_subdir = "gstreamer-1.0"
 versioning = false
 import_library = false
+
+[lints]
+workspace = true

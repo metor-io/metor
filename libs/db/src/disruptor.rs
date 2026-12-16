@@ -987,7 +987,10 @@ mod tests {
         drop(write);
         // While the reader has not yet drained the wrapped grant, a subsequent
         // grant must still observe backpressure.
-        assert_eq!(disruptor.try_grant(40).err(), Some(DisruptorError::WouldBlock));
+        assert_eq!(
+            disruptor.try_grant(40).err(),
+            Some(DisruptorError::WouldBlock)
+        );
         let got = reader.try_next().unwrap();
         assert_eq!(got.len(), 70);
         assert!(got.iter().all(|&b| b == 2));

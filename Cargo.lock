@@ -7643,7 +7643,6 @@ dependencies = [
  "parquet",
  "postcard",
  "postcard-c-codegen",
- "postcard-dyn",
  "postcard-schema",
  "rustfft",
  "serde",

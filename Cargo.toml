@@ -90,8 +90,6 @@ metor-component.path = "libs/metor-component"
 metor-adcs.path = "libs/metor-adcs"
 nox.path = "libs/nox"
 nox.default-features = false
-nox-frames.path = "libs/nox-frames"
-wmm.path = "libs/wmm"
 # gpui comes from our fork of zed-industries/gpui (metor-io/gpui, branch metor/main: upstream
 # plus zero-copy plot surfaces, cached-view fixes, Metal backdrop blur and long press as a
 # secondary click) at a pinned rev. Bump `rev` here and in the gpui `[patch.crates-io]` entry

@@ -312,7 +312,11 @@ impl DlSlot {
     fn check_adapter(&self, pack: &Pack, candidate: &Resolved) -> Result<(), LoadError> {
         let adapter = self.instance.adapter.as_ref();
         let mut systems = pack.descriptor().systems.iter();
-        if systems.any(|s| s.ty == candidate.ty && s.kind.accepts(adapter)) { Ok(()) } else { Err(LoadError::Adapter(candidate.name.clone())) }
+        if systems.any(|s| s.ty == candidate.ty && s.kind.accepts(adapter)) {
+            Ok(())
+        } else {
+            Err(LoadError::Adapter(candidate.name.clone()))
+        }
     }
 
     /// Creates candidate `index` on the slot's rings.

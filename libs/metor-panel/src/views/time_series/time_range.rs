@@ -244,10 +244,10 @@ impl FromStr for TimeRangeBehavior {
 
         // "LAST Xunit" shorthand
         let lower = s.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("last ") {
-            if let Ok(Offset::Latest(dur)) = format!("- {}", rest.trim()).parse::<Offset>() {
-                return Ok(TimeRangeBehavior::last(dur));
-            }
+        if let Some(rest) = lower.strip_prefix("last ")
+            && let Ok(Offset::Latest(dur)) = format!("- {}", rest.trim()).parse::<Offset>()
+        {
+            return Ok(TimeRangeBehavior::last(dur));
         }
 
         // "offset ↔ offset" form

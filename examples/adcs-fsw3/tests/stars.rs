@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use adcs_contracts::{AttitudeEstimate, BodyState, V3};
 use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::cli::run::prepare;
+use metor_fsw_3::cli::ui::Ui;
 use metor_fsw_3::coordinator::{
     BuildOptions, Clock, Coordinator, CoordinatorConfig, InputConfig, PortRef, SystemConfig,
 };
@@ -67,7 +68,8 @@ fn config() -> &'static CoordinatorConfig {
     static CONFIG: OnceLock<CoordinatorConfig> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let deployment = prepare(Some(&manifest.join("sim.py"))).expect("sim.py evaluates");
+        let deployment =
+            prepare(Some(&manifest.join("sim.py")), &Ui::silent()).expect("sim.py evaluates");
         let mut config = deployment
             .targets
             .into_iter()

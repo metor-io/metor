@@ -306,7 +306,7 @@ pub fn format_duration(us: i64) -> String {
         ("s", 1_000_000),
         ("ms", 1_000),
     ] {
-        if us >= divisor && us % divisor == 0 {
+        if us >= divisor && us.is_multiple_of(divisor) {
             return format!("{}{unit}", us / divisor);
         }
     }

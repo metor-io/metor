@@ -36,8 +36,8 @@ impl DU {
         let q = body.pos.angular();
         let q_inv = q.inverse();
         let inertia = body.inertia.inertia_diag();
-        let omega_b = &q_inv * body.vel.angular();
-        let torque_b = &q_inv * force.torque();
+        let omega_b = q_inv * body.vel.angular();
+        let torque_b = q_inv * force.torque();
         let ang_accel_b = (torque_b - omega_b.cross(&(inertia * omega_b))) / inertia;
         let accel = SpatialMotion::new(q * ang_accel_b, force.force() / body.inertia.mass());
         DU {
@@ -154,7 +154,7 @@ mod tests {
         // SpatialMotion` quaternion update is first-order inside the RK4 combination, so the
         // invariants drift at ~1e-7 relative over this run. The pre-fix dynamics drift at O(1).
         let (l, ke) = invariants(&body);
-        let l_err: f64 = (l - l0.clone()).norm().into_buf();
+        let l_err: f64 = (l - l0).norm().into_buf();
         let l_mag: f64 = l0.norm().into_buf();
         assert!(l_err / l_mag < 1e-5, "L_w drifted: {}", l_err / l_mag);
         assert!(

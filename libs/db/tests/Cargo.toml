@@ -3,7 +3,7 @@ name = "metor-db-tests"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[dev-dependencies]
 metor-db = { path = ".." }
 stellarator = { path = "../../stellarator" }
 metor-proto = { path = "../../metor-proto" }
@@ -17,3 +17,6 @@ zerocopy = "0.8"
 arrow.version = "54"
 postcard-schema = "0.2"
 postcard = "1"
+
+[lints]
+workspace = true

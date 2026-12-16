@@ -48,3 +48,6 @@ hifitime.version = "4.0"
 hifitime.optional = true
 
 facet = { version = "0.44.3", optional = true, default-features = false }
+
+[lints]
+workspace = true

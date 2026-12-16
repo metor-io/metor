@@ -77,7 +77,11 @@ pub fn doctor(ui: &Ui) -> Result<(), RunError> {
         .filter(|check| check.status == Status::Failed)
         .map(|check| check.name)
         .collect();
-    if failed.is_empty() { Ok(()) } else { Err(RunError::Doctor(failed.join(", "))) }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(RunError::Doctor(failed.join(", ")))
+    }
 }
 
 /// The directory of the nearest `target.py`, or the working directory.
@@ -230,11 +234,15 @@ fn has_rlib(dir: &str) -> bool {
 }
 
 fn judge_wasm32(installed: bool) -> Check {
-    if installed { Check::ok("wasm32", "installed") } else { Check::failed(
-        "wasm32",
-        "not installed",
-        format!("rustup target add {WASM_TRIPLE}"),
-    ) }
+    if installed {
+        Check::ok("wasm32", "installed")
+    } else {
+        Check::failed(
+            "wasm32",
+            "not installed",
+            format!("rustup target add {WASM_TRIPLE}"),
+        )
+    }
 }
 
 #[cfg(test)]

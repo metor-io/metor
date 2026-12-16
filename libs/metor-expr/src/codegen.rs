@@ -932,8 +932,10 @@ impl<'a> Emitter<'a> {
         }
         if let Some(at) = self
             .descriptors
-            .chunks_exact(DESC_BYTES as usize)
-            .position(|existing| existing == bytes)
+            .as_chunks::<{ DESC_BYTES as usize }>()
+            .0
+            .iter()
+            .position(|existing| bytes == existing)
         {
             return self.layout.descriptors + at as u32 * DESC_BYTES;
         }

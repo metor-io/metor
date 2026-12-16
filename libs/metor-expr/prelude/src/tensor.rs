@@ -48,7 +48,8 @@ fn broadcast_strides(src: &[usize], dst_rank: usize) -> [usize; MAX_RANK] {
 
 fn elementwise(desc: &EwDesc, op: fn(f64, f64) -> f64) {
     let rank = desc.rank as usize;
-    let (mut a_raw, mut b_raw, mut o_raw) = ([0usize; MAX_RANK], [0usize; MAX_RANK], [0usize; MAX_RANK]);
+    let (mut a_raw, mut b_raw, mut o_raw) =
+        ([0usize; MAX_RANK], [0usize; MAX_RANK], [0usize; MAX_RANK]);
     let a_rank = shape_of(&desc.a_shape, rank, &mut a_raw);
     let b_rank = shape_of(&desc.b_shape, rank, &mut b_raw);
     let o_rank = shape_of(&desc.out_shape, rank, &mut o_raw);
@@ -57,8 +58,18 @@ fn elementwise(desc: &EwDesc, op: fn(f64, f64) -> f64) {
     let out_shape = &o_raw[..o_rank];
 
     let count: usize = out_shape.iter().product::<usize>().max(1);
-    let a = unsafe { core::slice::from_raw_parts(desc.a as *const f64, a_shape.iter().product::<usize>().max(1)) };
-    let b = unsafe { core::slice::from_raw_parts(desc.b as *const f64, b_shape.iter().product::<usize>().max(1)) };
+    let a = unsafe {
+        core::slice::from_raw_parts(
+            desc.a as *const f64,
+            a_shape.iter().product::<usize>().max(1),
+        )
+    };
+    let b = unsafe {
+        core::slice::from_raw_parts(
+            desc.b as *const f64,
+            b_shape.iter().product::<usize>().max(1),
+        )
+    };
     let out = unsafe { core::slice::from_raw_parts_mut(desc.out as *mut f64, count) };
 
     let av = ArrayView::from_buf_shape_unchecked(a, a_shape);

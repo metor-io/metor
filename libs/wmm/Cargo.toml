@@ -16,3 +16,6 @@ approx = "0.5"
 [build-dependencies]
 bindgen = "0.70.1"
 cc = "1.0.97"
+
+[lints]
+workspace = true

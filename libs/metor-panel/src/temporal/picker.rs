@@ -406,11 +406,11 @@ impl Provider {
         if !self.live() || self.conflict(&super::config(cx)) {
             return;
         }
-        if let Ok((action, _)) = self.action(query, cx) {
-            if apply_action(action, cx).is_ok() {
-                // Our own live changes must not look like an external edit on Enter.
-                *self.base.borrow_mut() = super::config(cx);
-            }
+        if let Ok((action, _)) = self.action(query, cx)
+            && apply_action(action, cx).is_ok()
+        {
+            // Our own live changes must not look like an external edit on Enter.
+            *self.base.borrow_mut() = super::config(cx);
         }
     }
 

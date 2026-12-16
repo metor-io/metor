@@ -13,9 +13,7 @@ use metor_proto::types::Timestamp;
 
 use super::arena::Arena;
 use super::cap::{Cap, Handle, Interface};
-use super::{
-    Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token,
-};
+use super::{Cqe, DEFAULT_OPS, Errno, Io, IoError, IoInit, Op, RawHandle, Span, Sqe, Token};
 use crate::coordinator::MakeError;
 use crate::port::{Input, Output, ring_capacity};
 use crate::record::Record;
