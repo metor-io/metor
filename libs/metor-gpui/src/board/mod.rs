@@ -1242,7 +1242,6 @@ impl<D: BoardDelegate> Render for Board<D> {
         self.apply_reveal(window, cx);
         self.follow_drag(window, cx);
 
-        let theme = theme(cx);
         let board = cx.entity_id();
         let refused = self.drop_target().is_some_and(|t| !t.allowed);
         let content = match self.layout.lanes.clone() {
@@ -1254,7 +1253,6 @@ impl<D: BoardDelegate> Render for Board<D> {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg_primary)
             .on_drag_move(
                 cx.listener(move |_, event: &DragMoveEvent<CardDrag<D::Card>>, _, cx| {
                     if event.drag(cx).board == board {
