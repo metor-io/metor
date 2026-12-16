@@ -8,3 +8,6 @@ std = []
 
 [dependencies]
 zerocopy = "0.8.56"
+
+[lints]
+workspace = true

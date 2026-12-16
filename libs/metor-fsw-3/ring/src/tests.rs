@@ -268,6 +268,7 @@ fn test_concurrent_reader_churn() {
 fn test_raw_attach_roundtrip() {
     let rb = ring(1024, 4);
     let (base, len) = rb.region();
+    // SAFETY: `rb` keeps the region alive and initialized past `raw`.
     let raw = unsafe { RingBuffer::attach_raw(base, len) }.unwrap();
     {
         let mut vr = raw.view(NoWake).unwrap();
@@ -289,6 +290,7 @@ fn test_raw_attach_recovers_geometry() {
     rb.writer(NoWake).unwrap().try_write(b"x").unwrap();
 
     let (base, len) = rb.region();
+    // SAFETY: `rb` keeps the region alive and initialized past `raw`.
     let raw = unsafe { RingBuffer::attach_raw(base, len) }.unwrap();
 
     assert_eq!(raw.committed(), rb.committed());
@@ -344,6 +346,7 @@ fn test_mmap_roundtrip() {
     w.try_write(b"shared memory").unwrap();
     assert_eq!(read(&mut v).as_deref(), Some(&b"shared memory"[..]));
 
+    // SAFETY: `rb` created the file, which nothing resizes while it is mapped.
     let attached = unsafe { RingBuffer::attach_mmap(&path) }.unwrap();
     assert_eq!(attached.committed(), rb.committed());
 }
@@ -397,6 +400,7 @@ fn test_second_writer_rejected() {
 fn test_writer_claim_shared_across_attach() {
     let rb = ring(256, 1);
     let (base, len) = rb.region();
+    // SAFETY: `rb` keeps the region alive and initialized past `raw`.
     let raw = unsafe { RingBuffer::attach_raw(base, len) }.unwrap();
 
     let w1 = rb.writer(NoWake).unwrap();
@@ -541,9 +545,9 @@ fn test_attach_mmap_rejects_truncated_file() {
         (64, "shorter than its header"),
     ] {
         truncate(len);
-        let err = unsafe { RingBuffer::attach_mmap(&path) }
-            .err()
-            .expect("truncated file must be rejected");
+        // SAFETY: the attach rejects the file before reading past its end.
+        let err =
+            unsafe { RingBuffer::attach_mmap(&path) }.expect_err("truncated file must be rejected");
         assert!(err.to_string().contains(message), "{err}");
     }
 }

@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (git-ignored) and fill in, or pass as TF_VAR_* env vars.
+#
+# Connection (optional if METOR_CI_API_URL and METOR_CI_TOKEN are exported):
+# endpoint = "http://127.0.0.1"
+
+# Webhook secret (also paste this into metor-io/metor -> Settings -> Webhooks -> Secret).
+# Increment `github_webhook_secret_version` whenever you rotate `github_webhook_secret`.
+github_webhook_secret         = "replace-with-random-secret"
+github_webhook_secret_version = 1

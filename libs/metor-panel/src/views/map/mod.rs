@@ -667,17 +667,15 @@ impl Render for Map {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    let delta = event.delta.pixel_delta(px(20.0));
-                    let zoom_amount = f64::from(f32::from(-delta.y)) / 200.0;
-                    let factor = (1.0 + zoom_amount).clamp(0.5, 2.0);
-                    let cursor = this.local(event.position);
-                    this.camera.zoom_at(cursor, this.size(), factor);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                let zoom_amount = f64::from(f32::from(-delta.y)) / 200.0;
+                let factor = (1.0 + zoom_amount).clamp(0.5, 2.0);
+                let cursor = this.local(event.position);
+                this.camera.zoom_at(cursor, this.size(), factor);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(map_canvas.size_full());
 
         // Every tile provider's terms require visible attribution wherever

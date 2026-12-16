@@ -66,3 +66,6 @@ check-cfg = [
   'cfg(loom)',
   'cfg(maitake_ultraverbose)'
 ]
+
+[lints.clippy]
+doc_overindented_list_items = "allow"

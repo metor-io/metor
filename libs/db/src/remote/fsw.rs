@@ -107,10 +107,7 @@ mod tests {
 
     type InboundLog = Arc<StdMutex<Vec<(PacketId, Vec<u8>)>>>;
 
-    fn fake_fsw(
-        listener: stellarator::net::TcpListener,
-        command_ids: Vec<PacketId>,
-    ) -> InboundLog {
+    fn fake_fsw(listener: stellarator::net::TcpListener, command_ids: Vec<PacketId>) -> InboundLog {
         let inbound: InboundLog = Arc::new(StdMutex::new(Vec::new()));
         let seen = inbound.clone();
         stellarator::struc_con::stellar(move || async move {

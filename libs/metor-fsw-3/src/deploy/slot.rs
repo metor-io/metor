@@ -197,7 +197,8 @@ impl SlotCx {
         let within = |e: String| self.fail(format!("`{candidate}`: {e}"));
         let put = store::put(store, &artifact).map_err(|e| within(e.to_string()))?;
         // SAFETY: `put.path` was just copied into the content-addressed store.
-        let opened = unsafe { Pack::open(&put.path, pack.kind) }.map_err(|e| within(e.to_string()))?;
+        let opened =
+            unsafe { Pack::open(&put.path, pack.kind) }.map_err(|e| within(e.to_string()))?;
         let def = self
             .def(&opened, ty, params)
             .map_err(|e| within(e.to_string()))?;

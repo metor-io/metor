@@ -9,3 +9,6 @@ std = ["alloc"]
 alloc = []
 
 [dependencies]
+
+[lints]
+workspace = true

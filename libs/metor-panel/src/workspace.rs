@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Entity, Pixels, TitlebarOptions, WeakEntity, Window,
+    App, AppContext as _, Bounds, Entity, Pixels, Task, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowHandle, WindowId, WindowOptions, point, px, size,
 };
 use metor_db::DB;
@@ -122,13 +122,16 @@ pub(crate) fn any_window_has_items(cx: &App) -> bool {
 /// pane. `show_picker_if_disconnected` greets a fresh session with the
 /// connection picker, wanted at boot and dock reopen but not for a window
 /// that exists only to hold content.
+///
+/// gpui opens windows asynchronously: the task ends once it is open, or with `None` if it
+/// couldn't be, and dropping the task cancels it.
 pub(crate) fn open_panel_window(
     db: Arc<DB>,
     bounds: Option<Bounds<Pixels>>,
     tiles: Option<Entity<TileGroup>>,
     show_picker_if_disconnected: bool,
     cx: &mut App,
-) -> Option<WindowHandle<AppRoot>> {
+) -> Task<Option<WindowHandle<AppRoot>>> {
     let bounds = bounds
         .filter(|b| bounds_visible(b, &display_bounds(cx)))
         .unwrap_or_else(|| Bounds::centered(None, size(px(1024.), px(600.)), cx));
@@ -136,80 +139,83 @@ pub(crate) fn open_panel_window(
     // focus, so a run started from a terminal (a benchmark, a profile) draws
     // without anyone bringing it forward. macOS stops drawing covered windows.
     let foreground = std::env::var_os("METOR_FOREGROUND").is_some_and(|v| v != "0");
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(if foreground {
-                    WindowBounds::Maximized(bounds)
-                } else {
-                    WindowBounds::Windowed(bounds)
-                }),
-                kind: if foreground {
-                    gpui::WindowKind::Floating
-                } else {
-                    gpui::WindowKind::Normal
-                },
-                // `appears_transparent` hides the native titlebar on macOS
-                // (leaving the traffic lights) and on Windows (leaving nothing —
-                // the app draws its own controls).
-                titlebar: Some(TitlebarOptions {
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(8.0))),
-                    ..Default::default()
-                }),
-                // Linux-only: request client-side decorations; the window root
-                // wraps itself in resize borders and a shadow via
-                // `window_controls::client_side_decorations`.
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                // macOS would otherwise drag the window from anywhere in the
-                // titlebar strip, taking the pointer from the tabs that live
-                // there. The window root moves the window itself instead.
-                app_owns_titlebar_drag: true,
-                // The side tabs show the desktop blurred through; everything
-                // else paints opaque over it.
-                window_background: if cfg!(target_os = "macos") {
-                    gpui::WindowBackgroundAppearance::Transparent
-                } else {
-                    gpui::WindowBackgroundAppearance::Opaque
-                },
-                app_id: Some("metor-panel".into()),
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(if foreground {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }),
+            kind: if foreground {
+                gpui::WindowKind::Floating
+            } else {
+                gpui::WindowKind::Normal
+            },
+            // `appears_transparent` hides the native titlebar on macOS
+            // (leaving the traffic lights) and on Windows (leaving nothing —
+            // the app draws its own controls).
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(8.0))),
                 ..Default::default()
+            }),
+            // Linux-only: request client-side decorations; the window root
+            // wraps itself in resize borders and a shadow via
+            // `window_controls::client_side_decorations`.
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            // macOS would otherwise drag the window from anywhere in the
+            // titlebar strip, taking the pointer from the tabs that live
+            // there. The window root moves the window itself instead.
+            app_owns_titlebar_drag: true,
+            // The side tabs show the desktop blurred through; everything
+            // else paints opaque over it.
+            window_background: if cfg!(target_os = "macos") {
+                gpui::WindowBackgroundAppearance::Transparent
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
             },
-            move |window, cx| {
-                // Snapshot the layout while the closing window still counts:
-                // this is the only hook that runs before gpui drops it, and it
-                // is what lets closing the last window behave like quitting.
-                window.on_window_should_close(cx, |window, cx| {
-                    crate::connections::flush_layout_including(window, cx);
-                    crate::session::save_workspace(window_layout(window, cx), cx);
-                    true
-                });
-                let root = cx.new(|cx| AppRoot::new(db, tiles, show_picker_if_disconnected, cx));
-                #[cfg(target_os = "macos")]
-                {
-                    if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
-                        tracing::warn!(%error, "could not install the tab sidebar's backdrop");
-                    }
-                    root.update(cx, |_, cx| {
-                        cx.observe_global_in::<metor_gpui::ActiveTheme>(window, |_, window, cx| {
-                            crate::backdrop::retheme(window, &metor_gpui::theme(cx))
-                        })
-                        .detach()
-                    });
+            app_id: Some("metor-panel".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            // Snapshot the layout while the closing window still counts:
+            // this is the only hook that runs before gpui drops it, and it
+            // is what lets closing the last window behave like quitting.
+            window.on_window_should_close(cx, |window, cx| {
+                crate::connections::flush_layout_including(window, cx);
+                crate::session::save_workspace(window_layout(window, cx), cx);
+                true
+            });
+            let root = cx.new(|cx| AppRoot::new(db, tiles, show_picker_if_disconnected, cx));
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
+                    tracing::warn!(%error, "could not install the tab sidebar's backdrop");
                 }
-                cx.observe_release(&root, |_, cx| cx.refresh_windows())
-                    .detach();
-                let tiles = root.read(cx).tiles().clone();
-                register_window_tiles(window.window_handle().window_id(), &tiles, cx);
-                root
-            },
-        )
-        .inspect_err(|err| tracing::error!(%err, "open panel window failed"))
-        .ok();
-    if foreground && handle.is_some() {
-        cx.activate(true);
-    }
-    handle
+                root.update(cx, |_, cx| {
+                    cx.observe_global_in::<metor_gpui::ActiveTheme>(window, |_, window, cx| {
+                        crate::backdrop::retheme(window, &metor_gpui::theme(cx))
+                    })
+                    .detach()
+                });
+            }
+            cx.observe_release(&root, |_, cx| cx.refresh_windows())
+                .detach();
+            let tiles = root.read(cx).tiles().clone();
+            register_window_tiles(window.window_handle().window_id(), &tiles, cx);
+            root
+        },
+    );
+    cx.spawn(async move |cx| {
+        let handle = opened
+            .await
+            .inspect_err(|err| tracing::error!(%err, "open panel window failed"))
+            .ok()?;
+        if foreground {
+            cx.update(|cx| cx.activate(true));
+        }
+        Some(handle)
+    })
 }
 
 /// Serialize every open panel window into a [`WorkspaceLayout`] JSON
@@ -331,7 +337,7 @@ pub(crate) fn restore_workspace(
                 origin: point(px(x), px(y)),
                 size: size(px(w), px(h)),
             });
-            open_panel_window(db, bounds, Some(tiles), false, cx);
+            open_panel_window(db, bounds, Some(tiles), false, cx).detach();
         });
     }
     loaded
@@ -457,7 +463,7 @@ mod tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
-        cx.update(|cx| {
+        let opened = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
                 font_family: "monospace".into(),
@@ -467,7 +473,10 @@ mod tests {
             cx.set_global(crate::tiles::ItemRegistry::default());
             crate::inspector::edits::init(cx);
             crate::temporal::TemporalController::init(db.clone(), cx);
-            let window = open_panel_window(db.clone(), None, None, false, cx).unwrap();
+            open_panel_window(db.clone(), None, None, false, cx)
+        });
+        let window = cx.foreground_executor().block_test(opened).unwrap();
+        cx.update(|cx| {
             let json =
                 serde_json::to_string(&minimal_layout(crate::tiles::SUPPORTED_LAYOUT_VERSION))
                     .unwrap();

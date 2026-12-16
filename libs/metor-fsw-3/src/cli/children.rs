@@ -235,7 +235,11 @@ pub fn wait_all(mut children: Vec<TargetProcess>) -> Result<(), Vec<String>> {
         .filter(|(_, (exit, asked))| !**asked && !exit.is_some_and(|status| status.success()))
         .map(|(child, _)| child.namespace.clone())
         .collect();
-    if failed.is_empty() { Ok(()) } else { Err(failed) }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed)
+    }
 }
 
 /// Sends SIGINT to every child still running, and marks it as asked.

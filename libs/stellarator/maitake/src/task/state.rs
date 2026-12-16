@@ -169,11 +169,10 @@ impl State {
                 );
                 true
             }
+            // The `JoinHandle` was dropped after registering its waker. Nothing
+            // is joining, so the waker stays registered for `Task::drop` to free.
+            JoinWakerState::Waiting if !self.get(State::HAS_JOIN_HANDLE) => false,
             JoinWakerState::Waiting => {
-                debug_assert!(
-                    self.get(State::HAS_JOIN_HANDLE),
-                    "a task cannot have a join waker if it does not have a join handle!",
-                );
                 *should_wait = false;
                 self.set(State::JOIN_WAKER, JoinWakerState::Empty);
                 true

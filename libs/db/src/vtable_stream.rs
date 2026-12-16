@@ -53,7 +53,8 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
         .max();
     let table_len = table_len.unwrap_or(0);
     let table = FieldTable::new(vtable.fields.len(), table_len, id);
-    let mut _plans: Vec<stellarator::JoinHandleDropGuard<()>> = Vec::with_capacity(vtable.fields.len());
+    let mut _plans: Vec<stellarator::JoinHandleDropGuard<()>> =
+        Vec::with_capacity(vtable.fields.len());
     for (i, field) in vtable.fields.iter().enumerate() {
         let mut realized_op = vtable.realize(field.arg, None)?;
         let mut plan = vec![];
@@ -164,7 +165,8 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
             return Err(Error::Impeller(metor_proto::error::Error::InvalidOp));
         }
         let prim_type = component.schema.prim_type;
-        _plans.push(stellarator::spawn(handle_plan(plan, shard, timestamp, prim_type)).drop_guard());
+        _plans
+            .push(stellarator::spawn(handle_plan(plan, shard, timestamp, prim_type)).drop_guard());
     }
     // Send vtable before streaming
     {
@@ -411,7 +413,9 @@ impl RealTimeStage {
         let msg = &self.pending[self.offset..self.offset + msg_size];
         self.offset += msg_size;
         let timestamp = Timestamp(i64::from_le_bytes(
-            msg[..size_of::<Timestamp>()].try_into().expect("wrong size"),
+            msg[..size_of::<Timestamp>()]
+                .try_into()
+                .expect("wrong size"),
         ));
         let data = &msg[size_of::<Timestamp>()..];
         shard.with_buf(|shard| {

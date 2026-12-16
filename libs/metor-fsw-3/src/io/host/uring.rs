@@ -57,6 +57,16 @@ pub struct UringOs {
     done: Vec<OsDone>,
 }
 
+impl core::fmt::Debug for UringOs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UringOs")
+            .field("in_flight", &self.in_flight)
+            .field("closing", &self.closing.len())
+            .field("done", &self.done.len())
+            .finish()
+    }
+}
+
 impl UringOs {
     /// A backend for at most `ops` ops in flight.
     pub fn new(ops: usize) -> std::io::Result<Self> {
@@ -65,7 +75,9 @@ impl UringOs {
             .checked_mul(2)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(u32::checked_next_power_of_two)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops"))?;
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many io_uring ops")
+            })?;
         let slot = || Slot {
             // SAFETY: all-zero is a valid `Msg`; `entry` fills it before use.
             msg: unsafe { core::mem::zeroed::<Msg>() },
@@ -232,7 +244,7 @@ impl Drop for UringOs {
 
 /// What finished op `id` gives back, from the kernel's result `res`.
 fn finished(slots: &mut [Slot], id: OpId, res: i32) -> Result<Out, IoError> {
-    let slot = slots.get_mut(usize::from(id.index()));
+    let mut slot = slots.get_mut(usize::from(id.index()));
     let new_fd = slot.as_deref_mut().map(|s| core::mem::take(&mut s.new_fd));
     match (res, new_fd) {
         (..0, _) if res == -libc::ECANCELED => Err(IoError::Canceled),

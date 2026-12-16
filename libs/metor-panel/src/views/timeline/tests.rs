@@ -143,7 +143,7 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
             ));
             t.viewport = Some(Interval::new(0, 100_000_000));
             let before = temporal::config(cx);
-            let mut event = gpui::ScrollWheelEvent {
+            let mut event = gpui::ScrollEvent {
                 position: point(px(300.0), px(70.0)),
                 delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
                 ..Default::default()

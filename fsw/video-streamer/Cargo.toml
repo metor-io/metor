@@ -15,3 +15,6 @@ stellarator.path = "../../libs/stellarator"
 
 kdam.version = "0.6.2"
 kdam.features = ["gradient", "template", "unicode"]
+
+[lints]
+workspace = true

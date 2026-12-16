@@ -2,14 +2,18 @@
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, FocusHandle, Hsla, InputHandler, IntoElement, KeyDownEvent, Pixels,
-    Point, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas, fill, point,
-    px, size,
+    App, Bounds, ClipboardItem, DispatchPhase, FocusHandle, HitboxBehavior, Hsla, InputHandler,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas,
+    fill, point, px, size,
 };
+use web_time::Instant;
 
 use crate::{Theme, theme};
 
@@ -20,6 +24,62 @@ fn cursor_width() -> Pixels {
 fn scroll_margin() -> Pixels {
     px(4.0)
 }
+
+/// How long the caret stays on, and then off, while the field is idle. Zed blinks at the same
+/// rate.
+const BLINK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What a press, and the drag that follows it, selects by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    Char,
+    Word,
+    /// The line in a multiline field, otherwise everything.
+    Line,
+}
+
+/// A press being dragged: what it selects by, and what the press itself selected, which the
+/// selection always keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Drag {
+    unit: Unit,
+    anchor: Range<usize>,
+}
+
+/// The caret's blink, kept between paints.
+#[derive(Default)]
+struct Blink {
+    /// The text length, cursor and mark at the last paint, so an edit or a move restarts the
+    /// blink with the caret on.
+    seen: Option<(usize, usize, usize)>,
+    /// When the caret last turned on for good: the last edit, move or focus.
+    since: Option<Instant>,
+    /// When the next repaint for a toggle is due, so each toggle schedules one.
+    due: Option<Instant>,
+}
+
+/// The single line as the last paint laid it out, for the input methods' point queries.
+#[derive(Clone)]
+struct Painted {
+    /// Where offset 0 sits, in window coordinates.
+    origin: Point<Pixels>,
+    line: ShapedLine,
+    placeholder: bool,
+}
+
+impl Painted {
+    /// The offset closest to window x coordinate `x`.
+    fn offset_for_x(&self, x: Pixels) -> usize {
+        match self.placeholder {
+            true => 0,
+            false => self.line.closest_index_for_x(x - self.origin.x),
+        }
+    }
+}
+
+/// Runs an edit on the host's field and repaints the host when the edit says it changed
+/// something. Built by [`TextField::input_element`] from the host's [`TextFieldHost`] impl.
+type EditField = Rc<dyn Fn(&mut App, &mut dyn FnMut(&mut TextField) -> bool)>;
 
 /// Colors and metrics a [`TextField`] paints with, taken from the theme.
 pub struct TextFieldStyle {
@@ -91,6 +151,11 @@ pub struct TextField {
     /// Whether the last paint registered this field as the window's input handler, through
     /// [`input_element`](Self::input_element). Pasting then arrives as a paste event on the web.
     platform_input: Cell<bool>,
+    /// The mouse press being dragged, if any.
+    drag: Option<Drag>,
+    blink: Arc<Mutex<Blink>>,
+    /// The line as last painted, for [`InputHandler::character_index_for_point`].
+    painted: Arc<Mutex<Option<Painted>>>,
 }
 
 impl TextField {
@@ -110,6 +175,9 @@ impl TextField {
             caret_px: Arc::new(AtomicU64::new(0)),
             marked: None,
             platform_input: Cell::new(false),
+            drag: None,
+            blink: Arc::default(),
+            painted: Arc::default(),
         }
     }
 
@@ -305,6 +373,115 @@ impl TextField {
         } else {
             self.move_cursor(self.next_char_boundary(self.cursor), extend_selection);
         }
+    }
+
+    /// The run of word characters, whitespace or punctuation around `offset`: what a
+    /// double-click selects. The character after `offset` decides which, except at the end.
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        #[derive(PartialEq)]
+        enum Class {
+            Word,
+            Space,
+            Newline,
+            Punctuation,
+        }
+        let class = |c: char| match c {
+            '\n' => Class::Newline,
+            c if c.is_whitespace() => Class::Space,
+            c if c.is_alphanumeric() || c == '_' => Class::Word,
+            _ => Class::Punctuation,
+        };
+        let (before, after) = self.text.split_at(offset);
+        let Some(target) = after
+            .chars()
+            .next()
+            .or_else(|| before.chars().next_back())
+            .map(class)
+        else {
+            return offset..offset;
+        };
+        if target == Class::Newline {
+            return offset..offset;
+        }
+        let start = offset
+            - before
+                .chars()
+                .rev()
+                .take_while(|c| class(*c) == target)
+                .map(char::len_utf8)
+                .sum::<usize>();
+        let end = offset
+            + after
+                .chars()
+                .take_while(|c| class(*c) == target)
+                .map(char::len_utf8)
+                .sum::<usize>();
+        start..end
+    }
+
+    /// The range `unit` selects around `offset`.
+    fn unit_at(&self, unit: Unit, offset: usize) -> Range<usize> {
+        match unit {
+            Unit::Char => offset..offset,
+            Unit::Word => self.word_at(offset),
+            Unit::Line if self.multiline => self.line_bounds(self.line_of(offset)),
+            Unit::Line => 0..self.text.len(),
+        }
+    }
+
+    /// Selects `range` with the cursor at the end `toward_start` names.
+    fn select(&mut self, range: Range<usize>, toward_start: bool) {
+        (self.mark, self.cursor) = match toward_start {
+            true => (range.end, range.start),
+            false => (range.start, range.end),
+        };
+    }
+
+    /// A mouse press at `offset`. One click places the cursor, or with `extend` moves it and
+    /// keeps the selection's other end; two select a word and three the line. Dragging
+    /// afterwards extends by the same unit.
+    pub fn press(&mut self, offset: usize, click_count: usize, extend: bool) {
+        let offset = offset.min(self.text.len());
+        let unit = match click_count {
+            0 | 1 => Unit::Char,
+            2 => Unit::Word,
+            _ => Unit::Line,
+        };
+        if unit == Unit::Char && extend {
+            self.cursor = offset;
+            self.drag = Some(Drag {
+                unit,
+                anchor: self.mark..self.mark,
+            });
+            return;
+        }
+        let anchor = self.unit_at(unit, offset);
+        self.select(anchor.clone(), false);
+        self.drag = Some(Drag { unit, anchor });
+    }
+
+    /// The pressed mouse moved over `offset`. Returns whether the selection changed.
+    pub fn drag_to(&mut self, offset: usize) -> bool {
+        let Some(Drag { unit, anchor }) = self.drag.clone() else {
+            return false;
+        };
+        let before = (self.mark, self.cursor);
+        let under = self.unit_at(unit, offset.min(self.text.len()));
+        match under.start < anchor.start {
+            true => self.select(under.start..anchor.end, true),
+            false => self.select(anchor.start..under.end.max(anchor.end), false),
+        }
+        before != (self.mark, self.cursor)
+    }
+
+    /// The mouse button came up, ending any drag.
+    pub fn release(&mut self) {
+        self.drag = None;
+    }
+
+    /// Whether a mouse press on the field is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// Dispatch a key event. Returns `true` when the field consumed it.
@@ -673,13 +850,25 @@ impl TextField {
     ) -> impl IntoElement {
         self.platform_input.set(true);
         let handle = focus.clone();
+        let host = view.clone();
         let register: RegisterInput = Box::new(move |bounds, window, cx| {
             window.handle_input(&handle, TextFieldInput { view, bounds }, cx);
         });
-        self.render_element(Some((focus.clone(), register)))
+        let edit: EditField = Rc::new(move |cx, edit| {
+            let _ = host.update(cx, |host, cx| {
+                if host.text_field().is_some_and(&mut *edit) {
+                    cx.notify();
+                }
+            });
+        });
+        self.render_element(Some(Interactive {
+            focus: focus.clone(),
+            register,
+            edit,
+        }))
     }
 
-    fn render_element(&self, input: Option<(FocusHandle, RegisterInput)>) -> impl IntoElement {
+    fn render_element(&self, input: Option<Interactive>) -> impl IntoElement {
         let text = self.text.clone();
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
@@ -692,6 +881,9 @@ impl TextField {
         let cursor_color = self.style.cursor_color;
         let selection_color = self.style.selection_color;
         let align = self.align;
+        let blink = self.blink.clone();
+        let painted = self.painted.clone();
+        let snapshot = (self.text.len(), cursor, mark);
 
         canvas(
             move |bounds, window, _cx| {
@@ -720,17 +912,21 @@ impl TextField {
                     None,
                 );
 
-                (bounds, shaped, is_placeholder)
+                // The text sits centered in a control a little taller than its line, so the
+                // margin around it takes presses too.
+                let hitbox = window.insert_hitbox(bounds.dilate(px(4.0)), HitboxBehavior::Normal);
+                (bounds, shaped, is_placeholder, hitbox)
             },
-            move |_, (bounds, shaped, is_placeholder), window, cx| {
-                // A field drawn as the input handler shows its caret only while focused; one drawn
-                // plainly is drawn by its host only while it is being edited.
-                let show_caret = input
-                    .as_ref()
-                    .is_none_or(|(focus, _)| focus.is_focused(window));
-                if let Some((_, register)) = input {
-                    register(bounds, window, cx);
-                }
+            move |_, (bounds, shaped, is_placeholder, hitbox), window, cx| {
+                // A field drawn as the input handler shows its caret only while focused, blinking
+                // while idle; one drawn plainly is drawn by its host only while it is being edited.
+                let show_caret = match &input {
+                    None => true,
+                    Some(input) => {
+                        let focused = input.focus.is_focused(window);
+                        caret_visible(&blink, focused, snapshot, &input.edit, cx)
+                    }
+                };
                 let y_offset = (bounds.size.height - line_height).max(px(0.0)) / 2.0;
                 let base_y = bounds.origin.y + y_offset;
 
@@ -760,6 +956,17 @@ impl TextField {
                 };
 
                 let text_origin = point(bounds.origin.x + align_offset - scroll_offset, base_y);
+
+                if let Some(input) = input {
+                    let layout = Painted {
+                        origin: text_origin,
+                        line: shaped.clone(),
+                        placeholder: is_placeholder,
+                    };
+                    *painted.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout.clone());
+                    (input.register)(bounds, window, cx);
+                    listen_for_mouse(input.focus, input.edit, hitbox, layout, window);
+                }
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     if !is_placeholder && mark != cursor {
@@ -817,6 +1024,104 @@ impl TextField {
 
 /// Registers a field's input handler from its paint, with the field's bounds.
 type RegisterInput = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+
+/// What a field drawn with [`TextField::input_element`] needs to take input.
+struct Interactive {
+    focus: FocusHandle,
+    register: RegisterInput,
+    edit: EditField,
+}
+
+/// Whether the caret shows in this paint, and schedules the repaint for its next toggle.
+///
+/// The caret stays on for a blink interval after each edit, move or focus, then blinks, or stays
+/// on under reduced motion.
+fn caret_visible(
+    blink: &Mutex<Blink>,
+    focused: bool,
+    snapshot: (usize, usize, usize),
+    edit: &EditField,
+    cx: &mut App,
+) -> bool {
+    let mut blink = blink.lock().unwrap_or_else(|e| e.into_inner());
+    if !focused {
+        *blink = Blink::default();
+        return false;
+    }
+    let now = Instant::now();
+    if blink.seen != Some(snapshot) || blink.since.is_none() {
+        blink.seen = Some(snapshot);
+        blink.since = Some(now);
+    }
+    if !crate::motion::enabled(cx) {
+        return true;
+    }
+    let since = blink.since.unwrap_or(now);
+    let phases = (now - since).as_millis() / BLINK_INTERVAL.as_millis();
+    let next = since + BLINK_INTERVAL * (phases as u32 + 1);
+    if blink.due != Some(next) {
+        blink.due = Some(next);
+        let edit = edit.clone();
+        cx.spawn(async move |cx| {
+            // A little late rather than early, so the repaint lands in the next phase.
+            cx.background_executor()
+                .timer(next - now + Duration::from_millis(5))
+                .await;
+            cx.update(|cx| edit(cx, &mut |_| true));
+        })
+        .detach();
+    }
+    phases.is_multiple_of(2)
+}
+
+/// Mouse presses and drags on a field place the cursor and select, through `edit`.
+fn listen_for_mouse(
+    focus: FocusHandle,
+    edit: EditField,
+    hitbox: gpui::Hitbox,
+    layout: Painted,
+    window: &mut Window,
+) {
+    let press_edit = edit.clone();
+    let press_layout = layout.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble
+            || event.button != MouseButton::Left
+            || !hitbox.is_hovered(window)
+        {
+            return;
+        }
+        window.focus(&focus, cx);
+        let offset = press_layout.offset_for_x(event.position.x);
+        press_edit(cx, &mut |field| {
+            field.press(offset, event.click_count, event.modifiers.shift);
+            true
+        });
+    });
+    let move_edit = edit.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let offset = layout.offset_for_x(event.position.x);
+        let held = event.pressed_button == Some(MouseButton::Left);
+        move_edit(cx, &mut |field| match held {
+            true => field.drag_to(offset),
+            false => {
+                field.release();
+                false
+            }
+        });
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+            edit(cx, &mut |field| {
+                field.release();
+                false
+            });
+        }
+    });
+}
 
 /// The platform text-input protocol, which counts in UTF-16 code units.
 impl TextField {
@@ -1040,11 +1345,17 @@ impl<V: TextFieldHost> InputHandler for TextFieldInput<V> {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<usize> {
-        None
+        self.with_field(false, cx, |field| {
+            let painted = field.painted.lock().unwrap_or_else(|e| e.into_inner());
+            let offset = painted.as_ref()?.offset_for_x(point.x);
+            drop(painted);
+            Some(field.offset_to_utf16(offset))
+        })
+        .flatten()
     }
 }
 
@@ -1089,5 +1400,147 @@ mod input_tests {
             field.replace_text_in_range(Some(3..4), "c\nd");
             assert_eq!(field.text, "a😀cd", "a single-line field drops newlines");
         });
+    }
+
+    #[gpui::test]
+    fn presses_select_by_character_word_and_line(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::install_themes(cx, Vec::new(), None);
+            let mut field = field("let x_1 = a.b;", cx);
+            assert_eq!(field.word_at(5), 4..7, "inside a word");
+            assert_eq!(field.word_at(7), 7..8, "the character after decides");
+            assert_eq!(
+                field.word_at(11),
+                11..12,
+                "punctuation runs apart from words"
+            );
+            assert_eq!(field.word_at(10), 10..11);
+            assert_eq!(
+                field.word_at(14),
+                13..14,
+                "the end takes the character before"
+            );
+
+            field.press(5, 1, false);
+            assert_eq!((field.mark, field.cursor), (5, 5));
+            assert!(!field.drag_to(5), "no movement, no change");
+            assert!(field.drag_to(1));
+            assert_eq!((field.mark, field.cursor), (5, 1));
+            field.release();
+            field.press(9, 1, true);
+            assert_eq!(
+                (field.mark, field.cursor),
+                (5, 9),
+                "shift keeps the other end"
+            );
+            field.release();
+
+            field.press(5, 2, false);
+            assert_eq!(field.selected_text(), "x_1");
+            field.drag_to(12);
+            assert_eq!(
+                field.selected_text(),
+                "x_1 = a.b",
+                "dragging extends by words"
+            );
+            field.drag_to(1);
+            assert_eq!(field.selected_text(), "let x_1", "and keeps the first word");
+            assert_eq!(field.cursor, 0);
+            field.release();
+            assert!(!field.drag_to(3), "nothing follows a release");
+
+            field.press(2, 3, false);
+            assert_eq!(field.selected_text(), field.text);
+
+            let mut lines = TextField::new("", cx).multiline();
+            lines.set_text("one\ntwo words\nthree");
+            lines.press(6, 3, false);
+            assert_eq!(lines.selected_text(), "two words");
+            assert_eq!(lines.word_at(3), 3..3, "a newline is no word");
+        });
+    }
+
+    struct Host {
+        field: TextField,
+        focus: FocusHandle,
+    }
+
+    impl TextFieldHost for Host {
+        fn text_field(&mut self) -> Option<&mut TextField> {
+            Some(&mut self.field)
+        }
+    }
+
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::{InteractiveElement, ParentElement, div};
+            div().p(px(20.0)).w(px(300.0)).child(
+                div()
+                    .debug_selector(|| "field".into())
+                    .track_focus(&self.focus)
+                    .child(
+                        self.field
+                            .input_element(&self.focus, cx.entity().downgrade()),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_mouse_places_the_cursor_and_selects(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent};
+        cx.update(|cx| crate::set_theme(cx, Arc::new(crate::DARK.clone())));
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let mut field = TextField::new("", cx);
+            field.set_text("hello wide world");
+            Host {
+                field,
+                focus: cx.focus_handle(),
+            }
+        });
+        let bounds = cx.debug_bounds("field").expect("the field is drawn");
+        let at = |x: f32| point(bounds.origin.x + px(x), bounds.center().y);
+        let state = |cx: &mut gpui::VisualTestContext| {
+            host.read_with(cx, |host, _| {
+                (host.field.mark, host.field.cursor, host.field.dragging())
+            })
+        };
+        let none = Modifiers::default();
+
+        cx.simulate_mouse_down(at(1.0), MouseButton::Left, none);
+        assert_eq!(state(cx), (0, 0, true));
+        assert!(
+            cx.update(|window, cx| host.read(cx).focus.is_focused(window)),
+            "a press focuses the field"
+        );
+        cx.simulate_mouse_move(at(1000.0), MouseButton::Left, none);
+        cx.simulate_mouse_up(at(1000.0), MouseButton::Left, none);
+        assert_eq!(
+            state(cx),
+            (0, 16, false),
+            "a drag to the end selects everything"
+        );
+
+        cx.simulate_click(at(f32::from(bounds.size.width) - 2.0), none);
+        assert_eq!(state(cx), (16, 16, false), "a click places the cursor");
+
+        let middle = host.read_with(cx, |host, _| {
+            let painted = host.field.painted.lock().unwrap();
+            let painted = painted.as_ref().unwrap();
+            painted.origin.x + painted.line.x_for_index(8)
+        });
+        cx.simulate_event(MouseDownEvent {
+            position: point(middle, bounds.center().y),
+            modifiers: none,
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(point(middle, bounds.center().y), MouseButton::Left, none);
+        assert_eq!(state(cx), (6, 10, false), "a double-click selects the word");
     }
 }

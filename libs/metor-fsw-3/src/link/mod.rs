@@ -236,7 +236,10 @@ pub(crate) fn register(table: &mut SystemTable) -> Result<(), BuildError> {
     table.register_sequence(PUBLISH_TYPE, publish::publish(), Publish::new)?;
     table.register_sequence(SUBSCRIBE_TYPE, subscribe::subscribe(), Subscribe::new)?;
     for (ty, check) in [
-        (PUBLISH_TYPE, publish::check_def as fn(&DefCx<'_>, &crate::SystemDef) -> Result<(), DefError>),
+        (
+            PUBLISH_TYPE,
+            publish::check_def as fn(&DefCx<'_>, &crate::SystemDef) -> Result<(), DefError>,
+        ),
         (SUBSCRIBE_TYPE, subscribe::check_def),
     ] {
         if let Some(entry) = table.get_mut(ty) {

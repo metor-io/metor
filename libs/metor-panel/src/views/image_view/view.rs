@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui::{
     Bounds, Context, Corners, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Render, ScrollWheelEvent, SharedString, Subscription, Task,
-    Window, canvas, div, point, prelude::*, px, size,
+    MouseMoveEvent, Pixels, Point, Render, ScrollEvent, SharedString, Subscription, Task, Window,
+    canvas, div, point, prelude::*, px, size,
 };
 use metor_db::DB;
 use metor_proto::types::ComponentId;
@@ -618,7 +618,7 @@ impl ImageView {
         )
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(NOTCH_PX));
         let notches = -f64::from(f32::from(delta.y)) / f64::from(NOTCH_PX);
         self.zoom_at(
@@ -880,9 +880,7 @@ impl Render for ImageView {
             .on_mouse_move(
                 cx.listener(|view, event: &MouseMoveEvent, _, cx| view.on_hover_move(event, cx)),
             )
-            .on_scroll_wheel(
-                cx.listener(|view, event: &ScrollWheelEvent, _, cx| view.on_scroll(event, cx)),
-            )
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| view.on_scroll(event, cx)))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                 if !hovered {
                     view.hover = None;

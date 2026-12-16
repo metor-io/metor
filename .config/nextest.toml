@@ -1,0 +1,8 @@
+# CI's test tasks (.ci/pipeline.py) run these profiles and declare their JUnit reports, which the
+# runner uploads as test reports. They land in the workspace's `target/nextest/<profile>/`,
+# whatever CARGO_TARGET_DIR says.
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.ci-adcs.junit]
+path = "junit.xml"

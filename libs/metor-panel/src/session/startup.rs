@@ -68,7 +68,7 @@ pub(crate) fn open(mut app: PanelApp, path: Option<PathBuf>, cx: &mut App) {
         app_id: Some("metor-panel".into()),
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, move |window, cx| {
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
             tracing::warn!(%error, "could not install native splash blur");
@@ -102,10 +102,25 @@ pub(crate) fn open(mut app: PanelApp, path: Option<PathBuf>, cx: &mut App) {
             startup.update(cx, |startup, cx| startup.open_path(path, window, cx));
         }
         picker
-    }) {
-        tracing::error!(%error, "could not open session picker");
-        cx.quit();
-    }
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = opened.await {
+            tracing::error!(%error, "could not open session picker");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// Close the startup window once the session's own is open. Where the app quits with its last
+/// window, closing it any sooner could end the app.
+fn close_once(started: gpui::Task<()>, window: &Window, cx: &mut App) {
+    let this = window.window_handle();
+    cx.spawn(async move |cx| {
+        started.await;
+        let _ = this.update(cx, |_, window, _| window.remove_window());
+    })
+    .detach();
 }
 
 impl SessionStartup {
@@ -178,11 +193,12 @@ impl SessionStartup {
                         cx.set_global(config);
                     }
                 }
-                self.app
+                let started = self
+                    .app
                     .take()
                     .unwrap()
                     .start_connected(storage, db, target, cx);
-                window.remove_window();
+                close_once(started, window, cx);
             }
             Err(error) => {
                 self.error = Some(error.to_string().into());
@@ -252,13 +268,13 @@ impl SessionStartup {
                         this.opening = None;
                         match result {
                             Ok((storage, db, imported)) => {
-                                this.app.take().unwrap().start_imported(
+                                let started = this.app.take().unwrap().start_imported(
                                     storage,
                                     db,
                                     imported.workspace,
                                     cx,
                                 );
-                                window.remove_window();
+                                close_once(started, window, cx);
                             }
                             Err(error) => {
                                 this.error = Some(error.to_string().into());
@@ -551,6 +567,8 @@ mod tests {
         visual.update(|window, cx| {
             startup.update(cx, |startup, cx| startup.connect(target, window, cx))
         });
+        cx.update(crate::views::map::tiles::TileStore::shut_down);
+        cx.run_until_parked();
         cx.update(|cx| {
             let store = crate::connections::try_global(cx).unwrap();
             assert_eq!(store.read(cx).active().len(), 1);
@@ -561,8 +579,6 @@ mod tests {
                 Some(&path.canonicalize().unwrap().join("db"))
             );
             cx.shutdown();
-            // Drop the map fetcher sender before the test executor drains
-            // its blocking result receiver.
             cx.clear_globals();
         });
         assert!(path.join("db/db_state").exists());

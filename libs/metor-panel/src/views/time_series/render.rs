@@ -25,7 +25,7 @@ impl TimeSeriesPlot {
                 }),
             )
             .on_mouse_move(cx.listener(Self::plot_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::plot_scroll))
+            .on_scroll(cx.listener(Self::plot_scroll))
     }
 
     fn plot_mouse_down(
@@ -129,7 +129,7 @@ impl TimeSeriesPlot {
 
     fn plot_scroll(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {

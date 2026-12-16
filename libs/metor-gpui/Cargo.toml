@@ -13,6 +13,8 @@ web-time = "1"
 serde = { version = "1", features = ["derive"] }
 jiff = "0.2"
 smallvec = "1"
+# Markdown documents (`Markdown`). No default features: the HTML writer and CLI aren't needed.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 gpui_platform.workspace = true

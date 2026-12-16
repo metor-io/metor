@@ -232,7 +232,9 @@ impl TimeSeriesNode {
         Ok(Self::from_logs(index, data))
     }
 
-    pub(crate) fn open_writable(path: impl AsRef<Path>) -> Result<(Self, TimeSeriesNodeWriter), Error> {
+    pub(crate) fn open_writable(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
         let path = path.as_ref();
         let index = AppendLogWriter::open(path.join("index"))?;
         let data = AppendLogWriter::open(path.join("data"))?;
@@ -441,10 +443,7 @@ pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error>
         };
         let key = match name.split_once('.') {
             None => name.parse::<i64>().ok().map(|ts| (ts, 0u64)),
-            Some((ts, seq)) => ts
-                .parse::<i64>()
-                .ok()
-                .zip(seq.parse::<u64>().ok()),
+            Some((ts, seq)) => ts.parse::<i64>().ok().zip(seq.parse::<u64>().ok()),
         };
         if let Some(key) = key {
             dirs.push((key, node_path));
@@ -700,7 +699,11 @@ impl TimeSeries {
         let _guard = self.inner.structural.lock().unwrap();
         (
             self.inner.manifest.load(),
-            self.inner.list.iter().filter(|node| !node.fragment).collect(),
+            self.inner
+                .list
+                .iter()
+                .filter(|node| !node.fragment)
+                .collect(),
         )
     }
 
@@ -1247,7 +1250,8 @@ impl TimeSeries {
             if !held(t) {
                 return 0;
             }
-            self.inner.list
+            self.inner
+                .list
                 .iter()
                 .filter(|node| !node.fragment)
                 .map(|node| {
@@ -1489,7 +1493,11 @@ impl TimeSeries {
                 _ => (i64::MAX, i64::MAX),
             }
         };
-        if self.inner.list.replace(replaced, nodes, |a, b| key(a) > key(b)) {
+        if self
+            .inner
+            .list
+            .replace(replaced, nodes, |a, b| key(a) > key(b))
+        {
             self.bump_generation();
             Ok(())
         } else {
@@ -1532,7 +1540,8 @@ impl TimeSeries {
         if starts.is_empty() {
             return Vec::new();
         }
-        self.inner.list
+        self.inner
+            .list
             .iter()
             .filter(|node| {
                 node.fragment
@@ -1987,7 +1996,8 @@ impl TimeSeries {
     }
 
     pub fn start_timestamp(&self) -> Option<Timestamp> {
-        self.inner.list
+        self.inner
+            .list
             .iter()
             .filter_map(|node| node.timestamps().first().copied())
             .min()
@@ -2352,7 +2362,11 @@ impl TimeSeriesWriter {
             return Err(Error::TimeTravel);
         }
         if self.time_series.inner.roll_pending.load(Ordering::Relaxed)
-            && self.time_series.inner.roll_pending.swap(false, Ordering::AcqRel)
+            && self
+                .time_series
+                .inner
+                .roll_pending
+                .swap(false, Ordering::AcqRel)
             && !head.timestamps().is_empty()
         {
             return Ok(false);
@@ -3415,11 +3429,15 @@ mod tests {
         {
             let mut writer = series.writer().unwrap();
             assert!(series.writer().is_none());
-            writer.push_buf(Timestamp(10), &10u64.to_le_bytes()).unwrap();
+            writer
+                .push_buf(Timestamp(10), &10u64.to_le_bytes())
+                .unwrap();
         }
         // Dropping the writer releases the writer slot and preserves the head writer.
         let mut writer = series.writer().expect("writer reacquired after drop");
-        writer.push_buf(Timestamp(20), &20u64.to_le_bytes()).unwrap();
+        writer
+            .push_buf(Timestamp(20), &20u64.to_le_bytes())
+            .unwrap();
         assert_eq!(series.list().iter().count(), 1);
         assert_eq!(series.latest().unwrap().timestamp(), Timestamp(20));
 

@@ -50,16 +50,14 @@ impl StarSim {
             ));
         }
         let cat = StarCat::parse(catalog_bytes(params.catalog.as_deref())?)
-            .map_err(|e| resource(format!("the catalog does not parse: {e:?}")))?;
+            .map_err(|e| MakeError::Pack(format!("catalog: does not parse: {e:?}")))?;
         let (fraction, max) = HOT_PIXELS;
         let hot = HotPixels::new(SIM_SHAPE.pixels(), fraction, max, params.seed);
         let (phot, sensor) = (SIM_PHOTOMETRY, SIM_SENSOR);
         let scene = Scene::new(cat, SIM_CAMERA, phot, sensor, SIM_SHAPE, hot, MAG_LIMIT)
             .map_err(|e| invalid(format!("{e:?}")))?;
-        let renderer = GpuRenderer::new(scene).map_err(|e| MakeError::Resource {
-            id: "gpu".into(),
-            message: format!("{e:?}"),
-        })?;
+        let renderer =
+            GpuRenderer::new(scene).map_err(|e| MakeError::Pack(format!("gpu: {e:?}")))?;
         let image = StarImage::new_box().map_err(|_| invalid("no memory for the image"))?;
         Ok(StarSim {
             params,
@@ -208,19 +206,13 @@ fn catalog_bytes(path: Option<&str>) -> Result<&'static [u8], MakeError> {
     let Some(path) = path else {
         return Ok(G8);
     };
-    let bytes = std::fs::read(path).map_err(|e| resource(format!("reading `{path}`: {e}")))?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| MakeError::Pack(format!("catalog: reading `{path}`: {e}")))?;
     Ok(Vec::leak(bytes))
 }
 
 fn invalid(message: impl Into<String>) -> MakeError {
     MakeError::Params(ParamError::Decode(message.into()))
-}
-
-fn resource(message: String) -> MakeError {
-    MakeError::Resource {
-        id: "catalog".into(),
-        message,
-    }
 }
 
 #[cfg(test)]

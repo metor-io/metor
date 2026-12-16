@@ -174,7 +174,9 @@ impl NodeStaging {
         let index_len = samples
             .checked_mul(size_of::<Timestamp>() as u64)
             .ok_or(Error::MapOverflow)?;
-        let data_len = samples.checked_mul(element_size).ok_or(Error::MapOverflow)?;
+        let data_len = samples
+            .checked_mul(element_size)
+            .ok_or(Error::MapOverflow)?;
         Self::sized(component_dir, start_ts, element_size, index_len, data_len)
     }
 

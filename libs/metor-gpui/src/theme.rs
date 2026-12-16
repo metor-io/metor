@@ -165,6 +165,9 @@ pub enum StateTone {
     Cancelled,
     /// Never ran because it was not needed.
     Skipped,
+    /// Failed or was stopped, but was allowed to, so it counts as done: drawn as a muted
+    /// failure.
+    Allowed,
 }
 
 /// The color of each [`StateTone`] in one palette.
@@ -204,11 +207,27 @@ impl StateColors {
             StateTone::Failure => self.failure,
             StateTone::Cancelled => self.cancelled,
             StateTone::Skipped => self.skipped,
+            StateTone::Allowed => Theme::dim(self.failure, ALLOWED_ALPHA),
         }
     }
 }
 
+/// How strongly an allowed failure shows its failure color.
+const ALLOWED_ALPHA: f32 = 0.5;
+
 impl Theme {
+    /// The color of a link in running text: the text color, so links don't borrow the accent
+    /// that marks running work and the primary action. Links underline on hover.
+    pub fn link(&self) -> Hsla {
+        self.text_primary
+    }
+
+    /// The border of the item that has focus, such as the graph's subject: strong but neutral,
+    /// so it doesn't read as a state.
+    pub fn focus_ring(&self) -> Hsla {
+        self.text_secondary
+    }
+
     /// How much of a sidebar's tint covers the native blurred backdrop behind it.
     pub const BACKDROP_TINT: f32 = 0.7;
 

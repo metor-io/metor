@@ -34,3 +34,6 @@ approx = "0.5.1"
 serde.version = "1.0.229"
 serde.optional = true
 serde.features = ["derive"]
+
+[lints]
+workspace = true

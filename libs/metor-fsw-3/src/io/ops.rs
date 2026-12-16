@@ -142,7 +142,12 @@ macro_rules! unit_ops {
     };
 }
 
-buf_ops!(ReadOp = true, RecvOp = true, WriteOp = false, SendOp = false);
+buf_ops!(
+    ReadOp = true,
+    RecvOp = true,
+    WriteOp = false,
+    SendOp = false
+);
 unit_ops!(CloseOp, FsyncOp, TtyOp, TimeoutOp);
 
 impl sealed::Sealed for OpenOp {}

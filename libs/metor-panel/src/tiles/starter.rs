@@ -113,7 +113,7 @@ pub(crate) fn starter_cards(
                                 .group_hover(HINT_LINK, |s| s.text_color(theme.text_primary))
                                 .child(SharedString::new_static("command palette")),
                         )
-                        .when_some(palette_shortcut(window), |link, keys| {
+                        .when_some(palette_shortcut(window, cx), |link, keys| {
                             link.child(
                                 div()
                                     .id((id, usize::MAX - 2))
@@ -143,9 +143,14 @@ const HINT_LINK: &str = "starter-hint-link";
 
 /// The palette's binding as this platform writes it (⌘P on macOS), read
 /// from the keymap so a rebinding shows here too.
-fn palette_shortcut(window: &Window) -> Option<SharedString> {
+fn palette_shortcut(window: &Window, cx: &App) -> Option<SharedString> {
     let binding = window.highest_precedence_binding_for_action(&crate::app::OpenPalette)?;
-    let keys: Vec<String> = binding.keystrokes().iter().map(|k| k.to_string()).collect();
+    let os = cx.platform_info().os;
+    let keys: Vec<String> = binding
+        .keystrokes()
+        .iter()
+        .map(|key| key.display(os).to_string())
+        .collect();
     Some(keys.join(" ").into())
 }
 
@@ -273,17 +278,18 @@ mod tests {
 
         let opened_palette = Rc::new(Cell::new(false));
         cx.update(|window, cx| {
-            cx.bind_keys([gpui::KeyBinding::new(
+            cx.bind_keys([crate::app::key_binding(
                 "secondary-p",
                 crate::app::OpenPalette,
                 None,
+                cx,
             )]);
             let opened_palette = opened_palette.clone();
             cx.on_action(move |_: &crate::app::OpenPalette, _| opened_palette.set(true));
             #[cfg(target_os = "macos")]
-            assert_eq!(palette_shortcut(window).as_deref(), Some("⌘P"));
+            assert_eq!(palette_shortcut(window, cx).as_deref(), Some("⌘P"));
             #[cfg(not(target_os = "macos"))]
-            assert!(palette_shortcut(window).is_some());
+            assert!(palette_shortcut(window, cx).is_some());
         });
         let line = cx.debug_bounds("pane-starter-hint-line").unwrap();
         cx.simulate_click(

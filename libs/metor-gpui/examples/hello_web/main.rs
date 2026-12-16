@@ -1,4 +1,4 @@
-//! The smallest gpui_web app: one window with styled text. It proves the pinned gpui fork runs
+//! The smallest gpui_platform_web app: one window with styled text. It proves the pinned gpui fork runs
 //! single-threaded in a browser.
 
 #![cfg_attr(target_family = "wasm", no_main)]
@@ -19,7 +19,7 @@ impl Render for Hello {
             .bg(rgb(0x1b1b1f))
             .text_color(rgb(0xe8e8ec))
             .font_family("IoskeleyMono Nerd Font")
-            .child("hello from gpui_web")
+            .child("hello from gpui_platform_web")
     }
 }
 
@@ -38,7 +38,7 @@ fn run() {
             },
             |_, cx| cx.new(|_| Hello),
         )
-        .expect("open window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

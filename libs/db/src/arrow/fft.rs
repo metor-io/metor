@@ -180,6 +180,9 @@ mod tests {
 
         // Edge cases do not produce NaN/Inf.
         assert_eq!(compute_fft_frequencies(&[42]).values(), &[0.0]);
-        assert_eq!(compute_fft_frequencies(&[10, 10, 10]).values(), &[0.0, 0.0, 0.0]);
+        assert_eq!(
+            compute_fft_frequencies(&[10, 10, 10]).values(),
+            &[0.0, 0.0, 0.0]
+        );
     }
 }

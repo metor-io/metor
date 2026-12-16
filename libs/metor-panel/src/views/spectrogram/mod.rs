@@ -209,16 +209,14 @@ impl Render for Spectrogram {
                             }
                         },
                     ))
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                            let view = this.plot.read(cx).effective_view(cx);
-                            if let Some(view) = this.pan_zoom.scroll(view, event) {
-                                this.plot
-                                    .update(cx, |p, cx| p.set_view_override(Some(view), cx));
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                        let view = this.plot.read(cx).effective_view(cx);
+                        if let Some(view) = this.pan_zoom.scroll(view, event) {
+                            this.plot
+                                .update(cx, |p, cx| p.set_view_override(Some(view), cx));
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
                         div()
                             .absolute()

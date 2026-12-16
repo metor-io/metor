@@ -1,7 +1,7 @@
 use super::*;
 
 impl Timeline {
-    pub(super) fn scroll(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    pub(super) fn scroll(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.0));
         let d = if f32::from(delta.x).abs() > f32::from(delta.y).abs() {
             delta.x
@@ -158,14 +158,13 @@ impl Timeline {
             && height >= 88.0
             && !e.modifiers.shift
             && e.button == MouseButton::Left
+            && let Some(event) = self.event_at(e.position, cx)
         {
-            if let Some(event) = self.event_at(e.position, cx) {
-                self.selected = Some(event);
-                self.inspect_events(e.position, window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
+            self.selected = Some(event);
+            self.inspect_events(e.position, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         let (time, time_expr) = if kind == DragKind::Brush {
             self.snap(view.at(x), view, e.modifiers.alt, cx)

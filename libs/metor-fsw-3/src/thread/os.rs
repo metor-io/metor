@@ -232,8 +232,7 @@ impl Step for ThreadAdapter {
 impl ThreadAdapter {
     fn fail(&mut self, now: Timestamp, end: EndReason, kind: &'static str, message: &str) {
         self.end = Some(end);
-        self.mirrors
-            .write_line(now, LogLevel::Error, kind, message);
+        self.mirrors.write_line(now, LogLevel::Error, kind, message);
         self.mirrors.release_inputs();
         self._group = None;
     }

@@ -447,7 +447,7 @@ fn register_command_provider(db: Arc<DB>, cx: &mut App) {
                 // Deferred: opening a window mid-dispatch re-enters the
                 // platform layer.
                 cx.defer(move |cx| {
-                    crate::workspace::open_panel_window(db, None, None, false, cx);
+                    crate::workspace::open_panel_window(db, None, None, false, cx).detach();
                 });
             }),
         });

@@ -327,8 +327,8 @@ pub fn nav(
             None => state.fuse_sun_mag(&[mag], t_sim),
         }
     }
-    let star_frame = stars.latest().ok().flatten().map(|sv| *sv);
-    let solution = star_solution.latest().ok().flatten().map(|s| *s);
+    let star_frame = stars.latest().ok().flatten().copied();
+    let solution = star_solution.latest().ok().flatten().copied();
     state.fuse_stars(star_frame.as_ref(), solution.as_ref(), s.timestamp, t_sim);
     state.mekf.reset_if_invalid();
 

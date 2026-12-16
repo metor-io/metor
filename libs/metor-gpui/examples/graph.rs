@@ -85,7 +85,7 @@ fn main() {
                     view
                 },
             )
-            .expect("open window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

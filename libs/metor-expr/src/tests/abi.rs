@@ -192,8 +192,10 @@ def debias(omega_b, s: Bias) -> Tensor[f64, 3]:
     let at = live.ret_ptr(0);
     let out: Vec<f64> = live
         .read(at, 24)
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
         .collect();
     assert_eq!(out, vec![-0.5, 0.5, 1.5]);
 }

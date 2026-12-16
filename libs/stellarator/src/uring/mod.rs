@@ -144,6 +144,8 @@ impl Reactor for UringReactor {
         match res {
             Ok(_) => Ok(()),
             Err(err) if err.raw_os_error() == Some(62) => Ok(()),
+            // A signal ended the wait early.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(()),
             Err(err) => Err(Error::from(err)),
         }
     }

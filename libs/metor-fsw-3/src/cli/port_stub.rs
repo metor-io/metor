@@ -126,9 +126,10 @@ impl<'s> Stubs<'s> {
     fn input(&mut self, node: &PortNode<'_>, path: &str) -> Result<String, ShapeError> {
         match node {
             PortNode::Leaf(port) => Ok(format!("Sources[{}]", (self.record)(&port.record))),
-            PortNode::List(items) => {
-                Ok(format!("Sequence[{}]", self.element(items, path, Self::input)?))
-            }
+            PortNode::List(items) => Ok(format!(
+                "Sequence[{}]",
+                self.element(items, path, Self::input)?
+            )),
             PortNode::Group(children) => {
                 let class = GroupClass {
                     keywords: self.keywords(children, path)?,
@@ -147,9 +148,10 @@ impl<'s> Stubs<'s> {
     fn output(&mut self, node: &PortNode<'_>, path: &str) -> Result<String, ShapeError> {
         match node {
             PortNode::Leaf(port) => Ok((self.port)(port)),
-            PortNode::List(items) => {
-                Ok(format!("tuple[{}, ...]", self.element(items, path, Self::output)?))
-            }
+            PortNode::List(items) => Ok(format!(
+                "tuple[{}, ...]",
+                self.element(items, path, Self::output)?
+            )),
             PortNode::Group(children) => {
                 let class = GroupClass {
                     attrs: self.attrs(children, path)?,
@@ -269,5 +271,9 @@ pub(super) fn is_python_identifier(name: &str) -> bool {
 
 /// Refuses a keyword or attribute that Python cannot spell.
 fn check_identifier(name: &str, path: &str) -> Result<(), ShapeError> {
-    if is_python_identifier(name) { Ok(()) } else { Err(ShapeError::at(path)) }
+    if is_python_identifier(name) {
+        Ok(())
+    } else {
+        Err(ShapeError::at(path))
+    }
 }

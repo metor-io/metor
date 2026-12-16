@@ -226,6 +226,13 @@ impl TileStore {
         cx.set_global(GlobalTileStore(store));
     }
 
+    /// Drop the global store, ending its fetcher. Its blocking wait for results would otherwise
+    /// hang a test that runs the executor until parked.
+    #[cfg(test)]
+    pub(crate) fn shut_down(cx: &mut App) {
+        cx.remove_global::<GlobalTileStore>();
+    }
+
     /// The tile if it is ready, requesting it if nothing has yet.
     ///
     /// Called from a map's paint pass for every visible tile: a hit touches

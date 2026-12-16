@@ -103,7 +103,7 @@ impl Decomponentize for () {
 
 impl<F> Decomponentize for F
 where
-    F: for<'a> FnMut(ComponentId, ComponentView<'_>, Option<Timestamp>),
+    F: FnMut(ComponentId, ComponentView<'_>, Option<Timestamp>),
 {
     type Error = Infallible;
     fn apply_value(
@@ -176,7 +176,7 @@ impl<const N: usize, E, T: Decomponentize<Error = E>> Decomponentize for [T; N] 
         timestamp: Option<Timestamp>,
     ) -> Result<(), Self::Error> {
         for item in self {
-            item.apply_value(component_id, value.clone(), timestamp)?;
+            item.apply_value(component_id, value, timestamp)?;
         }
         Ok(())
     }

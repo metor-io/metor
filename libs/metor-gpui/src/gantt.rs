@@ -2,8 +2,8 @@
 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathBuilder, Pixels, Point, Render, ScrollWheelEvent, SharedString, Window,
-    canvas, div, fill, point, prelude::*, px, size,
+    MouseMoveEvent, PathBuilder, Pixels, Point, Render, ScrollEvent, SharedString, Window, canvas,
+    div, fill, point, prelude::*, px, size,
 };
 use smallvec::SmallVec;
 
@@ -113,6 +113,8 @@ pub struct Gantt {
     model: GanttModel,
     navigation: Navigation,
     show_links: bool,
+    /// Label the ruler with offsets from the first bar's start rather than times of day.
+    elapsed: bool,
     timezone: SharedString,
     /// The plot area's bounds from the last paint, in window coordinates.
     plot: Option<Bounds<Pixels>>,
@@ -140,6 +142,7 @@ impl Gantt {
             model,
             navigation: Navigation::Fit,
             show_links: true,
+            elapsed: false,
             timezone: "local".into(),
             plot: None,
             hovered: None,
@@ -166,6 +169,20 @@ impl Gantt {
     pub fn set_show_links(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_links = show;
         cx.notify();
+    }
+
+    /// Label the ruler with offsets from the first bar's start (`+0.2s`, `+30s`, `+5m`), its
+    /// wall-clock time shown once in the gutter's corner, rather than with times of day.
+    pub fn set_elapsed(&mut self, elapsed: bool, cx: &mut Context<Self>) {
+        self.elapsed = elapsed;
+        cx.notify();
+    }
+
+    /// The time elapsed ticks count from: the first bar's start, when the ruler shows offsets.
+    fn origin(&self, now: i64) -> Option<i64> {
+        self.elapsed
+            .then(|| self.model.range(now).map(|r| r.start))
+            .flatten()
     }
 
     /// The zone ruler labels and day ticks use: `"local"`, `"UTC"` or an IANA name.
@@ -256,7 +273,7 @@ impl Gantt {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plot) = self.plot else {
             return;
         };
@@ -275,17 +292,27 @@ impl Gantt {
         cx.notify();
     }
 
-    fn ruler(&self, view: Interval, width: f32, theme: &Theme) -> impl IntoElement + use<> {
+    fn ruler(
+        &self,
+        view: Interval,
+        width: f32,
+        origin: Option<i64>,
+        theme: &Theme,
+    ) -> impl IntoElement + use<> {
         let step = tick_step(view.span(), width);
-        let labels = ticks(view, step, &self.timezone, None)
+        let labels = ticks(view, step, &self.timezone, origin)
             .into_iter()
             .map(|t| {
+                let label = match origin {
+                    Some(origin) => offset_label(t - origin, step),
+                    None => tick_label(t, step, &self.timezone),
+                };
                 div()
                     .absolute()
                     .left(px(time_to_x(view, t, width) + 4.0))
                     .top(ui_px(5.0))
                     .whitespace_nowrap()
-                    .child(tick_label(t, step, &self.timezone))
+                    .child(label)
             });
         div()
             .relative()
@@ -342,6 +369,32 @@ fn tick_label(t: i64, step: i64, timezone: &str) -> SharedString {
         "%H:%M:%S"
     };
     zoned.strftime(format).to_string().into()
+}
+
+/// A tick `offset` microseconds after the origin, at ticks `step` apart: `+0`, `+0.2s`,
+/// `+30s`, `+5m` or `+1h 30m`, with no more precision than the step needs.
+fn offset_label(offset: i64, step: i64) -> SharedString {
+    if offset <= 0 {
+        return "+0".into();
+    }
+    let seconds = offset as f64 / 1e6;
+    let whole = offset / 1_000_000;
+    let label = if step < 1_000_000 {
+        format!("+{seconds:.1}s")
+    } else if whole < 60 {
+        format!("+{whole}s")
+    } else if whole < 3600 {
+        match whole % 60 {
+            0 => format!("+{}m", whole / 60),
+            s => format!("+{}m {s}s", whole / 60),
+        }
+    } else {
+        match whole / 60 % 60 {
+            0 => format!("+{}h", whole / 3600),
+            m => format!("+{}h {m}m", whole / 3600),
+        }
+    };
+    label.into()
 }
 
 /// A duration in microseconds as `1h 2m`, `3m 4s` or `5.6s`.
@@ -441,6 +494,7 @@ impl Render for Gantt {
         }
         let width = self.plot_width();
         let view = self.view(now);
+        let origin = self.origin(now);
         let index_of = |id: u64| self.model.lanes.iter().position(|lane| lane.id == id);
         let scene = Scene {
             view,
@@ -461,7 +515,7 @@ impl Render for Gantt {
                 Vec::new()
             },
             hovered: self.hovered,
-            grid: ticks(view, tick_step(view.span(), width), &self.timezone, None),
+            grid: ticks(view, tick_step(view.span(), width), &self.timezone, origin),
             lane_height: LANE_HEIGHT * self.scale,
         };
         let lanes_height = ui_px(self.model.lanes.len() as f32 * LANE_HEIGHT);
@@ -495,8 +549,22 @@ impl Render for Gantt {
                     .flex_row()
                     .border_b_1()
                     .border_color(theme.border_primary)
-                    .child(div().w(ui_px(GUTTER_WIDTH)).flex_none())
-                    .child(self.ruler(view, width, &theme)),
+                    .child(
+                        div()
+                            .w(ui_px(GUTTER_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .px(ui_px(8.0))
+                            .text_size(ui_px(11.0))
+                            .text_color(theme.text_tertiary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .children(origin.map(|o| {
+                                format!("from {}", tick_label(o, 1_000_000, &self.timezone))
+                            })),
+                    )
+                    .child(self.ruler(view, width, origin, &theme)),
             )
             .child(
                 div().id("gantt-lanes").flex_1().overflow_y_scroll().child(
@@ -523,7 +591,7 @@ impl Render for Gantt {
                                     cx.listener(|this, _, _, _| this.pan = None),
                                 )
                                 .on_mouse_move(cx.listener(Self::on_mouse_move))
-                                .on_scroll_wheel(cx.listener(Self::on_scroll))
+                                .on_scroll(cx.listener(Self::on_scroll))
                                 .child(
                                     canvas(
                                         move |bounds, window, cx| {
@@ -563,6 +631,17 @@ mod tests {
     use smallvec::smallvec;
 
     use super::*;
+
+    #[test]
+    fn offsets_carry_only_the_precision_the_step_needs() {
+        let s = 1_000_000;
+        assert_eq!(offset_label(0, s).as_ref(), "+0");
+        assert_eq!(offset_label(200_000, 100_000).as_ref(), "+0.2s");
+        assert_eq!(offset_label(30 * s, 10 * s).as_ref(), "+30s");
+        assert_eq!(offset_label(300 * s, 60 * s).as_ref(), "+5m");
+        assert_eq!(offset_label(330 * s, 30 * s).as_ref(), "+5m 30s");
+        assert_eq!(offset_label(5400 * s, 1800 * s).as_ref(), "+1h 30m");
+    }
 
     fn bar(start: i64, end: Option<i64>) -> GanttBar {
         GanttBar {

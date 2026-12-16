@@ -383,7 +383,7 @@ fn run() {
                 },
                 |_, cx| cx.new(Gallery::new),
             )
-            .expect("open window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

@@ -208,7 +208,10 @@ fn field_offset<T, K, V>(
     let base = core::ptr::from_ref(value).addr();
     let at = core::ptr::from_ref(field(value)).addr();
     at.checked_sub(base)
-        .filter(|off| off.checked_add(size_of::<Slot>()).is_some_and(|end| end <= size_of::<T>()))
+        .filter(|off| {
+            off.checked_add(size_of::<Slot>())
+                .is_some_and(|end| end <= size_of::<T>())
+        })
         .ok_or(FrameWriteError::Field)
 }
 

@@ -148,8 +148,10 @@ impl RenderOnce for DialogButton {
 }
 
 impl RenderOnce for Modal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
+        // A phone's width less a margin, so the card never runs off the screen.
+        let room = f32::from(window.viewport_size().width) - 32.0;
         let card = div()
             .id("modal-card")
             .occlude()
@@ -158,8 +160,8 @@ impl RenderOnce for Modal {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .min_w(px(320.0))
-            .max_w(px(520.0))
+            .min_w(px(320.0_f32.min(room)))
+            .max_w(px(520.0_f32.min(room)))
             .p(px(16.0))
             .rounded(px(6.0))
             .bg(theme.surface_bg())

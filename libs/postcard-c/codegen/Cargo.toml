@@ -21,3 +21,6 @@ serde.features = ["derive"]
 ron = "0.9"
 clap.version = "4.4.18"
 clap.features = ["derive"]
+
+[lints]
+workspace = true

@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use terminal_colorsaurus::ThemeMode;
 
@@ -66,12 +67,18 @@ fn test_json_lines_carry_the_version() {
     let mut out = Vec::new();
     script(&mut Json::new(&mut out));
     let text = String::from_utf8(out).expect("utf-8");
+    let mut lines = String::new();
     for line in text.lines() {
         let value: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
         assert_eq!(value["v"], json::VERSION);
         assert!(value["type"].is_string());
+        // Sorted, since `serde_json`'s `preserve_order` may be on.
+        let sorted: BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(value).expect("an object");
+        lines += &serde_json::to_string(&sorted).expect("serializes");
+        lines.push('\n');
     }
-    insta::assert_snapshot!(text);
+    insta::assert_snapshot!(lines);
 }
 
 #[test]

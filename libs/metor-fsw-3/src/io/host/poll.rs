@@ -108,7 +108,13 @@ impl PollOs {
     /// Polls `fd` once for every interest its parked ops have.
     fn arm(&mut self, fd: RawFd) {
         let parked = self.parked.iter().filter(|p| p.fd == fd);
-        let (reads, writes) = parked.fold((false, false), |(r, w), p| if p.waits_to_write() { (r, true) } else { (true, w) });
+        let (reads, writes) = parked.fold((false, false), |(r, w), p| {
+            if p.waits_to_write() {
+                (r, true)
+            } else {
+                (true, w)
+            }
+        });
         let event = Event::new(fd as usize, reads, writes);
         let armed = if self.added.contains(&fd) {
             // SAFETY: `fd` is owned by `Dispatch` or `self.dialing` while ops are parked on it.

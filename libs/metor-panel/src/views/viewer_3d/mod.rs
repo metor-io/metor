@@ -866,14 +866,12 @@ impl Render for Viewer3d {
                     this.sync_camera(cx);
                 }),
             )
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    let delta = event.delta.pixel_delta(px(20.0));
-                    this.camera.zoom(-f32::from(delta.y));
-                    this.sync_camera(cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                this.camera.zoom(-f32::from(delta.y));
+                this.sync_camera(cx);
+                cx.stop_propagation();
+            }))
             .child(
                 canvas(
                     {

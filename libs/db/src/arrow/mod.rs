@@ -202,7 +202,8 @@ impl DB {
 
         self.with_state(|state| {
             for component in state.components.values() {
-                let Some(component_metadata) = state.component_metadata.get(&component.component_id)
+                let Some(component_metadata) =
+                    state.component_metadata.get(&component.component_id)
                 else {
                     continue;
                 };
@@ -330,8 +331,11 @@ mod tests {
     #[test]
     fn bool_column_packs_bytes_into_arrow_bits() {
         let dir = tempfile::tempdir().unwrap();
-        let (node, mut writer) = TimeSeriesNode::create(dir.path().join("0"), Timestamp(0), 1).unwrap();
-        let expected = [true, false, true, true, false, false, true, false, true, true];
+        let (node, mut writer) =
+            TimeSeriesNode::create(dir.path().join("0"), Timestamp(0), 1).unwrap();
+        let expected = [
+            true, false, true, true, false, false, true, false, true, true,
+        ];
         for (i, &val) in expected.iter().enumerate() {
             writer.push(Timestamp(i as i64), &[u8::from(val)]).unwrap();
         }
