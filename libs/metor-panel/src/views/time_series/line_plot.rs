@@ -282,7 +282,7 @@ impl LinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.source.resolve(self.session.db(), cx);
+                t.source.resolve(&self.session, cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -400,7 +400,7 @@ impl LinePlot {
         }
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.source.resolve(self.session.db(), cx);
+                trace.source.resolve(&self.session, cx);
             });
         }
 
@@ -435,7 +435,7 @@ impl LinePlot {
 
         for id in self.inputs.changed_with(
             &self.traces,
-            self.session.db(),
+            &self.session,
             |trace| vec![(trace.source.id(), trace.element_index)],
             Self::configuration_changed,
             cx,
@@ -735,7 +735,7 @@ impl LinePlot {
             };
             let component = wait_for_component(&db, trace_id).await;
             let installed = this.update(cx, |lp, cx| {
-                let plan = crate::dynamic::expressions::replay_plan(trace_id, &db, cx);
+                let plan = crate::dynamic::expressions::replay_plan(trace_id, &lp.session, cx);
                 if let Some(tracking) = lp.tracking.get_mut(&id) {
                     tracking.component = Some(component.clone());
                     tracking.plan = plan;

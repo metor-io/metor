@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
-use metor_db::DB;
 use metor_expr::Resolver;
 use metor_expr::complete::{CompletionItem, CompletionKind, Scope};
 use metor_proto::types::ComponentId;
@@ -46,7 +45,7 @@ pub type TailRowBuilder = Arc<dyn Fn() -> (Box<dyn InspectorRow>, bool)>;
 /// The `=` sigil is accepted but no longer required — it forces expression
 /// interpretation, and serialized bindings still round-trip through it.
 pub struct ExpressionRow {
-    db: Arc<DB>,
+    session: crate::Session,
     on_select: OnExpression,
     component_row: ComponentRowBuilder,
     tail: Option<TailRowBuilder>,
@@ -54,13 +53,13 @@ pub struct ExpressionRow {
 
 impl ExpressionRow {
     pub fn new(
-        db: Arc<DB>,
+        session: crate::Session,
         on_select: OnExpression,
         component_row: ComponentRowBuilder,
         tail: Option<TailRowBuilder>,
     ) -> Self {
         Self {
-            db,
+            session,
             on_select,
             component_row,
             tail,
@@ -136,7 +135,7 @@ impl InspectorRow for ExpressionRow {
         let body = &query[off..];
         let cursor = cursor.saturating_sub(off).min(body.len());
 
-        let resolver = completion::resolver(&self.db);
+        let resolver = completion::resolver(self.session.db());
         let mut comps = metor_expr::complete::complete(
             body,
             cursor as u32,
@@ -164,7 +163,7 @@ impl InspectorRow for ExpressionRow {
             comps
                 .items
                 .retain(|item| item.kind != CompletionKind::Component);
-            for (id, name) in crate::inspector::trace_picker::list_components(&self.db) {
+            for (id, name) in crate::inspector::trace_picker::list_components(self.session.db()) {
                 let detail = resolver
                     .component(&name)
                     .map(|s| s.ty.to_string())
@@ -180,7 +179,11 @@ impl InspectorRow for ExpressionRow {
             }
             completion::rank_search(&mut comps, body.trim());
         } else {
-            let row = ComputeRow::new(self.db.clone(), query.to_string(), self.on_select.clone());
+            let row = ComputeRow::new(
+                self.session.clone(),
+                query.to_string(),
+                self.on_select.clone(),
+            );
             // A compiling expression is the answer, so committing it is the
             // default Enter; one that does not compile yet is only feedback,
             // and the candidates — the way forward — take the selection.
@@ -354,15 +357,15 @@ impl InspectorRow for Completing {
 /// which case the component is handed over directly and nothing is computed:
 /// `=adcs.omega_b` *is* `adcs.omega_b`.
 struct ComputeRow {
-    db: Arc<DB>,
+    session: crate::Session,
     query: String,
     on_select: OnExpression,
     complaint: Option<String>,
 }
 
 impl ComputeRow {
-    fn new(db: Arc<DB>, query: String, on_select: OnExpression) -> Self {
-        let resolver = completion::resolver(&db);
+    fn new(session: crate::Session, query: String, on_select: OnExpression) -> Self {
+        let resolver = completion::resolver(session.db());
         let body = expressions::body(&query);
         let complaint =
             match body.is_empty() {
@@ -375,7 +378,7 @@ impl ComputeRow {
                     }),
             };
         Self {
-            db,
+            session,
             query,
             on_select,
             complaint,
@@ -432,11 +435,11 @@ impl InspectorRow for ComputeRow {
         let body = expressions::body(&self.query);
         // One component needs no computing: bind it as itself, with its own
         // name as the serialized text.
-        let resolver = completion::resolver(&self.db);
+        let resolver = completion::resolver(self.session.db());
         if let Some(id) = resolver.id_of(body.trim()) {
             return (self.on_select)(id, body.trim().to_string(), window, cx);
         }
-        match expressions::resolve(&self.query, &self.db, cx) {
+        match expressions::resolve(&self.query, &self.session, cx) {
             Ok(expression) => {
                 let text = format!("{SIGIL}{body}");
                 (self.on_select)(expression.component_id(), text, window, cx)
@@ -458,9 +461,9 @@ mod tests {
     use metor_db::ComponentSchema;
     use metor_proto::types::PrimType;
 
-    fn db_with(names: &[&str]) -> (Arc<DB>, tempfile::TempDir) {
+    fn db_with(names: &[&str]) -> (Arc<metor_db::DB>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
-        let db = DB::create(temp.path().join("db")).unwrap();
+        let db = metor_db::DB::create(temp.path().join("db")).unwrap();
         for name in names {
             let id = ComponentId::new(name);
             db.with_state_mut(|s| {
@@ -496,8 +499,13 @@ mod tests {
                     Box::new(|_cx| Vec::new()),
                 )) as Box<dyn InspectorRow>)
             });
-            let provider =
-                ExpressionRow::new(db, Arc::new(|_, _, _, _| RowAction::Dismiss), drill, None);
+            let session = crate::Session::new(db, cx);
+            let provider = ExpressionRow::new(
+                session,
+                Arc::new(|_, _, _, _| RowAction::Dismiss),
+                drill,
+                None,
+            );
             let mut rows = provider
                 .query_rows("omega", 5, cx)
                 .expect("a query takes the page");

@@ -31,16 +31,18 @@ pub type OnListTraceSelected = Arc<dyn Fn(ListTrace, &mut Window, &mut App)>;
 /// Build the wizard's only page: the expression row, then a list of
 /// vector-dim components.
 pub fn select_list_trace_wizard_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     color_basis: ColorBasis,
     on_select: OnListTraceSelected,
 ) -> Vec<Box<dyn InspectorRow>> {
     let expression_basis = color_basis.clone();
     vector_trace_rows(
-        db,
+        session,
         "Pick a vector component, or type an expression",
         "No vector components available — list plots need a component whose schema dim has length > 1.",
-        move |db, component, text, cx| expression_trace(db, component, text, &expression_basis, cx),
+        move |session, component, text, cx| {
+            expression_trace(session, component, text, &expression_basis, cx)
+        },
         move |id, name, len, cx| {
             let theme = theme(cx);
             let basis = (color_basis)(cx);
@@ -62,13 +64,14 @@ pub fn select_list_trace_wizard_rows(
 /// candidates are declined unless their schema says vector — the same rule
 /// [`list_vector_components`] applies to the unfiltered list.
 pub(crate) fn vector_trace_rows<T: 'static>(
-    db: Arc<DB>,
+    session: crate::Session,
     header: &'static str,
     empty_note: &'static str,
-    from_expression: impl Fn(&DB, ComponentId, &str, &App) -> T + 'static,
+    from_expression: impl Fn(&crate::Session, ComponentId, &str, &App) -> T + 'static,
     from_component: impl Fn(ComponentId, &str, usize, &App) -> T + 'static,
     on_select: Arc<dyn Fn(T, &mut Window, &mut App)>,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db().clone();
     let from_component: Arc<dyn Fn(ComponentId, &str, usize, &App) -> T> = Arc::new(from_component);
     let pick_row = {
         let on_select = on_select.clone();
@@ -88,10 +91,10 @@ pub(crate) fn vector_trace_rows<T: 'static>(
     };
 
     let commit: crate::inspector::rows::OnExpression = {
-        let db = db.clone();
+        let session = session.clone();
         let on_select = on_select.clone();
         Arc::new(move |component, text, window, cx| {
-            let trace = from_expression(&db, component, &text, cx);
+            let trace = from_expression(&session, component, &text, cx);
             on_select(trace, window, cx);
             RowAction::Dismiss
         })
@@ -110,7 +113,12 @@ pub(crate) fn vector_trace_rows<T: 'static>(
     let candidates = list_vector_components(&db);
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![
         Box::new(HeaderRow::new(header)),
-        Box::new(ExpressionRow::new(db.clone(), commit, vector_row, None)),
+        Box::new(ExpressionRow::new(
+            session.clone(),
+            commit,
+            vector_row,
+            None,
+        )),
     ];
     if candidates.is_empty() {
         rows.push(Box::new(HeaderRow::new(empty_note)));
@@ -130,7 +138,7 @@ pub(crate) fn vector_trace_rows<T: 'static>(
 /// survives a save: a trace serializes its component id and its label, and the
 /// component is the hash-named hidden one the expression publishes into.
 pub(crate) fn expression_trace(
-    db: &DB,
+    session: &crate::Session,
     component: ComponentId,
     text: &str,
     color_basis: &ColorBasis,
@@ -138,9 +146,9 @@ pub(crate) fn expression_trace(
 ) -> ListTrace {
     let theme = theme(cx);
     let color = theme.line_colors[(color_basis)(cx) % theme.line_colors.len()];
-    let mut trace = ListTrace::new(component, expression_len(db, component), color);
+    let mut trace = ListTrace::new(component, expression_len(session.db(), component), color);
     trace.label = SharedString::from(expressions::body(text).to_string());
-    trace.source = crate::data_binding::Binding::selected(component, text, cx);
+    trace.source = crate::data_binding::Binding::selected(component, text, session, cx);
     trace
 }
 

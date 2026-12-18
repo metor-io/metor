@@ -39,7 +39,6 @@ use metor_db::DB;
 use metor_db::remote::Hydrator;
 use stellarator::util::CancelToken;
 
-
 /// How often the store drains registry ops and polls backend status.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How often the layout autosave snapshot runs while connected.

@@ -414,11 +414,10 @@ impl Viewer3d {
             work = true;
         }
 
-        let db = self.session.db();
         for model in &self.models {
             model.update(cx, |model, cx| {
-                model.position_binding.resolve(db, cx);
-                model.orientation_binding.resolve(db, cx);
+                model.position_binding.resolve(&self.session, cx);
+                model.orientation_binding.resolve(&self.session, cx);
             });
         }
         // Snapshot up-front so we can borrow `self.tracking` mutably

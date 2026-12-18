@@ -5,8 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use gpui::{App, Global};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 
 use crate::dynamic::Node;
 
@@ -16,7 +15,7 @@ use crate::dynamic::Node;
 /// cells that watch them, and the thread does not care which.
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// Cheap clonable handle to the worker, cloned out of `cx`'s globals so it
+/// Cheap clonable handle to the worker, cloned out of its session so it
 /// can travel into a build job and into the expression that job returns.
 #[derive(Clone)]
 pub struct WorkerHandle {
@@ -56,19 +55,19 @@ impl WorkerHandle {
     }
 }
 
+/// A session's worker thread. It runs until quit cancels it or, once its
+/// session and every expression built on it are gone, nothing can reach it.
 pub struct DynamicWorker {
     handle: WorkerHandle,
 }
 
-impl Global for DynamicWorker {}
-
 impl DynamicWorker {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_tasks(crate::background_tasks::BackgroundTasks::default())
+        Self::start(crate::background_tasks::BackgroundTasks::default())
     }
 
-    fn with_tasks(tasks: crate::background_tasks::BackgroundTasks) -> Self {
+    pub(crate) fn start(tasks: crate::background_tasks::BackgroundTasks) -> Self {
         let (tx, rx) = unbounded::<Job>();
         let (dispose_tx, dispose_rx) = unbounded::<Arc<Node>>();
         tasks.spawn(stellarator::util::CancelToken::new(), move || async move {
@@ -79,15 +78,7 @@ impl DynamicWorker {
         }
     }
 
-    pub fn init(cx: &mut App) {
-        let tasks = cx
-            .default_global::<crate::background_tasks::BackgroundTasks>()
-            .clone();
-        cx.set_global(Self::with_tasks(tasks));
-    }
-
-    /// Borrow the cheap clonable handle. Clone it before borrowing other
-    /// globals from the same `cx`.
+    /// Borrow the cheap clonable handle.
     pub fn handle(&self) -> &WorkerHandle {
         &self.handle
     }
@@ -101,16 +92,29 @@ async fn run_worker(rx: Receiver<Job>, dispose_rx: Receiver<Arc<Node>>) {
     loop {
         // A job closes over its own reply channel; if the requester went
         // away, the result is dropped silently.
-        while let Ok(job) = rx.try_recv() {
-            job();
-        }
+        let jobs_closed = loop {
+            match rx.try_recv() {
+                Ok(job) => job(),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
         // Drain the graveyard. `drop(arc)` here triggers the
         // `JoinHandleDropGuard` inside `Node`, which calls `cancel()`
         // on the underlying maitake task — and `cancel()` on the same
         // thread the task was spawned on synchronously deallocates without
         // needing to fight the timer's spinlock.
-        while let Ok(arc) = dispose_rx.try_recv() {
-            drop(arc);
+        let graveyard_closed = loop {
+            match dispose_rx.try_recv() {
+                Ok(arc) => drop(arc),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        // Nothing holds a handle: the session closed and its last
+        // expression was disposed.
+        if jobs_closed && graveyard_closed {
+            return;
         }
         // Yield to the executor so the producer tasks we just spawned
         // actually get to run, and poll the inbox again shortly. Build

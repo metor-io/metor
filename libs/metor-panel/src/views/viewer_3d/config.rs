@@ -89,8 +89,7 @@ impl Viewer3d {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
-        let mut viewer = Self::new(session, cx);
+        let mut viewer = Self::new(session.clone(), cx);
         for model in config.models {
             viewer.add_model(model.label, model.path, cx);
             if let Some(entry) = viewer.models.last().cloned() {
@@ -98,13 +97,13 @@ impl Viewer3d {
                     entry.position_binding = crate::data_binding::Binding::from_legacy(
                         model.position_binding.unwrap_or(ComponentId(0)),
                         model.position_expression.as_deref(),
-                        &db,
+                        &session,
                         cx,
                     );
                     entry.orientation_binding = crate::data_binding::Binding::from_legacy(
                         model.orientation_binding.unwrap_or(ComponentId(0)),
                         model.orientation_expression.as_deref(),
-                        &db,
+                        &session,
                         cx,
                     );
                     cx.notify();

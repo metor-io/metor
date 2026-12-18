@@ -643,7 +643,6 @@ async fn wait_for_bounds(
 #[gpui::test]
 fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui::TestAppContext) {
     use crate::dynamic::ops::{db_source, program};
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::AttitudeConfig;
     use gpui::AppContext;
     use std::sync::Arc;
@@ -671,11 +670,10 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
 
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
         // `bind` is the one rule, and it lands on the published component.
-        let bound = expressions::bind(saved, &db, cx).expect("the expression compiles");
+        let bound = expressions::bind(saved, &session, cx).expect("the expression compiles");
         assert_eq!(bound.id, published);
         assert!(bound.expression.is_some(), "an expression was started");
 
@@ -684,7 +682,7 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
         let text = expressions::binding_text(&db, published).expect("an expression component");
         assert_eq!(text, saved);
         assert_eq!(
-            expressions::bind(&text, &db, cx).unwrap().id,
+            expressions::bind(&text, &session, cx).unwrap().id,
             published,
             "saving and reloading is a fixed point"
         );
@@ -698,55 +696,40 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
         (
             "monitor",
             Box::new({
-                let db = db.clone();
-                move |cx: &mut gpui::App| {
+                move |session: crate::Session, cx: &mut gpui::App| {
                     let cfg = crate::views::MonitorConfig {
                         component: saved.into(),
                         ..Default::default()
                     };
-                    cx.new(|cx| {
-                        crate::views::Monitor::from_config(
-                            cfg,
-                            crate::Session::new(db.clone(), cx),
-                            cx,
-                        )
-                    })
-                    .into_any()
+                    cx.new(|cx| crate::views::Monitor::from_config(cfg, session, cx))
+                        .into_any()
                 }
-            }) as Box<dyn Fn(&mut gpui::App) -> gpui::AnyEntity>,
+            }) as Box<dyn Fn(crate::Session, &mut gpui::App) -> gpui::AnyEntity>,
         ),
         (
             "traffic light",
             Box::new({
-                let db = db.clone();
-                move |cx: &mut gpui::App| {
+                move |session: crate::Session, cx: &mut gpui::App| {
                     let cfg = crate::views::TrafficLightConfig {
                         component: saved.into(),
                         color: None,
                     };
-                    cx.new(|cx| {
-                        crate::views::TrafficLight::from_config(
-                            cfg,
-                            crate::Session::new(db.clone(), cx),
-                            cx,
-                        )
-                    })
-                    .into_any()
+                    cx.new(|cx| crate::views::TrafficLight::from_config(cfg, session, cx))
+                        .into_any()
                 }
             }),
         ),
         (
             "attitude",
             Box::new({
-                let db = db.clone();
-                move |cx: &mut gpui::App| {
+                move |session: crate::Session, cx: &mut gpui::App| {
                     cx.new(|cx| {
                         crate::views::AttitudeIndicator::from_config(
                             &AttitudeConfig {
                                 component: saved.to_string(),
                                 ..Default::default()
                             },
-                            crate::Session::new(db.clone(), cx),
+                            session,
                             cx,
                         )
                     })
@@ -756,12 +739,12 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
         ),
     ] {
         let view = cx.update(|cx| {
-            // A fresh registry per view, so each one is shown to start the
+            // A fresh session per view, so each one is shown to start the
             // expression itself rather than inheriting the last one's.
-            expressions::Expressions::init(cx);
-            let view = build(cx);
+            let session = crate::Session::new(db.clone(), cx);
+            let view = build(session.clone(), cx);
             assert!(
-                cx.global::<expressions::Expressions>().is_live(published),
+                session.expressions().read(cx).is_live(published),
                 "{label} did not resolve its binding"
             );
             view
@@ -817,7 +800,6 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
 #[gpui::test]
 fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
     use crate::dynamic::ops::{db_source, program};
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::MeterConfig;
     use gpui::AppContext;
     use std::sync::Arc;
@@ -836,8 +818,7 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
 
     let saved = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
         // Placed against an ordinary component, as it would be.
         let meter = cx.new(|cx| {
@@ -846,17 +827,17 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
                     component: "rpm".to_string(),
                     ..Default::default()
                 },
-                crate::Session::new(db.clone(), cx),
+                session.clone(),
                 cx,
             )
         });
 
         // Rebound to an expression, which is what the picker's row does: it
         // hands over the component the expression publishes into.
-        let bound = expressions::bind(typed, &db, cx).expect("the expression compiles");
+        let bound = expressions::bind(typed, &session, cx).expect("the expression compiles");
         assert_eq!(bound.id, published);
         meter.update(cx, |meter, cx| {
-            meter.source = crate::data_binding::Binding::selected(bound.id, typed, cx)
+            meter.source = crate::data_binding::Binding::selected(bound.id, typed, &session, cx)
         });
 
         // Saved. The text is what has to come back, not the label.
@@ -870,14 +851,14 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
 
     // And reloading that config lands on the same component.
     cx.update(|cx| {
-        expressions::Expressions::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
         let meter = cx.new(|cx| {
             crate::views::Meter::from_config(
                 &MeterConfig {
                     component: saved.clone(),
                     ..Default::default()
                 },
-                crate::Session::new(db.clone(), cx),
+                session.clone(),
                 cx,
             )
         });
@@ -887,7 +868,7 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
             "the reloaded meter reads what the expression publishes"
         );
         assert!(
-            cx.global::<expressions::Expressions>().is_live(published),
+            session.expressions().read(cx).is_live(published),
             "and reloading started it again"
         );
     });
@@ -901,7 +882,6 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
     use crate::dynamic::ops::{db_source, program};
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::xy_plot::{XyPlot, XyPlotPanelConfig, XyTraceConfig};
     use gpui::AppContext;
     use std::sync::Arc;
@@ -923,13 +903,12 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
 
     let saved = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
         // What the wizard commits once the expression row has cascaded
         // through the element page: an ordinary component on X, the
         // expression's component on Y.
-        let bound = expressions::bind(typed, &db, cx).expect("the expression compiles");
+        let bound = expressions::bind(typed, &session, cx).expect("the expression compiles");
         let config = XyPlotPanelConfig {
             traces: vec![XyTraceConfig {
                 x_component_id: ComponentId::new("rpm"),
@@ -938,8 +917,7 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
             }],
             ..Default::default()
         };
-        let plot =
-            cx.new(|cx| XyPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
+        let plot = cx.new(|cx| XyPlot::from_config(config, session, cx));
         plot.read(cx).to_config(cx)
     });
 
@@ -954,14 +932,14 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
 
     // Reloading starts it again and binds what it publishes into.
     cx.update(|cx| {
-        expressions::Expressions::init(cx);
-        let plot = cx.new(|cx| XyPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
+        let session = crate::Session::new(db.clone(), cx);
+        let plot = cx.new(|cx| XyPlot::from_config(saved, session.clone(), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let trace = line_plot.traces()[0].read(cx);
         assert_eq!(trace.y_source.id(), published);
         assert_eq!(trace.x_source.id(), ComponentId::new("rpm"));
         assert!(
-            cx.global::<expressions::Expressions>().is_live(published),
+            session.expressions().read(cx).is_live(published),
             "reloading an expression axis starts it"
         );
     });
@@ -1020,7 +998,6 @@ fn feed_and_await(
 /// history that was already there.
 #[gpui::test]
 fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::time_series::{PlotPanelConfig, TimeSeriesPlot, TraceConfig};
     use gpui::AppContext;
     use std::sync::Arc;
@@ -1033,10 +1010,9 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
 
     let (saved, plot) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
-        let bound = expressions::bind(typed, &db, cx).expect("the expression compiles");
+        let bound = expressions::bind(typed, &session, cx).expect("the expression compiles");
         assert_eq!(bound.id, published);
         let config = PlotPanelConfig {
             traces: vec![TraceConfig {
@@ -1045,8 +1021,7 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
             }],
             ..Default::default()
         };
-        let plot = cx
-            .new(|cx| TimeSeriesPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
+        let plot = cx.new(|cx| TimeSeriesPlot::from_config(config, session, cx));
         (plot.read(cx).to_config(cx), plot)
     });
     assert_eq!(
@@ -1061,15 +1036,14 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
     // A new session: the old expression's handles go, and with them its
     // tasks. The component survives, holding what it already computed.
     drop(plot);
-    cx.update(expressions::Expressions::init);
 
     let (reloaded, _plot) = cx.update(|cx| {
-        let plot = cx
-            .new(|cx| TimeSeriesPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
+        let session = crate::Session::new(db.clone(), cx);
+        let plot = cx.new(|cx| TimeSeriesPlot::from_config(saved, session.clone(), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let id = line_plot.traces()[0].read(cx).source.id();
         assert!(
-            cx.global::<expressions::Expressions>().is_live(published),
+            session.expressions().read(cx).is_live(published),
             "reloading has to start the expression again"
         );
         (id, plot)
@@ -1083,7 +1057,6 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
 /// The same for a list plot, whose trace additionally carries a length.
 #[gpui::test]
 fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::list_plot::{ListPlot, ListPlotPanelConfig, ListTraceConfig};
     use gpui::AppContext;
     use std::sync::Arc;
@@ -1096,10 +1069,9 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
 
     let (saved, plot) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
-        let bound = expressions::bind(typed, &db, cx).expect("the expression compiles");
+        let bound = expressions::bind(typed, &session, cx).expect("the expression compiles");
         let config = ListPlotPanelConfig {
             traces: vec![ListTraceConfig {
                 component_id: bound.id,
@@ -1108,8 +1080,7 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
             }],
             ..Default::default()
         };
-        let plot =
-            cx.new(|cx| ListPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
+        let plot = cx.new(|cx| ListPlot::from_config(config, session, cx));
         (plot.read(cx).to_config(cx), plot)
     });
     assert_eq!(saved.traces[0].expression.as_deref(), Some(typed));
@@ -1118,15 +1089,14 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
     assert_eq!(feed_and_await(&db, source, published, 100, 2.0), 6.0);
 
     drop(plot);
-    cx.update(expressions::Expressions::init);
 
     let (reloaded, _plot) = cx.update(|cx| {
-        let plot =
-            cx.new(|cx| ListPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
+        let session = crate::Session::new(db.clone(), cx);
+        let plot = cx.new(|cx| ListPlot::from_config(saved, session.clone(), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let id = line_plot.traces()[0].read(cx).source.id();
         assert!(
-            cx.global::<expressions::Expressions>().is_live(published),
+            session.expressions().read(cx).is_live(published),
             "reloading has to start the expression again"
         );
         (id, plot)
@@ -1220,7 +1190,6 @@ async fn a_self_dot_seeds_then_tails() {
 /// computing. The traces must carry the share.
 #[gpui::test]
 fn a_trace_added_from_the_picker_keeps_its_expression_alive(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::worker::DynamicWorker;
     use crate::inspector::trace_picker::expression_traces;
     use std::sync::Arc;
 
@@ -1231,24 +1200,24 @@ fn a_trace_added_from_the_picker_keeps_its_expression_alive(cx: &mut gpui::TestA
 
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
+        let session = crate::Session::new(db.clone(), cx);
 
         // What `ComputeRow::activate` does: resolve, hand out the id, drop.
         let traces = {
-            let expression = expressions::resolve(&text, &db, cx).expect("compiles and starts");
+            let expression =
+                expressions::resolve(&text, &session, cx).expect("compiles and starts");
             let id = expression.component_id();
             let basis: crate::inspector::trace_picker::ColorBasis = Arc::new(|_: &gpui::App| 0);
-            expression_traces(&db, id, &text, &basis, cx)
+            expression_traces(&session, id, &text, &basis, cx)
         };
         let id = traces[0].source.id();
         assert!(
-            expressions::running(id, cx).is_some(),
+            expressions::running(id, &session, cx).is_some(),
             "the trace's share must outlive the picker's"
         );
         drop(traces);
         assert!(
-            expressions::running(id, cx).is_none(),
+            expressions::running(id, &session, cx).is_none(),
             "and removing the trace is what stops the expression"
         );
     });
@@ -1264,7 +1233,6 @@ fn a_trace_added_from_the_picker_keeps_its_expression_alive(cx: &mut gpui::TestA
 #[gpui::test]
 fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::TestAppContext) {
     use crate::backfill;
-    use crate::dynamic::worker::DynamicWorker;
     use metor_db::manifest::RangeVec;
     use metor_proto::types::Timestamp;
     use std::sync::Arc;
@@ -1292,12 +1260,11 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
     // Held as a view would hold it: dropping the binding stops the expression.
     let (bound, plan) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
-        let bound = expressions::bind("=rpm * 2.0", &db, cx).expect("the expression compiles");
+        let session = crate::Session::new(db.clone(), cx);
+        let bound = expressions::bind("=rpm * 2.0", &session, cx).expect("the expression compiles");
         assert_eq!(bound.id, published);
-        let plan =
-            expressions::replay_plan(published, &db, cx).expect("a running expression has a plan");
+        let plan = expressions::replay_plan(published, &session, cx)
+            .expect("a running expression has a plan");
         (bound, plan)
     });
     let output = db
@@ -1336,8 +1303,10 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
     // A later session has no running expression; the component's own record
     // of what it computes is enough to compute more of it.
     drop(bound);
-    cx.update(expressions::Expressions::init);
-    let reloaded = cx.update(|cx| expressions::replay_plan(published, &db, cx));
+    let reloaded = cx.update(|cx| {
+        let later = crate::Session::new(db.clone(), cx);
+        expressions::replay_plan(published, &later, cx)
+    });
     let reloaded = reloaded.expect("the recorded text recompiles to this component");
     assert_eq!(reloaded.outputs, vec![(0, published)]);
     assert_eq!(reloaded.ports[0].component_id, source);
@@ -1350,7 +1319,6 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
 #[gpui::test]
 fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::TestAppContext) {
     use crate::data_binding::BoundHistory;
-    use crate::dynamic::worker::DynamicWorker;
     use crate::views::plot_common::lod::{GapCollector, LodTracking};
     use metor_proto::types::Timestamp;
     use std::sync::Arc;
@@ -1374,12 +1342,10 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
     let published = expression_target(&db, "rpm * 2.0", source);
     let (_bound, plan, session) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
         let session = crate::Session::live(db.clone(), cx);
-        let bound = expressions::bind("=rpm * 2.0", &db, cx).expect("the expression compiles");
-        let plan =
-            expressions::replay_plan(published, &db, cx).expect("a running expression has a plan");
+        let bound = expressions::bind("=rpm * 2.0", &session, cx).expect("the expression compiles");
+        let plan = expressions::replay_plan(published, &session, cx)
+            .expect("a running expression has a plan");
         (bound, plan, session)
     });
     let output = db
@@ -1454,7 +1420,6 @@ fn wait_for_latest(component: &metor_db::Component, at: i64) {
 fn an_inspector_rebind_retains_the_expression_before_the_next_render(
     cx: &mut gpui::TestAppContext,
 ) {
-    use crate::dynamic::worker::DynamicWorker;
     use crate::inspector::registry::InspectorRegistry;
     use crate::inspector::rows::RowAction;
     use crate::views::{Meter, MeterConfig};
@@ -1468,8 +1433,6 @@ fn an_inspector_rebind_retains_the_expression_before_the_next_render(
     let window = cx.add_empty_window();
     let meter = window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
         InspectorRegistry::init(cx);
         let meter = cx.new(|cx| {
             Meter::from_config(
@@ -1498,7 +1461,7 @@ fn an_inspector_rebind_retains_the_expression_before_the_next_render(
         assert!(matches!(compute.activate(window, cx), RowAction::Dismiss));
         assert_eq!(meter.read(cx).source.id(), published);
         assert!(
-            expressions::running(published, cx).is_some(),
+            expressions::running(published, &session, cx).is_some(),
             "the picker released its handle before rendering"
         );
         meter
@@ -1515,7 +1478,7 @@ fn an_inspector_rebind_retains_the_expression_before_the_next_render(
             cx,
         );
         assert!(
-            expressions::running(published, cx).is_none(),
+            expressions::running(published, &session, cx).is_none(),
             "rebinding releases the computation"
         );
     });
@@ -1537,8 +1500,6 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
     let window = cx.add_empty_window();
     window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
         InspectorRegistry::init(cx);
         let id = ComponentId::new("rpm");
         let color = gpui::Hsla::default();
@@ -1556,7 +1517,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
             })
             .into_any(),
             cx.new(|_| VectorMarker::empty(session.clone())).into_any(),
-            cx.new(|_| crate::views::SampleSource::new(Default::default(), db.clone()))
+            cx.new(|_| crate::views::SampleSource::new(Default::default(), session.clone()))
                 .into_any(),
             cx.new(|cx| {
                 let cfg = MonitorConfig {
@@ -1617,7 +1578,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
                     crate::inspector::reflect::get_field::<DataBinding>(&view, idx, cx).unwrap();
                 let published = binding.id();
                 assert_eq!(binding.text(&db), text);
-                assert!(expressions::running(published, cx).is_some());
+                assert!(expressions::running(published, &session, cx).is_some());
                 drop(binding);
                 let mut rows =
                     crate::inspector::reflect::rows_for_any_entity(&view, &session, cx).unwrap();
@@ -1631,7 +1592,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
                     .unwrap()
                     .activate(window, cx);
                 assert!(
-                    expressions::running(published, cx).is_none(),
+                    expressions::running(published, &session, cx).is_none(),
                     "clearing releases {name}"
                 );
                 checked += 1;
@@ -1650,8 +1611,6 @@ fn widget_snapshots_preserve_expression_syntax_and_unbound_inputs(cx: &mut gpui:
     let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
         crate::inspector::registry::InspectorRegistry::init(cx);
         WidgetRegistry::init(cx);
         for kind in [
@@ -1704,10 +1663,8 @@ fn binding_history_discovers_and_fills_preexisting_input_history(cx: &mut gpui::
         )
         .unwrap();
     cx.update(|cx| {
-        expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
-        let binding = DataBinding::from_text("=rpm * 3.0", &db, cx);
         let session = crate::Session::new(db.clone(), cx);
+        let binding = DataBinding::from_text("=rpm * 3.0", &session, cx);
         let history = BoundHistory::for_binding(&binding, &session, cx).unwrap();
         assert_eq!(history.extent().unwrap().start, Timestamp(1));
         let before = history.component.time_series.manifest().generation;
@@ -1724,8 +1681,8 @@ fn binding_history_discovers_and_fills_preexisting_input_history(cx: &mut gpui::
         );
         let saved = binding.text(&db);
         drop(binding);
-        let restored = DataBinding::from_text(&saved, &db, cx);
-        assert!(expressions::running(restored.id(), cx).is_some());
+        let restored = DataBinding::from_text(&saved, &session, cx);
+        assert!(expressions::running(restored.id(), &session, cx).is_some());
     });
 }
 
@@ -1738,9 +1695,8 @@ fn unavailable_bindings_retry_and_model_expressions_survive_a_cold_database(
     let (db, _temp) = db_with(&[]);
     let db = Arc::new(db);
     let saved = cx.update(|cx| {
-        expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
-        let mut binding = DataBinding::from_text("=rpm * 2.0", &db, cx);
+        let session = crate::Session::new(db.clone(), cx);
+        let mut binding = DataBinding::from_text("=rpm * 2.0", &session, cx);
         assert_eq!(binding.id(), ComponentId(0));
         assert!(binding.error().is_some());
         assert_eq!(binding.text(&db), "=rpm * 2.0");
@@ -1762,7 +1718,7 @@ fn unavailable_bindings_retry_and_model_expressions_survive_a_cold_database(
         .unwrap();
         db.vtable_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        binding.resolve(&db, cx);
+        binding.resolve(&session, cx);
         assert!(binding.error().is_none());
         let model = crate::views::viewer_3d::ModelEntry {
             position_binding: binding.clone(),
@@ -1774,18 +1730,18 @@ fn unavailable_bindings_retry_and_model_expressions_survive_a_cold_database(
     let (fresh, _temp2) = db_with(&[("rpm", PrimType::F64, &[])]);
     let fresh = Arc::new(fresh);
     cx.update(|cx| {
-        expressions::Expressions::init(cx);
+        let session = crate::Session::new(fresh.clone(), cx);
         let config: crate::views::ModelConfig = serde_json::from_str(&saved).unwrap();
         let position = DataBinding::from_legacy(
             config.position_binding.unwrap(),
             config.position_expression.as_deref(),
-            &fresh,
+            &session,
             cx,
         );
         let orientation = DataBinding::from_legacy(
             config.orientation_binding.unwrap(),
             config.orientation_expression.as_deref(),
-            &fresh,
+            &session,
             cx,
         );
         let id = position.id();
@@ -1793,12 +1749,12 @@ fn unavailable_bindings_retry_and_model_expressions_survive_a_cold_database(
         assert_eq!(orientation.id(), id);
         drop(position);
         assert!(
-            expressions::running(id, cx).is_some(),
+            expressions::running(id, &session, cx).is_some(),
             "second input owns its share"
         );
         drop(orientation);
         assert!(
-            expressions::running(id, cx).is_none(),
+            expressions::running(id, &session, cx).is_none(),
             "last input releases computation"
         );
     });
@@ -1808,7 +1764,6 @@ fn unavailable_bindings_retry_and_model_expressions_survive_a_cold_database(
 /// the inspector reads why a view stopped updating.
 #[gpui::test]
 fn a_faulting_expression_reports_through_its_binding(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::worker::DynamicWorker;
     use metor_proto::types::Timestamp;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1816,9 +1771,8 @@ fn a_faulting_expression_reports_through_its_binding(cx: &mut gpui::TestAppConte
     let (db, _temp) = db_with_ids(&[("rpm", ComponentId::new("rpm"), PrimType::F64, &[])]);
     let db = Arc::new(db);
     let binding = cx.update(|cx| {
-        expressions::Expressions::init(cx);
-        DynamicWorker::init(cx);
-        crate::data_binding::Binding::from_text("=[1.0, 2.0][int(rpm)]", &db, cx)
+        let session = crate::Session::new(db.clone(), cx);
+        crate::data_binding::Binding::from_text("=[1.0, 2.0][int(rpm)]", &session, cx)
     });
     assert!(binding.error().is_none(), "it compiles and starts");
 

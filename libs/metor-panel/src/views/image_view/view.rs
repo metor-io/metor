@@ -148,7 +148,7 @@ impl ImageView {
         cx: &mut Context<Self>,
     ) -> Self {
         let db = session.db().clone();
-        let source = Binding::from_text(&cfg.component, &db, cx);
+        let source = Binding::from_text(&cfg.component, &session, cx);
         let view_mode = valid_view(cfg.view);
         let mut view = Self {
             source,
@@ -257,7 +257,7 @@ impl ImageView {
 
     /// Re-acquires the reader when the binding names another component.
     fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         let id = self.source.id();
         if self.bound == Some(id) {
             return;

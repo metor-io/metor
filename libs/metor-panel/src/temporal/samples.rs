@@ -366,7 +366,7 @@ impl SelectedReader {
         let Some(component) = &self.component else {
             return;
         };
-        let running = crate::dynamic::expressions::running(self.id, cx);
+        let running = crate::dynamic::expressions::running(self.id, &self.session, cx);
         let expression = has_text || running.is_some();
         // A recorded plan answers only for the tree it was resolved against;
         // a running expression carries its own.

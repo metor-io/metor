@@ -57,9 +57,10 @@ pub(crate) fn list_components(db: &DB) -> Vec<(ComponentId, String)> {
 /// channel exactly as it would a picked one. Every consumer of this picker
 /// gains that without knowing it happened.
 pub(crate) fn component_picker_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     on_select: impl Fn(ComponentId, String, &mut App) + 'static,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db().clone();
     let on_select = Arc::new(on_select);
     let commit: crate::inspector::rows::OnExpression = {
         let on_select = on_select.clone();
@@ -77,7 +78,7 @@ pub(crate) fn component_picker_rows(
         })
     };
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(ExpressionRow::new(
-        db.clone(),
+        session.clone(),
         commit,
         component_row,
         None,
@@ -98,12 +99,12 @@ pub(crate) fn component_picker_rows(
 
 /// Creation and editing share the same owned selection contract.
 pub(crate) fn binding_picker_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     on_select: impl Fn(crate::data_binding::Binding, &mut App) + 'static,
 ) -> Vec<Box<dyn InspectorRow>> {
-    let resolve_db = db.clone();
-    component_picker_rows(db, move |id, text, cx| {
-        let binding = crate::data_binding::Binding::from_legacy(id, Some(&text), &resolve_db, cx);
+    let resolve = session.clone();
+    component_picker_rows(session, move |id, text, cx| {
+        let binding = crate::data_binding::Binding::from_legacy(id, Some(&text), &resolve, cx);
         if binding.error().is_none() {
             on_select(binding, cx);
         }
@@ -154,17 +155,18 @@ pub(crate) type OnChannel = Arc<dyn Fn(Channel, &mut Window, &mut App) -> RowAct
 /// expression cascades the same way, carrying its running handle into the
 /// element page so the pick lands on a channel that is still computing.
 pub(crate) fn channel_picker_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     header: impl Into<SharedString>,
     on_pick: OnChannel,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db().clone();
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(HeaderRow::new(header))];
     let commit: crate::inspector::rows::OnExpression = {
-        let db = db.clone();
+        let session = session.clone();
         let on_pick = on_pick.clone();
         Arc::new(move |component, text, window, cx| {
-            let binding = crate::data_binding::Binding::selected(component, &text, cx);
-            let elements = expression_elements(&db, component, &text);
+            let binding = crate::data_binding::Binding::selected(component, &text, &session, cx);
+            let elements = expression_elements(session.db(), component, &text);
             channel_element_rows(elements, component, binding, &on_pick, window, cx)
         })
     };
@@ -176,7 +178,7 @@ pub(crate) fn channel_picker_rows(
         })
     };
     rows.push(Box::new(ExpressionRow::new(
-        db.clone(),
+        session.clone(),
         commit,
         component_row,
         None,
@@ -383,13 +385,13 @@ impl TraceSelection {
 /// "New Panel → Time Series" flow and the in-plot "Add Trace" button so both
 /// entry points present the same UX.
 pub fn select_traces_wizard_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     color_basis: ColorBasis,
     on_select: OnTracesSelected,
 ) -> Vec<Box<dyn InspectorRow>> {
     let selection = Arc::new(Mutex::new(TraceSelection::default()));
     component_list_rows(
-        db,
+        session,
         color_basis,
         ContinueAction::Dismiss(on_select),
         selection,
@@ -400,13 +402,13 @@ pub fn select_traces_wizard_rows(
 /// inspector view page built from `build` instead of dismissing. The
 /// inspector keeps the wizard pages on its stack so Escape walks back.
 pub fn select_traces_wizard_view(
-    db: Arc<DB>,
+    session: crate::Session,
     color_basis: ColorBasis,
     build: BuildPreview,
 ) -> Vec<Box<dyn InspectorRow>> {
     let selection = Arc::new(Mutex::new(TraceSelection::default()));
     component_list_rows(
-        db,
+        session,
         color_basis,
         ContinueAction::CascadeView(build),
         selection,
@@ -423,11 +425,12 @@ enum ContinueAction {
 }
 
 fn component_list_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     color_basis: ColorBasis,
     on_continue: ContinueAction,
     selection: Arc<Mutex<TraceSelection>>,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db().clone();
     let components: Vec<(ComponentId, String, usize)> = list_expandable_components(&db)
         .into_iter()
         .map(|(id, name)| {
@@ -444,11 +447,11 @@ fn component_list_rows(
     // vector broadcasts to a vector, and it plots the way that component
     // would: one trace per element.
     let commit_expression: crate::inspector::rows::OnExpression = {
-        let db = db.clone();
+        let session = session.clone();
         let on_continue = on_continue.clone();
         let color_basis = color_basis.clone();
         Arc::new(move |component, text, window, cx| {
-            let traces = expression_traces(&db, component, &text, &color_basis, cx);
+            let traces = expression_traces(&session, component, &text, &color_basis, cx);
             match &on_continue {
                 ContinueAction::Dismiss(on_select) => {
                     on_select(traces, window, cx);
@@ -496,7 +499,7 @@ fn component_list_rows(
         })
     };
     rows.push(Box::new(ExpressionRow::new(
-        db.clone(),
+        session.clone(),
         commit_expression,
         nav_row,
         Some(continue_row),
@@ -669,7 +672,7 @@ impl InspectorRow for ContinueRow {
 /// derived from would be, with each element on its own line. Collapsing it to
 /// element zero is what makes broadcasting look like it did not happen.
 pub(crate) fn expression_traces(
-    db: &DB,
+    session: &crate::Session,
     component: ComponentId,
     text: &str,
     color_basis: &ColorBasis,
@@ -677,13 +680,13 @@ pub(crate) fn expression_traces(
 ) -> Vec<Trace> {
     let theme = theme(cx);
     let base = (color_basis)(cx);
-    expression_elements(db, component, text)
+    expression_elements(session.db(), component, text)
         .into_iter()
         .map(|(index, label)| {
             let color = theme.line_colors[(base + index) % theme.line_colors.len()];
             let mut trace = Trace::new(component, index, color);
             trace.label = SharedString::from(label);
-            trace.source = crate::data_binding::Binding::selected(component, text, cx);
+            trace.source = crate::data_binding::Binding::selected(component, text, session, cx);
             trace
         })
         .collect()
@@ -825,7 +828,8 @@ mod tests {
         cx.update(|window, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             let (on_pick, slot) = picked();
-            let mut rows = channel_picker_rows(db.clone(), "Pick", on_pick);
+            let session = crate::Session::new(db.clone(), cx);
+            let mut rows = channel_picker_rows(session, "Pick", on_pick);
 
             let scalar = rows.iter_mut().find(|r| r.label() == "adcs.rate").unwrap();
             assert!(matches!(scalar.activate(window, cx), RowAction::Pop));
@@ -862,10 +866,9 @@ mod tests {
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            expressions::Expressions::init(cx);
-            crate::dynamic::worker::DynamicWorker::init(cx);
+            let session = crate::Session::new(db.clone(), cx);
             let (on_pick, slot) = picked();
-            let rows = channel_picker_rows(db.clone(), "Pick", on_pick);
+            let rows = channel_picker_rows(session.clone(), "Pick", on_pick);
             let provider = rows.iter().find(|r| r.label() == "Expression").unwrap();
             let mut page = provider
                 .query_rows("adcs.omega_b * 2.0", 18, cx)
@@ -882,7 +885,7 @@ mod tests {
                 channel.binding.expression_text().is_some(),
                 "the pick must keep the expression computing"
             );
-            assert!(expressions::running(channel.component, cx).is_some());
+            assert!(expressions::running(channel.component, &session, cx).is_some());
         });
     }
 
@@ -906,19 +909,17 @@ mod tests {
         let cx = cx.add_empty_window();
         cx.update(|_window, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            expressions::Expressions::init(cx);
-            crate::dynamic::worker::DynamicWorker::init(cx);
+            let session = crate::Session::new(db.clone(), cx);
             let (on_pick, _slot) = picked();
-            let channel = channel_picker_rows(db.clone(), "Pick", on_pick);
+            let channel = channel_picker_rows(session.clone(), "Pick", on_pick);
             let on_select: OnTracesSelected = Arc::new(|_, _, _| {});
-            let wizard = select_traces_wizard_rows(db.clone(), Arc::new(|_| 0), on_select);
-            let component = component_picker_rows(db.clone(), |_, _, _| {});
+            let wizard = select_traces_wizard_rows(session.clone(), Arc::new(|_| 0), on_select);
+            let component = component_picker_rows(session.clone(), |_, _, _| {});
             for rows in [channel, wizard, component] {
                 assert_collapsed_left_out(&rows);
                 let provider = rows.iter().find(|r| r.label() == "Expression").unwrap();
                 assert_collapsed_left_out(&provider.query_rows("cam", 3, cx).expect("a search"));
             }
-            let session = crate::Session::new(db.clone(), cx);
             assert_collapsed_left_out(&crate::inspector::edits::update_component_rows(session));
         });
     }

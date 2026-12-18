@@ -1961,8 +1961,6 @@ impl PanelApp {
         crate::temporal::picker::register(cx);
         crate::inspector::registry::InspectorRegistry::init(cx);
         crate::views::dashboard::WidgetRegistry::init(cx);
-        crate::dynamic::expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
         crate::views::map::tiles::TileStore::init(cx);
         crate::views::Timeline::register(cx);
         crate::commands::CommandCatalog::register_provider(cx);

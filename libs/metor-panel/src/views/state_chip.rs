@@ -148,7 +148,7 @@ impl StateChip {
     ) -> Self {
         let db = session.db().clone();
         let text = binding_text(cfg);
-        let source = crate::data_binding::Binding::from_text(&text, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&text, &session, cx);
         let component_id = source.id();
 
         let name = binding::component_name(&db, component_id)
@@ -220,7 +220,7 @@ impl StateChip {
     /// between two components that share an encoding (a commanded mode and
     /// the reported one) is the reason to edit the binding at all.
     pub(crate) fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         if self.bound == Some(self.source.id()) {
             return;
         }

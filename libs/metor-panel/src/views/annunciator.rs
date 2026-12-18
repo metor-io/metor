@@ -178,7 +178,7 @@ impl Annunciator {
             .iter()
             .map(|text| {
                 cx.new(|cx| Condition {
-                    source: crate::data_binding::Binding::from_text(text, &db, cx),
+                    source: crate::data_binding::Binding::from_text(text, &session, cx),
                 })
             })
             .collect();
@@ -450,12 +450,12 @@ impl Render for Annunciator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for condition in &self.conditions {
             condition.update(cx, |condition, cx| {
-                condition.source.resolve(self.session.db(), cx)
+                condition.source.resolve(&self.session, cx)
             });
         }
         self.condition_inputs.changed(
             &self.conditions,
-            self.session.db(),
+            &self.session,
             |c| vec![(c.source.id(), 0)],
             cx,
         );
@@ -809,7 +809,7 @@ fn build_tile(
     cx: &mut Context<Annunciator>,
 ) -> Tile {
     let db = session.db();
-    let binding = crate::data_binding::Binding::from_legacy(id, None, db, cx);
+    let binding = crate::data_binding::Binding::from_legacy(id, None, session, cx);
     let meta = component_meta(db, id);
     let task = spawn_on_stream(session.clone(), id, cx, move |grid, on, value, cx| {
         let inverted = grid.alarm_when == AlarmWhen::Off;

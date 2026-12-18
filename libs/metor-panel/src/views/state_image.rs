@@ -168,7 +168,7 @@ impl StateImage {
     ) -> Self {
         let db = session.db().clone();
         let text = element_binding_text(&cfg.component, cfg.element);
-        let source = Binding::from_text(&text, &db, cx);
+        let source = Binding::from_text(&text, &session, cx);
         Self {
             source,
             states: cfg
@@ -223,7 +223,7 @@ impl StateImage {
 
 impl Render for StateImage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         self.feed
             .follow(Some(self.source.id()), &self.session, cx, |view| {
                 &mut view.feed

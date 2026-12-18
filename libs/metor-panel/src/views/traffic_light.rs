@@ -54,8 +54,7 @@ impl TrafficLight {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
-        let binding = Binding::from_text(&cfg.component, &db, cx);
+        let binding = Binding::from_text(&cfg.component, &session, cx);
         let mut light = Self::bind(session.clone(), binding, cx);
         if let Some(color) = cfg.color {
             light.color = color;
@@ -148,7 +147,7 @@ impl Focusable for TrafficLight {
 impl Render for TrafficLight {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_stats::bump(&crate::frame_stats::WIDGET_RENDERS);
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         if self.bound != self.source.id() {
             let color = self.color;
             *self = Self::bind(self.session.clone(), self.source.clone(), cx);
