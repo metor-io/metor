@@ -324,7 +324,7 @@ impl ConnectionPicker {
         let Some(session) = self.session.clone() else {
             return;
         };
-        crate::workspace::restore_workspace(&layout, window, cx, session);
+        crate::workspace::restore_workspace(&layout, session, cx);
         self.dismiss(window, cx);
     }
 

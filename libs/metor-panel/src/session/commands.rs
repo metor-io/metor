@@ -369,8 +369,11 @@ fn begin_export(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let workspace =
-        crate::workspace::serialize_workspace(crate::workspace::window_layout(window, cx), cx);
+    let workspace = crate::workspace::serialize_workspace(
+        session,
+        crate::workspace::window_in_hand(window, cx).as_ref(),
+        cx,
+    );
     let db = session.db().clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
@@ -539,28 +542,23 @@ fn show_error(
     });
     cx.refresh_windows();
 }
-/// Write the workspace into every recording session's directory, so a
+/// Write each recording session's workspace into its directory, so a
 /// recording reopens the way it was left.
-pub(crate) fn save_workspace(
-    extra: Option<(gpui::WindowId, crate::workspace::WindowLayout)>,
-    cx: &mut App,
-) {
-    let paths: Vec<PathBuf> = Session::all(cx)
-        .iter()
-        .filter_map(
-            |session| match &session.files().read(cx).storage.as_ref()?.directory {
-                StorageDirectory::Recording { path, .. } => Some(path.clone()),
-                _ => None,
-            },
-        )
+pub(crate) fn save_workspace(extra: Option<&crate::workspace::WindowInHand>, cx: &mut App) {
+    let recordings: Vec<(Session, PathBuf)> = Session::all(cx)
+        .into_iter()
+        .filter_map(|session| {
+            let path = match &session.files().read(cx).storage.as_ref()?.directory {
+                StorageDirectory::Recording { path, .. } => path.clone(),
+                _ => return None,
+            };
+            Some((session, path))
+        })
         .collect();
-    if paths.is_empty() {
-        return;
-    }
-    let Some(workspace) = crate::workspace::serialize_workspace(extra, cx) else {
-        return;
-    };
-    for path in paths {
+    for (session, path) in recordings {
+        let Some(workspace) = crate::workspace::serialize_workspace(&session, extra, cx) else {
+            continue;
+        };
         let result = (|| -> io::Result<()> {
             use std::io::Write as _;
             let mut staging = tempfile::NamedTempFile::new_in(&path)?;

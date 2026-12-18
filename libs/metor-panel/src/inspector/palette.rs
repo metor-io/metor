@@ -79,7 +79,7 @@ fn palette_tiles(cx: &App) -> Option<Entity<TileGroup>> {
 /// The session the palette acts in: its window's active tab's.
 pub(crate) fn palette_session(cx: &App) -> Option<crate::Session> {
     palette_tiles(cx)
-        .map(|tiles| tiles.read(cx).active_session(cx))
+        .map(|tiles| tiles.read(cx).active_session())
         .or_else(|| crate::Session::active(cx))
 }
 
@@ -458,7 +458,7 @@ fn register_command_provider(cx: &mut App) {
             label: SharedString::new_static("New Window"),
             callback: Arc::new(move |window, cx| {
                 let Some(session) = crate::workspace::tiles_for(window, cx)
-                    .map(|tiles| tiles.read(cx).active_session(cx))
+                    .map(|tiles| tiles.read(cx).active_session())
                     .or_else(|| crate::Session::active(cx))
                 else {
                     return;
@@ -711,7 +711,7 @@ pub(crate) fn preset_load_rows(tiles: Entity<TileGroup>, cx: &App) -> Vec<Box<dy
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
     // Target-shipped presets first: on a fresh connection they're the rows
     // the operator came for, and the local list below can grow long.
-    let session = tiles.read(cx).active_session(cx);
+    let session = tiles.read(cx).active_session();
     for preset in session.presets().read(cx).presets() {
         let tiles = tiles.clone();
         let layout = preset.layout.clone();
