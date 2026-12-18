@@ -7,12 +7,13 @@ use metor_proto_wkt::ComponentMetadata;
 fn fixture(cx: &mut gpui::TestAppContext) -> (tempfile::TempDir, Arc<DB>, Entity<LinePlot>) {
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     register(&db, "signal");
     let plot = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        InspectorRegistry::init(db.clone(), cx);
+        InspectorRegistry::init(cx);
         cx.new(|cx| {
-            let mut plot = LinePlot::new(db.clone(), cx);
+            let mut plot = LinePlot::new(session.clone(), cx);
             plot.bind_traces(vec![trace("signal", 0)], cx);
             plot
         })
@@ -216,6 +217,7 @@ fn inspector_list_actions_invalidate_axis_membership(cx: &mut gpui::TestAppConte
     use facet::Facet;
 
     let (_temp, db, plot) = fixture(cx);
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     let cx = cx.add_empty_window();
     let axis_rows = |window: &mut Window, cx: &mut gpui::App| {
         let handler = cx
@@ -223,7 +225,7 @@ fn inspector_list_actions_invalidate_axis_membership(cx: &mut gpui::TestAppConte
             .entity_list_handler(<Vec<Entity<YAxis>>>::SHAPE.id)
             .unwrap()
             .clone();
-        let mut row = handler(plot.clone().into_any(), "Axes".into(), &db, cx);
+        let mut row = handler(plot.clone().into_any(), "Axes".into(), &session, cx);
         let RowAction::Cascade(rows) = row.activate(window, cx) else {
             panic!("expected axis list");
         };

@@ -1170,9 +1170,9 @@ pub fn traces_for_component(
 }
 
 impl TimeSeriesPlot {
-    pub fn new(db: Arc<DB>, traces: Vec<Trace>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, traces: Vec<Trace>, cx: &mut Context<Self>) -> Self {
         let line_plot = cx.new(|cx| {
-            let mut lp = LinePlot::new(db, cx);
+            let mut lp = LinePlot::new(session, cx);
             lp.bind_traces(traces, cx);
             lp
         });
@@ -1450,10 +1450,14 @@ impl TimeSeriesPlot {
                 rows::{CommandRow, InspectorRow, NavRow},
             };
             let t = Timestamp(cursor::pixel_to_data_x(position.x, pa, view.x_bounds()) as i64);
+            let session = self.line_plot.read(cx).session.clone();
+            let seek_session = session.clone();
+            let rows_session = session.clone();
             let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(CommandRow::new(
                 "Set view time here",
                 Arc::new(move |_, cx| {
                     let _ = crate::temporal::dispatch(
+                        &seek_session,
                         crate::temporal::TimeAction::Seek(crate::temporal::TimeExpr::fixed(t)),
                         cx,
                     );
@@ -1462,9 +1466,9 @@ impl TimeSeriesPlot {
             rows.push(Box::new(NavRow::new(
                 "Time controls",
                 "",
-                Box::new(crate::temporal::picker::rows),
+                Box::new(move |cx| crate::temporal::picker::rows(&rows_session, cx)),
             )));
-            rows.extend(crate::temporal::picker::plot_actions(view.x));
+            rows.extend(crate::temporal::picker::plot_actions(view.x, &session));
             if let Some(open) = crate::inspector::open_inspector(cx) {
                 open(
                     InspectorRequest {

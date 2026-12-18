@@ -44,7 +44,7 @@ impl Timeline {
     pub(super) fn emit(&mut self, action: TimeAction, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, edit)) = &self.edit {
             edit(action, window, cx);
-        } else if let Err(error) = temporal::dispatch(action, cx) {
+        } else if let Err(error) = temporal::dispatch(&self.session, action, cx) {
             self.preview_error = Some(error);
         }
     }
@@ -206,7 +206,8 @@ impl Timeline {
                 .time_area()
                 .map_or(500.0, |a| f64::from(f32::from(a.size.width).max(1.0)));
         let mut candidates = Vec::new();
-        if let Some(s) = temporal::snapshot(cx) {
+        {
+            let s = temporal::snapshot(&self.session, cx);
             if let Some(ref r) = s.context.extent {
                 candidates.push((r.start.0, TimeExpr::new(temporal::Anchor::DataStart, 0)));
                 // Data-end snaps mean "follow the head", not a fixed instant.
@@ -222,7 +223,9 @@ impl Timeline {
             if let Some(live) = s.context.live {
                 candidates.push((live.0, TimeExpr::LIVE));
             }
-            if let Some(t0) = temporal::display::origin(&temporal::config(cx), &s.context) {
+            if let Some(t0) =
+                temporal::display::origin(&temporal::config(&self.session, cx), &s.context)
+            {
                 candidates.push((t0.0, TimeExpr::fixed(t0)));
             }
         }
@@ -249,8 +252,7 @@ impl Timeline {
         candidate
             .map(|(t, expr)| {
                 (
-                    temporal::snapshot(cx)
-                        .and_then(|s| expr.resolve(&s.context).ok())
+                    expr.resolve(&temporal::snapshot(&self.session, cx).context)
                         .map_or(*t, |t| t.0),
                     *expr,
                 )

@@ -36,7 +36,7 @@ pub(crate) enum Host {
 /// One host's "add view" menu.
 #[derive(Clone)]
 pub(crate) struct AddMenu {
-    pub db: Arc<DB>,
+    pub session: crate::Session,
     pub host: Host,
     pub sink: ViewSink,
     /// Opened on what a trace wizard creates, so the new plot's traces can
@@ -303,7 +303,7 @@ impl AddMenu {
     ) -> Vec<Box<dyn InspectorRow>> {
         let menu = self.clone();
         pick(
-            self.db.clone(),
+            self.session.db().clone(),
             Arc::new(move |selected, window, cx| {
                 if let Some(entity) = menu.add(&kind, &configure(selected), cx) {
                     menu.inspect_created(entity, window, cx);
@@ -330,9 +330,9 @@ impl AddMenu {
                 let menu = menu.clone();
                 let kind = kind.clone();
                 crate::inspector::trace_picker::binding_picker_rows(
-                    menu.db.clone(),
+                    menu.session.db().clone(),
                     move |binding, cx| {
-                        menu.add(&kind, &configure(binding.text(&menu.db)), cx);
+                        menu.add(&kind, &configure(binding.text(menu.session.db())), cx);
                     },
                 )
             }),
@@ -355,10 +355,10 @@ impl AddMenu {
                 let menu = menu.clone();
                 let kind = kind.clone();
                 crate::inspector::trace_picker::select_traces_wizard_rows(
-                    menu.db.clone(),
+                    menu.session.db().clone(),
                     Arc::new(|_| 0),
                     Arc::new(move |traces, _window, cx| {
-                        for seed in scale_seeds_for_traces(&menu.db, &traces, cx) {
+                        for seed in scale_seeds_for_traces(menu.session.db(), &traces, cx) {
                             menu.add(&kind, &configure(seed), cx);
                         }
                     }),
@@ -404,7 +404,9 @@ impl AddMenu {
             "",
             Box::new(move |_| {
                 let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
-                for frame in crate::views::pivot::source::FrameIndex::from_db(&menu.db).types() {
+                for frame in
+                    crate::views::pivot::source::FrameIndex::from_db(menu.session.db()).types()
+                {
                     let menu = menu.clone();
                     rows.push(Box::new(CommandRow::new(
                         frame.clone(),
@@ -483,7 +485,7 @@ impl AddMenu {
             Box::new(move |_| {
                 let menu = menu.clone();
                 crate::views::image_view::image_picker_rows(
-                    menu.db.clone(),
+                    menu.session.db().clone(),
                     move |component, cx| {
                         let config = crate::views::image_view::image_view_config(component);
                         (menu.sink)(&WidgetKind::image_view(), config, cx);
@@ -522,7 +524,7 @@ impl AddMenu {
         let Some(on_open) = &self.on_open_inspector else {
             return;
         };
-        let Some(rows) = crate::inspector::reflect::rows_for_any_entity(&entity, &self.db, cx)
+        let Some(rows) = crate::inspector::reflect::rows_for_any_entity(&entity, &self.session, cx)
         else {
             return;
         };

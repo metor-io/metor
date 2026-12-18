@@ -290,13 +290,13 @@ pub(crate) fn declare(channel: &str, available: &[&str], system: &str) -> Sequen
 pub(crate) fn app(
     cx: &mut TestAppContext,
     registry: &SequenceRegistry,
-) -> (Arc<DB>, tempfile::TempDir) {
+) -> (Arc<DB>, crate::Session, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
-    cx.update(|cx| {
+    let session = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        crate::temporal::TemporalController::init(db.clone(), cx);
         super::SequenceStore::init(db.clone(), cx);
+        crate::Session::new(db.clone(), cx)
     });
     cx.run_until_parked();
     db.push_msg(
@@ -306,12 +306,16 @@ pub(crate) fn app(
     )
     .unwrap();
     cx.run_until_parked();
-    (db, temp)
+    (db, session, temp)
 }
 
-fn acquire(cx: &mut TestAppContext, channel: &str) -> gpui::Entity<ChannelStatusReader> {
+fn acquire(
+    session: &crate::Session,
+    cx: &mut TestAppContext,
+    channel: &str,
+) -> gpui::Entity<ChannelStatusReader> {
     let reader = cx
-        .update(|cx| ChannelStatusReader::acquire(channel.to_string().into(), cx))
+        .update(|cx| ChannelStatusReader::acquire(channel.to_string().into(), session, cx))
         .expect("store installed");
     cx.run_until_parked();
     reader
@@ -319,7 +323,7 @@ fn acquire(cx: &mut TestAppContext, channel: &str) -> gpui::Entity<ChannelStatus
 
 #[gpui::test]
 fn the_reader_decodes_every_field(cx: &mut TestAppContext) {
-    let (db, _temp) = app(cx, &declare("deploy", &["solar", "lunar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar", "lunar"], "dl_slot"));
     install_status(
         &db,
         "deploy",
@@ -337,7 +341,7 @@ fn the_reader_decodes_every_field(cx: &mut TestAppContext) {
         )],
     );
     install_messages(&db, "deploy", &[(7, "refused: the channel is running")]);
-    let reader = acquire(cx, "deploy");
+    let reader = acquire(&session, cx, "deploy");
     cx.update(|cx| {
         let held = reader.read(cx);
         assert!(held.live());
@@ -358,7 +362,7 @@ fn the_reader_decodes_every_field(cx: &mut TestAppContext) {
         assert_eq!(status.artifact.as_deref(), Some("libdeploy.so"));
         assert_eq!(status.elapsed, Some(12.5));
         assert_eq!(status.abort_elapsed, Some(0.0));
-        let again = ChannelStatusReader::acquire("deploy".into(), cx).unwrap();
+        let again = ChannelStatusReader::acquire("deploy".into(), &session, cx).unwrap();
         assert_eq!(
             again.entity_id(),
             reader.entity_id(),
@@ -369,9 +373,9 @@ fn the_reader_decodes_every_field(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn nothing_loaded_reads_as_none(cx: &mut TestAppContext) {
-    let (db, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     install_status(&db, "deploy", &[(10, Frame::default())]);
-    let reader = acquire(cx, "deploy");
+    let reader = acquire(&session, cx, "deploy");
     cx.update(|cx| {
         let status = reader.read(cx).status();
         assert_eq!(status.state, Some(SequenceChannelState::Unloaded));
@@ -385,7 +389,7 @@ fn nothing_loaded_reads_as_none(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_reader_follows_the_scrub_time(cx: &mut TestAppContext) {
-    let (db, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     let frame = |state| Frame {
         state,
         ..Frame::default()
@@ -398,12 +402,17 @@ fn the_reader_follows_the_scrub_time(cx: &mut TestAppContext) {
             (20, frame(SequenceChannelState::Completed)),
         ],
     );
-    let reader = acquire(cx, "deploy");
+    let reader = acquire(&session, cx, "deploy");
     let state = |cx: &mut TestAppContext| cx.update(|cx| reader.read(cx).status().state);
     assert_eq!(state(cx), Some(SequenceChannelState::Completed));
 
     cx.update(|cx| {
-        crate::temporal::dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(15))), cx).unwrap()
+        crate::temporal::dispatch(
+            &session,
+            TimeAction::Seek(TimeExpr::fixed(Timestamp(15))),
+            cx,
+        )
+        .unwrap()
     });
     cx.run_until_parked();
     assert_eq!(state(cx), Some(SequenceChannelState::Running));
@@ -415,7 +424,7 @@ fn the_reader_follows_the_scrub_time(cx: &mut TestAppContext) {
 #[gpui::test]
 fn history_has_an_entry_per_raised_message(cx: &mut TestAppContext) {
     use SequenceChannelState::{Running, Stopped};
-    let (db, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     let frame = |state| Frame {
         state,
         ..Frame::default()
@@ -496,7 +505,7 @@ fn history_has_an_entry_per_raised_message(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_message_landing_before_its_state_waits_for_it(cx: &mut TestAppContext) {
     use SequenceChannelState::{Completed, Running};
-    let (db, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     install_status(
         &db,
         "deploy",
@@ -542,7 +551,7 @@ fn a_message_landing_before_its_state_waits_for_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sequence_flags_mark_each_raised_message(cx: &mut TestAppContext) {
-    let (db, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     install_status(
         &db,
         "deploy",

@@ -8,13 +8,13 @@
 //! [`ChannelStatusReader`] per channel is shared by every view showing it,
 //! and follows the registry when it renames a component.
 
+use crate::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
     App, AppContext, Context, Entity, Global, SharedString, Subscription, Task, WeakEntity,
 };
-use metor_db::DB;
 use metor_proto::types::{ComponentId, ComponentView, ElementValue, Timestamp};
 use metor_proto_wkt::{SequenceAccepts, SequenceChannelState};
 
@@ -48,43 +48,45 @@ pub struct ChannelStatusReader {
     /// Whether the timeline follows live data. Scrubbed, the status is the
     /// past's and no command applies to it.
     live: bool,
-    db: Arc<DB>,
+    session: Session,
     bound: Option<ChannelComponents>,
     _streams: Vec<Task<()>>,
     _registry: Subscription,
     _clock: Subscription,
 }
 
+/// Keyed by session database and channel name: two sessions may each run
+/// a channel of the same name.
 #[derive(Default)]
-struct Readers(HashMap<SharedString, WeakEntity<ChannelStatusReader>>);
+struct Readers(HashMap<(usize, SharedString), WeakEntity<ChannelStatusReader>>);
 impl Global for Readers {}
 
 impl ChannelStatusReader {
     /// The reader for the channel named `name`, shared while any holder keeps
     /// it. `None` without a sequence store.
-    pub fn acquire(name: SharedString, cx: &mut App) -> Option<Entity<Self>> {
+    pub fn acquire(name: SharedString, session: &Session, cx: &mut App) -> Option<Entity<Self>> {
+        let key = (Arc::as_ptr(session.db()) as usize, name.clone());
         if let Some(existing) = cx
             .try_global::<Readers>()
-            .and_then(|r| r.0.get(&name))
+            .and_then(|r| r.0.get(&key))
             .and_then(WeakEntity::upgrade)
         {
             return Some(existing);
         }
         let store = super::try_global(cx)?;
-        let db = store.read(cx).db().clone();
-        let clock = crate::temporal::TemporalController::init(db.clone(), cx);
+        let clock = session.temporal().clone();
         let reader = cx.new(|cx| {
             let mut this = Self {
                 name: name.clone(),
                 channel: None,
                 status: ChannelStatus::default(),
-                live: crate::temporal::is_live(cx),
-                db,
+                live: crate::temporal::is_live(session, cx),
+                session: session.clone(),
                 bound: None,
                 _streams: Vec::new(),
                 _registry: cx.observe(&store, |this: &mut Self, store, cx| this.follow(&store, cx)),
                 _clock: cx.observe(&clock, |this: &mut Self, _, cx| {
-                    let live = crate::temporal::is_live(cx);
+                    let live = crate::temporal::is_live(&this.session, cx);
                     if live != this.live {
                         this.live = live;
                         cx.notify();
@@ -96,7 +98,7 @@ impl ChannelStatusReader {
         });
         cx.default_global::<Readers>()
             .0
-            .insert(name, reader.downgrade());
+            .insert(key, reader.downgrade());
         Some(reader)
     }
 
@@ -146,21 +148,21 @@ impl ChannelStatusReader {
             self._streams.clear();
             return;
         };
-        let db = self.db.clone();
+        let session = self.session.clone();
         self._streams = [
-            field(&db, c.state, code, cx, |s, v| {
+            field(&session, c.state, code, cx, |s, v| {
                 s.state = v.and_then(SequenceChannelState::from_code)
             }),
-            field(&db, c.loaded, code, cx, |s, v| {
+            field(&session, c.loaded, code, cx, |s, v| {
                 s.loaded = v.filter(|&i| i != u32::MAX)
             }),
-            field(&db, c.artifact, text, cx, |s, v| s.artifact = v),
-            field(&db, c.accepts, code, cx, |s, v| {
+            field(&session, c.artifact, text, cx, |s, v| s.artifact = v),
+            field(&session, c.accepts, code, cx, |s, v| {
                 s.accepts = SequenceAccepts(v.unwrap_or(0))
             }),
-            message(&db, c.message, cx),
-            field(&db, c.elapsed, seconds, cx, |s, v| s.elapsed = v),
-            field(&db, c.abort_elapsed, seconds, cx, |s, v| {
+            message(&session, c.message, cx),
+            field(&session, c.elapsed, seconds, cx, |s, v| s.elapsed = v),
+            field(&session, c.abort_elapsed, seconds, cx, |s, v| {
                 s.abort_elapsed = v
             }),
         ]
@@ -172,14 +174,14 @@ impl ChannelStatusReader {
 
 /// Stream one component into the field `set` writes, decoded by `decode`.
 fn field<V: Send + 'static>(
-    db: &Arc<DB>,
+    session: &Session,
     id: Option<ComponentId>,
     decode: fn(ComponentView<'_>) -> Option<V>,
     cx: &mut Context<ChannelStatusReader>,
     set: fn(&mut ChannelStatus, Option<V>),
 ) -> Option<Task<()>> {
     Some(spawn_seeded_stream(
-        db.clone(),
+        session.clone(),
         id?,
         cx,
         move |_, _| ((), decode),
@@ -198,12 +200,12 @@ fn field<V: Send + 'static>(
 /// Stream the message component: each sample is one message, stamped when it
 /// was raised.
 fn message(
-    db: &Arc<DB>,
+    session: &Session,
     id: Option<ComponentId>,
     cx: &mut Context<ChannelStatusReader>,
 ) -> Option<Task<()>> {
     Some(spawn_stamped_stream(
-        db.clone(),
+        session.clone(),
         id?,
         cx,
         |_, _| {
@@ -258,7 +260,12 @@ pub struct ChannelReaders {
 impl ChannelReaders {
     /// Hold a reader for each of `names`, in order, keeping the ones already
     /// held.
-    pub fn sync<E: 'static>(&mut self, names: &[SharedString], cx: &mut Context<E>) {
+    pub fn sync<E: 'static>(
+        &mut self,
+        names: &[SharedString],
+        session: &Session,
+        cx: &mut Context<E>,
+    ) {
         if self.readers.len() == names.len()
             && self
                 .readers
@@ -275,7 +282,7 @@ impl ChannelReaders {
                 |name| match old.iter().position(|(r, _)| r.read(cx).name() == name) {
                     Some(ix) => Some(old.swap_remove(ix)),
                     None => {
-                        let reader = ChannelStatusReader::acquire(name.clone(), cx)?;
+                        let reader = ChannelStatusReader::acquire(name.clone(), session, cx)?;
                         let observed = cx.observe(&reader, |_, _, cx| cx.notify());
                         Some((reader, observed))
                     }

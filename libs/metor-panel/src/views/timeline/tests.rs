@@ -9,15 +9,15 @@ fn thin_range_drag_keeps_live_anchor_and_preview_does_not_commit(cx: &mut gpui::
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        temporal::TemporalController::init(db.clone(), cx);
-        temporal::dispatch(TimeAction::Range(TimeRangeSpec { start: TimeExpr::fixed(Timestamp(0)), end: TimeExpr::LIVE }), cx).unwrap();
+        let session = crate::Session::new(db.clone(), cx);
+        temporal::dispatch(&session, TimeAction::Range(TimeRangeSpec { start: TimeExpr::fixed(Timestamp(0)), end: TimeExpr::LIVE }), cx).unwrap();
         let edits = Arc::new(RefCell::new(Vec::new()));
         let sink = edits.clone();
-        let timeline = cx.new(|cx| Timeline::preview(crate::Session::new(db.clone()), EditTarget::Start, Arc::new(move |action, _, _| sink.borrow_mut().push(action)), cx));
+        let timeline = cx.new(|cx| Timeline::preview(session.clone(), EditTarget::Start, Arc::new(move |action, _, _| sink.borrow_mut().push(action)), cx));
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds { origin: point(px(0.0), px(0.0)), size: size(px(500.0), px(31.0)) });
             t.viewport = Some(Interval::new(0, 500_000_000));
-            let before = temporal::config(cx);
+            let before = temporal::config(&session, cx);
             t.pointer_down(&gpui::MouseDownEvent { button: MouseButton::Left, position: point(px(0.0), px(5.0)), click_count: 1, ..Default::default() }, window, cx);
             t.pointer_move(&gpui::MouseMoveEvent { position: point(px(100.0), px(5.0)), pressed_button: Some(MouseButton::Left), ..Default::default() }, cx);
             assert_eq!(t.draft.unwrap().end, TimeExpr::LIVE);
@@ -29,7 +29,7 @@ fn thin_range_drag_keeps_live_anchor_and_preview_does_not_commit(cx: &mut gpui::
             assert_eq!(edits.borrow().len(), 1, "unchanged frames do not republish");
             t.release(window, cx);
             assert_eq!(edits.borrow().len(), 1, "release does not duplicate the final frame");
-            assert_eq!(temporal::config(cx), before);
+            assert_eq!(temporal::config(&session, cx), before);
             assert!(matches!(edits.borrow().last(), Some(TimeAction::Range(r)) if r.end == TimeExpr::LIVE));
             assert!(!t.is_dragging());
         });
@@ -43,33 +43,42 @@ fn manual_zoom_is_local_and_double_click_does_not_seek(cx: &mut gpui::TestAppCon
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        temporal::TemporalController::init(db.clone(), cx);
-        temporal::dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(50_000_000))), cx).unwrap();
+        let session = crate::Session::new(db.clone(), cx);
         temporal::dispatch(
+            &session,
+            TimeAction::Seek(TimeExpr::fixed(Timestamp(50_000_000))),
+            cx,
+        )
+        .unwrap();
+        temporal::dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec::fixed(Timestamp(0)..Timestamp(100_000_000))),
             cx,
         )
         .unwrap();
-        let timeline = cx.new(|cx| {
-            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
-        });
+        let timeline =
+            cx.new(|cx| Timeline::from_config(TimelineConfig::default(), session.clone(), cx));
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(500.0), px(31.0)),
             });
             t.update_view(0.03, cx);
-            let before = temporal::config(cx);
+            let before = temporal::config(&session, cx);
             t.zoom(0.5, 0.25, cx);
             t.update_view(0.03, cx);
             let manual = t.viewport;
             assert!(matches!(t.config.navigation, Navigation::Manual(_)));
-            temporal::dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(80_000_000))), cx)
-                .unwrap();
+            temporal::dispatch(
+                &session,
+                TimeAction::Seek(TimeExpr::fixed(Timestamp(80_000_000))),
+                cx,
+            )
+            .unwrap();
             t.update_view(0.03, cx);
             assert_eq!(manual, t.viewport);
-            assert_eq!(before.range, temporal::config(cx).range);
-            let view_time = temporal::config(cx).view;
+            assert_eq!(before.range, temporal::config(&session, cx).range);
+            let view_time = temporal::config(&session, cx).view;
             let mut down = gpui::MouseDownEvent {
                 button: MouseButton::Left,
                 position: point(px(250.0), px(22.0)),
@@ -81,7 +90,7 @@ fn manual_zoom_is_local_and_double_click_does_not_seek(cx: &mut gpui::TestAppCon
             down.click_count = 2;
             t.pointer_down(&down, window, cx);
             t.release(window, cx);
-            assert_eq!(temporal::config(cx).view, view_time);
+            assert_eq!(temporal::config(&session, cx).view, view_time);
             assert_eq!(t.config.navigation, Navigation::Fit);
             assert!(t.click.is_none());
         });
@@ -133,10 +142,9 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
     let cx = cx.add_empty_window();
     cx.update(|_, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        temporal::TemporalController::init(db.clone(), cx);
-        let timeline = cx.new(|cx| {
-            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
-        });
+        let session = crate::Session::new(db.clone(), cx);
+        let timeline =
+            cx.new(|cx| Timeline::from_config(TimelineConfig::default(), session.clone(), cx));
         timeline.update(cx, |t, cx| {
             for id in ["a", "b", "c"] {
                 t.set_events(id, id.into(), Vec::new(), cx);
@@ -146,7 +154,7 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
                 size(px(600.0), px(240.0)),
             ));
             t.viewport = Some(Interval::new(0, 100_000_000));
-            let before = temporal::config(cx);
+            let before = temporal::config(&session, cx);
             let mut event = gpui::ScrollEvent {
                 position: point(px(300.0), px(70.0)),
                 delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
@@ -207,7 +215,7 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
                 "Ctrl also pans with horizontal trackpad input"
             );
             assert_eq!(t.viewport.unwrap().span(), before_pan.span());
-            assert_eq!(temporal::config(cx), before);
+            assert_eq!(temporal::config(&session, cx), before);
             let area = t.time_area().unwrap();
             assert_eq!(t.fraction(area.origin.x), 0.0);
             assert_eq!(t.fraction(area.right()), 1.0);
@@ -219,14 +227,14 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
 fn event_chip_body_hits_the_rendered_burst_and_span(cx: &mut gpui::TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
-    cx.update(|cx| {
+    let session = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         cx.set_global(crate::config::PanelConfig::default());
         cx.set_global(metor_gpui::UiSettings {
             font_family: "monospace".into(),
             ..Default::default()
         });
-        temporal::TemporalController::init(db.clone(), cx);
+        crate::Session::new(db.clone(), cx)
     });
     let (timeline, cx) = cx.add_window_view(|_, cx| {
         let mut t = Timeline::from_config(
@@ -235,7 +243,7 @@ fn event_chip_body_hits_the_rendered_burst_and_span(cx: &mut gpui::TestAppContex
                 navigation: Navigation::Manual(Interval::new(0, 100_000_000)),
                 ..Default::default()
             },
-            crate::Session::new(db),
+            session.clone(),
             cx,
         );
         let event = |id, time, end: Option<i64>, priority| TimelineEvent {
@@ -325,18 +333,18 @@ fn right_click_opens_shared_commands_and_can_execute_them(cx: &mut gpui::TestApp
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let requests = Rc::new(RefCell::new(Vec::<InspectorRequest>::new()));
-    cx.update(|cx| {
+    let session = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         cx.set_global(crate::config::PanelConfig::default());
         cx.set_global(metor_gpui::UiSettings {
             font_family: "monospace".into(),
             ..Default::default()
         });
-        temporal::TemporalController::init(db.clone(), cx);
         let requests = requests.clone();
         cx.set_global(OpenInspectorGlobal(Arc::new(move |request, _, _| {
             requests.borrow_mut().push(request);
         })));
+        crate::Session::new(db.clone(), cx)
     });
     let (timeline, cx) = cx.add_window_view(|_, cx| {
         let mut timeline = Timeline::from_config(
@@ -345,7 +353,7 @@ fn right_click_opens_shared_commands_and_can_execute_them(cx: &mut gpui::TestApp
                 navigation: Navigation::Manual(Interval::new(0, 100_000_000)),
                 ..Default::default()
             },
-            crate::Session::new(db),
+            session.clone(),
             cx,
         );
         timeline.set_events("test", "Test events".into(), Vec::new(), cx);
@@ -424,8 +432,9 @@ fn range_drag_updates_global_before_release_and_coalesces_frames(cx: &mut gpui::
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
-        temporal::TemporalController::init(db.clone(), cx);
+        let session = crate::Session::new(db.clone(), cx);
         temporal::dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec {
                 start: TimeExpr::fixed(Timestamp(0)),
                 end: TimeExpr::LIVE,
@@ -433,9 +442,8 @@ fn range_drag_updates_global_before_release_and_coalesces_frames(cx: &mut gpui::
             cx,
         )
         .unwrap();
-        let timeline = cx.new(|cx| {
-            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
-        });
+        let timeline =
+            cx.new(|cx| Timeline::from_config(TimelineConfig::default(), session.clone(), cx));
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -463,20 +471,20 @@ fn range_drag_updates_global_before_release_and_coalesces_frames(cx: &mut gpui::
                 );
             }
             assert_eq!(
-                temporal::config(cx).range.start,
+                temporal::config(&session, cx).range.start,
                 TimeExpr::fixed(Timestamp(0))
             );
             t.flush_range(window, cx);
             assert!(t.is_dragging());
             assert_eq!(
-                temporal::config(cx).range.start,
+                temporal::config(&session, cx).range.start,
                 TimeExpr::fixed(Timestamp(100_000_000))
             );
-            assert_eq!(temporal::config(cx).range.end, TimeExpr::LIVE);
-            let revision = cx.global::<temporal::TemporalRevision>().0;
+            assert_eq!(temporal::config(&session, cx).range.end, TimeExpr::LIVE);
+            let revision = session.temporal().read(cx).published_revision;
             t.flush_range(window, cx);
             t.release(window, cx);
-            assert_eq!(cx.global::<temporal::TemporalRevision>().0, revision);
+            assert_eq!(session.temporal().read(cx).published_revision, revision);
         });
     });
 }
@@ -487,9 +495,11 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
-        let controller = temporal::TemporalController::init(db.clone(), cx);
+        let session = crate::Session::new(db.clone(), cx);
+        let controller = session.temporal().clone();
         for height in [31.0, 112.0] {
             temporal::dispatch(
+                &session,
                 TimeAction::Range(TimeRangeSpec::fixed(
                     Timestamp(20_000_000)..Timestamp(80_000_000),
                 )),
@@ -506,7 +516,7 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
                         snap: true,
                         ..Default::default()
                     },
-                    crate::Session::new(db.clone()),
+                    session.clone(),
                     cx,
                 )
             });
@@ -541,7 +551,7 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
                     cx,
                 );
                 assert_eq!(t.draft.unwrap().end, TimeExpr::LIVE);
-                let mut context = temporal::snapshot(cx).unwrap().context;
+                let mut context = temporal::snapshot(&session, cx).context;
                 context.live = Some(Timestamp(110_000_000));
                 assert_eq!(
                     t.draft.unwrap().resolve(&context).unwrap().end,
@@ -555,7 +565,7 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
                     "Alt bypass leaves an absolute timestamp"
                 );
                 t.release(window, cx);
-                assert_eq!(temporal::config(cx).range.end, TimeExpr::LIVE);
+                assert_eq!(temporal::config(&session, cx).range.end, TimeExpr::LIVE);
             });
         }
     });
@@ -567,8 +577,10 @@ fn moving_range_to_live_preserves_a_floating_duration(cx: &mut gpui::TestAppCont
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
-        let controller = temporal::TemporalController::init(db.clone(), cx);
+        let session = crate::Session::new(db.clone(), cx);
+        let controller = session.temporal().clone();
         temporal::dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec::fixed(
                 Timestamp(20_000_000)..Timestamp(80_000_000),
             )),
@@ -585,7 +597,7 @@ fn moving_range_to_live_preserves_a_floating_duration(cx: &mut gpui::TestAppCont
                     snap: true,
                     ..Default::default()
                 },
-                crate::Session::new(db),
+                session.clone(),
                 cx,
             )
         });
@@ -623,7 +635,7 @@ fn moving_range_to_live_preserves_a_floating_duration(cx: &mut gpui::TestAppCont
                 range.start,
                 TimeExpr::new(temporal::Anchor::Live, -60_000_000)
             );
-            let mut context = temporal::snapshot(cx).unwrap().context;
+            let mut context = temporal::snapshot(&session, cx).context;
             context.live = Some(Timestamp(110_000_000));
             assert_eq!(
                 range.resolve(&context).unwrap(),

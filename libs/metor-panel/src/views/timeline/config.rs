@@ -1,7 +1,7 @@
 use super::model::Navigation;
 use serde::{Deserialize, Serialize};
 
-/// Persisted local presentation; global time remains in the temporal controller.
+/// Persisted local presentation; the session's time remains in its temporal controller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TimelineConfig {

@@ -74,14 +74,14 @@ fn replace_trace(trace: &Entity<Trace>, picked: Vec<Trace>, cx: &mut gpui::App) 
 }
 
 impl InspectorRegistry {
-    pub(super) fn register_defaults(&mut self, db: Arc<DB>) {
+    pub(super) fn register_defaults(&mut self) {
         self.register_inspectable_with_edit::<LinePlot>(LinePlot::configuration_changed);
-        self.register_binding(db.clone());
+        self.register_binding();
         self.register_inspectable::<crate::views::AttitudeIndicator>();
         self.register_inspectable::<crate::views::VectorMarker>();
         self.register_hsla();
         self.register_shared_string();
-        self.register_component_id(db.clone());
+        self.register_component_id();
         self.register_override_f64();
         self.register_override_shared_string();
         self.register_override_hsla();
@@ -101,7 +101,9 @@ impl InspectorRegistry {
         self.register_entity_list::<crate::views::SamplesTable, crate::views::SampleSource>(
             |t| &t.components,
             |t| &mut t.components,
-            AddBehavior::Wizard(Arc::new(builders::build_sample_source_add_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_sample_source_add_wizard(list, session.db(), cx)
+            })),
         );
         self.register_inspectable::<crate::views::Label>();
         self.register_inspectable::<crate::views::StateImage>();
@@ -110,46 +112,55 @@ impl InspectorRegistry {
         self.register_entity_list::<crate::views::AttitudeIndicator, crate::views::VectorMarker>(
             |a| &a.vectors,
             |a| &mut a.vectors,
-            AddBehavior::Default(Arc::new({
-                // A marker owns a stream, so it needs the db a freshly-added
-                // one will bind against once a component is picked.
-                let db = db.clone();
-                move |_cx| crate::views::VectorMarker::empty(db.clone())
+            // A marker owns a stream, so it binds against its indicator's
+            // session once a component is picked.
+            AddBehavior::Default(Arc::new(|parent, cx| {
+                let indicator = parent
+                    .clone()
+                    .downcast::<crate::views::AttitudeIndicator>()
+                    .expect("markers belong to an attitude indicator");
+                crate::views::VectorMarker::empty(indicator.read(cx).session().clone())
             })),
         );
         self.register_entity_list::<crate::views::StateChip, crate::views::StateEntry>(
             |c| &c.states,
             |c| &mut c.states,
-            AddBehavior::Default(Arc::new(|_cx| crate::views::StateEntry::empty())),
+            AddBehavior::Default(Arc::new(|_, _cx| crate::views::StateEntry::empty())),
         );
         self.register_entity_list::<crate::views::StateImage, crate::views::StateImageEntry>(
             |v| &v.states,
             |v| &mut v.states,
-            AddBehavior::Default(Arc::new(|_cx| crate::views::StateImageEntry::empty())),
+            AddBehavior::Default(Arc::new(|_, _cx| crate::views::StateImageEntry::empty())),
         );
         self.register_entity_list::<LinePlot, Trace>(
             |lp| &lp.traces,
             |lp| &mut lp.traces,
-            AddBehavior::Wizard(Arc::new(builders::build_trace_add_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_trace_add_wizard(list, session.db(), cx)
+            })),
         );
         self.register_entity_list::<LinePlot, YAxis>(
             |lp| &lp.axes,
             |lp| &mut lp.axes,
-            AddBehavior::Default(Arc::new(|_cx| YAxis::new("Y"))),
+            AddBehavior::Default(Arc::new(|_, _cx| YAxis::new("Y"))),
         );
         self.register_entity_list::<LinePlot, EventOverlay>(
             |lp| &lp.event_overlays,
             |lp| &mut lp.event_overlays,
-            AddBehavior::Wizard(Arc::new(builders::build_event_overlay_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_event_overlay_wizard(list, session.db(), cx)
+            })),
         );
         self.register_entity_list::<crate::views::Annunciator, crate::views::annunciator::Condition>(
             |v| &v.conditions, |v| &mut v.conditions,
-            AddBehavior::Default(Arc::new(|_| crate::views::annunciator::Condition::default())),
+            AddBehavior::Default(Arc::new(|_, _| crate::views::annunciator::Condition::default())),
         );
         self.register_entity_list::<Viewer3d, crate::views::viewer_3d::ModelEntry>(
             |v| &v.models,
             |v| &mut v.models,
-            AddBehavior::Default(Arc::new(|_cx| crate::views::viewer_3d::ModelEntry::empty())),
+            AddBehavior::Default(Arc::new(|_, _cx| {
+                crate::views::viewer_3d::ModelEntry::empty()
+            })),
         );
         self.register_viewer3d_builder();
         self.register_measurement_cursor_builder();
@@ -161,17 +172,23 @@ impl InspectorRegistry {
         self.register_entity_list::<XyLinePlot, XyTrace>(
             |lp| &lp.traces,
             |lp| &mut lp.traces,
-            AddBehavior::Wizard(Arc::new(builders::build_xy_trace_add_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_xy_trace_add_wizard(list, session.db(), cx)
+            })),
         );
         self.register_entity_list::<ListLinePlot, ListTrace>(
             |lp| &lp.traces,
             |lp| &mut lp.traces,
-            AddBehavior::Wizard(Arc::new(builders::build_list_trace_add_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_list_trace_add_wizard(list, session.db(), cx)
+            })),
         );
         self.register_entity_list::<SpectrogramPlot, SpectrogramTrace>(
             |p| &p.traces,
             |p| &mut p.traces,
-            AddBehavior::Wizard(Arc::new(builders::build_spectrogram_trace_add_wizard)),
+            AddBehavior::Wizard(Arc::new(|list, session, cx| {
+                builders::build_spectrogram_trace_add_wizard(list, session.db(), cx)
+            })),
         );
     }
 
@@ -213,11 +230,12 @@ impl InspectorRegistry {
         }));
     }
 
-    fn register_binding(&mut self, db: Arc<DB>) {
+    fn register_binding(&mut self) {
         use crate::data_binding::Binding;
         self.register_field_widget::<Binding>(Arc::new(move |ctx, peek, entity, idx| {
+            let db = ctx.session.db();
             let binding = peek.get::<Binding>().expect("binding field");
-            let query = binding.text(&db);
+            let query = binding.text(db);
             let summary = binding.error().unwrap_or_else(|| {
                 if query.is_empty() {
                     "Unbound".to_string()
@@ -237,16 +255,15 @@ impl InspectorRegistry {
         }));
     }
 
-    fn register_component_id(&mut self, db: Arc<DB>) {
-        let db = db.clone();
+    fn register_component_id(&mut self) {
         self.register_field_widget::<ComponentId>(Arc::new(move |ctx, peek, any_entity, idx| {
             let current = *peek.get::<ComponentId>().unwrap();
-            let current_name = db.with_state(|s| {
+            let current_name = ctx.session.db().with_state(|s| {
                 s.get_component_metadata(current)
                     .map(|m| SharedString::from(m.name.clone()))
             });
             let label = ctx.label.clone();
-            let db = ctx.db.clone();
+            let db = ctx.session.db().clone();
             Box::new(NavRow::new(
                 label,
                 current_name.unwrap_or_else(|| SharedString::from(format!("{}", current))),
@@ -400,6 +417,7 @@ impl InspectorRegistry {
                 .map(SharedString::from)
                 .unwrap_or_else(|| SharedString::from(format!("{}", current)));
             let label = ctx.label.clone();
+            let session = ctx.session.clone();
             Box::new(NavRow::new(
                 label,
                 summary,
@@ -418,6 +436,7 @@ impl InspectorRegistry {
                                 &entity, idx, value, cx,
                             );
                         }),
+                        &session,
                         cx,
                     )
                 }),
@@ -426,8 +445,8 @@ impl InspectorRegistry {
     }
 
     /// Row for `Override<TimeRangeBehavior>`: like the plain range picker,
-    /// with an extra "Auto" choice that resumes following the app-wide
-    /// global range. Presets and custom text pin the plot to its own
+    /// with an extra "Auto" choice that resumes following the session's
+    /// range. Presets and custom text pin the plot to its own
     /// window.
     fn register_override_time_range_behavior(&mut self) {
         self.register_field_widget::<Override<TimeRangeBehavior>>(Arc::new(
@@ -440,6 +459,7 @@ impl InspectorRegistry {
                         .unwrap_or_else(|| SharedString::from(format!("{behavior}"))),
                 };
                 let label = ctx.label.clone();
+                let session = ctx.session.clone();
                 Box::new(NavRow::new(
                     label,
                     summary,
@@ -465,6 +485,7 @@ impl InspectorRegistry {
                             .as_custom()
                             .map(|b| SharedString::from(format!("{b}")))
                             .unwrap_or_default();
+                        let session = session.clone();
                         rows.push(Box::new(NavRow::new(
                             "Independent range…",
                             current_text.clone(),
@@ -475,6 +496,7 @@ impl InspectorRegistry {
                                     Arc::new(move |value, _w, cx| {
                                         set_override(Override::Custom(value), cx)
                                     }),
+                                    &session,
                                     cx,
                                 )
                             }),
@@ -503,15 +525,15 @@ impl InspectorRegistry {
     fn register_image_view_builder(&mut self) {
         use crate::views::image_view::ImageView;
         self.register_inspectable::<ImageView>();
-        self.register_type_builder::<ImageView>(Arc::new(|any_entity, db, cx| {
+        self.register_type_builder::<ImageView>(Arc::new(|any_entity, session, cx| {
             let defaults =
-                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, db, cx);
+                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, session, cx);
             let Ok(view) = any_entity.downcast::<ImageView>() else {
                 return defaults;
             };
             let mut rows = vec![
-                image_source_row(view.clone(), db.clone(), cx),
-                image_overlay_row(view.clone(), db.clone()),
+                image_source_row(view.clone(), session.db().clone(), cx),
+                image_overlay_row(view.clone(), session.db().clone()),
             ];
             rows.extend(crate::views::image_view::stretch_rows(&view));
             rows.extend(defaults);
@@ -541,10 +563,10 @@ impl InspectorRegistry {
     /// axis picker reads the plot's `axes` and writes `axis_index`, and is
     /// hidden when the plot has a single axis.
     fn register_trace_builder(&mut self) {
-        self.register_type_builder::<Trace>(Arc::new(|any_entity, db, cx| {
+        self.register_type_builder::<Trace>(Arc::new(|any_entity, session, cx| {
             let trace: Entity<Trace> = any_entity.clone().downcast().expect("Trace type mismatch");
             let mut rows =
-                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, db, cx);
+                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, session, cx);
 
             let Some(lp) = trace.read(cx).line_plot.clone().and_then(|w| w.upgrade()) else {
                 return rows;
@@ -607,13 +629,13 @@ impl InspectorRegistry {
     }
 
     fn register_viewer3d_builder(&mut self) {
-        self.register_type_builder::<Viewer3d>(Arc::new(|any_entity, db, cx| {
+        self.register_type_builder::<Viewer3d>(Arc::new(|any_entity, session, cx| {
             let viewer: Entity<Viewer3d> = any_entity
                 .clone()
                 .downcast()
                 .expect("Viewer3d type mismatch");
             let mut rows =
-                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, db, cx);
+                crate::inspector::reflect::default_rows_for_any_entity(&any_entity, session, cx);
             let add_viewer = viewer.clone();
             rows.push(Box::new(CommandRow::new(
                 "Add Model",
@@ -724,10 +746,10 @@ impl InspectorRegistry {
 
     fn register_dashboard_builder(&mut self) {
         self.register_type_builder::<crate::views::dashboard::DashboardPanel>(Arc::new(
-            |any_entity, db, cx| {
+            |any_entity, session, cx| {
                 let entity: Entity<crate::views::dashboard::DashboardPanel> =
                     any_entity.downcast().expect("DashboardPanel type mismatch");
-                crate::views::dashboard::dashboard_rows(entity, db.clone(), cx)
+                crate::views::dashboard::dashboard_rows(entity, session.clone(), cx)
             },
         ));
     }
@@ -823,6 +845,7 @@ mod tests {
     fn the_wizards_traces_replace_the_edited_one_in_place(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         for name in ["a", "b", "c"] {
             db.with_state_mut(|s| {
                 s.insert_component(
@@ -837,7 +860,7 @@ mod tests {
         let plot = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             cx.new(|cx| {
-                let mut lp = LinePlot::new(db.clone(), cx);
+                let mut lp = LinePlot::new(session.clone(), cx);
                 let mut edited = Trace::new(ComponentId::new("a"), 0, palette[3]);
                 edited.stroke_width = 4.0;
                 let after = Trace::new(ComponentId::new("c"), 0, palette[1]);

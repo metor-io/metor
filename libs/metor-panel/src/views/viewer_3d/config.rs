@@ -90,7 +90,7 @@ impl Viewer3d {
         cx: &mut Context<Self>,
     ) -> Self {
         let db = session.db().clone();
-        let mut viewer = Self::with_db(db.clone(), cx);
+        let mut viewer = Self::new(session, cx);
         for model in config.models {
             viewer.add_model(model.label, model.path, cx);
             if let Some(entry) = viewer.models.last().cloned() {

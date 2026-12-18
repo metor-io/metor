@@ -339,7 +339,7 @@ mod tests {
             cx.new(|cx| {
                 metor_gpui::set_theme(cx, std::sync::Arc::new(metor_gpui::DARK.clone()));
                 let item = Box::new(cx.new(|_| TestItem(closable))) as Box<dyn PaneItemHandle>;
-                TileGroup::new(vec![item], crate::Session::for_tests(), cx)
+                TileGroup::new(vec![item], crate::Session::for_tests(cx), cx)
             })
         })
     }

@@ -2,7 +2,9 @@
 //! show and the services built around it.
 use std::sync::Arc;
 
-use gpui::{App, Global};
+use gpui::{App, Entity, Global};
+
+use crate::temporal::TemporalController;
 use metor_db::DB;
 
 /// One database and everything that reads, writes or schedules work
@@ -15,13 +17,16 @@ use metor_db::DB;
 #[derive(Clone)]
 pub struct Session {
     db: Arc<DB>,
+    temporal: Entity<TemporalController>,
     #[cfg(test)]
     _dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Session {
-    pub(crate) fn new(db: Arc<DB>) -> Self {
+    /// Start a session's services over `db`.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Self {
         Self {
+            temporal: TemporalController::new(db.clone(), cx),
             db,
             #[cfg(test)]
             _dir: None,
@@ -32,26 +37,42 @@ impl Session {
         &self.db
     }
 
-    /// The test thread's session: one fresh database in a temporary
-    /// directory, shared by every caller on the thread so panes built
-    /// separately can still move between each other.
-    #[cfg(test)]
-    pub(crate) fn for_tests() -> Self {
-        thread_local! {
-            static SESSION: Session = {
-                let dir = tempfile::tempdir().unwrap();
-                Session {
-                    db: Arc::new(DB::create(dir.path().join("db")).unwrap()),
-                    _dir: Some(Arc::new(dir)),
-                }
-            };
-        }
-        SESSION.with(Session::clone)
+    /// The clock every view in the session follows.
+    pub fn temporal(&self) -> &Entity<TemporalController> {
+        &self.temporal
     }
 
-    /// The session the user is acting in.
+    /// The test app's session: one fresh database in a temporary
+    /// directory, shared by every caller in the app so panes built
+    /// separately can still move between each other.
+    #[cfg(test)]
+    pub(crate) fn for_tests(cx: &mut App) -> Self {
+        if let Some(session) = cx.try_global::<TestSession>() {
+            return session.0.clone();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let session = Session {
+            _dir: Some(Arc::new(dir)),
+            ..Session::new(db, cx)
+        };
+        cx.set_global(TestSession(session.clone()));
+        session
+    }
+
+    /// The session the user is acting in: the active tab's in the focused
+    /// window, or the first opened when no panel window has focus.
     pub fn active(cx: &App) -> Option<Session> {
-        cx.try_global::<Sessions>()?.0.first().cloned()
+        crate::workspace::active_tiles(cx)
+            .map(|tiles| tiles.read(cx).active_session(cx))
+            .or_else(|| cx.try_global::<Sessions>()?.0.first().cloned())
+    }
+
+    /// The session `window` shows: its active tab's.
+    pub fn of_window(window: &gpui::Window, cx: &App) -> Option<Session> {
+        crate::workspace::tiles_for(window, cx)
+            .map(|tiles| tiles.read(cx).active_session(cx))
+            .or_else(|| Self::active(cx))
     }
 
     /// Make this the session [`Session::active`] answers with.
@@ -74,3 +95,9 @@ impl Eq for Session {}
 struct Sessions(Vec<Session>);
 
 impl Global for Sessions {}
+
+#[cfg(test)]
+struct TestSession(Session);
+
+#[cfg(test)]
+impl Global for TestSession {}

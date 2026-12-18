@@ -14,7 +14,7 @@
 //! triple like the ADCS example's `gps.lla` publishes.
 //!
 //! The trail is the plots' data model in miniature: the visible window is
-//! the app-wide [`crate::temporal::TemporalController`] (or this map's own override), and when
+//! the session's [`crate::temporal::TemporalController`] (or this map's own override), and when
 //! the raw history over that window is too dense to decode per frame the
 //! trail reads the component's LoD companions instead — bucket midpoints
 //! stand in for samples, which for a smooth track is exactly a decimation.
@@ -26,7 +26,7 @@ use gpui::{
     Bounds, ContentMask, Context, Corners, Edges, IntoElement, MouseButton, PathBuilder, Pixels,
     Point, RenderImage, SharedString, Window, canvas, div, point, prelude::*, px,
 };
-use metor_db::{Component, DB};
+use metor_db::Component;
 use metor_proto::types::{ComponentId, Timestamp};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -81,7 +81,7 @@ pub struct MapConfig {
     pub center_lon: f64,
     pub zoom: f64,
     /// This map's trail window in the time-range grammar; empty follows the
-    /// app-wide range.
+    /// session's range.
     pub time_range: String,
     pub follow: bool,
 }
@@ -113,7 +113,7 @@ pub struct Map {
     /// Keep the camera centered on the latest sample. Panning clears it;
     /// double-click restores it.
     pub follow: bool,
-    /// Trail window: `Auto` follows the app-wide [`crate::temporal::TemporalController`].
+    /// Trail window: `Auto` follows the session's [`crate::temporal::TemporalController`].
     pub time_range: Override<TimeRangeBehavior>,
     /// Fallback name for a component nothing has registered.
     #[facet(skip)]
@@ -156,7 +156,7 @@ pub struct Map {
     #[facet(opaque)]
     last_bounds: Bounds<Pixels>,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -196,7 +196,7 @@ impl Map {
             drag: None,
             last_bounds: Bounds::default(),
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             _store_observation: tiles::TileStore::observe(cx),
             _task: gpui::Task::ready(()),
         };
@@ -207,7 +207,7 @@ impl Map {
     pub fn to_config(&self) -> MapConfig {
         let (center_lat, center_lon) = unproject(self.camera.center);
         MapConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             lat_element: self.lat_element,
             lon_element: self.lon_element,
             tile_url: self.tile_url.to_string(),
@@ -225,7 +225,7 @@ impl Map {
 
     /// Restart the streams when the inspector has re-pointed the binding.
     pub(crate) fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(self.session.db(), cx);
         let want = (self.source.id(), self.lat_element, self.lon_element);
         if self.bound == Some(want) {
             return;
@@ -243,12 +243,12 @@ impl Map {
         }
 
         self.history_task =
-            crate::data_binding::watch_history(self.db.clone(), self.source.id(), cx);
-        self.component = component_meta(&self.db, self.source.id()).name;
+            crate::data_binding::watch_history(self.session.db().clone(), self.source.id(), cx);
+        self.component = component_meta(self.session.db(), self.source.id()).name;
         let (lat_el, lon_el) = (self.lat_element, self.lon_element);
         let count = lat_el.max(lon_el) + 1;
         self._task = spawn_elements_stream(
-            self.db.clone(),
+            self.session.clone(),
             self.source.id(),
             count,
             cx,
@@ -301,21 +301,24 @@ impl Map {
             return;
         }
         let Some(component) = self
-            .db
+            .session
+            .db()
             .with_state(|state| state.get_component(self.source.id()).cloned())
         else {
             return;
         };
-        let history = crate::data_binding::BoundHistory::for_binding(&self.source, &self.db, cx);
+        let history =
+            crate::data_binding::BoundHistory::for_binding(&self.source, self.session.db(), cx);
         let Some(extent) = history.as_ref().and_then(|h| h.extent()) else {
             return;
         };
-        let Some(mut range) = crate::temporal::resolve_range(&self.time_range, extent.clone(), cx)
+        let Some(mut range) =
+            crate::temporal::resolve_range(&self.time_range, extent.clone(), &self.session, cx)
         else {
             return;
         };
-        if !crate::temporal::is_live(cx)
-            && let Some(t) = crate::temporal::view_time(cx)
+        if !crate::temporal::is_live(&self.session, cx)
+            && let Some(t) = crate::temporal::view_time(&self.session, cx)
         {
             range.end = range.end.min(Timestamp(t.0.saturating_add(1)));
         }
@@ -329,10 +332,10 @@ impl Map {
         }
 
         // Raw-vs-LoD choice, the plots' `update_lod_state` in miniature.
-        let vtable_gen = self.db.vtable_gen.latest();
+        let vtable_gen = self.session.db().vtable_gen.latest();
         if self.lod_resolved_gen != Some(vtable_gen) {
             self.lod_levels =
-                crate::views::time_series::resolve_lod_levels(&self.db, self.source.id());
+                crate::views::time_series::resolve_lod_levels(self.session.db(), self.source.id());
             self.lod_resolved_gen = Some(vtable_gen);
         }
         let estimate = component.time_series.estimate_samples(range.clone());

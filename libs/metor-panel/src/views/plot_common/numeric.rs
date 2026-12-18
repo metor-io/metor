@@ -2,13 +2,10 @@
 //! (XY and list): axis chrome, legend, and pan/zoom over an inner GPU line
 //! plot that owns every piece of plot state.
 
-use std::sync::Arc;
-
 use gpui::{
     Bounds, Context, Entity, Hsla, IntoElement, MouseButton, Pixels, Render, SharedString, Styled,
     Window, canvas, div, prelude::*, px,
 };
-use metor_db::DB;
 
 use super::chrome::{paint_axes, paint_axis_backdrop, paint_hline, paint_vline};
 use super::{PanZoom, PlotLegend};
@@ -24,7 +21,11 @@ use metor_gpui::{ui_px, ui_scale};
 pub trait NumericLinePlot: Render + Sized {
     type Trace: 'static;
 
-    fn with_traces(db: Arc<DB>, traces: Vec<Self::Trace>, cx: &mut Context<Self>) -> Self;
+    fn with_traces(
+        session: crate::Session,
+        traces: Vec<Self::Trace>,
+        cx: &mut Context<Self>,
+    ) -> Self;
     fn effective_view(&self, cx: &gpui::App) -> Option<PlotBounds>;
     fn set_view_override(&mut self, view: Option<PlotBounds>, cx: &mut Context<Self>);
     /// Return every reflected bound override to `Auto`, the double-click reset.
@@ -49,8 +50,8 @@ pub struct NumericPlot<P: NumericLinePlot> {
 }
 
 impl<P: NumericLinePlot> NumericPlot<P> {
-    pub fn new(db: Arc<DB>, traces: Vec<P::Trace>, cx: &mut Context<Self>) -> Self {
-        let line_plot = cx.new(|cx| P::with_traces(db, traces, cx));
+    pub fn new(session: crate::Session, traces: Vec<P::Trace>, cx: &mut Context<Self>) -> Self {
+        let line_plot = cx.new(|cx| P::with_traces(session, traces, cx));
         let legend =
             cx.new(|_| PlotLegend::new(line_plot.clone(), P::legend_entry, P::toggle_visible));
         Self::sync_legend(&line_plot, &legend, cx);

@@ -2,8 +2,6 @@
 //! view page. Lives here so the palette "Plot Component" flow and the
 //! shift-hover surfaces produce visually identical previews.
 
-use std::sync::Arc;
-
 use gpui::{App, AppContext, MouseMoveEvent, Pixels, Size, Window, px};
 use metor_db::DB;
 use metor_proto::types::ComponentId;
@@ -20,8 +18,12 @@ pub const PREVIEW_SIZE: Size<Pixels> = Size {
 };
 
 /// Build the inspector page spec for a plot of `traces`.
-pub fn build_plot_preview(db: Arc<DB>, traces: Vec<Trace>, cx: &mut App) -> PreviewSpec {
-    let entity = cx.new(|cx| TimeSeriesPlot::new(db, traces, cx));
+pub fn build_plot_preview(
+    session: crate::Session,
+    traces: Vec<Trace>,
+    cx: &mut App,
+) -> PreviewSpec {
+    let entity = cx.new(|cx| TimeSeriesPlot::new(session, traces, cx));
     let label = entity.read(cx).title(cx);
     PreviewSpec {
         view: entity.into(),

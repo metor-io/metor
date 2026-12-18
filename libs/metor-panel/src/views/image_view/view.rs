@@ -8,7 +8,6 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, Render, ScrollEvent, SharedString, Subscription, Task, Window,
     canvas, div, point, prelude::*, px, size,
 };
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -82,7 +81,7 @@ pub struct ImageView {
     pub source: Binding,
     pub display: Display,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     view: ViewMode,
     /// Whether `display` is settled: set by the config, or by the
@@ -178,7 +177,7 @@ impl ImageView {
             histogram_data: None,
             _observe: None,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session,
         };
         // A torn-out tab moves the view between windows, so release strips
         // every window's atlas, once in-flight frames are done with it.
@@ -192,7 +191,7 @@ impl ImageView {
     }
 
     pub fn add_overlay(&mut self, config: OverlayConfig, cx: &mut Context<Self>) {
-        let overlay = Overlay::new(&self.db, config, cx);
+        let overlay = Overlay::new(&self.session, config, cx);
         self._overlay_changes.extend(overlay.observe(cx));
         self.overlays.push(overlay);
         cx.notify();
@@ -226,7 +225,7 @@ impl ImageView {
 
     pub fn to_config(&self) -> ImageViewConfig {
         ImageViewConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             display: self.settled.then_some(self.display),
             view: self.view,
             overlays: self.overlays.iter().map(|o| o.config.clone()).collect(),
@@ -234,7 +233,7 @@ impl ImageView {
     }
 
     pub fn title(&self) -> SharedString {
-        match self.source.text(&self.db) {
+        match self.source.text(self.session.db()) {
             name if name.is_empty() => "Image".into(),
             name => name.into(),
         }
@@ -258,7 +257,7 @@ impl ImageView {
 
     /// Re-acquires the reader when the binding names another component.
     fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(self.session.db(), cx);
         let id = self.source.id();
         if self.bound == Some(id) {
             return;
@@ -270,7 +269,7 @@ impl ImageView {
             self._observe = None;
             return;
         }
-        let source = RecordSource::new(self.db.clone(), id, cx);
+        let source = RecordSource::new(&self.session, id, cx);
         self._observe = source.observe(cx);
         self.frames_source = Some(Box::new(source));
     }
@@ -935,11 +934,15 @@ impl Render for ImageView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use metor_db::DB;
+
     use gpui::{Entity, VisualTestContext};
     use metor_proto::types::Timestamp;
 
     use super::*;
-    use crate::temporal::{TemporalController, TimeAction, TimeExpr, dispatch};
+    use crate::temporal::{TimeAction, TimeExpr, dispatch};
     use crate::views::image_view::source::StaticSource;
     use crate::views::image_view::source::tests::{ID, scrub_db};
     use crate::views::image_view::{FrameLayout, Levels};
@@ -983,8 +986,10 @@ mod tests {
         }
     }
 
-    fn seek_to(t: i64, cx: &mut VisualTestContext) {
-        cx.update(|_, cx| dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(t))), cx).unwrap());
+    fn seek_to(session: &crate::Session, t: i64, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            dispatch(session, TimeAction::Seek(TimeExpr::fixed(Timestamp(t))), cx).unwrap()
+        });
         draw(cx);
     }
 
@@ -1018,7 +1023,7 @@ mod tests {
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let source = Box::new(StaticSource(state));
         let (_host, view, vcx) = host(
-            move |cx| ImageView::with_source(source, display, crate::Session::new(db), cx),
+            move |cx| ImageView::with_source(source, display, crate::Session::new(db, cx), cx),
             cx,
         );
         (temp, view, vcx)
@@ -1038,20 +1043,18 @@ mod tests {
     #[gpui::test]
     fn the_rendered_frame_follows_the_seek_and_retires_old_images(cx: &mut gpui::TestAppContext) {
         let (_temp, db, _component) = scrub_db(&[10, 20, 100]);
-        cx.update(|cx| TemporalController::init(db.clone(), cx));
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let cfg = ImageViewConfig {
             component: ID.into(),
             ..Default::default()
         };
-        let (host, view, vcx) = host(
-            move |cx| ImageView::from_config(&cfg, crate::Session::new(db), cx),
-            cx,
-        );
-        seek_to(5, vcx);
+        let view_session = session.clone();
+        let (host, view, vcx) = host(move |cx| ImageView::from_config(&cfg, view_session, cx), cx);
+        seek_to(&session, 5, vcx);
         assert_eq!(vcx.update(|_, cx| view.read(cx).painted()), None);
         let mut images = Vec::new();
         for t in [15, 20, 100] {
-            seek_to(t, vcx);
+            seek_to(&session, t, vcx);
             let painted = vcx.update(|_, cx| view.read(cx).painted());
             assert_eq!(painted, Some(Timestamp(t / 10 * 10)), "seek {t}");
             let current = vcx.update(|_, cx| view.read(cx).frames.current.clone());
@@ -1110,7 +1113,7 @@ mod tests {
                 ImageView::with_source(
                     Box::new(source),
                     Display::default(),
-                    crate::Session::new(db),
+                    crate::Session::new(db, cx),
                     cx,
                 )
             },
@@ -1199,10 +1202,10 @@ mod tests {
     #[gpui::test]
     fn the_inspector_offers_display_and_view_commands(cx: &mut gpui::TestAppContext) {
         let (_temp, view, vcx) = static_view(FrameState::Loading, Display::default(), cx);
-        let db = vcx.update(|_, cx| view.read(cx).db.clone());
-        vcx.update(|_, cx| crate::inspector::registry::InspectorRegistry::init(db.clone(), cx));
+        let session = vcx.update(|_, cx| view.read(cx).session.clone());
+        vcx.update(|_, cx| crate::inspector::registry::InspectorRegistry::init(cx));
         let (labels, expanded) = vcx.update(|_, cx| {
-            let rows = crate::inspector::reflect::rows_for_entity(&view, &db, cx);
+            let rows = crate::inspector::reflect::rows_for_entity(&view, &session, cx);
             // The levels row carries the histogram beneath the page.
             let expanded = rows
                 .iter()
@@ -1314,10 +1317,15 @@ mod tests {
         };
         let (temp, view, vcx) = static_view(ramp(16), display, cx);
         vcx.update(|_, cx| {
-            let db = view.read(cx).db.clone();
+            let db = view.read(cx).session.db().clone();
             install_truth(&db, 10.5);
-            TemporalController::init(db, cx);
-            dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(1))), cx).unwrap();
+            let session = crate::Session::new(db, cx);
+            dispatch(
+                &session,
+                TimeAction::Seek(TimeExpr::fixed(Timestamp(1))),
+                cx,
+            )
+            .unwrap();
             view.update(cx, |view, cx| {
                 let truth = OverlayConfig::from_root("cam.truth", OverlayColor::Truth);
                 view.add_overlay(truth, cx);

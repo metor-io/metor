@@ -13,13 +13,10 @@
 //! intensity-field pass, and the trace-picker scaffolding; the pan/zoom
 //! gestures are the list plot's, with X in microseconds.
 
-use std::sync::Arc;
-
 use gpui::{
     Bounds, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Styled, Window,
     canvas, div, point, prelude::*, px,
 };
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 
 use crate::inspect;
@@ -99,9 +96,13 @@ pub struct Spectrogram {
 }
 
 impl Spectrogram {
-    pub fn new(db: Arc<DB>, traces: Vec<SpectrogramTrace>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: crate::Session,
+        traces: Vec<SpectrogramTrace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let plot = cx.new(|cx| {
-            let mut p = SpectrogramPlot::new(db, cx);
+            let mut p = SpectrogramPlot::new(session, cx);
             p.bind_traces(traces, cx);
             p
         });
@@ -162,10 +163,13 @@ impl Render for Spectrogram {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                            if let Some(v) = this.plot.read(cx).effective_view(cx) {
+                            let plot = this.plot.read(cx);
+                            if let Some(v) = plot.effective_view(cx) {
+                                let session = plot.session.clone();
                                 crate::temporal::picker::open_plot_actions(
                                     (v.min_x, v.max_x),
                                     event.position,
+                                    &session,
                                     window,
                                     cx,
                                 );
@@ -268,6 +272,7 @@ struct Chrome {
     intensity: (f64, f64),
     show_colorbar: bool,
     readout: Option<(Point<Pixels>, SharedString)>,
+    session: crate::Session,
 }
 
 impl Chrome {
@@ -320,6 +325,7 @@ impl Chrome {
             intensity,
             show_colorbar: p.show_colorbar,
             readout,
+            session: p.session.clone(),
         })
     }
 }
@@ -342,7 +348,7 @@ fn paint_chrome(outer: Bounds<Pixels>, chrome: &Chrome, window: &mut Window, cx:
     let pa = plot_area(outer, 1, s);
     let theme = metor_gpui::theme(cx);
     let view = chrome.view;
-    crate::temporal::paint_playhead(pa, (view.min_x, view.max_x), window, cx);
+    crate::temporal::paint_playhead(pa, (view.min_x, view.max_x), &chrome.session, window, cx);
 
     paint_axis_backdrop(outer, pa, None, window, cx);
 

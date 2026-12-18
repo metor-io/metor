@@ -14,7 +14,7 @@ pub struct SpectrogramPanelConfig {
     pub traces: Vec<SpectrogramTraceConfig>,
     pub custom_title: Override<String>,
     /// [`TimeRangeBehavior`](crate::views::time_series::TimeRangeBehavior) as
-    /// text; empty means follow the app-wide range.
+    /// text; empty means follow the session's range.
     pub x_range: String,
     pub x_time_format: TimeFormat,
     /// Visible bin range. Bins, not Hz — `sample_rate` only relabels the axis.
@@ -136,7 +136,7 @@ impl Spectrogram {
                 trace
             })
             .collect();
-        let plot = Self::new(db, traces, cx);
+        let plot = Self::new(session.clone(), traces, cx);
         plot.plot.update(cx, |plot, cx| {
             plot.custom_title = config.custom_title.map(SharedString::from);
             if let Ok(range) = config.x_range.parse() {

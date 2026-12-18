@@ -5,36 +5,44 @@ fn editing_range_rebases_playback_or_pauses_without_seeking(cx: &mut gpui::TestA
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     cx.update(|cx| {
-        TemporalController::init(db, cx);
+        let session = crate::Session::new(db, cx);
         dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec::fixed(Timestamp(0)..Timestamp(100_000_000))),
             cx,
         )
         .unwrap();
-        dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(10_000_000))), cx).unwrap();
-        dispatch(TimeAction::Play { from_start: false }, cx).unwrap();
         dispatch(
+            &session,
+            TimeAction::Seek(TimeExpr::fixed(Timestamp(10_000_000))),
+            cx,
+        )
+        .unwrap();
+        dispatch(&session, TimeAction::Play { from_start: false }, cx).unwrap();
+        dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec::fixed(
                 Timestamp(5_000_000)..Timestamp(20_000_000),
             )),
             cx,
         )
         .unwrap();
-        let controller = controller(cx).unwrap();
+        let controller = session.temporal().clone();
         assert_eq!(
             controller.read(cx).playback.as_ref().unwrap().bounds.end,
             Timestamp(20_000_000)
         );
-        let current = snapshot(cx).unwrap().context.view;
+        let current = snapshot(&session, cx).context.view;
         dispatch(
+            &session,
             TimeAction::Range(TimeRangeSpec::fixed(
                 Timestamp(30_000_000)..Timestamp(40_000_000),
             )),
             cx,
         )
         .unwrap();
-        assert!(!snapshot(cx).unwrap().playing);
-        assert_eq!(snapshot(cx).unwrap().context.view, current);
+        assert!(!snapshot(&session, cx).playing);
+        assert_eq!(snapshot(&session, cx).context.view, current);
     });
 }
 use model::{ParseContext, duration, parse_instant, parse_range};
@@ -180,14 +188,15 @@ fn transport_and_layout_keep_range_and_view_time_independent(cx: &mut gpui::Test
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(tmp.path().join("db")).unwrap());
     cx.update(|cx| {
-        let c = TemporalController::init(db, cx);
+        let session = crate::Session::new(db, cx);
+        let c = session.temporal().clone();
         let range = TimeRangeSpec::fixed(Timestamp(100)..Timestamp(10_000_100));
-        dispatch(TimeAction::Range(range), cx).unwrap();
-        dispatch(TimeAction::Play { from_start: true }, cx).unwrap();
-        assert!(snapshot(cx).unwrap().playing);
-        dispatch(TimeAction::Display(TimeDisplay::Elapsed), cx).unwrap();
-        dispatch(TimeAction::T0(T0::Fixed(1_234_567)), cx).unwrap();
-        let saved = save_layout(cx);
+        dispatch(&session, TimeAction::Range(range), cx).unwrap();
+        dispatch(&session, TimeAction::Play { from_start: true }, cx).unwrap();
+        assert!(snapshot(&session, cx).playing);
+        dispatch(&session, TimeAction::Display(TimeDisplay::Elapsed), cx).unwrap();
+        dispatch(&session, TimeAction::T0(T0::Fixed(1_234_567)), cx).unwrap();
+        let saved = save_layout(&session, cx);
         let mut legacy = serde_json::to_value(&saved).unwrap();
         legacy.as_object_mut().unwrap().remove("elapsed_display");
         legacy.as_object_mut().unwrap().remove("t0");
@@ -195,19 +204,24 @@ fn transport_and_layout_keep_range_and_view_time_independent(cx: &mut gpui::Test
         assert!(!legacy.elapsed_display);
         assert_eq!(legacy.t0, None);
         assert_eq!(legacy.t0_anchor, None);
-        restore_layout(&saved, cx);
-        assert!(!snapshot(cx).unwrap().playing);
-        assert!(!is_live(cx));
-        assert_eq!(config(cx).range, range);
-        assert_eq!(config(cx).display, TimeDisplay::Elapsed);
-        assert_eq!(config(cx).t0, T0::Fixed(1_234_567));
-        dispatch(TimeAction::Live, cx).unwrap();
-        assert!(is_live(cx));
-        assert_eq!(config(cx).range, range);
-        dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(500))), cx).unwrap();
-        dispatch(TimeAction::StepSize(100), cx).unwrap();
-        dispatch(TimeAction::Step(-1), cx).unwrap();
-        assert_eq!(view_time(cx), Some(Timestamp(400)));
+        restore_layout(&session, &saved, cx);
+        assert!(!snapshot(&session, cx).playing);
+        assert!(!is_live(&session, cx));
+        assert_eq!(config(&session, cx).range, range);
+        assert_eq!(config(&session, cx).display, TimeDisplay::Elapsed);
+        assert_eq!(config(&session, cx).t0, T0::Fixed(1_234_567));
+        dispatch(&session, TimeAction::Live, cx).unwrap();
+        assert!(is_live(&session, cx));
+        assert_eq!(config(&session, cx).range, range);
+        dispatch(
+            &session,
+            TimeAction::Seek(TimeExpr::fixed(Timestamp(500))),
+            cx,
+        )
+        .unwrap();
+        dispatch(&session, TimeAction::StepSize(100), cx).unwrap();
+        dispatch(&session, TimeAction::Step(-1), cx).unwrap();
+        assert_eq!(view_time(&session, cx), Some(Timestamp(400)));
         c.update(cx, |c, cx| {
             c.apply(TimeAction::Play { from_start: true }, cx).unwrap();
             let end = c.playback.as_ref().unwrap().started + Duration::from_secs(100);
@@ -399,7 +413,8 @@ fn disjoint_panels_share_bounds_and_clock_names_use_registered_ids(cx: &mut gpui
             )
             .unwrap();
     }
-    let c = cx.update(|cx| TemporalController::init(db, cx));
+    let session = cx.update(|cx| crate::Session::new(db, cx));
+    let c = session.temporal().clone();
     cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(
@@ -409,19 +424,19 @@ fn disjoint_panels_share_bounds_and_clock_names_use_registered_ids(cx: &mut gpui
         let a = Timestamp(10)..Timestamp(20);
         let b = Timestamp(100)..Timestamp(200);
         assert_eq!(
-            resolve_range(&Override::Auto, a.clone(), cx),
+            resolve_range(&Override::Auto, a.clone(), &session, cx),
             Some(Timestamp(10)..Timestamp(201))
         );
         assert_eq!(
-            resolve_range(&Override::Auto, b, cx),
+            resolve_range(&Override::Auto, b, &session, cx),
             Some(Timestamp(10)..Timestamp(201))
         );
         assert_eq!(
-            resolve_range(&Override::Custom(TimeRangeBehavior::FULL), a, cx),
+            resolve_range(&Override::Custom(TimeRangeBehavior::FULL), a, &session, cx),
             Some(Timestamp(10)..Timestamp(21))
         );
-        dispatch(TimeAction::Clock(Some(ComponentId(42))), cx).unwrap();
-        assert_eq!(view_time(cx), Some(Timestamp(20)));
+        dispatch(&session, TimeAction::Clock(Some(ComponentId(42))), cx).unwrap();
+        assert_eq!(view_time(&session, cx), Some(Timestamp(20)));
     });
 }
 
@@ -462,32 +477,30 @@ fn telemetry_ahead_of_wall_time_can_monitor_pause_resume_and_replay(cx: &mut gpu
             SpanSource::RemoteFetch,
         )
         .unwrap();
-    let (controller, reader) = cx.update(|cx| {
-        (
-            TemporalController::init(db.clone(), cx),
-            samples::acquire(db, id, cx),
-        )
-    });
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+    let controller = session.temporal().clone();
+    let reader = cx.update(|cx| samples::acquire(&session, id, cx));
     cx.run_until_parked();
     cx.update(|cx| {
-        assert_eq!(view_time(cx), Some(latest));
+        assert_eq!(view_time(&session, cx), Some(latest));
         assert_eq!(
             reader.read(cx).selection.sample.as_ref().unwrap().timestamp,
             latest
         );
         dispatch(
+            &session,
             TimeAction::Range(parse_range("last 5m", &ParseContext::utc()).unwrap()),
             cx,
         )
         .unwrap();
         assert_eq!(
-            snapshot(cx).unwrap().range,
+            snapshot(&session, cx).range,
             Some(Timestamp(latest.0 - 300_000_000)..latest)
         );
-        dispatch(TimeAction::Pause, cx).unwrap();
-        dispatch(TimeAction::Play { from_start: false }, cx).unwrap();
-        assert!(is_live(cx));
-        dispatch(TimeAction::Play { from_start: true }, cx).unwrap();
+        dispatch(&session, TimeAction::Pause, cx).unwrap();
+        dispatch(&session, TimeAction::Play { from_start: false }, cx).unwrap();
+        assert!(is_live(&session, cx));
+        dispatch(&session, TimeAction::Play { from_start: true }, cx).unwrap();
         controller.update(cx, |c, cx| {
             assert_eq!(c.playback.as_ref().unwrap().base, first);
             c.tick(
@@ -548,16 +561,17 @@ fn full_range_follows_samples_between_history_scans(cx: &mut gpui::TestAppContex
             .unwrap();
     };
     append(100);
-    let controller = cx.update(|cx| TemporalController::init(db, cx));
+    let session = cx.update(|cx| crate::Session::new(db, cx));
+    let controller = session.temporal().clone();
     cx.run_until_parked();
     cx.update(|cx| {
         controller.update(cx, |c, cx| {
             c.config.range = TimeRangeSpec::FULL;
             let scanned_at = Instant::now();
             c.last_bounds = scanned_at;
-            let revision = cx.global::<TemporalRevision>().0;
+            let revision = c.published_revision;
             c.tick(scanned_at + Duration::from_millis(1), cx);
-            assert_eq!(cx.global::<TemporalRevision>().0, revision);
+            assert_eq!(c.published_revision, revision);
             for (frame, head) in [(1, 200), (2, 300), (3, 400)] {
                 append(head);
                 c.tick(scanned_at + Duration::from_millis(frame * 33), cx);
@@ -665,13 +679,13 @@ fn version_one_layouts_move_full_range_to_the_session_default(cx: &mut gpui::Tes
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(tmp.path().join("db")).unwrap());
     cx.update(|cx| {
-        TemporalController::init(db, cx);
-        assert_eq!(config(cx).range, TimeRangeSpec::SESSION);
-        let saved = save_layout(cx);
+        let session = crate::Session::new(db, cx);
+        assert_eq!(config(&session, cx).range, TimeRangeSpec::SESSION);
+        let saved = save_layout(&session, cx);
         assert_eq!(saved.version, 2);
         assert_eq!(saved.range_start, "session start");
-        restore_layout(&saved, cx);
-        assert_eq!(config(cx).range, TimeRangeSpec::SESSION);
+        restore_layout(&session, &saved, cx);
+        assert_eq!(config(&session, cx).range, TimeRangeSpec::SESSION);
 
         let old = |range: TimeRangeSpec| metor_proto_wkt::TemporalLayout {
             version: 1,
@@ -679,19 +693,27 @@ fn version_one_layouts_move_full_range_to_the_session_default(cx: &mut gpui::Tes
             range_end: range.end.to_string(),
             ..saved.clone()
         };
-        restore_layout(&old(TimeRangeSpec::FULL), cx);
-        assert_eq!(config(cx).range, TimeRangeSpec::SESSION);
-        assert_eq!(config(cx).version, 2);
+        restore_layout(&session, &old(TimeRangeSpec::FULL), cx);
+        assert_eq!(config(&session, cx).range, TimeRangeSpec::SESSION);
+        assert_eq!(config(&session, cx).version, 2);
         let chosen = TimeRangeSpec::fixed(Timestamp(100)..Timestamp(200));
-        restore_layout(&old(chosen), cx);
-        assert_eq!(config(cx).range, chosen, "a deliberate range survives");
+        restore_layout(&session, &old(chosen), cx);
+        assert_eq!(
+            config(&session, cx).range,
+            chosen,
+            "a deliberate range survives"
+        );
 
         let future = metor_proto_wkt::TemporalLayout {
             version: 3,
             ..saved.clone()
         };
-        restore_layout(&future, cx);
-        assert_eq!(config(cx).range, chosen, "an unknown version is ignored");
+        restore_layout(&session, &future, cx);
+        assert_eq!(
+            config(&session, cx).range,
+            chosen,
+            "an unknown version is ignored"
+        );
     });
 }
 
@@ -737,7 +759,8 @@ fn session_start_is_latched_from_the_peer_head_not_its_last_seal(cx: &mut gpui::
     append(0);
     append(10 * HOUR);
     metor_db::AtomicTimestampExt::update_max(&db.last_updated, Timestamp(20 * HOUR));
-    let c = cx.update(|cx| TemporalController::init(db.clone(), cx));
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+    let c = session.temporal().clone();
     cx.run_until_parked();
     cx.update(|cx| {
         c.update(cx, |c, cx| {
@@ -822,20 +845,20 @@ fn layout_keeps_a_named_t0_and_reads_legacy_fixed_ones(cx: &mut gpui::TestAppCon
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(DB::create(tmp.path().join("db")).unwrap());
     cx.update(|cx| {
-        TemporalController::init(db, cx);
-        dispatch(TimeAction::T0(T0::RangeEnd), cx).unwrap();
-        let saved = save_layout(cx);
+        let session = crate::Session::new(db, cx);
+        dispatch(&session, TimeAction::T0(T0::RangeEnd), cx).unwrap();
+        let saved = save_layout(&session, cx);
         assert_eq!(saved.t0, None);
-        dispatch(TimeAction::T0(T0::DataStart), cx).unwrap();
-        restore_layout(&saved, cx);
-        assert_eq!(config(cx).t0, T0::RangeEnd);
+        dispatch(&session, TimeAction::T0(T0::DataStart), cx).unwrap();
+        restore_layout(&session, &saved, cx);
+        assert_eq!(config(&session, cx).t0, T0::RangeEnd);
 
         let legacy = metor_proto_wkt::TemporalLayout {
             t0: Some(42),
             t0_anchor: None,
             ..saved.clone()
         };
-        restore_layout(&legacy, cx);
-        assert_eq!(config(cx).t0, T0::Fixed(42));
+        restore_layout(&session, &legacy, cx);
+        assert_eq!(config(&session, cx).t0, T0::Fixed(42));
     });
 }

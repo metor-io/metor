@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use gpui::{ClipboardItem, SharedString};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 
 use super::format::ValueFormatter;
@@ -14,15 +13,16 @@ use crate::inspector::rows::{CommandRow, InspectorRow};
 /// The selected sample of `id` as the strip would show it — the whole value,
 /// or one element of a vector. `None` before the first sample lands.
 pub(crate) fn selected_value_text(
-    db: &Arc<DB>,
+    session: &crate::Session,
     id: ComponentId,
     element: Option<usize>,
     cx: &gpui::App,
 ) -> Option<String> {
+    let db = session.db();
     let formatter = ValueFormatter::resolve(db, id);
     db.with_state(|state| {
         let component = state.get_component(id)?;
-        let selected = crate::temporal::samples::current(db, id, cx)?.sample?;
+        let selected = crate::temporal::samples::current(session, id, cx)?.sample?;
         let (_size, view) = component.schema.parse_value(&selected.bytes).ok()?;
         let text = match element {
             Some(index) => {
@@ -44,7 +44,7 @@ pub(crate) fn selected_value_text(
 /// Rows copying a component's current value and its full name. With an
 /// `element`, the value row copies that element and names it.
 pub(crate) fn copy_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     id: ComponentId,
     name: SharedString,
     element: Option<usize>,
@@ -54,22 +54,22 @@ pub(crate) fn copy_rows(
         None => "Copy value".to_string(),
     };
     let name_for_copy = name.clone();
-    let timestamp_db = db.clone();
-    let details_db = db.clone();
+    let timestamp_session = session.clone();
+    let details_session = session.clone();
     vec![
         Box::new(crate::inspector::rows::NavRow::new(
             "Sample details",
             "",
             Box::new(move |cx| {
                 vec![Box::new(crate::inspector::rows::header::HeaderRow::new(
-                    crate::temporal::samples::status_text(&details_db, id, cx),
+                    crate::temporal::samples::status_text(&details_session, id, cx),
                 ))]
             }),
         )),
         Box::new(CommandRow::new(
             SharedString::from(value_label),
             Arc::new(move |_window, cx| {
-                if let Some(text) = selected_value_text(&db, id, element, cx) {
+                if let Some(text) = selected_value_text(&session, id, element, cx) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }),
@@ -77,8 +77,8 @@ pub(crate) fn copy_rows(
         Box::new(CommandRow::new(
             "Copy sample timestamp",
             Arc::new(move |_, cx| {
-                if let Some(sample) =
-                    crate::temporal::samples::current(&timestamp_db, id, cx).and_then(|s| s.sample)
+                if let Some(sample) = crate::temporal::samples::current(&timestamp_session, id, cx)
+                    .and_then(|s| s.sample)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         crate::temporal::model::timestamp_text(sample.timestamp, "UTC"),

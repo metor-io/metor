@@ -132,45 +132,22 @@ impl TimeRangeBehavior {
     ];
 }
 
-/// The same expression editor used by global time controls, committing locally.
+/// The same expression editor the session's time controls use, committing locally.
 pub fn picker_rows(
     current: gpui::SharedString,
     set: std::sync::Arc<dyn Fn(TimeRangeBehavior, &mut gpui::Window, &mut gpui::App)>,
+    session: &crate::Session,
     cx: &gpui::App,
 ) -> Vec<Box<dyn crate::inspector::rows::InspectorRow>> {
-    crate::temporal::picker::local_range(&current, set, cx)
+    crate::temporal::picker::local_range(&current, set, session, cx)
 }
 
-/// App-wide default time window. Plots whose `x_range` is `Auto` follow
-/// this; a per-plot `Custom` range wins. One narrowing gesture in the
-/// toolbar moves every plot to the working window instead of demanding
-/// per-plot edits.
-pub struct GlobalTimeRange {
-    pub behavior: TimeRangeBehavior,
-}
-
-impl gpui::Global for GlobalTimeRange {}
-
-impl GlobalTimeRange {
-    /// The current global behavior; full range until anyone narrows it.
-    pub fn get(cx: &gpui::App) -> TimeRangeBehavior {
-        if crate::temporal::controller(cx).is_some() {
-            return crate::temporal::config(cx).range.into();
-        }
-        cx.try_global::<Self>()
-            .map(|g| g.behavior)
-            .unwrap_or(TimeRangeBehavior::FULL)
-    }
-
-    pub fn set(cx: &mut gpui::App, behavior: TimeRangeBehavior) {
-        if let Some(controller) = crate::temporal::controller(cx) {
-            let mut config = crate::temporal::config(cx);
-            config.range = behavior.into();
-            controller.update(cx, |c, cx| c.restore(config, cx));
-        }
-        cx.set_global(Self { behavior });
-        cx.refresh_windows();
-    }
+/// The session's time window. Plots whose `x_range` is `Auto` follow it;
+/// a per-plot `Custom` range wins. One narrowing gesture in the toolbar
+/// moves every plot to the working window instead of demanding per-plot
+/// edits.
+pub fn session_range(session: &crate::Session, cx: &gpui::App) -> TimeRangeBehavior {
+    crate::temporal::config(session, cx).range.into()
 }
 
 peg::parser! {

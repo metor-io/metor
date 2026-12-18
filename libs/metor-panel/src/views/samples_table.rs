@@ -383,7 +383,7 @@ pub struct SamplesTable {
     #[facet(opaque)]
     table: Entity<Table<SamplesDelegate>>,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: Task<()>,
 }
@@ -418,7 +418,7 @@ impl SamplesTable {
             newer: 0,
             table,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session,
         };
         view.sync_sources(cx);
         view
@@ -429,7 +429,7 @@ impl SamplesTable {
             components: self
                 .components
                 .iter()
-                .map(|source| source.read(cx).source.text(&self.db))
+                .map(|source| source.read(cx).source.text(self.session.db()))
                 .collect(),
             time_format: self.time_format,
         }
@@ -478,9 +478,11 @@ impl SamplesTable {
             }
         };
         let time_format = self.time_format;
-        let config = crate::temporal::config(cx);
-        let origin = crate::temporal::snapshot(cx)
-            .and_then(|snapshot| crate::temporal::display::origin(&config, &snapshot.context));
+        let config = crate::temporal::config(&self.session, cx);
+        let origin = crate::temporal::display::origin(
+            &config,
+            &crate::temporal::snapshot(&self.session, cx).context,
+        );
         self.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             let clock = &mut delegate.clock;
@@ -516,7 +518,7 @@ impl SamplesTable {
             .filter_map(|source| {
                 crate::data_binding::BoundHistory::for_binding(
                     &source.read(cx).source,
-                    &self.db,
+                    self.session.db(),
                     cx,
                 )
             })
@@ -535,15 +537,15 @@ impl SamplesTable {
         else {
             return;
         };
-        let selected = (!crate::temporal::is_live(cx))
-            .then(|| crate::temporal::view_time(cx))
+        let selected = (!crate::temporal::is_live(&self.session, cx))
+            .then(|| crate::temporal::view_time(&self.session, cx))
             .flatten();
         if self.head.is_none() || self.table.read(cx).at_top() {
             if selected != self.selected_time {
                 self.selected_time = selected;
                 self.history_start = None;
             }
-            self.head = crate::temporal::view_time(cx).or(Some(latest));
+            self.head = crate::temporal::view_time(&self.session, cx).or(Some(latest));
         }
         let head = self.head.expect("anchored above");
         if !histories.is_empty() {
@@ -1126,6 +1128,7 @@ mod tests {
     fn browsing_preserves_anchor_and_page_until_returning_to_top(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let id = ComponentId::new("samples.test");
         db.with_state_mut(|state| {
             state.insert_component(id, ComponentSchema::new(PrimType::F64, &[][..]), &db.path)
@@ -1151,8 +1154,8 @@ mod tests {
             )
             .unwrap();
         let view = cx.update(|cx| {
-            crate::temporal::TemporalController::init(db.clone(), cx);
             crate::temporal::dispatch(
+                &session,
                 crate::temporal::TimeAction::Seek(crate::temporal::TimeExpr::fixed(Timestamp(20))),
                 cx,
             )
@@ -1163,7 +1166,7 @@ mod tests {
                         components: vec!["samples.test".into()],
                         ..Default::default()
                     },
-                    crate::Session::new(db.clone()),
+                    session.clone(),
                     cx,
                 )
             })
@@ -1186,6 +1189,7 @@ mod tests {
         for selected in [30, 80, 10] {
             cx.update(|cx| {
                 crate::temporal::dispatch(
+                    &session,
                     crate::temporal::TimeAction::Seek(crate::temporal::TimeExpr::fixed(Timestamp(
                         selected,
                     ))),

@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{App, Context, Entity, SharedString};
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use crate::inspector::OpenInspectorCallback;
@@ -107,10 +106,10 @@ pub(crate) fn log_config(view: &LogView, _cx: &App) -> LogPanelConfig {
 
 pub(crate) fn sequence_view(
     cfg: SequencePanelConfig,
-    _session: crate::Session,
+    session: crate::Session,
     cx: &mut Context<SequenceView>,
 ) -> SequenceView {
-    let mut view = SequenceView::new(cx);
+    let mut view = SequenceView::new(session, cx);
     view.set_history(cfg.show_history);
     view.layout = cfg.layout;
     view
@@ -222,7 +221,7 @@ pub(crate) fn outline_view(
     session: crate::Session,
     cx: &mut Context<ComponentOutline>,
 ) -> ComponentOutline {
-    let mut outline = ComponentOutline::new(session.db().clone(), cx);
+    let mut outline = ComponentOutline::new(session.clone(), cx);
     outline.set_filter_visible(cfg.filter_bar, cx);
     outline.set_filter_text(&cfg.filter, cx);
     let columns: OutlineColumns = cfg.columns.iter().filter_map(|k| Col::parse(k)).collect();
@@ -332,7 +331,7 @@ pub(crate) fn browser_view(
     session: crate::Session,
     cx: &mut Context<ComponentBrowser>,
 ) -> ComponentBrowser {
-    let mut browser = new_component_browser(session.db().clone(), cx);
+    let mut browser = new_component_browser(session.clone(), cx);
     let custom = cfg.custom_title.map(SharedString::from);
     let segments: smallvec::SmallVec<[SharedString; 8]> = cfg
         .root_override
@@ -408,21 +407,21 @@ pub(crate) fn add_registered_panel_state(
 /// key; a kind with no widget spec (the dashboard itself) is a pane key
 /// already.
 pub(crate) fn new_panel_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     pane: Entity<Pane>,
     on_open_inspector: Option<OpenInspectorCallback>,
 ) -> Vec<Box<dyn InspectorRow>> {
-    pane_add_menu(db, pane, on_open_inspector).rows()
+    pane_add_menu(session, pane, on_open_inspector).rows()
 }
 
 /// The [`AddMenu`] whose views land as new tabs in `pane`.
 pub(crate) fn pane_add_menu(
-    db: Arc<DB>,
+    session: crate::Session,
     pane: Entity<Pane>,
     on_open_inspector: Option<OpenInspectorCallback>,
 ) -> AddMenu {
     AddMenu {
-        db,
+        session,
         host: Host::Pane,
         sink: Arc::new(move |kind, config, cx| {
             let key = cx

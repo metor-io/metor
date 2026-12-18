@@ -85,11 +85,10 @@ pub(crate) fn timestamp(t: Timestamp, config: &TemporalConfig, context: &TimeCon
         .unwrap_or_else(|_| model::timestamp_text(t, &config.timezone))
 }
 
-pub(crate) fn label(t: Timestamp, cx: &gpui::App) -> String {
-    super::snapshot(cx).map_or_else(
-        || model::timestamp_text(t, "UTC"),
-        |s| timestamp(t, &super::config(cx), &s.context),
-    )
+/// `t` as `session`'s time controls show it.
+pub(crate) fn label(t: Timestamp, session: &crate::Session, cx: &gpui::App) -> String {
+    let c = session.temporal().read(cx);
+    timestamp(t, &c.config, &c.snapshot.context)
 }
 
 pub(crate) fn range(

@@ -47,10 +47,10 @@ pub struct RecordSource {
 }
 
 impl RecordSource {
-    pub(crate) fn new(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Self {
-        let reader = acquire(db.clone(), id, cx);
+    pub(crate) fn new(session: &crate::Session, id: ComponentId, cx: &mut App) -> Self {
+        let reader = acquire(session, id, cx);
         Self {
-            db,
+            db: session.db().clone(),
             id,
             reader,
             layout: RefCell::new(None),
@@ -133,7 +133,7 @@ pub(crate) mod tests {
     use metor_proto_wkt::{ComponentMetadata, ImageFormat};
 
     use super::*;
-    use crate::temporal::{TemporalController, TimeAction, TimeExpr, dispatch};
+    use crate::temporal::{TimeAction, TimeExpr, dispatch};
 
     pub(crate) const ID: &str = "cam.pixels";
 
@@ -178,8 +178,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    pub(crate) fn seek(t: i64, cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(t))), cx).unwrap());
+    pub(crate) fn seek(session: &crate::Session, t: i64, cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            dispatch(session, TimeAction::Seek(TimeExpr::fixed(Timestamp(t))), cx).unwrap()
+        });
         cx.run_until_parked();
     }
 
@@ -198,10 +200,8 @@ pub(crate) mod tests {
     #[gpui::test]
     fn scrubbing_selects_the_right_sample(cx: &mut gpui::TestAppContext) {
         let (_temp, db, component) = scrub_db(&[10, 20, 100]);
-        let source = cx.update(|cx| {
-            TemporalController::init(db.clone(), cx);
-            RecordSource::new(db.clone(), component.component_id, cx)
-        });
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+        let source = cx.update(|cx| RecordSource::new(&session, component.component_id, cx));
         for (t, want) in [
             (15, Some(10)),
             (20, Some(20)),
@@ -209,7 +209,7 @@ pub(crate) mod tests {
             (5, None),
             (100, Some(100)),
         ] {
-            seek(t, cx);
+            seek(&session, t, cx);
             assert_eq!(
                 read(&source, cx),
                 want.map(|w| (w, (w * 10) as u16)),
@@ -217,12 +217,12 @@ pub(crate) mod tests {
             );
         }
         // Paused at 99, a late arrival before the view time wins.
-        seek(99, cx);
+        seek(&session, 99, cx);
         component.push_buf(Timestamp(50), &frame_bytes(50)).unwrap();
         cx.run_until_parked();
         assert_eq!(read(&source, cx), Some((50, 500)));
         // Live, a committed append (what the db's WAL committer makes) leads.
-        cx.update(|cx| dispatch(TimeAction::Live, cx).unwrap());
+        cx.update(|cx| dispatch(&session, TimeAction::Live, cx).unwrap());
         let mut writer = component.time_series.writer().unwrap();
         writer.push_buf(Timestamp(120), &frame_bytes(120)).unwrap();
         cx.executor()
@@ -234,15 +234,13 @@ pub(crate) mod tests {
     #[gpui::test]
     fn a_bad_layout_is_an_error(cx: &mut gpui::TestAppContext) {
         let (_temp, db, component) = scrub_db(&[10]);
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let mut meta = ComponentMetadata::from(ID);
         metor_proto_wkt::MetadataExt::set(&mut meta, metor_proto_wkt::IMAGE_FORMAT_KEY, "mono12");
         db.with_state_mut(|s| s.set_component_metadata(meta, &db.path))
             .unwrap();
-        let source = cx.update(|cx| {
-            TemporalController::init(db.clone(), cx);
-            RecordSource::new(db.clone(), component.component_id, cx)
-        });
-        seek(10, cx);
+        let source = cx.update(|cx| RecordSource::new(&session, component.component_id, cx));
+        seek(&session, 10, cx);
         let state = cx.update(|cx| source.frame(cx));
         assert!(
             matches!(&state, FrameState::Error(e) if e.as_ref() == "unknown image.format"),
@@ -253,11 +251,9 @@ pub(crate) mod tests {
     #[gpui::test]
     fn an_unregistered_component_is_loading(cx: &mut gpui::TestAppContext) {
         let (_temp, db, _component) = scrub_db(&[10]);
-        let source = cx.update(|cx| {
-            TemporalController::init(db.clone(), cx);
-            RecordSource::new(db.clone(), ComponentId::new("cam.gone"), cx)
-        });
-        seek(10, cx);
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+        let source = cx.update(|cx| RecordSource::new(&session, ComponentId::new("cam.gone"), cx));
+        seek(&session, 10, cx);
         assert!(matches!(
             cx.update(|cx| source.frame(cx)),
             FrameState::Loading

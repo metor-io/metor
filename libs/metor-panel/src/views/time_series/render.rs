@@ -223,9 +223,13 @@ impl TimeSeriesPlot {
                     limit_lines,
                     lp.time_origin(cx).unwrap_or(0.0),
                     lp.x_time_format,
+                    lp.session.clone(),
                 )
             },
-            move |_, (bounds, view, colors, markers, limit_lines, origin, fmt), window, cx| {
+            move |_,
+                  (bounds, view, colors, markers, limit_lines, origin, fmt, session),
+                  window,
+                  cx| {
                 if let Some(view) = view {
                     paint_overlay(
                         bounds,
@@ -242,6 +246,7 @@ impl TimeSeriesPlot {
                     crate::temporal::paint_playhead(
                         plot_area(bounds, view.axis_count(), ui_scale(window)),
                         view.x,
+                        &session,
                         window,
                         cx,
                     );

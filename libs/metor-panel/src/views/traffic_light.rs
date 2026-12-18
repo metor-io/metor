@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
 use gpui::{
     App, Context, FocusHandle, Focusable, Hsla, IntoElement, MouseButton, Rems, SharedString,
     Window, div, prelude::*, px,
 };
-use metor_db::DB;
 use metor_proto::types::{ComponentId, ElementValue};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +28,7 @@ pub struct TrafficLight {
     name: SharedString,
     pub color: Hsla,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     pub source: Binding,
@@ -59,7 +56,7 @@ impl TrafficLight {
     ) -> Self {
         let db = session.db().clone();
         let binding = Binding::from_text(&cfg.component, &db, cx);
-        let mut light = Self::bind(db, binding, cx);
+        let mut light = Self::bind(session.clone(), binding, cx);
         if let Some(color) = cfg.color {
             light.color = color;
         }
@@ -68,12 +65,13 @@ impl TrafficLight {
 
     /// Stream whatever `binding` currently resolves to. A rebind replaces the
     /// whole view, which is what drops the previous stream tasks.
-    fn bind(db: Arc<DB>, binding: Binding, cx: &mut Context<Self>) -> Self {
+    fn bind(session: crate::Session, binding: Binding, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let component_id = binding.id();
         let default_color = theme(cx).control_active;
 
         let meta = component_meta(&db, component_id);
-        let task = spawn_on_stream(db.clone(), component_id, cx, |this, on, _value, cx| {
+        let task = spawn_on_stream(session.clone(), component_id, cx, |this, on, _value, cx| {
             // A repeated sample changes nothing: no redraw.
             if this.latest_on != on {
                 this.latest_on = on;
@@ -92,7 +90,7 @@ impl TrafficLight {
             name: meta.name,
             color: default_color,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             source: binding,
             bound: component_id,
             element_names: meta.element_names,
@@ -106,7 +104,7 @@ impl TrafficLight {
 
     pub fn to_config(&self) -> TrafficLightConfig {
         TrafficLightConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             color: Some(self.color),
         }
     }
@@ -129,7 +127,7 @@ impl TrafficLight {
         }
         let next = !self.latest_on.unwrap_or(false);
         crate::inspector::edits::upsert_element_value(
-            &self.db,
+            self.session.db(),
             self.source.id(),
             self.name.clone(),
             self.element_names.clone(),
@@ -150,10 +148,10 @@ impl Focusable for TrafficLight {
 impl Render for TrafficLight {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_stats::bump(&crate::frame_stats::WIDGET_RENDERS);
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(self.session.db(), cx);
         if self.bound != self.source.id() {
             let color = self.color;
-            *self = Self::bind(self.db.clone(), self.source.clone(), cx);
+            *self = Self::bind(self.session.clone(), self.source.clone(), cx);
             self.color = color;
         }
         let theme = theme(cx);

@@ -488,7 +488,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<SequenceControlConfig>(&w.config);
                     subject("Sequence", &cfg.channel)
                 },
-                |cfg, _session, cx| SequenceControl::from_config(&cfg, cx),
+                |cfg, session, cx| SequenceControl::from_config(&cfg, session, cx),
                 |control, _| control.to_config(),
             )
             .with_tile("sequence_control", |blob| {
@@ -666,7 +666,7 @@ impl WidgetRegistry {
             WidgetSpec::new(
                 (400.0, 300.0),
                 |_| "Sequence Grid".into(),
-                |_, _, cx| as_live(cx.new(SequenceGrid::new)),
+                |_, session, cx| as_live(cx.new(|cx| SequenceGrid::new(session.clone(), cx))),
                 no_snapshot,
             )
             .with_tile("sequence_grid", |_| "Sequence Grid".into()),
