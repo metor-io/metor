@@ -9,7 +9,7 @@ use metor_db::{
 };
 use metor_proto::types::{ComponentId, Timestamp};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -63,10 +63,6 @@ impl Default for Selection {
         }
     }
 }
-
-#[derive(Default)]
-struct Readers(HashMap<(usize, ComponentId), WeakEntity<SelectedReader>>);
-impl Global for Readers {}
 
 /// One WAL subscription and at most one historical query per displayed component.
 pub(crate) struct SelectedReader {
@@ -158,29 +154,21 @@ fn send_batch(hydrators: Hydrators, reads: Vec<PointAsk>, cx: &mut App) {
     }
 }
 
-/// Have every live reader mark the history it shows as read. Readers touch
-/// as they refresh, but a paused clock doesn't refresh them; the evictor
-/// calls this before purging so a value view's instant survives however
-/// long it sits still.
-pub(crate) fn touch_selected(now: Instant, cx: &App) {
-    let Some(readers) = cx.try_global::<Readers>() else {
-        return;
-    };
-    for reader in readers.0.values().filter_map(|r| r.upgrade()) {
+/// Have every live reader in `session` mark the history it shows as read.
+/// Readers touch as they refresh, but a paused clock doesn't refresh them;
+/// the evictor calls this before purging so a value view's instant survives
+/// however long it sits still.
+pub(crate) fn touch_selected(session: &Session, now: Instant, cx: &App) {
+    for reader in session.sample_readers().read(cx).live() {
         reader.read(cx).touch(now, cx);
     }
 }
 
 pub(crate) fn acquire(session: &Session, id: ComponentId, cx: &mut App) -> Entity<SelectedReader> {
-    let db = session.db().clone();
-    let key = (Arc::as_ptr(&db) as usize, id);
-    if let Some(existing) = cx
-        .try_global::<Readers>()
-        .and_then(|r| r.0.get(&key))
-        .and_then(|r| r.upgrade())
-    {
+    if let Some(existing) = session.sample_readers().read(cx).get(&id) {
         return existing;
     }
+    let db = session.db().clone();
     let clock = session.temporal().clone();
     let reader = cx.new(|cx| {
         let subscription = cx.observe(&clock, |this: &mut SelectedReader, _, cx| this.refresh(cx));
@@ -283,9 +271,9 @@ pub(crate) fn acquire(session: &Session, id: ComponentId, cx: &mut App) -> Entit
             _point: gpui::Task::ready(()),
         }
     });
-    let readers = cx.default_global::<Readers>();
-    readers.0.retain(|_, weak| weak.upgrade().is_some());
-    readers.0.insert(key, reader.downgrade());
+    session
+        .sample_readers()
+        .update(cx, |readers, _| readers.insert(id, &reader));
     reader
 }
 
@@ -1089,8 +1077,7 @@ fn query_selected(
 }
 
 pub(crate) fn current(session: &Session, id: ComponentId, cx: &App) -> Option<Selection> {
-    let key = (Arc::as_ptr(session.db()) as usize, id);
-    let reader = cx.try_global::<Readers>()?.0.get(&key)?.upgrade()?;
+    let reader = session.sample_readers().read(cx).get(&id)?;
     Some(reader.read(cx).selection.clone())
 }
 

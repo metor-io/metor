@@ -13,9 +13,11 @@ mod archive;
 mod commands;
 mod handle;
 mod peer;
+mod readers;
 mod usage;
 pub use handle::Session;
 pub(crate) use peer::{CachedPeer, select_for_peer};
+pub(crate) use readers::Readers;
 pub(crate) mod startup;
 pub(crate) use commands::{
     OpenHandler, OpenRecording, QuitPanel, SaveSnapshot, SaveSnapshotAs, cached_peer,

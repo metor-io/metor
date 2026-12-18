@@ -1,8 +1,9 @@
 //! The handle views, stores and commands hold to reach the database they
 //! show and the services built around it.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
-use gpui::{App, Entity, Global};
+use gpui::{App, Entity, Global, SharedString};
+use metor_proto::types::ComponentId;
 
 use crate::alarms::AlarmStore;
 use crate::backfill::Backfiller;
@@ -14,8 +15,10 @@ use crate::inspector::edits::PendingEdits;
 use crate::logs::LogStore;
 use crate::plot_events::EventSourceRegistry;
 use crate::presets::TargetPresetStore;
-use crate::sequences::{SequenceHistory, SequenceStore};
+use crate::sequences::{ChannelStatusReader, SequenceHistory, SequenceStore};
+use crate::session::Readers;
 use crate::temporal::TemporalController;
+use crate::temporal::samples::SelectedReader;
 use metor_db::DB;
 
 /// One database and everything that reads, writes or schedules work
@@ -44,6 +47,8 @@ struct Parts {
     expressions: Entity<Expressions>,
     /// Started by the first expression the session runs.
     worker: OnceLock<DynamicWorker>,
+    samples: Entity<Readers<ComponentId, SelectedReader>>,
+    channels: Entity<Readers<SharedString, ChannelStatusReader>>,
     #[cfg(test)]
     _dir: Option<tempfile::TempDir>,
 }
@@ -97,6 +102,8 @@ impl Session {
             backfill: live.then(|| Backfiller::start(db.clone())),
             expressions: Expressions::new(cx),
             worker: OnceLock::new(),
+            samples: Readers::new(cx),
+            channels: Readers::new(cx),
             hydrators,
             alarms,
             logs,
@@ -187,6 +194,22 @@ impl Session {
             .clone()
     }
 
+    /// The selected-sample reader of each component a view shows.
+    pub(crate) fn sample_readers(&self) -> &Entity<Readers<ComponentId, SelectedReader>> {
+        &self.0.samples
+    }
+
+    /// The status reader of each sequence channel a view shows.
+    pub(crate) fn channel_readers(&self) -> &Entity<Readers<SharedString, ChannelStatusReader>> {
+        &self.0.channels
+    }
+
+    /// A handle that doesn't keep the session open, for work that should
+    /// end with it.
+    pub(crate) fn downgrade(&self) -> WeakSession {
+        WeakSession(Arc::downgrade(&self.0))
+    }
+
     /// Every open session, in the order they were opened.
     pub(crate) fn all(cx: &App) -> Vec<Session> {
         cx.try_global::<Sessions>()
@@ -247,6 +270,16 @@ impl PartialEq for Session {
 }
 
 impl Eq for Session {}
+
+/// A session that may have closed.
+#[derive(Clone)]
+pub(crate) struct WeakSession(Weak<Parts>);
+
+impl WeakSession {
+    pub(crate) fn upgrade(&self) -> Option<Session> {
+        self.0.upgrade().map(Session)
+    }
+}
 
 /// Every open session, in the order they were opened.
 #[derive(Default)]

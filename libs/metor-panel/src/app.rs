@@ -2025,7 +2025,7 @@ impl PanelApp {
             register_connection_commands(cx);
             register_inspector_command(cx);
             if evicts {
-                crate::eviction::spawn(db.clone(), storage.eviction, cx);
+                crate::eviction::spawn(&session, storage.eviction, cx);
             }
         }
 
