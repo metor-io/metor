@@ -4,6 +4,7 @@ use crate::theme::PanelThemeExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::Session;
 use crate::config::TabPlacement;
 use crate::connections::{
     AddressResolver, ConnectionOption, ConnectionTarget, OptionSpec, RegistryHandle, TargetId,
@@ -57,7 +58,6 @@ const TITLEBAR_HEIGHT: f32 = 36.0;
 /// drained inside `render` so entity creation always happens on the render
 /// thread with access to [`Window`] for focus transfer.
 pub(crate) struct AppRoot {
-    db: Arc<DB>,
     tiles: Entity<TileGroup>,
     /// This window's own instances of the consumer-supplied overlays. Built
     /// per window from [`OverlayBuilders`] — two windows never share one
@@ -110,12 +110,12 @@ struct HoverPreview {
 
 impl AppRoot {
     pub(crate) fn new(
-        db: Arc<DB>,
+        session: Session,
         tiles: Option<Entity<TileGroup>>,
         show_picker_if_disconnected: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let tiles = tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], cx)));
+        let tiles = tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], session, cx)));
         cx.subscribe(&tiles, Self::handle_tile_event).detach();
         // Repaint the status bar when alarms change.
         if let Some(store) = crate::alarms::try_global(cx) {
@@ -133,7 +133,6 @@ impl AppRoot {
         }
         let overlays = build_overlays(cx);
         Self {
-            db,
             tiles,
             overlays,
             inspector: None,
@@ -192,6 +191,11 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// The session the user is looking at in this window.
+    fn session(&self, cx: &App) -> Session {
+        self.tiles.read(cx).active_session(cx)
+    }
+
     pub(crate) fn tiles(&self) -> &Entity<TileGroup> {
         &self.tiles
     }
@@ -204,11 +208,12 @@ impl AppRoot {
             return;
         }
 
-        let rows = ItemRegistry::root_rows_for(&self.db, &self.tiles, cx);
+        let rows = ItemRegistry::root_rows_for(self.session(cx).db(), &self.tiles, cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         if let Some(inspector) = &self.inspector {
+            let db = self.session(cx).db().clone();
             inspector.update(cx, |inspector, _| {
-                inspector.follow(LivePalette::new(self.db.clone(), &self.tiles).into_rows())
+                inspector.follow(LivePalette::new(db, &self.tiles).into_rows())
             });
         }
     }
@@ -225,8 +230,11 @@ impl AppRoot {
             .leader
             .clone()
             .into();
-        let nodes =
-            crate::transient::menu::default_menu(self.db.clone(), self.tiles.clone(), on_open);
+        let nodes = crate::transient::menu::default_menu(
+            self.session(cx).db().clone(),
+            self.tiles.clone(),
+            on_open,
+        );
         let parent_focus = self.focus_handle.clone();
         let transient = cx.new(|cx| {
             let mut t = metor_gpui::chord::Transient::new(leader, nodes, cx);
@@ -342,7 +350,7 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = review_rows(self.db.clone(), cx);
+        let rows = review_rows(self.session(cx).db().clone(), cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
     }
 
@@ -353,7 +361,9 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rows) = crate::inspector::reflect::rows_for_any_entity(entity, &self.db, cx) {
+        if let Some(rows) =
+            crate::inspector::reflect::rows_for_any_entity(entity, self.session(cx).db(), cx)
+        {
             self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
         } else {
             tracing::debug!("no inspector rows for entity");
@@ -371,11 +381,14 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rows =
-            crate::inspector::reflect::rows_for_any_entity(&pane.clone().into_any(), &self.db, cx)
-                .unwrap_or_default();
+        let mut rows = crate::inspector::reflect::rows_for_any_entity(
+            &pane.clone().into_any(),
+            self.session(cx).db(),
+            cx,
+        )
+        .unwrap_or_default();
         rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
-        let db = self.db.clone();
+        let db = self.session(cx).db().clone();
         let on_open_inspector = crate::inspector::open_inspector(cx);
         rows.push(Box::new(crate::inspector::rows::NavRow::new(
             "Add View",
@@ -415,7 +428,7 @@ impl AppRoot {
             &action.indices
         };
         let traces = crate::views::time_series::traces_for_component(
-            &self.db,
+            self.session(cx).db(),
             action.component_id,
             indices,
             cx,
@@ -438,7 +451,8 @@ impl AppRoot {
         };
         let id = action.component_id;
         let Some(name) = self
-            .db
+            .session(cx)
+            .db()
             .with_state(|s| s.get_component_metadata(id).map(|m| m.name.clone()))
         else {
             return;
@@ -491,7 +505,7 @@ impl AppRoot {
         }
 
         let traces = crate::inspector::plot_preview::preview_traces(
-            &self.db,
+            self.session(cx).db(),
             action.component_id,
             &action.indices,
             cx,
@@ -500,7 +514,11 @@ impl AppRoot {
             return;
         }
 
-        let spec = crate::inspector::plot_preview::build_plot_preview(self.db.clone(), traces, cx);
+        let spec = crate::inspector::plot_preview::build_plot_preview(
+            self.session(cx).db().clone(),
+            traces,
+            cx,
+        );
         let mode = InspectorMode::Anchored(action.anchor);
         let inspector = cx.new(|cx| {
             let mut insp = Inspector::with_view(spec, mode, cx);
@@ -541,7 +559,7 @@ impl AppRoot {
             px((TITLEBAR_HEIGHT - metor_gpui::CONTROL_HEIGHT) / 2.0),
         );
         let origin = window.bounds().origin + event.position - drag.grab - titlebar_inset;
-        let db = self.db.clone();
+        let session = self.session(cx);
         // Deferred: opening and closing windows mid-dispatch re-enters the
         // platform layer.
         cx.defer(move |cx: &mut App| {
@@ -560,7 +578,7 @@ impl AppRoot {
                 return;
             };
             let opened = crate::workspace::open_panel_window(
-                db,
+                session,
                 Some(Bounds {
                     origin,
                     size: window_size,
@@ -637,8 +655,9 @@ impl Render for AppRoot {
 
         if let Some((item, pane, position)) = self.pending_inspector_request.take() {
             let entity = item.entity_any(cx);
-            let mut rows = crate::inspector::reflect::rows_for_any_entity(&entity, &self.db, cx)
-                .unwrap_or_default();
+            let mut rows =
+                crate::inspector::reflect::rows_for_any_entity(&entity, self.session(cx).db(), cx)
+                    .unwrap_or_default();
             rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
             if !rows.is_empty() {
                 self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
@@ -656,7 +675,7 @@ impl Render for AppRoot {
 
         if let Some(pane) = self.pending_time_series.take() {
             let rows = crate::tiles::panels::pane_add_menu(
-                self.db.clone(),
+                self.session(cx).db().clone(),
                 pane,
                 crate::inspector::open_inspector(cx),
             )
@@ -677,13 +696,13 @@ impl Render for AppRoot {
                 .anchor
                 .map(InspectorMode::Anchored)
                 .unwrap_or(InspectorMode::Centered);
-            let rows = edit_value_rows(self.db.clone(), request);
+            let rows = edit_value_rows(self.session(cx).db().clone(), request);
             self.open_inspector_with(rows, mode, window, cx);
         }
 
         if pending_edits(cx).open_review_requested {
             pending_edits_mut(cx).open_review_requested = false;
-            let rows = review_rows(self.db.clone(), cx);
+            let rows = review_rows(self.session(cx).db().clone(), cx);
             self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         }
 
@@ -931,9 +950,10 @@ impl AppRoot {
         };
         target::select_pane(&active, cx);
         let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
+        let session = active.read(cx).session().clone();
         let pane = cx.new(|cx| {
-            let item = registry.deserialize(INSPECTOR_PANE_KEY, "{}", cx);
-            crate::tiles::Pane::new(item, cx)
+            let item = registry.deserialize(INSPECTOR_PANE_KEY, "{}", &session, cx);
+            crate::tiles::Pane::new(item, session, cx)
         });
         self.tiles.update(cx, |tiles, cx| {
             tiles.split_pane(&active, pane, crate::tiles::SplitDirection::Right, cx)
@@ -946,7 +966,12 @@ impl AppRoot {
     fn open_alarms(&mut self, cx: &mut Context<Self>) {
         let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
         self.tiles.update(cx, |tiles, cx| {
-            tiles.focus_or_open("alarm", |cx| registry.deserialize("alarm", "{}", cx), cx);
+            let session = tiles.active_session(cx);
+            tiles.focus_or_open(
+                "alarm",
+                |cx| registry.deserialize("alarm", "{}", &session, cx),
+                cx,
+            );
         });
     }
 
@@ -1819,11 +1844,11 @@ impl PanelApp {
         let app = gpui_platform::application().with_assets(metor_gpui::IconAssets);
         app.on_reopen(|cx| {
             if crate::workspace::panel_windows(cx).is_empty()
-                && let Some((db, offline)) = cx
+                && let Some((session, offline)) = cx
                     .try_global::<RunningDatabase>()
                     .map(|state| (state.0.clone(), state.1))
             {
-                crate::workspace::open_panel_window(db, None, None, !offline, cx).detach();
+                crate::workspace::open_panel_window(session, None, None, !offline, cx).detach();
             }
         });
         app.run(move |cx| {
@@ -1866,7 +1891,7 @@ impl PanelApp {
     fn start(self, cx: &mut App) -> Task<()> {
         let PanelApp {
             db,
-            session,
+            session: storage_session,
             offline,
             workspace,
             startup_open: _,
@@ -1891,7 +1916,9 @@ impl PanelApp {
         } = self;
 
         let db = db.expect("session selected before DB services start");
-        cx.set_global(RunningDatabase(db.clone(), offline));
+        let session = Session::new(db.clone());
+        session.install(cx);
+        cx.set_global(RunningDatabase(session.clone(), offline));
         let tasks = crate::background_tasks::BackgroundTasks::default();
         if let Some(addr) = server_addr.filter(|_| !offline) {
             let server_db = db.clone();
@@ -1912,8 +1939,14 @@ impl PanelApp {
         crate::temporal::TemporalController::init(db.clone(), cx)
             .update(cx, |c, cx| c.set_session_lookback(session_lookback, cx));
         ItemRegistry::init(cx);
-        let evicts = session.as_ref().is_some_and(|s| s.is_cache());
-        crate::session::init(session, db.clone(), open_handler, storage.peer_cache(), cx);
+        let evicts = storage_session.as_ref().is_some_and(|s| s.is_cache());
+        crate::session::init(
+            storage_session,
+            db.clone(),
+            open_handler,
+            storage.peer_cache(),
+            cx,
+        );
         crate::temporal::picker::register(cx);
         crate::inspector::registry::InspectorRegistry::init(db.clone(), cx);
         crate::views::dashboard::WidgetRegistry::init(cx);
@@ -1928,7 +1961,7 @@ impl PanelApp {
         crate::sequences::SequenceStore::init(db.clone(), cx);
         crate::commands::CommandCatalog::init(db.clone(), cx);
         crate::plot_events::EventSourceRegistry::init(cx);
-        register_pane_item_deserializers(db.clone(), cx);
+        register_pane_item_deserializers(cx);
         for (kind, spec) in views {
             cx.global_mut::<crate::views::dashboard::WidgetRegistry>()
                 .register(kind, spec);
@@ -1938,7 +1971,7 @@ impl PanelApp {
             .tile_specs();
         for spec in registered_tiles {
             cx.global_mut::<crate::tiles::ItemRegistry>()
-                .register_view(spec, db.clone());
+                .register_view(spec);
         }
         // Layouts written before the annunciator rename still name it
         // `traffic_light_grid`, and Component Text panes were folded into
@@ -2103,11 +2136,11 @@ impl PanelApp {
 
         register_shutdown(db.clone(), tasks, cx);
 
-        let window = crate::workspace::open_panel_window(db.clone(), None, None, !offline, cx);
+        let window = crate::workspace::open_panel_window(session.clone(), None, None, !offline, cx);
         cx.spawn(async move |cx| {
             if let (Some(window), Some(workspace)) = (window.await, workspace) {
                 let _ = window.update(cx, |_, window, cx| {
-                    crate::workspace::restore_workspace(&workspace, window, cx, db);
+                    crate::workspace::restore_workspace(&workspace, window, cx, session);
                 });
             }
         })
@@ -2131,7 +2164,7 @@ pub(crate) fn key_binding(
         .expect("key binding parses")
 }
 
-struct RunningDatabase(Arc<DB>, bool);
+struct RunningDatabase(Session, bool);
 impl gpui::Global for RunningDatabase {}
 
 fn initialize_appearance(
@@ -2288,10 +2321,10 @@ pub const EXIT_ZOOM: &str = "PaneZoomed && !TextInput && !Transient";
 /// Every other built-in pane is adapted from its widget spec afterwards. The
 /// populated registry is a gpui `Global` so palette callbacks can fetch it
 /// without threading.
-fn register_pane_item_deserializers(db: Arc<DB>, cx: &mut App) {
+fn register_pane_item_deserializers(cx: &mut App) {
     let mut reg = crate::tiles::ItemRegistry::default();
-    reg.register::<DashboardPanel>(move |state, cx| {
-        Some(deserialize_dashboard(db.clone(), state, cx))
+    reg.register::<DashboardPanel>(move |state, session, cx| {
+        Some(deserialize_dashboard(session.clone(), state, cx))
     });
     cx.set_global(reg);
 }
@@ -2504,14 +2537,20 @@ mod window_tests {
             cx.bind_keys([key_binding("secondary-w", ClosePane, None, cx)]);
             let tiles = cx.new(|cx| {
                 let items = (0..tabs).map(|_| item("tab", cx)).collect();
-                let mut tiles = TileGroup::new(items, cx);
+                let mut tiles = TileGroup::new(items, crate::Session::for_tests(), cx);
                 let first = tiles.panes()[0].clone();
-                let right = cx.new(|cx| Pane::new(Some(item("right", cx)), cx));
+                let right = cx
+                    .new(|cx| Pane::new(Some(item("right", cx)), crate::Session::for_tests(), cx));
                 tiles.split_pane(&first, right, SplitDirection::Right, cx);
                 tiles
             });
-            let opened =
-                crate::workspace::open_panel_window(db, bounds, Some(tiles.clone()), false, cx);
+            let opened = crate::workspace::open_panel_window(
+                crate::Session::new(db),
+                bounds,
+                Some(tiles.clone()),
+                false,
+                cx,
+            );
             (tiles, opened)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();

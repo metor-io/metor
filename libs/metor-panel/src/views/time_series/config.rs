@@ -2,10 +2,7 @@
 //!
 //! Serialization belongs to the view rather than either host that embeds it.
 
-use std::sync::Arc;
-
 use gpui::{App, AppContext, Context, Hsla, SharedString};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -193,7 +190,12 @@ impl From<YAxisConfig> for YAxis {
 }
 
 impl TimeSeriesPlot {
-    pub fn from_config(config: PlotPanelConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        config: PlotPanelConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         // A trace written as an expression is compiled and started before it
         // is built, so what it binds is the component now publishing rather
         // than the one that did last session — which would come back as

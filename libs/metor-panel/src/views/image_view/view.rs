@@ -143,7 +143,12 @@ pub struct ImageView {
 }
 
 impl ImageView {
-    pub fn from_config(cfg: &ImageViewConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &ImageViewConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let source = Binding::from_text(&cfg.component, &db, cx);
         let view_mode = valid_view(cfg.view);
         let mut view = Self {
@@ -203,7 +208,7 @@ impl ImageView {
     pub fn with_source(
         source: Box<dyn FrameSource>,
         display: Display,
-        db: Arc<DB>,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::from_config(
@@ -211,7 +216,7 @@ impl ImageView {
                 display: Some(display),
                 ..Default::default()
             },
-            db,
+            session,
             cx,
         );
         view._observe = source.observe(cx);
@@ -1013,7 +1018,7 @@ mod tests {
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let source = Box::new(StaticSource(state));
         let (_host, view, vcx) = host(
-            move |cx| ImageView::with_source(source, display, db, cx),
+            move |cx| ImageView::with_source(source, display, crate::Session::new(db), cx),
             cx,
         );
         (temp, view, vcx)
@@ -1038,7 +1043,10 @@ mod tests {
             component: ID.into(),
             ..Default::default()
         };
-        let (host, view, vcx) = host(move |cx| ImageView::from_config(&cfg, db, cx), cx);
+        let (host, view, vcx) = host(
+            move |cx| ImageView::from_config(&cfg, crate::Session::new(db), cx),
+            cx,
+        );
         seek_to(5, vcx);
         assert_eq!(vcx.update(|_, cx| view.read(cx).painted()), None);
         let mut images = Vec::new();
@@ -1098,7 +1106,14 @@ mod tests {
         let state = std::rc::Rc::new(std::cell::RefCell::new(ramp(4)));
         let source = Switch(state.clone());
         let (_host, view, vcx) = host(
-            move |cx| ImageView::with_source(Box::new(source), Display::default(), db, cx),
+            move |cx| {
+                ImageView::with_source(
+                    Box::new(source),
+                    Display::default(),
+                    crate::Session::new(db),
+                    cx,
+                )
+            },
             cx,
         );
         vcx.update(|_, cx| {

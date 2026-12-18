@@ -18,13 +18,10 @@
 //! fill's slice of the scale — so the fill follows the outline exactly with
 //! nothing rasterized, and the same trick clips limit ticks to the outline.
 
-use std::sync::Arc;
-
 use gpui::{
     App, Bounds, ContentMask, Context, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -152,7 +149,8 @@ impl ScalarInstrument for Meter {
 }
 
 impl Meter {
-    pub fn from_config(cfg: &MeterConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(cfg: &MeterConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
         let at = ElementRef::new(source.id(), cfg.element);
         let meta = component_meta(&db, at.component);

@@ -241,7 +241,8 @@ fn split_active(
 ) {
     let new_pane = tiles.update(cx, |tg, cx| {
         let target = tg.active_pane(cx)?;
-        let new_pane = cx.new(|cx| Pane::new(None, cx));
+        let session = target.read(cx).session().clone();
+        let new_pane = cx.new(|cx| Pane::new(None, session, cx));
         tg.split_pane(&target, new_pane.clone(), direction, cx);
         Some(new_pane)
     });

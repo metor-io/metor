@@ -52,7 +52,12 @@ pub struct TrafficLight {
 }
 
 impl TrafficLight {
-    pub fn from_config(cfg: TrafficLightConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: TrafficLightConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let binding = Binding::from_text(&cfg.component, &db, cx);
         let mut light = Self::bind(db, binding, cx);
         if let Some(color) = cfg.color {

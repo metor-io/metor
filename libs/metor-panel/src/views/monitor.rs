@@ -69,7 +69,12 @@ pub struct MonitorConfig {
 }
 
 impl Monitor {
-    pub fn from_config(cfg: MonitorConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: MonitorConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let binding = Binding::from_text(&cfg.component, &db, cx);
         let mut monitor = Self::bind(db, binding, cx);
         if let Some(unit) = cfg.unit {

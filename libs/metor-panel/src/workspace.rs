@@ -6,13 +6,10 @@
 //! is the one constructor — boot, dock reopen, and tab tear-out all go
 //! through it.
 
-use std::sync::Arc;
-
 use gpui::{
     App, AppContext as _, Bounds, Entity, Pixels, Task, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowHandle, WindowId, WindowOptions, point, px, size,
 };
-use metor_db::DB;
 
 use crate::app::AppRoot;
 use crate::tiles::{LoadError, TileGroup, TileLayout};
@@ -126,7 +123,7 @@ pub(crate) fn any_window_has_items(cx: &App) -> bool {
 /// gpui opens windows asynchronously: the task ends once it is open, or with `None` if it
 /// couldn't be, and dropping the task cancels it.
 pub(crate) fn open_panel_window(
-    db: Arc<DB>,
+    session: crate::Session,
     bounds: Option<Bounds<Pixels>>,
     tiles: Option<Entity<TileGroup>>,
     show_picker_if_disconnected: bool,
@@ -186,7 +183,7 @@ pub(crate) fn open_panel_window(
                 crate::session::save_workspace(window_layout(window, cx), cx);
                 true
             });
-            let root = cx.new(|cx| AppRoot::new(db, tiles, show_picker_if_disconnected, cx));
+            let root = cx.new(|cx| AppRoot::new(session, tiles, show_picker_if_disconnected, cx));
             #[cfg(target_os = "macos")]
             {
                 if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
@@ -298,7 +295,7 @@ pub(crate) fn restore_workspace(
     json: &str,
     window: &mut Window,
     cx: &mut App,
-    db: Arc<DB>,
+    session: crate::Session,
 ) -> bool {
     let workspace = match parse_workspace(json) {
         Ok(workspace) => workspace,
@@ -321,7 +318,7 @@ pub(crate) fn restore_workspace(
             .is_ok()
     });
     for saved in windows {
-        let db = db.clone();
+        let session = session.clone();
         // Deferred: the caller is mid-dispatch inside `window`.
         cx.defer(move |cx| {
             if saved.layout.version != crate::tiles::SUPPORTED_LAYOUT_VERSION {
@@ -332,12 +329,13 @@ pub(crate) fn restore_workspace(
                 return;
             }
             let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
-            let tiles = cx.new(|cx| TileGroup::deserialize(saved.layout, &registry, cx));
+            let tiles =
+                cx.new(|cx| TileGroup::deserialize(saved.layout, &registry, session.clone(), cx));
             let bounds = saved.bounds.map(|(x, y, w, h)| Bounds {
                 origin: point(px(x), px(y)),
                 size: size(px(w), px(h)),
             });
-            open_panel_window(db, bounds, Some(tiles), false, cx).detach();
+            open_panel_window(session, bounds, Some(tiles), false, cx).detach();
         });
     }
     loaded
@@ -461,8 +459,11 @@ mod tests {
     fn restoring_and_saving_layout_inside_a_root_update_does_not_reborrow_root(
         cx: &mut gpui::TestAppContext,
     ) {
+        use metor_db::DB;
+        use std::sync::Arc;
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
+        let session = crate::Session::new(db.clone());
         let opened = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
@@ -473,7 +474,7 @@ mod tests {
             cx.set_global(crate::tiles::ItemRegistry::default());
             crate::inspector::edits::init(cx);
             crate::temporal::TemporalController::init(db.clone(), cx);
-            open_panel_window(db.clone(), None, None, false, cx)
+            open_panel_window(session.clone(), None, None, false, cx)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();
         cx.update(|cx| {
@@ -483,7 +484,7 @@ mod tests {
             window
                 .update(cx, |root, window, cx| {
                     // This is exactly the lease held by recording-open startup.
-                    assert!(restore_workspace(&json, window, cx, db));
+                    assert!(restore_workspace(&json, window, cx, session.clone()));
                     assert_eq!(tiles_for(window, cx).unwrap(), root.tiles().clone());
                     assert!(window_layout(window, cx).is_some());
                 })

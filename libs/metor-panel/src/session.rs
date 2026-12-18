@@ -11,8 +11,10 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 mod archive;
 mod commands;
+mod handle;
 mod peer;
 mod usage;
+pub use handle::Session;
 pub(crate) use peer::{CachedPeer, select_for_peer};
 pub(crate) mod startup;
 pub(crate) use commands::{

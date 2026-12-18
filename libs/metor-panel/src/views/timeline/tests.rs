@@ -13,7 +13,7 @@ fn thin_range_drag_keeps_live_anchor_and_preview_does_not_commit(cx: &mut gpui::
         temporal::dispatch(TimeAction::Range(TimeRangeSpec { start: TimeExpr::fixed(Timestamp(0)), end: TimeExpr::LIVE }), cx).unwrap();
         let edits = Arc::new(RefCell::new(Vec::new()));
         let sink = edits.clone();
-        let timeline = cx.new(|cx| Timeline::preview(db.clone(), EditTarget::Start, Arc::new(move |action, _, _| sink.borrow_mut().push(action)), cx));
+        let timeline = cx.new(|cx| Timeline::preview(crate::Session::new(db.clone()), EditTarget::Start, Arc::new(move |action, _, _| sink.borrow_mut().push(action)), cx));
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds { origin: point(px(0.0), px(0.0)), size: size(px(500.0), px(31.0)) });
             t.viewport = Some(Interval::new(0, 500_000_000));
@@ -50,7 +50,9 @@ fn manual_zoom_is_local_and_double_click_does_not_seek(cx: &mut gpui::TestAppCon
             cx,
         )
         .unwrap();
-        let timeline = cx.new(|cx| Timeline::from_config(TimelineConfig::default(), db, cx));
+        let timeline = cx.new(|cx| {
+            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
+        });
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds {
                 origin: point(px(0.0), px(0.0)),
@@ -132,7 +134,9 @@ fn wheel_zooms_time_control_pans_and_shift_scrolls_overflow(cx: &mut gpui::TestA
     cx.update(|_, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         temporal::TemporalController::init(db.clone(), cx);
-        let timeline = cx.new(|cx| Timeline::from_config(TimelineConfig::default(), db, cx));
+        let timeline = cx.new(|cx| {
+            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
+        });
         timeline.update(cx, |t, cx| {
             for id in ["a", "b", "c"] {
                 t.set_events(id, id.into(), Vec::new(), cx);
@@ -231,7 +235,7 @@ fn event_chip_body_hits_the_rendered_burst_and_span(cx: &mut gpui::TestAppContex
                 navigation: Navigation::Manual(Interval::new(0, 100_000_000)),
                 ..Default::default()
             },
-            db,
+            crate::Session::new(db),
             cx,
         );
         let event = |id, time, end: Option<i64>, priority| TimelineEvent {
@@ -341,7 +345,7 @@ fn right_click_opens_shared_commands_and_can_execute_them(cx: &mut gpui::TestApp
                 navigation: Navigation::Manual(Interval::new(0, 100_000_000)),
                 ..Default::default()
             },
-            db,
+            crate::Session::new(db),
             cx,
         );
         timeline.set_events("test", "Test events".into(), Vec::new(), cx);
@@ -429,7 +433,9 @@ fn range_drag_updates_global_before_release_and_coalesces_frames(cx: &mut gpui::
             cx,
         )
         .unwrap();
-        let timeline = cx.new(|cx| Timeline::from_config(TimelineConfig::default(), db, cx));
+        let timeline = cx.new(|cx| {
+            Timeline::from_config(TimelineConfig::default(), crate::Session::new(db), cx)
+        });
         timeline.update(cx, |t, cx| {
             t.area = Some(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -500,7 +506,7 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
                         snap: true,
                         ..Default::default()
                     },
-                    db.clone(),
+                    crate::Session::new(db.clone()),
                     cx,
                 )
             });
@@ -579,7 +585,7 @@ fn moving_range_to_live_preserves_a_floating_duration(cx: &mut gpui::TestAppCont
                     snap: true,
                     ..Default::default()
                 },
-                db,
+                crate::Session::new(db),
                 cx,
             )
         });

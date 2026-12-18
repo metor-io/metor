@@ -96,7 +96,12 @@ pub struct InspectorPane {
 }
 
 impl InspectorPane {
-    pub fn from_config(_cfg: InspectorPaneConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        _cfg: InspectorPaneConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         Self {
             db,
             pinned: None,
@@ -485,11 +490,13 @@ mod tests {
         let mut fixture = None;
         let (pane, cx) = cx.add_window_view(|_, cx| {
             test_support::install(&db, cx);
-            let dashboard = test_support::dashboard(&db, cx);
-            let dashboard_pane = cx.new(|cx| Pane::new(Some(Box::new(dashboard.clone())), cx));
+            let session = crate::Session::new(db.clone());
+            let dashboard = test_support::dashboard(&session, cx);
+            let dashboard_pane =
+                cx.new(|cx| Pane::new(Some(Box::new(dashboard.clone())), session.clone(), cx));
             target::select_pane(&dashboard_pane, cx);
             fixture = Some((dashboard, dashboard_pane));
-            InspectorPane::from_config(InspectorPaneConfig {}, db.clone(), cx)
+            InspectorPane::from_config(InspectorPaneConfig {}, crate::Session::new(db.clone()), cx)
         });
         let (dashboard, dashboard_pane) = fixture.unwrap();
         cx.run_until_parked();
@@ -611,11 +618,12 @@ mod tests {
                 .spec(&WidgetKind::new("inspector"))
                 .unwrap();
             let mut registry = crate::tiles::ItemRegistry::default();
-            registry.register_view(spec, f.db.clone());
+            registry.register_view(spec);
+            let session = crate::Session::new(f.db.clone());
             let inspector_pane = cx.new(|cx| {
-                let mut pane = Pane::new(None, cx);
+                let mut pane = Pane::new(None, session.clone(), cx);
                 let item = registry
-                    .deserialize(target::INSPECTOR_PANE_KEY, "{}", cx)
+                    .deserialize(target::INSPECTOR_PANE_KEY, "{}", &session, cx)
                     .unwrap();
                 pane.add_item(item, cx);
                 pane
@@ -630,8 +638,9 @@ mod tests {
         let (f, pane, cx) = open(cx);
         pane.update(cx, |p, cx| p.toggle_pin(cx));
         let _other_pane = cx.update(|_, cx| {
-            let other = test_support::dashboard(&f.db, cx);
-            let other_pane = cx.new(|cx| Pane::new(Some(Box::new(other)), cx));
+            let session = crate::Session::new(f.db.clone());
+            let other = test_support::dashboard(&session, cx);
+            let other_pane = cx.new(|cx| Pane::new(Some(Box::new(other)), session, cx));
             target::select_pane(&other_pane, cx);
             other_pane
         });

@@ -443,15 +443,19 @@ fn register_command_provider(db: Arc<DB>, cx: &mut App) {
             });
         }
 
-        let window_db = db.clone();
         items.push(InspectionItem::Command {
             label: SharedString::new_static("New Window"),
-            callback: Arc::new(move |_window, cx| {
-                let db = window_db.clone();
+            callback: Arc::new(move |window, cx| {
+                let Some(session) = crate::workspace::tiles_for(window, cx)
+                    .map(|tiles| tiles.read(cx).active_session(cx))
+                    .or_else(|| crate::Session::active(cx))
+                else {
+                    return;
+                };
                 // Deferred: opening a window mid-dispatch re-enters the
                 // platform layer.
                 cx.defer(move |cx| {
-                    crate::workspace::open_panel_window(db, None, None, false, cx).detach();
+                    crate::workspace::open_panel_window(session, None, None, false, cx).detach();
                 });
             }),
         });
@@ -769,7 +773,11 @@ mod live_tests {
             let first = cx.new(|_| Item("Same".into()));
             let second = cx.new(|_| Item("Same".into()));
             let tiles = cx.new(|cx| {
-                TileGroup::new(vec![Box::new(first.clone()), Box::new(second.clone())], cx)
+                TileGroup::new(
+                    vec![Box::new(first.clone()), Box::new(second.clone())],
+                    crate::Session::for_tests(),
+                    cx,
+                )
             });
             (tiles, first, second)
         });
@@ -793,7 +801,13 @@ mod live_tests {
             });
             let pane = tiles.read(cx).panes()[0].clone();
             pane.update(cx, |pane, cx| pane.close(cx));
-            let other = cx.new(|cx| TileGroup::new(vec![Box::new(first.clone())], cx));
+            let other = cx.new(|cx| {
+                TileGroup::new(
+                    vec![Box::new(first.clone())],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            });
             let _ = ItemRegistry::root_rows_for(&db, &other, cx);
         });
         cx.refresh().unwrap();

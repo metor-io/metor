@@ -25,13 +25,11 @@
 
 use crate::theme::PanelThemeExt;
 use std::f32::consts::FRAC_PI_2;
-use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, Font, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString,
     TextAlign, TextRun, Window, canvas, div, point, prelude::*, px,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use super::binding::{
@@ -200,7 +198,8 @@ impl ScalarInstrument for Gauge {
 }
 
 impl Gauge {
-    pub fn from_config(cfg: &GaugeConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(cfg: &GaugeConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
         let at = ElementRef::new(source.id(), cfg.element);
         let meta = component_meta(&db, at.component);

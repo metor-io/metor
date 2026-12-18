@@ -118,7 +118,12 @@ pub struct PivotTable {
 }
 
 impl PivotTable {
-    pub fn from_config(cfg: PivotTableConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: PivotTableConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let arrangement = Arrangement {
             order: cfg.fields.into_iter().map(SharedString::from).collect(),
             hidden: cfg.hidden.into_iter().map(SharedString::from).collect(),
@@ -974,7 +979,7 @@ mod tests {
         let view = cx.update(|_, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             crate::inspector::edits::init(cx);
-            cx.new(|cx| PivotTable::from_config(cfg, db.clone(), cx))
+            cx.new(|cx| PivotTable::from_config(cfg, crate::Session::new(db.clone()), cx))
         });
         cx.run_until_parked();
         view

@@ -95,7 +95,12 @@ pub struct VectorMarker {
 }
 
 impl VectorMarker {
-    fn from_config(cfg: &VectorMarkerConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    fn from_config(
+        cfg: &VectorMarkerConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
         let at = ElementRef::new(source.id(), 0);
         let mut live = LiveBinding::new(at, db, cx);
@@ -164,7 +169,12 @@ pub struct AttitudeIndicator {
 }
 
 impl AttitudeIndicator {
-    pub fn from_config(cfg: &AttitudeConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &AttitudeConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
         let at = ElementRef::new(source.id(), cfg.element_offset);
         let meta = component_meta(&db, at.component);
@@ -173,8 +183,8 @@ impl AttitudeIndicator {
             .iter()
             .map(|v| {
                 let v = v.clone();
-                let db = db.clone();
-                cx.new(|cx| VectorMarker::from_config(&v, db, cx))
+                let session = session.clone();
+                cx.new(|cx| VectorMarker::from_config(&v, session, cx))
             })
             .collect();
         let mut live = LiveBinding::new(at, db, cx);

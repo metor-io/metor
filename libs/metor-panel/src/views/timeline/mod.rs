@@ -108,7 +108,12 @@ impl Timeline {
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         self.area
     }
-    pub fn from_config(config: TimelineConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        config: TimelineConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let mut this = Self {
             db,
             config,
@@ -182,12 +187,12 @@ impl Timeline {
     }
 
     pub fn preview(
-        db: Arc<DB>,
+        session: crate::Session,
         target: EditTarget,
         edit: TimeEdit,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::from_config(TimelineConfig::default(), db, cx);
+        let mut this = Self::from_config(TimelineConfig::default(), session, cx);
         this.edit = Some((target, edit));
         this
     }

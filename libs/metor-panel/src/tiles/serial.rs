@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::Session;
 use gpui::{
     AnyEntity, AnyView, App, Context, Entity, Global, IntoElement, Render, SharedString, Window,
     div, prelude::*, px,
 };
-use metor_db::DB;
 
 pub use metor_proto_wkt::{
     SplitAxis, TILE_LAYOUT_VERSION, TileDock, TileItem, TileLayout, TileNode, TilePane, TileSplit,
@@ -31,7 +31,7 @@ pub(crate) fn gpui_axis(axis: SplitAxis) -> gpui::Axis {
 }
 
 type DeserializeFn =
-    Arc<dyn Fn(&str, &mut Context<super::pane::Pane>) -> Option<Box<dyn PaneItemHandle>>>;
+    Arc<dyn Fn(&str, &Session, &mut Context<super::pane::Pane>) -> Option<Box<dyn PaneItemHandle>>>;
 
 /// Directory of `serialization_key -> constructor` used to rehydrate items.
 ///
@@ -55,13 +55,14 @@ impl ItemRegistry {
     /// `serde_json::from_str` into a `*Config` struct).
     pub fn register<T: PaneItem>(
         &mut self,
-        deserialize: impl Fn(&str, &mut Context<super::pane::Pane>) -> Option<Entity<T>> + 'static,
+        deserialize: impl Fn(&str, &Session, &mut Context<super::pane::Pane>) -> Option<Entity<T>>
+        + 'static,
     ) {
         let map = Arc::make_mut(&mut self.deserializers);
         map.insert(
             T::serialization_key().to_string(),
-            Arc::new(move |state, cx| {
-                let entity = deserialize(state, cx)?;
+            Arc::new(move |state, session, cx| {
+                let entity = deserialize(state, session, cx)?;
                 Some(Box::new(entity) as Box<dyn PaneItemHandle>)
             }),
         );
@@ -73,7 +74,11 @@ impl ItemRegistry {
     pub fn register_erased(
         &mut self,
         key: impl Into<String>,
-        deserialize: impl Fn(&str, &mut Context<super::pane::Pane>) -> Option<Box<dyn PaneItemHandle>>
+        deserialize: impl Fn(
+            &str,
+            &Session,
+            &mut Context<super::pane::Pane>,
+        ) -> Option<Box<dyn PaneItemHandle>>
         + 'static,
     ) {
         Arc::make_mut(&mut self.deserializers).insert(key.into(), Arc::new(deserialize));
@@ -89,13 +94,13 @@ impl ItemRegistry {
 
     /// Adapt a cross-host view spec into a tile deserializer. The view's
     /// builder and snapshot callback are exactly the ones Dashboard uses.
-    pub fn register_view(&mut self, spec: Arc<crate::views::dashboard::WidgetSpec>, db: Arc<DB>) {
+    pub fn register_view(&mut self, spec: Arc<crate::views::dashboard::WidgetSpec>) {
         let Some(tile) = spec.tile.clone() else {
             return;
         };
         let key = tile.serialization_key.to_string();
-        self.register_erased(key.clone(), move |state, cx| {
-            let live = (spec.build)(state, &db, cx);
+        self.register_erased(key.clone(), move |state, session, cx| {
+            let live = (spec.build)(state, session, cx);
             let view = cx.new({
                 let child = live.view.clone();
                 let cached = tile.cached;
@@ -120,10 +125,11 @@ impl ItemRegistry {
         &self,
         kind: &str,
         state: &str,
+        session: &Session,
         cx: &mut Context<super::pane::Pane>,
     ) -> Option<Box<dyn PaneItemHandle>> {
         match self.deserializers.get(kind) {
-            Some(f) => f(state, cx),
+            Some(f) => f(state, session, cx),
             None => {
                 let kind = kind.to_string();
                 let state = state.to_string();

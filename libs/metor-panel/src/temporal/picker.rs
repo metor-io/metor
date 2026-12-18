@@ -165,14 +165,14 @@ fn navigation(target: Target, cx: &App) -> Box<dyn InspectorRow> {
         let entity = if let Some(entity) = &*cache {
             entity.clone()
         } else {
-            let db = super::controller(cx)?.read(cx).db.clone();
+            let session = crate::Session::new(super::controller(cx)?.read(cx).db.clone());
             let edit = Arc::new(|action: TimeAction, _: &mut Window, cx: &mut App| {
                 // The overview edits in place, keeping the same menu and drag target.
                 let _ = apply_action(action, cx);
             });
             let entity = cx.new(|cx| {
                 crate::views::Timeline::preview(
-                    db,
+                    session,
                     crate::views::timeline::EditTarget::Both,
                     edit,
                     cx,
@@ -709,7 +709,7 @@ impl InspectorRow for Provider {
         };
         let mut cached = self.accessory.borrow_mut();
         if cached.is_none() {
-            let db = super::controller(cx)?.read(cx).db.clone();
+            let session = crate::Session::new(super::controller(cx)?.read(cx).db.clone());
             let field = self.target;
             let callback = Arc::new(
                 move |action: TimeAction, window: &mut Window, cx: &mut App| {
@@ -731,7 +731,7 @@ impl InspectorRow for Provider {
                     );
                 },
             );
-            let entity = cx.new(|cx| Timeline::preview(db, target, callback, cx));
+            let entity = cx.new(|cx| Timeline::preview(session, target, callback, cx));
             *cached = Some((entity, String::new(), u64::MAX));
         }
         let (entity, old_query, revision) = cached.as_mut()?;
