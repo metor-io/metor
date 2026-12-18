@@ -86,7 +86,7 @@ impl Binding {
     }
 
     /// Legacy string boundary. Preserve even an unavailable/invalid expression.
-    pub fn from_text(text: &str, db: &Arc<DB>, cx: &mut App) -> Self {
+    pub fn from_text(text: &str, session: &crate::Session, cx: &mut App) -> Self {
         let mut binding = if text.is_empty() {
             Self::default()
         } else if expressions::is_expression(text) {
@@ -103,17 +103,17 @@ impl Binding {
                 ..Self::from(ComponentId::new(text))
             }
         };
-        binding.resolve(db, cx);
+        binding.resolve(session, cx);
         binding
     }
 
     /// Acquire a pick while the expression editor still owns its temporary.
-    pub fn selected(id: ComponentId, text: &str, cx: &App) -> Self {
+    pub fn selected(id: ComponentId, text: &str, session: &crate::Session, cx: &App) -> Self {
         if expressions::is_expression(text) {
             Self {
                 spec: BindingSpec::Expression(text.to_string()),
                 id,
-                expression: expressions::running(id, cx),
+                expression: expressions::running(id, session, cx),
                 error: None,
                 attempted_generation: None,
             }
@@ -139,25 +139,31 @@ impl Binding {
     }
 
     /// Legacy id plus optional expression boundary, also used by trace pickers.
-    pub fn from_legacy(id: ComponentId, text: Option<&str>, db: &Arc<DB>, cx: &mut App) -> Self {
+    pub fn from_legacy(
+        id: ComponentId,
+        text: Option<&str>,
+        session: &crate::Session,
+        cx: &mut App,
+    ) -> Self {
         if let Some(text) = text {
             if expressions::is_expression(text) {
-                return Self::from_text(text, db, cx);
+                return Self::from_text(text, session, cx);
             }
-            let mut binding = Self::selected(id, text, cx);
-            binding.resolve(db, cx);
+            let mut binding = Self::selected(id, text, session, cx);
+            binding.resolve(session, cx);
             return binding;
         }
         let mut binding = Self::from(id);
-        binding.resolve(db, cx);
+        binding.resolve(session, cx);
         binding
     }
 
     /// Reconnect after producer registration. All consumers use this same rule.
-    pub fn resolve(&mut self, db: &Arc<DB>, cx: &mut App) {
+    pub fn resolve(&mut self, session: &crate::Session, cx: &mut App) {
         if self.expression.is_some() || self.is_unbound() {
             return;
         }
+        let db = session.db();
         let generation = db.vtable_gen.latest();
         if self.attempted_generation == Some(generation) {
             return;
@@ -175,7 +181,7 @@ impl Binding {
             }
         }
         if let BindingSpec::Expression(text) = &self.spec {
-            match expressions::bind(text, db, cx) {
+            match expressions::bind(text, session, cx) {
                 Ok(bound) => {
                     self.id = bound.id;
                     self.expression = bound.expression;
@@ -222,18 +228,18 @@ impl InputChanges {
     pub fn changed<T: 'static, E: 'static>(
         &mut self,
         inputs: &[gpui::Entity<T>],
-        db: &Arc<DB>,
+        session: &crate::Session,
         key: impl Fn(&T) -> Vec<(ComponentId, usize)>,
         cx: &mut gpui::Context<E>,
     ) -> Vec<gpui::EntityId> {
-        self.changed_with(inputs, db, key, |_, cx| cx.notify(), cx)
+        self.changed_with(inputs, session, key, |_, cx| cx.notify(), cx)
     }
 
     /// Observe configuration edits separately from the history watchers' repaints.
     pub fn changed_with<T: 'static, E: 'static>(
         &mut self,
         inputs: &[gpui::Entity<T>],
-        db: &Arc<DB>,
+        session: &crate::Session,
         key: impl Fn(&T) -> Vec<(ComponentId, usize)>,
         on_edit: fn(&mut E, &mut gpui::Context<E>),
         cx: &mut gpui::Context<E>,
@@ -249,7 +255,7 @@ impl InputChanges {
                     *watchers = want
                         .iter()
                         .filter(|(id, _)| *id != ComponentId(0))
-                        .map(|(id, _)| watch_history(db.clone(), *id, cx))
+                        .map(|(id, _)| watch_history(session.clone(), *id, cx))
                         .collect();
                     *previous = want;
                     changed.push(id);
@@ -259,7 +265,7 @@ impl InputChanges {
                 let watchers = want
                     .iter()
                     .filter(|(id, _)| *id != ComponentId(0))
-                    .map(|(id, _)| watch_history(db.clone(), *id, cx))
+                    .map(|(id, _)| watch_history(session.clone(), *id, cx))
                     .collect();
                 self.entries.insert(id, (want, subscription, watchers));
             }
@@ -290,7 +296,7 @@ impl BoundHistory {
         let db = session.db();
         Some(Self {
             component: db.with_state(|s| s.get_component(binding.id()).cloned())?,
-            plan: expressions::replay_plan(binding.id(), db, cx),
+            plan: expressions::replay_plan(binding.id(), session, cx),
             session: session.clone(),
         })
     }
@@ -485,14 +491,14 @@ pub fn component_extent(
 /// Repaint when old history is installed, including when the live head stays
 /// unchanged. Input hydration also wakes the view to retry its replay request.
 pub(crate) fn watch_history<E: 'static>(
-    db: Arc<DB>,
+    session: crate::Session,
     id: ComponentId,
     cx: &mut gpui::Context<E>,
 ) -> gpui::Task<()> {
     cx.spawn(async move |this, cx| {
-        let component = crate::wait_for_component(&db, id).await;
+        let component = crate::wait_for_component(session.db(), id).await;
         let plan = this
-            .update(cx, |_, cx| expressions::replay_plan(id, &db, cx))
+            .update(cx, |_, cx| expressions::replay_plan(id, &session, cx))
             .ok()
             .flatten();
         let components: Vec<_> = std::iter::once(component)

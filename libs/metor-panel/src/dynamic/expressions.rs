@@ -3,15 +3,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use gpui::{App, Global};
+use gpui::{App, AppContext, Entity};
 use metor_db::DB;
 use metor_expr::Diagnostics;
 use metor_proto::types::ComponentId;
 
+use crate::Session;
 use crate::dynamic::ops::program::{self, Compiled, DEFAULT_FUEL};
 use crate::dynamic::ops::replay::ReplayPlan;
 use crate::dynamic::resolver::DbResolver;
-use crate::dynamic::worker::{DynamicWorker, WorkerHandle};
+use crate::dynamic::worker::WorkerHandle;
 use crate::dynamic::{BuildError, Node, NodeId};
 
 /// The prefix that turns a picker's search field into an expression field.
@@ -49,14 +50,14 @@ pub struct Bound {
 /// publishes, so the view binds to nothing and shows nothing — a panel that
 /// looks configured and is dead. `ComponentId::new("=a + b")` is not a
 /// component.
-pub fn bind(text: &str, db: &Arc<DB>, cx: &mut App) -> Result<Bound, ExprError> {
+pub fn bind(text: &str, session: &Session, cx: &mut App) -> Result<Bound, ExprError> {
     if !is_expression(text) {
         return Ok(Bound {
             id: ComponentId::new(text),
             expression: None,
         });
     }
-    let expression = resolve(text, db, cx)?;
+    let expression = resolve(text, session, cx)?;
     Ok(Bound {
         id: expression.component_id(),
         expression: Some(expression),
@@ -84,21 +85,19 @@ pub fn binding_text(db: &DB, id: ComponentId) -> Option<String> {
     Some(format!("{SIGIL}{text}"))
 }
 
-pub fn running(id: ComponentId, cx: &App) -> Option<Expression> {
-    cx.try_global::<Expressions>()?.get(id)
+pub fn running(id: ComponentId, session: &Session, cx: &App) -> Option<Expression> {
+    session.expressions().read(cx).get(id)
 }
 
-/// Live `=` expressions, keyed without extending their lifetime.
+/// A session's live `=` expressions, keyed without extending their lifetime.
 #[derive(Default)]
 pub struct Expressions {
     live: HashMap<ComponentId, Weak<ExpressionInner>>,
 }
 
-impl Global for Expressions {}
-
 impl Expressions {
-    pub fn init(cx: &mut App) {
-        cx.set_global(Expressions::default());
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self::default())
     }
 
     /// The expression behind a component id, if this session started one.
@@ -316,18 +315,19 @@ impl Resolved {
 /// it.
 ///
 /// `text` is what the operator typed, with or without its `=`.
-pub fn resolve(text: &str, db: &Arc<DB>, cx: &mut App) -> Result<Expression, ExprError> {
+pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression, ExprError> {
+    let db = session.db();
     let resolved = resolve_text(text, db)?;
 
     // Two views typing the same expression against the same components reach
     // the same hash, and therefore share one running system rather than each
     // starting a copy of it.
-    if let Some(running) = cx.global::<Expressions>().get(resolved.component) {
+    if let Some(running) = running(resolved.component, session, cx) {
         return Ok(running);
     }
     let plan = resolved.plan(db)?;
 
-    let worker = cx.global::<DynamicWorker>().handle().clone();
+    let worker = session.worker(cx);
     let built = {
         let compiled = resolved.compiled.clone();
         let db = db.clone();
@@ -354,7 +354,9 @@ pub fn resolve(text: &str, db: &Arc<DB>, cx: &mut App) -> Result<Expression, Exp
         .map_err(|e| ExprError::Unbound(e.to_string()))?;
 
     // Views own the returned handle; the registry only supports discovery.
-    cx.global_mut::<Expressions>().insert(built.clone());
+    session
+        .expressions()
+        .update(cx, |expressions, _| expressions.insert(built.clone()));
     Ok(built)
 }
 
@@ -366,11 +368,11 @@ pub fn resolve(text: &str, db: &Arc<DB>, cx: &mut App) -> Result<Expression, Exp
 /// against today's component tree still names this component: the same words
 /// over a changed tree are a different computation, and its history must not
 /// be written under this id.
-pub fn replay_plan(id: ComponentId, db: &DB, cx: &App) -> Option<ReplayPlan> {
-    if let Some(running) = running(id, cx) {
+pub fn replay_plan(id: ComponentId, session: &Session, cx: &App) -> Option<ReplayPlan> {
+    if let Some(running) = running(id, session, cx) {
         return Some(running.replay_plan());
     }
-    replay_plan_from_metadata(id, db)
+    replay_plan_from_metadata(id, session.db())
 }
 
 /// [`replay_plan`] without the registry: the recompile-from-metadata path.

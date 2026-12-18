@@ -12,7 +12,6 @@
 use std::sync::Arc;
 
 use gpui::{App, SharedString, Window};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 
 use crate::dynamic::expressions;
@@ -26,11 +25,11 @@ pub type OnSpectrogramTraceSelected = Arc<dyn Fn(SpectrogramTrace, &mut Window, 
 
 /// Build the wizard's only page.
 pub fn select_spectrogram_trace_wizard_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     on_select: OnSpectrogramTraceSelected,
 ) -> Vec<Box<dyn InspectorRow>> {
     vector_trace_rows(
-        db,
+        session,
         "Pick a spectrum component, or type an expression",
         "No vector components available — a spectrogram needs a component whose schema dim has length > 1, such as the output of `fft`.",
         expression_trace,
@@ -49,13 +48,13 @@ pub fn select_spectrogram_trace_wizard_rows(
 /// survives a save: the source serializes its component id and its label, and
 /// the component is the hash-named hidden one the expression publishes into.
 pub(crate) fn expression_trace(
-    db: &DB,
+    session: &crate::Session,
     component: ComponentId,
     text: &str,
     cx: &App,
 ) -> SpectrogramTrace {
-    let mut trace = SpectrogramTrace::new(component, expression_len(db, component));
+    let mut trace = SpectrogramTrace::new(component, expression_len(session.db(), component));
     trace.label = SharedString::from(expressions::body(text).to_string());
-    trace.source = crate::data_binding::Binding::selected(component, text, cx);
+    trace.source = crate::data_binding::Binding::selected(component, text, session, cx);
     trace
 }

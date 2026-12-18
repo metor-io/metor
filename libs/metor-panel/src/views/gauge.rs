@@ -200,7 +200,7 @@ impl ScalarInstrument for Gauge {
 impl Gauge {
     pub fn from_config(cfg: &GaugeConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
         let db = session.db().clone();
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), cfg.element);
         let meta = component_meta(&db, at.component);
         let mut live = LiveBinding::new(at, session.clone(), cx);

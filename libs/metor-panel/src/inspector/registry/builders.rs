@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use facet::Facet;
 use gpui::{AnyEntity, App, SharedString};
-use metor_db::DB;
 use metor_proto::types::{ComponentId, PacketId};
 
 use crate::inspector::rows::{CommandRow, ExpressionRow, InspectorRow, NavRow, RowAction};
@@ -46,11 +45,12 @@ pub(super) fn find_label_field<T: Facet<'static>>(value: &T) -> Option<SharedStr
 /// placing did: what the row hands back is the component the expression
 /// publishes into, and the field takes a component id either way.
 pub(super) fn build_component_picker(
-    db: &Arc<DB>,
+    session: &crate::Session,
     any_entity: AnyEntity,
     idx: usize,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db();
     let commit: crate::inspector::rows::OnExpression = {
         let any_entity = any_entity.clone();
         Arc::new(move |id, _text, _w, cx| {
@@ -59,7 +59,7 @@ pub(super) fn build_component_picker(
         })
     };
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(ExpressionRow::new(
-        db.clone(),
+        session.clone(),
         commit.clone(),
         ExpressionRow::commit_component_row(commit),
         None,
@@ -87,14 +87,14 @@ pub(super) fn build_component_picker(
 
 /// Every data input commits its source and running owner as one value.
 pub(super) fn build_binding_picker(
-    db: &Arc<DB>,
+    session: &crate::Session,
     entity: AnyEntity,
     idx: usize,
 ) -> Vec<Box<dyn InspectorRow>> {
     use crate::data_binding::Binding;
     let target = entity.clone();
     let mut rows =
-        crate::inspector::trace_picker::binding_picker_rows(db.clone(), move |binding, cx| {
+        crate::inspector::trace_picker::binding_picker_rows(session.clone(), move |binding, cx| {
             crate::inspector::reflect::set_field(&target, idx, binding, cx);
         });
     rows.push(Box::new(CommandRow::new(
@@ -183,7 +183,7 @@ pub(super) fn build_option_row(
     let label = ctx.label.clone();
     let is_some = peek_option.is_some();
     let inner_shape = peek_option.def().t;
-    let db = ctx.session.db().clone();
+    let session = ctx.session.clone();
 
     let summary = if is_some {
         SharedString::from("Set")
@@ -227,12 +227,12 @@ pub(super) fn build_option_row(
                         RowAction::Dismiss
                     });
                 rows.push(Box::new(ExpressionRow::new(
-                    db.clone(),
+                    session.clone(),
                     commit.clone(),
                     ExpressionRow::commit_component_row(commit),
                     None,
                 )));
-                for (id, name) in crate::inspector::trace_picker::list_components(&db) {
+                for (id, name) in crate::inspector::trace_picker::list_components(session.db()) {
                     let any_entity = any_entity.clone();
                     rows.push(Box::new(CommandRow::new(
                         SharedString::from(name),
@@ -260,12 +260,12 @@ pub(super) fn build_option_row(
 /// existing trace count so palette colors continue contiguously.
 pub(super) fn build_trace_add_wizard(
     list: EntityList<Trace>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let basis = list.clone();
     crate::inspector::trace_picker::select_traces_wizard_rows(
-        db.clone(),
+        session.clone(),
         Arc::new(move |cx| basis.len(cx)),
         Arc::new(move |traces, _w, cx| list.append(traces, cx)),
     )
@@ -276,12 +276,12 @@ pub(super) fn build_trace_add_wizard(
 /// `XyLinePlot`.
 pub(super) fn build_xy_trace_add_wizard(
     list: EntityList<XyTrace>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let basis = list.clone();
     crate::views::xy_plot::trace_picker::select_xy_trace_wizard_rows(
-        db.clone(),
+        session.clone(),
         Arc::new(move |cx| basis.len(cx)),
         Arc::new(move |trace, _w, cx| list.append(vec![trace], cx)),
     )
@@ -292,12 +292,12 @@ pub(super) fn build_xy_trace_add_wizard(
 /// `ListLinePlot`.
 pub(super) fn build_list_trace_add_wizard(
     list: EntityList<ListTrace>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let basis = list.clone();
     crate::views::list_plot::trace_picker::select_list_trace_wizard_rows(
-        db.clone(),
+        session.clone(),
         Arc::new(move |cx| basis.len(cx)),
         Arc::new(move |trace, _w, cx| list.append(vec![trace], cx)),
     )
@@ -307,11 +307,11 @@ pub(super) fn build_list_trace_add_wizard(
 /// colour basis to carry: a spectrogram source is coloured by its colormap.
 pub(super) fn build_spectrogram_trace_add_wizard(
     list: EntityList<SpectrogramTrace>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     crate::views::spectrogram::trace_picker::select_spectrogram_trace_wizard_rows(
-        db.clone(),
+        session.clone(),
         Arc::new(move |trace, _w, cx| list.append(vec![trace], cx)),
     )
 }
@@ -320,16 +320,16 @@ pub(super) fn build_spectrogram_trace_add_wizard(
 /// added whole, so the page checks components rather than elements.
 pub(super) fn build_sample_source_add_wizard(
     list: EntityList<SampleSource>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     _cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
-    let source_db = db.clone();
+    let source_session = session.clone();
     crate::views::samples_table::add_sources_rows(
-        db.clone(),
+        session.clone(),
         Arc::new(move |bindings, cx| {
             let sources = bindings
                 .into_iter()
-                .map(|binding| SampleSource::new(binding, source_db.clone()))
+                .map(|binding| SampleSource::new(binding, source_session.clone()))
                 .collect();
             list.append(sources, cx);
         }),

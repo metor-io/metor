@@ -99,7 +99,7 @@ impl ListLinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.source.resolve(self.session.db(), cx);
+                t.source.resolve(&self.session, cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -129,7 +129,7 @@ impl ListLinePlot {
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.source.resolve(self.session.db(), cx);
+                trace.source.resolve(&self.session, cx);
                 if let Some(len) = self.session.db().with_state(|s| {
                     s.get_component(trace.source.id())
                         .map(|c| c.schema.dim.iter().product::<usize>().max(1))
@@ -143,7 +143,7 @@ impl ListLinePlot {
 
         for id in self.inputs.changed(
             &self.traces,
-            self.session.db(),
+            &self.session,
             |trace| vec![(trace.source.id(), trace.len)],
             cx,
         ) {

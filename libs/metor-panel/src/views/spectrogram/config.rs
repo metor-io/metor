@@ -123,7 +123,6 @@ impl Spectrogram {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
         // A source written as an expression is compiled and started before it
         // is built, so what it binds is the component now publishing rather
         // than the one that did last session.
@@ -132,7 +131,7 @@ impl Spectrogram {
             .into_iter()
             .map(|config| {
                 let mut trace = SpectrogramTrace::from(config);
-                trace.source.resolve(&db, cx);
+                trace.source.resolve(&session, cx);
                 trace
             })
             .collect();

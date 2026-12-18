@@ -487,7 +487,7 @@ fn register_command_provider(cx: &mut App) {
                 build: Arc::new(move |_cx| {
                     let preview_session = plot_session.clone();
                     crate::inspector::trace_picker::select_traces_wizard_view(
-                        plot_session.db().clone(),
+                        plot_session.clone(),
                         Arc::new(|_| 0),
                         Arc::new(move |traces, cx| {
                             crate::inspector::plot_preview::build_plot_preview(

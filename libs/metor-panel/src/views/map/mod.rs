@@ -168,7 +168,7 @@ pub struct Map {
 impl Map {
     pub fn from_config(cfg: &MapConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
         let db = session.db().clone();
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let time_range = match cfg.time_range.parse::<TimeRangeBehavior>() {
             Ok(behavior) if !cfg.time_range.is_empty() => Override::Custom(behavior),
             _ => Override::Auto,
@@ -225,7 +225,7 @@ impl Map {
 
     /// Restart the streams when the inspector has re-pointed the binding.
     pub(crate) fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         let want = (self.source.id(), self.lat_element, self.lon_element);
         if self.bound == Some(want) {
             return;
@@ -243,7 +243,7 @@ impl Map {
         }
 
         self.history_task =
-            crate::data_binding::watch_history(self.session.db().clone(), self.source.id(), cx);
+            crate::data_binding::watch_history(self.session.clone(), self.source.id(), cx);
         self.component = component_meta(self.session.db(), self.source.id()).name;
         let (lat_el, lon_el) = (self.lat_element, self.lon_element);
         let count = lat_el.max(lon_el) + 1;

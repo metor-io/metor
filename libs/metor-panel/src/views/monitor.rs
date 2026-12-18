@@ -73,8 +73,7 @@ impl Monitor {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
-        let binding = Binding::from_text(&cfg.component, &db, cx);
+        let binding = Binding::from_text(&cfg.component, &session, cx);
         let mut monitor = Self::bind(session.clone(), binding, cx);
         if let Some(unit) = cfg.unit {
             monitor.unit = SharedString::from(unit);
@@ -278,7 +277,7 @@ pub(crate) fn apply_click(session: crate::Session, component_id: ComponentId) ->
 impl Render for Monitor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_stats::bump(&crate::frame_stats::WIDGET_RENDERS);
-        self.source.resolve(self.session.db(), cx);
+        self.source.resolve(&self.session, cx);
         if self.bound != self.source.id() {
             let unit = self.unit.clone();
             let (show, align, value_size) = (self.show_sparkline, self.align, self.value_size);

@@ -117,8 +117,8 @@ impl XyLinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.x_source.resolve(self.session.db(), cx);
-                t.y_source.resolve(self.session.db(), cx);
+                t.x_source.resolve(&self.session, cx);
+                t.y_source.resolve(&self.session, cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -148,8 +148,8 @@ impl XyLinePlot {
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.x_source.resolve(self.session.db(), cx);
-                trace.y_source.resolve(self.session.db(), cx);
+                trace.x_source.resolve(&self.session, cx);
+                trace.y_source.resolve(&self.session, cx);
             });
         }
 
@@ -157,7 +157,7 @@ impl XyLinePlot {
 
         for id in self.inputs.changed(
             &self.traces,
-            self.session.db(),
+            &self.session,
             |trace| {
                 vec![
                     (trace.x_source.id(), trace.x_element_index),

@@ -102,7 +102,7 @@ impl InspectorRegistry {
             |t| &t.components,
             |t| &mut t.components,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_sample_source_add_wizard(list, session.db(), cx)
+                builders::build_sample_source_add_wizard(list, session, cx)
             })),
         );
         self.register_inspectable::<crate::views::Label>();
@@ -136,7 +136,7 @@ impl InspectorRegistry {
             |lp| &lp.traces,
             |lp| &mut lp.traces,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_trace_add_wizard(list, session.db(), cx)
+                builders::build_trace_add_wizard(list, session, cx)
             })),
         );
         self.register_entity_list::<LinePlot, YAxis>(
@@ -173,21 +173,21 @@ impl InspectorRegistry {
             |lp| &lp.traces,
             |lp| &mut lp.traces,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_xy_trace_add_wizard(list, session.db(), cx)
+                builders::build_xy_trace_add_wizard(list, session, cx)
             })),
         );
         self.register_entity_list::<ListLinePlot, ListTrace>(
             |lp| &lp.traces,
             |lp| &mut lp.traces,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_list_trace_add_wizard(list, session.db(), cx)
+                builders::build_list_trace_add_wizard(list, session, cx)
             })),
         );
         self.register_entity_list::<SpectrogramPlot, SpectrogramTrace>(
             |p| &p.traces,
             |p| &mut p.traces,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_spectrogram_trace_add_wizard(list, session.db(), cx)
+                builders::build_spectrogram_trace_add_wizard(list, session, cx)
             })),
         );
     }
@@ -243,12 +243,14 @@ impl InspectorRegistry {
                     query.clone()
                 }
             });
-            let db = db.clone();
+            let session = ctx.session.clone();
             Box::new(
                 NavRow::new(
                     ctx.label.clone(),
                     summary,
-                    Box::new(move |_| builders::build_binding_picker(&db, entity.clone(), idx)),
+                    Box::new(move |_| {
+                        builders::build_binding_picker(&session, entity.clone(), idx)
+                    }),
                 )
                 .with_query(query),
             )
@@ -263,12 +265,12 @@ impl InspectorRegistry {
                     .map(|m| SharedString::from(m.name.clone()))
             });
             let label = ctx.label.clone();
-            let db = ctx.session.db().clone();
+            let session = ctx.session.clone();
             Box::new(NavRow::new(
                 label,
                 current_name.unwrap_or_else(|| SharedString::from(format!("{}", current))),
                 Box::new(move |cx| {
-                    builders::build_component_picker(&db, any_entity.clone(), idx, cx)
+                    builders::build_component_picker(&session, any_entity.clone(), idx, cx)
                 }),
             ))
         }));
@@ -532,7 +534,7 @@ impl InspectorRegistry {
                 return defaults;
             };
             let mut rows = vec![
-                image_source_row(view.clone(), session.db().clone(), cx),
+                image_source_row(view.clone(), session.clone(), cx),
                 image_overlay_row(view.clone(), session.db().clone()),
             ];
             rows.extend(crate::views::image_view::stretch_rows(&view));
@@ -758,25 +760,25 @@ impl InspectorRegistry {
 /// The image view's source: a page of image components and a Clear row.
 fn image_source_row(
     view: Entity<crate::views::image_view::ImageView>,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &gpui::App,
 ) -> Box<dyn InspectorRow> {
-    let summary = SharedString::from(view.read(cx).source.text(&db));
+    let summary = SharedString::from(view.read(cx).source.text(session.db()));
     Box::new(NavRow::new(
         "Source",
         summary,
         Box::new(move |_cx| {
             let pick = {
-                let (view, db) = (view.clone(), db.clone());
+                let (view, session) = (view.clone(), session.clone());
                 move |name: String, cx: &mut gpui::App| {
-                    let binding = crate::data_binding::Binding::from_text(&name, &db, cx);
+                    let binding = crate::data_binding::Binding::from_text(&name, &session, cx);
                     view.update(cx, |view, cx| {
                         view.source = binding;
                         cx.notify();
                     });
                 }
             };
-            let mut rows = crate::views::image_view::image_picker_rows(db.clone(), pick);
+            let mut rows = crate::views::image_view::image_picker_rows(session.db().clone(), pick);
             let view = view.clone();
             rows.push(Box::new(CommandRow::new(
                 "Clear",

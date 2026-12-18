@@ -97,8 +97,7 @@ impl VectorMarker {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), 0);
         let mut live = LiveBinding::new(at, session.clone(), cx);
         stream_marker(&mut live, at, cx);
@@ -178,7 +177,7 @@ impl AttitudeIndicator {
         cx: &mut Context<Self>,
     ) -> Self {
         let db = session.db().clone();
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), cfg.element_offset);
         let meta = component_meta(&db, at.component);
         let vectors = cfg

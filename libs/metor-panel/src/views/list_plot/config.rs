@@ -95,7 +95,6 @@ impl ListPlot {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
         // A trace written as an expression is compiled and started before it
         // is built, so what it binds is the component now publishing rather
         // than the one that did last session.
@@ -104,7 +103,7 @@ impl ListPlot {
             .into_iter()
             .map(|config| {
                 let mut trace = ListTrace::from(config);
-                trace.source.resolve(&db, cx);
+                trace.source.resolve(&session, cx);
                 trace
             })
             .collect();

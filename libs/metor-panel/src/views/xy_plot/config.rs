@@ -110,7 +110,6 @@ impl XyPlot {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
         // An axis written as an expression is compiled and started before the
         // trace is built, so what it binds is the component now publishing
         // rather than the one that did last session.
@@ -119,8 +118,8 @@ impl XyPlot {
             .into_iter()
             .map(|config| {
                 let mut trace = XyTrace::from(config);
-                trace.x_source.resolve(&db, cx);
-                trace.y_source.resolve(&db, cx);
+                trace.x_source.resolve(&session, cx);
+                trace.y_source.resolve(&session, cx);
                 trace
             })
             .collect();

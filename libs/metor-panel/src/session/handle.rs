@@ -1,12 +1,14 @@
 //! The handle views, stores and commands hold to reach the database they
 //! show and the services built around it.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{App, Entity, Global};
 
 use crate::alarms::AlarmStore;
 use crate::backfill::Backfiller;
 use crate::commands::CommandCatalog;
+use crate::dynamic::expressions::Expressions;
+use crate::dynamic::worker::{DynamicWorker, WorkerHandle};
 use crate::hydration::Hydrators;
 use crate::inspector::edits::PendingEdits;
 use crate::logs::LogStore;
@@ -39,6 +41,9 @@ struct Parts {
     commands: Entity<CommandCatalog>,
     hydrators: Hydrators,
     backfill: Option<Backfiller>,
+    expressions: Entity<Expressions>,
+    /// Started by the first expression the session runs.
+    worker: OnceLock<DynamicWorker>,
     #[cfg(test)]
     _dir: Option<tempfile::TempDir>,
 }
@@ -90,6 +95,8 @@ impl Session {
             edits: PendingEdits::new(cx),
             commands: CommandCatalog::new(db.clone(), live, cx),
             backfill: live.then(|| Backfiller::start(db.clone())),
+            expressions: Expressions::new(cx),
+            worker: OnceLock::new(),
             hydrators,
             alarms,
             logs,
@@ -157,6 +164,27 @@ impl Session {
     /// produced; `None` where nothing computes (tests).
     pub fn backfill(&self) -> Option<&Backfiller> {
         self.0.backfill.as_ref()
+    }
+
+    /// The `=` expressions the session is running.
+    pub fn expressions(&self) -> &Entity<Expressions> {
+        &self.0.expressions
+    }
+
+    /// The thread the session's expressions build and run on, started on
+    /// first use.
+    pub(crate) fn worker(&self, cx: &App) -> WorkerHandle {
+        self.0
+            .worker
+            .get_or_init(|| {
+                DynamicWorker::start(
+                    cx.try_global::<crate::background_tasks::BackgroundTasks>()
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            })
+            .handle()
+            .clone()
     }
 
     /// Every open session, in the order they were opened.

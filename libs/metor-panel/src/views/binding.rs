@@ -233,7 +233,7 @@ impl<V> LiveBinding<V> {
         element: usize,
         cx: &mut App,
     ) -> Option<(ElementRef, ComponentMeta)> {
-        source.resolve(self.session.db(), cx);
+        source.resolve(&self.session, cx);
         let want = ElementRef::new(source.id(), element);
         if !rebound(want, &mut self.bound) {
             return None;
