@@ -2,7 +2,7 @@
 //! show and the services built around it.
 use std::sync::{Arc, OnceLock, Weak};
 
-use gpui::{App, Entity, Global, SharedString};
+use gpui::{App, Entity, SharedString};
 use metor_proto::types::ComponentId;
 
 use crate::alarms::AlarmStore;
@@ -17,7 +17,7 @@ use crate::logs::LogStore;
 use crate::plot_events::EventSourceRegistry;
 use crate::presets::TargetPresetStore;
 use crate::sequences::{ChannelStatusReader, SequenceHistory, SequenceStore};
-use crate::session::{Readers, SessionFiles};
+use crate::session::{Readers, SessionFiles, SessionRegistry};
 use crate::temporal::TemporalController;
 use crate::temporal::samples::SelectedReader;
 use metor_db::DB;
@@ -120,6 +120,11 @@ impl Session {
             #[cfg(test)]
             _dir: dir,
         }))
+    }
+
+    /// A number naming the session while it is open, for keying UI state.
+    pub(crate) fn key(&self) -> u64 {
+        Arc::as_ptr(self.db()) as u64
     }
 
     pub fn db(&self) -> &Arc<DB> {
@@ -226,10 +231,10 @@ impl Session {
         WeakSession(Arc::downgrade(&self.0))
     }
 
-    /// Every open session, in the order they were opened.
+    /// Every open session, in the order the sidebar lists them.
     pub(crate) fn all(cx: &App) -> Vec<Session> {
-        cx.try_global::<Sessions>()
-            .map(|sessions| sessions.0.clone())
+        SessionRegistry::global(cx)
+            .map(|registry| registry.read(cx).sessions().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -249,23 +254,23 @@ impl Session {
     }
 
     /// The session the user is acting in: the active tab's in the focused
-    /// window, or the first opened when no panel window has focus.
+    /// window, or the first listed when no panel window has focus.
     pub fn active(cx: &App) -> Option<Session> {
         crate::workspace::active_tiles(cx)
-            .map(|tiles| tiles.read(cx).active_session(cx))
-            .or_else(|| cx.try_global::<Sessions>()?.0.first().cloned())
+            .map(|tiles| tiles.read(cx).active_session())
+            .or_else(|| Self::all(cx).into_iter().next())
     }
 
     /// The session `window` shows: its active tab's.
     pub fn of_window(window: &gpui::Window, cx: &App) -> Option<Session> {
         crate::workspace::tiles_for(window, cx)
-            .map(|tiles| tiles.read(cx).active_session(cx))
+            .map(|tiles| tiles.read(cx).active_session())
             .or_else(|| Self::active(cx))
     }
 
-    /// Make this the session [`Session::active`] answers with.
+    /// List the session as open, after those opened before it.
     pub(crate) fn install(&self, cx: &mut App) {
-        cx.default_global::<Sessions>().0.push(self.clone());
+        SessionRegistry::open(self.clone(), cx);
     }
 }
 
@@ -287,6 +292,12 @@ impl PartialEq for Session {
 
 impl Eq for Session {}
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Session").field(&self.db().path).finish()
+    }
+}
+
 /// A session that may have closed.
 #[derive(Clone)]
 pub(crate) struct WeakSession(Weak<Parts>);
@@ -297,14 +308,8 @@ impl WeakSession {
     }
 }
 
-/// Every open session, in the order they were opened.
-#[derive(Default)]
-struct Sessions(Vec<Session>);
-
-impl Global for Sessions {}
-
 #[cfg(test)]
 struct TestSession(Session);
 
 #[cfg(test)]
-impl Global for TestSession {}
+impl gpui::Global for TestSession {}

@@ -320,6 +320,7 @@ mod tests {
             active_tab: 1,
             top_dock: None,
             bottom_dock: None,
+            collapsed: false,
         }
     }
 

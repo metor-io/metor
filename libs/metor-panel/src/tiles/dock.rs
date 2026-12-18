@@ -48,6 +48,37 @@ impl Edge {
     }
 }
 
+/// One session's docks in a window, shown while one of its tabs is.
+pub(super) struct Docks {
+    pub session: crate::Session,
+    top: Option<Dock>,
+    bottom: Option<Dock>,
+}
+
+impl Docks {
+    pub fn edge(&self, edge: Edge) -> Option<&Dock> {
+        match edge {
+            Edge::Top => self.top.as_ref(),
+            Edge::Bottom => self.bottom.as_ref(),
+        }
+    }
+
+    fn edge_mut(&mut self, edge: Edge) -> &mut Option<Dock> {
+        match edge {
+            Edge::Top => &mut self.top,
+            Edge::Bottom => &mut self.bottom,
+        }
+    }
+
+    /// Every pane pinned here, top first.
+    pub fn panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        [Edge::Top, Edge::Bottom]
+            .into_iter()
+            .filter_map(|edge| self.edge(edge))
+            .flat_map(|dock| dock.panes.iter())
+    }
+}
+
 /// The panes pinned along one edge: a split tree like a tab's, laid out
 /// across the window's width at a height the user drags.
 pub(super) struct Dock {
@@ -123,34 +154,70 @@ pub(super) fn render_resize_handle(
 }
 
 impl TileGroup {
+    /// `session`'s docks here, when it has pinned anything.
+    pub(super) fn docks_of(&self, session: &crate::Session) -> Option<&Docks> {
+        self.docks
+            .iter()
+            .find(|docks| &docks.session == session)
+            .filter(|docks| docks.top.is_some() || docks.bottom.is_some())
+    }
+
+    fn docks_of_mut(&mut self, session: &crate::Session) -> &mut Docks {
+        let at = match self.docks.iter().position(|d| &d.session == session) {
+            Some(at) => at,
+            None => {
+                self.docks.push(Docks {
+                    session: session.clone(),
+                    top: None,
+                    bottom: None,
+                });
+                self.docks.len() - 1
+            }
+        };
+        &mut self.docks[at]
+    }
+
+    /// The dock on `edge` of the session on screen.
     pub(super) fn dock(&self, edge: Edge) -> Option<&Dock> {
-        match edge {
-            Edge::Top => self.top_dock.as_ref(),
-            Edge::Bottom => self.bottom_dock.as_ref(),
-        }
+        self.docks_of(&self.active_session())?.edge(edge)
     }
 
     pub(super) fn dock_mut(&mut self, edge: Edge) -> &mut Option<Dock> {
-        match edge {
-            Edge::Top => &mut self.top_dock,
-            Edge::Bottom => &mut self.bottom_dock,
-        }
+        let session = self.active_session();
+        self.docks_of_mut(&session).edge_mut(edge)
     }
 
-    /// The edge `pane` is pinned to, if it is docked here.
+    /// The dock on `edge` of `session`, shown or not.
+    pub(super) fn session_dock_mut(
+        &mut self,
+        session: &crate::Session,
+        edge: Edge,
+    ) -> &mut Option<Dock> {
+        self.docks_of_mut(session).edge_mut(edge)
+    }
+
+    /// The edge `pane` is pinned to, if it is docked here — in any
+    /// session's docks, shown or not.
     pub fn docked(&self, pane: &Entity<Pane>) -> Option<Edge> {
-        [Edge::Top, Edge::Bottom].into_iter().find(|edge| {
-            self.dock(*edge)
-                .is_some_and(|dock| dock.panes.contains(pane))
+        self.docks.iter().find_map(|docks| {
+            [Edge::Top, Edge::Bottom].into_iter().find(|edge| {
+                docks
+                    .edge(*edge)
+                    .is_some_and(|dock| dock.panes.contains(pane))
+            })
         })
     }
 
-    /// Every docked pane, top first.
+    /// Every docked pane of every session, top first.
     pub(super) fn docked_panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
-        [Edge::Top, Edge::Bottom]
+        self.docks.iter().flat_map(Docks::panes)
+    }
+
+    /// The docked panes on screen: the active session's.
+    pub(super) fn shown_docked_panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        self.docks_of(&self.active_session())
             .into_iter()
-            .filter_map(|edge| self.dock(edge))
-            .flat_map(|dock| dock.panes.iter())
+            .flat_map(Docks::panes)
     }
 
     /// Take `pane` into the dock on `edge`, from wherever it is — a tab,
@@ -168,7 +235,15 @@ impl TileGroup {
         if !self.detach(&pane, cx) {
             return;
         }
-        self.dock_in(edge, Member::Pane(pane.clone()), vec![pane], height, cx);
+        let session = pane.read(cx).session().clone();
+        self.dock_in(
+            &session,
+            edge,
+            Member::Pane(pane.clone()),
+            vec![pane],
+            height,
+            cx,
+        );
     }
 
     /// Pin every pane of tab `id`, laid out as the tab had them, and close
@@ -178,7 +253,7 @@ impl TileGroup {
             return;
         };
         let tab = self.remove_tab_at(ix, cx);
-        self.dock_in(edge, tab.root, tab.panes, DEFAULT_HEIGHT, cx);
+        self.dock_in(&tab.session, edge, tab.root, tab.panes, DEFAULT_HEIGHT, cx);
     }
 
     /// Put docked `pane` back in the tab on screen, beside its current pane.
@@ -189,8 +264,10 @@ impl TileGroup {
         }
     }
 
+    /// Pin `member` to `session`'s dock on `edge`.
     pub(super) fn dock_in(
         &mut self,
+        session: &crate::Session,
         edge: Edge,
         member: Member,
         panes: Vec<Entity<Pane>>,
@@ -201,7 +278,7 @@ impl TileGroup {
             self.adopt(pane, cx);
             pane.update(cx, |pane, cx| pane.set_docked(true, cx));
         }
-        match self.dock_mut(edge) {
+        match self.docks_of_mut(session).edge_mut(edge) {
             Some(dock) => dock.append(member, panes),
             slot => {
                 *slot = Some(Dock {
@@ -222,7 +299,9 @@ impl TileGroup {
         };
         self.release(pane);
         pane.update(cx, |pane, cx| pane.set_docked(false, cx));
-        let slot = self.dock_mut(edge);
+        let session = pane.read(cx).session().clone();
+        let docks = self.docks_of_mut(&session);
+        let slot = docks.edge_mut(edge);
         if let Some(dock) = slot {
             dock.root.remove(pane);
             dock.root.collapse();
@@ -308,7 +387,7 @@ pub(crate) fn headerless_rows_at(
 ) -> Vec<Box<dyn InspectorRow>> {
     let group = group.read(cx);
     let shown = group.droppable_panes();
-    let pane = shown.iter().chain(group.docked_panes()).find(|pane| {
+    let pane = shown.iter().chain(group.shown_docked_panes()).find(|pane| {
         let pane = pane.read(cx);
         pane.hide_header() && pane.bounds().contains(&position)
     });

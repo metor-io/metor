@@ -43,6 +43,10 @@ pub struct TileLayout {
     /// Panes pinned along the bottom of the window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom_dock: Option<TileDock>,
+    /// Whether the tab sidebar folds these tabs away under their session's
+    /// heading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 /// A strip of panes pinned to one edge of the window, outside the tabs.

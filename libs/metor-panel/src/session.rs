@@ -14,10 +14,12 @@ mod commands;
 mod handle;
 mod peer;
 mod readers;
+mod registry;
 mod usage;
 pub use handle::Session;
 pub(crate) use peer::{CachedPeer, select_for_peer};
 pub(crate) use readers::Readers;
+pub(crate) use registry::SessionRegistry;
 pub(crate) mod startup;
 pub(crate) use commands::{
     OpenHandler, OpenRecording, QuitPanel, SaveSnapshot, SaveSnapshotAs, SessionFiles, cached_peer,

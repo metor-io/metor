@@ -465,8 +465,8 @@ pub(crate) fn flush_layout_including(window: &Window, cx: &mut App) {
     let Some(store) = try_global(cx) else {
         return;
     };
-    let extra = crate::workspace::window_layout(window, cx);
-    store.update(cx, |store, cx| store.flush_layout(extra, cx));
+    let extra = crate::workspace::window_in_hand(window, cx);
+    store.update(cx, |store, cx| store.flush_layout(extra.as_ref(), cx));
 }
 
 impl ConnectionsStore {
@@ -548,38 +548,36 @@ impl ConnectionsStore {
         }
     }
 
-    /// Snapshot every window's layout to every active connection's file when
-    /// it moved since the last write. The layout is "what the user ran while
-    /// connected to X" — on reconnect to any X it is offered back. `extra`
-    /// rides along for a window that is mid-close (see
-    /// [`crate::workspace::window_layout`]).
+    /// Snapshot each session's layout to each of its connections' files
+    /// when it moved since the last write. The layout is "what the user ran
+    /// while connected to X" — on reconnect to any X it is offered back.
+    /// `extra` rides along for a window that is mid-close (see
+    /// [`crate::workspace::WindowInHand`]).
     fn flush_layout(
         &mut self,
-        extra: Option<(gpui::WindowId, crate::workspace::WindowLayout)>,
+        extra: Option<&crate::workspace::WindowInHand>,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<TargetId> = crate::Session::all(cx)
-            .iter()
-            .flat_map(|session| {
-                let connections = session.connections().read(cx);
-                connections
-                    .active
-                    .iter()
-                    .map(|conn| conn.target.id.clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let Some(json) = crate::workspace::serialize_workspace(extra, cx) else {
-            // No panel window open: keep the snapshot taken while one was,
-            // rather than wiping every saved layout with emptiness.
-            return;
-        };
-        for id in &ids {
-            if let Err(err) = self.saved_layouts.save(id, &json, persist::save_layout) {
-                tracing::error!(%err, %id, "layout autosave failed");
+        for session in crate::Session::all(cx) {
+            let ids: Vec<TargetId> = session
+                .connections()
+                .read(cx)
+                .active
+                .iter()
+                .map(|conn| conn.target.id.clone())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let Some(json) = crate::workspace::serialize_workspace(&session, extra, cx) else {
+                // No tab of the session open: keep the snapshot taken while
+                // one was, rather than wiping its saved layout with emptiness.
+                continue;
+            };
+            for id in &ids {
+                if let Err(err) = self.saved_layouts.save(id, &json, persist::save_layout) {
+                    tracing::error!(%err, %id, "layout autosave failed");
+                }
             }
         }
     }
