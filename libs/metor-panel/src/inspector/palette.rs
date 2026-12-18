@@ -467,14 +467,14 @@ fn register_command_provider(cx: &mut App) {
             }),
         });
 
-        if let Some(session) = session {
+        if let Some(session) = &session {
             let db = session.db().clone();
-            let update_db = db.clone();
+            let update_session = session.clone();
             items.push(InspectionItem::SubMenu {
                 label: "Update Component".into(),
                 summary: SharedString::new_static(""),
                 build: Arc::new(move |_cx| {
-                    crate::inspector::edits::update_component_rows(update_db.clone())
+                    crate::inspector::edits::update_component_rows(update_session.clone())
                 }),
             });
 
@@ -507,13 +507,15 @@ fn register_command_provider(cx: &mut App) {
                 build: Arc::new(move |_cx| open_image_rows(&image_db)),
             });
 
-            let pending_count = crate::inspector::edits::pending_edits(cx).edits.len();
+            let pending_count = crate::inspector::edits::pending_edits(session, cx)
+                .edits
+                .len();
             if let Some(review_open) = on_open_inspector.filter(|_| pending_count > 0) {
-                let review_db = db.clone();
+                let review_session = session.clone();
                 items.push(InspectionItem::Command {
                     label: SharedString::from(format!("Review Edits ({})", pending_count)),
                     callback: Arc::new(move |window, cx| {
-                        let rows = crate::inspector::edits::review_rows(review_db.clone(), cx);
+                        let rows = crate::inspector::edits::review_rows(review_session.clone(), cx);
                         review_open(
                             crate::inspector::InspectorRequest {
                                 rows,
@@ -567,17 +569,18 @@ fn register_command_provider(cx: &mut App) {
             }),
         });
 
-        items.push(InspectionItem::Command {
-            label: if crate::inspector::edits::pending_edits(cx).locked {
-                "Unlock Editing".into()
-            } else {
-                "Lock Editing".into()
-            },
-            callback: Arc::new(|_window, cx| {
-                let locked = !crate::inspector::edits::pending_edits(cx).locked;
-                crate::inspector::edits::pending_edits_mut(cx).locked = locked;
-            }),
-        });
+        if let Some(session) = session {
+            items.push(InspectionItem::Command {
+                label: if crate::inspector::edits::pending_edits(&session, cx).locked {
+                    "Unlock Editing".into()
+                } else {
+                    "Lock Editing".into()
+                },
+                callback: Arc::new(move |_window, cx| {
+                    crate::inspector::edits::toggle_lock(&session, cx);
+                }),
+            });
+        }
 
         items
     });

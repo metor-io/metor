@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gpui::{App, Entity, Global};
 
 use crate::alarms::AlarmStore;
+use crate::inspector::edits::PendingEdits;
 use crate::logs::LogStore;
 use crate::plot_events::EventSourceRegistry;
 use crate::presets::TargetPresetStore;
@@ -31,6 +32,7 @@ struct Parts {
     sequences: Entity<SequenceStore>,
     sequence_history: Entity<SequenceHistory>,
     events: Entity<EventSourceRegistry>,
+    edits: Entity<PendingEdits>,
     #[cfg(test)]
     _dir: Option<tempfile::TempDir>,
 }
@@ -61,6 +63,7 @@ impl Session {
         Self(Arc::new(Parts {
             temporal: TemporalController::new(db.clone(), cx),
             presets: TargetPresetStore::new(db.clone(), cx),
+            edits: PendingEdits::new(cx),
             alarms,
             logs,
             sequences,
@@ -106,6 +109,11 @@ impl Session {
     /// The event sources plots and timelines draw from.
     pub fn events(&self) -> &Entity<EventSourceRegistry> {
         &self.0.events
+    }
+
+    /// The component edits staged for review, and the edit lock.
+    pub fn edits(&self) -> &Entity<PendingEdits> {
+        &self.0.edits
     }
 
     /// The test app's session: one fresh database in a temporary

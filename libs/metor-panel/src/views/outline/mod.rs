@@ -1229,8 +1229,8 @@ impl OutlineDelegate {
 
         let db = self.session.db().clone();
         let strip = self.strip(id, cx);
-        let click = edit_click(db.clone(), id, row.node.full_name.clone());
-        let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
+        let click = edit_click(self.session.clone(), id, row.node.full_name.clone());
+        let mut behavior = behavior_snapshot(cx, &self.session, id, click);
         behavior.on_element_right_click = Some(strip_menu(self.session.clone(), id));
         strip.update(cx, |s, cx| s.set_behavior(behavior, cx));
 
@@ -1571,7 +1571,6 @@ mod tests {
     fn outline(db: &Arc<DB>, cx: &mut gpui::VisualTestContext) -> Entity<Table<OutlineDelegate>> {
         let table = cx.update(|_, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            crate::inspector::edits::init(cx);
             cx.new(|cx| {
                 Table::new(OutlineDelegate::new(
                     crate::Session::new(db.clone(), cx),

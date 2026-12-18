@@ -918,7 +918,8 @@ mod tests {
                 let provider = rows.iter().find(|r| r.label() == "Expression").unwrap();
                 assert_collapsed_left_out(&provider.query_rows("cam", 3, cx).expect("a search"));
             }
-            assert_collapsed_left_out(&crate::inspector::edits::update_component_rows(db.clone()));
+            let session = crate::Session::new(db.clone(), cx);
+            assert_collapsed_left_out(&crate::inspector::edits::update_component_rows(session));
         });
     }
 }

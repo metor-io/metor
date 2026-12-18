@@ -127,7 +127,7 @@ impl TrafficLight {
         }
         let next = !self.latest_on.unwrap_or(false);
         crate::inspector::edits::upsert_element_value(
-            self.session.db(),
+            &self.session,
             self.source.id(),
             self.name.clone(),
             self.element_names.clone(),

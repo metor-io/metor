@@ -672,7 +672,6 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         expressions::Expressions::init(cx);
-        crate::inspector::edits::init(cx);
         DynamicWorker::init(cx);
 
         // `bind` is the one rule, and it lands on the published component.
@@ -1538,7 +1537,6 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
     let window = cx.add_empty_window();
     window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        crate::inspector::edits::init(cx);
         expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
         InspectorRegistry::init(cx);
@@ -1652,7 +1650,6 @@ fn widget_snapshots_preserve_expression_syntax_and_unbound_inputs(cx: &mut gpui:
     let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        crate::inspector::edits::init(cx);
         expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
         crate::inspector::registry::InspectorRegistry::init(cx);

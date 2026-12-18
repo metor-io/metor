@@ -978,7 +978,6 @@ mod tests {
     ) -> Entity<PivotTable> {
         let view = cx.update(|_, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            crate::inspector::edits::init(cx);
             cx.new(|cx| PivotTable::from_config(cfg, crate::Session::new(db.clone(), cx), cx))
         });
         cx.run_until_parked();

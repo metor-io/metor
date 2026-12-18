@@ -428,7 +428,7 @@ impl Annunciator {
         }
         let next = !tile.latest_on.unwrap_or(false);
         crate::inspector::edits::upsert_element_value(
-            self.session.db(),
+            &self.session,
             tile.id,
             tile.name.clone(),
             tile.element_names.clone(),

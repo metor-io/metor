@@ -232,13 +232,13 @@ impl StripStyle {
 ///
 /// Receives the element index and the cursor position so callers can anchor
 /// a popover next to the clicked cell. Typically stashes an
-/// [`EditRequest`](crate::inspector::edits::EditRequest) onto the pending
-/// edits global, which the root view drains on the next render.
+/// [`EditRequest`](crate::inspector::edits::EditRequest) onto its session's
+/// pending edits, which the root view drains on the next render.
 pub type StripClick = Arc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
 
 /// Interactive state supplied afresh by the host each render.
 ///
-/// Snapshot pattern keeps the strip decoupled from the pending-edits global
+/// Snapshot pattern keeps the strip decoupled from the session's pending edits
 /// and lets `Monitor`, `StateChip`, and `ComponentOutline` share one
 /// widget with different policies.
 #[derive(Default, Clone)]
@@ -433,7 +433,9 @@ impl ComponentValueStrip {
 
 impl ComponentValueStrip {
     fn displayed_bool(&self, idx: usize, cx: &App) -> Option<bool> {
-        let value = match crate::inspector::edits::pending_edits(cx).get(self.component_id) {
+        let value = match crate::inspector::edits::pending_edits(&self.session, cx)
+            .get(self.component_id)
+        {
             Some(edit) => edit.value.as_view().iter().nth(idx)?,
             None => self.raw_values.get(idx).copied()?,
         };
@@ -461,7 +463,7 @@ impl ComponentValueStrip {
             return;
         }
         crate::inspector::edits::upsert_element_value(
-            self.session.db(),
+            &self.session,
             self.component_id,
             self.component_name.clone(),
             self.element_names.clone(),
@@ -519,7 +521,7 @@ impl ComponentValueStrip {
             CellKind::Numeric => match parse_numeric(&text, self.prim_type()) {
                 Some(value) => {
                     crate::inspector::edits::upsert_element_value(
-                        self.session.db(),
+                        &self.session,
                         self.component_id,
                         self.component_name.clone(),
                         self.element_names.clone(),
@@ -537,7 +539,7 @@ impl ComponentValueStrip {
             },
             CellKind::String => {
                 crate::inspector::edits::upsert_string_value(
-                    self.session.db(),
+                    &self.session,
                     self.component_id,
                     self.component_name.clone(),
                     self.element_names.clone(),
@@ -643,7 +645,7 @@ impl Render for ComponentValueStrip {
 
         // Pending edits shadow WAL samples so typed changes stay visible
         // until the user applies or discards them.
-        let pending = crate::inspector::edits::pending_edits(cx)
+        let pending = crate::inspector::edits::pending_edits(&self.session, cx)
             .get(self.component_id)
             .filter(|_| crate::temporal::is_live(&self.session, cx))
             .map(|edit| {
