@@ -16,17 +16,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use metor_gps_sim::consts::L1_HZ;
-use metor_gps_sim::engine::{SAMPLE_RATE, SIGNAL_DBFS, STEP_SAMPLES};
-use metor_gps_sim::iq::write_iq;
-use metor_gps_sim::signal::Signal;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Iq16, Motion, V3, VehicleState};
-use metor_sdr::ahead::Ahead;
-use metor_sdr::power::PowerPlan;
+use metor_gps_sim::{
+    Broadcast, Engine, EngineConfig, Epoch, Iq16, Motion, SAMPLE_RATE_HZ, SIGNAL_DBFS,
+    STEP_SAMPLES, Signal, Vec3, VehicleState,
+};
+use metor_sdr::ahead::BlockScheduler;
+use metor_sdr::power::{Db, Dbfs, Dbm, PowerPlan};
 use metor_sdr::radio::{self, Receiver as _};
-use metor_sdr::rf_thread::{Queued, Report, RfThread};
-use metor_sdr::sender::{Input, Session};
+use metor_sdr::rf_thread::{QueuedBlock, RfReport, RfThread};
+use metor_sdr::sender::{RfState, SenderInput, Session};
 use metor_sdr::timebase::HostTime;
-use metor_sdr_uhd::{B200Receiver, Options, open_loopback};
+use metor_sdr_uhd::{B200, B200Options, B200Receiver};
 use receiver::{Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
 
 const RINEX: &str = include_str!("../../../metor-gps-sim/tests/data/brdc0010.22n");
@@ -57,17 +57,17 @@ const MIN_RISE: f64 = 3.0;
 /// Milliseconds of samples that may wait to be written.
 const WAITING: usize = 2_000;
 /// How far ahead (ns) of the radio blocks are made, as `gps_sim` makes them.
-const LEAD: i64 = 80_000_000;
+const LEAD: Duration = Duration::from_millis(80);
 
 /// A simulator, and what it heard itself say. It makes blocks and hands them
 /// to the radio as the `gps_sim` and `radio` systems do.
 struct Rig {
     rf: RfThread,
     signal: Signal,
-    ahead: Ahead,
+    scheduler: BlockScheduler,
     state: VehicleState,
     recording: Recording,
-    report: Option<Report>,
+    report: Option<RfReport>,
     began: Instant,
 }
 
@@ -78,22 +78,23 @@ impl Rig {
             pos_ecef: place.to_ecef(),
             body_to_ecef: place.enu_to_ecef(),
         };
-        let engine = EngineConfig {
-            cn0: CN0,
-            noise: Some(1),
+        let config = EngineConfig {
+            nominal_cn0_db_hz: CN0,
+            noise_seed: Some(1),
             ..EngineConfig::default()
         };
         let broadcast = Broadcast::from_rinex(RINEX).unwrap();
         let start = Epoch::from_gpst_seconds(START);
-        let engine = Engine::new(&engine, &broadcast, start, &state).unwrap();
-        let (radio, monitor, receiver) = open_loopback(&Options::new(L1_HZ), RX_GAIN).unwrap();
+        let engine = Engine::new(config, broadcast, start, &state).unwrap();
+        let (radio, monitor, receiver) =
+            B200::open_loopback(&B200Options::new(L1_HZ), RX_GAIN).unwrap();
         let recording = Recording::start(receiver, out);
         let open = move || Ok::<_, String>((radio, monitor));
         let motion = still(state, HostTime::now());
         Self {
             rf: RfThread::spawn(power, open).unwrap(),
             signal: Signal::new(engine, motion),
-            ahead: Ahead::new(LEAD),
+            scheduler: BlockScheduler::new(LEAD),
             state,
             recording,
             report: None,
@@ -119,27 +120,29 @@ impl Rig {
     /// A 10 ms cycle.
     fn step(&mut self, session: Option<Session>) {
         let now = HostTime::now();
-        self.signal.apply(still(self.state, now));
+        self.signal.update_motion(still(self.state, now));
         if let Some(session) = session {
-            self.rf.send(Input::Armed(session, now));
+            let _ = self.rf.send(SenderInput::Armed(session, now));
         }
         self.report = self.rf.report().unwrap().or(self.report);
         if let Some(mark) = self.report.and_then(|report| report.mark) {
-            while let Some(next) = self.ahead.next(&mark, now.wall) {
-                let block = self.signal.make(now.wall, &next).unwrap();
-                assert!(self.rf.queue(Queued {
-                    run: block.run,
-                    first: block.first,
-                    valid: block.valid,
-                    samples: block.samples.to_vec(),
-                }));
+            while let Some(next) = self.scheduler.next_block(mark, now.wall) {
+                let block = self.signal.next_block(now.wall, &next);
+                self.rf
+                    .queue(QueuedBlock {
+                        run: block.run,
+                        first_sample: block.first_sample,
+                        valid: block.valid,
+                        samples: block.samples.to_vec(),
+                    })
+                    .unwrap();
             }
         }
         let radio = self.report.map(|report| report.radio);
         if session.is_some() && self.began.elapsed() > Duration::from_secs(10) {
             assert_eq!(
                 radio.map(|radio| radio.rf),
-                Some(Ok(())),
+                Some(RfState::Active),
                 "the RF is not on"
             );
         }
@@ -160,8 +163,8 @@ fn still(state: VehicleState, now: HostTime) -> Motion {
     Motion {
         time: now.wall,
         state,
-        vel_ecef: V3::zeros(),
-        rate_body: V3::zeros(),
+        vel_ecef: Vec3::zeros(),
+        rate_body: Vec3::zeros(),
     }
 }
 
@@ -212,9 +215,9 @@ impl Recording {
 fn read(mut receiver: B200Receiver, filled: &SyncSender<Vec<Iq16>>, stop: &AtomicBool) {
     receiver.start().unwrap();
     while !stop.load(Ordering::Relaxed) {
-        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        let mut iq = vec![Iq16::ZERO; STEP_SAMPLES];
         let heard = receiver.read(&mut iq).unwrap();
-        let radio::Heard::Samples { count, .. } = heard else {
+        let radio::RxRead::Samples { count, .. } = heard else {
             panic!("the radio should hear every sample, not {heard:?}");
         };
         iq.truncate(count);
@@ -224,7 +227,7 @@ fn read(mut receiver: B200Receiver, filled: &SyncSender<Vec<Iq16>>, stop: &Atomi
 
 fn write(full: &Receiver<Vec<Iq16>>, mut out: impl Write, heard: &std::sync::Mutex<Heard>) {
     for iq in full {
-        write_iq(&mut out, &iq).unwrap();
+        Iq16::write_slice_ne(&iq, &mut out).unwrap();
         let power: f64 = iq.iter().map(power).sum();
         let mut heard = heard.lock().unwrap();
         heard.0 += power;
@@ -258,17 +261,13 @@ fn scratch(name: &str) -> (Scratch, PathBuf) {
 fn test_silent_loopback_keeps_up() {
     let (_dir, file) = scratch("silent");
     // It is never armed, so the gain stays at zero.
-    let plan = PowerPlan {
-        attenuation: 30.0,
-        level: LEVEL,
-        signal: SIGNAL_DBFS,
-    };
+    let plan = PowerPlan::new(Db(30.0), Dbm(LEVEL), Dbfs(SIGNAL_DBFS)).unwrap();
     let mut rig = Rig::new(plan, &file);
     let power = rig.run(SILENT, None);
     println!("heard {:.1} dB below full scale", -level(power));
     rig.finish();
     let samples = file.metadata().unwrap().len() / 4;
-    let seconds = samples as f64 / SAMPLE_RATE as f64;
+    let seconds = samples as f64 / SAMPLE_RATE_HZ as f64;
     println!("heard {seconds:.1} s of signal");
     assert!(seconds > SILENT.as_secs_f64() - 1.0);
 }
@@ -278,19 +277,18 @@ fn test_silent_loopback_keeps_up() {
 #[ignore = "needs a B200, an attenuator, and GNSS-SDR"]
 fn test_loopback_is_decoded() {
     let fitted = std::env::var("METOR_GPS_ATTENUATION");
-    let attenuation = fitted.ok().and_then(|db| db.parse().ok());
-    let plan = PowerPlan {
-        attenuation: attenuation.expect("METOR_GPS_ATTENUATION should say what is fitted (dB)"),
-        level: LEVEL,
-        signal: SIGNAL_DBFS,
-    };
-    let gain = plan.gain().unwrap();
+    let attenuation = fitted
+        .ok()
+        .and_then(|db| db.parse().ok())
+        .expect("METOR_GPS_ATTENUATION should say what is fitted (dB)");
+    let plan = PowerPlan::new(Db(attenuation), Dbm(LEVEL), Dbfs(SIGNAL_DBFS)).unwrap();
+    let gain = plan.gain().as_f64();
     println!("sending with a gain of {gain:.1} dB");
 
     let (dir, file) = scratch("loopback");
     let mut rig = Rig::new(plan, &file);
     let before = rig.run(BEFORE, None);
-    let during = rig.run(ARMED, Some(Session(1)));
+    let during = rig.run(ARMED, Some(Session::new(1)));
     let after = rig.run(AFTER, None);
     rig.finish();
     check_levels(before, during, after);
@@ -311,7 +309,7 @@ fn check_levels(before: f64, during: f64, after: f64) {
 fn check_fixes(printed: &str) {
     let fixes = read_fixes(printed);
     let truth = site(PLACE).to_ecef();
-    let error = |fix: &V3| -> f64 { (*fix - truth).norm().into_buf() };
+    let error = |fix: &Vec3| -> f64 { (*fix - truth).norm().into_buf() };
     let errors: Vec<f64> = fixes.values().map(error).collect();
     let close = errors.iter().filter(|error| **error <= TOLERANCE).count();
     let worst = errors.iter().copied().fold(0.0, f64::max);

@@ -1,6 +1,7 @@
-//! The `ublox` sequence.
+//! The `ublox` FSW sequence driver.
 
 use std::cell::Cell;
+use std::fmt;
 use std::time::Duration;
 
 use futures_lite::future;
@@ -8,52 +9,104 @@ use metor_fsw_3::io::{Backoff, Buf, Cap, Handle, IoError, Uart};
 use metor_fsw_3::{
     FrameMap, IoInit, Log, MakeError, Output, ParamError, Seq, SeqError, Timestamp, sequence,
 };
+use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
 
-use metor_gnss_contracts::{GnssFix, GnssSky};
-
-use crate::frames::{self, fix};
-use crate::nav::{Pvt, satellites};
+use crate::nav::{NavSat, Pvt};
 use crate::settings::{Settings, UbloxParams};
-use crate::ubx::{ACK, CFG_VALSET, Deframer, MAX_PUSH, Message, NAV_PVT, NAV_SAT};
+use crate::ubx::{Ack, Deframer, MAX_PUSH_LEN, Message, MessageId};
 
-/// How long the receiver has to answer.
-const ANSWER: Duration = Duration::from_secs(1);
-/// How long it needs after changing constellations.
-const SETTLE: Duration = Duration::from_millis(500);
-/// The least time a connected receiver must be silent for to be lost.
-const QUIET: Duration = Duration::from_secs(3);
-/// How long to wait before setting it up again.
-const RETRY: Duration = Duration::from_secs(5);
+/// Maximum time to wait for a `UBX-ACK-ACK`/`NAK` response.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Settling delay after applying constellation changes or issuing a cold start.
+const SETTLE_DELAY: Duration = Duration::from_millis(500);
+/// Minimum silence duration before a connected receiver is declared lost.
+const MIN_QUIET_TIMEOUT: Duration = Duration::from_secs(3);
+/// Delay before retrying receiver configuration after a setup failure.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-pub struct Ublox {
+/// Stateful driver for the `ublox` sequence.
+pub(crate) struct Ublox {
     settings: Settings,
-    quiet: Duration,
+    quiet_timeout: Duration,
     deframer: Deframer,
     rx: Option<Buf>,
     tx: Option<Buf>,
 }
 
+impl fmt::Debug for Ublox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ublox")
+            .field("settings", &self.settings)
+            .field("quiet_timeout", &self.quiet_timeout)
+            .field("deframer", &self.deframer)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Ublox {
     pub(crate) fn new(params: UbloxParams, io: &mut IoInit) -> Result<Self, MakeError> {
-        let settings = Settings::new(&params).map_err(ParamError::Decode)?;
+        let settings = Settings::from_params(&params)
+            .map_err(|error| ParamError::Decode(error.to_string()))?;
         Ok(Self {
-            quiet: QUIET.max(3 * Duration::from_millis(params.period_ms.into())),
-            deframer: Deframer::default(),
-            rx: Some(io.alloc(MAX_PUSH)?),
-            tx: Some(io.alloc(settings.longest())?),
+            quiet_timeout: MIN_QUIET_TIMEOUT.max(3 * Duration::from_millis(params.period_ms.into())),
+            deframer: Deframer::new(),
+            rx: Some(io.alloc(MAX_PUSH_LEN)?),
+            tx: Some(io.alloc(settings.max_message_len())?),
             settings,
         })
     }
 }
 
-/// What the two halves of a connection tell each other.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AckStatus {
+    #[default]
+    Pending,
+    Accepted,
+    Refused,
+}
+
+/// Shared coordination flags between the concurrent read and setup tasks on an
+/// open UART connection.
+#[derive(Debug, Default)]
 struct Link {
-    /// The receiver's last answer, and whether it agreed.
-    answer: Cell<Option<bool>>,
-    /// The receiver is set up.
+    ack: Cell<AckStatus>,
     ready: Cell<bool>,
     lost: Cell<bool>,
+}
+
+impl Link {
+    fn reset_ack(&self) {
+        self.ack.set(AckStatus::Pending);
+    }
+
+    fn record_ack(&self, ack: Ack) {
+        if ack.target() == MessageId::CFG_VALSET {
+            self.ack.set(match ack {
+                Ack::Ack(_) => AckStatus::Accepted,
+                Ack::Nak(_) => AckStatus::Refused,
+            });
+        }
+    }
+
+    fn ack_status(&self) -> AckStatus {
+        self.ack.get()
+    }
+
+    fn mark_ready(&self) {
+        self.ready.set(true);
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
+    fn mark_lost(&self) {
+        self.lost.set(true);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.get()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,29 +124,44 @@ enum SetupError {
 }
 
 #[sequence]
-/// Sets the receiver up, then writes each fix and the satellites it hears. A
-/// lost port is connected and set up again.
-pub async fn ublox(
-    #[state] s: &mut Ublox,
+/// Configures a u-blox receiver over UART and publishes its navigation fixes
+/// and tracked satellites. Automatically reconnects and reconfigures if the
+/// port is lost.
+pub(crate) async fn ublox(
+    #[state] state: &mut Ublox,
     seq: &Seq,
     uart: &Cap<Uart>,
     gnss_fix: &mut Output<GnssFix>,
     gnss_sky: &mut Output<GnssSky>,
 ) -> Result<(), SeqError> {
-    let (Some(mut rx), Some(mut tx)) = (s.rx.take(), s.tx.take()) else {
+    let (Some(mut rx), Some(mut tx)) = (state.rx.take(), state.tx.take()) else {
         return Err(SeqError::Failed("the driver's buffers are taken".into()));
     };
-    let mut out = Outputs { gnss_fix, gnss_sky };
+    let mut outputs = Outputs { gnss_fix, gnss_sky };
     let mut backoff = Backoff::doubling();
     loop {
         match uart.connect().await {
             Ok(port) => {
                 let link = Link::default();
-                s.deframer.clear();
-                let reading = read(seq, &port, rx, &mut s.deframer, &mut out, &link, s.quiet);
-                let writing = set_up(seq, &port, tx, &s.settings, &link);
-                (rx, tx) = future::zip(reading, writing).await;
-                if link.ready.get() {
+                state.deframer.clear();
+                let reader = PortReader {
+                    seq,
+                    port: &port,
+                    rx,
+                    deframer: &mut state.deframer,
+                    outputs: &mut outputs,
+                    link: &link,
+                    quiet_timeout: state.quiet_timeout,
+                };
+                let writer = SetupWriter {
+                    seq,
+                    port: &port,
+                    tx: Some(tx),
+                    settings: &state.settings,
+                    link: &link,
+                };
+                (rx, tx) = future::zip(reader.run(), writer.run()).await;
+                if link.is_ready() {
                     backoff.reset();
                 }
                 let _ = port.close().await;
@@ -104,68 +172,55 @@ pub async fn ublox(
     }
 }
 
-/// Reads until the port is lost. An idle port may read as empty, and so may an
-/// unplugged one, so it is lost once it is `quiet` for so long.
-async fn read(
-    seq: &Seq<'_>,
-    port: &Handle<Uart>,
-    mut rx: Buf,
-    deframer: &mut Deframer,
-    out: &mut Outputs<'_>,
-    link: &Link,
-    quiet: Duration,
-) -> Buf {
-    let quiet_us = i64::try_from(quiet.as_micros()).unwrap_or(i64::MAX);
-    let mut heard = seq.now();
-    loop {
-        let (read, back) = port.read(rx).await;
-        rx = back;
-        let is_quiet = seq.now().0.saturating_sub(heard.0) > quiet_us;
-        match read {
-            Ok(0) if is_quiet => {
-                Log.fault("ublox_quiet", "the receiver has gone quiet");
-                break;
-            }
-            Ok(0) => {
-                seq.next_cycle().await;
-            }
-            Ok(_) => {
-                heard = seq.now();
-                deframer.push(&rx);
-            }
-            Err(error) if error.is_lost() => {
-                Log.fault("ublox_lost", error);
-                break;
-            }
-            Err(error) => {
-                Log.fault("ublox_read", error);
-                if is_quiet {
-                    break;
-                }
-                seq.next_cycle().await;
-            }
-        }
-        while let Some(message) = deframer.next_message() {
-            hear(&message, seq.now(), out, link);
-        }
-    }
-    link.lost.set(true);
-    rx
+struct PortReader<'a, 's, 'o> {
+    seq: &'a Seq<'s>,
+    port: &'a Handle<Uart>,
+    rx: Buf,
+    deframer: &'a mut Deframer,
+    outputs: &'a mut Outputs<'o>,
+    link: &'a Link,
+    quiet_timeout: Duration,
 }
 
-/// Acts on a message. Fixes from before the receiver was set up are not of
-/// the sky it will hear.
-fn hear(message: &Message, now: Timestamp, out: &mut Outputs<'_>, link: &Link) {
-    if message.answers() == Some(CFG_VALSET) {
-        link.answer.set(Some(message.kind == ACK));
-    }
-    if !link.ready.get() {
-        return;
-    }
-    match message.kind {
-        NAV_PVT => out.write_fix(message.payload, now),
-        NAV_SAT => out.write_sky(message.payload, now),
-        _ => {}
+impl PortReader<'_, '_, '_> {
+    /// Reads until the port is lost or silent past `quiet_timeout`.
+    async fn run(mut self) -> Buf {
+        let quiet_us = i64::try_from(self.quiet_timeout.as_micros()).unwrap_or(i64::MAX);
+        let mut last_heard = self.seq.now();
+        loop {
+            let (read, back) = self.port.read(self.rx).await;
+            self.rx = back;
+            let is_quiet = self.seq.now().0.saturating_sub(last_heard.0) > quiet_us;
+            match read {
+                Ok(0) if is_quiet => {
+                    Log.fault("ublox_quiet", "the receiver has gone quiet");
+                    break;
+                }
+                Ok(0) => {
+                    self.seq.next_cycle().await;
+                }
+                Ok(_) => {
+                    last_heard = self.seq.now();
+                    let _ = self.deframer.push(&self.rx);
+                }
+                Err(error) if error.is_lost() => {
+                    Log.fault("ublox_lost", error);
+                    break;
+                }
+                Err(error) => {
+                    Log.fault("ublox_read", error);
+                    if is_quiet {
+                        break;
+                    }
+                    self.seq.next_cycle().await;
+                }
+            }
+            while let Some(message) = self.deframer.next_message() {
+                self.outputs.handle_message(self.link, &message, self.seq.now());
+            }
+        }
+        self.link.mark_lost();
+        self.rx
     }
 }
 
@@ -175,29 +230,52 @@ struct Outputs<'a> {
 }
 
 impl Outputs<'_> {
+    /// Processes one deframed UBX message. Fixes emitted before configuration
+    /// completes are discarded so stale sky state is never published.
+    fn handle_message(&mut self, link: &Link, message: &Message<'_>, now: Timestamp) {
+        if let Some(ack) = message.as_ack() {
+            link.record_ack(ack);
+        }
+        if !link.is_ready() {
+            return;
+        }
+        match message.id {
+            MessageId::NAV_PVT => self.write_fix(message.payload, now),
+            MessageId::NAV_SAT => self.write_sky(message.payload, now),
+            _ => {}
+        }
+    }
     fn write_fix(&mut self, payload: &[u8], now: Timestamp) {
-        if let Some(pvt) = Pvt::decode(payload) {
-            let _ = self.gnss_fix.write(&fix(now, &pvt));
+        if let Ok(pvt) = Pvt::decode(payload) {
+            let _ = self.gnss_fix.write(&pvt.to_gnss_fix(now));
         }
     }
 
     fn write_sky(&mut self, payload: &[u8], now: Timestamp) {
-        let Some(heard) = satellites(payload) else {
+        let Ok(satellites) = NavSat::decode(payload) else {
             return;
         };
-        let gps = || heard.clone().filter(|satellite| satellite.gps);
+        let mut gps_sats = Vec::new();
+        let mut other_count = 0u64;
+        for satellite in satellites.filter(|sat| sat.cn0_db_hz > 0) {
+            if satellite.is_gps() {
+                gps_sats.push((satellite.sv_id, GnssSatellite::from(satellite)));
+            } else {
+                other_count += 1;
+            }
+        }
         let fixed = GnssSky {
             timestamp: now,
-            others: heard.clone().filter(|satellite| !satellite.gps).count() as u64,
+            others: other_count,
             gps: FrameMap::EMPTY,
         };
         let _ = self.gnss_sky.write_with(&fixed, |w| {
             w.map(
                 |f| &f.gps,
-                gps().count(),
+                gps_sats.len(),
                 |m| {
-                    for satellite in gps() {
-                        m.insert(satellite.id, &frames::satellite(satellite))?;
+                    for (prn, satellite) in &gps_sats {
+                        m.insert(*prn, satellite)?;
                     }
                     Ok(())
                 },
@@ -206,120 +284,90 @@ impl Outputs<'_> {
     }
 }
 
-/// Sets the receiver up, trying until it works or the port is lost.
-async fn set_up(
-    seq: &Seq<'_>,
-    port: &Handle<Uart>,
-    mut tx: Buf,
-    settings: &Settings,
-    link: &Link,
-) -> Buf {
-    while !link.lost.get() {
-        let result;
-        (result, tx) = try_set_up(seq, port, tx, settings, link).await;
-        match result {
-            Ok(()) => {
-                link.ready.set(true);
-                break;
+struct SetupWriter<'a, 's> {
+    seq: &'a Seq<'s>,
+    port: &'a Handle<Uart>,
+    tx: Option<Buf>,
+    settings: &'a Settings,
+    link: &'a Link,
+}
+
+impl SetupWriter<'_, '_> {
+    /// Applies receiver settings, retrying until configuration succeeds or the
+    /// port is lost.
+    async fn run(mut self) -> Buf {
+        while !self.link.is_lost() {
+            match self.apply_settings().await {
+                Ok(()) => {
+                    self.link.mark_ready();
+                    break;
+                }
+                Err(SetupError::Lost) => break,
+                Err(error) if !self.link.is_lost() => Log.fault("ublox_setup", error.to_string()),
+                Err(_) => break,
             }
-            Err(SetupError::Lost) => break,
-            Err(error) if !link.lost.get() => Log.fault("ublox_setup", error.to_string()),
-            Err(_) => break,
+            let _ = self.seq.wait_for(RETRY_DELAY, || self.link.is_lost()).await;
         }
-        let _ = seq.wait_for(RETRY, || link.lost.get()).await;
+        self.tx.expect("TX buffer is always restored after write")
     }
-    tx
-}
 
-async fn try_set_up(
-    seq: &Seq<'_>,
-    port: &Handle<Uart>,
-    mut tx: Buf,
-    settings: &Settings,
-    link: &Link,
-) -> (Result<(), SetupError>, Buf) {
-    for message in &settings.answered {
-        let result;
-        (result, tx) = ask(seq, port, tx, message, link).await;
-        if let Err(error) = result {
-            return (Err(error), tx);
+    async fn apply_settings(&mut self) -> Result<(), SetupError> {
+        for message in &self.settings.answered {
+            self.send_and_await_ack(message).await?;
+            self.wait_or_lost(SETTLE_DELAY).await?;
         }
-        if let Err(error) = pause(seq, SETTLE, link).await {
-            return (Err(error), tx);
+        if let Some(restart) = &self.settings.restart {
+            self.write_all(restart).await?;
+            self.wait_or_lost(SETTLE_DELAY).await?;
         }
+        Ok(())
     }
-    if let Some(restart) = &settings.restart {
-        let result;
-        (result, tx) = send(seq, port, tx, restart, link).await;
-        if let Err(error) = result {
-            return (Err(error), tx);
-        }
-        if let Err(error) = pause(seq, SETTLE, link).await {
-            return (Err(error), tx);
-        }
-    }
-    (Ok(()), tx)
-}
 
-/// Sends a message, and waits for the receiver to agree to it.
-async fn ask(
-    seq: &Seq<'_>,
-    port: &Handle<Uart>,
-    tx: Buf,
-    message: &[u8],
-    link: &Link,
-) -> (Result<(), SetupError>, Buf) {
-    link.answer.set(None);
-    let (sent, tx) = send(seq, port, tx, message, link).await;
-    if let Err(error) = sent {
-        return (Err(error), tx);
+    /// Transmits `message` and waits for an `ACK`/`NAK` response.
+    async fn send_and_await_ack(&mut self, message: &[u8]) -> Result<(), SetupError> {
+        self.link.reset_ack();
+        self.write_all(message).await?;
+        let answered = || self.link.is_lost() || self.link.ack_status() != AckStatus::Pending;
+        let _ = self.seq.wait_for(ANSWER_TIMEOUT, answered).await;
+        match self.link.ack_status() {
+            AckStatus::Accepted => Ok(()),
+            AckStatus::Refused => Err(SetupError::Refused),
+            AckStatus::Pending if self.link.is_lost() => Err(SetupError::Lost),
+            AckStatus::Pending => Err(SetupError::NoAnswer),
+        }
     }
-    let answered = || link.lost.get() || link.answer.get().is_some();
-    let _ = seq.wait_for(ANSWER, answered).await;
-    let result = match link.answer.get() {
-        Some(true) => Ok(()),
-        Some(false) => Err(SetupError::Refused),
-        None if link.lost.get() => Err(SetupError::Lost),
-        None => Err(SetupError::NoAnswer),
-    };
-    (result, tx)
-}
 
-async fn pause(seq: &Seq<'_>, time: Duration, link: &Link) -> Result<(), SetupError> {
-    let _ = seq.wait_for(time, || link.lost.get()).await;
-    if link.lost.get() {
-        return Err(SetupError::Lost);
+    async fn wait_or_lost(&self, duration: Duration) -> Result<(), SetupError> {
+        let _ = self.seq.wait_for(duration, || self.link.is_lost()).await;
+        if self.link.is_lost() {
+            return Err(SetupError::Lost);
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Sends every byte of `message`, canceling cleanly if the port is lost.
-async fn send(
-    seq: &Seq<'_>,
-    port: &Handle<Uart>,
-    mut tx: Buf,
-    mut rest: &[u8],
-    link: &Link,
-) -> (Result<(), SetupError>, Buf) {
-    while !rest.is_empty() {
-        tx.fill(rest);
-        let mut pending = port.write(tx);
-        let (sent, back) = loop {
-            if let Some(done) = pending.poll() {
-                break done;
+    /// Writes every byte of `message`, canceling cleanly if the port is lost.
+    async fn write_all(&mut self, mut remaining: &[u8]) -> Result<(), SetupError> {
+        while !remaining.is_empty() {
+            let mut tx = self.tx.take().expect("TX buffer present before write");
+            tx.fill(remaining);
+            let mut pending = self.port.write(tx);
+            let (sent, back) = loop {
+                if let Some(done) = pending.poll() {
+                    break done;
+                }
+                if self.link.is_lost() {
+                    pending.cancel();
+                }
+                self.seq.next_cycle().await;
+            };
+            self.tx = Some(back);
+            match sent {
+                Ok(0) => return Err(SetupError::ZeroWrite),
+                Ok(n) => remaining = &remaining[n.min(remaining.len())..],
+                Err(_) if self.link.is_lost() => return Err(SetupError::Lost),
+                Err(error) => return Err(error.into()),
             }
-            if link.lost.get() {
-                pending.cancel();
-            }
-            seq.next_cycle().await;
-        };
-        tx = back;
-        match sent {
-            Ok(0) => return (Err(SetupError::ZeroWrite), tx),
-            Ok(n) => rest = &rest[n.min(rest.len())..],
-            Err(_) if link.lost.get() => return (Err(SetupError::Lost), tx),
-            Err(error) => return (Err(error.into()), tx),
         }
+        Ok(())
     }
-    (Ok(()), tx)
 }

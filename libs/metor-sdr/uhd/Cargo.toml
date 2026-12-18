@@ -11,6 +11,7 @@ description = "A USRP B200, as a software-defined radio"
 workspace = true
 
 [dependencies]
+libc = "0.2"
 libloading = "0.8"
 metor-sdr = { path = ".." }
 thiserror = "2.0"

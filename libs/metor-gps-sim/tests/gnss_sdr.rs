@@ -8,13 +8,9 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use metor_gps_sim::broadcast::Klobuchar;
-use metor_gps_sim::engine::STEP_SAMPLES;
-use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::iq::write_iq;
 use metor_gps_sim::{
-    Antenna, Broadcast, Engine, EngineConfig, Epoch, Faults, GainPattern, Iq16, Prn, Quat, V3,
-    VehicleState,
+    Antenna, Broadcast, Engine, EngineConfig, Epoch, GainPattern, GainPoint, Geodetic, Iq16,
+    Klobuchar, Prn, Quaternion, STEP_SAMPLES, Vec3, VehicleState,
 };
 use receiver::{Fixes, Scratch, Strengths, decode, observations, read_fixes, read_strengths, site};
 
@@ -46,7 +42,7 @@ struct Scenario {
     /// The vehicle, so many seconds after the start.
     motion: Box<dyn Fn(f64) -> VehicleState>,
     /// Where the antenna is when the vehicle is at a state.
-    antenna: fn(&VehicleState) -> V3,
+    antenna: fn(&VehicleState) -> Vec3,
     doppler: u32,
     /// The largest error allowed in a fix (m).
     tolerance: f64,
@@ -81,13 +77,13 @@ fn fixed(name: &'static str, place: [f64; 3]) -> Scenario {
 }
 
 /// A noisy signal to a patch antenna on top of the vehicle.
-fn noisy(lever_arm: V3) -> EngineConfig {
-    let gain = [(0.0, 0.0), (60.0, -4.0), (90.0, -6.0), (120.0, -10.0)];
-    let gain = gain.map(|(angle, gain): (f64, f64)| (angle.to_radians(), gain));
-    let gain = GainPattern::new(gain.to_vec()).unwrap();
+fn noisy(lever_arm: Vec3) -> EngineConfig {
+    let gain = [(0.0, 0.0), (60.0, -4.0), (90.0, -6.0), (120.0, -10.0)]
+        .map(|(angle, gain)| GainPoint::from_degrees(angle, gain));
+    let gain = GainPattern::new(gain).unwrap();
     EngineConfig {
-        antenna: Antenna::new(lever_arm, V3::from_buf([0.0, 0.0, 1.0]), gain).unwrap(),
-        noise: Some(1),
+        antenna: Antenna::new(lever_arm, Vec3::from_buf([0.0, 0.0, 1.0]), gain).unwrap(),
+        noise_seed: Some(1),
         ..Default::default()
     }
 }
@@ -101,14 +97,14 @@ fn circling(seconds: f64) -> VehicleState {
     const RADIUS: f64 = 600.0;
     const BANK: f64 = 31.0;
     let center = Geodetic {
-        altitude: 500.0,
+        altitude_m: 500.0,
         ..site(TOKYO)
     };
     let angle = SPEED / RADIUS * seconds;
     let (sin, cos) = angle.sin_cos();
-    let enu = V3::from_buf([RADIUS * cos, RADIUS * sin, 0.0]);
-    let heading = Quat::from_axis_angle(V3::from_buf([0.0, 0.0, 1.0]), angle + FRAC_PI_2);
-    let bank = Quat::from_axis_angle(V3::from_buf([1.0, 0.0, 0.0]), -BANK.to_radians());
+    let enu = Vec3::from_buf([RADIUS * cos, RADIUS * sin, 0.0]);
+    let heading = Quaternion::from_axis_angle(Vec3::from_buf([0.0, 0.0, 1.0]), angle + FRAC_PI_2);
+    let bank = Quaternion::from_axis_angle(Vec3::from_buf([1.0, 0.0, 0.0]), -BANK.to_radians());
     VehicleState {
         pos_ecef: center.to_ecef() + center.enu_to_ecef() * enu,
         body_to_ecef: center.enu_to_ecef() * heading * bank,
@@ -123,12 +119,12 @@ fn orbiting(seconds: f64) -> VehicleState {
     let earth = 7.292_115e-5 * seconds;
     let (sin_i, cos_i) = INCLINATION.to_radians().sin_cos();
     let (x, y) = (RADIUS * angle.cos(), RADIUS * angle.sin());
-    let inertial = V3::from_buf([x, y * cos_i, y * sin_i]);
-    let axis = V3::from_buf([0.0, 0.0, 1.0]);
-    let pos_ecef = Quat::from_axis_angle(axis, -earth) * inertial;
+    let inertial = Vec3::from_buf([x, y * cos_i, y * sin_i]);
+    let axis = Vec3::from_buf([0.0, 0.0, 1.0]);
+    let pos_ecef = Quaternion::from_axis_angle(axis, -earth) * inertial;
     VehicleState {
         pos_ecef,
-        body_to_ecef: Geodetic::from_ecef(&pos_ecef).enu_to_ecef(),
+        body_to_ecef: Geodetic::from_ecef(pos_ecef).enu_to_ecef(),
     }
 }
 
@@ -155,9 +151,9 @@ fn test_tromso() {
 fn test_aircraft() {
     let result = check(&Scenario {
         name: "aircraft",
-        config: noisy(V3::from_buf(LEVER_ARM)),
+        config: noisy(Vec3::from_buf(LEVER_ARM)),
         motion: Box::new(circling),
-        antenna: |state| state.pos_ecef + state.body_to_ecef * V3::from_buf(LEVER_ARM),
+        antenna: |state| state.pos_ecef + state.body_to_ecef * Vec3::from_buf(LEVER_ARM),
         tolerance: 10.0,
         share: NOISY_SHARE,
         ..fixed("", TOKYO)
@@ -171,14 +167,11 @@ fn test_orbit() {
     let mut broadcast = rinex();
     // A receiver corrects for all of the ionosphere, and only some of it is
     // above this one, so it is kept thin.
-    broadcast.klobuchar = Klobuchar {
-        alpha: [0.0; 4],
-        beta: [0.0; 4],
-    };
+    broadcast.klobuchar = Klobuchar::default();
     check(&Scenario {
         name: "orbit",
         broadcast,
-        config: noisy(V3::from_buf([0.0; 3])),
+        config: noisy(Vec3::from_buf([0.0; 3])),
         motion: Box::new(orbiting),
         doppler: ORBITAL,
         tolerance: 10.0,
@@ -237,7 +230,7 @@ fn check(scenario: &Scenario) -> Checked {
         Err(error) => panic!("{name}: {error}"),
     }
 
-    let wrong = |second| truth(second) + V3::from_buf([30.0, 0.0, 0.0]);
+    let wrong = |second| truth(second) + Vec3::from_buf([30.0, 0.0, 0.0]);
     let wrong = compare(&fixes, wrong, scenario);
     assert!(wrong.is_err(), "{name}: a wrong path passed");
     Checked {
@@ -254,17 +247,17 @@ fn write_signal(path: &Path, scenario: &Scenario) -> Strengths {
         motion,
         ..
     } = scenario;
-    let mut engine = Engine::new(config, broadcast, start(), &motion(0.0)).unwrap();
+    let mut engine = Engine::new(config.clone(), broadcast.clone(), start(), &motion(0.0)).unwrap();
     let mut out = BufWriter::new(File::create(path).unwrap());
-    let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+    let mut iq = Box::new([Iq16::ZERO; STEP_SAMPLES]);
     let mut strengths = Strengths::new();
     for millis in 1..=SECONDS * 1_000 {
         let state = motion(f64::from(millis) * 1e-3);
-        engine.step(&state, &Faults::default(), &mut iq).unwrap();
-        write_iq(&mut out, &iq).unwrap();
+        engine.step(&state, &mut iq);
+        Iq16::write_slice_ne(&*iq, &mut out).unwrap();
         if millis % 1_000 == 0 {
             let views = engine.sky();
-            strengths.extend(views.map(|view| ((view.prn, millis / 1_000), view.cn0)));
+            strengths.extend(views.map(|view| ((view.prn, millis / 1_000), view.cn0_db_hz)));
         }
     }
     out.into_inner().unwrap();
@@ -274,7 +267,7 @@ fn write_signal(path: &Path, scenario: &Scenario) -> Strengths {
 /// Whether there are enough fixes, and enough of them are close.
 fn compare(
     fixes: &Fixes,
-    truth: impl Fn(f64) -> V3,
+    truth: impl Fn(f64) -> Vec3,
     scenario: &Scenario,
 ) -> Result<String, String> {
     if fixes.len() < MIN_FIXES {
@@ -282,7 +275,7 @@ fn compare(
     }
     let leap_seconds = f64::from(scenario.broadcast.utc.leap_seconds);
     let utc_start = (f64::from(SECOND) - leap_seconds).rem_euclid(DAY);
-    let error = |(second, fix): (&u32, &V3)| -> f64 {
+    let error = |(second, fix): (&u32, &Vec3)| -> f64 {
         let elapsed = (f64::from(*second) - utc_start).rem_euclid(DAY);
         (*fix - truth(elapsed)).norm().into_buf()
     };

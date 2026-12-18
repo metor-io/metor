@@ -1,4 +1,4 @@
-//! The standard constellation, for scenarios with no real data.
+//! Standard 24-satellite synthetic GPS constellation from the 2020 SPS Performance Standard.
 
 use std::f64::consts::{PI, TAU};
 use std::ops::Range;
@@ -6,13 +6,12 @@ use std::ops::Range;
 use hifitime::{TimeScale, TimeUnits};
 
 use crate::broadcast::{Klobuchar, UtcParams};
-use crate::consts::{EARTH_RATE, MU};
+use crate::consts::{EARTH_MU, EARTH_ROTATION_RATE_RAD_S};
+use crate::ephemeris::SatelliteClock;
 use crate::{Broadcast, Ephemeris, Epoch, Prn};
 
-/// Where each satellite is at the start of [`WEEK`]: the right ascension of
-/// its orbit's ascending node, and how far past the node it is (degrees).
-///
-/// From table 3.2-1 of the 2020 SPS performance standard.
+/// Nominal 24-slot orbital plane definitions at [`REFERENCE_WEEK`]:
+/// `(right_ascension_deg, argument_of_latitude_deg)` from Table 3.2-1 of the 2020 SPS PS.
 const SLOTS: [(f64, f64); 24] = [
     (288.85, 239.54),
     (288.85, 133.20),
@@ -39,79 +38,81 @@ const SLOTS: [(f64, f64); 24] = [
     (228.85, 76.62),
     (228.85, 106.76),
 ];
-/// The week the slots are given for.
-const WEEK: u32 = 1930;
-/// The right ascension of Greenwich then (degrees).
-const GREENWICH: f64 = 100.765;
-/// The orbits' radius (m), inclination (degrees), and node's drift (rad/s).
-const RADIUS: f64 = 26_559.7e3;
-const INCLINATION: f64 = 55.0;
-const NODE_DRIFT: f64 = -8.0e-9;
-/// Time from one ephemeris to the next (hours).
-const INTERVAL_HOURS: i64 = 2;
-/// UTC's reference time is sent in units of this (s).
-const UTC_STEP: u32 = 4_096;
+const REFERENCE_WEEK: u32 = 1930;
+/// Right ascension of Greenwich at the start of `REFERENCE_WEEK` (degrees).
+const GREENWICH_RA_DEG: f64 = 100.765;
+const ORBIT_RADIUS_M: f64 = 26_559.7e3;
+const INCLINATION_DEG: f64 = 55.0;
+const NODE_DRIFT_RAD_S: f64 = -8.0e-9;
+const EPHEMERIS_INTERVAL_HOURS: i64 = 2;
+/// Granularity of broadcast UTC reference time $t_{ot}$ (s).
+const UTC_TOT_STEP_S: u32 = 4_096;
 
 impl Broadcast {
-    /// The standard 24 satellites with perfect clocks, for a span of time.
+    /// Generates a synthetic 24-satellite GPS constellation with zero clock errors covering `span`.
+    #[must_use]
     pub fn synthetic(span: Range<Epoch>, klobuchar: Klobuchar) -> Self {
         let start = span.start.to_time_scale(TimeScale::GPST);
         Self {
             klobuchar,
-            utc: utc(start),
+            utc: synthetic_utc(start),
             ephemerides: reference_times(start, span.end)
-                .flat_map(|toe| Prn::all().zip(SLOTS).map(move |slot| ephemeris(slot, toe)))
+                .flat_map(|toe| Prn::all().zip(SLOTS).map(move |slot| synthetic_ephemeris(slot, toe)))
                 .collect(),
         }
     }
 }
 
-/// The ephemerides' times, from before `start` to after `end`.
+/// Ephemeris reference epochs spanning from before `start` through past `end`.
 fn reference_times(start: Epoch, end: Epoch) -> impl Iterator<Item = Epoch> {
-    let interval = INTERVAL_HOURS.hours();
+    let interval = EPHEMERIS_INTERVAL_HOURS.hours();
     let first = start.floor(interval);
     (0..)
         .map(move |n| first + interval * n)
         .take_while(move |toe| *toe < end + interval)
 }
 
-/// UTC with no offset from GPS time but the leap seconds.
-fn utc(t: Epoch) -> UtcParams {
-    /// How far GPS time is behind atomic time (s).
-    const GPS_BEHIND: f64 = 19.0;
-    let (week, nanos) = t.to_time_of_week();
+/// UTC parameters with zero fractional offset and accurate GPST–UTC leap seconds.
+fn synthetic_utc(epoch: Epoch) -> UtcParams {
+    /// Constant TAI − GPST offset (s).
+    const TAI_MINUS_GPST_S: f64 = 19.0;
+    let (week, nanos) = epoch.to_time_of_week();
     let second = (nanos / 1_000_000_000) as u32;
     UtcParams {
         a0: 0.0,
         a1: 0.0,
-        tot: second - second % UTC_STEP,
+        tot: second - second % UTC_TOT_STEP_S,
         week,
-        leap_seconds: (t.leap_seconds(true).unwrap_or(GPS_BEHIND) - GPS_BEHIND) as i8,
+        leap_seconds: (epoch.leap_seconds(true).unwrap_or(TAI_MINUS_GPST_S) - TAI_MINUS_GPST_S)
+            as i8,
     }
 }
 
-fn ephemeris((prn, (node, latitude)): (Prn, (f64, f64)), toe: Epoch) -> Ephemeris {
-    let elapsed = (toe - Epoch::from_time_of_week(WEEK, 0, TimeScale::GPST)).to_seconds();
+fn synthetic_ephemeris((prn, (node_deg, latitude_deg)): (Prn, (f64, f64)), toe: Epoch) -> Ephemeris {
+    let elapsed = (toe - Epoch::from_time_of_week(REFERENCE_WEEK, 0, TimeScale::GPST)).to_seconds();
     let (_, nanos) = toe.to_time_of_week();
-    let longitude = (node - GREENWICH).to_radians() + (NODE_DRIFT - EARTH_RATE) * elapsed;
-    let issue = issue(toe);
+    let longitude = (node_deg - GREENWICH_RA_DEG).to_radians()
+        + (NODE_DRIFT_RAD_S - EARTH_ROTATION_RATE_RAD_S) * elapsed;
+    let issue = issue_number(toe);
     Ephemeris {
         prn,
         toe,
         toc: toe,
-        clock: [0.0; 3],
+        clock: SatelliteClock::default(),
         tgd: 0.0,
         iode: issue,
         iodc: u16::from(issue),
         health: 0,
         accuracy: 2.0,
-        sqrt_a: RADIUS.sqrt(),
+        sqrt_a: ORBIT_RADIUS_M.sqrt(),
         eccentricity: 0.0,
-        m0: wrapped(latitude.to_radians() + (MU / RADIUS.powi(3)).sqrt() * elapsed),
+        m0: wrap_pi(
+            latitude_deg.to_radians() + (EARTH_MU / ORBIT_RADIUS_M.powi(3)).sqrt() * elapsed,
+        ),
         delta_n: 0.0,
-        omega0: wrapped(longitude + EARTH_RATE * nanos as f64 * 1e-9),
-        omega_dot: NODE_DRIFT,
-        i0: INCLINATION.to_radians(),
+        omega0: wrap_pi(longitude + EARTH_ROTATION_RATE_RAD_S * nanos as f64 * 1e-9),
+        omega_dot: NODE_DRIFT_RAD_S,
+        i0: INCLINATION_DEG.to_radians(),
         i_dot: 0.0,
         perigee: 0.0,
         cuc: 0.0,
@@ -123,16 +124,16 @@ fn ephemeris((prn, (node, latitude)): (Prn, (f64, f64)), toe: Epoch) -> Ephemeri
     }
 }
 
-/// A number that differs between ephemerides near each other.
-fn issue(toe: Epoch) -> u8 {
+/// Issue-of-data number that varies cleanly between adjacent ephemeris blocks.
+fn issue_number(toe: Epoch) -> u8 {
     let (week, nanos) = toe.to_time_of_week();
-    let in_week = nanos / (INTERVAL_HOURS as u64 * 3_600_000_000_000);
+    let in_week = nanos / (EPHEMERIS_INTERVAL_HOURS as u64 * 3_600_000_000_000);
     ((u64::from(week) * 84 + in_week) % 240) as u8
 }
 
-/// The same angle, from -π to π.
-fn wrapped(angle: f64) -> f64 {
-    (angle + PI).rem_euclid(TAU) - PI
+/// Wraps an angle in radians into `[-π, π)`.
+fn wrap_pi(angle_rad: f64) -> f64 {
+    (angle_rad + PI).rem_euclid(TAU) - PI
 }
 
 #[cfg(test)]
@@ -140,38 +141,31 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::*;
-    use crate::V3;
-    use crate::geodesy::{Geodetic, LookAngles};
-
-    const KLOBUCHAR: Klobuchar = Klobuchar {
-        alpha: [0.0; 4],
-        beta: [0.0; 4],
-    };
+    use crate::Vec3;
+    use crate::geodesy::Geodetic;
 
     fn gps(week: u32, seconds: u64) -> Epoch {
         Epoch::from_time_of_week(week, seconds * 1_000_000_000, TimeScale::GPST)
     }
 
     fn synthetic(start: Epoch) -> Broadcast {
-        Broadcast::synthetic(start..start + 1.days(), KLOBUCHAR)
+        Broadcast::synthetic(start..start + 1.days(), Klobuchar::default())
     }
 
     #[test]
     fn test_slots_cross_the_equator_where_the_standard_says() {
-        // The standard's longitudes of a northward crossing, or the one half
-        // a turn from it.
         const CROSSINGS: [f64; 24] = [
             127.85, 74.68, 179.63, 14.69, 94.27, 140.46, 28.78, 155.98, 169.73, 119.69, 103.62,
             54.57, 61.40, 126.51, 11.37, 77.47, 152.31, 25.09, 86.82, 40.63, 53.23, 106.40, 166.39,
             1.46,
         ];
-        let start = gps(WEEK, 0);
+        let start = gps(REFERENCE_WEEK, 0);
         let broadcast = synthetic(start);
         for (n, expected) in CROSSINGS.into_iter().enumerate() {
-            let since = SLOTS[n].1.to_radians() / (MU / RADIUS.powi(3)).sqrt();
+            let since = SLOTS[n].1.to_radians() / (EARTH_MU / ORBIT_RADIUS_M.powi(3)).sqrt();
             let [x, y, z] = broadcast.ephemerides[n]
-                .at(start, since)
-                .pos_ecef
+                .state_before(start, since)
+                .position_ecef
                 .into_buf();
             assert_abs_diff_eq!(z, 0.0, epsilon = 1.0);
             let error = y.atan2(x).to_degrees() - expected;
@@ -188,7 +182,7 @@ mod tests {
                 let all: Vec<&Ephemeris> = of_prn.collect();
                 for pair in all.windows(2) {
                     let middle = pair[0].toe + 1.hours();
-                    let at = |eph: &Ephemeris| eph.at(middle, 0.0).pos_ecef;
+                    let at = |eph: &Ephemeris| eph.state_before(middle, 0.0).position_ecef;
                     let error: f64 = (at(pair[0]) - at(pair[1])).norm().into_buf();
                     assert!(error < 1.0, "{error} m");
                     assert_ne!(pair[0].iode, pair[1].iode);
@@ -203,15 +197,14 @@ mod tests {
         let broadcast = synthetic(start);
         for (lat, lon, hour) in sites_and_hours() {
             let t = start + hour.hours();
-            let site = Geodetic {
-                latitude: f64::from(lat).to_radians(),
-                longitude: f64::from(lon).to_radians(),
-                altitude: 0.0,
-            };
+            let site = Geodetic::from_degrees(f64::from(lat), f64::from(lon), 0.0);
             let elevation = |prn| {
-                let sat = broadcast.nearest(prn, t)?.at(t, 0.0).pos_ecef;
-                let line: V3 = sat - site.to_ecef();
-                Some(LookAngles::of(&line, &site).elevation)
+                let sat = broadcast
+                    .nearest_ephemeris(prn, t)?
+                    .state_before(t, 0.0)
+                    .position_ecef;
+                let line: Vec3 = sat - site.to_ecef();
+                Some(site.look_angles_along(line).elevation_rad)
             };
             let seen = Prn::all().filter_map(elevation);
             let count = seen
@@ -234,7 +227,7 @@ mod tests {
             let broadcast = synthetic(start);
             assert_eq!(broadcast.utc.leap_seconds, leap_seconds, "week {week}");
             for t in [start, start + 1.days()] {
-                assert!(broadcast.nearest(Prn::new(1).unwrap(), t).is_some());
+                assert!(broadcast.nearest_ephemeris(Prn::new(1).unwrap(), t).is_some());
             }
             for eph in &broadcast.ephemerides {
                 assert!(eph.m0.abs() <= PI && eph.omega0.abs() <= PI);

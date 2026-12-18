@@ -1,86 +1,126 @@
-//! Runs a sender on threads of its own, with blocks made elsewhere.
+//! Runs a [`Sender`] on dedicated background threads, fed blocks made elsewhere.
 
 use std::collections::VecDeque;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{BLOCK_SAMPLES, Iq16};
 use crate::ahead::Mark;
 use crate::power::PowerPlan;
 use crate::radio::{Monitor, RadioError, Transmitter};
-use crate::sender::{Block, Input, Next, Sender, Status};
-use crate::timebase::{HostTime, Reading};
+use crate::sender::{Block, NextBlock, RunId, Sender, SenderInput, SenderStatus};
+use crate::timebase::{ClockReading, HostTime};
+use crate::{BLOCK_SAMPLES, Iq16};
 
-/// Inputs that may wait for the thread.
-const INPUTS: usize = 256;
-/// Blocks that may wait to be queued: 128 ms.
-const BLOCKS: usize = 128;
-/// The most blocks queued.
-const QUEUED: usize = 256;
-/// A missing block is waited for until less signal (ns) than this is waiting
-/// to leave, or for as long as the radio's clock is unread, as until then no
-/// maker knows which block is due.
-const MUST_SEND: i64 = 8_000_000;
-/// How often the radio's clock is read.
+/// Maximum queued control inputs.
+const INPUT_QUEUE_LEN: usize = 256;
+/// Maximum queued TX blocks in transit from producer to RF thread (128 ms).
+const BLOCK_CHANNEL_LEN: usize = 128;
+/// Maximum buffered TX blocks held inside the RF thread.
+const MAX_QUEUED_BLOCKS: usize = 256;
+/// Missing blocks are waited on until buffered lead drops below this threshold (ns).
+const MUST_SEND_LEAD_NANOS: i64 = 8_000_000;
+/// Period between hardware clock readings.
 const CLOCK_PERIOD: Duration = Duration::from_secs(1);
-/// How long the monitor waits for an event.
+/// Poll timeout when waiting for asynchronous radio events.
 const EVENT_WAIT: Duration = Duration::from_millis(100);
-/// How long to wait when there is nothing to do.
-const IDLE: Duration = Duration::from_millis(10);
-/// How long to wait for a block.
-const POLL: Duration = Duration::from_micros(500);
+/// Idle sleep when no stream is active.
+const IDLE_SLEEP: Duration = Duration::from_millis(10);
+/// Poll interval while waiting for a due block to arrive.
+const POLL_SLEEP: Duration = Duration::from_micros(500);
 
-/// A block on its way to the radio.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Queued {
-    pub run: u64,
-    pub first: u64,
+/// An owned millisecond block queued for transmission by [`RfThread`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedBlock {
+    /// Stream run identifier this block belongs to.
+    pub run: RunId,
+    /// Sample index within `run` of this block's first sample.
+    pub first_sample: u64,
+    /// Whether the signal generator marked this block valid to transmit.
     pub valid: bool,
+    /// Exactly [`BLOCK_SAMPLES`] complex baseband samples.
     pub samples: Vec<Iq16>,
 }
 
-impl Queued {
-    fn block(&self) -> Block<'_> {
+impl QueuedBlock {
+    fn as_block(&self) -> Block<'_> {
         Block {
             run: self.run,
-            first: self.first,
+            first_sample: self.first_sample,
             valid: self.valid,
             samples: &self.samples,
         }
     }
 }
 
-/// What the RF thread said last.
-#[derive(Clone, Copy, Debug)]
-pub struct Report {
-    pub radio: Status,
-    /// Where the stream is, if it is streaming and its clock has been read.
+/// Snapshot of [`RfThread`] telemetry reported back to the caller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RfReport {
+    /// Current RF safety state and counters.
+    pub radio: SenderStatus,
+    /// Current stream mark, if streaming and the radio clock has been read.
     pub mark: Option<Mark>,
-    /// How much signal (ns) is waiting to leave, if that is known.
-    pub waiting: Option<i64>,
+    /// Buffered lead time ahead of departure in nanoseconds (may be negative if late).
+    pub buffered_nanos: Option<i64>,
 }
 
-/// The newest report.
-type Slot = Arc<Mutex<Option<Report>>>;
+/// Why [`RfThread`] terminated unexpectedly.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RfThreadError {
+    /// Opening the radio hardware failed.
+    #[error("{0}")]
+    Open(String),
+    /// Spawning the radio monitor thread failed.
+    #[error("could not start the RF watch thread: {0}")]
+    SpawnWatch(#[source] io::Error),
+    /// The background RF thread panicked.
+    #[error("the RF thread panicked")]
+    Panicked,
+}
 
-/// A radio sending blocks on threads of its own. Dropping it mutes the radio
-/// and waits for its threads.
+/// Shared slot holding the newest [`RfReport`].
+#[derive(Clone, Default)]
+struct ReportSlot(Arc<Mutex<Option<RfReport>>>);
+
+impl ReportSlot {
+    fn lock(&self) -> MutexGuard<'_, Option<RfReport>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Owns background TX and monitor threads for a software-defined radio.
+///
+/// Dropping [`RfThread`] signals shutdown, mutes the radio, and joins its threads.
 pub struct RfThread {
-    inputs: SyncSender<Input>,
-    blocks: SyncSender<Queued>,
+    inputs: SyncSender<SenderInput>,
+    blocks: SyncSender<QueuedBlock>,
     free: Receiver<Vec<Iq16>>,
-    report: Slot,
-    /// None once its end has been reported.
-    worker: Option<Worker<Result<(), String>>>,
+    report: ReportSlot,
+    /// `None` once thread termination has been reported.
+    worker: Option<Worker<Result<(), RfThreadError>>>,
+}
+
+impl fmt::Debug for RfThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RfThread")
+            .field("active", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RfThread {
-    /// `open` finds the radio, on the new thread as it can take seconds.
+    /// Spawns background TX and monitor threads.
+    ///
+    /// `open` runs on the background thread because opening SDR hardware can take seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the OS thread cannot be spawned.
     pub fn spawn<T, M, E>(
         plan: PowerPlan,
         open: impl FnOnce() -> Result<(T, M), E> + Send + 'static,
@@ -90,20 +130,20 @@ impl RfThread {
         M: Monitor + 'static,
         E: Display,
     {
-        let (inputs, heard) = sync_channel(INPUTS);
-        let (blocks, queued) = sync_channel(BLOCKS);
-        let (recycle, free) = sync_channel(BLOCKS);
-        for _ in 0..BLOCKS {
-            let _ = recycle.try_send(vec![Iq16::default(); BLOCK_SAMPLES]);
+        let (inputs, heard) = sync_channel(INPUT_QUEUE_LEN);
+        let (blocks, queued) = sync_channel(BLOCK_CHANNEL_LEN);
+        let (recycle, free) = sync_channel(BLOCK_CHANNEL_LEN);
+        for _ in 0..BLOCK_CHANNEL_LEN {
+            let _ = recycle.try_send(vec![Iq16::ZERO; BLOCK_SAMPLES]);
         }
-        let report = Slot::default();
+        let report = ReportSlot::default();
         let to_self = inputs.clone();
         let reports = report.clone();
         let worker = Worker::spawn("rf", move |stop| {
-            let (radio, monitor) = open().map_err(|error| error.to_string())?;
-            let sender = Sender::new(radio, &plan).map_err(|error| error.to_string())?;
+            let (radio, monitor) = open().map_err(|error| RfThreadError::Open(error.to_string()))?;
+            let sender = Sender::new(radio, plan);
             let _watch = Worker::spawn("rf-watch", move |stop| watch(monitor, &to_self, stop))
-                .map_err(|error| error.to_string())?;
+                .map_err(RfThreadError::SpawnWatch)?;
             transmit(sender, &heard, &queued, &recycle, &reports, stop);
             Ok(())
         })?;
@@ -116,92 +156,101 @@ impl RfThread {
         })
     }
 
-    /// Returns a recycled sample buffer of length `BLOCK_SAMPLES` if available,
+    /// Returns a recycled sample buffer of length [`BLOCK_SAMPLES`] if available,
     /// avoiding steady-state heap allocations on the cyclic thread.
+    #[must_use]
     pub fn take_buffer(&self) -> Vec<Iq16> {
         let mut buf = self
             .free
             .try_recv()
             .unwrap_or_else(|_| Vec::with_capacity(BLOCK_SAMPLES));
-        buf.resize(BLOCK_SAMPLES, Iq16::default());
+        buf.resize(BLOCK_SAMPLES, Iq16::ZERO);
         buf
     }
 
-    /// Never waits. Returns false if the thread is too far behind to take it.
-    pub fn send(&self, input: Input) -> bool {
-        self.inputs.try_send(input).is_ok()
+    /// Sends a control input without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrySendError`] if the input queue is full or the RF thread has exited.
+    pub fn send(&self, input: SenderInput) -> Result<(), TrySendError<SenderInput>> {
+        self.inputs.try_send(input)
     }
 
-    /// Never waits. Returns false if the thread is too far behind to take it.
-    pub fn queue(&self, block: Queued) -> bool {
-        self.blocks.try_send(block).is_ok()
+    /// Queues a block for transmission without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrySendError`] containing the rejected [`QueuedBlock`] if the queue is full
+    /// or the RF thread has exited (allowing callers to recycle `block.samples`).
+    pub fn queue(&self, block: QueuedBlock) -> Result<(), TrySendError<QueuedBlock>> {
+        self.blocks.try_send(block)
     }
 
-    /// The newest report, if there has been one, or why the thread ended. Its
-    /// end is reported once.
-    pub fn report(&mut self) -> Result<Option<Report>, String> {
-        if let Some(worker) = self.worker.take_if(|worker| worker.is_finished()) {
-            let ended = worker.join().ok_or("the RF thread panicked")?;
+    /// Returns the newest [`RfReport`], or the [`RfThreadError`] that terminated the thread.
+    ///
+    /// Termination is reported at most once; subsequent calls return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RfThreadError`] if the background thread failed or panicked.
+    pub fn report(&mut self) -> Result<Option<RfReport>, RfThreadError> {
+        if let Some(worker) = self.worker.take_if(|w| w.is_finished()) {
+            let ended = worker.join().map_err(|_| RfThreadError::Panicked)?;
             ended?;
-            *lock(&self.report) = None;
+            *self.report.lock() = None;
         }
-        Ok(*lock(&self.report))
+        Ok(*self.report.lock())
     }
 }
 
-fn lock(slot: &Slot) -> std::sync::MutexGuard<'_, Option<Report>> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Sends what is queued until stopped.
+/// Runs the transmit loop until `stop` is set.
 fn transmit<T: Transmitter>(
     mut sender: Sender<T>,
-    inputs: &Receiver<Input>,
-    blocks: &Receiver<Queued>,
+    inputs: &Receiver<SenderInput>,
+    blocks: &Receiver<QueuedBlock>,
     recycle: &SyncSender<Vec<Iq16>>,
-    report: &Slot,
+    report: &ReportSlot,
     stop: &AtomicBool,
 ) {
     let mut queue = Queue::with_recycle(recycle.clone());
     while !stop.load(Ordering::Relaxed) {
-        inputs.try_iter().take(INPUTS).for_each(|i| sender.apply(i));
-        queue.extend(blocks.try_iter().take(BLOCKS));
+        inputs
+            .try_iter()
+            .take(INPUT_QUEUE_LEN)
+            .for_each(|input| sender.apply(input));
+        queue.extend(blocks.try_iter().take(BLOCK_CHANNEL_LEN));
         let now = HostTime::now();
-        let next = sender.next(now);
-        let waiting = next.and_then(|next| Some(next.leaves?.0 - now.wall.0));
-        *lock(report) = Some(Report {
-            radio: sender.status(now),
-            mark: next.and_then(mark),
-            waiting,
+        let due = sender.next_block(now);
+        let buffered_nanos = due.and_then(|next| {
+            next.leaves_at
+                .map(|leaves_at| leaves_at.signed_duration_since(now.wall))
         });
-        let Some(next) = next else {
-            thread::sleep(IDLE);
+        *report.lock() = Some(RfReport {
+            radio: sender.status(now),
+            mark: due.and_then(NextBlock::to_mark),
+            buffered_nanos,
+        });
+        let Some(due) = due else {
+            thread::sleep(IDLE_SLEEP);
             continue;
         };
-        let block = queue.take(&next);
-        if block.is_none() && waiting.is_none_or(|waiting| waiting > MUST_SEND) {
-            thread::sleep(POLL);
+        let queued = queue.take(&due);
+        if queued.is_none() && buffered_nanos.is_none_or(|lead| lead > MUST_SEND_LEAD_NANOS) {
+            thread::sleep(POLL_SLEEP);
             continue;
         }
-        sender.send(now, block.as_ref().map(Queued::block));
-        if let Some(block) = block {
-            let _ = recycle.try_send(block.samples);
+        sender.send(now, queued.as_ref().map(QueuedBlock::as_block));
+        if let Some(queued) = queued {
+            let _ = recycle.try_send(queued.samples);
         }
     }
 }
 
-fn mark(next: Next) -> Option<Mark> {
-    Some(Mark {
-        run: next.run,
-        sample: next.first,
-        leaves: next.leaves?,
-    })
-}
-
-/// Blocks in the order they came.
+/// FIFO queue of pending transmit blocks, discarding stale entries and recycling buffers.
 #[derive(Default)]
 struct Queue {
-    blocks: VecDeque<Queued>,
+    blocks: VecDeque<QueuedBlock>,
     recycle: Option<SyncSender<Vec<Iq16>>>,
 }
 
@@ -213,16 +262,16 @@ impl Queue {
         }
     }
 
-    fn release(&self, block: Queued) {
+    fn release(&self, block: QueuedBlock) {
         if let Some(recycle) = &self.recycle {
             let _ = recycle.try_send(block.samples);
         }
     }
 
-    /// Adds blocks, dropping the oldest if there are too many.
-    fn extend(&mut self, blocks: impl Iterator<Item = Queued>) {
+    /// Appends blocks, dropping the oldest if capacity is exceeded.
+    fn extend(&mut self, blocks: impl Iterator<Item = QueuedBlock>) {
         for block in blocks {
-            if self.blocks.len() == QUEUED
+            if self.blocks.len() == MAX_QUEUED_BLOCKS
                 && let Some(old) = self.blocks.pop_front()
             {
                 self.release(old);
@@ -231,30 +280,31 @@ impl Queue {
         }
     }
 
-    /// The block due, if it is first. Those before it, or of another run,
-    /// are dropped.
-    fn take(&mut self, next: &Next) -> Option<Queued> {
-        let stale = |block: &Queued| block.run != next.run || block.first < next.first;
+    /// Pops the block matching `due`, discarding earlier blocks or blocks from other runs.
+    fn take(&mut self, due: &NextBlock) -> Option<QueuedBlock> {
+        let stale = |block: &QueuedBlock| block.run != due.run || block.first_sample < due.first_sample;
         while self.blocks.front().is_some_and(stale) {
             if let Some(old) = self.blocks.pop_front() {
                 self.release(old);
             }
         }
-        let due = self.blocks.front()?.first == next.first;
-        due.then(|| self.blocks.pop_front()).flatten()
+        if self.blocks.front()?.first_sample == due.first_sample {
+            self.blocks.pop_front()
+        } else {
+            None
+        }
     }
 }
 
-/// A thread that is stopped and waited for when dropped.
-pub struct Worker<R> {
+/// A background thread that is signaled to stop and joined automatically on drop.
+pub(crate) struct Worker<R> {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<R>>,
 }
 
 impl<R: Send + 'static> Worker<R> {
-    /// Runs `body` until it returns. It should return soon after its flag is
-    /// set.
-    pub fn spawn(
+    /// Spawns a named thread running `body` with a shared cancellation flag.
+    pub(crate) fn spawn(
         name: &str,
         body: impl FnOnce(&AtomicBool) -> R + Send + 'static,
     ) -> io::Result<Self> {
@@ -271,13 +321,14 @@ impl<R: Send + 'static> Worker<R> {
 }
 
 impl<R> Worker<R> {
-    pub fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
-    /// What the thread returned, or none if it panicked.
-    pub fn join(mut self) -> Option<R> {
-        self.thread.take()?.join().ok()
+    /// Consumes the worker and returns its thread join result.
+    pub(crate) fn join(mut self) -> thread::Result<R> {
+        // `self.thread` is always `Some` prior to `Drop`.
+        self.thread.take().expect("worker already joined").join()
     }
 }
 
@@ -290,47 +341,48 @@ impl<R> Drop for Worker<R> {
     }
 }
 
-/// Passes on what the radio says until stopped.
-pub fn watch<M: Monitor, I: From<Input>>(mut radio: M, inputs: &SyncSender<I>, stop: &AtomicBool) {
-    let mut read: Option<Instant> = None;
+/// Polls hardware clock readings and asynchronous events from `radio` until `stop` is set.
+pub(crate) fn watch<M: Monitor, I: From<SenderInput>>(
+    mut radio: M,
+    inputs: &SyncSender<I>,
+    stop: &AtomicBool,
+) {
+    let mut last_clock: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
-        let due = read.is_none_or(|at| at.elapsed() >= CLOCK_PERIOD);
+        let due = last_clock.is_none_or(|at| at.elapsed() >= CLOCK_PERIOD);
         let heard = if due {
-            read = Some(Instant::now());
-            read_clock(&mut radio).map(Some)
+            last_clock = Some(Instant::now());
+            read_clock(&mut radio)
         } else {
-            radio.event(EVENT_WAIT).map(|event| event.map(Input::Event))
+            radio
+                .recv_event(EVENT_WAIT)
+                .map(|event| event.map(SenderInput::Event))
         };
         match heard {
-            Ok(Some(input)) => pass_on(input.into(), inputs, stop),
+            Ok(Some(input)) => send_blocking(input.into(), inputs, stop),
             Ok(None) => {}
             Err(error) => {
-                pass_on(Input::MonitorFailed(error).into(), inputs, stop);
+                send_blocking(SenderInput::MonitorFailed(error).into(), inputs, stop);
                 thread::sleep(EVENT_WAIT);
             }
         }
     }
 }
 
-fn read_clock<M: Monitor>(radio: &mut M) -> Result<Input, RadioError> {
+fn read_clock<M: Monitor>(radio: &mut M) -> Result<Option<SenderInput>, RadioError> {
     let before = HostTime::now();
-    let radio = radio.now()?;
+    let radio_time = radio.radio_time()?;
     let after = HostTime::now();
-    Ok(Input::Clock(Reading {
-        before,
-        radio,
-        after,
-    }))
+    Ok(ClockReading::new(before, radio_time, after).map(SenderInput::Clock))
 }
 
-/// Waits for room, as no fault may be lost.
-fn pass_on<I>(input: I, inputs: &SyncSender<I>, stop: &AtomicBool) {
-    let mut input = input;
+/// Delivers `input`, retrying while full so no fault or clock reading is lost.
+fn send_blocking<I>(mut input: I, inputs: &SyncSender<I>, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         match inputs.try_send(input) {
             Err(TrySendError::Full(back)) => {
                 input = back;
-                thread::sleep(IDLE);
+                thread::sleep(IDLE_SLEEP);
             }
             Ok(()) | Err(TrySendError::Disconnected(_)) => return,
         }

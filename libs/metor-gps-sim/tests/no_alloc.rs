@@ -3,16 +3,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use metor_gps_sim::engine::{SIGNAL_DBFS, STEP_SAMPLES};
-use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::signal::Signal;
 use metor_gps_sim::{
-    Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, Motion, Quat, V3, VehicleState,
+    Broadcast, Engine, EngineConfig, Epoch, Geodetic, Iq16, Motion, SIGNAL_DBFS, STEP_SAMPLES,
+    Signal, Vec3, VehicleState,
 };
-use metor_sdr::power::PowerPlan;
+use metor_sdr::power::{Db, Dbfs, Dbm, PowerPlan};
 use metor_sdr::radio::{RadioError, Transmitter};
-use metor_sdr::sender::{Input, Sender, Session};
-use metor_sdr::timebase::{HostTime, RadioTime, Reading, WallTime};
+use metor_sdr::sender::{Sender, SenderInput, Session};
+use metor_sdr::timebase::{ClockReading, HostTime, RadioTime, SteadyTime, WallTime};
 
 struct Counting;
 
@@ -34,26 +32,19 @@ unsafe impl GlobalAlloc for Counting {
 static COUNTING: Counting = Counting;
 
 fn site() -> VehicleState {
-    let site = Geodetic {
-        latitude: 0.6,
-        longitude: 2.4,
-        altitude: 100.0,
-    };
-    VehicleState {
-        pos_ecef: site.to_ecef(),
-        body_to_ecef: Quat::identity(),
-    }
+    let site = Geodetic::from_radians(0.6, 2.4, 100.0);
+    VehicleState::stationary(site.to_ecef())
 }
 
 /// Just before a new frame, with new ephemerides.
 fn engine() -> Engine {
     let config = EngineConfig {
-        noise: Some(1),
+        noise_seed: Some(1),
         ..Default::default()
     };
     let broadcast = Broadcast::from_rinex(include_str!("data/brdc0010.22n")).unwrap();
     let start = Epoch::from_gpst_seconds(2190.0 * 604_800.0 + 521_999.9);
-    Engine::new(&config, &broadcast, start, &site()).unwrap()
+    Engine::new(config, broadcast, start, &site()).unwrap()
 }
 
 /// Asserts that `step` does not allocate. The count is of every thread, so
@@ -70,7 +61,7 @@ struct Quiet;
 
 impl Transmitter for Quiet {
     fn start(&mut self) -> Result<RadioTime, RadioError> {
-        Ok(RadioTime(0))
+        Ok(RadioTime::from_nanos(0))
     }
 
     fn stop(&mut self) -> Result<(), RadioError> {
@@ -88,39 +79,32 @@ impl Transmitter for Quiet {
 
 fn check_engine() {
     let (mut engine, state) = (engine(), site());
-    let faults = Faults::default();
-    let mut iq = vec![Iq16::default(); STEP_SAMPLES];
-    assert_no_allocations(|| engine.step(&state, &faults, &mut iq).unwrap());
+    let mut iq = Box::new([Iq16::ZERO; STEP_SAMPLES]);
+    assert_no_allocations(|| engine.step(&state, &mut iq));
 }
 
 /// A block made and sent, as the `gps_sim` and `radio` systems would.
 fn check_signal_and_sender() {
-    let plan = PowerPlan {
-        attenuation: 30.0,
-        level: -85.0,
-        signal: SIGNAL_DBFS,
-    };
+    let plan = PowerPlan::new(Db(30.0), Dbm(-85.0), Dbfs(SIGNAL_DBFS)).unwrap();
     let mut step = 0i64;
     let host_at = |step: i64| HostTime {
-        wall: WallTime(1_700_000_000_000_000_000 + step * 1_000_000),
-        steady: step * 1_000_000,
+        wall: WallTime::from_nanos(1_700_000_000_000_000_000 + step * 1_000_000),
+        steady: SteadyTime::from_nanos(step * 1_000_000),
     };
     let mut signal = Signal::new(engine(), motion(host_at(0).wall));
-    let mut sender = Sender::new(Quiet, &plan).unwrap();
+    let mut sender = Sender::new(Quiet, plan);
     assert_no_allocations(|| {
         let now = host_at(step);
         step += 1;
-        signal.apply(motion(now.wall));
-        sender.apply(Input::Armed(Session(1), now));
-        sender.apply(Input::Clock(Reading {
-            before: now,
-            radio: RadioTime(now.steady),
-            after: now,
-        }));
-        let next = sender.next(now).unwrap();
-        let block = signal.make(now.wall, &next).unwrap();
-        assert!(sender.send(now, Some(block)));
-        assert!(sender.status(now).rf.is_ok());
+        signal.update_motion(motion(now.wall));
+        sender.apply(SenderInput::Armed(Session::new(1), now));
+        let reading =
+            ClockReading::new(now, RadioTime::from_nanos(now.steady.as_nanos()), now).unwrap();
+        sender.apply(SenderInput::Clock(reading));
+        let next = sender.next_block(now).unwrap();
+        let block = signal.next_block(now.wall, &next);
+        assert!(sender.send(now, Some(block)).is_streaming());
+        assert!(sender.status(now).rf.is_active());
     });
 }
 
@@ -128,8 +112,8 @@ fn motion(time: WallTime) -> Motion {
     Motion {
         time,
         state: site(),
-        vel_ecef: V3::from_buf([0.0; 3]),
-        rate_body: V3::from_buf([0.0; 3]),
+        vel_ecef: Vec3::from_buf([0.0; 3]),
+        rate_body: Vec3::from_buf([0.0; 3]),
     }
 }
 

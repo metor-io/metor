@@ -1,27 +1,27 @@
 //! Values saved from gps-sdr-sim. `tests/data/README.md` says how.
 
-use crate::{Broadcast, Epoch, Prn, V3};
+use crate::{Broadcast, Epoch, Prn, Vec3};
 use hifitime::TimeScale;
 
 const RINEX: &str = include_str!("../tests/data/brdc0010.22n");
 const REFERENCE: &str = include_str!("../tests/data/reference.txt");
 
-pub struct Reference {
+pub(crate) struct Reference {
     pub time: Epoch,
     /// The receiver's position.
-    pub site: V3,
+    pub site: Vec3,
     pub sats: Vec<Sat>,
     pub ranges: Vec<Range>,
     pub words: Vec<Words>,
 }
 
-pub struct Sat {
+pub(crate) struct Sat {
     pub prn: Prn,
     pub pos_ecef: [f64; 3],
     pub clock: f64,
 }
 
-pub struct Range {
+pub(crate) struct Range {
     pub prn: Prn,
     pub azimuth: f64,
     pub elevation: f64,
@@ -30,17 +30,17 @@ pub struct Range {
     pub ionosphere: f64,
 }
 
-pub struct Words {
+pub(crate) struct Words {
     pub prn: Prn,
     pub subframe: u32,
     pub words: [u32; 10],
 }
 
-pub fn broadcast() -> Broadcast {
+pub(crate) fn broadcast() -> Broadcast {
     Broadcast::from_rinex(RINEX).unwrap()
 }
 
-pub fn load() -> Reference {
+pub(crate) fn load() -> Reference {
     let rows = |tag| {
         REFERENCE.lines().filter_map(move |line| {
             let mut fields = line.split(' ');
@@ -55,7 +55,7 @@ pub fn load() -> Reference {
             seconds * 1_000_000_000,
             TimeScale::GPST,
         ),
-        site: V3::from_buf(numbers(&rows("site").next().unwrap())),
+        site: Vec3::from_buf(numbers(&rows("site").next().unwrap())),
         ranges: rows("range").map(|row| Range::parse(&row)).collect(),
         sats: rows("sat").map(|row| Sat::parse(&row)).collect(),
         words: rows("words").map(|row| Words::parse(&row)).collect(),

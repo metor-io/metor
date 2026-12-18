@@ -1,21 +1,22 @@
-//! The noise a receiver hears.
+//! Deterministic white Gaussian thermal noise generator for I and Q channels.
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
 
-/// The noise's standard deviation on each of I and Q, in sample units.
+/// Standard deviation on each of I and Q, in 16-bit sample units.
 pub(crate) const DEVIATION: f32 = 2_000.0;
 
+#[derive(Debug)]
 pub(crate) struct Noise(SmallRng);
 
 impl Noise {
-    /// The same seed always gives the same noise.
-    pub fn new(seed: u64) -> Self {
+    /// Creates a deterministic Gaussian noise generator seeded with `seed`.
+    pub(crate) fn new(seed: u64) -> Self {
         Self(SmallRng::seed_from_u64(seed))
     }
 
-    pub fn fill(&mut self, samples: &mut [f32]) {
+    pub(crate) fn fill(&mut self, samples: &mut [f32]) {
         for sample in samples {
             *sample = DEVIATION * self.0.sample::<f32, _>(StandardNormal);
         }

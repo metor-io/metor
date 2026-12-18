@@ -7,8 +7,7 @@ use std::time::Duration;
 use gps_bench_systems::GpsBench;
 use metor_fsw_3::coordinator::{Clock, Coordinator, CoordinatorConfig};
 use metor_fsw_3::{FrameMap, Input, Output, Timestamp, system};
-use metor_gps_sim::V3;
-use metor_gps_sim::geodesy::Geodetic;
+use metor_gps_sim::{Geodetic, Vec3};
 use metor_gps_sim_contracts::{GpsSky, GpsTruth, Satellite};
 use metor_sdr_contracts::RadioState;
 use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
@@ -71,16 +70,16 @@ fn state(s: &Script, now: Timestamp) -> RadioState {
 }
 
 fn fix(s: &Script, truth: &GpsTruth, now: Timestamp) -> GnssFix {
-    let site = Geodetic::from_ecef(&truth.pos_ecef);
-    let off = site.enu_to_ecef() * V3::from_buf(s.off.get());
-    let place = Geodetic::from_ecef(&(truth.pos_ecef + off));
+    let site = Geodetic::from_ecef(truth.pos_ecef);
+    let off = site.enu_to_ecef() * Vec3::from_buf(s.off.get());
+    let place = Geodetic::from_ecef(truth.pos_ecef + off);
     GnssFix {
         timestamp: now,
         valid: s.fixed.get().into(),
         tow: 0.0,
-        latitude: place.latitude.to_degrees(),
-        longitude: place.longitude.to_degrees(),
-        height: place.altitude,
+        latitude: place.latitude_rad.to_degrees(),
+        longitude: place.longitude_rad.to_degrees(),
+        height: place.altitude_m,
         vel_ned: [0.0; 3],
         horizontal_error: 1.0,
         vertical_error: 1.0,

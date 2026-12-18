@@ -9281,6 +9281,7 @@ dependencies = [
 name = "metor-sdr-uhd"
 version = "0.14.2"
 dependencies = [
+ "libc",
  "libloading",
  "metor-gps-sim",
  "metor-sdr",

@@ -1,11 +1,11 @@
-//! The C/A codes, from IS-GPS-200 section 3.3.2.3.
+//! GPS L1 C/A Gold code generation from IS-GPS-200 section 3.3.2.3.
 
 use crate::Prn;
 
-/// Chips in one code period.
-pub const CHIPS: usize = 1023;
+/// Number of chips in one 1 ms C/A code period.
+pub const CA_CODE_CHIPS: usize = 1023;
 
-/// The G2 register stages each PRN's code is taken from.
+/// G2 register tap stages (1-based) for each GPS PRN.
 const G2_TAPS: [(u32, u32); Prn::COUNT] = [
     (2, 6),
     (3, 7),
@@ -41,27 +41,30 @@ const G2_TAPS: [(u32, u32); Prn::COUNT] = [
     (4, 9),
 ];
 
-const G1_FEEDBACK: u32 = stages(&[3, 10]);
-const G2_FEEDBACK: u32 = stages(&[2, 3, 6, 8, 9, 10]);
+const G1_FEEDBACK: u32 = stage_mask(&[3, 10]);
+const G2_FEEDBACK: u32 = stage_mask(&[2, 3, 6, 8, 9, 10]);
 
-/// Returns one period of `prn`'s code, as zeros and ones.
-pub fn ca_code(prn: Prn) -> [u8; CHIPS] {
-    let (a, b) = G2_TAPS[prn.index()];
-    let output = stages(&[a, b]);
-    let (mut g1, mut g2) = (ALL_ONES, ALL_ONES);
-    std::array::from_fn(|_| {
-        let chip = parity(g1 & stages(&[10])) ^ parity(g2 & output);
-        g1 = shift(g1, G1_FEEDBACK);
-        g2 = shift(g2, G2_FEEDBACK);
-        chip
-    })
+impl Prn {
+    /// Generates one 1023-chip period of this satellite's L1 C/A Gold code as `0`/`1` values.
+    #[must_use]
+    pub fn ca_code(self) -> [u8; CA_CODE_CHIPS] {
+        let (a, b) = G2_TAPS[self.index()];
+        let output = stage_mask(&[a, b]);
+        let (mut g1, mut g2) = (ALL_ONES, ALL_ONES);
+        std::array::from_fn(|_| {
+            let chip = parity(g1 & stage_mask(&[10])) ^ parity(g2 & output);
+            g1 = shift_register(g1, G1_FEEDBACK);
+            g2 = shift_register(g2, G2_FEEDBACK);
+            chip
+        })
+    }
 }
 
-/// A register with every one of its 10 stages set. Stage `n` is bit `n - 1`.
+/// A 10-stage shift register initialized to all ones. Stage `n` is bit `n - 1`.
 const ALL_ONES: u32 = (1 << 10) - 1;
 
-/// Returns the mask of the given register stages.
-const fn stages(stages: &[u32]) -> u32 {
+/// Returns the bitmask corresponding to 1-based register stages.
+const fn stage_mask(stages: &[u32]) -> u32 {
     let mut mask = 0;
     let mut i = 0;
     while i < stages.len() {
@@ -71,8 +74,8 @@ const fn stages(stages: &[u32]) -> u32 {
     mask
 }
 
-/// Moves every stage up one, and feeds the parity of `feedback` into the first.
-fn shift(register: u32, feedback: u32) -> u32 {
+/// Shifts every stage up by one and feeds the parity of `feedback` into stage 1.
+fn shift_register(register: u32, feedback: u32) -> u32 {
     ((register << 1) | u32::from(parity(register & feedback))) & ALL_ONES
 }
 
@@ -91,19 +94,21 @@ mod tests {
         0o1063, 0o1706, 0o1743, 0o1761, 0o1770, 0o1774, 0o1127, 0o1453, 0o1625, 0o1712,
     ];
 
-    fn signs(prn: Prn) -> [i32; CHIPS] {
-        ca_code(prn).map(|chip| 1 - 2 * i32::from(chip))
+    fn signs(prn: Prn) -> [i32; CA_CODE_CHIPS] {
+        prn.ca_code().map(|chip| 1 - 2 * i32::from(chip))
     }
 
     /// The circular correlation of `a` with `b` delayed by `lag` chips.
-    fn correlation(a: &[i32; CHIPS], b: &[i32; CHIPS], lag: usize) -> i32 {
-        (0..CHIPS).map(|i| a[(i + lag) % CHIPS] * b[i]).sum()
+    fn correlation(a: &[i32; CA_CODE_CHIPS], b: &[i32; CA_CODE_CHIPS], lag: usize) -> i32 {
+        (0..CA_CODE_CHIPS)
+            .map(|i| a[(i + lag) % CA_CODE_CHIPS] * b[i])
+            .sum()
     }
 
     #[test]
     fn test_first_chips_match_the_spec() {
         for prn in Prn::all() {
-            let first = ca_code(prn)[..10]
+            let first = prn.ca_code()[..10]
                 .iter()
                 .fold(0, |bits, &chip| bits << 1 | u32::from(chip));
             assert_eq!(first, FIRST_CHIPS[prn.index()], "{prn}");
@@ -113,7 +118,7 @@ mod tests {
     #[test]
     fn test_codes_are_balanced() {
         for prn in Prn::all() {
-            let ones = ca_code(prn).iter().filter(|&&chip| chip == 1).count();
+            let ones = prn.ca_code().iter().filter(|&&chip| chip == 1).count();
             assert_eq!(ones, 512, "{prn}");
         }
     }
@@ -122,8 +127,8 @@ mod tests {
     fn test_autocorrelation_peaks_only_at_zero_lag() {
         for prn in Prn::all() {
             let code = signs(prn);
-            assert_eq!(correlation(&code, &code, 0), CHIPS as i32, "{prn}");
-            for lag in 1..CHIPS {
+            assert_eq!(correlation(&code, &code, 0), CA_CODE_CHIPS as i32, "{prn}");
+            for lag in 1..CA_CODE_CHIPS {
                 let value = correlation(&code, &code, lag);
                 assert!([-65, -1, 63].contains(&value), "{prn} at {lag}: {value}");
             }
@@ -134,7 +139,7 @@ mod tests {
     fn test_neighboring_codes_do_not_correlate() {
         let codes: Vec<_> = Prn::all().map(signs).collect();
         for pair in codes.windows(2) {
-            for lag in 0..CHIPS {
+            for lag in 0..CA_CODE_CHIPS {
                 let value = correlation(&pair[0], &pair[1], lag);
                 assert!([-65, -1, 63].contains(&value), "{value}");
             }

@@ -1,143 +1,148 @@
-//! One satellite's signal.
+//! Per-satellite GPS L1 C/A baseband signal synthesis and smooth ephemeris changeover.
 
-use crate::atmosphere::smooth;
-use crate::ca_code::{CHIPS, ca_code};
-use crate::consts::{L1_HZ, SPEED_OF_LIGHT};
+use crate::atmosphere::smoothstep;
+use crate::ca_code::CA_CODE_CHIPS;
+use crate::consts::{L1_HZ, SPEED_OF_LIGHT_MPS};
 use crate::geodesy::LookAngles;
 use crate::lnav::{NavMessage, SUBFRAMES_PER_WEEK, Subframe};
-use crate::observe::{Delays, Observation, observe};
-use crate::{Ephemeris, Epoch, Prn, V3};
+use crate::observe::{Delays, Observation};
+use crate::{Ephemeris, Epoch, Prn, Vec3};
 
-/// Milliseconds in a data bit, and in a subframe.
+/// Milliseconds per LNAV data bit (50 bps) and per 6-second subframe.
 const BIT_MS: i64 = 20;
 const SUBFRAME_MS: i64 = 6_000;
-/// How long a signal takes to move onto a new ephemeris.
+/// Ephemeris cross-fade duration (ms) to preserve carrier phase continuity across frames.
 const FADE_MS: i64 = 10_000;
-/// Samples worked on together, so that the compiler can vectorize.
+/// Vectorized inner-loop lane width.
 const LANES: usize = 16;
-/// Fraction bits of a chip count.
-const CHIP_BITS: u32 = 32;
-/// A code period, as a chip count.
-const PERIOD: u64 = (CHIPS as u64) << CHIP_BITS;
+/// Fractional fixed-point bits in the C/A chip accumulator.
+const CHIP_FRAC_BITS: u32 = 32;
+/// One 1023-chip C/A code period in fixed-point chip units.
+const PERIOD_FIXED: u64 = (CA_CODE_CHIPS as u64) << CHIP_FRAC_BITS;
 
-/// Where a satellite's signal is, as received at one time.
+const _: () = assert!(
+    (CA_CODE_CHIPS + 1).is_power_of_two(),
+    "branchless `& CA_CODE_CHIPS` lookup relies on CA_CODE_CHIPS == 2^n - 1"
+);
+
+/// Received code and carrier phase of one satellite at a millisecond boundary.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Phase {
-    /// Milliseconds of the satellite's GPS time, which are code periods.
+    /// Whole milliseconds of satellite GPS time (integer C/A code periods).
     pub millis: i64,
-    /// The part of the next period passed, from 0 to 1.
+    /// Fractional part of the next C/A code period in `[0.0, 1.0)`.
     pub fraction: f64,
-    /// Carrier cycles.
+    /// Unwrapped L1 carrier phase in cycles.
     pub carrier: f64,
 }
 
 impl Phase {
-    /// The signal that arrives at `millis` of GPS time.
+    /// Computes the received signal phase arriving at GPS time `millis` ms.
     ///
-    /// The delay is split before it meets the milliseconds, which are too
-    /// large to keep its fraction in one `f64`.
+    /// Splitting `-delays.code_delay_s() * 1e3` before adding to `millis` preserves
+    /// sub-millisecond `f64` precision (since `millis` alone exceeds $10^{12}$).
     fn new(delays: &Delays, millis: i64) -> Self {
-        let early = -delays.code() * 1e3;
+        let early = -delays.code_delay_s() * 1e3;
         Self {
             millis: millis + early.floor() as i64,
             fraction: early - early.floor(),
-            carrier: -delays.carrier() * L1_HZ,
+            carrier: -delays.carrier_delay_s() * L1_HZ,
         }
     }
 
-    /// Code periods from `self` to `end`.
+    /// Number of C/A code periods elapsed from `self` to `end`.
     fn periods_to(&self, end: &Self) -> f64 {
         (end.millis - self.millis) as f64 + (end.fraction - self.fraction)
     }
 }
 
-/// A satellite as the antenna last heard it.
-#[derive(Clone, Copy, Debug)]
+/// Telemetry view of a satellite heard during the last simulation step.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SatelliteView {
+    /// Satellite PRN.
     pub prn: Prn,
-    pub look: LookAngles,
-    /// The distance to it (m).
-    pub range: f64,
-    /// dB-Hz.
-    pub cn0: f64,
+    /// Topocentric look angles from the receiver (rad).
+    pub look_angles: LookAngles,
+    /// Vacuum geometric range from receiver to satellite (m).
+    pub range_m: f64,
+    /// Effective received carrier-to-noise density ratio (dB-Hz).
+    pub cn0_db_hz: f64,
 }
 
-/// A satellite and what it sends.
+/// Stateful baseband synthesizer for a single GPS satellite.
+#[derive(Debug)]
 pub(crate) struct Channel {
     message: NavMessage,
-    /// The ephemeris being left, and the millisecond of GPS time that began.
+    /// Previous ephemeris being faded out and the GPS millisecond when fade began.
     fading: Option<(Ephemeris, i64)>,
-    /// The code as signs, padded so that an index needs no bounds check.
-    code: [f32; CHIPS + 1],
-    /// The subframe being sent, and which one since GPS time began.
+    /// BPSK C/A chip signs (`±1.0`), padded with one `0.0` tail slot for branchless indexing.
+    code: [f32; CA_CODE_CHIPS + 1],
+    /// Cached subframe and its absolute subframe count since GPS epoch.
     subframe: (i64, Subframe),
-    /// The signal at the end of the last step, if it was heard then.
+    /// Phase and telemetry from the end of the previous step, if visible.
     last: Option<(Phase, SatelliteView)>,
 }
 
 impl Channel {
-    /// A satellite that has not been heard yet, at `millis` of GPS time.
-    pub fn new(message: NavMessage, millis: i64) -> Self {
-        let chips = ca_code(message.ephemeris.prn);
-        let sign = |i| chips.get(i).map_or(0.0, |&chip| sign(chip));
+    /// Creates a silent channel initialized at `millis` ms of GPS time.
+    pub(crate) fn new(message: NavMessage, millis: i64) -> Self {
+        let chips = message.ephemeris.prn.ca_code();
+        let sign = |i| chips.get(i).map_or(0.0, |&chip| bit_sign(chip));
         let count = millis.div_euclid(SUBFRAME_MS);
         Self {
             code: std::array::from_fn(sign),
-            subframe: (count, subframe(&message, count)),
+            subframe: (count, subframe_at(&message, count)),
             last: None,
             fading: None,
             message,
         }
     }
 
-    pub fn prn(&self) -> Prn {
+    pub(crate) fn prn(&self) -> Prn {
         self.message.ephemeris.prn
     }
 
-    /// Takes a new ephemeris at `millis` of GPS time, the start of a frame.
-    ///
-    /// The satellite is then still sending the last subframe of the frame
-    /// before, which is cached, so its message changes as its frame does.
-    pub fn update(&mut self, ephemeris: &Ephemeris, millis: i64) {
+    /// Transitions to a new broadcast ephemeris at a frame boundary (`millis` ms of GPS time).
+    pub(crate) fn update(&mut self, ephemeris: &Ephemeris, millis: i64) {
         if *ephemeris != self.message.ephemeris {
             let old = std::mem::replace(&mut self.message.ephemeris, ephemeris.clone());
             self.fading = Some((old, millis));
         }
     }
 
-    pub fn view(&self) -> Option<SatelliteView> {
+    pub(crate) fn view(&self) -> Option<SatelliteView> {
         self.last.map(|(_, view)| view)
     }
 
-    /// The signal that arrives at `pos` at `t`, which is `millis` of GPS time.
-    pub fn observe(&self, pos: &V3, t: Epoch, millis: i64) -> Observation {
-        let from = |eph| observe(eph, &self.message.klobuchar, pos, t);
-        let new = from(&self.message.ephemeris);
+    /// Evaluates the satellite observation at `position_ecef`, `epoch`, and `millis` ms of GPST,
+    /// smoothly blending delays across ephemeris changeovers.
+    pub(crate) fn observe(&self, position_ecef: Vec3, epoch: Epoch, millis: i64) -> Observation {
+        let eval = |eph: &Ephemeris| eph.observe(&self.message.klobuchar, position_ecef, epoch);
+        let new = eval(&self.message.ephemeris);
         match &self.fading {
             Some((old, start)) if millis < start + FADE_MS => {
-                let part = smooth((millis - start) as f64 / FADE_MS as f64);
-                let delays = from(old).delays.toward(&new.delays, part);
+                let t = smoothstep((millis - start) as f64 / FADE_MS as f64);
+                let delays = eval(old).delays.lerp(&new.delays, t);
                 Observation { delays, ..new }
             }
             _ => new,
         }
     }
 
-    /// Moves on to `millis` of GPS time, when the signal is as `seen` and
-    /// `cn0`, if it is heard. Returns the phases to send between, if it was
-    /// heard before too.
-    pub fn advance(
+    /// Advances channel state to `millis` ms of GPST, returning the `[start, end]` phase
+    /// interval to synthesize when the satellite was visible at both endpoints.
+    pub(crate) fn advance(
         &mut self,
         seen: &Observation,
-        cn0: Option<f64>,
+        cn0_db_hz: Option<f64>,
         millis: i64,
     ) -> Option<[Phase; 2]> {
-        let next = cn0.map(|cn0| {
+        let next = cn0_db_hz.map(|cn0_db_hz| {
             let view = SatelliteView {
                 prn: self.prn(),
-                look: seen.look,
-                range: seen.delays.travel * SPEED_OF_LIGHT,
-                cn0,
+                look_angles: seen.look_angles,
+                range_m: seen.delays.travel_s * SPEED_OF_LIGHT_MPS,
+                cn0_db_hz,
             };
             (Phase::new(&seen.delays, millis), view)
         });
@@ -145,68 +150,76 @@ impl Channel {
         Some([last?.0, next?.0])
     }
 
-    /// Adds the signal from one phase to another.
-    pub fn add(&mut self, [start, end]: [Phase; 2], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
+    /// Accumulates baseband I/Q samples across `[start, end]` into `i` and `q`.
+    pub(crate) fn add(
+        &mut self,
+        [start, end]: [Phase; 2],
+        amplitude: f32,
+        i: &mut [f32],
+        q: &mut [f32],
+    ) {
+        debug_assert_eq!(i.len(), q.len());
         let samples = i.len() as f64;
         let periods = start.periods_to(&end);
-        let code_step = to_chips(periods / samples);
-        // A non-finite or huge positive range jump can stall or reverse the
-        // code; skip this step rather than dividing by zero in `div_ceil`.
+        let code_step = periods_to_fixed_chips(periods / samples);
+        // A non-finite or large positive range jump can stall or reverse the code; skip
+        // this step rather than dividing by zero in `div_ceil`.
         if !periods.is_finite() || !amplitude.is_finite() || code_step == 0 {
             return;
         }
         let mut tone = Tone {
-            code: to_chips(start.fraction),
+            code: periods_to_fixed_chips(start.fraction),
             code_step,
-            carrier: to_turns(start.carrier),
-            carrier_step: to_turns((end.carrier - start.carrier) / samples),
+            carrier: cycles_to_turns(start.carrier),
+            carrier_step: cycles_to_turns((end.carrier - start.carrier) / samples),
         };
         let mut period = start.millis;
         let mut at = 0;
         while at < i.len() {
             let run = tone.samples_to_wrap().min(i.len() - at);
-            let amplitude = amplitude * sign(self.bit(period));
-            let (i, q) = (&mut i[at..at + run], &mut q[at..at + run]);
-            tone.add(&self.code, amplitude, i, q);
+            let amplitude = amplitude * bit_sign(self.data_bit(period));
+            let (i_slice, q_slice) = (&mut i[at..at + run], &mut q[at..at + run]);
+            tone.add(&self.code, amplitude, i_slice, q_slice);
             at += run;
             period += i64::from(tone.advance(run));
         }
     }
 
-    /// The data bit sent during a code period.
-    fn bit(&mut self, period: i64) -> u8 {
+    /// Returns the LNAV navigation bit (`0` or `1`) transmitted during `period` ms of GPST.
+    fn data_bit(&mut self, period: i64) -> u8 {
         let count = period.div_euclid(SUBFRAME_MS);
         if self.subframe.0 != count {
-            self.subframe = (count, subframe(&self.message, count));
+            self.subframe = (count, subframe_at(&self.message, count));
         }
         let index = period.rem_euclid(SUBFRAME_MS) / BIT_MS;
         self.subframe.1.bit(index as usize)
     }
 }
 
-/// The subframe that is `count` after GPS time began.
-fn subframe(message: &NavMessage, count: i64) -> Subframe {
+/// Encodes the subframe at absolute index `count` (6 s intervals since GPS epoch).
+fn subframe_at(message: &NavMessage, count: i64) -> Subframe {
     let per_week = i64::from(SUBFRAMES_PER_WEEK);
-    let week = count.div_euclid(per_week) as u32;
-    message.subframe(week, count.rem_euclid(per_week) as u32)
+    let week = u32::try_from(count.div_euclid(per_week)).unwrap_or(0);
+    let subframe_of_week = u32::try_from(count.rem_euclid(per_week)).expect("non-negative rem");
+    message.subframe(week, subframe_of_week)
 }
 
-/// The sign that sends a bit or a chip.
-fn sign(bit: u8) -> f32 {
+/// Maps binary `0`/`1` to BPSK sign `+1.0`/`-1.0`.
+fn bit_sign(bit: u8) -> f32 {
     1.0 - 2.0 * f32::from(bit)
 }
 
-/// Code periods as a chip count.
-fn to_chips(periods: f64) -> u64 {
-    (periods * PERIOD as f64).round() as u64
+/// Converts C/A code periods to fixed-point chip counts.
+fn periods_to_fixed_chips(periods: f64) -> u64 {
+    (periods * PERIOD_FIXED as f64).round() as u64
 }
 
-/// Cycles as a fraction of a turn, in units of 2⁻³² turns.
-fn to_turns(cycles: f64) -> u32 {
+/// Wraps carrier cycles into fractional turns scaled by $2^{32}$.
+fn cycles_to_turns(cycles: f64) -> u32 {
     (cycles.rem_euclid(1.0) * f64::powi(2.0, 32)).round() as u64 as u32
 }
 
-/// A code and carrier, and how far each advances in a sample.
+/// Scalar phase and per-sample increments for code and carrier NCOs.
 struct Tone {
     code: u64,
     code_step: u64,
@@ -216,29 +229,30 @@ struct Tone {
 
 impl Tone {
     fn samples_to_wrap(&self) -> usize {
-        PERIOD.saturating_sub(self.code).div_ceil(self.code_step) as usize
+        usize::try_from(PERIOD_FIXED.saturating_sub(self.code).div_ceil(self.code_step))
+            .unwrap_or(usize::MAX)
     }
 
-    /// Moves on by `samples`, and returns whether the code wrapped.
+    /// Advances by `samples` and returns `true` if the C/A code period wrapped.
     fn advance(&mut self, samples: usize) -> bool {
         self.code += self.code_step * samples as u64;
         self.carrier = self
             .carrier
             .wrapping_add(self.carrier_step.wrapping_mul(samples as u32));
-        let wrapped = self.code >= PERIOD;
+        let wrapped = self.code >= PERIOD_FIXED;
         if wrapped {
-            self.code -= PERIOD;
+            self.code -= PERIOD_FIXED;
         }
         wrapped
     }
 
-    /// Adds samples that do not reach the code's end.
-    fn add(&self, code: &[f32; CHIPS + 1], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
-        let mut block = Block::new(self);
-        let (i, i_rest) = i.as_chunks_mut();
-        let (q, q_rest) = q.as_chunks_mut();
-        for (i, q) in i.iter_mut().zip(q) {
-            block.add(code, amplitude, i, q);
+    /// Accumulates samples that do not cross a C/A code period boundary.
+    fn add(&self, code: &[f32; CA_CODE_CHIPS + 1], amplitude: f32, i: &mut [f32], q: &mut [f32]) {
+        let mut block = SimdTone::new(self);
+        let (i_chunks, i_rest) = i.as_chunks_mut();
+        let (q_chunks, q_rest) = q.as_chunks_mut();
+        for (i_chunk, q_chunk) in i_chunks.iter_mut().zip(q_chunks) {
+            block.add(code, amplitude, i_chunk, q_chunk);
         }
         let (mut i_last, mut q_last) = ([0.0; LANES], [0.0; LANES]);
         block.add(code, amplitude, &mut i_last, &mut q_last);
@@ -251,15 +265,15 @@ impl Tone {
     }
 }
 
-/// A tone at each of the next samples.
-struct Block {
+/// Auto-vectorizable `LANES`-wide NCO state.
+struct SimdTone {
     code: [u64; LANES],
     code_step: u64,
     carrier: [u32; LANES],
     carrier_step: u32,
 }
 
-impl Block {
+impl SimdTone {
     fn new(tone: &Tone) -> Self {
         Self {
             code: std::array::from_fn(|lane| tone.code + tone.code_step * lane as u64),
@@ -272,24 +286,23 @@ impl Block {
         }
     }
 
-    /// Adds these samples, and moves on to the next.
     #[inline(always)]
     fn add(
         &mut self,
-        code: &[f32; CHIPS + 1],
+        code: &[f32; CA_CODE_CHIPS + 1],
         amplitude: f32,
         i: &mut [f32; LANES],
         q: &mut [f32; LANES],
     ) {
         let mut chips = [0.0; LANES];
         for (chip, phase) in chips.iter_mut().zip(&mut self.code) {
-            // Valid lanes stay below `CHIPS`; unused tail lanes wrap into the
-            // zero-padded slot at `code[CHIPS]`, avoiding a bounds check.
-            *chip = code[(*phase >> CHIP_BITS) as usize & CHIPS];
+            // Valid lanes stay below `CA_CODE_CHIPS`; unused tail lanes mask into the
+            // zero-padded slot at `code[CA_CODE_CHIPS]`, avoiding a bounds check.
+            *chip = code[(*phase >> CHIP_FRAC_BITS) as usize & CA_CODE_CHIPS];
             *phase = phase.wrapping_add(self.code_step);
         }
         for lane in 0..LANES {
-            let (sin, cos) = sin_cos(self.carrier[lane]);
+            let (sin, cos) = sin_cos_turns(self.carrier[lane]);
             let chip = amplitude * chips[lane];
             i[lane] += chip * cos;
             q[lane] += chip * sin;
@@ -298,18 +311,15 @@ impl Block {
     }
 }
 
-/// The sine and cosine of an angle in units of 2⁻³² turns, to about 1e-4.
-///
-/// It has no branches, so that it vectorizes.
+/// Branchless sine and cosine of an angle in units of $2^{-32}$ turns (accuracy ~`1e-4`).
 #[inline(always)]
-fn sin_cos(turns: u32) -> (f32, f32) {
+fn sin_cos_turns(turns: u32) -> (f32, f32) {
     const TO_RADIANS: f32 = std::f32::consts::PI / 2_147_483_648.0;
     let quadrant = turns.wrapping_add(1 << 29) >> 30;
     let x = turns.wrapping_sub(quadrant << 30) as i32 as f32 * TO_RADIANS;
     let x2 = x * x;
     let sin = (x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0)))).to_bits();
     let cos = (1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0)))).to_bits();
-    // Odd quadrants swap the two, and the sign bits follow the quadrant.
     let swap = (sin ^ cos) & (quadrant & 1).wrapping_neg();
     let sin_sign = (quadrant & 2) << 30;
     let cos_sign = ((quadrant + 1) & 2) << 30;
@@ -330,14 +340,13 @@ mod tests {
     #[test]
     fn test_sin_cos() {
         for turns in (0..=u32::MAX).step_by(1_000_003) {
-            let (sin, cos) = sin_cos(turns);
+            let (sin, cos) = sin_cos_turns(turns);
             let angle = f64::from(turns) / f64::powi(2.0, 32) * std::f64::consts::TAU;
             assert_abs_diff_eq!(f64::from(sin), angle.sin(), epsilon = 1e-4);
             assert_abs_diff_eq!(f64::from(cos), angle.cos(), epsilon = 1e-4);
         }
     }
 
-    /// PRN 24's channel just before its second ephemeris, and that ephemeris.
     fn before_changeover() -> (Channel, Ephemeris) {
         let broadcast = reference::broadcast();
         let mut ephemerides = broadcast.ephemerides.into_iter();
@@ -346,7 +355,7 @@ mod tests {
             ephemeris: next(),
             klobuchar: broadcast.klobuchar,
             utc: broadcast.utc,
-            iono_page: Default::default(),
+            iono_page_interval: Default::default(),
         };
         (Channel::new(message, CHANGEOVER), next())
     }
@@ -361,8 +370,9 @@ mod tests {
         let epoch =
             |millis: i64| Epoch::from_gpst_seconds(CHANGEOVER as f64 / 1e3) + millis.milliseconds();
         let delays = |channel: &Channel, millis| {
-            let seen = channel.observe(&site, epoch(millis), CHANGEOVER + millis);
-            [seen.delays.code(), seen.delays.carrier()].map(|delay| delay * SPEED_OF_LIGHT)
+            let seen = channel.observe(site, epoch(millis), CHANGEOVER + millis);
+            [seen.delays.code_delay_s(), seen.delays.carrier_delay_s()]
+                .map(|delay| delay * SPEED_OF_LIGHT_MPS)
         };
         let before = [-2, -1, 0].map(|millis| delays(&channel, millis));
         channel.update(&next, CHANGEOVER);
@@ -375,37 +385,38 @@ mod tests {
             let bends = [a[0] - 2.0 * b[0] + c[0], a[1] - 2.0 * b[1] + c[1]];
             assert!(bends.iter().all(|bend| bend.abs() < 1e-5), "{bends:?} m");
         }
-        let direct = observe(&next, &channel.message.klobuchar, &site, epoch(10_000)).delays;
-        assert_eq!(delays(&channel, 10_000)[0], direct.code() * SPEED_OF_LIGHT);
+        let direct = next
+            .observe(&channel.message.klobuchar, site, epoch(10_000))
+            .delays;
+        assert_eq!(
+            delays(&channel, 10_000)[0],
+            direct.code_delay_s() * SPEED_OF_LIGHT_MPS
+        );
     }
 
     #[test]
     fn test_message_changes_with_the_frame() {
         let (mut channel, next) = before_changeover();
-        // The last of the old frame is on its way when the new one starts.
-        let last = channel.bit(CHANGEOVER - 70);
+        let last = channel.data_bit(CHANGEOVER - 70);
         let old = channel.message.clone();
         channel.update(&next, CHANGEOVER);
         let new = channel.message.clone();
         assert_ne!(old.ephemeris.iode, new.ephemeris.iode);
-        assert_eq!(channel.bit(CHANGEOVER - 70), last);
+        assert_eq!(channel.data_bit(CHANGEOVER - 70), last);
 
         let count = CHANGEOVER / SUBFRAME_MS;
         for n in 0..3 {
-            channel.bit(CHANGEOVER + n * SUBFRAME_MS);
-            assert_eq!(channel.subframe.1, subframe(&new, count + n));
-            assert_ne!(channel.subframe.1, subframe(&old, count + n));
+            channel.data_bit(CHANGEOVER + n * SUBFRAME_MS);
+            assert_eq!(channel.subframe.1, subframe_at(&new, count + n));
+            assert_ne!(channel.subframe.1, subframe_at(&old, count + n));
         }
     }
 
     #[test]
     fn test_phase_splits_a_delay() {
         let delays = Delays {
-            travel: 0.070_25,
-            clock: 0.0,
-            troposphere: 0.0,
-            ionosphere: 0.0,
-            error: 0.0,
+            travel_s: 0.070_25,
+            ..Default::default()
         };
         let phase = Phase::new(&delays, 1_000_000_000_000);
         assert_eq!(phase.millis, 999_999_999_929);
@@ -415,16 +426,16 @@ mod tests {
 
     #[test]
     fn test_turns_wrap() {
-        assert_eq!(to_turns(0.25), 1 << 30);
-        assert_eq!(to_turns(-0.25), 3 << 30);
-        assert_eq!(to_turns(12.5), 1 << 31);
-        assert_eq!(to_turns(-1e-18), 0);
+        assert_eq!(cycles_to_turns(0.25), 1 << 30);
+        assert_eq!(cycles_to_turns(-0.25), 3 << 30);
+        assert_eq!(cycles_to_turns(12.5), 1 << 31);
+        assert_eq!(cycles_to_turns(-1e-18), 0);
     }
 
     #[test]
     fn test_a_tone_wraps_once_a_period() {
         let mut tone = Tone {
-            code: PERIOD - 10,
+            code: PERIOD_FIXED - 10,
             code_step: 4,
             carrier: 0,
             carrier_step: 0,
@@ -433,7 +444,7 @@ mod tests {
         assert!(!tone.advance(2));
         assert!(tone.advance(1));
         assert_eq!(tone.code, 2);
-        tone.code = PERIOD;
+        tone.code = PERIOD_FIXED;
         assert_eq!(tone.samples_to_wrap(), 0);
         assert!(tone.advance(0));
     }

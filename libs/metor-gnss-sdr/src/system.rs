@@ -1,264 +1,297 @@
-//! The `gnss_sdr` system.
+//! The `gnss_sdr` FSW system and its status telemetry frame.
 
-use std::io;
-use std::net::UdpSocket;
+use std::fmt;
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, UdpSocket};
 
 use metor_fsw_3::{
-    AlarmCell, AlarmSpec, Alarms, Frame, FrameMap, Input, Log, MakeError, Output, ParamError,
-    Timestamp, system,
+    AlarmCell, AlarmSpec, Alarms, Frame, Input, Log, MakeError, Output, ParamError, Timestamp,
+    system,
 };
 use metor_gnss_contracts::{GnssFix, GnssSky};
-use metor_sdr::SAMPLE_RATE;
+use metor_sdr::SAMPLE_RATE_HZ;
 use metor_sdr_contracts::IqBlock;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::packets::{self, Sky};
-use crate::params::GnssSdrParams;
+use crate::packets::{MonitorPvt, Sky};
+use crate::params::{GnssSdrParams, UdpPorts};
 use crate::runner::{Program, Runner, RunnerStatus};
 
-/// GNSS-SDR is not running, as it exited, fell behind, or could not start.
+/// Alarm raised while GNSS-SDR is not running (exited, fell behind, or failed to start).
 const RECEIVER_DOWN: AlarmSpec = AlarmSpec::warning("receiver_down");
-/// How often (µs) the status is written.
-const REPORT_PERIOD: i64 = 100_000;
-/// The largest packet GNSS-SDR sends.
-const PACKET: usize = 65_536;
-/// The most packets read from a port in a cycle, so that a flood cannot hold
-/// one up.
-const MOST_PACKETS: usize = 1_000;
+/// Status reporting cadence in microseconds (10 Hz).
+const REPORT_PERIOD_US: i64 = 100_000;
+/// Maximum UDP datagram buffer size in bytes.
+const MAX_PACKET_BYTES: usize = 65_536;
+/// Maximum datagrams drained from one UDP socket per cycle to bound loop latency.
+const MAX_PACKETS_PER_CYCLE: usize = 1_000;
 
-/// What GNSS-SDR has been given, and how it is.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
+/// Health and sample-flow telemetry for the `gnss_sdr` receiver process.
+#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[frame(name = "gnss_sdr_status")]
 pub struct GnssSdrStatus {
+    /// Host timestamp when this status frame was recorded.
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// `1` while GNSS-SDR runs.
+    /// `1` while the GNSS-SDR process is running and accepting samples, `0` otherwise.
     pub running: u64,
-    /// The signal it has been given, zeros and all.
+    /// Total duration of samples fed to GNSS-SDR, including zero-filled gaps, in seconds.
     #[fsw(unit = "s")]
     pub fed: f64,
-    /// The zeros given it for samples that went missing.
+    /// Duration of zero samples inserted to pad missing radio blocks, in seconds.
     #[fsw(unit = "s")]
     pub zeros: f64,
-    /// Blocks dropped, as it was behind or being started.
+    /// Number of radio blocks dropped because GNSS-SDR was behind or restarting.
     pub dropped: u64,
+    /// Number of times GNSS-SDR has been restarted.
     pub restarts: u64,
-    /// Packets from it that could not be read.
+    /// Number of UDP telemetry packets from GNSS-SDR that failed to decode.
     pub bad_packets: u64,
 }
 
-/// Where GNSS-SDR is in its life.
-enum Run {
+impl GnssSdrStatus {
+    /// Returns `true` if GNSS-SDR is currently running.
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        self.running != 0
+    }
+}
+
+/// Lifecycle state of the managed GNSS-SDR subprocess.
+#[derive(Debug)]
+enum ReceiverLifecycle {
     Ready(GnssSdrParams),
     Running(Runner),
     Failed(String),
 }
 
-/// The ports GNSS-SDR sends to.
-struct Ports {
+/// Non-blocking localhost UDP sockets receiving GNSS-SDR fix and sky telemetry.
+#[derive(Debug)]
+struct TelemetrySockets {
     fix: UdpSocket,
     sky: UdpSocket,
 }
 
-impl Ports {
+impl TelemetrySockets {
     fn bind() -> io::Result<Self> {
-        let bind = || {
-            let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let bind_socket = || {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
             socket.set_nonblocking(true)?;
             Ok::<_, io::Error>(socket)
         };
         Ok(Self {
-            fix: bind()?,
-            sky: bind()?,
+            fix: bind_socket()?,
+            sky: bind_socket()?,
+        })
+    }
+
+    fn udp_ports(&self) -> io::Result<UdpPorts> {
+        Ok(UdpPorts {
+            fix: self.fix.local_addr()?.port(),
+            sky: self.sky.local_addr()?.port(),
         })
     }
 }
 
+/// Stateful `gnss_sdr` FSW system that supervises a GNSS-SDR child process and
+/// translates its UDP protobuf streams into [`GnssFix`] and [`GnssSky`] frames.
 pub struct GnssSdr {
-    run: Run,
-    ports: Option<Ports>,
+    lifecycle: ReceiverLifecycle,
+    sockets: Option<TelemetrySockets>,
     sky: Sky,
-    packet: Vec<u8>,
+    packet_buf: Box<[u8]>,
     bad_packets: u64,
-    /// The restarts logged.
-    restarts: u64,
-    reported: Option<Timestamp>,
+    /// Number of restarts already emitted to the log.
+    logged_restarts: u64,
+    last_reported: Option<Timestamp>,
     receiver_down: AlarmCell,
+}
+
+impl fmt::Debug for GnssSdr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GnssSdr")
+            .field("lifecycle", &self.lifecycle)
+            .field("sockets", &self.sockets)
+            .field("bad_packets", &self.bad_packets)
+            .field("logged_restarts", &self.logged_restarts)
+            .field("last_reported", &self.last_reported)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GnssSdr {
     pub(crate) fn new(params: GnssSdrParams) -> Result<Self, MakeError> {
-        params.validate().map_err(ParamError::Decode)?;
+        params
+            .validate()
+            .map_err(|error| ParamError::Decode(error.to_string()))?;
         Ok(Self {
-            run: Run::Ready(params),
-            ports: None,
-            sky: Sky::default(),
-            packet: vec![0; PACKET],
+            lifecycle: ReceiverLifecycle::Ready(params),
+            sockets: None,
+            sky: Sky::new(),
+            packet_buf: vec![0; MAX_PACKET_BYTES].into_boxed_slice(),
             bad_packets: 0,
-            restarts: 0,
-            reported: None,
+            logged_restarts: 0,
+            last_reported: None,
             receiver_down: AlarmCell::default(),
         })
     }
 
-    /// Starts GNSS-SDR on the first cycle, so that a build does not.
-    fn start(&mut self, log: &mut Log) {
-        let Run::Ready(params) = &self.run else {
+    /// Starts GNSS-SDR on the first cycle so system construction remains side-effect free.
+    fn ensure_started(&mut self, log: &mut Log) {
+        let ReceiverLifecycle::Ready(params) = &self.lifecycle else {
             return;
         };
-        self.run = match self.launch(&params.clone()) {
-            Ok(runner) => Run::Running(runner),
-            Err(why) => {
-                log.fault("receiver_down", why.clone());
-                Run::Failed(why)
+        match Self::launch(params) {
+            Ok((runner, sockets)) => {
+                self.sockets = Some(sockets);
+                self.lifecycle = ReceiverLifecycle::Running(runner);
             }
-        };
+            Err(reason) => {
+                log.fault("receiver_down", reason.clone());
+                self.lifecycle = ReceiverLifecycle::Failed(reason);
+            }
+        }
     }
 
-    fn launch(&mut self, params: &GnssSdrParams) -> Result<Runner, String> {
-        let ports = Ports::bind().map_err(|error| format!("no port for GNSS-SDR: {error}"))?;
-        let port = |socket: &UdpSocket| socket.local_addr().map(|address| address.port());
-        let fix = port(&ports.fix).map_err(|error| error.to_string())?;
-        let sky = port(&ports.sky).map_err(|error| error.to_string())?;
+    fn launch(params: &GnssSdrParams) -> Result<(Runner, TelemetrySockets), String> {
+        let sockets =
+            TelemetrySockets::bind().map_err(|error| format!("no port for GNSS-SDR: {error}"))?;
+        let ports = sockets.udp_ports().map_err(|error| error.to_string())?;
         let program = Program {
             path: params.program.clone(),
-            config: params.config(fix, sky)?,
+            config: params.render_config(ports).map_err(|error| error.to_string())?,
         };
         let runner =
             Runner::start(program).map_err(|error| format!("GNSS-SDR could not start: {error}"))?;
-        self.ports = Some(ports);
-        Ok(runner)
+        Ok((runner, sockets))
     }
 
     fn feed<'a>(&mut self, blocks: impl Iterator<Item = &'a IqBlock>) {
-        if let Run::Running(runner) = &mut self.run {
-            blocks.for_each(|block| runner.feed(block));
+        if let ReceiverLifecycle::Running(runner) = &mut self.lifecycle {
+            for block in blocks {
+                runner.feed(block);
+            }
         }
     }
 
-    /// Reads what GNSS-SDR has said of the satellites.
-    fn hear(&mut self, now: Timestamp) {
-        let Some(ports) = &self.ports else {
+    /// Reads pending observable packets from GNSS-SDR and updates tracked satellites.
+    fn poll_sky_packets(&mut self, now: Timestamp) {
+        let Some(sockets) = &self.sockets else {
             return;
         };
-        for _ in 0..MOST_PACKETS {
-            let Ok(length) = ports.sky.recv(&mut self.packet) else {
-                break;
+        for _ in 0..MAX_PACKETS_PER_CYCLE {
+            let length = match sockets.sky.recv(&mut self.packet_buf) {
+                Ok(length) => length,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.bad_packets += 1;
+                    break;
+                }
             };
-            let packet = self.packet.get(..length).unwrap_or_default();
-            if !self.sky.hear(packet, now) {
+            if self.sky.ingest(&self.packet_buf[..length], now).is_err() {
                 self.bad_packets += 1;
             }
         }
-        self.sky.forget(now);
+        self.sky.prune_stale(now);
     }
 
-    /// Writes each fix GNSS-SDR has sent, and the sky with it.
-    fn fix(&mut self, now: Timestamp, fixes: &mut Output<GnssFix>, sky: &mut Output<GnssSky>) {
-        let Some(ports) = &self.ports else {
+    /// Reads pending PVT packets from GNSS-SDR and emits [`GnssFix`] + [`GnssSky`] frames.
+    fn poll_fix_packets(
+        &mut self,
+        now: Timestamp,
+        fixes: &mut Output<GnssFix>,
+        sky: &mut Output<GnssSky>,
+    ) {
+        let Some(sockets) = &self.sockets else {
             return;
         };
-        for _ in 0..MOST_PACKETS {
-            let Ok(length) = ports.fix.recv(&mut self.packet) else {
-                break;
-            };
-            let packet = self.packet.get(..length).unwrap_or_default();
-            match packets::fix(packet, now) {
-                Some(fix) => {
-                    let _ = fixes.write(&fix);
-                    write_sky(&self.sky, now, sky);
+        for _ in 0..MAX_PACKETS_PER_CYCLE {
+            let length = match sockets.fix.recv(&mut self.packet_buf) {
+                Ok(length) => length,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.bad_packets += 1;
+                    break;
                 }
-                None => self.bad_packets += 1,
+            };
+            match MonitorPvt::decode_fix(&self.packet_buf[..length], now) {
+                Ok(fix) => {
+                    let _ = fixes.write(&fix);
+                    self.sky.write_frame(now, sky);
+                }
+                Err(_) => self.bad_packets += 1,
             }
         }
     }
 
-    fn status(&self) -> RunnerStatus {
-        match &self.run {
-            Run::Running(runner) => runner.status(),
-            Run::Ready(_) | Run::Failed(_) => RunnerStatus::default(),
+    fn runner_status(&self) -> RunnerStatus {
+        match &self.lifecycle {
+            ReceiverLifecycle::Running(runner) => runner.status(),
+            ReceiverLifecycle::Ready(_) | ReceiverLifecycle::Failed(_) => RunnerStatus::default(),
         }
     }
 
-    /// Writes the status and tracked sky ten times a second.
+    /// Publishes [`GnssSdrStatus`] (and non-empty [`GnssSky`]) at 10 Hz.
     fn report(
         &mut self,
         now: Timestamp,
         out: &mut Output<GnssSdrStatus>,
         sky: &mut Output<GnssSky>,
     ) {
-        let due = self
-            .reported
-            .is_none_or(|last| now.0 < last.0 || now.0.saturating_sub(last.0) >= REPORT_PERIOD);
+        let due = self.last_reported.is_none_or(|last| {
+            now.0 < last.0 || now.0.saturating_sub(last.0) >= REPORT_PERIOD_US
+        });
         if !due {
             return;
         }
-        self.reported = Some(now);
-        let status = self.status();
-        let seconds = |samples: u64| samples as f64 / SAMPLE_RATE as f64;
+        self.last_reported = Some(now);
+        let status = self.runner_status();
+        let samples_to_seconds = |samples: u64| samples as f64 / SAMPLE_RATE_HZ as f64;
         let _ = out.write(&GnssSdrStatus {
             timestamp: now,
-            running: status.running.into(),
-            fed: seconds(status.fed),
-            zeros: seconds(status.zeros),
-            dropped: status.dropped,
+            running: u64::from(status.running),
+            fed: samples_to_seconds(status.fed_samples),
+            zeros: samples_to_seconds(status.zero_samples),
+            dropped: status.dropped_blocks,
             restarts: status.restarts,
             bad_packets: self.bad_packets,
         });
-        if self.sky.gps().len() > 0 || self.sky.others() > 0 {
-            write_sky(&self.sky, now, sky);
+        if !self.sky.is_empty() {
+            self.sky.write_frame(now, sky);
         }
     }
 
-    fn check(&mut self, alarms: &mut Alarms, log: &mut Log) {
-        let status = self.status();
-        if status.restarts > self.restarts {
-            self.restarts = status.restarts;
-            let why = status.why.as_deref().unwrap_or("it stopped");
-            log.warn(format!("GNSS-SDR was started again: {why}"));
+    fn update_alarms(&mut self, alarms: &mut Alarms, log: &mut Log) {
+        let status = self.runner_status();
+        if status.restarts > self.logged_restarts {
+            self.logged_restarts = status.restarts;
+            let reason = status.stop_reason.as_deref().unwrap_or("it stopped");
+            log.warn(format!("GNSS-SDR was started again: {reason}"));
         }
-        let down = match &self.run {
-            Run::Failed(why) => Some(why.as_str()),
-            Run::Running(_) if !status.running => status.why.as_deref(),
-            Run::Running(_) | Run::Ready(_) => None,
+        let down_reason = match &self.lifecycle {
+            ReceiverLifecycle::Failed(reason) => Some(reason.as_str()),
+            ReceiverLifecycle::Running(_) if !status.running => status.stop_reason.as_deref(),
+            ReceiverLifecycle::Running(_) | ReceiverLifecycle::Ready(_) => None,
         };
         alarms.check_with(
             &mut self.receiver_down,
             &RECEIVER_DOWN,
-            down.is_some(),
-            |m| write!(m, "{}", down.unwrap_or_default()),
+            down_reason.is_some(),
+            |m| write!(m, "{}", down_reason.unwrap_or_default()),
         );
     }
 }
 
-fn write_sky(heard: &Sky, now: Timestamp, out: &mut Output<GnssSky>) {
-    let fixed = GnssSky {
-        timestamp: now,
-        others: heard.others(),
-        gps: FrameMap::EMPTY,
-    };
-    let _ = out.write_with(&fixed, |w| {
-        w.map(
-            |f| &f.gps,
-            heard.gps().len(),
-            |m| {
-                for (prn, satellite) in heard.gps() {
-                    m.insert(prn, &satellite)?;
-                }
-                Ok(())
-            },
-        )
-    });
-}
-
 #[system]
-/// Hears what a radio heard with GNSS-SDR, and writes its fixes and the
-/// satellites it tracks. Samples that went missing are given it as zeros,
-/// and it is started again if it exits or falls a second behind.
+/// Feeds received IQ sample blocks into GNSS-SDR and publishes its navigation
+/// fixes and tracked satellites. Short gaps are padded with zeros; process
+/// exits or falling more than a second behind trigger an automatic restart.
 #[allow(clippy::too_many_arguments)]
-pub fn gnss_sdr(
-    #[state] s: &mut GnssSdr,
+pub(crate) fn gnss_sdr(
+    #[state] state: &mut GnssSdr,
     now: Timestamp,
     received: &mut Input<IqBlock>,
     gnss_fix: &mut Output<GnssFix>,
@@ -267,10 +300,10 @@ pub fn gnss_sdr(
     alarms: &mut Alarms,
     log: &mut Log,
 ) {
-    s.start(log);
-    s.feed(received.drain().flatten());
-    s.hear(now);
-    s.fix(now, gnss_fix, gnss_sky);
-    s.report(now, receiver_status, gnss_sky);
-    s.check(alarms, log);
+    state.ensure_started(log);
+    state.feed(received.drain().flatten());
+    state.poll_sky_packets(now);
+    state.poll_fix_packets(now, gnss_fix, gnss_sky);
+    state.report(now, receiver_status, gnss_sky);
+    state.update_alarms(alarms, log);
 }

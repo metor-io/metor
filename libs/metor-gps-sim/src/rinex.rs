@@ -1,40 +1,61 @@
-//! RINEX 2 and 3 navigation files. Only GPS records are read.
+//! RINEX 2 and 3 GPS navigation file parser. Non-GPS constellation records are skipped.
 
 use std::ops::Range;
 
 use hifitime::{Epoch, TimeScale};
 
 use crate::broadcast::{Klobuchar, UtcParams};
+use crate::ephemeris::SatelliteClock;
 use crate::{Broadcast, Ephemeris, Prn};
 
-/// Lines in a GPS record.
+/// Number of lines in one GPS ephemeris record.
 const RECORD_LINES: usize = 8;
-/// Width of a record's number.
-const NUMBER: usize = 19;
+/// Character width of each numeric field in an ephemeris record.
+const FIELD_WIDTH: usize = 19;
 
-/// Why a file could not be read.
+/// Error returned when parsing a RINEX 2 or 3 navigation file fails.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RinexError {
+    /// The file did not contain an `END OF HEADER` marker.
     #[error("the file has no end of header")]
     NoEndOfHeader,
+    /// A required header record label was absent.
     #[error("the header has no {0}")]
     MissingHeader(&'static str),
+    /// The RINEX version or file type is not a version 2 or 3 navigation file.
     #[error("RINEX version `{0}` is not a 2 or 3 navigation file")]
-    Version(String),
+    UnsupportedVersion(String),
+    /// An ephemeris record had fewer or more than 8 lines.
     #[error("line {line}: the record has {found} lines of {RECORD_LINES}")]
-    Truncated { line: usize, found: usize },
-    #[error("line {line}: `{text}` is not a valid {what}")]
-    Invalid {
+    TruncatedRecord {
+        /// 1-based starting line number of the record.
         line: usize,
-        what: &'static str,
+        /// Number of lines actually present.
+        found: usize,
+    },
+    /// A field could not be parsed or fell outside its valid numeric range.
+    #[error("line {line}: `{text}` is not a valid {field}")]
+    InvalidField {
+        /// 1-based line number.
+        line: usize,
+        /// Human-readable field name.
+        field: &'static str,
+        /// Raw field text from the file.
         text: String,
     },
 }
 
 impl Broadcast {
-    /// Reads a navigation file's GPS records.
+    /// Parses GPS ephemeris, Klobuchar ionosphere, and UTC records from RINEX 2 or 3
+    /// navigation file contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RinexError`] if the header is missing required fields, the RINEX version is
+    /// unsupported, or any GPS record is truncated or malformed.
     pub fn from_rinex(text: &str) -> Result<Self, RinexError> {
-        let lines: Vec<Line> = text
+        let lines: Vec<Line<'_>> = text
             .lines()
             .enumerate()
             .map(Line::new)
@@ -45,90 +66,102 @@ impl Broadcast {
             .position(|line| line.label() == "END OF HEADER")
             .ok_or(RinexError::NoEndOfHeader)?;
         let (header, body) = lines.split_at(end);
-        let layout = Layout::of(header)?;
+        let layout = Layout::detect(header)?;
         Ok(Self {
-            klobuchar: klobuchar(header, layout)?,
-            utc: utc(header, layout)?,
+            klobuchar: parse_klobuchar(header, layout)?,
+            utc: parse_utc(header, layout)?,
             ephemerides: body[1..]
                 .chunk_by(|_, next| next.is_blank(0..3))
                 .filter(|record| layout.is_gps(&record[0]))
-                .map(|record| ephemeris(record, layout))
+                .map(|record| parse_ephemeris(record, layout))
                 .collect::<Result<_, _>>()?,
         })
     }
 }
 
-/// A header line's label, and the text it starts with.
+/// Header label prefix and line start prefix.
 type HeaderKey = (&'static str, &'static str);
 
-/// The columns of one RINEX version.
+/// Column layout for one RINEX major version.
 struct Layout {
     version: u8,
     alpha: HeaderKey,
     beta: HeaderKey,
-    /// Where the ionosphere terms start.
-    iono: usize,
+    /// Starting column of ionosphere terms.
+    iono_col: usize,
     utc: HeaderKey,
-    /// A0, A1, reference time, and reference week.
+    /// Columns for `A0`, `A1`, `tot`, and `week`.
     utc_terms: [Range<usize>; 4],
     prn: Range<usize>,
-    /// Year, month, day, hour, minute, and second.
+    /// Columns for year, month, day, hour, minute, and second.
     date: [Range<usize>; 6],
-    /// Where the first line's numbers start.
-    clock: usize,
-    /// Where the other lines' numbers start.
-    orbit: usize,
+    /// Starting column of the first record line's floating-point fields.
+    clock_col: usize,
+    /// Starting column of continuation lines' floating-point fields.
+    orbit_col: usize,
 }
 
 static V2: Layout = Layout {
     version: 2,
     alpha: ("ION ALPHA", ""),
     beta: ("ION BETA", ""),
-    iono: 2,
+    iono_col: 2,
     utc: ("DELTA-UTC", ""),
     utc_terms: [3..22, 22..41, 41..50, 50..59],
     prn: 0..2,
     date: [3..5, 6..8, 9..11, 12..14, 15..17, 17..22],
-    clock: 22,
-    orbit: 3,
+    clock_col: 22,
+    orbit_col: 3,
 };
 
 static V3: Layout = Layout {
     version: 3,
     alpha: ("IONOSPHERIC CORR", "GPSA"),
     beta: ("IONOSPHERIC CORR", "GPSB"),
-    iono: 5,
+    iono_col: 5,
     utc: ("TIME SYSTEM CORR", "GPUT"),
     utc_terms: [5..22, 22..38, 38..45, 45..50],
     prn: 1..3,
     date: [4..8, 9..11, 12..14, 15..17, 18..20, 21..23],
-    clock: 23,
-    orbit: 4,
+    clock_col: 23,
+    orbit_col: 4,
 };
 
 impl Layout {
-    fn of(header: &[Line]) -> Result<&'static Self, RinexError> {
-        let line = find(header, ("RINEX VERSION", ""))?;
-        match (line.number(0..9, "version")? as u8, line.slice(20..21)) {
+    fn detect(header: &[Line<'_>]) -> Result<&'static Self, RinexError> {
+        let line = find_header(header, ("RINEX VERSION", ""))?;
+        let version_f = line.number(0..9, "version")?;
+        if !(0.0..=255.0).contains(&version_f) {
+            return Err(RinexError::UnsupportedVersion(
+                line.slice(0..21).trim().into(),
+            ));
+        }
+        let major = version_f.trunc() as u8;
+        match (major, line.slice(20..21)) {
             (2, "N") => Ok(&V2),
             (3, "N") => Ok(&V3),
-            _ => Err(RinexError::Version(line.slice(0..21).trim().into())),
+            _ => Err(RinexError::UnsupportedVersion(
+                line.slice(0..21).trim().into(),
+            )),
         }
     }
 
-    /// The columns of a record's number.
     fn columns(&self, row: usize, column: usize) -> Range<usize> {
-        let first = if row == 0 { self.clock } else { self.orbit };
-        let start = first + NUMBER * column;
-        start..start + NUMBER
+        let first = if row == 0 {
+            self.clock_col
+        } else {
+            self.orbit_col
+        };
+        let start = first + FIELD_WIDTH * column;
+        start..start + FIELD_WIDTH
     }
 
-    /// Whether a record is a GPS satellite's. Version 2 files hold no others.
-    fn is_gps(&self, first: &Line) -> bool {
+    /// Whether a record belongs to GPS (RINEX 2 GPS nav files contain only GPS).
+    fn is_gps(&self, first: &Line<'_>) -> bool {
         self.version == 2 || first.slice(0..1) == "G"
     }
 
-    fn year(&self, year: i32) -> i32 {
+    fn expand_year(&self, year: i32) -> i32 {
         match (self.version, year) {
             (2, 0..80) => year + 2000,
             (2, _) => year + 1900,
@@ -137,7 +170,7 @@ impl Layout {
     }
 }
 
-/// A line and its number in the file.
+/// One non-empty line together with its 1-based line number.
 struct Line<'a> {
     number: usize,
     text: &'a str,
@@ -151,7 +184,6 @@ impl<'a> Line<'a> {
         }
     }
 
-    /// The given columns, or as many as the line has.
     fn slice(&self, columns: Range<usize>) -> &'a str {
         let end = columns.end.min(self.text.len());
         self.text.get(columns.start..end).unwrap_or("")
@@ -165,25 +197,42 @@ impl<'a> Line<'a> {
         self.slice(columns).trim().is_empty()
     }
 
-    fn number(&self, columns: Range<usize>, what: &'static str) -> Result<f64, RinexError> {
+    fn number(&self, columns: Range<usize>, field: &'static str) -> Result<f64, RinexError> {
         let text = self.slice(columns).trim();
         let number = text.replace(['D', 'd'], "e").parse().ok();
         number
             .filter(|n: &f64| n.is_finite())
-            .ok_or_else(|| self.invalid(what, text))
+            .ok_or_else(|| self.invalid(field, text))
     }
 
-    fn invalid(&self, what: &'static str, text: &str) -> RinexError {
-        RinexError::Invalid {
+    /// Parses a RINEX numeric field (which may be formatted in Fortran scientific notation)
+    /// and validates that it lies within `[min, max]` as an integer before converting.
+    fn integer_in_range(
+        &self,
+        columns: Range<usize>,
+        field: &'static str,
+        min: i64,
+        max: i64,
+    ) -> Result<i64, RinexError> {
+        let text = self.slice(columns.clone()).trim();
+        let value = self.number(columns, field)?;
+        let rounded = value.round();
+        if (value - rounded).abs() > 1e-6 || rounded < min as f64 || rounded > max as f64 {
+            return Err(self.invalid(field, text));
+        }
+        Ok(rounded as i64)
+    }
+
+    fn invalid(&self, field: &'static str, text: &str) -> RinexError {
+        RinexError::InvalidField {
             line: self.number,
-            what,
+            field,
             text: text.into(),
         }
     }
 }
 
-/// The header line that `key` names.
-fn find<'a, 'b>(header: &'b [Line<'a>], key: HeaderKey) -> Result<&'b Line<'a>, RinexError> {
+fn find_header<'a, 'b>(header: &'b [Line<'a>], key: HeaderKey) -> Result<&'b Line<'a>, RinexError> {
     let (label, start) = key;
     header
         .iter()
@@ -191,11 +240,11 @@ fn find<'a, 'b>(header: &'b [Line<'a>], key: HeaderKey) -> Result<&'b Line<'a>, 
         .ok_or(RinexError::MissingHeader(label))
 }
 
-fn klobuchar(header: &[Line], layout: &Layout) -> Result<Klobuchar, RinexError> {
+fn parse_klobuchar(header: &[Line<'_>], layout: &Layout) -> Result<Klobuchar, RinexError> {
     let terms = |key| {
-        let line = find(header, key)?;
+        let line = find_header(header, key)?;
         let term = |i: usize| {
-            let start = layout.iono + 12 * i;
+            let start = layout.iono_col + 12 * i;
             line.number(start..start + 12, "ionosphere term")
         };
         Ok([term(0)?, term(1)?, term(2)?, term(3)?])
@@ -206,95 +255,121 @@ fn klobuchar(header: &[Line], layout: &Layout) -> Result<Klobuchar, RinexError> 
     })
 }
 
-fn utc(header: &[Line], layout: &Layout) -> Result<UtcParams, RinexError> {
-    let line = find(header, layout.utc)?;
+fn parse_utc(header: &[Line<'_>], layout: &Layout) -> Result<UtcParams, RinexError> {
+    let line = find_header(header, layout.utc)?;
     let [a0, a1, tot, week] = layout.utc_terms.clone();
-    let leap = find(header, ("LEAP SECONDS", ""))?;
+    let leap = find_header(header, ("LEAP SECONDS", ""))?;
     Ok(UtcParams {
         a0: line.number(a0, "UTC offset")?,
         a1: line.number(a1, "UTC rate")?,
-        tot: line.number(tot, "UTC reference time")? as u32,
-        week: line.number(week, "UTC reference week")? as u32,
-        leap_seconds: leap.number(0..6, "leap second count")? as i8,
+        tot: u32::try_from(line.integer_in_range(tot, "UTC reference time", 0, 604_800)?)
+            .expect("range checked"),
+        week: u32::try_from(line.integer_in_range(
+            week,
+            "UTC reference week",
+            0,
+            i64::from(u32::MAX),
+        )?)
+        .expect("range checked"),
+        leap_seconds: i8::try_from(leap.integer_in_range(
+            0..6,
+            "leap second count",
+            i64::from(i8::MIN),
+            i64::from(i8::MAX),
+        )?)
+        .expect("range checked"),
     })
 }
 
-fn ephemeris(record: &[Line], layout: &Layout) -> Result<Ephemeris, RinexError> {
+fn parse_ephemeris(record: &[Line<'_>], layout: &Layout) -> Result<Ephemeris, RinexError> {
     let first = &record[0];
     if record.len() != RECORD_LINES {
-        return Err(RinexError::Truncated {
+        return Err(RinexError::TruncatedRecord {
             line: first.number,
             found: record.len(),
         });
     }
-    let n = |row: usize, column, what| record[row].number(layout.columns(row, column), what);
-    let week_raw = n(5, 2, "week")?;
-    if !(0.0..=f64::from(u32::MAX)).contains(&week_raw) {
-        return Err(record[5].invalid("week", &week_raw.to_string()));
-    }
-    let week = week_raw as u32;
-    let toe_raw = n(3, 0, "reference time")?;
+    let num = |row: usize, column, field| record[row].number(layout.columns(row, column), field);
+    let int = |row: usize, column, field, min, max| {
+        record[row].integer_in_range(layout.columns(row, column), field, min, max)
+    };
+    let week = u32::try_from(int(5, 2, "week", 0, i64::from(u32::MAX))?).expect("range checked");
+    let toe_raw = num(3, 0, "reference time")?;
     if !(0.0..=604_800.0).contains(&toe_raw) {
         return Err(record[3].invalid("reference time", &toe_raw.to_string()));
     }
     let toe_ns = (toe_raw.round() as u64)
         .checked_mul(1_000_000_000)
         .ok_or_else(|| record[3].invalid("reference time", &toe_raw.to_string()))?;
+    let iode = u8::try_from(int(1, 0, "IODE", 0, i64::from(u8::MAX))?).expect("range checked");
+    let health = u8::try_from(int(6, 1, "health", 0, i64::from(u8::MAX))?).expect("range checked");
+    let iodc = u16::try_from(int(6, 3, "IODC", 0, i64::from(u16::MAX))?).expect("range checked");
     Ok(Ephemeris {
-        prn: prn(first, layout)?,
+        prn: parse_prn(first, layout)?,
         toe: Epoch::from_time_of_week(week, toe_ns, TimeScale::GPST),
-        toc: date(first, layout)?,
-        clock: [
-            n(0, 0, "clock bias")?,
-            n(0, 1, "clock drift")?,
-            n(0, 2, "clock drift rate")?,
-        ],
-        iode: n(1, 0, "IODE")? as u8,
-        crs: n(1, 1, "Crs")?,
-        delta_n: n(1, 2, "mean motion correction")?,
-        m0: n(1, 3, "mean anomaly")?,
-        cuc: n(2, 0, "Cuc")?,
-        eccentricity: n(2, 1, "eccentricity")?,
-        cus: n(2, 2, "Cus")?,
-        sqrt_a: n(2, 3, "root of the semi-major axis")?,
-        cic: n(3, 1, "Cic")?,
-        omega0: n(3, 2, "ascending node")?,
-        cis: n(3, 3, "Cis")?,
-        i0: n(4, 0, "inclination")?,
-        crc: n(4, 1, "Crc")?,
-        perigee: n(4, 2, "argument of perigee")?,
-        omega_dot: n(4, 3, "node rate")?,
-        i_dot: n(5, 0, "inclination rate")?,
-        accuracy: n(6, 0, "accuracy")?,
-        health: n(6, 1, "health")? as u8,
-        tgd: n(6, 2, "group delay")?,
-        iodc: n(6, 3, "IODC")? as u16,
+        toc: parse_date(first, layout)?,
+        clock: SatelliteClock {
+            bias_s: num(0, 0, "clock bias")?,
+            drift_s_per_s: num(0, 1, "clock drift")?,
+            drift_rate_s_per_s2: num(0, 2, "clock drift rate")?,
+        },
+        iode,
+        crs: num(1, 1, "Crs")?,
+        delta_n: num(1, 2, "mean motion correction")?,
+        m0: num(1, 3, "mean anomaly")?,
+        cuc: num(2, 0, "Cuc")?,
+        eccentricity: num(2, 1, "eccentricity")?,
+        cus: num(2, 2, "Cus")?,
+        sqrt_a: num(2, 3, "root of the semi-major axis")?,
+        cic: num(3, 1, "Cic")?,
+        omega0: num(3, 2, "ascending node")?,
+        cis: num(3, 3, "Cis")?,
+        i0: num(4, 0, "inclination")?,
+        crc: num(4, 1, "Crc")?,
+        perigee: num(4, 2, "argument of perigee")?,
+        omega_dot: num(4, 3, "node rate")?,
+        i_dot: num(5, 0, "inclination rate")?,
+        accuracy: num(6, 0, "accuracy")?,
+        health,
+        tgd: num(6, 2, "group delay")?,
+        iodc,
     })
 }
 
-fn prn(line: &Line, layout: &Layout) -> Result<Prn, RinexError> {
+fn parse_prn(line: &Line<'_>, layout: &Layout) -> Result<Prn, RinexError> {
     let text = line.slice(layout.prn.clone()).trim();
     let prn = text.parse().ok().and_then(|n| Prn::new(n).ok());
     prn.ok_or_else(|| line.invalid("PRN", text))
 }
 
-fn date(line: &Line, layout: &Layout) -> Result<Epoch, RinexError> {
-    let mut fields = [0.0; 6];
-    for (field, columns) in fields.iter_mut().zip(&layout.date) {
-        *field = line.number(columns.clone(), "date")?;
+fn parse_date(line: &Line<'_>, layout: &Layout) -> Result<Epoch, RinexError> {
+    let year = i32::try_from(line.integer_in_range(layout.date[0].clone(), "date", 0, 9_999)?)
+        .expect("range checked");
+    let month = u8::try_from(line.integer_in_range(layout.date[1].clone(), "date", 1, 12)?)
+        .expect("range checked");
+    let day = u8::try_from(line.integer_in_range(layout.date[2].clone(), "date", 1, 31)?)
+        .expect("range checked");
+    let hour = u8::try_from(line.integer_in_range(layout.date[3].clone(), "date", 0, 23)?)
+        .expect("range checked");
+    let minute = u8::try_from(line.integer_in_range(layout.date[4].clone(), "date", 0, 59)?)
+        .expect("range checked");
+    let second_f = line.number(layout.date[5].clone(), "date")?;
+    if !(0.0..60.0).contains(&second_f) {
+        return Err(line.invalid("date", line.slice(0..layout.clock_col)));
     }
-    let [year, month, day, hour, minute, second] = fields;
+    let second = second_f.trunc() as u8;
+    let nanos = ((second_f - second_f.trunc()) * 1e9).round() as u32;
     Epoch::maybe_from_gregorian(
-        layout.year(year as i32),
-        month as u8,
-        day as u8,
-        hour as u8,
-        minute as u8,
-        second as u8,
-        0,
+        layout.expand_year(year),
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        nanos,
         TimeScale::GPST,
     )
-    .map_err(|_| line.invalid("date", line.slice(0..layout.clock)))
+    .map_err(|_| line.invalid("date", line.slice(0..layout.clock_col)))
 }
 
 #[cfg(test)]
@@ -365,7 +440,7 @@ mod tests {
         assert_eq!(eph.prn, Prn::new(1).unwrap());
         assert_eq!(eph.toe.to_time_of_week(), (2190, 518_400_000_000_000));
         assert_eq!(eph.toc, eph.toe);
-        assert_eq!(eph.clock[1], -0.100044417195e-10);
+        assert_eq!(eph.clock.drift_s_per_s, -0.100044417195e-10);
         assert_eq!(eph.sqrt_a, 0.515367499542e4);
         assert_eq!((eph.iode, eph.iodc, eph.health), (39, 39, 0));
     }
@@ -385,9 +460,9 @@ mod tests {
 
     #[test]
     fn test_two_digit_years() {
-        assert_eq!(V2.year(79), 2079);
-        assert_eq!(V2.year(80), 1980);
-        assert_eq!(V3.year(2022), 2022);
+        assert_eq!(V2.expand_year(79), 2079);
+        assert_eq!(V2.expand_year(80), 1980);
+        assert_eq!(V3.expand_year(2022), 2022);
     }
 
     #[test]
@@ -407,33 +482,38 @@ mod tests {
         let lines: Vec<_> = V2_FILE.lines().collect();
         let mut missing_one = lines.clone();
         missing_one.remove(10);
-        let found = RinexError::Truncated { line: 9, found: 7 };
+        let found = RinexError::TruncatedRecord { line: 9, found: 7 };
         assert_eq!(error(&missing_one.join("\n")), found);
-        let found = RinexError::Truncated { line: 9, found: 1 };
+        let found = RinexError::TruncatedRecord { line: 9, found: 1 };
         assert_eq!(error(&lines[..9].join("\n")), found);
     }
 
     #[test]
     fn test_a_bad_number_names_its_line() {
         let bad = V2_FILE.replacen("-0.141125000000D+03", "-0.14112x000000D+03", 1);
-        let expected = RinexError::Invalid {
+        let expected = RinexError::InvalidField {
             line: 10,
-            what: "Crs",
+            field: "Crs",
             text: "-0.14112x000000D+03".into(),
         };
         assert_eq!(error(&bad), expected);
         let blank = V2_FILE.replacen("-0.141125000000D+03", "                   ", 1);
         assert!(matches!(
             error(&blank),
-            RinexError::Invalid { line: 10, .. }
+            RinexError::InvalidField { line: 10, .. }
         ));
         let huge_toe = V2_FILE.replacen("0.518400000000D+06", "0.999999999999D+20", 1);
         assert!(matches!(
             error(&huge_toe),
-            RinexError::Invalid {
-                what: "reference time",
+            RinexError::InvalidField {
+                field: "reference time",
                 ..
             }
+        ));
+        let out_of_range_iode = V2_FILE.replacen("0.390000000000D+02", "0.999000000000D+03", 1);
+        assert!(matches!(
+            error(&out_of_range_iode),
+            RinexError::InvalidField { field: "IODE", .. }
         ));
     }
 
@@ -455,9 +535,15 @@ mod tests {
             assert_eq!(error(&without(label)), RinexError::MissingHeader(label));
         }
         let version_4 = V2_FILE.replacen("     2 ", "     4 ", 1);
-        assert!(matches!(error(&version_4), RinexError::Version(_)));
+        assert!(matches!(
+            error(&version_4),
+            RinexError::UnsupportedVersion(_)
+        ));
         let observations = V2_FILE.replacen("              NAV", "              OBS", 1);
         let observations = observations.replacen("N", "O", 1);
-        assert!(matches!(error(&observations), RinexError::Version(_)));
+        assert!(matches!(
+            error(&observations),
+            RinexError::UnsupportedVersion(_)
+        ));
     }
 }

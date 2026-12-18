@@ -8,9 +8,8 @@ use metor_fsw_3::alarm::{ClearedMsg, RaisedMsg};
 use metor_fsw_3::coordinator::{Coordinator, CoordinatorConfig, InputConfig, SystemConfig};
 use metor_fsw_3::serde_json::{Value, from_value, json};
 use metor_fsw_3::{Input, Output, Timestamp, system};
-use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::{Faults, Iq16, VehicleState};
-use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Quat, V3};
+use metor_gps_sim::{Geodetic, Iq16, STEP_SAMPLES, VehicleState};
+use metor_gps_sim_contracts::{GpsSimStatus, GpsSky, GpsTruth, Quaternion, Vec3};
 use metor_gps_sim_pack::GpsSimParams;
 use metor_sdr::BLOCK_SAMPLES;
 use metor_sdr_contracts::{IqBlock, RadioState};
@@ -23,11 +22,7 @@ const LEAD: u64 = 80;
 const EPOCH: i64 = 1_800_000_000_000_000;
 const BLOCK: u64 = BLOCK_SAMPLES as u64;
 
-const SITE: Geodetic = Geodetic {
-    latitude: 0.6,
-    longitude: 2.4,
-    altitude: 100.0,
-};
+const SITE: Geodetic = Geodetic::from_radians(0.6, 2.4, 100.0);
 
 /// A block the radio was given.
 struct Got {
@@ -59,9 +54,9 @@ fn vehicle(#[state] s: &mut Script, now: Timestamp, truth: &mut Output<GpsTruth>
     let _ = truth.write(&GpsTruth {
         timestamp: now,
         pos_ecef: SITE.to_ecef(),
-        vel_ecef: V3::zeros(),
-        q_ecef_b: Quat::identity(),
-        omega_b: V3::zeros(),
+        vel_ecef: Vec3::zeros(),
+        q_ecef_b: Quaternion::identity(),
+        omega_b: Vec3::zeros(),
     });
 }
 
@@ -250,17 +245,14 @@ impl Rig {
 fn test_the_samples_are_the_engines() {
     let mut rig = Rig::new();
     rig.run(300);
-    let site = VehicleState {
-        pos_ecef: SITE.to_ecef(),
-        body_to_ecef: Quat::identity(),
-    };
+    let site = VehicleState::stationary(SITE.to_ecef());
     let params: GpsSimParams = from_value(params()).unwrap();
-    let mut engine = params.engine(&site).unwrap();
-    let mut iq = vec![Iq16::default(); BLOCK_SAMPLES];
+    let mut engine = params.build_engine(&site).unwrap();
+    let mut iq = Box::new([Iq16::ZERO; STEP_SAMPLES]);
     let blocks = rig.script.blocks.borrow();
     assert!(blocks.len() > 200, "{}", blocks.len());
     for block in blocks.iter() {
-        engine.step(&site, &Faults::default(), &mut iq).unwrap();
+        engine.step(&site, &mut iq);
         assert!(block.valid);
         assert!(
             block.samples == iq.as_bytes(),

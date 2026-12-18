@@ -1,31 +1,107 @@
-//! Sends blocks of samples to a radio, when it is safe to.
+//! Sends blocks of samples to a radio when it is safe to do so.
 
-use crate::power::{PowerError, PowerPlan, dbfs};
+use std::fmt;
+use std::num::NonZeroU64;
+
+use crate::ahead::Mark;
+use crate::power::PowerPlan;
 use crate::radio::{RadioError, RadioEvent, Transmitter};
-use crate::timebase::{ClockStep, HostTime, RadioTime, Reading, Timebase, WallTime};
+use crate::timebase::{ClockReading, ClockStep, HostTime, RadioTime, SteadyTime, Timebase, WallTime};
 use crate::{BLOCK_NANOS, BLOCK_SAMPLES, Iq16};
 
-/// How long (ns) the operator's word holds.
-const ARMED_FOR: i64 = 100_000_000;
-/// The least time (ns) between starts of the radio.
-const RESTART_GAP: i64 = 1_000_000_000;
+/// How long (ns) an operator arming heartbeat remains valid.
+const ARMED_LEASE_NANOS: i64 = 100_000_000;
+/// Minimum interval (ns) between successive radio start attempts.
+const RESTART_BACKOFF_NANOS: i64 = 1_000_000_000;
 
-/// One time the operator armed the RF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Session(pub i64);
+/// Non-zero identifier for a radio transmit stream, counted from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(NonZeroU64);
 
-/// What a sender is told.
-#[derive(Clone, Copy, Debug)]
-pub enum Input {
-    /// The operator still wants the RF on, as of this time.
+impl RunId {
+    /// Creates a [`RunId`] from a non-zero integer, returning `None` for `0`.
+    #[must_use]
+    pub const fn new(id: u64) -> Option<Self> {
+        match NonZeroU64::new(id) {
+            Some(id) => Some(Self(id)),
+            None => None,
+        }
+    }
+
+    /// Returns the underlying non-zero stream identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Returns the next sequential [`RunId`], saturating at `u64::MAX`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl From<RunId> for u64 {
+    fn from(id: RunId) -> Self {
+        id.get()
+    }
+}
+
+impl TryFrom<u64> for RunId {
+    type Error = ();
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or(())
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Identifies one operator arming session (typically wall-clock microseconds when armed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Session(i64);
+
+impl Session {
+    /// Creates a session identifier from a raw integer value.
+    #[must_use]
+    pub const fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    /// Returns the underlying integer identifier.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Control and telemetry events delivered to a [`Sender`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SenderInput {
+    /// The operator wants RF active for `session`, observed at host time `at`.
     Armed(Session, HostTime),
-    Clock(Reading),
+    /// A fresh bracketed radio clock reading.
+    Clock(ClockReading),
+    /// An asynchronous transmit event from the radio monitor.
     Event(RadioEvent),
+    /// The radio monitor reported a driver error.
     MonitorFailed(RadioError),
 }
 
-/// Why the RF was cut off. It stays off until the operator arms again.
-#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+/// Why RF was faulted off. A fault latches until the operator starts a new [`Session`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
 pub enum Fault {
     #[error("the radio ran out of samples")]
     Underrun,
@@ -43,9 +119,10 @@ pub enum Fault {
     Clock(#[from] ClockStep),
 }
 
-/// Why the RF is off.
-#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
-pub enum Muted {
+/// Why RF output is currently muted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum MuteReason {
     #[error("not armed")]
     NotArmed,
     #[error("the radio's clock has not been read")]
@@ -58,51 +135,114 @@ pub enum Muted {
     Fault(#[from] Fault),
 }
 
-/// The block a sender wants next.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Next {
-    /// The radio's stream, counted from 1.
-    pub run: u64,
-    /// The number in the run of the block's first sample.
-    pub first: u64,
-    /// When the first sample leaves, if the radio's clock has been read.
-    pub leaves: Option<WallTime>,
+/// Whether RF output is currently active or muted for a specific [`MuteReason`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RfState {
+    /// RF output is active at the planned gain.
+    Active,
+    /// RF output is muted for the given reason.
+    Muted(MuteReason),
 }
 
-/// A millisecond of samples.
-#[derive(Clone, Copy, Debug)]
+impl RfState {
+    /// Returns `true` if RF output is active.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Returns the [`MuteReason`] if RF is muted, or `None` if active.
+    #[must_use]
+    pub const fn mute_reason(self) -> Option<MuteReason> {
+        match self {
+            Self::Active => None,
+            Self::Muted(reason) => Some(reason),
+        }
+    }
+}
+
+/// Outcome of [`Sender::send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SendOutcome {
+    /// The radio stream remains active after this step.
+    Streaming,
+    /// The radio is not streaming (stopped or failed to start).
+    NotStreaming,
+}
+
+impl SendOutcome {
+    /// Returns `true` if the radio is still streaming.
+    #[must_use]
+    pub const fn is_streaming(self) -> bool {
+        matches!(self, Self::Streaming)
+    }
+}
+
+/// The block a [`Sender`] expects next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NextBlock {
+    /// Active stream run identifier.
+    pub run: RunId,
+    /// Sample index within `run` of this block's first sample.
+    pub first_sample: u64,
+    /// Wall-clock departure time of `first_sample`, once the radio clock is linked.
+    pub leaves_at: Option<WallTime>,
+}
+
+impl NextBlock {
+    /// Converts this due block into a [`Mark`] if its departure wall time is known.
+    #[must_use]
+    pub const fn to_mark(self) -> Option<Mark> {
+        match self.leaves_at {
+            Some(leaves_at) => Some(Mark {
+                run: self.run,
+                sample: self.first_sample,
+                leaves_at,
+            }),
+            None => None,
+        }
+    }
+}
+
+/// A borrowed millisecond of complex baseband samples ready to transmit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block<'a> {
-    pub run: u64,
-    pub first: u64,
-    /// Whether its maker would have it sent.
+    /// Stream run identifier this block was generated for.
+    pub run: RunId,
+    /// Sample index within `run` of this block's first sample.
+    pub first_sample: u64,
+    /// Whether the signal generator considers this block valid to radiate.
     pub valid: bool,
+    /// Exactly [`BLOCK_SAMPLES`] complex samples.
     pub samples: &'a [Iq16],
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Status {
-    /// Whether the RF is on, or why not.
-    pub rf: Result<(), Muted>,
-    /// The radio's gain (dB).
-    pub gain: f64,
+/// Snapshot of a [`Sender`]'s RF safety state and counters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SenderStatus {
+    /// Whether RF is active or why it is muted.
+    pub rf: RfState,
+    /// Active radio TX gain in dB (`0.0` when muted).
+    pub gain_db: f64,
+    /// Cumulative radio TX underrun count.
     pub underruns: u64,
-    /// Blocks that were not ready in time while armed.
+    /// Cumulative missing blocks while armed.
     pub starved: u64,
-    /// Milliseconds of signal sent.
-    pub sent: i64,
+    /// Cumulative 1 ms blocks transmitted.
+    pub blocks_sent: u64,
 }
 
-/// The operator's word, and what overrides it.
+/// Tracks operator arming leases and latched faults.
 #[derive(Debug, Default)]
 struct Arming {
-    /// The last session, and the steady time it was last heard from.
-    session: Option<(Session, i64)>,
-    /// The last fault, and the session it ended.
+    /// Most recent arming session and the steady time it was last refreshed.
+    session: Option<(Session, SteadyTime)>,
+    /// Most recent latched fault and the session active when it tripped.
     fault: Option<(Fault, Option<Session>)>,
 }
 
 impl Arming {
-    fn hear(&mut self, session: Session, at: HostTime) {
+    fn refresh(&mut self, session: Session, at: HostTime) {
         self.session = Some((session, at.steady));
     }
 
@@ -110,190 +250,229 @@ impl Arming {
         self.fault = Some((fault, self.session.map(|(session, _)| session)));
     }
 
-    fn check(&self, now: HostTime) -> Result<(), Muted> {
+    fn state(&self, now: HostTime) -> RfState {
         let session = self.session.map(|(session, _)| session);
         if let Some((fault, ended)) = self.fault
             && ended == session
         {
-            return Err(fault.into());
+            return RfState::Muted(fault.into());
         }
         match self.session {
-            Some((_, heard)) if now.steady - heard <= ARMED_FOR => Ok(()),
-            _ => Err(Muted::NotArmed),
+            Some((_, heard))
+                if now.steady.signed_duration_since(heard) <= ARMED_LEASE_NANOS =>
+            {
+                RfState::Active
+            }
+            _ => RfState::Muted(MuteReason::NotArmed),
         }
     }
 }
 
-/// The radio's current stream.
+/// The radio's active transmit stream.
 #[derive(Clone, Copy, Debug)]
-struct Run {
-    id: u64,
-    /// When its first sample leaves.
+struct ActiveRun {
+    id: RunId,
+    /// Hardware clock timestamp when sample 0 leaves the antenna.
     start: RadioTime,
+    /// Number of 1 ms blocks already submitted in this run.
     blocks: u64,
 }
 
-impl Run {
-    fn first(&self) -> u64 {
+impl ActiveRun {
+    const fn first_sample(&self) -> u64 {
         self.blocks * BLOCK_SAMPLES as u64
     }
 
-    /// When the next block's first sample leaves.
-    fn leaves(&self) -> RadioTime {
-        RadioTime(self.start.0 + self.blocks as i64 * BLOCK_NANOS)
+    /// Hardware clock timestamp when the next block's first sample leaves the antenna.
+    fn leaves_at(&self) -> RadioTime {
+        let delta = i128::from(self.blocks).saturating_mul(i128::from(BLOCK_NANOS));
+        let nanos = i128::from(self.start.as_nanos())
+            .saturating_add(delta)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        RadioTime::from_nanos(nanos)
     }
 }
 
-/// A radio, and what keeps it safe.
+/// Manages a [`Transmitter`] with deterministic RF power-capping, arming, and fault latching.
 pub struct Sender<T: Transmitter> {
     radio: T,
-    /// The gain (dB) while the RF is on.
-    gain: f64,
-    /// The most a block's mean power may be (dBFS).
-    loudest: f64,
-    /// The radio's gain is up.
+    /// Planned TX gain (dB) while RF is active.
+    gain_db: f64,
+    /// Maximum permitted block mean power (dBFS).
+    max_block_power_dbfs: f64,
+    /// Whether the radio's gain is currently raised. Initialized to `true` so the
+    /// very first mute transition always issues an explicit `set_gain(0.0)` call.
     loud: bool,
-    run: Option<Run>,
-    runs: u64,
-    /// When the radio was last started, on the steady clock.
-    started: Option<i64>,
+    run: Option<ActiveRun>,
+    last_run_id: Option<RunId>,
+    /// Monotonic time of the most recent stream start attempt.
+    started_at: Option<SteadyTime>,
     timebase: Option<Timebase>,
     arming: Arming,
-    /// The last block was valid.
+    /// Whether the last verified block was valid.
     valid: bool,
     zeros: Vec<Iq16>,
     underruns: u64,
     starved: u64,
-    sent: i64,
+    blocks_sent: u64,
+}
+
+impl<T: Transmitter> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender")
+            .field("gain_db", &self.gain_db)
+            .field("max_block_power_dbfs", &self.max_block_power_dbfs)
+            .field("loud", &self.loud)
+            .field("run", &self.run)
+            .field("underruns", &self.underruns)
+            .field("starved", &self.starved)
+            .field("blocks_sent", &self.blocks_sent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: Transmitter> Sender<T> {
-    /// Sends to `radio` as `plan` says, if it is a safe plan.
-    pub fn new(radio: T, plan: &PowerPlan) -> Result<Self, PowerError> {
-        Ok(Self {
+    /// Creates a new [`Sender`] enforcing the validated `plan` on `radio`.
+    #[must_use]
+    pub fn new(radio: T, plan: PowerPlan) -> Self {
+        Self {
             radio,
-            gain: plan.gain()?,
-            loudest: plan.loudest(),
+            gain_db: plan.gain().as_f64(),
+            max_block_power_dbfs: plan.max_block_power().as_f64(),
+            // Start `true` so startup muting explicitly drives `set_gain(0.0)`.
             loud: true,
             run: None,
-            runs: 0,
-            started: None,
+            last_run_id: None,
+            started_at: None,
             timebase: None,
             arming: Arming::default(),
             valid: false,
-            zeros: vec![Iq16::default(); BLOCK_SAMPLES],
+            zeros: vec![Iq16::ZERO; BLOCK_SAMPLES],
             underruns: 0,
             starved: 0,
-            sent: 0,
-        })
-    }
-
-    pub fn apply(&mut self, input: Input) {
-        match input {
-            Input::Armed(session, at) => self.arming.hear(session, at),
-            Input::Clock(reading) => self.read_clock(reading),
-            Input::Event(RadioEvent::Underrun) => {
-                self.underruns += 1;
-                self.stop(Fault::Underrun);
-            }
-            Input::Event(RadioEvent::Late) => self.stop(Fault::Late),
-            Input::MonitorFailed(error) => self.stop(error.into()),
+            blocks_sent: 0,
         }
     }
 
-    /// The block due next, starting the radio if it must. None if the radio
-    /// is not streaming.
-    pub fn next(&mut self, now: HostTime) -> Option<Next> {
-        self.start(now);
-        if self.check(now).is_err() {
+    /// Applies a control or telemetry [`SenderInput`].
+    pub fn apply(&mut self, input: SenderInput) {
+        match input {
+            SenderInput::Armed(session, at) => self.arming.refresh(session, at),
+            SenderInput::Clock(reading) => self.record_clock(reading),
+            SenderInput::Event(RadioEvent::Underrun) => {
+                self.underruns += 1;
+                self.stop_stream(Fault::Underrun);
+            }
+            SenderInput::Event(RadioEvent::Late) => self.stop_stream(Fault::Late),
+            SenderInput::MonitorFailed(error) => self.stop_stream(error.into()),
+        }
+    }
+
+    /// Returns the block due next, starting the radio stream if needed.
+    ///
+    /// Returns `None` if the radio is not currently streaming.
+    #[must_use]
+    pub fn next_block(&mut self, now: HostTime) -> Option<NextBlock> {
+        self.ensure_started(now);
+        if !self.rf_state(now).is_active() {
             self.set_loud(false);
         }
         let run = self.run?;
-        let leaves = self.timebase.as_ref().map(|t| t.wall(run.leaves()));
-        Some(Next {
+        let leaves_at = self
+            .timebase
+            .as_ref()
+            .map(|tb| tb.to_wall_time(run.leaves_at()));
+        Some(NextBlock {
             run: run.id,
-            first: run.first(),
-            leaves,
+            first_sample: run.first_sample(),
+            leaves_at,
         })
     }
 
-    /// Sends `block`, or zeros unless it is safe to. A missing, unexpected,
-    /// or loud block is a fault. Returns false if the radio is not streaming.
-    pub fn send(&mut self, now: HostTime, block: Option<Block<'_>>) -> bool {
+    /// Transmits `block`, or zeros whenever RF is muted or a safety check fails.
+    ///
+    /// A missing, out-of-step, or overly loud block latches a [`Fault`] and mutes RF.
+    pub fn send(&mut self, now: HostTime, block: Option<Block<'_>>) -> SendOutcome {
         let checked = self.run.map(|run| self.verify(run, block));
         match checked {
             Some(Ok(block)) => self.valid = block.valid,
             Some(Err(fault)) => self.trip(now, fault),
             None => {}
         }
-        let on = self.check(now).is_ok();
-        self.set_loud(on);
+        let active = self.rf_state(now).is_active();
+        self.set_loud(active);
         let Some(run) = self.run else {
-            return false;
+            return SendOutcome::NotStreaming;
         };
         let samples = match checked {
-            Some(Ok(block)) if on && self.loud => block.samples,
+            Some(Ok(block)) if active && self.loud => block.samples,
             _ => &self.zeros,
         };
         match self.radio.send(samples) {
             Ok(()) => {
-                self.sent += 1;
-                self.run = Some(Run {
+                self.blocks_sent += 1;
+                self.run = Some(ActiveRun {
                     blocks: run.blocks + 1,
                     ..run
                 });
             }
-            Err(error) => self.stop(error.into()),
+            Err(error) => self.stop_stream(error.into()),
         }
-        self.run.is_some()
+        if self.run.is_some() {
+            SendOutcome::Streaming
+        } else {
+            SendOutcome::NotStreaming
+        }
     }
 
-    pub fn status(&self, now: HostTime) -> Status {
-        Status {
-            rf: self.check(now),
-            gain: if self.loud { self.gain } else { 0.0 },
+    /// Returns a snapshot of the current RF safety state and counters at `now`.
+    #[must_use]
+    pub fn status(&self, now: HostTime) -> SenderStatus {
+        SenderStatus {
+            rf: self.rf_state(now),
+            gain_db: if self.loud { self.gain_db } else { 0.0 },
             underruns: self.underruns,
             starved: self.starved,
-            sent: self.sent,
+            blocks_sent: self.blocks_sent,
         }
     }
 
-    /// Whether the RF may be on, or why not.
-    fn check(&self, now: HostTime) -> Result<(), Muted> {
-        self.arming.check(now)?;
+    fn rf_state(&self, now: HostTime) -> RfState {
+        if let RfState::Muted(reason) = self.arming.state(now) {
+            return RfState::Muted(reason);
+        }
         if self.run.is_none() {
-            return Err(Muted::NoStream);
+            return RfState::Muted(MuteReason::NoStream);
         }
         if self.timebase.is_none() {
-            return Err(Muted::NoClock);
+            return RfState::Muted(MuteReason::NoClock);
         }
         if !self.valid {
-            return Err(Muted::Invalid);
+            return RfState::Muted(MuteReason::Invalid);
         }
-        Ok(())
+        RfState::Active
     }
 
-    /// The block, if it is the one due and within the power plan.
-    fn verify<'a>(&self, run: Run, block: Option<Block<'a>>) -> Result<Block<'a>, Fault> {
+    /// Verifies that `block` matches the due run/sample index and stays within the power cap.
+    fn verify<'a>(&self, run: ActiveRun, block: Option<Block<'a>>) -> Result<Block<'a>, Fault> {
         let block = block.ok_or(Fault::Starved)?;
         let due = block.run == run.id
-            && block.first == run.first()
+            && block.first_sample == run.first_sample()
             && block.samples.len() == BLOCK_SAMPLES;
         if !due {
             return Err(Fault::OutOfStep);
         }
-        let level = dbfs(block.samples);
-        if level.is_nan() || level > self.loudest {
+        let level = Iq16::mean_power_dbfs(block.samples);
+        if level.is_nan() || level > self.max_block_power_dbfs {
             return Err(Fault::Loud);
         }
         Ok(block)
     }
 
-    /// Mutes, and keeps the stream going. A missing block counts only while
-    /// armed, as until then its maker may not have begun.
+    /// Mutes RF while keeping the stream alive. Missing blocks only count while armed.
     fn trip(&mut self, now: HostTime, fault: Fault) {
         if fault == Fault::Starved {
-            if self.arming.check(now).is_err() {
+            if !self.arming.state(now).is_active() {
                 return;
             }
             self.starved += 1;
@@ -301,37 +480,39 @@ impl<T: Transmitter> Sender<T> {
         self.arming.trip(fault);
     }
 
-    /// Mutes, and has the radio start over. The stream is ended at once, as
-    /// one left to run dry would underrun, and fault the next.
-    fn stop(&mut self, fault: Fault) {
+    /// Mutes RF and terminates the current stream so it does not run dry into the next run.
+    fn stop_stream(&mut self, fault: Fault) {
         self.arming.trip(fault);
         if self.run.take().is_some() {
-            // If it cannot be ended now, the next start ends it.
+            // If stopping fails now, the next `start` resets the stream anyway.
             let _ = self.radio.stop();
         }
     }
 
-    /// Starts the radio, unless it is streaming or just tried.
-    fn start(&mut self, now: HostTime) {
-        let recent = |at: i64| now.steady - at < RESTART_GAP;
-        if self.run.is_some() || self.started.is_some_and(recent) {
+    /// Starts the radio stream unless it is already streaming or recently failed to start.
+    fn ensure_started(&mut self, now: HostTime) {
+        let recent = |at: SteadyTime| now.steady.signed_duration_since(at) < RESTART_BACKOFF_NANOS;
+        if self.run.is_some() || self.started_at.is_some_and(recent) {
             return;
         }
-        self.started = Some(now.steady);
+        self.started_at = Some(now.steady);
         self.set_loud(false);
         if self.loud {
             return;
         }
         match self.radio.start() {
             Ok(start) => {
-                self.runs += 1;
-                self.run = Some(Run {
-                    id: self.runs,
+                let next_id = self
+                    .last_run_id
+                    .map_or_else(|| RunId::new(1).expect("1 is non-zero"), RunId::next);
+                self.last_run_id = Some(next_id);
+                self.run = Some(ActiveRun {
+                    id: next_id,
                     start,
                     blocks: 0,
                 });
             }
-            Err(error) => self.stop(error.into()),
+            Err(error) => self.stop_stream(error.into()),
         }
     }
 
@@ -339,17 +520,17 @@ impl<T: Transmitter> Sender<T> {
         if loud == self.loud {
             return;
         }
-        match self.radio.set_gain(if loud { self.gain } else { 0.0 }) {
+        match self.radio.set_gain(if loud { self.gain_db } else { 0.0 }) {
             Ok(()) => self.loud = loud,
-            Err(error) => self.stop(error.into()),
+            Err(error) => self.stop_stream(error.into()),
         }
     }
 
-    fn read_clock(&mut self, reading: Reading) {
+    fn record_clock(&mut self, reading: ClockReading) {
         match &mut self.timebase {
             None => self.timebase = Some(Timebase::new(reading)),
             Some(timebase) => {
-                if let Err(step) = timebase.add(reading) {
+                if let Err(step) = timebase.record(reading) {
                     self.arming.trip(step.into());
                 }
             }

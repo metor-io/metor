@@ -1,70 +1,100 @@
-//! Hears a radio on a thread of its own, a block at a time.
+//! Receives IQ samples from a [`Receiver`] on a background thread, framing them into 1 ms blocks.
 
+use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver as Channel, SyncSender, sync_channel};
 
-use crate::radio::{Heard, Receiver};
+use crate::radio::{RadioError, Receiver, RxRead};
 use crate::rf_thread::Worker;
 use crate::timebase::RadioTime;
-use crate::{BLOCK_SAMPLES, Iq16, SAMPLE_RATE};
+use crate::{BLOCK_SAMPLES, Iq16, SAMPLE_NANOS};
 
-/// Blocks that may wait to be taken: a second.
-const BLOCKS: usize = 1_000;
-/// How long (ns) a sample lasts.
-const SAMPLE_NANOS: i64 = 1_000_000_000 / SAMPLE_RATE as i64;
+/// Maximum queued RX blocks waiting to be drained (1 second).
+const BLOCK_QUEUE_LEN: usize = 1_000;
 
-/// A millisecond heard.
-#[derive(Clone, Debug, PartialEq)]
+/// One 1 ms block of received complex baseband samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeardBlock {
-    /// The number of its first sample, counted from the first heard.
-    pub first: u64,
+    /// Sample index of this block's first sample, counted from the first received sample.
+    pub first_sample: u64,
+    /// Exactly [`BLOCK_SAMPLES`] complex baseband samples.
     pub samples: Vec<Iq16>,
 }
 
-/// What the thread has counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Cumulative counters reported by [`RxThread`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RxCounts {
-    /// Blocks heard.
+    /// Total 1 ms blocks assembled from the receiver.
     pub heard: u64,
-    /// Times the radio lost samples, as they were not read in time.
+    /// Number of RX overflow / sample-loss events reported by the radio.
     pub lost: u64,
-    /// Blocks dropped, as they were not taken in time.
+    /// Number of assembled blocks dropped because the consumer queue was full.
     pub dropped: u64,
 }
 
+/// Why [`RxThread`] terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum RxThreadError {
+    /// The underlying radio returned a fatal receive error.
+    #[error(transparent)]
+    Radio(#[from] RadioError),
+    /// The receive thread exited cleanly on its own.
+    #[error("the receive thread stopped")]
+    Stopped,
+    /// The receive thread panicked.
+    #[error("the receive thread panicked")]
+    Panicked,
+}
+
 #[derive(Default)]
-struct Counts {
+struct AtomicCounts {
     heard: AtomicU64,
     lost: AtomicU64,
     dropped: AtomicU64,
 }
 
-impl Counts {
-    fn add(count: &AtomicU64) {
-        count.fetch_add(1, Ordering::Relaxed);
+impl AtomicCounts {
+    fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// A radio heard on a thread of its own. Dropping it stops the radio
-/// hearing, and waits for the thread.
+/// Receives samples from a [`Receiver`] on a dedicated background thread.
+///
+/// Dropping [`RxThread`] stops the background thread and joins it.
 pub struct RxThread {
     blocks: Channel<HeardBlock>,
     recycle: SyncSender<Vec<Iq16>>,
-    counts: Arc<Counts>,
-    /// None once its end has been reported.
-    worker: Option<Worker<Result<(), String>>>,
+    counts: Arc<AtomicCounts>,
+    /// `None` once thread termination has been reported.
+    worker: Option<Worker<Result<(), RadioError>>>,
+}
+
+impl fmt::Debug for RxThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RxThread")
+            .field("counts", &self.counts())
+            .field("active", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RxThread {
+    /// Spawns a background receive thread reading continuously from `radio`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the OS thread cannot be spawned.
     pub fn spawn<R: Receiver + 'static>(radio: R) -> io::Result<Self> {
-        let (heard, blocks) = sync_channel(BLOCKS);
-        let (recycle, free) = sync_channel(BLOCKS);
-        let counts = Arc::new(Counts::default());
+        let (heard, blocks) = sync_channel(BLOCK_QUEUE_LEN);
+        let (recycle, free) = sync_channel(BLOCK_QUEUE_LEN);
+        let counts = Arc::new(AtomicCounts::default());
         let counted = counts.clone();
         let worker = Worker::spawn("rx", move |stop| {
-            hear(radio, &heard, &free, &counted, stop)
+            receive_loop(radio, &heard, &free, &counted, stop)
         })?;
         Ok(Self {
             blocks,
@@ -74,8 +104,8 @@ impl RxThread {
         })
     }
 
-    /// The blocks heard since the last call, in order. Never waits.
-    pub fn take(&self) -> impl Iterator<Item = HeardBlock> + '_ {
+    /// Drains all received blocks currently available without blocking.
+    pub fn drain_blocks(&self) -> impl Iterator<Item = HeardBlock> + '_ {
         self.blocks.try_iter()
     }
 
@@ -85,118 +115,127 @@ impl RxThread {
         let _ = self.recycle.try_send(samples);
     }
 
+    /// Returns a snapshot of cumulative receive counters.
+    #[must_use]
     pub fn counts(&self) -> RxCounts {
-        let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         RxCounts {
-            heard: count(&self.counts.heard),
-            lost: count(&self.counts.lost),
-            dropped: count(&self.counts.dropped),
+            heard: load(&self.counts.heard),
+            lost: load(&self.counts.lost),
+            dropped: load(&self.counts.dropped),
         }
     }
 
-    /// Why the thread ended, if it has. Its end is reported once.
-    pub fn ended(&mut self) -> Option<String> {
-        let worker = self.worker.take_if(|worker| worker.is_finished())?;
-        match worker.join() {
-            Some(Ok(())) => Some("the receive thread stopped".into()),
-            Some(Err(why)) => Some(why),
-            None => Some("the receive thread panicked".into()),
-        }
+    /// Returns why the receive thread exited, if it has terminated.
+    ///
+    /// Termination is reported at most once; subsequent calls return `None`.
+    #[must_use]
+    pub fn take_exit_error(&mut self) -> Option<RxThreadError> {
+        let worker = self.worker.take_if(|w| w.is_finished())?;
+        Some(match worker.join() {
+            Ok(Ok(())) => RxThreadError::Stopped,
+            Ok(Err(error)) => RxThreadError::Radio(error),
+            Err(_) => RxThreadError::Panicked,
+        })
     }
 }
 
-/// Passes on what the radio hears until stopped.
-fn hear<R: Receiver>(
+/// Continuously reads samples from `radio` and emits fixed-size 1 ms blocks until `stop` is set.
+fn receive_loop<R: Receiver>(
     mut radio: R,
     out: &SyncSender<HeardBlock>,
     free: &Channel<Vec<Iq16>>,
-    counts: &Counts,
+    counts: &AtomicCounts,
     stop: &AtomicBool,
-) -> Result<(), String> {
-    radio.start().map_err(|error| error.to_string())?;
-    let mut read = vec![Iq16::default(); BLOCK_SAMPLES];
-    let mut blocks = Blocks::default();
-    let mut pass_on = |block: HeardBlock| {
-        Counts::add(&counts.heard);
+) -> Result<(), RadioError> {
+    radio.start()?;
+    let mut read_buf = vec![Iq16::ZERO; BLOCK_SAMPLES];
+    let mut assembler = BlockAssembler::default();
+    let mut emit = |block: HeardBlock| {
+        AtomicCounts::inc(&counts.heard);
         if out.try_send(block).is_err() {
-            Counts::add(&counts.dropped);
+            AtomicCounts::inc(&counts.dropped);
         }
     };
     while !stop.load(Ordering::Relaxed) {
-        match radio.read(&mut read).map_err(|error| error.to_string())? {
-            Heard::Samples { count, at } => {
-                let samples = read.get(..count).unwrap_or(&read);
-                blocks.add_with(
-                    at,
+        match radio.read(&mut read_buf)? {
+            RxRead::Samples { count, start_time } => {
+                let samples = read_buf.get(..count).unwrap_or(&read_buf);
+                assembler.push_with(
+                    start_time,
                     samples,
                     || {
                         free.try_recv()
                             .unwrap_or_else(|_| Vec::with_capacity(BLOCK_SAMPLES))
                     },
-                    &mut pass_on,
+                    &mut emit,
                 );
             }
-            Heard::Lost => Counts::add(&counts.lost),
-            Heard::Nothing => {}
+            RxRead::Lost => AtomicCounts::inc(&counts.lost),
+            RxRead::Nothing => {}
         }
     }
     Ok(())
 }
 
-/// Gathers samples into blocks, numbered by when they were heard.
+/// Reassembles arbitrarily sized RX reads into contiguous [`BLOCK_SAMPLES`] blocks.
 #[derive(Default)]
-struct Blocks {
-    /// When the first sample was heard.
-    zero: Option<RadioTime>,
-    /// The number of the sample expected next.
-    next: u64,
+struct BlockAssembler {
+    /// Hardware timestamp of the very first sample received.
+    origin: Option<RadioTime>,
+    /// Next contiguous sample index expected.
+    next_sample: u64,
     filling: Option<HeardBlock>,
 }
 
-impl Blocks {
-    /// Adds samples, the first heard at `at`, and passes on each block they
-    /// fill. A block left part filled by a gap is dropped.
+impl BlockAssembler {
+    /// Appends `samples` starting at `start_time`, emitting each completed block to `on_full`.
+    /// Any partially filled block interrupted by a timestamp gap is discarded.
     #[cfg(test)]
-    fn add(&mut self, at: RadioTime, samples: &[Iq16], full: impl FnMut(HeardBlock)) {
-        self.add_with(
-            at,
+    fn push(&mut self, start_time: RadioTime, samples: &[Iq16], on_full: impl FnMut(HeardBlock)) {
+        self.push_with(
+            start_time,
             samples,
             || Vec::with_capacity(BLOCK_SAMPLES),
-            full,
+            on_full,
         );
     }
 
-    fn add_with(
+    fn push_with(
         &mut self,
-        at: RadioTime,
+        start_time: RadioTime,
         samples: &[Iq16],
         mut alloc: impl FnMut() -> Vec<Iq16>,
-        mut full: impl FnMut(HeardBlock),
+        mut on_full: impl FnMut(HeardBlock),
     ) {
-        let zero = *self.zero.get_or_insert(at);
-        let since = (at.0 - zero.0).max(0);
-        let mut first = ((since + SAMPLE_NANOS / 2) / SAMPLE_NANOS) as u64;
-        if first != self.next {
+        let origin = *self.origin.get_or_insert(start_time);
+        let elapsed_nanos = (i128::from(start_time.as_nanos()) - i128::from(origin.as_nanos())).max(0);
+        let sample_nanos = i128::from(SAMPLE_NANOS);
+        let mut first_sample =
+            u64::try_from((elapsed_nanos + sample_nanos / 2) / sample_nanos).unwrap_or(u64::MAX);
+        if first_sample != self.next_sample {
             self.filling = None;
         }
-        self.next = first + samples.len() as u64;
+        self.next_sample = first_sample.saturating_add(samples.len() as u64);
         let mut rest = samples;
         while !rest.is_empty() {
             let block = self.filling.get_or_insert_with(|| {
                 let mut buf = alloc();
                 buf.clear();
                 HeardBlock {
-                    first,
+                    first_sample,
                     samples: buf,
                 }
             });
             let room = BLOCK_SAMPLES - block.samples.len();
             let (now, later) = rest.split_at(room.min(rest.len()));
             block.samples.extend_from_slice(now);
-            first += now.len() as u64;
+            first_sample += now.len() as u64;
             rest = later;
-            if block.samples.len() == BLOCK_SAMPLES {
-                self.filling.take().into_iter().for_each(&mut full);
+            if block.samples.len() == BLOCK_SAMPLES
+                && let Some(done) = self.filling.take()
+            {
+                on_full(done);
             }
         }
     }

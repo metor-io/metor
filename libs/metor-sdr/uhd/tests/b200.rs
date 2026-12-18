@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use metor_sdr::radio::{Monitor, RadioEvent, Transmitter};
 use metor_sdr::timebase::HostTime;
 use metor_sdr::{BLOCK_SAMPLES, Iq16};
-use metor_sdr_uhd::{B200, B200Monitor, Options, UhdError, open};
+use metor_sdr_uhd::{B200, B200Monitor, B200Options, UhdError};
 
 /// GPS L1 (Hz). These tests send nothing, so any frequency would do.
 const L1_HZ: f64 = 1_575.42e6;
@@ -19,11 +19,8 @@ const DRIFT: f64 = 10.0;
 #[test]
 #[ignore = "needs UHD"]
 fn test_a_missing_radio_says_so() {
-    let options = Options {
-        serial: Some("none-such".into()),
-        ..Options::new(L1_HZ)
-    };
-    let error = open(&options).err().unwrap();
+    let options = B200Options::new(L1_HZ).with_serial("none-such");
+    let error = B200::open(&options).err().unwrap();
     println!("{error}");
     let UhdError::Call { call, message, .. } = error else {
         panic!("{error}");
@@ -34,7 +31,7 @@ fn test_a_missing_radio_says_so() {
 
 /// Sends zeros for the whole run.
 fn send_zeros(mut radio: B200, done: &AtomicBool) {
-    let zeros = [Iq16::default(); BLOCK_SAMPLES];
+    let zeros = [Iq16::ZERO; BLOCK_SAMPLES];
     let started = Instant::now();
     radio.start().unwrap();
     while started.elapsed() < RUN {
@@ -55,9 +52,9 @@ struct Watched {
 fn watch(radio: &mut B200Monitor, done: &AtomicBool) -> Watched {
     let mut watched = Watched::default();
     while !done.load(Ordering::Relaxed) {
-        let before = HostTime::now().steady;
-        let now = radio.now().unwrap().0;
-        let after = HostTime::now().steady;
+        let before = HostTime::now().steady.as_nanos();
+        let now = radio.radio_time().unwrap().as_nanos();
+        let after = HostTime::now().steady.as_nanos();
         let middle = (before + after) / 2;
         watched
             .round_trips
@@ -65,7 +62,7 @@ fn watch(radio: &mut B200Monitor, done: &AtomicBool) -> Watched {
         watched.offsets.push((middle, now - middle));
         watched
             .events
-            .extend(radio.event(Duration::from_secs(1)).unwrap());
+            .extend(radio.recv_event(Duration::from_secs(1)).unwrap());
     }
     watched
 }
@@ -73,8 +70,8 @@ fn watch(radio: &mut B200Monitor, done: &AtomicBool) -> Watched {
 #[test]
 #[ignore = "needs a B200"]
 fn test_a_minute_of_zeros() {
-    let (radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
-    assert_eq!(monitor.gain().unwrap(), 0.0);
+    let (radio, mut monitor) = B200::open(&B200Options::new(L1_HZ)).unwrap();
+    assert_eq!(monitor.gain_db().unwrap(), 0.0);
     let done = AtomicBool::new(false);
     let mut watched = thread::scope(|scope| {
         scope.spawn(|| send_zeros(radio, &done));
@@ -101,8 +98,8 @@ fn test_a_minute_of_zeros() {
 #[test]
 #[ignore = "needs a B200"]
 fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
-    let (mut radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
-    let zeros = [Iq16::default(); BLOCK_SAMPLES];
+    let (mut radio, mut monitor) = B200::open(&B200Options::new(L1_HZ)).unwrap();
+    let zeros = [Iq16::ZERO; BLOCK_SAMPLES];
     let send = |radio: &mut B200| {
         for _ in 0..500 {
             radio.send(&zeros).unwrap();
@@ -113,11 +110,14 @@ fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
     send(&mut radio);
     radio.start().unwrap();
     send(&mut radio);
-    assert_eq!(monitor.event(wait).unwrap(), None);
+    assert_eq!(monitor.recv_event(wait).unwrap(), None);
 
     thread::sleep(wait);
     send(&mut radio);
-    assert_eq!(monitor.event(wait).unwrap(), Some(RadioEvent::Underrun));
+    assert_eq!(
+        monitor.recv_event(wait).unwrap(),
+        Some(RadioEvent::Underrun)
+    );
 }
 
 /// A stream ended as soon as it faults does not fault the next, however
@@ -125,8 +125,8 @@ fn test_a_pause_is_an_underrun_and_a_restart_is_not() {
 #[test]
 #[ignore = "needs a B200"]
 fn test_a_stream_after_an_underrun_does_not_underrun() {
-    let (mut radio, mut monitor) = open(&Options::new(L1_HZ)).unwrap();
-    let zeros = [Iq16::default(); BLOCK_SAMPLES];
+    let (mut radio, mut monitor) = B200::open(&B200Options::new(L1_HZ)).unwrap();
+    let zeros = [Iq16::ZERO; BLOCK_SAMPLES];
     let wait = Duration::from_millis(100);
     radio.start().unwrap();
     for _ in 0..500 {
@@ -134,7 +134,10 @@ fn test_a_stream_after_an_underrun_does_not_underrun() {
     }
     thread::sleep(wait);
     radio.send(&zeros).unwrap();
-    assert_eq!(monitor.event(wait).unwrap(), Some(RadioEvent::Underrun));
+    assert_eq!(
+        monitor.recv_event(wait).unwrap(),
+        Some(RadioEvent::Underrun)
+    );
     radio.stop().unwrap();
 
     for _ in 0..3 {
@@ -142,12 +145,12 @@ fn test_a_stream_after_an_underrun_does_not_underrun() {
         radio.start().unwrap();
         radio.send(&zeros).unwrap();
         radio.stop().unwrap();
-        assert_eq!(monitor.event(wait).unwrap(), None);
+        assert_eq!(monitor.recv_event(wait).unwrap(), None);
     }
     thread::sleep(Duration::from_secs(1));
     radio.start().unwrap();
     for _ in 0..500 {
         radio.send(&zeros).unwrap();
     }
-    assert_eq!(monitor.event(wait).unwrap(), None);
+    assert_eq!(monitor.recv_event(wait).unwrap(), None);
 }

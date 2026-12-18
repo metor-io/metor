@@ -1,66 +1,80 @@
-//! The frames the GPS simulator shares with other systems. Its samples go
-//! out as `metor_sdr_contracts::IqBlock`.
+//! Shared fsw3 contract frames produced and consumed by the `gps_sim` system:
+//! [`GpsTruth`], [`GpsSimStatus`], [`GpsSky`], and [`Satellite`].
+//!
+//! Simulated baseband IQ samples are published separately as `metor_sdr_contracts::IqBlock`.
+
+#![warn(missing_debug_implementations, rustdoc::broken_intra_doc_links)]
 
 use metor_fsw_3::{Fields, Frame, FrameMap, Timestamp};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-pub type V3 = nox::Vector<f64, 3, nox::ArrayRepr>;
-pub type Quat = nox::Quaternion<f64, nox::ArrayRepr>;
+/// A 3-element `f64` vector.
+pub type Vec3 = nox::Vector<f64, 3, nox::ArrayRepr>;
+/// A unit rotation quaternion of `f64`.
+pub type Quaternion = nox::Quaternion<f64, nox::ArrayRepr>;
 
-/// The vehicle's true state.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
+/// Ground-truth vehicle kinematics consumed by the GPS simulator.
+#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[frame(name = "gps_truth")]
 pub struct GpsTruth {
+    /// Sample timestamp (µs).
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// Earth-fixed position (m).
-    pub pos_ecef: V3,
-    /// Earth-fixed velocity (m/s).
-    pub vel_ecef: V3,
-    /// Attitude, ECEF←body.
-    pub q_ecef_b: Quat,
-    /// How fast the body turns in the Earth-fixed frame, on its own axes
-    /// (rad/s).
-    pub omega_b: V3,
+    /// Earth-fixed (ECEF) position (m).
+    pub pos_ecef: Vec3,
+    /// Earth-fixed (ECEF) linear velocity (m/s).
+    pub vel_ecef: Vec3,
+    /// Vehicle attitude quaternion mapping body frame to ECEF (ECEF ← body).
+    pub q_ecef_b: Quaternion,
+    /// Body angular velocity relative to ECEF expressed in body axes (rad/s).
+    pub omega_b: Vec3,
 }
 
-/// What the simulator is doing.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
+/// Telemetry status frame published by the `gps_sim` system.
+#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[frame(name = "gps_sim_status")]
 pub struct GpsSimStatus {
+    /// Frame timestamp (µs).
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// How much signal has been made.
+    /// Cumulative duration of baseband IQ signal synthesized (s).
     #[fsw(unit = "s")]
     pub made: f64,
-    /// How much of what was made has a vehicle state too old to send.
+    /// Cumulative duration of synthesized signal whose truth input was stale (s).
     #[fsw(unit = "s")]
     pub stale: f64,
-    /// How many satellites are heard.
+    /// Number of satellites currently visible to the simulated antenna.
     pub satellites: u64,
 }
 
-/// The simulated satellites in view, by PRN.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes)]
+/// Simulated satellites currently in view, keyed by GPS PRN (`1..=32`).
+#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Debug)]
 #[repr(C)]
 #[frame(name = "gps_sky", max_len = 4 * 1024)]
 pub struct GpsSky {
+    /// Frame timestamp (µs).
     #[frame(timestamp)]
     pub timestamp: Timestamp,
+    /// Map of GPS PRN (`1..=32`) to simulated [`Satellite`] telemetry.
     pub satellites: FrameMap<u8, Satellite>,
 }
 
-#[derive(Fields, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
+/// Simulated visibility and link telemetry for a single GPS satellite.
+#[derive(Fields, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Satellite {
+    /// Topocentric azimuth clockwise from north (degrees).
     #[fsw(unit = "deg")]
     pub azimuth: f64,
+    /// Topocentric elevation above the local horizontal (degrees).
     #[fsw(unit = "deg")]
     pub elevation: f64,
+    /// Effective carrier-to-noise density ratio (dB-Hz).
     #[fsw(unit = "dB-Hz")]
     pub cn0: f64,
+    /// Vacuum geometric range from antenna to satellite (m).
     #[fsw(unit = "m")]
     pub range: f64,
 }

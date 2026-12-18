@@ -1,18 +1,29 @@
-//! The `ublox` pack: a driver for u-blox GNSS receivers of the ninth
-//! generation, over UBX on a serial port.
+//! The `ublox` pack: a driver for u-blox 9th-generation GNSS receivers over the
+//! UBX binary protocol on a serial port.
+//!
+//! Exports [`pack`] along with UBX framing ([`ubx`]), navigation decoders
+//! ([`nav`]), configuration types ([`UbloxParams`], [`DynamicModel`],
+//! [`SettingsError`]), and the shared GNSS frames ([`GnssFix`], [`GnssSky`],
+//! [`GnssSatellite`]).
+
+#![warn(
+    missing_debug_implementations,
+    unreachable_pub,
+    rustdoc::broken_intra_doc_links
+)]
 
 mod driver;
-mod frames;
 pub mod nav;
 mod settings;
 pub mod ubx;
 
 pub use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
-pub use settings::{DynamicModel, UbloxParams};
+pub use settings::{DynamicModel, SettingsError, UbloxParams};
 
 use metor_fsw_3::SystemTable;
 
-/// Returns a table of the pack's one sequence, `ublox`.
+/// Returns a [`SystemTable`] containing the pack's `ublox` sequence.
+#[must_use]
 pub fn pack() -> SystemTable {
     let mut table = SystemTable::new();
     // PANIC Safety: these static record schemas are compatible.

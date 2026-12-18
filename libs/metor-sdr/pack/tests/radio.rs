@@ -13,22 +13,24 @@ use metor_fsw_3::coordinator::{
 use metor_fsw_3::metor_proto_wkt::{SequenceCommand, SequenceCommandKind};
 use metor_fsw_3::serde_json::{Value, json};
 use metor_fsw_3::{ChannelName, FrameBytes, Input, Output, Timestamp, system};
-use metor_sdr::ahead::{Ahead, Mark};
-use metor_sdr::fake::{Fake, Script as Hearing};
+use metor_sdr::ahead::{BlockScheduler, Mark};
+use metor_sdr::fake::{FakeRadio, ScriptedReceiver as Hearing};
 use metor_sdr::radio::{RadioError, RadioEvent};
+use metor_sdr::sender::RunId;
 use metor_sdr::timebase::{HostTime, WallTime};
 use metor_sdr::{BLOCK_SAMPLES, Iq16};
 use metor_sdr_contracts::{BLOCK_BYTES, IqBlock, RadioState};
-use metor_sdr_pack::{Opened, RadioParams};
+use metor_sdr_pack::{OpenedRadio, RadioParams};
 use zerocopy::IntoBytes;
 
 /// The signal's level (dBFS), and samples at it.
 const SIGNAL: f64 = -20.0;
-const SAMPLE: Iq16 = Iq16 { i: 2_317, q: 2_317 };
+const SAMPLE: Iq16 = Iq16::new(2_317, 2_317);
 /// Samples 5 dB louder.
-const LOUD: Iq16 = Iq16 { i: 4_120, q: 4_120 };
+const LOUD: Iq16 = Iq16::new(4_120, 4_120);
 /// How far ahead the maker is (ns).
-const LEAD: i64 = 80_000_000;
+const LEAD_MS: u64 = 80;
+const LEAD: i64 = (LEAD_MS as i64) * 1_000_000;
 
 /// What the test scripts, and what it sees.
 #[derive(Clone)]
@@ -72,7 +74,7 @@ fn operator(#[state] s: &mut Script, commands: &mut Output<SequenceCommand>) {
 
 struct Maker {
     script: Script,
-    ahead: Ahead,
+    scheduler: BlockScheduler,
 }
 
 #[system]
@@ -88,21 +90,24 @@ fn maker(
     if !s.script.feed.get() {
         return;
     }
+    let Some(run) = RunId::new(state.run) else {
+        return;
+    };
     let mark = Mark {
-        run: state.run,
+        run,
         sample: state.mark,
-        leaves: WallTime(state.leaves.0 * 1_000),
+        leaves_at: WallTime::from_nanos(state.leaves.0 * 1_000),
     };
     let sample = if s.script.loud.get() { LOUD } else { SAMPLE };
     let mut samples = FrameBytes([0; BLOCK_BYTES]);
     samples
         .0
         .copy_from_slice(vec![sample; BLOCK_SAMPLES].as_bytes());
-    while let Some(next) = s.ahead.next(&mark, HostTime::now().wall) {
+    while let Some(next) = s.scheduler.next_block(mark, HostTime::now().wall) {
         let _ = blocks.write(&IqBlock {
             timestamp: now,
-            run: next.run,
-            first: next.first,
+            run: next.run.get(),
+            first: next.first_sample,
             valid: s.script.valid.get().into(),
             samples,
         });
@@ -133,7 +138,7 @@ fn watcher(
 
 struct Rig {
     coordinator: Coordinator,
-    radio: Fake,
+    radio: FakeRadio,
     script: Script,
     /// When the RF may be armed.
     ready: Instant,
@@ -184,27 +189,39 @@ fn params() -> Value {
 
 impl Rig {
     fn new(start: RunState) -> Self {
-        let radio = Fake::paced();
+        let radio = FakeRadio::paced();
         let opened = radio.clone();
-        let open = move |_: &_| Ok((opened.clone(), opened.clone(), None));
+        let open = move |_: &_| {
+            Ok(OpenedRadio {
+                transmitter: opened.clone(),
+                monitor: opened.clone(),
+                receiver: None,
+            })
+        };
         Self::build(radio, start, params(), open).unwrap()
     }
 
     /// A rig whose radio hears what `hearing` says.
     fn hearing(hearing: Hearing) -> Self {
-        let radio = Fake::paced();
+        let radio = FakeRadio::paced();
         let opened = radio.clone();
-        let open = move |_: &_| Ok((opened.clone(), opened.clone(), Some(hearing.clone())));
+        let open = move |_: &_| {
+            Ok(OpenedRadio {
+                transmitter: opened.clone(),
+                monitor: opened.clone(),
+                receiver: Some(hearing.clone()),
+            })
+        };
         let mut params = params();
         params["receive"] = true.into();
         Self::build(radio, RunState::Stopped, params, open).unwrap()
     }
 
     fn build(
-        radio: Fake,
+        radio: FakeRadio,
         start: RunState,
         params: Value,
-        open: impl Fn(&RadioParams) -> Result<Opened<Fake, Fake, Hearing>, String>
+        open: impl Fn(&RadioParams) -> Result<OpenedRadio<FakeRadio, FakeRadio, Hearing>, String>
         + Clone
         + Send
         + 'static,
@@ -226,7 +243,7 @@ impl Rig {
         let s = script.clone();
         let make = move || Maker {
             script: s.clone(),
-            ahead: Ahead::new(LEAD),
+            scheduler: BlockScheduler::new(Duration::from_millis(LEAD_MS)),
         };
         table.register("maker", maker(), make).unwrap();
         let s = script.clone();
@@ -294,7 +311,7 @@ impl Rig {
 
     /// Whether the gain is up and the maker's samples are sent.
     fn heard(&self) -> bool {
-        self.radio.loud() && !self.radio.sends_zeros()
+        self.radio.is_loud() && !self.radio.sends_zeros()
     }
 
     fn muted(&self) -> bool {
@@ -433,7 +450,7 @@ fn test_a_stalled_target_mutes_by_itself() {
 #[test]
 fn test_a_missing_radio_alarms() {
     let open = |_: &_| Err("no such radio".to_string());
-    let mut rig = Rig::build(Fake::default(), RunState::Stopped, params(), open).unwrap();
+    let mut rig = Rig::build(FakeRadio::default(), RunState::Stopped, params(), open).unwrap();
     rig.run_until("lost", |rig| rig.alarmed("+radio.radio_lost"));
 }
 
@@ -442,21 +459,21 @@ fn test_bad_params_fail_the_build() {
     let open = |_: &_| Err(String::new());
     let mut unsafe_power = params();
     unsafe_power["attenuation_db"] = 10.0.into();
-    let built = Rig::build(Fake::default(), RunState::Stopped, unsafe_power, open);
+    let built = Rig::build(FakeRadio::default(), RunState::Stopped, unsafe_power, open);
     let error = built.err().unwrap();
     assert!(error.contains("attenuation"), "{error}");
 }
 
 #[test]
 fn test_what_the_radio_hears_is_passed_on() {
-    let mut rig = Rig::hearing(Hearing::blocks(30));
+    let mut rig = Rig::hearing(Hearing::from_blocks(30));
     rig.run_until("heard", |rig| rig.script.received.borrow().len() == 30);
     let block = BLOCK_SAMPLES as u64;
     let expected: Vec<_> = (0..30).map(|n| n * block).collect();
     assert_eq!(*rig.script.received.borrow(), expected);
     rig.run_until("counted", |rig| rig.state().received == 0.03);
     assert_eq!(rig.state().unheard, 0);
-    assert!(!rig.radio.loud());
+    assert!(!rig.radio.is_loud());
 }
 
 #[test]
@@ -469,7 +486,7 @@ fn test_a_radio_not_asked_to_hear_passes_nothing_on() {
 
 #[test]
 fn test_a_radio_that_stops_hearing_alarms() {
-    let mut hearing = Hearing::blocks(3);
+    let mut hearing = Hearing::from_blocks(3);
     hearing.reads.push_back(Err(RadioError::Driver(5)));
     let mut rig = Rig::hearing(hearing);
     rig.run_until("lost", |rig| rig.alarmed("+radio.receive_lost"));

@@ -1,17 +1,25 @@
-//! The `gps_bench` pack: a site that does not move, and a check of what a
-//! receiver makes of the signals sent for it.
+//! The `gps_bench` pack: a stationary [`SiteParams`] reference site and a
+//! `check` system that scores receiver fixes against ground truth into
+//! [`GpsBench`] frames using [`Limits`] and [`Verdict`].
+
+#![warn(
+    missing_debug_implementations,
+    unreachable_pub,
+    rustdoc::broken_intra_doc_links
+)]
 
 mod check;
 mod score;
 mod site;
 
 pub use check::GpsBench;
-pub use score::{Failure, Limits, Verdict};
-pub use site::SiteParams;
+pub use score::{Failure, Limits, LimitsError, Verdict};
+pub use site::{SiteParams, SiteParamsError};
 
 use metor_fsw_3::SystemTable;
 
-/// Returns a table of the pack's systems, `site` and `check`.
+/// Returns a [`SystemTable`] containing the pack's `site` and `check` systems.
+#[must_use]
 pub fn pack() -> SystemTable {
     let mut table = SystemTable::new();
     // PANIC Safety: these static record schemas are compatible.

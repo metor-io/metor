@@ -1,163 +1,163 @@
-//! The `check` system.
+//! The `check` FSW system and its [`GpsBench`] scoring frame.
 
 use metor_fsw_3::{Frame, Input, Log, MakeError, Output, ParamError, Timestamp, system};
-use metor_gps_sim::V3;
-use metor_gps_sim::geodesy::Geodetic;
+use metor_gnss_contracts::{GnssFix, GnssSky};
+use metor_gps_sim::{Geodetic, Vec3};
 use metor_gps_sim_contracts::{GpsSky, GpsTruth};
 use metor_sdr_contracts::RadioState as RadioFrame;
-use metor_gnss_contracts::{GnssFix, GnssSky};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::score::{Failure, Limits, RadioState, Score, Verdict};
+use crate::score::{Limits, RadioStatus, Score, Verdict};
 
-/// How the run is going.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug)]
+/// Telemetry summary of an in-progress or completed GPS bench run.
+#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[frame(name = "gps_bench")]
 pub struct GpsBench {
+    /// Host timestamp when this frame was recorded.
     #[frame(timestamp)]
     pub timestamp: Timestamp,
-    /// `0` nothing has run, `1` running, `2` passed, `3` failed.
+    /// Verdict code: `0` idle, `1` running, `2` passed, `3` failed.
     pub verdict: u64,
-    /// Why it failed: `0` it has not, `1` no first fix, `2` a gap, `3` a fix
-    /// far off, `4` too many off, `5` an underrun, `6` cut short.
+    /// Failure code: `0` none, `1` no first fix, `2` gap, `3` fix far off,
+    /// `4` too many off, `5` underrun, `6` cut short.
     pub failure: u64,
-    /// How long it has gone on since its first fix.
+    /// Elapsed time since the first valid fix in seconds.
     #[fsw(unit = "s")]
     pub fixed_for: f64,
-    /// East, north, and up, from the truth to the last fix.
+    /// Position error from ground truth to the last valid fix in local East,
+    /// North, and Up coordinates (m).
     #[fsw(unit = "m")]
     pub error_enu: [f64; 3],
-    /// How far off the last fix was.
+    /// 3D position error norm of the last valid fix in meters.
     #[fsw(unit = "m")]
     pub error: f64,
-    /// The furthest off in this run.
+    /// Maximum 3D position error observed during this run in meters.
     #[fsw(unit = "m")]
     pub worst: f64,
-    /// The fixes in this run, and how many were within the usual error.
+    /// Total valid fixes evaluated during this run.
     pub fixes: u64,
+    /// Number of fixes within [`Limits::usual_error`].
     pub usual: u64,
+    /// Radio underrun + starvation events recorded during this run.
     pub underruns: u64,
-    /// The mean of how far C/N0 is above what was sent.
+    /// Mean difference between received and simulated GPS $C/N_0$ in dB, or
+    /// `NaN` when no matched satellites are tracked.
     #[fsw(unit = "dB")]
     pub cn0_error: f64,
-    /// How many satellites are heard that were not sent.
+    /// Number of tracked satellites that were not part of the simulated sky.
     pub strangers: u64,
 }
 
-pub struct Check {
+impl GpsBench {
+    /// Decodes `(verdict, failure)` into a typed [`Verdict`], returning `None`
+    /// if the wire codes are unrecognized.
+    #[must_use]
+    pub const fn verdict(&self) -> Option<Verdict> {
+        Verdict::from_codes(self.verdict, self.failure)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SatelliteSignal {
+    prn: u8,
+    cn0_db_hz: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Check {
     score: Score,
-    truth: Option<V3>,
-    /// Each satellite sent, and its C/N0.
-    sent: Vec<(u8, f64)>,
-    error_enu: V3,
+    truth_ecef: Option<Vec3>,
+    simulated_sky: Vec<SatelliteSignal>,
+    error_enu: Vec3,
     cn0_error: f64,
     strangers: u64,
 }
 
 impl Check {
     pub(crate) fn new(limits: Limits) -> Result<Self, MakeError> {
-        limits.check().map_err(ParamError::Decode)?;
+        let score = Score::try_new(limits).map_err(|error| ParamError::Decode(error.to_string()))?;
         Ok(Self {
-            score: Score::new(limits),
-            truth: None,
-            sent: Vec::with_capacity(32),
-            error_enu: V3::zeros(),
+            score,
+            truth_ecef: None,
+            simulated_sky: Vec::with_capacity(32),
+            error_enu: Vec3::zeros(),
             cn0_error: f64::NAN,
             strangers: 0,
         })
     }
 
-    fn radio(&mut self, radio: RadioState, now: f64) {
+    fn update_radio(&mut self, radio: RadioStatus, now: Timestamp) {
         let was_running = self.score.verdict() == Verdict::Running;
-        self.score.radio(radio, now);
+        self.score.update_radio(radio, now);
         if !was_running && self.score.verdict() == Verdict::Running {
-            self.error_enu = V3::zeros();
+            self.error_enu = Vec3::zeros();
         }
     }
 
-    fn fix(&mut self, fix: &GnssFix, now: f64) {
-        let Some(truth) = self.truth.filter(|_| fix.valid != 0) else {
+    fn record_fix(&mut self, fix: &GnssFix, now: Timestamp) {
+        let Some(truth_ecef) = self.truth_ecef.filter(|_| fix.is_valid()) else {
             return;
         };
         let valid_coords = (-90.0..=90.0).contains(&fix.latitude)
             && (-180.0..=180.0).contains(&fix.longitude)
             && fix.height.is_finite();
         if !valid_coords {
-            self.error_enu = V3::from_buf([f64::NAN; 3]);
-            self.score.fix(f64::NAN, now);
+            self.error_enu = Vec3::from_buf([f64::NAN; 3]);
+            self.score.record_fix(f64::NAN, now);
             return;
         }
         let place = Geodetic::from_degrees(fix.latitude, fix.longitude, fix.height);
-        let from_truth = place.to_ecef() - truth;
-        let to_enu = Geodetic::from_ecef(&truth).enu_to_ecef().inverse();
-        self.error_enu = to_enu * from_truth;
-        self.score.fix(self.error_enu.norm().into_buf(), now);
+        let delta_ecef = place.to_ecef() - truth_ecef;
+        let to_enu = Geodetic::from_ecef(truth_ecef).enu_to_ecef().inverse();
+        self.error_enu = to_enu * delta_ecef;
+        self.score.record_fix(self.error_enu.norm().into_buf(), now);
     }
 
-    /// Compares what is heard with what was sent.
-    fn hear(&mut self, sky: &GnssSky, heard: impl Iterator<Item = (u8, f64)>) {
-        let (mut matched, mut total) = (0, 0.0);
+    /// Compares received satellites against the simulated sky.
+    fn update_sky(&mut self, sky: &GnssSky, heard: impl Iterator<Item = SatelliteSignal>) {
+        let (mut matched, mut total_error_db) = (0u32, 0.0);
         self.strangers = sky.others;
-        for (prn, cn0) in heard {
-            match self.sent.iter().find(|(sent, _)| *sent == prn) {
-                Some((_, sent)) => {
+        for received in heard {
+            match self.simulated_sky.iter().find(|sim| sim.prn == received.prn) {
+                Some(sim) => {
                     matched += 1;
-                    total += cn0 - sent;
+                    total_error_db += received.cn0_db_hz - sim.cn0_db_hz;
                 }
                 None => self.strangers += 1,
             }
         }
         self.cn0_error = if matched > 0 {
-            total / f64::from(matched)
+            total_error_db / f64::from(matched)
         } else {
             f64::NAN
         };
     }
 
     fn report(&self, now: Timestamp) -> GpsBench {
-        let (verdict, failure) = codes(self.score.verdict());
+        let (verdict, failure) = self.score.verdict().to_codes();
         GpsBench {
             timestamp: now,
             verdict,
             failure,
-            fixed_for: self.score.fixed_for(),
+            fixed_for: self.score.fixed_for_s(),
             error_enu: self.error_enu.into_buf(),
             error: self.error_enu.norm().into_buf(),
-            worst: self.score.worst,
-            fixes: self.score.fixes,
-            usual: self.score.usual,
-            underruns: self.score.underruns,
+            worst: self.score.worst_error_m(),
+            fixes: self.score.fixes(),
+            usual: self.score.usual(),
+            underruns: self.score.underruns(),
             cn0_error: self.cn0_error,
             strangers: self.strangers,
         }
     }
 }
 
-fn codes(verdict: Verdict) -> (u64, u64) {
-    match verdict {
-        Verdict::Idle => (0, 0),
-        Verdict::Running => (1, 0),
-        Verdict::Passed => (2, 0),
-        Verdict::Failed(why) => {
-            let why = match why {
-                Failure::NoFix => 1,
-                Failure::Gap => 2,
-                Failure::FarOff => 3,
-                Failure::Spread => 4,
-                Failure::Underrun => 5,
-                Failure::CutShort => 6,
-            };
-            (3, why)
-        }
-    }
-}
-
 #[system]
-/// Judges a receiver's fixes against the truth, from when the RF comes on.
+/// Scores a receiver's fixes against ground truth starting when RF turns on.
 #[allow(clippy::too_many_arguments)]
-pub fn check(
-    #[state] s: &mut Check,
+pub(crate) fn check(
+    #[state] state: &mut Check,
     now: Timestamp,
     truth: &mut Input<GpsTruth>,
     radio_state: &mut Input<RadioFrame>,
@@ -167,37 +167,42 @@ pub fn check(
     bench: &mut Output<GpsBench>,
     log: &mut Log,
 ) {
-    let seconds = now.0 as f64 * 1e-6;
-    let before = s.score.verdict();
+    let before = state.score.verdict();
     if let Some(truth) = truth.drain().flatten().last() {
-        s.truth = Some(truth.pos_ecef);
+        state.truth_ecef = Some(truth.pos_ecef);
     }
     if let Some(sky) = sim_sky.drain().flatten().last() {
         let satellites = sky.map(|sky| &sky.satellites);
-        s.sent.clear();
-        s.sent
-            .extend(satellites.iter().map(|(prn, sat)| (prn, sat.cn0)));
+        state.simulated_sky.clear();
+        state
+            .simulated_sky
+            .extend(satellites.iter().map(|(prn, sat)| SatelliteSignal {
+                prn,
+                cn0_db_hz: sat.cn0,
+            }));
     }
-    for state in radio_state.drain().flatten() {
-        let radio = RadioState {
-            on: state.rf_on != 0,
-            underruns: state.underruns.saturating_add(state.starved),
-        };
-        s.radio(radio, seconds);
+    for frame in radio_state.drain().flatten() {
+        state.update_radio(RadioStatus::from(frame), now);
     }
     for fix in gnss_fix.drain().flatten() {
-        s.fix(fix, seconds);
+        state.record_fix(fix, now);
     }
     if let Some(sky) = gnss_sky.drain().flatten().last() {
         let gps = sky.map(|sky| &sky.gps);
-        s.hear(&sky, gps.iter().map(|(prn, sat)| (prn, sat.cn0)));
+        state.update_sky(
+            &sky,
+            gps.iter().map(|(prn, sat)| SatelliteSignal {
+                prn,
+                cn0_db_hz: sat.cn0,
+            }),
+        );
     }
-    s.score.tick(seconds);
-    let after = s.score.verdict();
+    state.score.tick(now);
+    let after = state.score.verdict();
     if after != before {
         announce(after, log);
     }
-    let _ = bench.write(&s.report(now));
+    let _ = bench.write(&state.report(now));
 }
 
 fn announce(verdict: Verdict, log: &mut Log) {
@@ -205,6 +210,6 @@ fn announce(verdict: Verdict, log: &mut Log) {
         Verdict::Idle => {}
         Verdict::Running => log.info("the run has begun"),
         Verdict::Passed => log.info("the run passed"),
-        Verdict::Failed(why) => log.fault("bench", format!("the run failed: {why}")),
+        Verdict::Failed(reason) => log.fault("bench", format!("the run failed: {reason}")),
     }
 }

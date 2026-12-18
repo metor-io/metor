@@ -5,13 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::{Prn, V3};
+use metor_gps_sim::{Geodetic, Prn, Vec3};
 
 const CONFIG: &str = include_str!("../data/gnss-sdr.conf");
 
 /// Fixes by the second of the UTC day.
-pub type Fixes = BTreeMap<u32, V3>;
+pub type Fixes = BTreeMap<u32, Vec3>;
 /// Each satellite's C/N0, by the second since the start.
 pub type Strengths = BTreeMap<(Prn, u32), f64>;
 
@@ -68,7 +67,7 @@ pub fn read_fixes(printed: &str) -> Fixes {
     printed.lines().filter_map(read_fix).collect()
 }
 
-fn read_fix(line: &str) -> Option<(u32, V3)> {
+fn read_fix(line: &str) -> Option<(u32, Vec3)> {
     let (_, line) = line.split_once("Position at ")?;
     let (time, _) = line.split_once(" UTC")?;
     let (_, time) = time.split_once(' ')?;

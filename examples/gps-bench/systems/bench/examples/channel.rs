@@ -1,6 +1,8 @@
-//! Commands a channel of a running bench through its db, as a panel would.
+//! Commands a channel of a running bench through its database, as a panel would.
 //!
+//! ```text
 //! cargo run -p gps-bench-systems --example channel -- <db> <channel> <start|stop|abort|reset>
+//! ```
 //!
 //! Starting the `gps` channel turns the RF on.
 
@@ -10,29 +12,27 @@ use std::net::SocketAddr;
 use metor_proto_stellar::Client;
 use metor_proto_wkt::{SequenceCommand, SequenceCommandKind};
 
-const USAGE: &str = "channel <db> <channel> <start|stop|abort|reset>";
+const USAGE: &str = "usage: channel <db> <channel> <start|stop|abort|reset>";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [db, channel, command] = &args[..] else {
-        return Err(USAGE.into());
-    };
-    let db: SocketAddr = db.parse()?;
-    let command = match command.as_str() {
+    let [db_arg, channel, action]: [String; 3] = args.try_into().map_err(|_| USAGE)?;
+    let addr: SocketAddr = db_arg.parse()?;
+    let kind = match action.as_str() {
         "start" => SequenceCommandKind::Start,
         "stop" => SequenceCommandKind::Stop,
         "abort" => SequenceCommandKind::Abort,
         "reset" => SequenceCommandKind::Reset,
-        _ => return Err(USAGE.into()),
+        other => return Err(format!("unknown command `{other}` ({USAGE})").into()),
     };
-    let command = SequenceCommand {
-        channel: channel.clone(),
-        command,
+    let message = SequenceCommand {
+        channel,
+        command: kind,
     };
     stellarator::run(|| async move {
-        let mut client = Client::connect(db).await?;
-        client.send(&command).await.0?;
-        println!("sent {command:?}");
+        let mut client = Client::connect(addr).await?;
+        client.send(&message).await.0?;
+        println!("sent {message:?}");
         Ok(())
     })
 }

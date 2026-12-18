@@ -74,8 +74,8 @@ fn test_missing_samples_arrive_as_zeros() {
     for number in [0, 1, 3] {
         runner.feed(&block(1, number));
     }
-    let status = until(&runner, "fed", |status| status.fed == 4 * SAMPLES);
-    assert_eq!(status.zeros, SAMPLES);
+    let status = until(&runner, "fed", |status| status.fed_samples == 4 * SAMPLES);
+    assert_eq!(status.zero_samples, SAMPLES);
     let out = stand.path("out");
     let start = Instant::now();
     while fs::metadata(&out).map_or(0, |out| out.len()) < 4 * BLOCK_BYTES as u64 {
@@ -96,7 +96,7 @@ fn test_a_slow_one_never_holds_up_a_cycle_and_is_started_again() {
     let mut runner = stand.run("exec 3<\"$fifo\"\nexec sleep 1000");
     until(&runner, "running", |status| status.running);
     let start = Instant::now();
-    for number in 0..WAITING as u64 + 100 {
+    for number in 0..MAX_QUEUED_BLOCKS as u64 + 100 {
         runner.feed(&block(1, number));
     }
     assert!(
@@ -105,9 +105,9 @@ fn test_a_slow_one_never_holds_up_a_cycle_and_is_started_again() {
         start.elapsed()
     );
     let status = until(&runner, "started again", |status| status.restarts >= 1);
-    assert!(status.dropped > 0);
-    let why = status.why.unwrap_or_default();
-    assert!(why.contains("behind"), "{why}");
+    assert!(status.dropped_blocks > 0);
+    let reason = status.stop_reason.unwrap_or_default();
+    assert!(reason.contains("behind"), "{reason}");
 }
 
 #[test]
@@ -116,8 +116,8 @@ fn test_one_that_exits_is_started_again() {
     let runner = stand.run("exit 3");
     let status = until(&runner, "started again", |status| status.restarts >= 1);
     assert!(!status.running);
-    let why = status.why.unwrap_or_default();
-    assert!(why.contains("exit status: 3"), "{why}");
+    let reason = status.stop_reason.unwrap_or_default();
+    assert!(reason.contains("exit status: 3"), "{reason}");
 }
 
 #[test]
@@ -127,10 +127,10 @@ fn test_one_that_cannot_start_says_so() {
         config: String::new(),
     };
     let runner = Runner::start(program).unwrap();
-    let status = until(&runner, "failed", |status| status.why.is_some());
+    let status = until(&runner, "failed", |status| status.stop_reason.is_some());
     assert!(!status.running);
-    let why = status.why.unwrap_or_default();
-    assert!(why.contains("could not be started"), "{why}");
+    let reason = status.stop_reason.unwrap_or_default();
+    assert!(reason.contains("could not be started"), "{reason}");
 }
 
 #[test]

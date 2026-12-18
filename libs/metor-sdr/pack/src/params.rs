@@ -1,75 +1,116 @@
-//! The `radio` system's params.
+//! Configuration parameters for the `radio` system.
 
-use metor_sdr::power::PowerPlan;
+use std::fmt;
+
+use metor_sdr::power::{Db, Dbfs, Dbm, PowerError, PowerPlan};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-/// The frequencies (Hz) a B200 can be tuned to.
-const TUNABLE: std::ops::RangeInclusive<f64> = 70e6..=6e9;
-/// The receive gain range (dB) of a B200.
-const RECEIVE_GAIN: std::ops::RangeInclusive<f64> = 0.0..=76.0;
+/// Frequencies (Hz) a USRP B200 can tune to.
+const TUNABLE_HZ: std::ops::RangeInclusive<f64> = 70e6..=6e9;
+/// Receive gain range (dB) of a USRP B200.
+const RECEIVE_GAIN_DB: std::ops::RangeInclusive<f64> = 0.0..=76.0;
 
-#[derive(Deserialize, JsonSchema, Clone, Debug)]
+/// Validation error for [`RadioParams`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum RadioParamsError {
+    /// `frequency_hz` is non-finite or outside the tunable B200 range (`70 MHz..=6 GHz`).
+    FrequencyOutOfRange(f64),
+    /// `receive_gain_db` is non-finite or outside the B200 RX gain range (`0..=76 dB`).
+    ReceiveGainOutOfRange(f64),
+    /// The power budget failed [`PowerPlan`] safety validation.
+    Power(PowerError),
+}
+
+impl From<PowerError> for RadioParamsError {
+    fn from(error: PowerError) -> Self {
+        Self::Power(error)
+    }
+}
+
+impl fmt::Display for RadioParamsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FrequencyOutOfRange(hz) => write!(
+                f,
+                "`frequency_hz` must be {} to {}, not {hz}",
+                TUNABLE_HZ.start(),
+                TUNABLE_HZ.end()
+            ),
+            Self::ReceiveGainOutOfRange(db) => write!(
+                f,
+                "`receive_gain_db` must be {} to {}, not {db}",
+                RECEIVE_GAIN_DB.start(),
+                RECEIVE_GAIN_DB.end()
+            ),
+            Self::Power(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RadioParamsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Power(error) => Some(error),
+            Self::FrequencyOutOfRange(_) | Self::ReceiveGainOutOfRange(_) => None,
+        }
+    }
+}
+
+/// Parameters configuring the `radio` fsw3 system.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct RadioParams {
-    /// The signal's centre (Hz).
+    /// Carrier center frequency (Hz).
     pub frequency_hz: f64,
-    /// The attenuators fitted between the radio and the receiver (dB). At
-    /// least 30.
+    /// Fixed inline attenuation fitted between radio and receiver (dB, at least 30).
     pub attenuation_db: f64,
-    /// The signal to send the receiver (dBm). At most -80.
-    #[serde(default = "default_level")]
+    /// Target RF power level at the receiver input (dBm, at most -80).
+    #[serde(default = "default_level_dbm")]
     pub level_dbm: f64,
-    /// The mean power of the blocks the radio is sent (dBFS), as their maker
-    /// states it. A block more than 3 dB above it is refused.
+    /// Nominal mean power of incoming IQ blocks (dBFS); blocks >3 dB above are rejected.
     pub signal_dbfs: f64,
-    /// The radio's serial number, or none for any.
+    /// Optional USRP serial number (`None` selects any available B200).
     #[serde(default)]
     pub serial: Option<String>,
-    /// UHD's library, or none for `METOR_UHD_LIB` or the system's.
+    /// Optional path to `libuhd.so` (`None` uses `METOR_UHD_LIB` or the system library).
     #[serde(default)]
     pub uhd_library: Option<String>,
-    /// Whether to hear the radio's `RX2` port, armed or not, and write what it
-    /// hears to `received`.
+    /// Whether to receive from the `RX2` port and publish received blocks on `received`.
     #[serde(default)]
     pub receive: bool,
-    /// The gain to hear with (dB).
-    #[serde(default = "default_receive_gain")]
+    /// Receive gain on `RX2` (dB, `0..=76`).
+    #[serde(default = "default_receive_gain_db")]
     pub receive_gain_db: f64,
 }
 
-fn default_level() -> f64 {
+fn default_level_dbm() -> f64 {
     -85.0
 }
 
-/// Puts -85 dBm about 35 dB below full scale on a B200.
-fn default_receive_gain() -> f64 {
+/// Puts -85 dBm roughly 35 dB below full scale on a B200.
+fn default_receive_gain_db() -> f64 {
     60.0
 }
 
 impl RadioParams {
-    /// The power plan these ask for, or what is wrong with them.
-    pub(crate) fn plan(&self) -> Result<PowerPlan, String> {
-        if !TUNABLE.contains(&self.frequency_hz) {
-            let (low, high) = (TUNABLE.start(), TUNABLE.end());
-            let frequency = self.frequency_hz;
-            return Err(format!(
-                "`frequency_hz` must be {low} to {high}, not {frequency}"
-            ));
+    /// Validates parameters and builds the corresponding [`PowerPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadioParamsError`] if frequency, receive gain, or power budget values are invalid.
+    pub fn validate(&self) -> Result<PowerPlan, RadioParamsError> {
+        if !TUNABLE_HZ.contains(&self.frequency_hz) {
+            return Err(RadioParamsError::FrequencyOutOfRange(self.frequency_hz));
         }
-        if !RECEIVE_GAIN.contains(&self.receive_gain_db) {
-            let (low, high) = (RECEIVE_GAIN.start(), RECEIVE_GAIN.end());
-            let gain = self.receive_gain_db;
-            return Err(format!(
-                "`receive_gain_db` must be {low} to {high}, not {gain}"
-            ));
+        if !RECEIVE_GAIN_DB.contains(&self.receive_gain_db) {
+            return Err(RadioParamsError::ReceiveGainOutOfRange(self.receive_gain_db));
         }
-        let plan = PowerPlan {
-            attenuation: self.attenuation_db,
-            level: self.level_dbm,
-            signal: self.signal_dbfs,
-        };
-        plan.gain().map_err(|error| error.to_string())?;
-        Ok(plan)
+        Ok(PowerPlan::new(
+            Db(self.attenuation_db),
+            Dbm(self.level_dbm),
+            Dbfs(self.signal_dbfs),
+        )?)
     }
 }
 
@@ -79,7 +120,7 @@ mod tests {
 
     use super::*;
 
-    fn plan(changes: Value) -> Result<PowerPlan, String> {
+    fn validate(changes: Value) -> Result<PowerPlan, RadioParamsError> {
         let mut params = json!({
             "frequency_hz": 1575.42e6,
             "attenuation_db": 30.0,
@@ -88,19 +129,19 @@ mod tests {
         for (key, value) in changes.as_object().unwrap() {
             params[key] = value.clone();
         }
-        from_value::<RadioParams>(params).unwrap().plan()
+        from_value::<RadioParams>(params).unwrap().validate()
     }
 
     fn assert_refused(changes: Value, why: &str) {
-        let error = plan(changes).err().unwrap();
+        let error = validate(changes).err().unwrap().to_string();
         assert!(error.contains(why), "{error}");
     }
 
     #[test]
     fn test_defaults() {
-        let plan = plan(json!({})).unwrap();
-        assert_eq!(plan.level, -85.0);
-        assert!((plan.gain().unwrap() - 36.05).abs() < 1e-9);
+        let plan = validate(json!({})).unwrap();
+        assert_eq!(plan.level().as_f64(), -85.0);
+        assert!((plan.gain().as_f64() - 36.05).abs() < 1e-9);
     }
 
     #[test]
@@ -126,12 +167,18 @@ mod tests {
             frequency_hz: f64::NAN,
             ..params.clone()
         };
-        assert!(frequency.plan().unwrap_err().contains("frequency_hz"));
+        assert!(matches!(
+            frequency.validate(),
+            Err(RadioParamsError::FrequencyOutOfRange(_))
+        ));
         let signal = RadioParams {
             signal_dbfs: f64::NAN,
             ..params
         };
-        assert!(signal.plan().unwrap_err().contains("signal"));
+        assert!(matches!(
+            signal.validate(),
+            Err(RadioParamsError::Power(PowerError::SignalTooLoud(_)))
+        ));
     }
 
     #[test]
@@ -139,7 +186,7 @@ mod tests {
         for frequency in [0.0, 50e6, 7e9] {
             assert_refused(json!({"frequency_hz": frequency}), "frequency_hz");
         }
-        assert!(plan(json!({"frequency_hz": 70e6})).is_ok());
+        assert!(validate(json!({"frequency_hz": 70e6})).is_ok());
     }
 
     #[test]
@@ -147,8 +194,8 @@ mod tests {
         for gain in [-1.0, 76.1, 100.0] {
             assert_refused(json!({"receive_gain_db": gain}), "receive_gain_db");
         }
-        assert!(plan(json!({"receive_gain_db": 0.0})).is_ok());
-        assert!(plan(json!({"receive_gain_db": 76.0})).is_ok());
+        assert!(validate(json!({"receive_gain_db": 0.0})).is_ok());
+        assert!(validate(json!({"receive_gain_db": 76.0})).is_ok());
     }
 
     #[test]

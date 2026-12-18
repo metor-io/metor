@@ -16,9 +16,9 @@ use metor_fsw_3::serde_json::{Value, json};
 use metor_fsw_3::{FrameBytes, Input, Output, Timestamp, system};
 use metor_gnss_contracts::{GnssFix, GnssSky};
 use metor_gnss_sdr::GnssSdrStatus;
-use metor_gps_sim::engine::STEP_SAMPLES;
-use metor_gps_sim::geodesy::Geodetic;
-use metor_gps_sim::{Broadcast, Engine, EngineConfig, Epoch, Faults, Iq16, VehicleState};
+use metor_gps_sim::{
+    Broadcast, Engine, EngineConfig, Epoch, Geodetic, Iq16, STEP_SAMPLES, VehicleState,
+};
 use metor_sdr_contracts::{BLOCK_BYTES, IqBlock};
 use zerocopy::IntoBytes;
 
@@ -43,11 +43,7 @@ const CN0_TOLERANCE: f64 = 3.0;
 
 fn site() -> Geodetic {
     let [latitude, longitude, altitude] = PLACE;
-    Geodetic {
-        latitude: latitude.to_radians(),
-        longitude: longitude.to_radians(),
-        altitude,
-    }
+    Geodetic::from_degrees(latitude, longitude, altitude)
 }
 
 /// What the test sees.
@@ -87,11 +83,9 @@ impl Radio {
     }
 
     fn block(&mut self, now: Timestamp) -> IqBlock {
-        let mut iq = vec![Iq16::default(); STEP_SAMPLES];
+        let mut iq = [Iq16::ZERO; STEP_SAMPLES];
         if let Some(engine) = &mut self.engine {
-            engine
-                .step(&self.state, &Faults::default(), &mut iq)
-                .unwrap();
+            engine.step(&self.state, &mut iq);
         }
         let mut samples = FrameBytes([0; BLOCK_BYTES]);
         samples.0.copy_from_slice(iq.as_bytes());
@@ -275,11 +269,7 @@ fn test_bad_params_fail_the_build() {
 
 /// The error of a fix (m).
 fn error(fix: &GnssFix) -> f64 {
-    let place = Geodetic {
-        latitude: fix.latitude.to_radians(),
-        longitude: fix.longitude.to_radians(),
-        altitude: fix.height,
-    };
+    let place = Geodetic::from_degrees(fix.latitude, fix.longitude, fix.height);
     (place.to_ecef() - site().to_ecef()).norm().into_buf()
 }
 
@@ -287,15 +277,15 @@ fn error(fix: &GnssFix) -> f64 {
 #[test]
 #[ignore = "needs GNSS-SDR, and takes two and a half minutes"]
 fn test_gnss_sdr_fixes_what_it_hears() {
-    let engine = EngineConfig {
-        cn0: CN0,
-        noise: Some(1),
+    let config = EngineConfig {
+        nominal_cn0_db_hz: CN0,
+        noise_seed: Some(1),
         ..EngineConfig::default()
     };
     let broadcast = Broadcast::from_rinex(RINEX).unwrap();
     let start = Epoch::from_gpst_seconds(START);
     let radio = Radio::new(None, Rc::default());
-    let engine = Engine::new(&engine, &broadcast, start, &radio.state).unwrap();
+    let engine = Engine::new(config, broadcast, start, &radio.state).unwrap();
     let mut rig = Rig::build(Some(engine), json!({})).unwrap();
     let began = Instant::now();
     let fixed = |rig: &Rig| rig.seen.fixes.borrow().iter().any(|fix| fix.valid == 1);

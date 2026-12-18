@@ -1,15 +1,25 @@
-//! The `gps_sim` pack: makes the GPS signals a vehicle would hear, as blocks
-//! of samples for the `radio` pack to send.
+//! The `gps_sim` pack: synthesizes GPS L1 C/A baseband IQ blocks for the `radio` pack
+//! from live vehicle truth kinematics.
+//!
+//! Exposes [`pack`], [`GpsSim`], [`GpsSimParams`], [`GpsSimParamsError`],
+//! [`AntennaParams`], and [`IonosphereParams`].
+
+#![warn(
+    missing_debug_implementations,
+    unreachable_pub,
+    rustdoc::broken_intra_doc_links
+)]
 
 mod params;
 mod system;
 
-pub use params::{Antenna, GpsSimParams, Ionosphere};
+pub use params::{AntennaParams, GpsSimParams, GpsSimParamsError, IonosphereParams};
 pub use system::GpsSim;
 
 use metor_fsw_3::SystemTable;
 
-/// Returns a table of `gps_sim`.
+/// Returns a [`SystemTable`] registering the `gps_sim` system.
+#[must_use]
 pub fn pack() -> SystemTable {
     let mut table = SystemTable::new();
     // PANIC Safety: these static record schemas are compatible.

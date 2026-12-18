@@ -1,51 +1,57 @@
-//! What the constellation broadcasts.
+//! Broadcast navigation data for a GPS constellation: ephemerides, ionosphere, and UTC terms.
 
 use hifitime::{Epoch, TimeUnits};
 
 use crate::{Ephemeris, Prn};
 
-/// The most a satellite's ephemeris may be from its reference time (hours).
-const MAX_AGE_HOURS: i64 = 2;
+/// Maximum age (hours) between an ephemeris's reference time `toe` and query epoch.
+const MAX_EPHEMERIS_AGE_HOURS: i64 = 2;
 
-/// Everything the satellites broadcast over a scenario.
-#[derive(Clone, Debug, PartialEq)]
+/// Everything the GPS constellation broadcasts over a scenario.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Broadcast {
+    /// Broadcast Klobuchar ionospheric model parameters.
     pub klobuchar: Klobuchar,
+    /// Broadcast GPS-to-UTC time conversion parameters.
     pub utc: UtcParams,
+    /// Ephemeris records across PRNs and reference epochs.
     pub ephemerides: Vec<Ephemeris>,
 }
 
-/// The ionosphere model's terms, with angles in semicircles.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Broadcast Klobuchar ionospheric delay polynomial terms (angles in semicircles).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Klobuchar {
-    /// Amplitude polynomial (s, s/semicircle, ..).
+    /// Amplitude polynomial coefficients (s, s/semicircle, s/semicircle², s/semicircle³).
     pub alpha: [f64; 4],
-    /// Period polynomial (s, s/semicircle, ..).
+    /// Period polynomial coefficients (s, s/semicircle, s/semicircle², s/semicircle³).
     pub beta: [f64; 4],
 }
 
-/// How GPS time relates to UTC.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Broadcast GPS-to-UTC polynomial parameters (IS-GPS-200 Subframe 4, Page 18).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UtcParams {
-    /// Offset (s) and rate (s/s).
+    /// Constant time offset $A_0$ (s).
     pub a0: f64,
+    /// Drift rate $A_1$ (s/s).
     pub a1: f64,
-    /// Reference time of the polynomial (s of week).
+    /// Reference time of week $t_{ot}$ (s of week).
     pub tot: u32,
-    /// Reference week of the polynomial.
+    /// Reference GPS week number $WN_t$.
     pub week: u32,
+    /// Current GPS–UTC leap second offset $\Delta t_{LS}$ (s).
     pub leap_seconds: i8,
 }
 
 impl Broadcast {
-    /// The ephemeris of `prn` nearest `t`, if a healthy one is within two
-    /// hours.
-    pub fn nearest(&self, prn: Prn, t: Epoch) -> Option<&Ephemeris> {
+    /// Returns the healthy [`Ephemeris`] for `prn` closest to `epoch`, if one exists within
+    /// two hours of its reference epoch `toe`.
+    #[must_use]
+    pub fn nearest_ephemeris(&self, prn: Prn, epoch: Epoch) -> Option<&Ephemeris> {
         self.ephemerides
             .iter()
-            .filter(|eph| eph.prn == prn && eph.health == 0)
-            .map(|eph| ((t - eph.toe).abs(), eph))
-            .filter(|(age, _)| *age <= MAX_AGE_HOURS.hours())
+            .filter(|eph| eph.prn == prn && eph.is_healthy())
+            .map(|eph| ((epoch - eph.toe).abs(), eph))
+            .filter(|(age, _)| *age <= MAX_EPHEMERIS_AGE_HOURS.hours())
             .min_by_key(|(age, _)| *age)
             .map(|(_, eph)| eph)
     }
@@ -76,7 +82,7 @@ mod tests {
         let [first, later] = &broadcast.ephemerides[..] else {
             panic!("two ephemerides");
         };
-        let at = |t| broadcast.nearest(prn(1), t);
+        let at = |epoch| broadcast.nearest_ephemeris(prn(1), epoch);
         assert_eq!(at(first.toe + 59.minutes()), Some(first));
         assert_eq!(at(first.toe + 61.minutes()), Some(later));
         assert_eq!(at(first.toe - 1.hours()), Some(first));
@@ -86,10 +92,10 @@ mod tests {
     fn test_nearest_refuses_a_stale_ephemeris() {
         let broadcast = two_ephemerides();
         let toe = broadcast.ephemerides[0].toe;
-        assert!(broadcast.nearest(prn(1), toe + 4.hours()).is_some());
+        assert!(broadcast.nearest_ephemeris(prn(1), toe + 4.hours()).is_some());
         let late = toe + 4.hours() + 1.seconds();
-        assert_eq!(broadcast.nearest(prn(1), late), None);
-        assert_eq!(broadcast.nearest(prn(2), toe), None);
+        assert_eq!(broadcast.nearest_ephemeris(prn(1), late), None);
+        assert_eq!(broadcast.nearest_ephemeris(prn(2), toe), None);
     }
 
     #[test]
@@ -98,6 +104,6 @@ mod tests {
         let toe = broadcast.ephemerides[0].toe;
         broadcast.ephemerides[0].health = 1;
         broadcast.ephemerides[1].health = 1;
-        assert_eq!(broadcast.nearest(prn(1), toe), None);
+        assert_eq!(broadcast.nearest_ephemeris(prn(1), toe), None);
     }
 }

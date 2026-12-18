@@ -15,7 +15,7 @@ use metor_fsw_3::builtins::register_builtins;
 use metor_fsw_3::coordinator::{Coordinator, CoordinatorConfig};
 use metor_fsw_3::metor_proto_wkt::LogEvent;
 use metor_fsw_3::{Input, Timestamp, system};
-use metor_ublox::ubx::{ACK, CFG_RST, CFG_VALSET, Deframer, Kind, NAK, NAV_PVT, NAV_SAT, encode};
+use metor_ublox::ubx::{Deframer, Message, MessageId};
 use metor_ublox::{GnssFix, GnssSky};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -34,7 +34,7 @@ struct Receiver {
     deframer: Deframer,
     mood: Mood,
     /// The messages it was sent.
-    heard: Vec<(Kind, Vec<u8>)>,
+    heard: Vec<(MessageId, Vec<u8>)>,
     next_fix: Instant,
 }
 
@@ -65,45 +65,49 @@ impl Receiver {
         self.listen();
         if Instant::now() >= self.next_fix {
             self.next_fix = Instant::now() + PERIOD;
-            let restarted = self.heard.iter().any(|(kind, _)| *kind == CFG_RST);
+            let restarted = self
+                .heard
+                .iter()
+                .any(|(id, _)| *id == MessageId::CFG_RST);
             let tow = if restarted { FRESH } else { STALE };
-            self.say(NAV_PVT, &pvt(tow));
-            self.say(NAV_SAT, &sat());
+            self.say(MessageId::NAV_PVT, &pvt(tow));
+            self.say(MessageId::NAV_SAT, &sat());
         }
     }
 
     fn listen(&mut self) {
         let mut bytes = [0; 256];
         while let Ok(len @ 1..) = self.line.read(&mut bytes) {
-            self.deframer.push(&bytes[..len]);
+            let _ = self.deframer.push(&bytes[..len]);
         }
         let mut asked = Vec::new();
         while let Some(message) = self.deframer.next_message() {
-            asked.push((message.kind, message.payload.to_vec()));
+            asked.push((message.id, message.payload.to_vec()));
         }
-        for (kind, payload) in asked {
-            if kind == CFG_VALSET {
-                self.answer(kind);
+        for (id, payload) in asked {
+            if id == MessageId::CFG_VALSET {
+                self.answer(id);
             }
-            self.heard.push((kind, payload));
+            self.heard.push((id, payload));
         }
     }
 
-    fn answer(&mut self, kind: Kind) {
+    fn answer(&mut self, id: MessageId) {
         let answer = match self.mood {
-            Mood::Agrees => ACK,
-            Mood::Refuses => NAK,
+            Mood::Agrees => MessageId::ACK_ACK,
+            Mood::Refuses => MessageId::ACK_NAK,
             Mood::Silent => return,
         };
-        self.say(answer, &[kind.class, kind.id]);
+        self.say(answer, &[id.class, id.id]);
     }
 
-    fn say(&mut self, kind: Kind, payload: &[u8]) {
-        let _ = self.line.write_all(&encode(kind, payload));
+    fn say(&mut self, id: MessageId, payload: &[u8]) {
+        let encoded = Message::new(id, payload).encode().unwrap();
+        let _ = self.line.write_all(&encoded);
     }
 
-    fn kinds(&self) -> Vec<Kind> {
-        self.heard.iter().map(|(kind, _)| *kind).collect()
+    fn ids(&self) -> Vec<MessageId> {
+        self.heard.iter().map(|(id, _)| *id).collect()
     }
 }
 
@@ -274,9 +278,16 @@ fn test_a_simulated_sky_is_set_up_then_fixed_in() {
     let mut rig = Rig::simulated(Mood::Agrees);
     rig.run_until("fixed", |rig| rig.fixes() >= 3);
     let receiver = rig.receiver.as_ref().unwrap();
-    assert_eq!(receiver.kinds(), [CFG_VALSET, CFG_VALSET, CFG_RST]);
+    assert_eq!(
+        receiver.ids(),
+        [
+            MessageId::CFG_VALSET,
+            MessageId::CFG_VALSET,
+            MessageId::CFG_RST
+        ]
+    );
     let fixes = rig.seen.fixes.borrow();
-    assert!(fixes.iter().all(|tow| *tow == f64::from(FRESH) * 1e-3));
+    assert!(fixes.iter().all(|tow| *tow == f64::from(FRESH) / 1_000.0));
     assert_eq!(*rig.seen.sky.borrow(), [(5, 44.0, 1), (19, 38.0, 0)]);
     assert_eq!(rig.seen.others.get(), 1);
     assert!(rig.seen.faults.borrow().is_empty(), "{:?}", rig.seen.faults);
@@ -287,7 +298,10 @@ fn test_a_receiver_of_the_real_sky_is_not_restarted() {
     let mut rig = Rig::new(json!({}), Some(Mood::Agrees));
     rig.run_until("fixed", |rig| rig.fixes() >= 3);
     let receiver = rig.receiver.as_ref().unwrap();
-    assert_eq!(receiver.kinds(), [CFG_VALSET, CFG_VALSET]);
+    assert_eq!(
+        receiver.ids(),
+        [MessageId::CFG_VALSET, MessageId::CFG_VALSET]
+    );
 }
 
 #[test]
@@ -303,7 +317,14 @@ fn test_it_comes_back_when_plugged_in_again() {
     rig.receiver = Some(Receiver::plug_in(&rig.port, Mood::Agrees));
     rig.run_until("fixed again", |rig| rig.fixes() >= before + 3);
     let receiver = rig.receiver.as_ref().unwrap();
-    assert_eq!(receiver.kinds(), [CFG_VALSET, CFG_VALSET, CFG_RST]);
+    assert_eq!(
+        receiver.ids(),
+        [
+            MessageId::CFG_VALSET,
+            MessageId::CFG_VALSET,
+            MessageId::CFG_RST
+        ]
+    );
 }
 
 #[test]
