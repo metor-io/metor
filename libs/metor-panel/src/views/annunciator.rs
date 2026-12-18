@@ -149,18 +149,23 @@ pub struct Annunciator {
 }
 
 impl Annunciator {
-    pub fn new(db: Arc<DB>, pattern: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, pattern: SharedString, cx: &mut Context<Self>) -> Self {
         Self::from_config(
             AnnunciatorConfig {
                 pattern: pattern.to_string(),
                 ..Default::default()
             },
-            db,
+            session,
             cx,
         )
     }
 
-    pub fn from_config(cfg: AnnunciatorConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: AnnunciatorConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let pattern = SharedString::from(cfg.pattern);
         let regex = compile_pattern(&pattern);
         let watcher = spawn_watcher(db.clone(), cx);

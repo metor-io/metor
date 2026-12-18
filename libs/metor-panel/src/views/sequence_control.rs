@@ -1038,7 +1038,12 @@ mod tests {
             frame: true,
         };
         let blob = serde_json::json!({ "title": "t", "widgets": [widget], "zoom": 0.7 });
-        crate::views::dashboard::deserialize_dashboard(db, &blob.to_string(), cx).into()
+        crate::views::dashboard::deserialize_dashboard(
+            crate::Session::new(db),
+            &blob.to_string(),
+            cx,
+        )
+        .into()
     }
 
     #[gpui::test]

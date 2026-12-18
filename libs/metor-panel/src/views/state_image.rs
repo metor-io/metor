@@ -164,7 +164,12 @@ fn shown(error: Option<SharedString>, value: Option<f64>, table: &StateTable) ->
 impl StateImage {
     /// A non-zero `element` folds into the `=` tier, as on a state chip, and
     /// saves back as that expression with `element` 0.
-    pub fn from_config(cfg: &StateImageConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &StateImageConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let text = element_binding_text(&cfg.component, cfg.element);
         let source = Binding::from_text(&text, &db, cx);
         Self {

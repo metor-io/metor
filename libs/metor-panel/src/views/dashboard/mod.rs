@@ -173,7 +173,7 @@ fn default_frame() -> bool {
 ///
 /// Live widget handles are kept outside the persisted document.
 pub struct DashboardPanel {
-    db: Arc<DB>,
+    session: crate::Session,
     title: SharedString,
     widgets: Vec<DashboardWidget>,
     widget_live: HashMap<WidgetId, WidgetLive>,
@@ -195,9 +195,9 @@ pub struct DashboardPanel {
 }
 
 impl DashboardPanel {
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         Self {
-            db,
+            session,
             title: "Dashboard".into(),
             widgets: Vec::new(),
             widget_live: HashMap::new(),
@@ -263,7 +263,7 @@ impl DashboardPanel {
         let id = self.alloc_id();
         let (w, h) = kind.default_size(cx);
         let rect = self.auto_place(w, h);
-        let live = create_widget_view(&kind, &config, &self.db, cx);
+        let live = create_widget_view(&kind, &config, &self.session, cx);
         let widget = DashboardWidget {
             id,
             rect,
@@ -364,7 +364,7 @@ impl DashboardPanel {
     fn ensure_views(&mut self, cx: &mut Context<Self>) {
         for widget in &self.widgets {
             if !self.widget_live.contains_key(&widget.id) {
-                let live = create_widget_view(&widget.kind, &widget.config, &self.db, cx);
+                let live = create_widget_view(&widget.kind, &widget.config, &self.session, cx);
                 self.widget_live.insert(widget.id, live);
             }
         }
@@ -449,8 +449,9 @@ pub fn widget_rows(
 ) -> Option<Vec<Box<dyn InspectorRow>>> {
     let this = dashboard.read(cx);
     let live = this.widget_live.get(&widget_id)?;
-    let mut rows = crate::inspector::reflect::rows_for_any_entity(&live.inspect, &this.db, cx)
-        .unwrap_or_default();
+    let mut rows =
+        crate::inspector::reflect::rows_for_any_entity(&live.inspect, this.session.db(), cx)
+            .unwrap_or_default();
     rows.push(Box::new(BoolRow::dynamic(
         "Frame",
         Arc::new({
@@ -654,7 +655,7 @@ impl DashboardPanel {
             .iter()
             .map(|&(label, icon, entry)| {
                 let dashboard = cx.entity();
-                let db = self.db.clone();
+                let db = self.session.db().clone();
                 crate::tiles::starter::StarterCard {
                     label,
                     icon,
@@ -669,7 +670,7 @@ impl DashboardPanel {
             what: "widgets",
             on_click: Box::new({
                 let dashboard = cx.entity();
-                let db = self.db.clone();
+                let db = self.session.db().clone();
                 move |_, window, cx| {
                     let Some(open) = crate::inspector::open_inspector(cx) else {
                         return;
@@ -931,7 +932,7 @@ impl crate::inspector::target::InspectHost for Entity<DashboardPanel> {
     }
 
     fn host_rows(&self, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-        dashboard_rows(self.clone(), self.read(cx).db.clone(), cx)
+        dashboard_rows(self.clone(), self.read(cx).session.db().clone(), cx)
     }
 
     fn observe(&self, changed: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription {
@@ -1068,14 +1069,14 @@ pub(crate) mod test_support {
     }
 
     /// A dashboard holding [`two_blank_widgets`], built outside a window.
-    pub(crate) fn dashboard(db: &Arc<DB>, cx: &mut App) -> Entity<DashboardPanel> {
+    pub(crate) fn dashboard(session: &crate::Session, cx: &mut App) -> Entity<DashboardPanel> {
         let blob = serde_json::to_string(&DashboardPanelConfig {
             title: "Test".into(),
             widgets: two_blank_widgets(),
             zoom: 1.0,
         })
         .unwrap();
-        deserialize_dashboard(db.clone(), &blob, cx)
+        deserialize_dashboard(session.clone(), &blob, cx)
     }
 }
 
@@ -1186,7 +1187,7 @@ mod tests {
             DashboardPanel {
                 next_id: next_widget_id(&widgets),
                 widgets,
-                ..DashboardPanel::new(db, cx)
+                ..DashboardPanel::new(crate::Session::new(db), cx)
             }
         });
         cx.refresh().unwrap();
@@ -1247,7 +1248,7 @@ mod tests {
         assert_eq!(ids, [2]);
 
         cx.update(|window, cx| {
-            let db = dashboard.read(cx).db.clone();
+            let db = dashboard.read(cx).session.db().clone();
             let mut rows = dashboard_rows(dashboard.clone(), db, cx);
             let row = rows.iter_mut().find(|r| r.label() == "Edit Mode").unwrap();
             row.activate(window, cx);
@@ -1335,7 +1336,7 @@ mod tests {
                         .push(request.rows.iter().map(|r| r.label().to_string()).collect());
                 },
             )));
-            DashboardPanel::new(db.clone(), cx)
+            DashboardPanel::new(crate::Session::new(db.clone()), cx)
         });
         cx.run_until_parked();
 
@@ -1392,7 +1393,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let cx = cx.add_empty_window();
-        let dashboard = cx.update(|_, cx| cx.new(|cx| DashboardPanel::new(db.clone(), cx)));
+        let dashboard = cx
+            .update(|_, cx| cx.new(|cx| DashboardPanel::new(crate::Session::new(db.clone()), cx)));
         let run = |label: &str, cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 let mut rows = zoom_rows(dashboard.clone());
@@ -1421,21 +1423,25 @@ mod tests {
 /// Returns a freshly defaulted dashboard if the blob fails to parse —
 /// preferable to crashing on a stale or hand-edited config file.
 #[allow(clippy::items_after_test_module)]
-pub fn deserialize_dashboard(db: Arc<DB>, blob: &str, cx: &mut App) -> Entity<DashboardPanel> {
+pub fn deserialize_dashboard(
+    session: crate::Session,
+    blob: &str,
+    cx: &mut App,
+) -> Entity<DashboardPanel> {
     let cfg: DashboardPanelConfig = serde_json::from_str(blob).unwrap_or_default();
 
     let mut widget_live = HashMap::new();
     for widget in &cfg.widgets {
         widget_live.insert(
             widget.id,
-            create_widget_view(&widget.kind, &widget.config, &db, cx),
+            create_widget_view(&widget.kind, &widget.config, &session, cx),
         );
     }
 
     let next_id = next_widget_id(&cfg.widgets);
 
     cx.new(|cx| DashboardPanel {
-        db,
+        session,
         title: if cfg.title.is_empty() {
             SharedString::from("Dashboard")
         } else {

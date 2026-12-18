@@ -629,19 +629,27 @@ pub struct TileGroup {
     /// opens it.
     spring: Option<(TabId, Task<()>)>,
     bar: tab_bar::BarState,
+    /// Where a new tab opens, and what the fallback pane that keeps the
+    /// window from going void reads.
+    session: crate::Session,
 }
 
 impl TileGroup {
     /// Build a group with one tab per item, or a single empty tab when
     /// `items` is empty.
-    pub fn new(items: Vec<Box<dyn PaneItemHandle>>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::empty();
+    pub fn new(
+        items: Vec<Box<dyn PaneItemHandle>>,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::empty(session);
         if items.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
+            let pane = this.empty_pane(cx);
             this.push_tab(pane, cx);
         }
         for item in items {
-            let pane = cx.new(|cx| Pane::new(Some(item), cx));
+            let session = this.session.clone();
+            let pane = cx.new(|cx| Pane::new(Some(item), session, cx));
             this.push_tab(pane, cx);
         }
         this
@@ -652,13 +660,14 @@ impl TileGroup {
     /// Use when the caller needs to hold the pane entity before handing
     /// ownership of the layout to the tile group.
     pub fn from_pane(pane: Entity<Pane>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::empty();
+        let mut this = Self::empty(pane.read(cx).session().clone());
         this.push_tab(pane, cx);
         this
     }
 
-    fn empty() -> Self {
+    fn empty(session: crate::Session) -> Self {
         Self {
+            session,
             tabs: Vec::new(),
             active_tab: 0,
             top_dock: None,
@@ -672,6 +681,19 @@ impl TileGroup {
             spring: None,
             bar: Default::default(),
         }
+    }
+
+    /// The session the user is looking at: the active tab's.
+    pub fn active_session(&self, cx: &App) -> crate::Session {
+        self.active_pane(cx)
+            .map(|pane| pane.read(cx).session().clone())
+            .unwrap_or_else(|| self.session.clone())
+    }
+
+    /// A pane showing its starters, in the session new tabs open in.
+    fn empty_pane(&self, cx: &mut Context<Self>) -> Entity<Pane> {
+        let session = self.session.clone();
+        cx.new(|cx| Pane::new(None, session, cx))
     }
 
     /// Unique across every window's group, so a tab dragged between windows
@@ -729,7 +751,7 @@ impl TileGroup {
             self.release(pane);
         }
         if self.tabs.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
+            let pane = self.empty_pane(cx);
             self.push_tab(pane, cx);
         }
         if ix < self.active_tab || self.active_tab >= self.tabs.len() {
@@ -805,7 +827,7 @@ impl TileGroup {
 
     /// Open a tab holding one empty pane and switch to it.
     pub fn new_tab(&mut self, cx: &mut Context<Self>) -> Entity<Pane> {
-        let pane = cx.new(|cx| Pane::new(None, cx));
+        let pane = self.empty_pane(cx);
         self.active_tab = self.push_tab(pane.clone(), cx);
         self.forget_layout();
         cx.notify();
@@ -880,7 +902,7 @@ impl TileGroup {
         let ix = self.tab_index(id)?;
         let tab = self.remove_tab_at(ix, cx);
         Some(cx.new(|cx| {
-            let mut group = Self::empty();
+            let mut group = Self::empty(self.session.clone());
             group.insert_tab(tab, 0, cx);
             group
         }))
@@ -1074,7 +1096,7 @@ impl TileGroup {
             if self.tabs.len() > 1 {
                 self.remove_tab_at(ix, cx);
             } else {
-                let pane = cx.new(|cx| Pane::new(None, cx));
+                let pane = self.empty_pane(cx);
                 self.adopt(&pane, cx);
                 let id = self.tabs[ix].id;
                 self.tabs[ix] = Tab::new(id, Member::Pane(pane.clone()), vec![pane]);
@@ -1248,13 +1270,14 @@ impl TileGroup {
     pub fn from_json(
         json: &str,
         registry: &ItemRegistry,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Result<Self, LoadError> {
         let serialized: TileLayout = serde_json::from_str(json)?;
         if serialized.version != SUPPORTED_LAYOUT_VERSION {
             return Err(LoadError::UnsupportedVersion(serialized.version));
         }
-        Ok(Self::deserialize(serialized, registry, cx))
+        Ok(Self::deserialize(serialized, registry, session, cx))
     }
 
     /// Parse `json` and swap the layout in place.
@@ -1280,7 +1303,7 @@ impl TileGroup {
             return Err(LoadError::UnsupportedVersion(layout.version));
         }
         let registry = cx.global::<ItemRegistry>().clone();
-        *self = Self::deserialize(layout, &registry, cx);
+        *self = Self::deserialize(layout, &registry, self.session.clone(), cx);
         cx.notify();
         Ok(())
     }
@@ -1290,6 +1313,7 @@ impl TileGroup {
     pub fn deserialize(
         serialized: TileLayout,
         registry: &ItemRegistry,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
         // Always reset: a layout that never narrowed the global range
@@ -1308,10 +1332,10 @@ impl TileGroup {
         if let Some(time) = serialized.temporal {
             crate::temporal::restore_layout(&time, cx);
         }
-        let mut this = Self::empty();
+        let mut this = Self::empty(session);
         for tab in &serialized.tabs {
             let mut panes = Vec::new();
-            let root = Self::deserialize_member(&tab.root, registry, &mut panes, cx);
+            let root = this.deserialize_member(&tab.root, registry, &mut panes, cx);
             for pane in &panes {
                 this.adopt(pane, cx);
             }
@@ -1319,7 +1343,7 @@ impl TileGroup {
             this.tabs.push(Tab::new(id, root, panes));
         }
         if this.tabs.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
+            let pane = this.empty_pane(cx);
             this.push_tab(pane, cx);
         }
         this.active_tab = serialized.active_tab.min(this.tabs.len() - 1);
@@ -1331,13 +1355,14 @@ impl TileGroup {
                 continue;
             };
             let mut panes = Vec::new();
-            let root = Self::deserialize_member(&dock.root, registry, &mut panes, cx);
+            let root = this.deserialize_member(&dock.root, registry, &mut panes, cx);
             this.dock_in(edge, root, panes, px(dock.height), cx);
         }
         this
     }
 
     fn deserialize_member(
+        &self,
         serialized: &TileNode,
         registry: &ItemRegistry,
         panes: &mut Vec<Entity<Pane>>,
@@ -1345,12 +1370,13 @@ impl TileGroup {
     ) -> Member {
         match serialized {
             TileNode::Pane(sp) => {
+                let session = self.session.clone();
                 let pane = cx.new(|cx| {
                     let item = sp
                         .item
                         .as_ref()
-                        .and_then(|si| registry.deserialize(&si.kind, &si.state, cx));
-                    let mut pane = Pane::new(item, cx);
+                        .and_then(|si| registry.deserialize(&si.kind, &si.state, &session, cx));
+                    let mut pane = Pane::new(item, session, cx);
                     pane.set_hide_header(sp.hide_header, cx);
                     pane.set_locked_size(
                         sp.locked_size.map(|(w, h)| gpui::Size {
@@ -1368,7 +1394,7 @@ impl TileGroup {
                 let members: Vec<Member> = ss
                     .children
                     .iter()
-                    .map(|child| Self::deserialize_member(child, registry, panes, cx))
+                    .map(|child| self.deserialize_member(child, registry, panes, cx))
                     .collect();
                 let mut axis = SplitAxis::new(serial::gpui_axis(ss.axis), members);
                 if ss.flexes.len() == axis.members.len() {
@@ -1467,7 +1493,8 @@ impl TileGroup {
         match event {
             PaneEvent::Split { direction, item } => {
                 let item = item.as_ref().map(|item| item.clone_handle());
-                let new_pane = cx.new(|cx| Pane::new(item, cx));
+                let session = pane.read(cx).session().clone();
+                let new_pane = cx.new(|cx| Pane::new(item, session, cx));
                 self.split_pane(&pane, new_pane, *direction, cx);
             }
             PaneEvent::Empty => {
@@ -1807,12 +1834,12 @@ mod tests {
     }
 
     fn pane(title: &'static str, cx: &mut App) -> Entity<Pane> {
-        cx.new(|cx| Pane::new(Some(item(title, cx)), cx))
+        cx.new(|cx| Pane::new(Some(item(title, cx)), crate::Session::for_tests(), cx))
     }
 
     fn registry() -> ItemRegistry {
         let mut registry = ItemRegistry::default();
-        registry.register::<TestItem>(|state, cx| {
+        registry.register::<TestItem>(|state, _, cx| {
             let config: TestItemConfig = serde_json::from_str(state).ok()?;
             Some(cx.new(|_| TestItem {
                 title: config.title.into(),
@@ -1856,14 +1883,22 @@ mod tests {
 
     #[gpui::test]
     fn each_item_opens_as_its_own_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         cx.read(|cx| {
             assert_eq!(titles(&group, cx), ["a", "b"]);
             assert_eq!(group.read(cx).panes().len(), 1);
             assert!(group.read(cx).has_items(cx));
         });
-        let blank = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let blank = cx
+            .update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(), cx)));
         cx.read(|cx| {
             assert_eq!(titles(&blank, cx), ["New tab"]);
             assert!(!blank.read(cx).has_items(cx));
@@ -1872,7 +1907,9 @@ mod tests {
 
     #[gpui::test]
     fn a_tab_is_named_for_its_current_pane(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("plot", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(vec![item("plot", cx)], crate::Session::for_tests(), cx))
+        });
         cx.update(|cx| {
             let first = group.read(cx).panes()[0].clone();
             let outline = pane("outline", cx);
@@ -1887,7 +1924,8 @@ mod tests {
 
     #[gpui::test]
     fn adding_to_a_full_pane_splits_beside_it(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let group = cx
+            .update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(), cx)));
         // Pane events reach the group as each update's effects flush.
         let first = cx.read(|cx| group.read(cx).panes()[0].clone());
         cx.update(|cx| first.update(cx, |pane, cx| pane.add_item(item("a", cx), cx)));
@@ -1917,8 +1955,15 @@ mod tests {
 
     #[gpui::test]
     fn closing_a_tabs_last_pane_closes_the_tab_but_never_the_last(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         let a = cx.read(|cx| group.read(cx).panes()[0].clone());
         cx.update(|cx| a.update(cx, |pane, cx| pane.close(cx)));
         let b = cx.read(|cx| {
@@ -1938,8 +1983,15 @@ mod tests {
 
     #[gpui::test]
     fn a_tab_holding_an_item_that_refuses_to_close_stays(cx: &mut TestAppContext) {
-        let group = cx
-            .update(|cx| cx.new(|cx| TileGroup::new(vec![fixed("pinned", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![fixed("pinned", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let id = group.read(cx).tabs[0].id;
             group.update(cx, |group, cx| group.close_tab(id, cx));
@@ -1953,7 +2005,13 @@ mod tests {
     #[gpui::test]
     fn tabs_cycle_and_reorder_keeping_the_active_one(cx: &mut TestAppContext) {
         let group = cx.update(|cx| {
-            cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx), item("c", cx)], cx))
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx), item("c", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
         });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
@@ -1970,8 +2028,15 @@ mod tests {
 
     #[gpui::test]
     fn moving_a_pane_keeps_its_entity_and_drops_an_emptied_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let a = group.read(cx).tabs[0].panes[0].clone();
             let b = group.read(cx).tabs[1].panes[0].clone();
@@ -1991,8 +2056,15 @@ mod tests {
 
     #[gpui::test]
     fn dropping_a_pane_on_a_tab_moves_it_there(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let a = group.read(cx).tabs[0].panes[0].clone();
             let extra = pane("extra", cx);
@@ -2028,8 +2100,14 @@ mod tests {
     ) {
         let (left, right) = cx.update(|cx| {
             (
-                cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)),
-                cx.new(|cx| TileGroup::new(vec![item("c", cx)], cx)),
+                cx.new(|cx| {
+                    TileGroup::new(
+                        vec![item("a", cx), item("b", cx)],
+                        crate::Session::for_tests(),
+                        cx,
+                    )
+                }),
+                cx.new(|cx| TileGroup::new(vec![item("c", cx)], crate::Session::for_tests(), cx)),
             )
         });
         let (a, c) = cx.update(|cx| {
@@ -2072,8 +2150,15 @@ mod tests {
 
     #[gpui::test]
     fn focus_or_open_reveals_a_panel_in_another_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), fixed("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), fixed("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
                 group.focus_or_open("test_item", |_| None, cx);
@@ -2094,7 +2179,9 @@ mod tests {
 
     #[gpui::test]
     fn zoom_clears_when_the_layout_changes_under_it(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(vec![item("a", cx)], crate::Session::for_tests(), cx))
+        });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let left = group.panes()[0].clone();
@@ -2121,14 +2208,21 @@ mod tests {
 
     #[gpui::test]
     fn the_layout_round_trips_tabs_and_the_active_one(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         let json = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let a = group.tabs[0].panes[0].clone();
                 group.split_pane(
                     &a,
-                    cx.new(|cx| Pane::new(None, cx)),
+                    cx.new(|cx| Pane::new(None, crate::Session::for_tests(), cx)),
                     SplitDirection::Right,
                     cx,
                 );
@@ -2137,8 +2231,11 @@ mod tests {
             });
             group.read(cx).to_json(cx)
         });
-        let restored =
-            cx.update(|cx| cx.new(|cx| TileGroup::from_json(&json, &registry(), cx).unwrap()));
+        let restored = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::from_json(&json, &registry(), crate::Session::for_tests(), cx).unwrap()
+            })
+        });
         cx.read(|cx| {
             assert_eq!(titles(&restored, cx), ["a", "b"]);
             let restored = restored.read(cx);
@@ -2150,12 +2247,21 @@ mod tests {
 
     #[gpui::test]
     fn a_pinned_pane_stays_on_screen_across_tabs_until_unpinned(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         let timeline = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let a = group.tabs[0].panes[0].clone();
-                let timeline = cx.new(|cx| Pane::new(Some(item("timeline", cx)), cx));
+                let timeline = cx.new(|cx| {
+                    Pane::new(Some(item("timeline", cx)), crate::Session::for_tests(), cx)
+                });
                 group.split_pane(&a, timeline.clone(), SplitDirection::Down, cx);
                 group.pin(timeline.clone(), Edge::Bottom, cx);
                 let b = group.tabs[1].id;
@@ -2188,14 +2294,21 @@ mod tests {
 
     #[gpui::test]
     fn a_pinned_tab_closes_and_docks_its_layout_which_round_trips(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         let json = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let b = group.tabs[1].panes[0].clone();
                 group.split_pane(
                     &b,
-                    cx.new(|cx| Pane::new(Some(item("c", cx)), cx)),
+                    cx.new(|cx| Pane::new(Some(item("c", cx)), crate::Session::for_tests(), cx)),
                     SplitDirection::Right,
                     cx,
                 );
@@ -2208,8 +2321,11 @@ mod tests {
             assert_eq!(titles(&group, cx), ["a"]);
             assert_eq!(group.read(cx).top_dock.as_ref().unwrap().panes.len(), 2);
         });
-        let restored =
-            cx.update(|cx| cx.new(|cx| TileGroup::from_json(&json, &registry(), cx).unwrap()));
+        let restored = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::from_json(&json, &registry(), crate::Session::for_tests(), cx).unwrap()
+            })
+        });
         cx.read(|cx| {
             let restored = restored.read(cx);
             let dock = restored.top_dock.as_ref().unwrap();
@@ -2227,8 +2343,15 @@ mod tests {
 
     #[gpui::test]
     fn closing_a_docks_last_pane_closes_the_dock(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(),
+                    cx,
+                )
+            })
+        });
         let pinned = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let pinned = group.tabs[1].panes[0].clone();
@@ -2259,7 +2382,15 @@ mod tests {
         })
         .unwrap();
         let tg = cx.update(|cx| {
-            cx.new(|cx| TileGroup::from_json(&json, &ItemRegistry::default(), cx).unwrap())
+            cx.new(|cx| {
+                TileGroup::from_json(
+                    &json,
+                    &ItemRegistry::default(),
+                    crate::Session::for_tests(),
+                    cx,
+                )
+                .unwrap()
+            })
         });
         cx.read(|cx| {
             let item = tg.read(cx).panes()[0].read(cx).item().unwrap();
@@ -2275,11 +2406,11 @@ mod tests {
             let rejected = cx.update(|cx| {
                 cx.new(|cx| {
                     let rejected = matches!(
-                        TileGroup::from_json(&json, &ItemRegistry::default(), cx),
+                        TileGroup::from_json(&json, &ItemRegistry::default(), crate::Session::for_tests(), cx),
                         Err(LoadError::UnsupportedVersion(v)) if v == version
                     );
                     assert!(rejected, "version {version} must be rejected");
-                    TileGroup::new(Vec::new(), cx)
+                    TileGroup::new(Vec::new(), crate::Session::for_tests(), cx)
                 })
             });
             drop(rejected);
@@ -2325,7 +2456,7 @@ mod tests {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             let items = items(cx);
             Host {
-                group: cx.new(|cx| TileGroup::new(items, cx)),
+                group: cx.new(|cx| TileGroup::new(items, crate::Session::for_tests(), cx)),
             }
         });
         cx.refresh().unwrap();
@@ -2703,7 +2834,7 @@ mod tests {
             .with_tile("registered_test", |_| "Registered test".into()),
         );
         let mut panes = ItemRegistry::default();
-        panes.register_view(spec.clone(), db.clone());
+        panes.register_view(spec.clone());
         let config = serde_json::to_string("hello").unwrap();
 
         let dashboard = cx.update(|cx| {
@@ -2711,7 +2842,7 @@ mod tests {
             cx.global_mut::<WidgetRegistry>()
                 .register_shared(WidgetKind::new("registered_test"), spec);
             deserialize_dashboard(
-                db,
+                crate::Session::new(db),
                 &serde_json::to_string(&DashboardPanelConfig {
                     title: "Downstream".into(),
                     widgets: vec![DashboardWidget {
@@ -2754,10 +2885,12 @@ mod tests {
             bottom_dock: None,
         };
         let json = serde_json::to_string(&layout).unwrap();
-        let tg = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let tg = cx
+            .update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(), cx)));
         cx.update(|cx| {
             tg.update(cx, |this, cx| {
-                *this = TileGroup::from_json(&json, &panes, cx).unwrap();
+                *this =
+                    TileGroup::from_json(&json, &panes, crate::Session::for_tests(), cx).unwrap();
             })
         });
         cx.read(|cx| {

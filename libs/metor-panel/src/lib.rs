@@ -57,6 +57,7 @@ pub use connections::{
 };
 pub use eviction::Eviction;
 pub use inspector::palette::{Category, InspectionItem, ItemProvider};
+pub use session::Session;
 
 /// Streams the most recent value of a component from its WAL.
 ///

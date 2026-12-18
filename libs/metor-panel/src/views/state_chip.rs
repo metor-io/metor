@@ -143,7 +143,12 @@ impl StateChip {
     /// component is an expression over it, so the chip's element selection
     /// rides the standard binding path and serializes back as the expression
     /// text with `element` 0.
-    pub fn from_config(cfg: &StateChipConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &StateChipConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let text = binding_text(cfg);
         let source = crate::data_binding::Binding::from_text(&text, &db, cx);
         let component_id = source.id();

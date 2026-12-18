@@ -6,12 +6,9 @@
 //! caption sits in a row of live chips without reading as a different
 //! kind of thing. It binds nothing and streams nothing.
 
-use std::sync::Arc;
-
 use gpui::{
     App, Context, FontWeight, Hsla, IntoElement, SharedString, Window, div, prelude::*, px,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use super::value_strip::StripAlign;
@@ -73,7 +70,11 @@ pub struct Label {
 }
 
 impl Label {
-    pub fn from_config(cfg: LabelConfig, _db: Arc<DB>, _cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: LabelConfig,
+        _session: crate::Session,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             text: cfg.text.into(),
             text_color: cfg.text_color,

@@ -389,7 +389,12 @@ pub struct SamplesTable {
 }
 
 impl SamplesTable {
-    pub fn from_config(cfg: &SamplesTableConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &SamplesTableConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let table = cx.new(|_| Table::new(SamplesDelegate::new()));
         let components = cfg
             .components
@@ -1158,7 +1163,7 @@ mod tests {
                         components: vec!["samples.test".into()],
                         ..Default::default()
                     },
-                    db.clone(),
+                    crate::Session::new(db.clone()),
                     cx,
                 )
             })

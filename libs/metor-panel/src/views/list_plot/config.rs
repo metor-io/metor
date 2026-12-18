@@ -1,9 +1,6 @@
 //! Persisted list-plot state.
 
-use std::sync::Arc;
-
 use gpui::{App, Context, Hsla, SharedString};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +90,12 @@ impl From<ListTraceConfig> for ListTrace {
 }
 
 impl ListPlot {
-    pub fn from_config(config: ListPlotPanelConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        config: ListPlotPanelConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         // A trace written as an expression is compiled and started before it
         // is built, so what it binds is the component now publishing rather
         // than the one that did last session.

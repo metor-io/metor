@@ -296,8 +296,10 @@ impl ConnectionPicker {
     }
 
     fn load_layout(&mut self, layout: String, window: &mut Window, cx: &mut Context<Self>) {
-        let db = self.store.read(cx).db().clone();
-        crate::workspace::restore_workspace(&layout, window, cx, db);
+        let Some(session) = crate::Session::active(cx) else {
+            return;
+        };
+        crate::workspace::restore_workspace(&layout, window, cx, session);
         self.dismiss(window, cx);
     }
 

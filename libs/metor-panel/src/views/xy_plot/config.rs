@@ -1,9 +1,6 @@
 //! Persisted XY-plot state.
 
-use std::sync::Arc;
-
 use gpui::{App, Context, Hsla, SharedString};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +105,12 @@ impl From<XyTraceConfig> for XyTrace {
 }
 
 impl XyPlot {
-    pub fn from_config(config: XyPlotPanelConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        config: XyPlotPanelConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         // An axis written as an expression is compiled and started before the
         // trace is built, so what it binds is the component now publishing
         // rather than the one that did last session.

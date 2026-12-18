@@ -130,7 +130,10 @@ impl SplitPreview {
                     direction: *direction,
                     // No items, subscriptions or pane registration: this entity
                     // exists only to reuse the real split-tree layout algorithm.
-                    placeholder: cx.new(|cx| Pane::new(None, cx)),
+                    placeholder: {
+                        let session = pane.read(cx).session().clone();
+                        cx.new(|cx| Pane::new(None, session, cx))
+                    },
                     transition: Fade::entrance(DURATION),
                 });
             }

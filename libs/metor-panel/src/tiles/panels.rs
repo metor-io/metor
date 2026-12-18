@@ -69,7 +69,7 @@ pub struct SequencePanelConfig {
 
 pub(crate) fn alarm_view(
     cfg: AlarmPanelConfig,
-    _db: Arc<DB>,
+    _session: crate::Session,
     cx: &mut Context<AlarmView>,
 ) -> AlarmView {
     let mut view = AlarmView::new(cx);
@@ -87,7 +87,11 @@ pub(crate) fn alarm_config(view: &AlarmView, _cx: &App) -> AlarmPanelConfig {
     }
 }
 
-pub(crate) fn log_view(cfg: LogPanelConfig, _db: Arc<DB>, cx: &mut Context<LogView>) -> LogView {
+pub(crate) fn log_view(
+    cfg: LogPanelConfig,
+    _session: crate::Session,
+    cx: &mut Context<LogView>,
+) -> LogView {
     let mut view = LogView::new(cx);
     view.set_filters(cfg.min_level, cfg.source, cfg.follow);
     view
@@ -103,7 +107,7 @@ pub(crate) fn log_config(view: &LogView, _cx: &App) -> LogPanelConfig {
 
 pub(crate) fn sequence_view(
     cfg: SequencePanelConfig,
-    _db: Arc<DB>,
+    _session: crate::Session,
     cx: &mut Context<SequenceView>,
 ) -> SequenceView {
     let mut view = SequenceView::new(cx);
@@ -215,10 +219,10 @@ impl Arrangement {
 /// An outline restored from `cfg`.
 pub(crate) fn outline_view(
     cfg: OutlinePanelConfig,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<ComponentOutline>,
 ) -> ComponentOutline {
-    let mut outline = ComponentOutline::new(db, cx);
+    let mut outline = ComponentOutline::new(session.db().clone(), cx);
     outline.set_filter_visible(cfg.filter_bar, cx);
     outline.set_filter_text(&cfg.filter, cx);
     let columns: OutlineColumns = cfg.columns.iter().filter_map(|k| Col::parse(k)).collect();
@@ -325,10 +329,10 @@ pub struct BrowserPanelConfig {
 
 pub(crate) fn browser_view(
     cfg: BrowserPanelConfig,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<ComponentBrowser>,
 ) -> ComponentBrowser {
-    let mut browser = new_component_browser(db, cx);
+    let mut browser = new_component_browser(session.db().clone(), cx);
     let custom = cfg.custom_title.map(SharedString::from);
     let segments: smallvec::SmallVec<[SharedString; 8]> = cfg
         .root_override
@@ -392,7 +396,8 @@ pub(crate) fn add_registered_panel_state(
 ) -> Option<gpui::AnyEntity> {
     let registry = cx.global::<super::ItemRegistry>().clone();
     pane.update(cx, |pane, cx| {
-        let item = registry.deserialize(key, state, cx)?;
+        let session = pane.session().clone();
+        let item = registry.deserialize(key, state, &session, cx)?;
         let inspect = item.entity_any(cx);
         pane.add_item(item, cx);
         Some(inspect)

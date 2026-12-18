@@ -166,7 +166,8 @@ pub struct Map {
 }
 
 impl Map {
-    pub fn from_config(cfg: &MapConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(cfg: &MapConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
         let time_range = match cfg.time_range.parse::<TimeRangeBehavior>() {
             Ok(behavior) if !cfg.time_range.is_empty() => Override::Custom(behavior),
