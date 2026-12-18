@@ -42,9 +42,10 @@ pub fn default_menu(
             move |_cx| layout_menu(tiles.clone(), on_open.clone())
         }),
         ChordNode::command("d", "Session database", {
+            let session = session.clone();
             let on_open = on_open_inspector.clone();
             move |window, cx| {
-                let rows = crate::session::rows(cx);
+                let rows = crate::session::rows(&session, cx);
                 open_centered(&on_open, rows, window, cx);
             }
         }),

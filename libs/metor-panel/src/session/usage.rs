@@ -13,8 +13,9 @@ use gpui::{App, SharedString};
 use metor_db::peer_cache::disk_usage;
 use metor_proto_wkt::InstanceId;
 
-use super::commands::SessionGlobal;
+use super::commands::Archives;
 use super::{SessionStorage, StorageDirectory};
+use crate::Session;
 use crate::inspector::rows::{CommandRow, InspectorRow, NavRow, RowAction, TextRow};
 
 /// The latest measurement, shared between the rows that show it and the
@@ -52,11 +53,9 @@ impl Usage {
 
 pub(super) type SharedUsage = Arc<Mutex<Usage>>;
 
-pub(super) fn summary(cx: &App) -> SharedString {
-    let Some(state) = cx.try_global::<SessionGlobal>() else {
-        return SharedString::default();
-    };
-    let usage = state.usage.lock().unwrap();
+pub(super) fn summary(session: &Session, cx: &App) -> SharedString {
+    let usage = session.files().read(cx).usage.clone();
+    let usage = usage.lock().unwrap();
     match usage.session {
         Some(session) => {
             let cache: u64 = usage.peers.iter().map(|(_, size)| size).sum();
@@ -66,19 +65,19 @@ pub(super) fn summary(cx: &App) -> SharedString {
     }
 }
 
-pub(super) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    measure(cx);
-    let Some(state) = cx.try_global::<SessionGlobal>() else {
-        return Vec::new();
-    };
+pub(super) fn rows(session: &Session, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    measure(session, cx);
+    let usage = session.files().read(cx).usage.clone();
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(
-        TextRow::readonly("Session database".into(), "Measuring…".into()).live(Arc::new(|cx| {
-            let usage = usage(cx)?;
-            let session = usage.lock().unwrap().session?;
-            Some(bytes(session))
+        TextRow::readonly("Session database".into(), "Measuring…".into()).live(Arc::new({
+            let usage = usage.clone();
+            move |_| Some(bytes(usage.lock().unwrap().session?))
         })),
     )];
-    let Some(cache) = state.peer_cache.clone() else {
+    let Some(cache) = cx
+        .try_global::<Archives>()
+        .and_then(|archives| archives.peer_cache.clone())
+    else {
         rows.push(Box::new(TextRow::readonly(
             "Peer cache".into(),
             "No cache directory".into(),
@@ -86,27 +85,32 @@ pub(super) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
         return rows;
     };
     rows.push(Box::new(
-        TextRow::readonly("Peer cache".into(), "Measuring…".into()).live(Arc::new(|cx| {
-            let usage = usage(cx)?;
-            let usage = usage.lock().unwrap();
-            usage.session?;
-            let total: u64 = usage.peers.iter().map(|(_, size)| size).sum();
-            Some(format!("{} in {} peers", bytes(total), usage.peers.len()).into())
+        TextRow::readonly("Peer cache".into(), "Measuring…".into()).live(Arc::new({
+            let usage = usage.clone();
+            move |_| {
+                let usage = usage.lock().unwrap();
+                usage.session?;
+                let total: u64 = usage.peers.iter().map(|(_, size)| size).sum();
+                Some(format!("{} in {} peers", bytes(total), usage.peers.len()).into())
+            }
         })),
     ));
     rows.push(Box::new(NavRow::with_dynamic_summary(
         "Cached peers",
-        Box::new(|cx| {
-            usage(cx)
-                .map(|usage| usage.lock().unwrap().peers.len().to_string().into())
-                .unwrap_or_default()
+        Box::new({
+            let usage = usage.clone();
+            move |_| usage.lock().unwrap().peers.len().to_string().into()
         }),
-        Box::new(peer_rows),
+        Box::new({
+            let session = session.clone();
+            move |cx| peer_rows(&session, cx)
+        }),
     )));
     rows.push(Box::new(TextRow::readonly(
         "Cache directory".into(),
         cache.root().display().to_string().into(),
     )));
+    let session = session.clone();
     rows.push(Box::new(CommandRow::action(
         "Clear peer cache",
         Arc::new(move |_, cx| {
@@ -114,13 +118,18 @@ pub(super) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
             let task = cx
                 .background_executor()
                 .spawn(async move { cache.prune(0, Duration::ZERO, None) });
+            let session = session.clone();
             cx.spawn(async move |cx| {
                 let removed = task.await;
                 cx.update(|cx| {
-                    if let Some(usage) = usage(cx) {
-                        usage.lock().unwrap().clear(&removed);
-                    }
-                    measure(cx);
+                    session
+                        .files()
+                        .read(cx)
+                        .usage
+                        .lock()
+                        .unwrap()
+                        .clear(&removed);
+                    measure(&session, cx);
                     cx.refresh_windows();
                 });
             })
@@ -132,18 +141,16 @@ pub(super) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
 }
 
 /// One row per cached peer, marking the one this session mirrors into.
-fn peer_rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let Some(state) = cx.try_global::<SessionGlobal>() else {
-        return Vec::new();
-    };
-    let current = match &state.storage {
+fn peer_rows(session: &Session, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let files = session.files().read(cx);
+    let current = match &files.storage {
         Some(SessionStorage {
             directory: StorageDirectory::Cached(cached, _),
             ..
         }) => Some(cached.path().to_owned()),
         _ => None,
     };
-    let usage = state.usage.lock().unwrap();
+    let usage = files.usage.lock().unwrap();
     if usage.peers.is_empty() {
         return vec![Box::new(TextRow::readonly(
             "No cached peers".into(),
@@ -164,11 +171,9 @@ fn peer_rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
 }
 
 /// Start a measurement unless one is already running.
-fn measure(cx: &App) {
-    let Some(state) = cx.try_global::<SessionGlobal>() else {
-        return;
-    };
-    let usage = state.usage.clone();
+fn measure(session: &Session, cx: &App) {
+    let files = session.files().read(cx);
+    let usage = files.usage.clone();
     let clears = {
         let mut usage = usage.lock().unwrap();
         if usage.measuring {
@@ -177,27 +182,28 @@ fn measure(cx: &App) {
         usage.measuring = true;
         usage.clears
     };
-    let session = state
+    let path = files
         .storage
         .as_ref()
         .map(|storage| storage.directory.path().to_owned())
-        .unwrap_or_else(|| state.db.path.clone());
-    let root = state
-        .peer_cache
-        .as_ref()
+        .unwrap_or_else(|| session.db().path.clone());
+    let root = cx
+        .try_global::<Archives>()
+        .and_then(|archives| archives.peer_cache.as_ref())
         .map(|cache| cache.root().to_owned());
     let task = cx
         .background_executor()
-        .spawn(async move { (disk_usage(&session), root.map(|root| peers(&root))) });
+        .spawn(async move { (disk_usage(&path), root.map(|root| peers(&root))) });
+    let session = session.clone();
     cx.spawn(async move |cx| {
-        let (session, peers) = task.await;
+        let (size, peers) = task.await;
         let counted = usage
             .lock()
             .unwrap()
-            .land(clears, session, peers.unwrap_or_default());
+            .land(clears, size, peers.unwrap_or_default());
         cx.update(|cx| {
             if !counted {
-                measure(cx);
+                measure(&session, cx);
             }
             cx.refresh_windows();
         });
@@ -226,10 +232,6 @@ fn dir_is(dir: &Path, id: InstanceId) -> bool {
         .and_then(|name| name.to_str())
         .and_then(|name| name.parse::<InstanceId>().ok())
         == Some(id)
-}
-
-fn usage(cx: &App) -> Option<SharedUsage> {
-    Some(cx.try_global::<SessionGlobal>()?.usage.clone())
 }
 
 fn bytes(n: u64) -> SharedString {
