@@ -660,7 +660,7 @@ impl WidgetRegistry {
                 cfg.label.unwrap_or(cfg.component).into()
             }),
         );
-        // The grid reads the global sequence store and persists nothing.
+        // The grid reads its session's sequence store and persists nothing.
         self.register(
             WidgetKind::new("sequence_grid"),
             WidgetSpec::new(

@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{point, size};
+use metor_db::DB;
 use std::cell::RefCell;
 
 #[gpui::test]
@@ -432,6 +433,7 @@ fn range_drag_updates_global_before_release_and_coalesces_frames(cx: &mut gpui::
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
+        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         let session = crate::Session::new(db.clone(), cx);
         temporal::dispatch(
             &session,
@@ -495,6 +497,7 @@ fn ruler_grabbers_snap_to_live_and_follow_the_head(cx: &mut gpui::TestAppContext
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
+        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         let session = crate::Session::new(db.clone(), cx);
         let controller = session.temporal().clone();
         for height in [31.0, 112.0] {
@@ -577,6 +580,7 @@ fn moving_range_to_live_preserves_a_floating_duration(cx: &mut gpui::TestAppCont
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
+        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         let session = crate::Session::new(db.clone(), cx);
         let controller = session.temporal().clone();
         temporal::dispatch(

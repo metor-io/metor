@@ -700,15 +700,14 @@ pub(crate) fn preset_load_rows(tiles: Entity<TileGroup>, cx: &App) -> Vec<Box<dy
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
     // Target-shipped presets first: on a fresh connection they're the rows
     // the operator came for, and the local list below can grow long.
-    if let Some(store) = presets::try_target_presets(cx) {
-        for preset in store.read(cx).presets() {
-            let tiles = tiles.clone();
-            let layout = preset.layout.clone();
-            rows.push(Box::new(CommandRow::new(
-                SharedString::from(format!("{} — from target", preset.name)),
-                Arc::new(move |_window, cx| presets::load_into_tiles(&layout, &tiles, cx)),
-            )));
-        }
+    let session = tiles.read(cx).active_session(cx);
+    for preset in session.presets().read(cx).presets() {
+        let tiles = tiles.clone();
+        let layout = preset.layout.clone();
+        rows.push(Box::new(CommandRow::new(
+            SharedString::from(format!("{} — from target", preset.name)),
+            Arc::new(move |_window, cx| presets::load_into_tiles(&layout, &tiles, cx)),
+        )));
     }
     for (name, path) in presets::list_presets() {
         let tiles = tiles.clone();

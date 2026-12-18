@@ -153,11 +153,9 @@ impl SequenceControl {
         {
             return;
         }
-        self.reader =
-            ChannelStatusReader::acquire(self.channel.clone(), &self.session, cx).map(|reader| {
-                let observed = cx.observe(&reader, |_, _, cx| cx.notify());
-                (reader, observed)
-            });
+        let reader = ChannelStatusReader::acquire(self.channel.clone(), &self.session, cx);
+        let observed = cx.observe(&reader, |_, _, cx| cx.notify());
+        self.reader = Some((reader, observed));
     }
 
     /// The reader's channel and status, if the registry declares the channel.
@@ -175,9 +173,7 @@ impl SequenceControl {
     /// Stop; an armed confirm left over from an earlier click is a hazard.
     fn command(&mut self, cx: &mut Context<Self>, act: impl Fn(&sequences::SequenceStore, &str)) {
         self.arming_stop = false;
-        if let Some(store) = sequences::try_global(cx) {
-            act(store.read(cx), &self.channel);
-        }
+        act(self.session.sequences().read(cx), &self.channel);
         cx.notify();
     }
 }
@@ -201,15 +197,12 @@ impl Render for SequenceControl {
         self.follow_channel(cx);
 
         let Some(shown) = self.shown(cx) else {
-            let store = sequences::try_global(cx);
             return frame(SequenceLayout::Medium).justify_center().child(
                 div()
                     .truncate()
                     .text_size(ui_px(11.0))
                     .text_color(theme.text_tertiary)
-                    .child(if store.is_none() {
-                        SharedString::new_static("Sequence store unavailable")
-                    } else if self.channel.is_empty() {
+                    .child(if self.channel.is_empty() {
                         SharedString::new_static("No channel configured")
                     } else {
                         SharedString::from(format!("Unknown channel: {}", self.channel))
@@ -723,28 +716,26 @@ fn frame(layout: SequenceLayout) -> Div {
 /// connects would otherwise offer an empty list; typing the channel name
 /// works because the name *is* the address a command carries.
 pub(crate) fn channel_picker_rows(
+    session: &crate::Session,
     cx: &App,
     on_select: impl Fn(String, &mut App) + 'static,
 ) -> Vec<Box<dyn InspectorRow>> {
     let on_select = Arc::new(on_select);
-    let mut rows: Vec<Box<dyn InspectorRow>> = sequences::try_global(cx)
-        .map(|store| {
-            store
-                .read(cx)
-                .state()
-                .channels_ordered()
-                .iter()
-                .map(|ch| {
-                    let name = ch.name.to_string();
-                    let on_select = on_select.clone();
-                    Box::new(CommandRow::new(
-                        ch.name.clone(),
-                        Arc::new(move |_window, cx| on_select(name.clone(), cx)),
-                    )) as Box<dyn InspectorRow>
-                })
-                .collect()
+    let mut rows: Vec<Box<dyn InspectorRow>> = session
+        .sequences()
+        .read(cx)
+        .state()
+        .channels_ordered()
+        .iter()
+        .map(|ch| {
+            let name = ch.name.to_string();
+            let on_select = on_select.clone();
+            Box::new(CommandRow::new(
+                ch.name.clone(),
+                Arc::new(move |_window, cx| on_select(name.clone(), cx)),
+            )) as Box<dyn InspectorRow>
         })
-        .unwrap_or_default();
+        .collect();
 
     rows.push(Box::new(DefaultActionRow::new(
         "Channel name...",
@@ -945,7 +936,7 @@ mod tests {
                 ..Default::default()
             });
             cx.update(|_, cx| {
-                let reader = ChannelStatusReader::acquire("deploy".into(), &session, cx).unwrap();
+                let reader = ChannelStatusReader::acquire("deploy".into(), &session, cx);
                 reader.update(cx, |_, cx| cx.notify());
             });
             cx.run_until_parked();

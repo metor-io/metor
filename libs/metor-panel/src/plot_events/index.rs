@@ -124,18 +124,18 @@ impl EventIndex {
 }
 
 #[derive(Default)]
-struct IndexCache(HashMap<EventKindKey, (Option<gpui::EntityId>, Arc<Theme>, Arc<EventIndex>)>);
+struct IndexCache(HashMap<(Option<gpui::EntityId>, EventKindKey), (Arc<Theme>, Arc<EventIndex>)>);
 impl Global for IndexCache {}
 
 /// Build once per source generation across all consumers, never from the 500-flag API.
 pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex> {
     let key = source.key();
     let generation = source.generation(cx);
-    let owner = source.observe_target(cx).map(|e| e.entity_id());
+    let owner = source.observe_target(cx);
+    let slot = (owner.as_ref().map(|e| e.entity_id()), key);
     let theme = theme(cx);
     if let Some(cache) = cx.try_global::<IndexCache>()
-        && let Some((old_owner, old_theme, frame)) = cache.0.get(&key)
-        && *old_owner == owner
+        && let Some((old_theme, frame)) = cache.0.get(&slot)
         && Arc::ptr_eq(old_theme, &theme)
         && frame.generation == generation
     {
@@ -143,11 +143,11 @@ pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex
     }
     let previous = cx
         .try_global::<IndexCache>()
-        .and_then(|cache| cache.0.get(&key))
-        .filter(|(old_owner, old_theme, frame)| {
-            *old_owner == owner && Arc::ptr_eq(old_theme, &theme) && frame.generation <= generation
+        .and_then(|cache| cache.0.get(&slot))
+        .filter(|(old_theme, frame)| {
+            Arc::ptr_eq(old_theme, &theme) && frame.generation <= generation
         })
-        .map(|(_, _, frame)| {
+        .map(|(_, frame)| {
             frame
                 .events
                 .iter()
@@ -168,7 +168,7 @@ pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex
     };
     match key {
         EventKindKey::Logs => {
-            if let Some(store) = logs::try_global(cx) {
+            if let Some(store) = owner.and_then(|e| e.downcast::<LogStore>().ok()) {
                 for record in store.read(cx).state().history() {
                     let e = &record.event;
                     push(record.seq, e.level as u8, &mut || log_plot_event(e, &theme));
@@ -176,7 +176,7 @@ pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex
             }
         }
         EventKindKey::Alarms => {
-            if let Some(store) = alarms::try_global(cx) {
+            if let Some(store) = owner.and_then(|e| e.downcast::<AlarmStore>().ok()) {
                 let store = store.read(cx);
                 let state = store.state();
                 let first = state
@@ -192,17 +192,14 @@ pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex
             }
         }
         EventKindKey::Sequences => {
-            if let Some(history) = SequenceHistory::global(cx) {
+            if let Some(history) = owner.and_then(|e| e.downcast::<SequenceHistory>().ok()) {
                 for e in history.read(cx).entries() {
                     push(e.seq, 0, &mut || sequence_plot_event(e, &theme));
                 }
             }
         }
-        EventKindKey::Msg(id) => {
-            if let Some(store) = cx
-                .try_global::<EventSourceRegistry>()
-                .and_then(|r| r.msg_stores.get(&id))
-            {
+        EventKindKey::Msg(_) => {
+            if let Some(store) = owner.and_then(|e| e.downcast::<MsgEventStore>().ok()) {
                 let store = store.read(cx);
                 let first = store.pushed.saturating_sub(store.history.len() as u64);
                 let name = store.name();
@@ -219,10 +216,10 @@ pub(crate) fn snapshot(source: &dyn EventSource, cx: &mut App) -> Arc<EventIndex
         cx.set_global(IndexCache::default());
     }
     let cache = cx.global_mut::<IndexCache>();
-    if cache.0.len() >= 32 && !cache.0.contains_key(&key) {
+    if cache.0.len() >= 32 && !cache.0.contains_key(&slot) {
         cache.0.clear();
     }
-    cache.0.insert(key, (owner, theme, frame.clone()));
+    cache.0.insert(slot, (theme, frame.clone()));
     frame
 }
 

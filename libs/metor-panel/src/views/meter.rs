@@ -249,8 +249,8 @@ pub(crate) fn scale_position(value: f64, min: f64, max: f64) -> Option<f32> {
 /// track rather than exactly at its end, and stays symmetric about zero when
 /// any limit is negative — signed quantities read wrong on a one-sided scale.
 /// Falls back to unit scale when nothing is declared.
-pub(crate) fn suggested_scale(at: ElementRef, cx: &App) -> (f64, f64) {
-    let marks = binding::limit_marks(at, cx);
+pub(crate) fn suggested_scale(at: ElementRef, session: &crate::Session, cx: &App) -> (f64, f64) {
+    let marks = binding::limit_marks(at, session, cx);
     let extent = marks.iter().map(|(v, _)| v.abs()).fold(0.0_f64, f64::max);
     if extent <= 0.0 || !extent.is_finite() {
         return (0.0, 1.0);
@@ -289,7 +289,7 @@ impl Render for Meter {
         let track_color = theme.border_primary;
         let tint = binding::alarm_tint(at, &self.live.session, cx);
         let marks: Vec<(f32, Hsla)> = if self.show_limits {
-            binding::limit_marks(at, cx)
+            binding::limit_marks(at, &self.live.session, cx)
                 .into_iter()
                 .filter_map(|(v, c)| limit_position(v, min, max).map(|t| (t, c)))
                 .collect()

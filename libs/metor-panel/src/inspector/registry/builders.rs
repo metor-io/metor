@@ -341,29 +341,27 @@ pub(super) fn build_sample_source_add_wizard(
 /// message channels the built-ins don't claim (and that aren't already added).
 pub(super) fn build_event_overlay_wizard(
     list: EntityList<EventOverlay>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db();
+    let registry = session.events().read(cx);
     // Keys already on the plot, hidden or not, so a kind isn't offered twice.
     let existing: HashSet<EventKindKey> = list.items(cx).iter().map(|o| o.read(cx).key).collect();
 
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
 
     // Built-in sources not yet added, in registry order.
-    if let Some(registry) = crate::plot_events::try_global(cx) {
-        for source in registry.builtins() {
-            let key = source.key();
-            if existing.contains(&key) {
-                continue;
-            }
-            rows.push(overlay_command_row(list.clone(), source.name(cx), key));
+    for source in registry.builtins() {
+        let key = source.key();
+        if existing.contains(&key) {
+            continue;
         }
+        rows.push(overlay_command_row(list.clone(), source.name(cx), key));
     }
 
     // Recorded message channels the built-ins don't claim.
-    let claimed = crate::plot_events::try_global(cx)
-        .map(|r| r.claimed().clone())
-        .unwrap_or_default();
+    let claimed = registry.claimed();
     let mut msgs: Vec<(PacketId, SharedString)> = db.with_state(|state| {
         state
             .msg_log_iter()

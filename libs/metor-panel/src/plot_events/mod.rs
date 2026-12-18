@@ -7,7 +7,7 @@
 //! range and gets back uniform [`PlotEvent`]s (time, color, one-line label, and a
 //! typed detail for the popover).
 //!
-//! The three built-in sources read the existing app-global stores
+//! The three built-in sources read their session's existing stores
 //! ([`crate::logs`], [`crate::alarms`], [`crate::sequences`]) — no data is
 //! duplicated, and they reuse those crates' domain types directly in
 //! [`EventDetail`]. Any other message id resolves to a lazily-created
@@ -27,7 +27,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AnyEntity, App, Context, Entity, Global, Hsla, SharedString, Task, prelude::*};
+use gpui::{AnyEntity, App, Context, Entity, Hsla, SharedString, Task, prelude::*};
 use metor_db::DB;
 use metor_proto::types::{Msg, PacketId, Timestamp};
 use metor_proto_wkt::{
@@ -35,8 +35,8 @@ use metor_proto_wkt::{
     SequenceRegistry,
 };
 
-use crate::alarms::{self, AlarmEvent, AlarmEventKind, severity_index};
-use crate::logs;
+use crate::alarms::{AlarmEvent, AlarmEventKind, AlarmStore, severity_index};
+use crate::logs::LogStore;
 use crate::msg_ingest::{IngestSource, ingest_all};
 use crate::sequences::{HistoryEntry, SequenceHistory};
 use metor_gpui::{Theme, theme};
@@ -143,7 +143,7 @@ pub enum EventDetail {
 }
 
 /// A queryable source of plot annotations. Sources are cheap handles read through
-/// the [`App`]; the data lives in the app-global stores they front.
+/// the [`App`]; the data lives in the session stores they front.
 pub trait EventSource {
     fn key(&self) -> EventKindKey;
     /// Display name for pickers and the legend.
@@ -188,8 +188,8 @@ fn truncate(s: &str, max: usize) -> String {
 
 // -- Logs --------------------------------------------------------------------
 
-/// Log lines from the global [`LogStore`](crate::logs::LogStore).
-struct LogEventSource;
+/// Log lines from a session's [`LogStore`].
+struct LogEventSource(Entity<LogStore>);
 
 fn log_level_abbrev(level: LogLevel) -> &'static str {
     match level {
@@ -255,15 +255,12 @@ impl EventSource for LogEventSource {
     }
 
     fn generation(&self, cx: &App) -> u64 {
-        logs::try_global(cx).map_or(0, |s| s.read(cx).state().pushed())
+        self.0.read(cx).state().pushed()
     }
 
     fn events_in(&self, range: Range<Timestamp>, cx: &App) -> Vec<PlotEvent> {
-        let Some(store) = logs::try_global(cx) else {
-            return Vec::new();
-        };
         let theme = theme(cx);
-        let store = store.read(cx);
+        let store = self.0.read(cx);
         let items = store
             .state()
             .history()
@@ -275,15 +272,15 @@ impl EventSource for LogEventSource {
             .collect()
     }
 
-    fn observe_target(&self, cx: &App) -> Option<AnyEntity> {
-        logs::try_global(cx).map(Entity::into_any)
+    fn observe_target(&self, _cx: &App) -> Option<AnyEntity> {
+        Some(self.0.clone().into_any())
     }
 }
 
 // -- Alarms ------------------------------------------------------------------
 
-/// Alarm transitions from the global [`AlarmStore`](crate::alarms::AlarmStore).
-struct AlarmEventSource;
+/// Alarm transitions from a session's [`AlarmStore`].
+struct AlarmEventSource(Entity<AlarmStore>);
 
 /// A raised alarm takes its severity color; cleared/acked transitions are calmer
 /// secondary text.
@@ -346,15 +343,12 @@ impl EventSource for AlarmEventSource {
     }
 
     fn generation(&self, cx: &App) -> u64 {
-        alarms::try_global(cx).map_or(0, |s| s.read(cx).state().history_pushed())
+        self.0.read(cx).state().history_pushed()
     }
 
     fn events_in(&self, range: Range<Timestamp>, cx: &App) -> Vec<PlotEvent> {
-        let Some(store) = alarms::try_global(cx) else {
-            return Vec::new();
-        };
         let theme = theme(cx);
-        let store = store.read(cx);
+        let store = self.0.read(cx);
         let items = store.state().history().iter().map(|ev| (ev.timestamp, ev));
         in_range(items, &range)
             .into_iter()
@@ -362,15 +356,15 @@ impl EventSource for AlarmEventSource {
             .collect()
     }
 
-    fn observe_target(&self, cx: &App) -> Option<AnyEntity> {
-        alarms::try_global(cx).map(Entity::into_any)
+    fn observe_target(&self, _cx: &App) -> Option<AnyEntity> {
+        Some(self.0.clone().into_any())
     }
 }
 
 // -- Sequences ---------------------------------------------------------------
 
-/// The messages sequence channels raised, from the global [`SequenceHistory`].
-struct SequenceEventSource;
+/// The messages sequence channels raised, from a session's [`SequenceHistory`].
+struct SequenceEventSource(Entity<SequenceHistory>);
 
 /// Longest flag chip for a sequence message before it's elided.
 const SEQUENCE_SHORT_MAX: usize = 24;
@@ -403,23 +397,20 @@ impl EventSource for SequenceEventSource {
     }
 
     fn generation(&self, cx: &App) -> u64 {
-        SequenceHistory::global(cx).map_or(0, |h| h.read(cx).generation())
+        self.0.read(cx).generation()
     }
 
     fn events_in(&self, range: Range<Timestamp>, cx: &App) -> Vec<PlotEvent> {
-        let Some(history) = SequenceHistory::global(cx) else {
-            return Vec::new();
-        };
         let theme = theme(cx);
-        let items = history.read(cx).entries().map(|e| (e.at, e));
+        let items = self.0.read(cx).entries().map(|e| (e.at, e));
         in_range(items, &range)
             .into_iter()
             .map(|(_, entry)| sequence_plot_event(entry, &theme))
             .collect()
     }
 
-    fn observe_target(&self, cx: &App) -> Option<AnyEntity> {
-        SequenceHistory::global(cx).map(Entity::into_any)
+    fn observe_target(&self, _cx: &App) -> Option<AnyEntity> {
+        Some(self.0.clone().into_any())
     }
 }
 
@@ -591,28 +582,29 @@ impl EventSource for MsgEventSource {
 
 // -- Registry ----------------------------------------------------------------
 
-/// App-global registry of event sources. Holds the built-in singletons and the
-/// set of message ids they claim, and creates (then caches) a [`MsgEventStore`]
-/// the first time an unclaimed id is requested.
+/// A session's event sources. Holds the built-in sources over the
+/// session's stores and the set of message ids they claim, and creates
+/// (then caches) a [`MsgEventStore`] the first time an unclaimed id is
+/// requested.
 pub struct EventSourceRegistry {
+    db: Arc<DB>,
     builtins: Vec<Rc<dyn EventSource>>,
     claimed: HashSet<PacketId>,
     msg_stores: HashMap<PacketId, Entity<MsgEventStore>>,
 }
 
-impl Global for EventSourceRegistry {}
-
-/// The registry, or `None` if it was never initialized (e.g. in tests).
-pub fn try_global(cx: &App) -> Option<&EventSourceRegistry> {
-    cx.try_global::<EventSourceRegistry>()
-}
-
 impl EventSourceRegistry {
-    pub fn init(cx: &mut App) {
+    pub(crate) fn new(
+        db: Arc<DB>,
+        logs: Entity<LogStore>,
+        alarms: Entity<AlarmStore>,
+        history: Entity<SequenceHistory>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let builtins: Vec<Rc<dyn EventSource>> = vec![
-            Rc::new(LogEventSource),
-            Rc::new(AlarmEventSource),
-            Rc::new(SequenceEventSource),
+            Rc::new(LogEventSource(logs)),
+            Rc::new(AlarmEventSource(alarms)),
+            Rc::new(SequenceEventSource(history)),
         ];
         // The message ids the built-ins already cover, so a msg picker can hide
         // the ids that would only duplicate a built-in source.
@@ -624,11 +616,12 @@ impl EventSourceRegistry {
             AlarmAck::ID,
             SequenceRegistry::ID,
         ]);
-        cx.set_global(EventSourceRegistry {
+        cx.new(|_| EventSourceRegistry {
+            db,
             builtins,
             claimed,
             msg_stores: HashMap::new(),
-        });
+        })
     }
 
     /// The built-in sources, in display order.
@@ -642,39 +635,29 @@ impl EventSourceRegistry {
     }
 
     /// The source for `key`, creating and caching a [`MsgEventStore`] on first
-    /// request of an unknown message id. `None` only if the registry is absent.
+    /// request of an unknown message id.
     pub fn source_for(
+        registry: &Entity<Self>,
         key: EventKindKey,
-        db: &Arc<DB>,
         cx: &mut App,
     ) -> Option<Rc<dyn EventSource>> {
-        match key {
-            EventKindKey::Logs | EventKindKey::Alarms | EventKindKey::Sequences => cx
-                .try_global::<EventSourceRegistry>()?
-                .builtins
-                .iter()
-                .find(|s| s.key() == key)
-                .cloned(),
+        registry.update(cx, |registry, cx| match key {
+            EventKindKey::Logs | EventKindKey::Alarms | EventKindKey::Sequences => {
+                registry.builtins.iter().find(|s| s.key() == key).cloned()
+            }
             EventKindKey::Msg(id) => {
-                let existing = cx
-                    .try_global::<EventSourceRegistry>()?
-                    .msg_stores
-                    .get(&id)
-                    .cloned();
-                let entity = match existing {
-                    Some(entity) => entity,
+                let entity = match registry.msg_stores.get(&id) {
+                    Some(entity) => entity.clone(),
                     None => {
-                        let db = db.clone();
+                        let db = registry.db.clone();
                         let entity = cx.new(|cx| MsgEventStore::new(id, db, cx));
-                        cx.update_global::<EventSourceRegistry, ()>(|reg, _| {
-                            reg.msg_stores.insert(id, entity.clone());
-                        });
+                        registry.msg_stores.insert(id, entity.clone());
                         entity
                     }
                 };
-                Some(Rc::new(MsgEventSource { id, entity }))
+                Some(Rc::new(MsgEventSource { id, entity }) as Rc<dyn EventSource>)
             }
-        }
+        })
     }
 }
 

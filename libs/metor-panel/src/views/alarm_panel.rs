@@ -1,7 +1,7 @@
 //! Live list of the control system's alarms: everything pending an operator (live
 //! occurrences and latched ones) with acknowledge and shelve affordances, plus history
-//! and shelf tabs. All data comes from the global
-//! [`AlarmStore`](crate::alarms::AlarmStore); this view only renders and publishes the
+//! and shelf tabs. All data comes from the session's
+//! [`AlarmStore`]; this view only renders and publishes the
 //! operator's side.
 
 use crate::theme::PanelThemeExt;
@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, IntoElement, Pixels, Point, SharedString, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, IntoElement, Pixels, Point, SharedString, Window, div,
+    prelude::*, px,
 };
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::AlarmId;
 
 use crate::alarms::latch::TileState;
-use crate::alarms::{self, AlarmEventKind, AlarmState, MAX_SHELF_DURATION};
+use crate::alarms::{self, AlarmEventKind, AlarmState, AlarmStore, MAX_SHELF_DURATION};
 use crate::inspector::rows::{DefaultActionRow, InspectorRow};
 use crate::inspector::{InspectorMode, InspectorRequest, open_inspector};
 use crate::views::format::format_age;
@@ -63,17 +64,19 @@ const SHELF_DURATIONS: [(&str, Duration); 3] = [
 #[derive(facet::Facet)]
 pub struct AlarmView {
     pub mode: AlarmListMode,
+    #[facet(opaque)]
+    session: crate::Session,
 }
 
 impl AlarmView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         // Repaint whenever the control system raises, clears, or acks an alarm — and on
         // the store's shelf ticker, which is what makes the countdowns run.
-        if let Some(store) = alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+        cx.observe(session.alarms(), |_, _, cx| cx.notify())
+            .detach();
         Self {
             mode: AlarmListMode::default(),
+            session,
         }
     }
 
@@ -115,7 +118,13 @@ fn severity_chip_label(idx: usize) -> &'static str {
 
 /// Anchored duration picker for shelving `def_id`. Text typed into the inspector's
 /// search field before choosing a duration becomes the shelf reason.
-fn open_shelve_page(def_id: AlarmId, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+fn open_shelve_page(
+    store: Entity<AlarmStore>,
+    def_id: AlarmId,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Some(open) = open_inspector(cx) else {
         return;
     };
@@ -124,13 +133,12 @@ fn open_shelve_page(def_id: AlarmId, position: Point<Pixels>, window: &mut Windo
         .map(|(label, duration)| {
             let def_id = def_id.clone();
             let duration = *duration;
+            let store = store.clone();
             Box::new(DefaultActionRow::optional(
                 SharedString::from(format!("Shelve for {label}")),
                 Arc::new(move |reason, _window, cx| {
-                    if let Some(store) = alarms::try_global(cx) {
-                        let reason = (!reason.trim().is_empty()).then(|| reason.trim().to_string());
-                        store.read(cx).shelve(def_id.clone(), duration, reason);
-                    }
+                    let reason = (!reason.trim().is_empty()).then(|| reason.trim().to_string());
+                    store.read(cx).shelve(def_id.clone(), duration, reason);
                 }),
             )) as Box<dyn InspectorRow>
         })
@@ -149,7 +157,7 @@ impl Render for AlarmView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let mode = self.mode;
-        let store = alarms::try_global(cx);
+        let store = self.session.alarms().clone();
 
         // Header: severity count chips, then an Ack-all control and the mode switch.
         // No title — the tab already names the panel.
@@ -170,7 +178,7 @@ impl Render for AlarmView {
                     .child("Live"),
             );
 
-        if let Some(store) = &store {
+        {
             let state = store.read(cx).state();
             let counts = state.counts_by_severity();
             for idx in (0..counts.len()).rev() {
@@ -212,10 +220,8 @@ impl Render for AlarmView {
             .child(
                 button::header_button("Ack all", &theme)
                     .id("alarm-ack-all")
-                    .on_click(cx.listener(|_this, _, _, cx| {
-                        if let Some(store) = alarms::try_global(cx) {
-                            store.read(cx).acknowledge_all();
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.alarms().read(cx).acknowledge_all();
                     })),
             )
             .child(
@@ -244,29 +250,21 @@ impl Render for AlarmView {
             .flex_grow_1()
             .overflow_y_scroll();
 
-        match &store {
-            None => {
-                list = list.child(empty_row(&theme, "Alarm store unavailable"));
-            }
-            Some(store) => {
-                let store = store.read(cx);
-                let state = store.state();
-                let rows = match mode {
-                    AlarmListMode::Active => pending_rows(state, &theme),
-                    AlarmListMode::History => history_rows(state, &theme),
-                    AlarmListMode::Shelved => shelved_rows(state, &theme),
-                };
-                if rows.is_empty() {
-                    let msg = match mode {
-                        AlarmListMode::Active => "No active alarms",
-                        AlarmListMode::History => "No alarm history",
-                        AlarmListMode::Shelved => "No shelved alarms",
-                    };
-                    list = list.child(empty_row(&theme, msg));
-                } else {
-                    list = list.children(rows);
-                }
-            }
+        let state = store.read(cx).state();
+        let rows = match mode {
+            AlarmListMode::Active => pending_rows(&store, state, &theme),
+            AlarmListMode::History => history_rows(state, &theme),
+            AlarmListMode::Shelved => shelved_rows(&store, state, &theme),
+        };
+        if rows.is_empty() {
+            let msg = match mode {
+                AlarmListMode::Active => "No active alarms",
+                AlarmListMode::History => "No alarm history",
+                AlarmListMode::Shelved => "No shelved alarms",
+            };
+            list = list.child(empty_row(&theme, msg));
+        } else {
+            list = list.children(rows);
         }
 
         div()
@@ -312,7 +310,11 @@ fn list_row(theme: &metor_gpui::Theme) -> gpui::Div {
 /// Rows for everything awaiting an operator. A latched row — the alarm cleared before
 /// anyone looked — keeps its place with a dimmed severity bar and a "cleared" badge, and
 /// its `Ack` retires the latch outright.
-fn pending_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement> {
+fn pending_rows(
+    store: &Entity<AlarmStore>,
+    state: &AlarmState,
+    theme: &metor_gpui::Theme,
+) -> Vec<AnyElement> {
     state
         .pending_sorted()
         .into_iter()
@@ -363,6 +365,7 @@ fn pending_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
             // Acknowledged, the check stays where the button was, inert,
             // so the row's buttons don't shift.
             let occ = alarm.occurrence;
+            let ack_store = store.clone();
             let ack = if acked {
                 icon_button(
                     ("ack", occ as usize),
@@ -384,14 +387,11 @@ fn pending_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
                     ),
                     theme,
                 )
-                .on_click(move |_, _, cx| {
-                    if let Some(store) = alarms::try_global(cx) {
-                        store.read(cx).acknowledge(occ);
-                    }
-                })
+                .on_click(move |_, _, cx| ack_store.read(cx).acknowledge(occ))
             };
 
             let def_id = alarm.def_id.clone();
+            let shelf_store = store.clone();
             let shelve = pressable(
                 icon_button(
                     ("shelve", occ as usize),
@@ -404,7 +404,13 @@ fn pending_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
                 theme,
             )
             .on_click(move |event, window, cx| {
-                open_shelve_page(def_id.clone(), event.position(), window, cx)
+                open_shelve_page(
+                    shelf_store.clone(),
+                    def_id.clone(),
+                    event.position(),
+                    window,
+                    cx,
+                )
             });
 
             list_row(theme)
@@ -460,7 +466,11 @@ fn pending_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
 }
 
 /// The shelf list: what is suppressed, for how long, by whom, and why.
-fn shelved_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement> {
+fn shelved_rows(
+    store: &Entity<AlarmStore>,
+    state: &AlarmState,
+    theme: &metor_gpui::Theme,
+) -> Vec<AnyElement> {
     state
         .shelves_sorted()
         .into_iter()
@@ -471,6 +481,7 @@ fn shelved_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
                 .unwrap_or_else(|| def_id.clone());
             let reason = shelf.reason.clone().unwrap_or_default();
             let def_id = def_id.clone();
+            let store = store.clone();
 
             list_row(theme)
                 .child(
@@ -516,11 +527,7 @@ fn shelved_rows(state: &AlarmState, theme: &metor_gpui::Theme) -> Vec<AnyElement
                         ),
                         theme,
                     )
-                    .on_click(move |_, _, cx| {
-                        if let Some(store) = alarms::try_global(cx) {
-                            store.read(cx).unshelve(def_id.clone());
-                        }
-                    }),
+                    .on_click(move |_, _, cx| store.read(cx).unshelve(def_id.clone())),
                 )
                 .into_any_element()
         })
