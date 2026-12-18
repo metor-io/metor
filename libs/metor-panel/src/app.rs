@@ -74,6 +74,12 @@ pub(crate) struct AppRoot {
     pending_tab_menu: Option<(crate::tiles::TabId, Point<Pixels>)>,
     /// An empty pane whose Time Series button opened the trace wizard.
     pending_time_series: Option<Entity<crate::tiles::Pane>>,
+    /// A new tab's pane, waiting for `render` to offer it the views.
+    pending_new_tab: Option<Entity<crate::tiles::Pane>>,
+    /// The titlebar's session list (tabs along the titlebar), open where
+    /// it was clicked; the count keys each opening's fade.
+    session_switcher: Option<Point<Pixels>>,
+    switcher_openings: usize,
     pending_inspector_open: Option<InspectorRequest>,
     /// The transient chord menu, retained through its passive exit fade.
     /// Logical dismissal releases focus before the visual is removed.
@@ -152,6 +158,9 @@ impl AppRoot {
             pending_pane_inspector_request: None,
             pending_tab_menu: None,
             pending_time_series: None,
+            pending_new_tab: None,
+            session_switcher: None,
+            switcher_openings: 0,
             pending_inspector_open: None,
             transient: None,
             connection_picker: None,
@@ -684,6 +693,10 @@ impl AppRoot {
                 self.pending_time_series = Some(pane.clone());
                 cx.notify();
             }
+            TileGroupEvent::NewTab { pane } => {
+                self.pending_new_tab = Some(pane.clone());
+                cx.notify();
+            }
         }
     }
 }
@@ -741,6 +754,15 @@ impl Render for AppRoot {
                 crate::inspector::open_inspector(cx),
             )
             .time_series_rows();
+            self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
+        }
+
+        if let Some(pane) = self.pending_new_tab.take() {
+            let rows = crate::tiles::panels::new_panel_rows(
+                pane.read(cx).session().clone(),
+                pane,
+                crate::inspector::open_inspector(cx),
+            );
             self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         }
 
@@ -879,6 +901,10 @@ impl Render for AppRoot {
                     .child(titlebar)
                     .child(div().flex_1().min_h_0().child(self.tiles.clone())),
             );
+
+        if let Some(position) = self.session_switcher {
+            root = root.child(self.render_session_switcher(position, cx));
+        }
 
         if let Some(inspector) = &self.inspector {
             root = root.child(inspector.clone());
@@ -1217,6 +1243,112 @@ impl AppRoot {
             .into_any_element()
     }
 
+    /// With tabs along the titlebar, the titlebar's identity is the session
+    /// on screen; clicking lists every session to switch to.
+    fn render_session_segment(
+        &self,
+        theme: &metor_gpui::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let session = self.session(cx);
+        let status = session
+            .connections()
+            .read(cx)
+            .active()
+            .first()
+            .map(|connection| connection.status());
+        Self::titlebar_segment(theme, "session-segment")
+            .debug_selector(|| "session-segment".into())
+            .when_some(status, |segment, status| {
+                segment.child(metor_gpui::Icon::Dot.svg(
+                    7.0,
+                    crate::tiles::session_header::status_color(&status, theme),
+                ))
+            })
+            .child(session.name(cx))
+            .child(metor_gpui::Icon::ChevronDown.svg(9.0, theme.text_tertiary))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.session_switcher = match this.session_switcher {
+                        Some(_) => None,
+                        None => {
+                            this.switcher_openings += 1;
+                            Some(event.position)
+                        }
+                    };
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The titlebar's session list: each open session's name, which shows
+    /// it here, and its "⋯" menu.
+    fn render_session_switcher(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = metor_gpui::theme(cx);
+        let shown = self.session(cx);
+        let mut card = metor_gpui::menu::menu_card(cx)
+            .id("session-switcher")
+            .debug_selector(|| "session-switcher".into())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.session_switcher = None;
+                cx.notify();
+            }));
+        for (ix, session) in Session::all(cx).into_iter().enumerate() {
+            let show = session.clone();
+            let menu = session.clone();
+            let border_primary = theme.border_primary;
+            let more = div()
+                .id(("session-switcher-menu", ix))
+                .debug_selector(move || format!("session-switcher-menu-{ix}"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.0))
+                .rounded(px(3.0))
+                .text_color(theme.text_tertiary)
+                .hover(move |s| s.bg(border_primary))
+                .child("⋯")
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.session_switcher = None;
+                    this.pending_session_menu = Some((menu.clone(), event.position()));
+                    cx.notify();
+                }));
+            card = card.child(
+                metor_gpui::row::row_base(ix, session == shown, cx)
+                    .debug_selector(move || format!("session-switcher-{ix}"))
+                    .child(
+                        metor_gpui::row::row_label(session.name(cx), theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(more)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session_switcher = None;
+                        this.tiles
+                            .update(cx, |tiles, cx| tiles.show_session(&show, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        metor_gpui::menu::floating(
+            ("session-switcher-open", self.switcher_openings),
+            Some(position + gpui::point(px(0.0), px(12.0))),
+            gpui::Anchor::TopLeft,
+            card,
+            cx,
+        )
+    }
+
     /// The titlebar's identity: which system(s) this panel is looking at.
     /// Sits on the left like an editor's project breadcrumb; clicking opens
     /// the connection dialog.
@@ -1325,7 +1457,10 @@ impl AppRoot {
             .flex_row()
             .items_center()
             .pl(px(if traffic_lights { 78.0 } else { 8.0 }))
-            .child(self.render_connection_segment(theme, cx));
+            .child(match placement {
+                TabPlacement::Top => self.render_session_segment(theme, cx),
+                TabPlacement::Side => self.render_connection_segment(theme, cx),
+            });
         let tabs = div()
             .flex()
             .flex_1()
@@ -2771,6 +2906,89 @@ mod window_tests {
             Some(target),
             "the tab lands at the far end"
         );
+    }
+
+    /// A new tab offers the views it could show straight away.
+    #[gpui::test]
+    fn a_new_tab_opens_the_view_palette(cx: &mut TestAppContext) {
+        let (tiles, window) = open(1, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let root =
+            |cx: &mut VisualTestContext| cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
+        assert!(!root(cx));
+        cx.update(|_, cx| tiles.update(cx, |tiles, cx| tiles.new_tab(cx)));
+        cx.run_until_parked();
+        assert!(root(cx), "the palette opens on the new tab");
+    }
+
+    /// With tabs along the titlebar, its session segment lists every open
+    /// session: picking one shows it, opening a tab for it when it has none
+    /// here, and its "⋯" opens that session's menu.
+    #[gpui::test]
+    fn the_titlebar_switches_between_sessions(cx: &mut TestAppContext) {
+        let (tiles, window) = open(1, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = cx.update(|cx| {
+            let a = crate::Session::for_tests(cx);
+            let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+            let b = crate::Session::new(db, cx);
+            a.install(cx);
+            b.install(cx);
+            (a, b)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("session-switcher-1").is_some());
+        let second = cx.debug_bounds("session-switcher-1").unwrap();
+        cx.simulate_click(
+            point(second.left() + px(20.0), second.center().y),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tiles = tiles.read(cx);
+            assert_eq!(tiles.active_session(), b);
+            assert_eq!(
+                tiles.tabs_of(&b).count(),
+                1,
+                "b had no tab here, so one opened"
+            );
+        });
+        assert!(
+            cx.debug_bounds("session-switcher").is_none(),
+            "picking closes it"
+        );
+        // The new tab's view palette is up; put it away.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let first = cx.debug_bounds("session-switcher-0").unwrap();
+        cx.simulate_click(
+            point(first.left() + px(20.0), first.center().y),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), a));
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let more = cx.debug_bounds("session-switcher-menu-1").unwrap().center();
+        cx.simulate_click(more, Default::default());
+        cx.run_until_parked();
+        let menu = cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
+        assert!(menu, "the session menu opens");
+        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), a, "without switching"));
     }
 
     #[gpui::test]
