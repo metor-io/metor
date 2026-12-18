@@ -153,8 +153,8 @@ impl StateChip {
 
         let name = binding::component_name(&db, component_id)
             .unwrap_or_else(|| SharedString::from(text.clone()));
-        let click = edit_click(db.clone(), component_id, name);
-        let apply = apply_click(db.clone(), component_id);
+        let click = edit_click(session.clone(), component_id, name);
+        let apply = apply_click(session.clone(), component_id);
         let strip = new_strip(&session, component_id, click.clone(), apply.clone(), cx);
 
         Self {
@@ -231,11 +231,11 @@ impl StateChip {
             self.saved_component = name;
         }
         self.click = edit_click(
-            self.session.db().clone(),
+            self.session.clone(),
             component_id,
             self.saved_component.clone(),
         );
-        self.apply = apply_click(self.session.db().clone(), component_id);
+        self.apply = apply_click(self.session.clone(), component_id);
         self.strip = new_strip(
             &self.session,
             component_id,
@@ -259,7 +259,7 @@ impl StateChip {
     /// past can't be commanded), and the binding names a real component —
     /// an expression's output is computed here, not commandable there.
     fn writable(&self, cx: &App) -> bool {
-        !crate::inspector::edits::pending_edits(cx).locked
+        !crate::inspector::edits::pending_edits(&self.session, cx).locked
             && crate::temporal::is_live(&self.session, cx)
             && !self.source.is_unbound()
             && self.source.expression_text().is_none()
@@ -460,7 +460,7 @@ fn new_strip(
     apply: StripClick,
     cx: &mut Context<StateChip>,
 ) -> Entity<ComponentValueStrip> {
-    let behavior = behavior_with(cx, component_id, click, apply);
+    let behavior = behavior_with(cx, session, component_id, click, apply);
     cx.new(|cx| {
         ComponentValueStrip::new(
             session.clone(),
@@ -495,7 +495,13 @@ impl Render for StateChip {
 impl StateChip {
     fn render_chip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let style = self.style(cx);
-        let behavior = behavior_with(cx, self.source.id(), self.click.clone(), self.apply.clone());
+        let behavior = behavior_with(
+            cx,
+            &self.session,
+            self.source.id(),
+            self.click.clone(),
+            self.apply.clone(),
+        );
         self.strip.update(cx, |strip, cx| {
             strip.set_style(style, cx);
             strip.set_behavior(behavior, cx);

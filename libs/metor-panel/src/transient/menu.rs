@@ -5,10 +5,8 @@
 //! or hand off to the [`Inspector`](crate::inspector) by opening it with rows
 //! pulled from the same builders the palette uses — so there is one source of
 //! truth for "New tile", presets, theme, font, and edits.
-use std::sync::Arc;
 
 use gpui::{App, AppContext, Entity, Window};
-use metor_db::DB;
 
 use crate::inspector::palette::{
     ItemRegistry, font_rows, preset_load_rows, preset_save_rows, theme_rows,
@@ -23,16 +21,15 @@ use metor_gpui::chord::ChordNode;
 /// The root chord menu: the levels reachable by the first keystroke after the
 /// leader. Submenu children are built lazily so they reflect current state.
 pub fn default_menu(
-    db: Arc<DB>,
+    session: crate::Session,
     tiles: Entity<TileGroup>,
     on_open_inspector: OpenInspectorCallback,
 ) -> Vec<ChordNode> {
     vec![
         ChordNode::submenu("w", "Window/tile", {
             let tiles = tiles.clone();
-            let db = db.clone();
             let on_open = on_open_inspector.clone();
-            move |_cx| window_menu(tiles.clone(), db.clone(), on_open.clone())
+            move |_cx| window_menu(tiles.clone(), on_open.clone())
         }),
         ChordNode::submenu("t", "Tabs", {
             let tiles = tiles.clone();
@@ -52,13 +49,13 @@ pub fn default_menu(
             }
         }),
         ChordNode::submenu("a", "Appearance", {
+            let session = session.clone();
             let on_open = on_open_inspector.clone();
-            move |cx| appearance_menu(on_open.clone(), cx)
+            move |cx| appearance_menu(session.clone(), on_open.clone(), cx)
         }),
         ChordNode::submenu("e", "Edits", {
-            let db = db.clone();
             let on_open = on_open_inspector.clone();
-            move |_cx| edits_menu(db.clone(), on_open.clone())
+            move |_cx| edits_menu(session.clone(), on_open.clone())
         }),
         ChordNode::command("p", "Command palette", {
             let on_open = on_open_inspector.clone();
@@ -70,11 +67,7 @@ pub fn default_menu(
     ]
 }
 
-fn window_menu(
-    tiles: Entity<TileGroup>,
-    _db: Arc<DB>,
-    on_open: OpenInspectorCallback,
-) -> Vec<ChordNode> {
+fn window_menu(tiles: Entity<TileGroup>, on_open: OpenInspectorCallback) -> Vec<ChordNode> {
     vec![
         ChordNode::command("v", "Split right", {
             let tiles = tiles.clone();
@@ -162,8 +155,12 @@ fn layout_menu(tiles: Entity<TileGroup>, on_open: OpenInspectorCallback) -> Vec<
     ]
 }
 
-fn appearance_menu(on_open: OpenInspectorCallback, cx: &App) -> Vec<ChordNode> {
-    let lock_label = if crate::inspector::edits::pending_edits(cx).locked {
+fn appearance_menu(
+    session: crate::Session,
+    on_open: OpenInspectorCallback,
+    cx: &App,
+) -> Vec<ChordNode> {
+    let lock_label = if crate::inspector::edits::pending_edits(&session, cx).locked {
         "Unlock editing"
     } else {
         "Lock editing"
@@ -184,27 +181,26 @@ fn appearance_menu(on_open: OpenInspectorCallback, cx: &App) -> Vec<ChordNode> {
             }
         }),
         ChordNode::command("l", lock_label, move |_w, cx| {
-            let locked = !crate::inspector::edits::pending_edits(cx).locked;
-            crate::inspector::edits::pending_edits_mut(cx).locked = locked;
+            crate::inspector::edits::toggle_lock(&session, cx);
         }),
     ]
 }
 
-fn edits_menu(db: Arc<DB>, on_open: OpenInspectorCallback) -> Vec<ChordNode> {
+fn edits_menu(session: crate::Session, on_open: OpenInspectorCallback) -> Vec<ChordNode> {
     vec![
         ChordNode::command("r", "Review edits", {
-            let db = db.clone();
+            let session = session.clone();
             let on_open = on_open.clone();
             move |window, cx| {
-                let rows = crate::inspector::edits::review_rows(db.clone(), cx);
+                let rows = crate::inspector::edits::review_rows(session.clone(), cx);
                 open_centered(&on_open, rows, window, cx);
             }
         }),
         ChordNode::command("u", "Update component", {
-            let db = db.clone();
+            let session = session.clone();
             let on_open = on_open.clone();
             move |window, cx| {
-                let rows = crate::inspector::edits::update_component_rows(db.clone());
+                let rows = crate::inspector::edits::update_component_rows(session.clone());
                 open_centered(&on_open, rows, window, cx);
             }
         }),

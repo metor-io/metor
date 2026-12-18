@@ -10,9 +10,7 @@ use crate::connections::{
     AddressResolver, ConnectionOption, ConnectionTarget, OptionSpec, RegistryHandle, TargetId,
 };
 use crate::inspector::Inspector;
-use crate::inspector::edits::{
-    self, edit_value_rows, pending_edits, pending_edits_mut, review_rows,
-};
+use crate::inspector::edits::{self, change_pending, edit_value_rows, pending_edits, review_rows};
 use crate::inspector::palette::{Category, InspectionItem, ItemProvider, ItemRegistry};
 use crate::inspector::rows::InspectorRow;
 use crate::inspector::{InspectorMode, InspectorRequest, OpenInspectorGlobal};
@@ -224,11 +222,8 @@ impl AppRoot {
             .leader
             .clone()
             .into();
-        let nodes = crate::transient::menu::default_menu(
-            self.session(cx).db().clone(),
-            self.tiles.clone(),
-            on_open,
-        );
+        let nodes =
+            crate::transient::menu::default_menu(self.session(cx), self.tiles.clone(), on_open);
         let parent_focus = self.focus_handle.clone();
         let transient = cx.new(|cx| {
             let mut t = metor_gpui::chord::Transient::new(leader, nodes, cx);
@@ -333,8 +328,7 @@ impl AppRoot {
     }
 
     fn toggle_cmd_lock(&mut self, _: &ToggleCmdLock, _window: &mut Window, cx: &mut Context<Self>) {
-        let locked = !pending_edits(cx).locked;
-        pending_edits_mut(cx).locked = locked;
+        edits::toggle_lock(&self.session(cx), cx);
         cx.notify();
     }
 
@@ -344,7 +338,7 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = review_rows(self.session(cx).db().clone(), cx);
+        let rows = review_rows(self.session(cx), cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
     }
 
@@ -674,22 +668,26 @@ impl Render for AppRoot {
             self.open_inspector_with(request.rows, request.mode, window, cx);
         }
 
-        // Look before taking: a mutable access counts as a change to the
-        // global, which redraws every cached view that reads it.
-        if pending_edits(cx).pending_request.is_some()
-            && let Some(request) = pending_edits_mut(cx).pending_request.take()
+        // Look before taking: a change notifies the queue, which redraws
+        // every cached view that reads it.
+        let session = self.session(cx);
+        if pending_edits(&session, cx).pending_request.is_some()
+            && let Some(request) =
+                change_pending(&session, cx, |pending| pending.pending_request.take())
         {
             let mode = request
                 .anchor
                 .map(InspectorMode::Anchored)
                 .unwrap_or(InspectorMode::Centered);
-            let rows = edit_value_rows(self.session(cx).db().clone(), request);
+            let rows = edit_value_rows(session.clone(), request);
             self.open_inspector_with(rows, mode, window, cx);
         }
 
-        if pending_edits(cx).open_review_requested {
-            pending_edits_mut(cx).open_review_requested = false;
-            let rows = review_rows(self.session(cx).db().clone(), cx);
+        if pending_edits(&session, cx).open_review_requested {
+            change_pending(&session, cx, |pending| {
+                pending.open_review_requested = false
+            });
+            let rows = review_rows(session, cx);
             self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         }
 
@@ -1199,7 +1197,8 @@ impl AppRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let pending = pending_edits(cx);
+        let session = self.session(cx);
+        let pending = pending_edits(&session, cx);
         let edit_count = pending.edits.len();
         let locked = pending.locked;
 
@@ -1225,10 +1224,12 @@ impl AppRoot {
             .child(icon.svg(13.0, icon_color))
             .cursor_pointer()
             .hover(|s| s.bg(theme.bg_primary))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
-                let locked = !pending_edits(cx).locked;
-                pending_edits_mut(cx).locked = locked;
-                cx.refresh_windows();
+            .on_mouse_down(gpui::MouseButton::Left, {
+                let session = session.clone();
+                move |_, _window, cx| {
+                    edits::toggle_lock(&session, cx);
+                    cx.refresh_windows();
+                }
             });
 
         // Occluded so these controls win the non-client hit-test: without it,
@@ -1401,9 +1402,14 @@ impl AppRoot {
                 Self::titlebar_segment(theme, "pending-edits")
                     .text_color(theme.text_secondary)
                     .child(label)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
-                        pending_edits_mut(cx).open_review_requested = true;
-                        cx.refresh_windows();
+                    .on_mouse_down(gpui::MouseButton::Left, {
+                        let session = self.session(cx);
+                        move |_, _window, cx| {
+                            change_pending(&session, cx, |pending| {
+                                pending.open_review_requested = true
+                            });
+                            cx.refresh_windows();
+                        }
                     }),
             );
         }
@@ -1936,7 +1942,6 @@ impl PanelApp {
 
         cx.set_global(tasks.clone());
         let leader = cx.global::<crate::config::PanelConfig>().leader.clone();
-        edits::init(cx);
         session
             .temporal()
             .update(cx, |c, cx| c.set_session_lookback(session_lookback, cx));
@@ -2529,7 +2534,6 @@ mod window_tests {
             });
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
-            crate::inspector::edits::init(cx);
             let session = crate::Session::new(db.clone(), cx);
             cx.bind_keys([key_binding("secondary-w", ClosePane, None, cx)]);
             let tiles = cx.new(|cx| {

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use gpui::{Context, Entity, IntoElement, SharedString, Window, div, prelude::*};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -10,7 +9,7 @@ use super::time_series::{LinePlot, Trace};
 use super::value_strip::{ComponentValueStrip, StripAlign, StripBehavior, StripClick, StripStyle};
 use crate::data_binding::Binding;
 use crate::inspect;
-use crate::inspector::edits::{EditRequest, pending_edits, pending_edits_mut};
+use crate::inspector::edits::{EditRequest, change_pending, pending_edits};
 use crate::inspector::plot_preview::shift_hover_listener;
 use metor_gpui::{theme, ui_px};
 
@@ -130,8 +129,8 @@ impl Monitor {
         let name_shared = SharedString::from(name);
         let unit_shared = SharedString::from(unit);
 
-        let click = edit_click(db.clone(), component_id, name_shared.clone());
-        let apply = apply_click(db.clone(), component_id);
+        let click = edit_click(session.clone(), component_id, name_shared.clone());
+        let apply = apply_click(session.clone(), component_id);
 
         let style = StripStyle::dashboard().with_unit(unit_shared.clone());
         let behavior = StripBehavior {
@@ -139,7 +138,7 @@ impl Monitor {
             on_apply_element: Some(apply.clone()),
             on_element_right_click: None,
             highlighted: SmallVec::new(),
-            locked: pending_edits(cx).locked,
+            locked: pending_edits(&session, cx).locked,
         };
 
         let strip = cx
@@ -201,41 +200,45 @@ fn build_traces(
 /// leave the palette showing stale labels. The cursor position travels with
 /// the request so the inspector anchors next to the clicked cell.
 pub(crate) fn edit_click(
-    db: Arc<DB>,
+    session: crate::Session,
     component_id: ComponentId,
     component_name: SharedString,
 ) -> StripClick {
     Arc::new(move |element_index, position, _window, cx| {
         let element_names: Vec<SharedString> =
-            crate::inspector::trace_picker::element_names_for_component(&db, component_id)
+            crate::inspector::trace_picker::element_names_for_component(session.db(), component_id)
                 .into_iter()
                 .map(SharedString::from)
                 .collect();
-        pending_edits_mut(cx).pending_request = Some(EditRequest {
+        let request = EditRequest {
             component_id,
             component_name: component_name.clone(),
             element_names,
             element_index,
             anchor: Some(position),
+        };
+        change_pending(&session, cx, |pending| {
+            pending.pending_request = Some(request)
         });
     })
 }
 
-/// Build a fresh [`StripBehavior`] each frame from the global pending-edit state.
+/// Build a fresh [`StripBehavior`] each frame from the session's pending-edit state.
 ///
 /// Centralises the snapshot so Monitor, StateChip, and ComponentOutline
 /// share the same edit semantics (highlighted indices and lock state).
 pub(crate) fn behavior_snapshot(
     cx: &gpui::App,
-    db: Arc<DB>,
+    session: &crate::Session,
     component_id: ComponentId,
     on_element_click: StripClick,
 ) -> StripBehavior {
     behavior_with(
         cx,
+        session,
         component_id,
         on_element_click,
-        apply_click(db, component_id),
+        apply_click(session.clone(), component_id),
     )
 }
 
@@ -245,11 +248,12 @@ pub(crate) fn behavior_snapshot(
 /// as a change, redraws the strip, and through it the view, every frame.
 pub(crate) fn behavior_with(
     cx: &gpui::App,
+    session: &crate::Session,
     component_id: ComponentId,
     on_element_click: StripClick,
     on_apply_element: StripClick,
 ) -> StripBehavior {
-    let pending = pending_edits(cx);
+    let pending = pending_edits(session, cx);
     let highlighted = pending
         .get(component_id)
         .map(|edit| edit.modified_elements.iter().copied().collect())
@@ -265,9 +269,9 @@ pub(crate) fn behavior_with(
 
 /// Chevron-click adapter: sends the component's full pending value and
 /// clears `element_index` from the UI's modified list.
-pub(crate) fn apply_click(db: Arc<DB>, component_id: ComponentId) -> StripClick {
+pub(crate) fn apply_click(session: crate::Session, component_id: ComponentId) -> StripClick {
     Arc::new(move |element_index, _position, _window, cx| {
-        crate::inspector::edits::apply_element(&db, component_id, element_index, cx);
+        crate::inspector::edits::apply_element(&session, component_id, element_index, cx);
     })
 }
 
@@ -290,7 +294,13 @@ impl Render for Monitor {
             .with_unit(self.unit.clone())
             .with_align(self.align)
             .with_value_size((self.value_size > 0.0).then_some(self.value_size));
-        let behavior = behavior_with(cx, self.source.id(), self.click.clone(), self.apply.clone());
+        let behavior = behavior_with(
+            cx,
+            &self.session,
+            self.source.id(),
+            self.click.clone(),
+            self.apply.clone(),
+        );
         self.strip.update(cx, |strip, cx| {
             strip.set_style(style, cx);
             strip.set_behavior(behavior, cx);

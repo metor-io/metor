@@ -115,8 +115,8 @@ pub(crate) fn field_cell<T: 'static>(
     }
     let strip = live_strip(session, strips, id, cx);
     let name = SharedString::from(format!("{}.{}", instance.node.full_name, field));
-    let click = edit_click(db.clone(), id, name);
-    let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
+    let click = edit_click(session.clone(), id, name);
+    let mut behavior = behavior_snapshot(cx, session, id, click);
     behavior.on_element_right_click = Some(strip_menu(session.clone(), id));
     strip.update(cx, |s, cx| {
         s.set_behavior(behavior, cx);

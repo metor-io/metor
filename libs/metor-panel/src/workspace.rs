@@ -472,7 +472,6 @@ mod tests {
             });
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
-            crate::inspector::edits::init(cx);
             open_panel_window(session.clone(), None, None, false, cx)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();

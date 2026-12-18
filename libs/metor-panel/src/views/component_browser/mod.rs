@@ -563,7 +563,6 @@ impl ComponentBrowserDelegate {
         full_name: &SharedString,
         cx: &mut Context<ComponentBrowser>,
     ) -> Entity<ComponentValueStrip> {
-        let db = self.session.db().clone();
         let session = self.session.clone();
         let strip = self.strip_cache.get_or_create(id, || {
             cx.new(|cx| {
@@ -578,8 +577,8 @@ impl ComponentBrowserDelegate {
         });
         // Refresh the pending-edit snapshot each frame; click callbacks are
         // cheap Arc captures (`db.clone()` + id).
-        let click = edit_click(db.clone(), id, full_name.clone());
-        let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
+        let click = edit_click(self.session.clone(), id, full_name.clone());
+        let mut behavior = behavior_snapshot(cx, &self.session, id, click);
         behavior.on_element_right_click = Some(strip_menu(self.session.clone(), id));
         strip.update(cx, |s, cx| s.set_behavior(behavior, cx));
         strip
@@ -1334,7 +1333,6 @@ mod tests {
     fn browser(db: &Arc<DB>, cx: &mut gpui::TestAppContext) -> Entity<ComponentBrowser> {
         let browser = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            crate::inspector::edits::init(cx);
             cx.new(|cx| new_component_browser(crate::Session::new(db.clone(), cx), cx))
         });
         cx.run_until_parked();

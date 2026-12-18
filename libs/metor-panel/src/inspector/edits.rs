@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use gpui::{App, Global, Pixels, Point, SharedString};
+use gpui::{App, AppContext, Entity, Pixels, Point, SharedString};
 use metor_db::DB;
 use metor_proto::types::Msg;
 use metor_proto::types::{ComponentId, ElementValue, Timestamp};
 use metor_proto_wkt::{ComponentValue, UpdateComponent};
 use nox::ArrayBuf;
 
+use crate::Session;
 use crate::dynamic::tensor::TypedScalar;
 use crate::inspector::rows::{CommandRow, DefaultActionRow, InspectorRow, NavRow};
 
@@ -26,7 +27,7 @@ pub struct PendingEdit {
 
 /// A request to open the editor palette, raised by a value-cell click.
 ///
-/// The handler stashes this on the global [`PendingEdits`]; `AppRoot` drains
+/// The handler stashes this on its session's [`PendingEdits`]; `AppRoot` drains
 /// it during the next render, which is where a new inspector entity can be
 /// created with access to [`Window`].
 #[derive(Clone)]
@@ -40,9 +41,8 @@ pub struct EditRequest {
     pub anchor: Option<Point<Pixels>>,
 }
 
-/// Global holding the edit queue plus the cross-view signalling flags that
-/// let click handlers defer UI work to the next render.
-#[derive(Default)]
+/// A session's edit queue and edit lock, plus the cross-view signalling flags
+/// that let click handlers defer UI work to the next render.
 pub struct PendingEdits {
     pub edits: Vec<PendingEdit>,
     /// When true, writable cells render as read-only; Cmd+L toggles.
@@ -51,9 +51,17 @@ pub struct PendingEdits {
     pub open_review_requested: bool,
 }
 
-impl Global for PendingEdits {}
-
 impl PendingEdits {
+    /// An empty queue, locked: a new session never opens ready to write.
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self {
+            edits: Vec::new(),
+            locked: true,
+            pending_request: None,
+            open_review_requested: false,
+        })
+    }
+
     pub fn get(&self, id: ComponentId) -> Option<&PendingEdit> {
         self.edits.iter().find(|e| e.component_id == id)
     }
@@ -76,22 +84,25 @@ impl PendingEdits {
     }
 }
 
-/// Install the global. Call once at app startup before any edit-UI runs.
-pub fn init(cx: &mut App) {
-    cx.set_global(PendingEdits {
-        edits: Vec::new(),
-        locked: true,
-        pending_request: None,
-        open_review_requested: false,
-    });
+pub fn pending_edits<'a>(session: &Session, cx: &'a App) -> &'a PendingEdits {
+    session.edits().read(cx)
 }
 
-pub fn pending_edits(cx: &App) -> &PendingEdits {
-    cx.global::<PendingEdits>()
+/// Change `session`'s queue, repainting every view that reads it.
+pub fn change_pending<R>(
+    session: &Session,
+    cx: &mut App,
+    change: impl FnOnce(&mut PendingEdits) -> R,
+) -> R {
+    session.edits().update(cx, |pending, cx| {
+        cx.notify();
+        change(pending)
+    })
 }
 
-pub fn pending_edits_mut(cx: &mut App) -> &mut PendingEdits {
-    cx.global_mut::<PendingEdits>()
+/// Flip `session`'s edit lock.
+pub fn toggle_lock(session: &Session, cx: &mut App) {
+    change_pending(session, cx, |pending| pending.locked = !pending.locked);
 }
 
 /// Encode `edit` as an [`UpdateComponent`] message and push it to the DB log.
@@ -135,37 +146,42 @@ pub fn command_element(
 /// (including other modified indices) is still sent; only the UI's
 /// "modified" tracking is narrowed. Once the list empties the whole pending
 /// edit is dropped.
-pub fn apply_element(db: &DB, component_id: ComponentId, element_index: usize, cx: &mut App) {
-    let Some(edit) = pending_edits(cx).get(component_id).cloned() else {
+pub fn apply_element(
+    session: &Session,
+    component_id: ComponentId,
+    element_index: usize,
+    cx: &mut App,
+) {
+    let Some(edit) = pending_edits(session, cx).get(component_id).cloned() else {
         return;
     };
-    apply_edit(db, &edit);
-    let pending = pending_edits_mut(cx);
-    if let Some(existing) = pending.get_mut(component_id) {
-        existing.modified_elements.retain(|&i| i != element_index);
-        if existing.modified_elements.is_empty() {
-            pending.remove(component_id);
+    apply_edit(session.db(), &edit);
+    change_pending(session, cx, |pending| {
+        if let Some(existing) = pending.get_mut(component_id) {
+            existing.modified_elements.retain(|&i| i != element_index);
+            if existing.modified_elements.is_empty() {
+                pending.remove(component_id);
+            }
         }
-    }
+    });
 }
 
 /// Rows for the review palette: one per pending edit plus bulk apply/discard.
-pub fn review_rows(db: Arc<DB>, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let edits = pending_edits(cx).edits.clone();
+pub fn review_rows(session: Session, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let edits = pending_edits(&session, cx).edits.clone();
 
     let mut rows: Vec<Box<dyn InspectorRow>> = edits
         .iter()
         .map(|edit| {
             let summary = summarize_edit(edit);
             let id = edit.component_id;
-            let db = db.clone();
+            let session = session.clone();
             Box::new(CommandRow::new(
                 summary,
                 Arc::new(move |_window, cx| {
-                    let pending = pending_edits(cx);
-                    if let Some(e) = pending.get(id).cloned() {
-                        apply_edit(&db, &e);
-                        pending_edits_mut(cx).remove(id);
+                    if let Some(e) = pending_edits(&session, cx).get(id).cloned() {
+                        apply_edit(session.db(), &e);
+                        change_pending(&session, cx, |pending| pending.remove(id));
                     }
                 }),
             )) as Box<dyn InspectorRow>
@@ -173,21 +189,21 @@ pub fn review_rows(db: Arc<DB>, cx: &App) -> Vec<Box<dyn InspectorRow>> {
         .collect();
 
     if !edits.is_empty() {
-        let apply_db = db.clone();
+        let apply = session.clone();
         rows.push(Box::new(CommandRow::new(
             "Apply All",
             Arc::new(move |_window, cx| {
-                let edits = pending_edits(cx).edits.clone();
+                let edits =
+                    change_pending(&apply, cx, |pending| std::mem::take(&mut pending.edits));
                 for edit in &edits {
-                    apply_edit(&apply_db, edit);
+                    apply_edit(apply.db(), edit);
                 }
-                pending_edits_mut(cx).edits.clear();
             }),
         )));
         rows.push(Box::new(CommandRow::new(
             "Discard All",
             Arc::new(move |_window, cx| {
-                pending_edits_mut(cx).edits.clear();
+                change_pending(&session, cx, |pending| pending.edits.clear());
             }),
         )));
     }
@@ -220,19 +236,19 @@ fn summarize_edit(edit: &PendingEdit) -> SharedString {
 /// Components too large to expand per element are left out.
 ///
 /// Selecting a row drills into an element picker and finally the editor.
-pub fn update_component_rows(db: Arc<DB>) -> Vec<Box<dyn InspectorRow>> {
-    let components = crate::views::image_view::list_expandable_components(&db);
+pub fn update_component_rows(session: Session) -> Vec<Box<dyn InspectorRow>> {
+    let components = crate::views::image_view::list_expandable_components(session.db());
     components
         .into_iter()
         .map(|(id, name)| {
-            let db = db.clone();
+            let session = session.clone();
             let label = SharedString::from(name);
             let label_for_children = label.clone();
             Box::new(NavRow::new(
                 label,
                 SharedString::new_static(""),
                 Box::new(move |_cx| {
-                    select_element_rows(db.clone(), id, label_for_children.clone())
+                    select_element_rows(session.clone(), id, label_for_children.clone())
                 }),
             )) as Box<dyn InspectorRow>
         })
@@ -242,19 +258,19 @@ pub fn update_component_rows(db: Arc<DB>) -> Vec<Box<dyn InspectorRow>> {
 /// Element picker. Scalar and single-element components skip straight to
 /// the value editor since there's nothing to choose.
 fn select_element_rows(
-    db: Arc<DB>,
+    session: Session,
     component_id: ComponentId,
     component_name: SharedString,
 ) -> Vec<Box<dyn InspectorRow>> {
     let element_names: Vec<SharedString> =
-        crate::inspector::trace_picker::element_names_for_component(&db, component_id)
+        crate::inspector::trace_picker::element_names_for_component(session.db(), component_id)
             .into_iter()
             .map(SharedString::from)
             .collect();
 
     if element_names.len() <= 1 {
         return edit_value_rows(
-            db,
+            session,
             EditRequest {
                 component_id,
                 component_name,
@@ -269,7 +285,7 @@ fn select_element_rows(
         .iter()
         .enumerate()
         .map(|(idx, name)| {
-            let db = db.clone();
+            let session = session.clone();
             let component_name = component_name.clone();
             let element_names = element_names.clone();
             let name = name.clone();
@@ -278,7 +294,7 @@ fn select_element_rows(
                 SharedString::new_static(""),
                 Box::new(move |_cx| {
                     edit_value_rows(
-                        db.clone(),
+                        session.clone(),
                         EditRequest {
                             component_id,
                             component_name: component_name.clone(),
@@ -297,7 +313,7 @@ fn select_element_rows(
 ///
 /// Enum components list one row per variant; other types fall back to a
 /// free-text [`DefaultActionRow`] that parses input into the element's type.
-pub fn edit_value_rows(db: Arc<DB>, request: EditRequest) -> Vec<Box<dyn InspectorRow>> {
+pub fn edit_value_rows(session: Session, request: EditRequest) -> Vec<Box<dyn InspectorRow>> {
     let EditRequest {
         component_id,
         component_name,
@@ -306,7 +322,7 @@ pub fn edit_value_rows(db: Arc<DB>, request: EditRequest) -> Vec<Box<dyn Inspect
         anchor: _,
     } = request;
 
-    let enum_variants: Option<Vec<String>> = db.with_state(|s| {
+    let enum_variants: Option<Vec<String>> = session.db().with_state(|s| {
         s.get_component_metadata(component_id).and_then(|m| {
             m.enum_variants()
                 .map(|it| it.map(|s| s.to_string()).collect())
@@ -318,14 +334,14 @@ pub fn edit_value_rows(db: Arc<DB>, request: EditRequest) -> Vec<Box<dyn Inspect
             .into_iter()
             .enumerate()
             .map(|(idx, name)| {
-                let db = db.clone();
+                let session = session.clone();
                 let component_name = component_name.clone();
                 let element_names = element_names.clone();
                 Box::new(CommandRow::new(
                     SharedString::from(name),
                     Arc::new(move |_window, cx| {
                         upsert_element_edit(
-                            &db,
+                            &session,
                             component_id,
                             component_name.clone(),
                             element_names.clone(),
@@ -349,7 +365,7 @@ pub fn edit_value_rows(db: Arc<DB>, request: EditRequest) -> Vec<Box<dyn Inspect
         prompt,
         Arc::new(move |input, _window, cx| {
             upsert_element_edit(
-                &db,
+                &session,
                 component_id,
                 component_name.clone(),
                 element_names.clone(),
@@ -368,14 +384,14 @@ pub fn edit_value_rows(db: Arc<DB>, request: EditRequest) -> Vec<Box<dyn Inspect
 /// Strings have no element-level granularity, so the pending edit records
 /// `modified_elements = [0]` as a sentinel.
 pub fn upsert_string_value(
-    db: &DB,
+    session: &Session,
     component_id: ComponentId,
     component_name: SharedString,
     element_names: Vec<SharedString>,
     text: &str,
     cx: &mut App,
 ) {
-    let Some(mut value) = latest_value(db, component_id) else {
+    let Some(mut value) = latest_value(session.db(), component_id) else {
         return;
     };
     let bytes = text.as_bytes();
@@ -389,7 +405,15 @@ pub fn upsert_string_value(
     } else {
         return;
     }
-    merge_pending(cx, component_id, component_name, element_names, 0, value);
+    merge_pending(
+        session,
+        cx,
+        component_id,
+        component_name,
+        element_names,
+        0,
+        value,
+    );
 }
 
 /// Stage an element edit when the caller already has a typed [`ElementValue`].
@@ -397,7 +421,7 @@ pub fn upsert_string_value(
 /// Used by inline editors (checkboxes, committed text fields) so simple
 /// toggles avoid the string-parse round trip.
 pub fn upsert_element_value(
-    db: &DB,
+    session: &Session,
     component_id: ComponentId,
     component_name: SharedString,
     element_names: Vec<SharedString>,
@@ -405,11 +429,13 @@ pub fn upsert_element_value(
     value: ElementValue,
     cx: &mut App,
 ) {
-    let Some(component_value) = build_updated_value_typed(db, component_id, element_index, value)
+    let Some(component_value) =
+        build_updated_value_typed(session.db(), component_id, element_index, value)
     else {
         return;
     };
     merge_pending(
+        session,
         cx,
         component_id,
         component_name,
@@ -420,7 +446,7 @@ pub fn upsert_element_value(
 }
 
 fn upsert_element_edit(
-    db: &DB,
+    session: &Session,
     component_id: ComponentId,
     component_name: SharedString,
     element_names: Vec<SharedString>,
@@ -428,10 +454,11 @@ fn upsert_element_edit(
     input: &str,
     cx: &mut App,
 ) {
-    let Some(value) = build_updated_value(db, component_id, element_index, input) else {
+    let Some(value) = build_updated_value(session.db(), component_id, element_index, input) else {
         return;
     };
     merge_pending(
+        session,
         cx,
         component_id,
         component_name,
@@ -442,6 +469,7 @@ fn upsert_element_edit(
 }
 
 fn merge_pending(
+    session: &Session,
     cx: &mut App,
     component_id: ComponentId,
     component_name: SharedString,
@@ -449,21 +477,22 @@ fn merge_pending(
     element_index: usize,
     value: ComponentValue,
 ) {
-    let pending = pending_edits_mut(cx);
-    if let Some(existing) = pending.get_mut(component_id) {
-        let _ = existing.value.copy_from_view(value.as_view());
-        if !existing.modified_elements.contains(&element_index) {
-            existing.modified_elements.push(element_index);
+    change_pending(session, cx, |pending| {
+        if let Some(existing) = pending.get_mut(component_id) {
+            let _ = existing.value.copy_from_view(value.as_view());
+            if !existing.modified_elements.contains(&element_index) {
+                existing.modified_elements.push(element_index);
+            }
+        } else {
+            pending.upsert(PendingEdit {
+                component_id,
+                component_name,
+                value,
+                modified_elements: vec![element_index],
+                element_names,
+            });
         }
-    } else {
-        pending.upsert(PendingEdit {
-            component_id,
-            component_name,
-            value,
-            modified_elements: vec![element_index],
-            element_names,
-        });
-    }
+    });
 }
 
 /// The component's most recent value, decoded into an owned buffer that an
