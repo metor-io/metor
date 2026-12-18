@@ -122,14 +122,19 @@ pub(crate) struct CommandCatalog {
 }
 
 impl CommandCatalog {
-    /// A session's catalog over `db`, gated on the panel's connections.
+    /// A session's catalog over `db`, gated on the session's connections.
     /// Unwatched, it describes the commands `db` holds now and never
     /// rebuilds.
-    pub(crate) fn new(db: Arc<DB>, watch: bool, cx: &mut App) -> Entity<Self> {
-        let link: LinkProbe = Arc::new(|cx| {
-            crate::connections::try_global(cx)
-                .map(|store| store.read(cx).active().iter().map(|c| c.status()).collect())
-                .unwrap_or_default()
+    pub(crate) fn new(
+        db: Arc<DB>,
+        connections: &Entity<crate::connections::SessionConnections>,
+        watch: bool,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let connections = connections.clone();
+        let link: LinkProbe = Arc::new(move |cx| {
+            let connections = connections.read(cx);
+            connections.active().iter().map(|c| c.status()).collect()
         });
         cx.new(|cx| {
             let seen = db.metadata_gen.latest();
