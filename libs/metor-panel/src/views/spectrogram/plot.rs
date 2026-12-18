@@ -418,7 +418,7 @@ impl SpectrogramPlot {
         let Some(component) = tracking.component.as_ref() else {
             return GapBands::new();
         };
-        let mut gaps = GapCollector::new(view.min_x, view.max_x, cx);
+        let mut gaps = GapCollector::new(view.min_x, view.max_x, &self.session);
         gaps.add(
             component,
             trace.read(cx).source.id(),

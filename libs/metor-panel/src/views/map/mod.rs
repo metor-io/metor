@@ -308,7 +308,7 @@ impl Map {
             return;
         };
         let history =
-            crate::data_binding::BoundHistory::for_binding(&self.source, self.session.db(), cx);
+            crate::data_binding::BoundHistory::for_binding(&self.source, &self.session, cx);
         let Some(extent) = history.as_ref().and_then(|h| h.extent()) else {
             return;
         };

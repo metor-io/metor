@@ -390,7 +390,7 @@ fn browsing_targets_needs_no_database_and_discovery_can_stop(cx: &mut gpui::Test
                 .is_none()
         );
         store.update(cx, |store, cx| {
-            assert!(store.db.is_none());
+            assert!(store.session.is_none());
             let target = ConnectionTarget::custom("unstarted", "Unstarted", "", |_| {
                 panic!("browsing must not start a producer before storage is selected")
             });

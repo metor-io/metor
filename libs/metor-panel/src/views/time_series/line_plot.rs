@@ -363,7 +363,7 @@ impl LinePlot {
             return GapBands::new();
         };
         let (min_x, max_x) = view.x;
-        let mut gaps = GapCollector::new(min_x, max_x, cx);
+        let mut gaps = GapCollector::new(min_x, max_x, &self.session);
         for trace in &self.traces {
             let cfg = trace.read(cx);
             if !cfg.visible {

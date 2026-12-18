@@ -419,11 +419,12 @@ fn a_payload_enum_is_edited_through_its_variants(cx: &mut gpui::TestAppContext) 
     let catalog = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         ItemRegistry::init(cx);
-        let catalog = CommandCatalog::install(
-            db.clone(),
-            Arc::new(|_| vec![ConnectionStatus::Connected]),
-            cx,
-        );
+        let session = crate::Session::new(db.clone(), cx);
+        session.install(cx);
+        let catalog = session.commands().clone();
+        catalog.update(cx, |catalog, _| {
+            catalog.set_link(Arc::new(|_| vec![ConnectionStatus::Connected]))
+        });
         CommandCatalog::register_provider(cx);
         catalog
     });
@@ -483,11 +484,12 @@ fn the_send_page_records_the_encoded_draft(cx: &mut gpui::TestAppContext) {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         ItemRegistry::init(cx);
         let probe = link.clone();
-        let catalog = CommandCatalog::install(
-            db.clone(),
-            Arc::new(move |_| probe.lock().unwrap().clone()),
-            cx,
-        );
+        let session = crate::Session::new(db.clone(), cx);
+        session.install(cx);
+        let catalog = session.commands().clone();
+        catalog.update(cx, |catalog, _| {
+            catalog.set_link(Arc::new(move |_| probe.lock().unwrap().clone()))
+        });
         CommandCatalog::register_provider(cx);
         catalog
     });

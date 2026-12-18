@@ -518,7 +518,7 @@ impl SamplesTable {
             .filter_map(|source| {
                 crate::data_binding::BoundHistory::for_binding(
                     &source.read(cx).source,
-                    self.session.db(),
+                    &self.session,
                     cx,
                 )
             })

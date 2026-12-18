@@ -281,13 +281,17 @@ pub const RAW_SAMPLE_BUDGET: u64 = 1_000_000;
 pub struct BoundHistory {
     pub component: metor_db::Component,
     pub plan: Option<crate::dynamic::ops::replay::ReplayPlan>,
+    /// Whose hydrators fetch the history and whose backfiller computes it.
+    pub session: crate::Session,
 }
 
 impl BoundHistory {
-    pub fn for_binding(binding: &Binding, db: &DB, cx: &App) -> Option<Self> {
+    pub fn for_binding(binding: &Binding, session: &crate::Session, cx: &App) -> Option<Self> {
+        let db = session.db();
         Some(Self {
             component: db.with_state(|s| s.get_component(binding.id()).cloned())?,
             plan: expressions::replay_plan(binding.id(), db, cx),
+            session: session.clone(),
         })
     }
 
@@ -322,7 +326,13 @@ impl BoundHistory {
         replay_budget: u64,
         cx: &App,
     ) {
-        hydrate(&self.component, range.clone(), HydratePriority::Visible, cx);
+        hydrate(
+            self.session.hydrators(),
+            &self.component,
+            range.clone(),
+            HydratePriority::Visible,
+            cx,
+        );
         if self.replay_cost(range.clone()) <= replay_budget {
             self.request_replay(range, cx);
         }
@@ -352,7 +362,13 @@ impl BoundHistory {
             return uncovered;
         };
         for port in &plan.ports {
-            hydrate(port, range.clone(), HydratePriority::Visible, cx);
+            hydrate(
+                self.session.hydrators(),
+                port,
+                range.clone(),
+                HydratePriority::Visible,
+                cx,
+            );
             // Held inputs seed from their last value before the requested range.
             if let Some(span) = port
                 .time_series
@@ -363,6 +379,7 @@ impl BoundHistory {
                 .find(|span| span.cover_start < range.start)
             {
                 hydrate(
+                    self.session.hydrators(),
                     port,
                     span.cover_start..range.start,
                     HydratePriority::Visible,
@@ -371,7 +388,7 @@ impl BoundHistory {
             }
         }
         crate::backfill::wanted(&self.component, plan, range, &mut uncovered);
-        if let Some(backfiller) = crate::backfill::backfiller(cx) {
+        if let Some(backfiller) = self.session.backfill() {
             for range in &uncovered {
                 backfiller.request(self.component.component_id, range.clone(), plan.clone());
             }
@@ -420,6 +437,7 @@ impl BoundHistory {
 /// range read: what a view keeps asking for stays out of
 /// [`eviction`](crate::eviction).
 pub(crate) fn hydrate(
+    hydrators: &crate::hydration::Hydrators,
     component: &metor_db::Component,
     range: std::ops::Range<metor_proto::types::Timestamp>,
     priority: HydratePriority,
@@ -428,7 +446,7 @@ pub(crate) fn hydrate(
     component
         .time_series
         .touch(range.clone(), std::time::Instant::now());
-    if let Some(hydrator) = crate::hydration::hydrator(cx) {
+    if let Some(hydrator) = hydrators.connected() {
         let mut gaps = metor_db::manifest::GapVec::new();
         component.time_series.coverage(range, &mut gaps);
         for gap in gaps {

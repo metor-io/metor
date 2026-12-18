@@ -1964,9 +1964,8 @@ impl PanelApp {
         crate::dynamic::expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
         crate::views::map::tiles::TileStore::init(cx);
-        crate::backfill::Backfiller::init(db.clone(), cx);
         crate::views::Timeline::register(cx);
-        crate::commands::CommandCatalog::init(db.clone(), cx);
+        crate::commands::CommandCatalog::register_provider(cx);
         register_pane_item_deserializers(cx);
         for (kind, spec) in views {
             cx.global_mut::<crate::views::dashboard::WidgetRegistry>()
@@ -1997,10 +1996,10 @@ impl PanelApp {
         // local-authority connection rather than at boot.
         if !offline {
             let registry = if let Some((store, registry)) = prepared_connections {
-                crate::connections::ConnectionsStore::activate(store, db.clone(), cx);
+                crate::connections::ConnectionsStore::activate(store, session.clone(), cx);
                 registry
             } else {
-                crate::connections::ConnectionsStore::init(db.clone(), cx)
+                crate::connections::ConnectionsStore::init(session.clone(), cx)
             };
             if let Some(store) = crate::connections::try_global(cx) {
                 store.update(cx, |store, cx| {
@@ -2193,12 +2192,15 @@ pub(crate) fn register_shutdown(
         crate::session::finish_export(cx);
         crate::connections::flush_layout_now(cx);
         crate::session::save_workspace(None, cx);
-        let backfill = crate::backfill::backfiller(cx);
-        if let Some(backfill) = &backfill {
+        let backfills: Vec<_> = crate::Session::all(cx)
+            .iter()
+            .filter_map(|session| session.backfill().cloned())
+            .collect();
+        for backfill in &backfills {
             backfill.stop();
         }
         let workers = tasks.shutdown().map_err(std::io::Error::other);
-        let backfill = backfill.map(|b| b.join()).unwrap_or(Ok(()));
+        let backfill = backfills.iter().try_for_each(|b| b.join());
         let shutdown = workers.and(backfill);
         if let Some(session) = crate::session::take(cx) {
             if let Err(err) = session.finish(&db, shutdown) {
