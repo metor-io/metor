@@ -76,6 +76,8 @@ pub enum TileGroupEvent {
     },
     /// An empty pane's Time Series button: open the trace wizard aimed at it.
     NewTimeSeries { pane: Entity<Pane> },
+    /// A new tab opened: offer the views it could show, aimed at its pane.
+    NewTab { pane: Entity<Pane> },
     /// A top-level tab was right-clicked.
     InspectTab { tab: TabId, position: Point<Pixels> },
     /// A session heading's menu was opened.
@@ -873,8 +875,18 @@ impl TileGroup {
         let pane = self.empty_pane(session, cx);
         self.active_tab = self.push_tab(pane.clone(), cx);
         self.forget_layout();
+        cx.emit(TileGroupEvent::NewTab { pane: pane.clone() });
         cx.notify();
         pane
+    }
+
+    /// Show `session` here: its last tab, or a new one when it has none.
+    pub fn show_session(&mut self, session: &crate::Session, cx: &mut Context<Self>) {
+        if self.tabs_of(session).next().is_some() {
+            self.activate_session(session, cx);
+        } else {
+            self.new_tab_in(session, cx);
+        }
     }
 
     /// Whether the sidebar folds `session`'s tabs away here.
