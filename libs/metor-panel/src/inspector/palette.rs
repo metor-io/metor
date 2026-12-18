@@ -75,6 +75,13 @@ fn palette_tiles(cx: &App) -> Option<Entity<TileGroup>> {
     }
 }
 
+/// The session the palette acts in: its window's active tab's.
+pub(crate) fn palette_session(cx: &App) -> Option<crate::Session> {
+    palette_tiles(cx)
+        .map(|tiles| tiles.read(cx).active_session(cx))
+        .or_else(|| crate::Session::active(cx))
+}
+
 type PaneStamp = (gpui::EntityId, Option<(gpui::EntityId, SharedString)>);
 
 /// Tracks the palette's owning tree so background window updates cannot retarget it.
@@ -412,10 +419,7 @@ fn register_command_provider(cx: &mut App) {
         let mut items: Vec<InspectionItem> = Vec::new();
         let tiles = palette_tiles(cx);
         // The component commands act on the palette's window's session.
-        let session = tiles
-            .as_ref()
-            .map(|tiles| tiles.read(cx).active_session(cx))
-            .or_else(|| crate::Session::active(cx));
+        let session = palette_session(cx);
         let on_open_inspector = crate::inspector::open_inspector(cx);
 
         // New Panel targets the current pane so palette-created panels land in

@@ -119,7 +119,7 @@ fn the_coarsest_level_of_each_source_is_kept() {
 #[gpui::test]
 fn a_plot_keeps_what_it_draws(cx: &mut gpui::TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
-    let db = DB::create(temp.path().join("db")).unwrap();
+    let db = std::sync::Arc::new(DB::create(temp.path().join("db")).unwrap());
     let rpm = component(&db, "rpm", &[], &[]);
     hydrate(&rpm, 0..1000);
     hydrate(&rpm, 1000..2000);
@@ -128,9 +128,10 @@ fn a_plot_keeps_what_it_draws(cx: &mut gpui::TestAppContext) {
     let source = rpm.component_id;
     let window = Timestamp(1000)..Timestamp(2000);
 
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     let frame = |lod: &LodTracking, cx: &mut gpui::TestAppContext| {
         cx.update(|cx| {
-            let mut gaps = GapCollector::new(1000.0, 2000.0, cx);
+            let mut gaps = GapCollector::new(1000.0, 2000.0, &session);
             gaps.add(&rpm, source, lod, &None, cx);
         })
     };

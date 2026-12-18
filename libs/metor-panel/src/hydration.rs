@@ -1,4 +1,4 @@
-//! App-wide handle for requesting remote-only history.
+//! A session's handle for requesting remote-only history.
 //!
 //! One [`Hydrator`] per connected target that has one, registered by the
 //! [`connections`](crate::connections) store as targets connect and
@@ -29,14 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use gpui::Global;
 use metor_db::manifest::{ComponentManifest, Gap, SpanSource};
 use metor_db::remote::{FetchError, HydratePriority, Hydrator, PAGE_BYTES, REQUEST_TTL};
 use metor_proto::types::{ComponentId, Timestamp};
 
 use crate::connections::TargetId;
 
-/// The registered hydrator set. Cheap to clone — a shared handle.
+/// A session's hydrators, one per connected target that fetches history.
+/// Cheap to clone — a shared handle.
 #[derive(Clone, Default)]
 pub struct Hydrators(Arc<Inner>);
 
@@ -183,6 +183,17 @@ impl Hydrators {
         self.0.hydrators.lock().unwrap().is_empty()
     }
 
+    /// The set, if any connected target fetches history. `None` otherwise,
+    /// in which case views simply show gaps.
+    pub(crate) fn connected(&self) -> Option<Hydrators> {
+        (!self.is_empty()).then(|| self.clone())
+    }
+
+    /// Whether two handles are the same session's set.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn insert(&self, target: TargetId, hydrator: Hydrator) {
         self.0.hydrators.lock().unwrap().push((target, hydrator));
     }
@@ -193,11 +204,6 @@ impl Hydrators {
             .lock()
             .unwrap()
             .retain(|(id, _)| id != target);
-    }
-
-    /// The installed set, creating it on first use.
-    pub(crate) fn global(cx: &mut gpui::App) -> Hydrators {
-        cx.default_global::<HydratorGlobal>().0.clone()
     }
 }
 
@@ -239,19 +245,6 @@ fn range_fetch(manifest: &ComponentManifest, gap: &Gap) -> Option<Range<Timestam
     let share = (span.bytes() as u128 * (range.end.0 - range.start.0) as u128 / seal_len) as u64;
     (share <= PAGE_BYTES as u64 && share.saturating_mul(NODE_TO_GAP) <= span.bytes())
         .then_some(range)
-}
-
-#[derive(Default)]
-pub struct HydratorGlobal(pub Hydrators);
-
-impl Global for HydratorGlobal {}
-
-/// The hydrator set, if any target registered one. `None` when no connected
-/// target fetches history, in which case views simply show gaps.
-pub fn hydrator(cx: &gpui::App) -> Option<Hydrators> {
-    cx.try_global::<HydratorGlobal>()
-        .map(|h| h.0.clone())
-        .filter(|h| !h.is_empty())
 }
 
 #[cfg(test)]

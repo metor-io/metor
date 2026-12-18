@@ -284,10 +284,16 @@ impl XyLinePlot {
                     tracking.x_component = Some(x_component.clone());
                     tracking.y_component = Some(y_component.clone());
                     let trace = trace.read(cx);
-                    tracking.x_history =
-                        crate::data_binding::BoundHistory::for_binding(&trace.x_source, &db, cx);
-                    tracking.y_history =
-                        crate::data_binding::BoundHistory::for_binding(&trace.y_source, &db, cx);
+                    tracking.x_history = crate::data_binding::BoundHistory::for_binding(
+                        &trace.x_source,
+                        &lp.session,
+                        cx,
+                    );
+                    tracking.y_history = crate::data_binding::BoundHistory::for_binding(
+                        &trace.y_source,
+                        &lp.session,
+                        cx,
+                    );
                     cx.notify();
                     true
                 } else {

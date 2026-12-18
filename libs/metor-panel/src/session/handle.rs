@@ -5,6 +5,9 @@ use std::sync::Arc;
 use gpui::{App, Entity, Global};
 
 use crate::alarms::AlarmStore;
+use crate::backfill::Backfiller;
+use crate::commands::CommandCatalog;
+use crate::hydration::Hydrators;
 use crate::inspector::edits::PendingEdits;
 use crate::logs::LogStore;
 use crate::plot_events::EventSourceRegistry;
@@ -33,26 +36,47 @@ struct Parts {
     sequence_history: Entity<SequenceHistory>,
     events: Entity<EventSourceRegistry>,
     edits: Entity<PendingEdits>,
+    commands: Entity<CommandCatalog>,
+    hydrators: Hydrators,
+    backfill: Option<Backfiller>,
     #[cfg(test)]
     _dir: Option<tempfile::TempDir>,
 }
 
 impl Session {
     /// Start a session's services over `db`.
+    ///
+    /// Test builds leave the live services off (the backfill thread and the
+    /// command catalog's metadata watch), so a test shows what exists,
+    /// computes nothing it didn't ask for, and isn't woken from other
+    /// threads. One that wants them asks for [`Session::live`].
     pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Self {
         Self::build(
             db,
             #[cfg(test)]
             None,
+            !cfg!(test),
             cx,
         )
     }
 
-    fn build(db: Arc<DB>, #[cfg(test)] dir: Option<tempfile::TempDir>, cx: &mut App) -> Self {
+    /// A test session with its live services running.
+    #[cfg(test)]
+    pub(crate) fn live(db: Arc<DB>, cx: &mut App) -> Self {
+        Self::build(db, None, true, cx)
+    }
+
+    fn build(
+        db: Arc<DB>,
+        #[cfg(test)] dir: Option<tempfile::TempDir>,
+        live: bool,
+        cx: &mut App,
+    ) -> Self {
+        let hydrators = Hydrators::default();
         let alarms = AlarmStore::new(db.clone(), cx);
         let logs = LogStore::new(db.clone(), cx);
         let sequences = SequenceStore::new(db.clone(), cx);
-        let sequence_history = SequenceHistory::new(&sequences, cx);
+        let sequence_history = SequenceHistory::new(&sequences, hydrators.clone(), cx);
         let events = EventSourceRegistry::new(
             db.clone(),
             logs.clone(),
@@ -64,6 +88,9 @@ impl Session {
             temporal: TemporalController::new(db.clone(), cx),
             presets: TargetPresetStore::new(db.clone(), cx),
             edits: PendingEdits::new(cx),
+            commands: CommandCatalog::new(db.clone(), live, cx),
+            backfill: live.then(|| Backfiller::start(db.clone())),
+            hydrators,
             alarms,
             logs,
             sequences,
@@ -116,6 +143,29 @@ impl Session {
         &self.0.edits
     }
 
+    /// The commands the session's target takes, with the operator's drafts.
+    pub(crate) fn commands(&self) -> &Entity<CommandCatalog> {
+        &self.0.commands
+    }
+
+    /// The fetchers for history the session's targets hold.
+    pub fn hydrators(&self) -> &Hydrators {
+        &self.0.hydrators
+    }
+
+    /// The service computing history the session's expressions never
+    /// produced; `None` where nothing computes (tests).
+    pub fn backfill(&self) -> Option<&Backfiller> {
+        self.0.backfill.as_ref()
+    }
+
+    /// Every open session, in the order they were opened.
+    pub(crate) fn all(cx: &App) -> Vec<Session> {
+        cx.try_global::<Sessions>()
+            .map(|sessions| sessions.0.clone())
+            .unwrap_or_default()
+    }
+
     /// The test app's session: one fresh database in a temporary
     /// directory, shared by every caller in the app so panes built
     /// separately can still move between each other.
@@ -126,7 +176,7 @@ impl Session {
         }
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
-        let session = Session::build(db, Some(dir), cx);
+        let session = Session::build(db, Some(dir), false, cx);
         cx.set_global(TestSession(session.clone()));
         session
     }
@@ -149,6 +199,15 @@ impl Session {
     /// Make this the session [`Session::active`] answers with.
     pub(crate) fn install(&self, cx: &mut App) {
         cx.default_global::<Sessions>().0.push(self.clone());
+    }
+}
+
+/// A closed session's backfill thread stops; quitting joins the open ones'.
+impl Drop for Parts {
+    fn drop(&mut self) {
+        if let Some(backfill) = &self.backfill {
+            backfill.stop();
+        }
     }
 }
 

@@ -1349,7 +1349,6 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
 /// zoomed in under budget, the same window is computed.
 #[gpui::test]
 fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::TestAppContext) {
-    use crate::backfill::Backfiller;
     use crate::data_binding::BoundHistory;
     use crate::dynamic::worker::DynamicWorker;
     use crate::views::plot_common::lod::{GapCollector, LodTracking};
@@ -1373,15 +1372,15 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
         .unwrap();
 
     let published = expression_target(&db, "rpm * 2.0", source);
-    let (_bound, plan) = cx.update(|cx| {
+    let (_bound, plan, session) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         expressions::Expressions::init(cx);
         DynamicWorker::init(cx);
-        Backfiller::init(db.clone(), cx);
+        let session = crate::Session::live(db.clone(), cx);
         let bound = expressions::bind("=rpm * 2.0", &db, cx).expect("the expression compiles");
         let plan =
             expressions::replay_plan(published, &db, cx).expect("a running expression has a plan");
-        (bound, plan)
+        (bound, plan, session)
     });
     let output = db
         .with_state(|s| s.get_component(published).cloned())
@@ -1391,6 +1390,7 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
     let history = BoundHistory {
         component: output.clone(),
         plan: Some(plan.clone()),
+        session: session.clone(),
     };
     assert_eq!(history.replay_cost(window.clone()), 50);
     let computed = || {
@@ -1402,7 +1402,7 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
     let mut lod = LodTracking::default();
     let gap_bands = |lod: &LodTracking, cx: &mut gpui::TestAppContext| {
         cx.update(|cx| {
-            let mut gaps = GapCollector::new(1.0, 51.0, cx);
+            let mut gaps = GapCollector::new(1.0, 51.0, &session);
             gaps.add(&output, published, lod, &Some(plan.clone()), cx);
             gaps.bands()
         })
@@ -1429,7 +1429,7 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
     }
     assert_eq!(computed(), 49, "under budget the window is computed");
 
-    let backfiller = cx.update(|cx| crate::backfill::backfiller(cx)).unwrap();
+    let backfiller = session.backfill().unwrap();
     backfiller.stop();
     backfiller.join().unwrap();
 }
@@ -1707,7 +1707,8 @@ fn binding_history_discovers_and_fills_preexisting_input_history(cx: &mut gpui::
         expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
         let binding = DataBinding::from_text("=rpm * 3.0", &db, cx);
-        let history = BoundHistory::for_binding(&binding, &db, cx).unwrap();
+        let session = crate::Session::new(db.clone(), cx);
+        let history = BoundHistory::for_binding(&binding, &session, cx).unwrap();
         assert_eq!(history.extent().unwrap().start, Timestamp(1));
         let before = history.component.time_series.manifest().generation;
         crate::backfill::fill(

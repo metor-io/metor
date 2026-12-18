@@ -19,6 +19,7 @@ use metor_proto_wkt::SequenceChannelState;
 use super::SequenceStore;
 use super::status::{code, text};
 use crate::data_binding::{component_extent, hydrate};
+use crate::hydration::Hydrators;
 
 /// Most entries kept per channel; the oldest go first.
 const MAX_ENTRIES: usize = 1000;
@@ -43,6 +44,7 @@ pub struct HistoryEntry {
 /// Every declared channel's message history.
 pub struct SequenceHistory {
     db: Arc<DB>,
+    hydrators: Hydrators,
     channels: Vec<ChannelLog>,
     next_seq: u64,
     /// Bumped on every change; a staleness stamp for observers.
@@ -73,11 +75,16 @@ struct ChannelLog {
 
 impl SequenceHistory {
     /// The history that follows `store`'s channels.
-    pub(crate) fn new(store: &Entity<SequenceStore>, cx: &mut App) -> Entity<Self> {
+    pub(crate) fn new(
+        store: &Entity<SequenceStore>,
+        hydrators: Hydrators,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let db = store.read(cx).db().clone();
         cx.new(|cx| {
             let mut this = Self {
                 db,
+                hydrators,
                 channels: Vec::new(),
                 next_seq: 0,
                 generation: 0,
@@ -196,7 +203,13 @@ impl SequenceHistory {
                 let range =
                     Timestamp(extent.start.0.max(extent.end.0 - FETCH_WINDOW_US))..extent.end;
                 for component in [Some(&message), state.as_ref()].into_iter().flatten() {
-                    hydrate(component, range.clone(), HydratePriority::Visible, cx);
+                    hydrate(
+                        &self.hydrators,
+                        component,
+                        range.clone(),
+                        HydratePriority::Visible,
+                        cx,
+                    );
                 }
             }
         }

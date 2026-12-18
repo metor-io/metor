@@ -1,5 +1,6 @@
 //! Shared asynchronous predecessor reads. Views retain leases; the registry is weak.
 use crate::Session;
+use crate::hydration::Hydrators;
 use gpui::{App, AppContext, Context, Entity, Global, Subscription, WeakEntity};
 use metor_db::{
     Component, DB,
@@ -109,24 +110,44 @@ struct PointRead {
 
 /// Point reads queued during one effect flush, sent together when it ends:
 /// a scrub refreshes every reader in the same flush, so a dashboard's
-/// reads leave in one batch and cost one round trip.
+/// reads leave in one batch per session and cost one round trip.
 #[derive(Default)]
-struct PointBatch(Vec<(ComponentId, Timestamp, WeakEntity<SelectedReader>)>);
+struct PointBatch(Vec<PointAsk>);
 impl Global for PointBatch {}
 
-/// Send the queued point reads, then await each for its reader.
+/// One queued point read, with the hydrators of the reader's session.
+struct PointAsk {
+    hydrators: Hydrators,
+    id: ComponentId,
+    at: Timestamp,
+    reader: WeakEntity<SelectedReader>,
+}
+
+/// Send the queued point reads, one batch per session, then await each
+/// for its reader.
 fn send_points(cx: &mut App) {
-    let reads = std::mem::take(&mut cx.default_global::<PointBatch>().0);
-    let Some(hydrators) = crate::hydration::hydrator(cx) else {
-        // The last peer went meanwhile: nothing is in flight.
-        for (_, _, reader) in reads {
-            let _ = reader.update(cx, |reader, _| reader.point = None);
+    let mut reads = std::mem::take(&mut cx.default_global::<PointBatch>().0);
+    while let Some(first) = reads.first() {
+        let hydrators = first.hydrators.clone();
+        let (batch, rest) = reads
+            .into_iter()
+            .partition::<Vec<_>, _>(|ask| ask.hydrators.same(&hydrators));
+        reads = rest;
+        send_batch(hydrators, batch, cx);
+    }
+}
+
+fn send_batch(hydrators: Hydrators, reads: Vec<PointAsk>, cx: &mut App) {
+    let Some(hydrators) = hydrators.connected() else {
+        // The session's last peer went meanwhile: nothing is in flight.
+        for ask in reads {
+            let _ = ask.reader.update(cx, |reader, _| reader.point = None);
         }
         return;
     };
-    let asks: Vec<_> = reads.iter().map(|(id, at, _)| (*id, *at)).collect();
+    let asks: Vec<_> = reads.iter().map(|ask| (ask.id, ask.at)).collect();
     hydrators.request_points(&asks, HydratePriority::Selected);
-    for (id, at, reader) in reads {
+    for PointAsk { id, at, reader, .. } in reads {
         let read = hydrators.point(id, at, HydratePriority::Selected);
         let landed = reader.clone();
         let task = cx.spawn(async move |cx| {
@@ -362,7 +383,7 @@ impl SelectedReader {
         // a page at most. The hydrator owns deduplication and its bounded
         // request queue.
         if super::snapshot(&self.session, cx).playing
-            && let Some(hydrator) = crate::hydration::hydrator(cx)
+            && let Some(hydrator) = self.session.hydrators().connected()
             && let Some(range) = prefetch(
                 &component.time_series.manifest(),
                 t,
@@ -403,7 +424,7 @@ impl SelectedReader {
         // in the same batch.
         if hidden_predecessor(component, t, &self.tail)
             .is_some_and(|gap| gap.state == SpanState::RemoteOnly)
-            && crate::hydration::hydrator(cx).is_some()
+            && self.session.hydrators().connected().is_some()
         {
             self.request_point(self.id, t, cx);
         }
@@ -519,7 +540,7 @@ impl SelectedReader {
                 }
                 if let Some(missing) = result.missing.clone() {
                     this.retry = Some((Instant::now() + RETRY_BACKOFF, result.manifest));
-                    if crate::hydration::hydrator(cx).is_some() {
+                    if this.session.hydrators().connected().is_some() {
                         // A stretch mid-fetch as a whole node lands by
                         // itself, waking the history task.
                         let failed = if missing.remote {
@@ -604,10 +625,15 @@ impl SelectedReader {
             landed: false,
             failed: None,
         });
-        let reader = cx.weak_entity();
+        let ask = PointAsk {
+            hydrators: self.session.hydrators().clone(),
+            id,
+            at,
+            reader: cx.weak_entity(),
+        };
         let batch = cx.default_global::<PointBatch>();
         let first = batch.0.is_empty();
-        batch.0.push((id, at, reader));
+        batch.0.push(ask);
         if first {
             cx.defer(send_points);
         }
@@ -1682,6 +1708,8 @@ mod tests {
     struct Remote {
         _temp: tempfile::TempDir,
         mirror: Arc<DB>,
+        /// The mirror's session, fetching from the peer.
+        session: crate::Session,
         store: Arc<Counting>,
         ids: Vec<ComponentId>,
         _threads: Vec<Box<dyn std::any::Any>>,
@@ -1736,12 +1764,13 @@ mod tests {
         let hydrator = metor_db::remote::Hydrator::new();
         let (run, run_db, run_store) = (hydrator.clone(), mirror.clone(), store.clone());
         let worker = stellarator::struc_con::stellar(move || run.run(run_db, run_store));
-        cx.update(|cx| {
-            crate::hydration::Hydrators::global(cx)
-                .insert(crate::connections::TargetId("peer".into()), hydrator);
-        });
+        let session = cx.update(|cx| crate::Session::new(mirror.clone(), cx));
+        session
+            .hydrators()
+            .insert(crate::connections::TargetId("peer".into()), hydrator);
         Remote {
             _temp: temp,
+            session,
             mirror,
             store,
             ids,
@@ -1789,7 +1818,7 @@ mod tests {
     #[gpui::test]
     fn a_scrub_into_remote_history_point_reads_the_instant(cx: &mut gpui::TestAppContext) {
         let remote = remote(1, cx);
-        let session = cx.update(|cx| crate::Session::new(remote.mirror.clone(), cx));
+        let session = remote.session.clone();
         let id = remote.ids[0];
         let reader = cx.update(|cx| acquire(&session, id, cx));
         seek(&session, 1234, cx);
@@ -1822,7 +1851,7 @@ mod tests {
     fn a_scrubbed_dashboard_point_reads_in_one_batch(cx: &mut gpui::TestAppContext) {
         const READERS: usize = 12;
         let remote = remote(READERS, cx);
-        let session = cx.update(|cx| crate::Session::new(remote.mirror.clone(), cx));
+        let session = remote.session.clone();
         let readers: Vec<_> = cx.update(|cx| {
             remote
                 .ids

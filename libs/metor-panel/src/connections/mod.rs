@@ -39,7 +39,6 @@ use metor_db::DB;
 use metor_db::remote::Hydrator;
 use stellarator::util::CancelToken;
 
-use crate::hydration::Hydrators;
 
 /// How often the store drains registry ops and polls backend status.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -401,7 +400,7 @@ impl ConnectionsState {
 pub struct ConnectionsStore {
     state: ConnectionsState,
     active: Vec<ActiveConnection>,
-    db: Option<Arc<DB>>,
+    session: Option<crate::Session>,
     _registry_lifetime: Arc<()>,
     /// The LoD companion task is DB-wide and runs until quit, spawning at
     /// most once — on the first local-authority connection.
@@ -463,9 +462,9 @@ pub(crate) fn flush_layout_including(window: &Window, cx: &mut App) {
 
 impl ConnectionsStore {
     /// Install the store and hand back the producer side of the registry.
-    pub fn init(db: Arc<DB>, cx: &mut App) -> RegistryHandle {
+    pub fn init(session: crate::Session, cx: &mut App) -> RegistryHandle {
         let (entity, registry) = Self::prepare(cx);
-        Self::activate(entity, db, cx);
+        Self::activate(entity, session, cx);
         registry
     }
 
@@ -481,16 +480,16 @@ impl ConnectionsStore {
         (entity, registry)
     }
 
-    pub(crate) fn activate(entity: Entity<Self>, db: Arc<DB>, cx: &mut App) {
+    pub(crate) fn activate(entity: Entity<Self>, session: crate::Session, cx: &mut App) {
         let tasks = cx
             .default_global::<crate::background_tasks::BackgroundTasks>()
             .clone();
         entity.update(cx, |store, cx| {
             assert!(
-                store.db.is_none(),
+                store.session.is_none(),
                 "connection store already has a database"
             );
-            store.db = Some(db);
+            store.session = Some(session);
             store.tasks = tasks;
             cx.notify();
         });
@@ -537,7 +536,7 @@ impl ConnectionsStore {
                     }
                     for (id, resolved) in resolutions {
                         if let Some(hydrator) = resolved.hydrator {
-                            Hydrators::global(cx).insert(id, hydrator);
+                            store.session().hydrators().insert(id, hydrator);
                         }
                         if resolved.local_authority {
                             store.spawn_lod_once();
@@ -567,7 +566,7 @@ impl ConnectionsStore {
         Self {
             state,
             active: Vec::new(),
-            db: None,
+            session: None,
             _registry_lifetime: lifetime,
             lod_spawned: false,
             tasks: Default::default(),
@@ -604,7 +603,12 @@ impl ConnectionsStore {
     }
 
     pub(crate) fn db(&self) -> &Arc<DB> {
-        self.db
+        self.session().db()
+    }
+
+    /// The session connections land in.
+    pub(crate) fn session(&self) -> &crate::Session {
+        self.session
             .as_ref()
             .expect("storage selected before connecting")
     }
@@ -677,9 +681,10 @@ impl ConnectionsStore {
         if self.is_connected(&target.id) {
             return;
         }
-        let Some(db) = self.db.clone() else {
+        let Some(session) = self.session.clone() else {
             return;
         };
+        let db = session.db().clone();
         let cancel = CancelToken::new();
         let status = StatusHandle::default();
         let cached = crate::session::cached_peer(cx);
@@ -707,7 +712,9 @@ impl ConnectionsStore {
             tasks: self.tasks.clone(),
         });
         if let Some(hydrator) = &connected.hydrator {
-            Hydrators::global(cx).insert(target.id.clone(), hydrator.clone());
+            session
+                .hydrators()
+                .insert(target.id.clone(), hydrator.clone());
         }
         if connected.local_authority {
             self.spawn_lod_once();
@@ -758,7 +765,7 @@ impl ConnectionsStore {
         conn.cancel.cancel();
         conn.status.set(ConnectionStatus::Disconnected);
         if conn.hydrator.is_some() {
-            Hydrators::global(cx).remove(id);
+            self.session().hydrators().remove(id);
         }
         cx.notify();
     }
