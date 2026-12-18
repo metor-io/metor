@@ -1960,8 +1960,8 @@ impl PanelApp {
         ItemRegistry::init(cx);
         let evicts = storage_session.as_ref().is_some_and(|s| s.is_cache());
         crate::session::init(
+            &session,
             storage_session,
-            db.clone(),
             open_handler,
             storage.peer_cache(),
             cx,
@@ -2145,7 +2145,7 @@ impl PanelApp {
         })
         .detach();
 
-        register_shutdown(db.clone(), tasks, cx);
+        register_shutdown(tasks, cx);
 
         let window = crate::workspace::open_panel_window(session.clone(), None, None, !offline, cx);
         cx.spawn(async move |cx| {
@@ -2189,16 +2189,15 @@ fn initialize_appearance(
     set_dock_icon();
 }
 
-pub(crate) fn register_shutdown(
-    db: Arc<DB>,
-    tasks: crate::background_tasks::BackgroundTasks,
-    cx: &mut App,
-) {
+pub(crate) fn register_shutdown(tasks: crate::background_tasks::BackgroundTasks, cx: &mut App) {
     cx.on_app_quit(move |cx| {
-        crate::session::finish_export(cx);
+        let sessions = crate::Session::all(cx);
+        for session in &sessions {
+            crate::session::finish_export(session, cx);
+        }
         crate::connections::flush_layout_now(cx);
         crate::session::save_workspace(None, cx);
-        let backfills: Vec<_> = crate::Session::all(cx)
+        let backfills: Vec<_> = sessions
             .iter()
             .filter_map(|session| session.backfill().cloned())
             .collect();
@@ -2207,13 +2206,20 @@ pub(crate) fn register_shutdown(
         }
         let workers = tasks.shutdown().map_err(std::io::Error::other);
         let backfill = backfills.iter().try_for_each(|b| b.join());
-        let shutdown = workers.and(backfill);
-        if let Some(session) = crate::session::take(cx) {
-            if let Err(err) = session.finish(&db, shutdown) {
+        // Every session's storage closes on the same shutdown: a failure
+        // keeps each one's files for recovery.
+        let shutdown = workers.and(backfill).map_err(|err| err.to_string());
+        if let Err(err) = &shutdown {
+            tracing::error!(%err, "panel background shutdown failed");
+        }
+        for session in &sessions {
+            let Some(storage) = crate::session::take(session, cx) else {
+                continue;
+            };
+            let shutdown = shutdown.clone().map_err(std::io::Error::other);
+            if let Err(err) = storage.finish(session.db(), shutdown) {
                 tracing::error!(%err, "session database finalization failed");
             }
-        } else if let Err(err) = shutdown {
-            tracing::error!(%err, "panel background shutdown failed");
         }
         async {}
     })

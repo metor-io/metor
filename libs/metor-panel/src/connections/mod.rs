@@ -655,7 +655,7 @@ impl ConnectionsStore {
         let db = session.db().clone();
         let cancel = CancelToken::new();
         let status = StatusHandle::default();
-        let cached = crate::session::cached_peer(cx);
+        let cached = crate::session::cached_peer(session, cx);
         let others = connections.read(cx).active.iter().any(|c| !c.refused);
         if let Some(reason) = cache_refusal(cached, &target, others) {
             status.set(ConnectionStatus::Failed(reason));

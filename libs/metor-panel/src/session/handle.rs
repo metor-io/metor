@@ -17,7 +17,7 @@ use crate::logs::LogStore;
 use crate::plot_events::EventSourceRegistry;
 use crate::presets::TargetPresetStore;
 use crate::sequences::{ChannelStatusReader, SequenceHistory, SequenceStore};
-use crate::session::Readers;
+use crate::session::{Readers, SessionFiles};
 use crate::temporal::TemporalController;
 use crate::temporal::samples::SelectedReader;
 use metor_db::DB;
@@ -44,6 +44,7 @@ struct Parts {
     edits: Entity<PendingEdits>,
     commands: Entity<CommandCatalog>,
     connections: Entity<SessionConnections>,
+    files: Entity<SessionFiles>,
     hydrators: Hydrators,
     backfill: Option<Backfiller>,
     expressions: Entity<Expressions>,
@@ -103,6 +104,7 @@ impl Session {
             edits: PendingEdits::new(cx),
             commands: CommandCatalog::new(db.clone(), &connections, live, cx),
             connections,
+            files: SessionFiles::new(cx),
             backfill: live.then(|| Backfiller::start(db.clone())),
             expressions: Expressions::new(cx),
             worker: OnceLock::new(),
@@ -169,6 +171,11 @@ impl Session {
     /// The targets the session is fed from.
     pub fn connections(&self) -> &Entity<SessionConnections> {
         &self.0.connections
+    }
+
+    /// Where the session's database lives, and the snapshots saved from it.
+    pub(crate) fn files(&self) -> &Entity<SessionFiles> {
+        &self.0.files
     }
 
     /// The fetchers for history the session's targets hold.
