@@ -8,6 +8,7 @@ use metor_proto::types::ComponentId;
 use crate::alarms::AlarmStore;
 use crate::backfill::Backfiller;
 use crate::commands::CommandCatalog;
+use crate::connections::SessionConnections;
 use crate::dynamic::expressions::Expressions;
 use crate::dynamic::worker::{DynamicWorker, WorkerHandle};
 use crate::hydration::Hydrators;
@@ -42,6 +43,7 @@ struct Parts {
     events: Entity<EventSourceRegistry>,
     edits: Entity<PendingEdits>,
     commands: Entity<CommandCatalog>,
+    connections: Entity<SessionConnections>,
     hydrators: Hydrators,
     backfill: Option<Backfiller>,
     expressions: Entity<Expressions>,
@@ -83,6 +85,7 @@ impl Session {
         cx: &mut App,
     ) -> Self {
         let hydrators = Hydrators::default();
+        let connections = SessionConnections::new(db.clone(), hydrators.clone(), cx);
         let alarms = AlarmStore::new(db.clone(), cx);
         let logs = LogStore::new(db.clone(), cx);
         let sequences = SequenceStore::new(db.clone(), cx);
@@ -96,9 +99,10 @@ impl Session {
         );
         Self(Arc::new(Parts {
             temporal: TemporalController::new(db.clone(), cx),
-            presets: TargetPresetStore::new(db.clone(), cx),
+            presets: TargetPresetStore::new(db.clone(), &connections, cx),
             edits: PendingEdits::new(cx),
-            commands: CommandCatalog::new(db.clone(), live, cx),
+            commands: CommandCatalog::new(db.clone(), &connections, live, cx),
+            connections,
             backfill: live.then(|| Backfiller::start(db.clone())),
             expressions: Expressions::new(cx),
             worker: OnceLock::new(),
@@ -160,6 +164,11 @@ impl Session {
     /// The commands the session's target takes, with the operator's drafts.
     pub(crate) fn commands(&self) -> &Entity<CommandCatalog> {
         &self.0.commands
+    }
+
+    /// The targets the session is fed from.
+    pub fn connections(&self) -> &Entity<SessionConnections> {
+        &self.0.connections
     }
 
     /// The fetchers for history the session's targets hold.

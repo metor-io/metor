@@ -81,7 +81,7 @@ pub(crate) fn spawn(session: &Session, eviction: Eviction, cx: &mut App) {
 /// One pass: see whether anything would go, let every view on screen claim
 /// what it shows, then purge.
 async fn tick(session: &Session, eviction: Eviction, cx: &mut AsyncApp) {
-    if !cx.update(|cx| peers_reachable(cx)) {
+    if !cx.update(|cx| peers_reachable(session, cx)) {
         return;
     }
     let due = {
@@ -98,7 +98,7 @@ async fn tick(session: &Session, eviction: Eviction, cx: &mut AsyncApp) {
         cx.refresh_windows();
     });
     cx.background_executor().timer(SETTLE).await;
-    if !cx.update(|cx| peers_reachable(cx)) {
+    if !cx.update(|cx| peers_reachable(session, cx)) {
         return;
     }
     let db = session.db().clone();
@@ -143,17 +143,16 @@ fn purge(db: &DB, eviction: Eviction, now: Instant) -> Evicted {
     }
 }
 
-fn peers_reachable(cx: &App) -> bool {
-    crate::connections::try_global(cx).is_some_and(|store| {
-        peers_can_refetch(
-            store
-                .read(cx)
-                .active()
-                .iter()
-                .filter(|conn| !conn.is_refused())
-                .map(|conn| (conn.status(), conn.fetches_history())),
-        )
-    })
+fn peers_reachable(session: &Session, cx: &App) -> bool {
+    peers_can_refetch(
+        session
+            .connections()
+            .read(cx)
+            .active()
+            .iter()
+            .filter(|conn| !conn.is_refused())
+            .map(|conn| (conn.status(), conn.fetches_history())),
+    )
 }
 
 /// Whether history evicted now could be fetched back: at least one

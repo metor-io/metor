@@ -570,8 +570,8 @@ mod tests {
         cx.update(crate::views::map::tiles::TileStore::shut_down);
         cx.run_until_parked();
         cx.update(|cx| {
-            let store = crate::connections::try_global(cx).unwrap();
-            assert_eq!(store.read(cx).active().len(), 1);
+            let session = crate::Session::active(cx).unwrap();
+            assert_eq!(session.connections().read(cx).active().len(), 1);
             assert_eq!(crate::workspace::panel_windows(cx).len(), 1);
             assert_eq!(cx.windows().len(), 1);
             assert_eq!(

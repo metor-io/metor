@@ -122,7 +122,11 @@ pub struct TargetPresetStore {
 
 impl TargetPresetStore {
     /// A session's store of the presets its target ships in `db`.
-    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
+    pub(crate) fn new(
+        db: Arc<DB>,
+        connections: &Entity<crate::connections::SessionConnections>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let entity = cx.new(|cx| {
             let sources = vec![IngestSource::new(
                 PresetDefs::ID,
@@ -133,7 +137,11 @@ impl TargetPresetStore {
                 _task: msg_ingest::spawn_ingest(db, sources, cx),
             }
         });
-        cx.observe(&entity, apply_shipped_preset).detach();
+        let connections = connections.clone();
+        cx.observe(&entity, move |store, cx| {
+            apply_shipped_preset(store, &connections, cx)
+        })
+        .detach();
         entity
     }
 
@@ -142,18 +150,18 @@ impl TargetPresetStore {
     }
 }
 
-/// Apply a target-shipped preset to a blank slate: an active connection whose
-/// target has no locally saved layout (the user's own arrangement always
+/// Apply a target-shipped preset to a blank slate: an active connection of
+/// the session whose target has no locally saved layout (the user's own arrangement always
 /// wins) and an untouched tile tree. Runs on every store notify; once tiles
 /// hold anything — including a just-applied preset — it is a no-op, and the
 /// layout autosave then owns persistence like any other layout.
-fn apply_shipped_preset(store: Entity<TargetPresetStore>, cx: &mut App) {
-    let Some(connections) = crate::connections::try_global(cx) else {
-        return;
-    };
+fn apply_shipped_preset(
+    store: Entity<TargetPresetStore>,
+    connections: &Entity<crate::connections::SessionConnections>,
+    cx: &mut App,
+) {
     {
-        let conns = connections.read(cx);
-        let active = conns.active();
+        let active = connections.read(cx).active();
         if active.is_empty() {
             return;
         }

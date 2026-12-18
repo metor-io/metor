@@ -62,6 +62,9 @@ enum Slot {
 
 pub struct ConnectionPicker {
     store: Entity<ConnectionsStore>,
+    /// The session a pick connects into; `None` on the startup screen,
+    /// where the startup flow opens one for it.
+    session: Option<crate::Session>,
     startup: Option<Entity<crate::session::startup::SessionStartup>>,
     logo: Option<super::logo::Logo>,
     search: TextField,
@@ -86,12 +89,18 @@ pub struct ConnectionPicker {
 impl ConnectionPicker {
     pub fn new(
         store: Entity<ConnectionsStore>,
+        session: Option<crate::Session>,
         require_connection: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        if let Some(session) = &session {
+            cx.observe(session.connections(), |_, _, cx| cx.notify())
+                .detach();
+        }
         Self {
             store,
+            session,
             startup: None,
             logo: None,
             search: TextField::new("Search systems...", cx),
@@ -114,7 +123,7 @@ impl ConnectionPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&startup, |_, _, cx| cx.notify()).detach();
-        let mut picker = Self::new(store, true, cx);
+        let mut picker = Self::new(store, None, true, cx);
         picker.startup = Some(startup);
         picker.logo = Some(super::logo::Logo::for_splash(cx));
         picker.overlays = crate::app::build_overlays(cx);
@@ -125,8 +134,21 @@ impl ConnectionPicker {
         self.parent_focus = Some(handle);
     }
 
+    /// What the picker's session is connected to; nothing before there is
+    /// a session.
+    fn active<'a>(&self, cx: &'a App) -> &'a [super::ActiveConnection] {
+        match &self.session {
+            Some(session) => session.connections().read(cx).active(),
+            None => &[],
+        }
+    }
+
+    fn is_connected(&self, id: &TargetId, cx: &App) -> bool {
+        self.active(cx).iter().any(|c| &c.target.id == id)
+    }
+
     fn dismissable(&self, cx: &App) -> bool {
-        !self.require_connection || !self.store.read(cx).active().is_empty()
+        !self.require_connection || !self.active(cx).is_empty()
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,13 +287,16 @@ impl ConnectionPicker {
             startup.update(cx, |startup, cx| startup.connect(target, window, cx));
             return;
         }
-        let connected = self.store.read(cx).is_connected(&target.id);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let connected = self.is_connected(&target.id, cx);
         let id = target.id.clone();
         self.store.update(cx, |store, cx| {
             if connected {
-                store.disconnect(&id, cx);
+                store.disconnect(&id, &session, cx);
             } else {
-                store.connect(target, cx);
+                store.connect(target, &session, cx);
             }
         });
         if !connected {
@@ -296,7 +321,7 @@ impl ConnectionPicker {
     }
 
     fn load_layout(&mut self, layout: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = crate::Session::active(cx) else {
+        let Some(session) = self.session.clone() else {
             return;
         };
         crate::workspace::restore_workspace(&layout, window, cx, session);
@@ -426,9 +451,7 @@ impl ConnectionPicker {
     }
 
     fn status_of(&self, id: &TargetId, cx: &App) -> Option<ConnectionStatus> {
-        self.store
-            .read(cx)
-            .active()
+        self.active(cx)
             .iter()
             .find(|c| &c.target.id == id)
             .map(|c| c.status())
@@ -1049,7 +1072,7 @@ impl ConnectionPicker {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let connected = self.store.read(cx).is_connected(&target.id);
+        let connected = self.is_connected(&target.id, cx);
         let title = SharedString::from(format!("{} \u{00b7} options", target.name));
 
         div()
@@ -1574,7 +1597,7 @@ mod tests {
             });
             crate::PanelApp::choose_session().prepare_connections(false, cx)
         });
-        let (picker, cx) = cx.add_window_view(|_, cx| ConnectionPicker::new(store, true, cx));
+        let (picker, cx) = cx.add_window_view(|_, cx| ConnectionPicker::new(store, None, true, cx));
         cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
         cx.run_until_parked();
 

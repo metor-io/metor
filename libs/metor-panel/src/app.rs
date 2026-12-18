@@ -114,7 +114,8 @@ impl AppRoot {
         // Repaint the status bar when alarms change.
         cx.observe(session.alarms(), |_, _, cx| cx.notify())
             .detach();
-        let tiles = tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], session, cx)));
+        let tiles =
+            tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], session.clone(), cx)));
         cx.subscribe(&tiles, Self::handle_tile_event).detach();
         // Repaint the titlebar chip when connections change, and greet a
         // fresh session (nothing connected, nothing auto-connected) with
@@ -122,7 +123,9 @@ impl AppRoot {
         let mut pending_connection_picker = None;
         if let Some(store) = crate::connections::try_global(cx) {
             cx.observe(&store, |_, _, cx| cx.notify()).detach();
-            if show_picker_if_disconnected && store.read(cx).active().is_empty() {
+            cx.observe(session.connections(), |_, _, cx| cx.notify())
+                .detach();
+            if show_picker_if_disconnected && session.connections().read(cx).active().is_empty() {
                 pending_connection_picker = Some(true);
             }
         }
@@ -274,9 +277,14 @@ impl AppRoot {
             return;
         };
         let parent_focus = self.focus_handle.clone();
+        let session = self.session(cx);
         let picker = cx.new(|cx| {
-            let mut picker =
-                crate::connections::ConnectionPicker::new(store, require_connection, cx);
+            let mut picker = crate::connections::ConnectionPicker::new(
+                store,
+                Some(session),
+                require_connection,
+                cx,
+            );
             picker.set_parent_focus(parent_focus);
             picker
         });
@@ -1147,9 +1155,9 @@ impl AppRoot {
     ) -> gpui::AnyElement {
         use crate::connections::ConnectionStatus;
 
-        let summary = crate::connections::try_global(cx).map(|store| {
-            let store = store.read(cx);
-            let active = store.active();
+        let summary = crate::connections::try_global(cx).map(|_| {
+            let session = self.session(cx);
+            let active = session.connections().read(cx).active();
             let label: SharedString = match active {
                 [] => SharedString::new_static("not connected"),
                 [only] => only.target.name.clone(),
@@ -1986,14 +1994,14 @@ impl PanelApp {
 
         // Connections: seed builder-registered targets, hand the
         // registry to discovery sources, then fire auto-connects.
-        // LoD spawning is a store concern — it starts with the first
+        // LoD spawning is a session concern — it starts with the first
         // local-authority connection rather than at boot.
         if !offline {
             let registry = if let Some((store, registry)) = prepared_connections {
-                crate::connections::ConnectionsStore::activate(store, session.clone(), cx);
+                crate::connections::ConnectionsStore::activate(store, cx);
                 registry
             } else {
-                crate::connections::ConnectionsStore::init(session.clone(), cx)
+                crate::connections::ConnectionsStore::init(cx)
             };
             if let Some(store) = crate::connections::try_global(cx) {
                 store.update(cx, |store, cx| {
@@ -2011,7 +2019,7 @@ impl PanelApp {
                             tracing::warn!(%id, "auto-connect target not registered");
                             continue;
                         };
-                        store.connect(target, cx);
+                        store.connect(target, &session, cx);
                     }
                 });
             }
@@ -2242,15 +2250,17 @@ fn register_connection_commands(cx: &mut App) {
             let Some(store) = crate::connections::try_global(cx) else {
                 return items;
             };
-            for conn in store.read(cx).active() {
-                let id = conn.target.id.clone();
-                let store = store.clone();
-                items.push(InspectionItem::Command {
-                    label: SharedString::from(format!("Disconnect {}", conn.target.name)),
-                    callback: Arc::new(move |_window, cx| {
-                        store.update(cx, |store, cx| store.disconnect(&id, cx));
-                    }),
-                });
+            if let Some(session) = crate::inspector::palette::palette_session(cx) {
+                for conn in session.connections().read(cx).active() {
+                    let id = conn.target.id.clone();
+                    let (store, session) = (store.clone(), session.clone());
+                    items.push(InspectionItem::Command {
+                        label: SharedString::from(format!("Disconnect {}", conn.target.name)),
+                        callback: Arc::new(move |_window, cx| {
+                            store.update(cx, |store, cx| store.disconnect(&id, &session, cx));
+                        }),
+                    });
+                }
             }
             // Every configurable target would otherwise add its own top-level
             // "{name} · options" row, swamping the palette when discovery
