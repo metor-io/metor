@@ -9,12 +9,8 @@
 //! and follows the registry when it renames a component.
 
 use crate::Session;
-use std::collections::HashMap;
-use std::sync::Arc;
 
-use gpui::{
-    App, AppContext, Context, Entity, Global, SharedString, Subscription, Task, WeakEntity,
-};
+use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task};
 use metor_proto::types::{ComponentId, ComponentView, ElementValue, Timestamp};
 use metor_proto_wkt::{SequenceAccepts, SequenceChannelState};
 
@@ -55,22 +51,11 @@ pub struct ChannelStatusReader {
     _clock: Subscription,
 }
 
-/// Keyed by session database and channel name: two sessions may each run
-/// a channel of the same name.
-#[derive(Default)]
-struct Readers(HashMap<(usize, SharedString), WeakEntity<ChannelStatusReader>>);
-impl Global for Readers {}
-
 impl ChannelStatusReader {
     /// The reader for the channel named `name`, shared while any holder keeps
     /// it.
     pub fn acquire(name: SharedString, session: &Session, cx: &mut App) -> Entity<Self> {
-        let key = (Arc::as_ptr(session.db()) as usize, name.clone());
-        if let Some(existing) = cx
-            .try_global::<Readers>()
-            .and_then(|r| r.0.get(&key))
-            .and_then(WeakEntity::upgrade)
-        {
+        if let Some(existing) = session.channel_readers().read(cx).get(&name) {
             return existing;
         }
         let store = session.sequences().clone();
@@ -96,9 +81,9 @@ impl ChannelStatusReader {
             this.follow(&store, cx);
             this
         });
-        cx.default_global::<Readers>()
-            .0
-            .insert(key, reader.downgrade());
+        session
+            .channel_readers()
+            .update(cx, |readers, _| readers.insert(name, &reader));
         reader
     }
 
