@@ -21,15 +21,18 @@ use metor_gpui::theme;
 pub struct SequenceGrid {
     #[facet(opaque)]
     readers: ChannelReaders,
+    #[facet(opaque)]
+    session: crate::Session,
 }
 
 impl SequenceGrid {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         if let Some(store) = sequences::try_global(cx) {
             cx.observe(&store, |_, _, cx| cx.notify()).detach();
         }
         Self {
             readers: ChannelReaders::default(),
+            session,
         }
     }
 }
@@ -73,7 +76,8 @@ impl Render for SequenceGrid {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let store = sequences::try_global(cx);
-        self.readers.sync(&sequences::channel_names(cx), cx);
+        self.readers
+            .sync(&sequences::channel_names(cx), &self.session, cx);
         let cells: Vec<Cell> = self
             .readers
             .iter()

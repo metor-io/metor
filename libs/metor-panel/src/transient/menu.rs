@@ -61,10 +61,9 @@ pub fn default_menu(
             move |_cx| edits_menu(db.clone(), on_open.clone())
         }),
         ChordNode::command("p", "Command palette", {
-            let db = db.clone();
             let on_open = on_open_inspector.clone();
             move |window, cx| {
-                let rows = ItemRegistry::root_rows(&db, cx);
+                let rows = ItemRegistry::root_rows(cx);
                 open_centered(&on_open, rows, window, cx);
             }
         }),
@@ -73,29 +72,30 @@ pub fn default_menu(
 
 fn window_menu(
     tiles: Entity<TileGroup>,
-    db: Arc<DB>,
+    _db: Arc<DB>,
     on_open: OpenInspectorCallback,
 ) -> Vec<ChordNode> {
     vec![
         ChordNode::command("v", "Split right", {
             let tiles = tiles.clone();
-            let db = db.clone();
             let on_open = on_open.clone();
-            move |window, cx| split_active(&tiles, SplitDirection::Right, &db, &on_open, window, cx)
+            move |window, cx| split_active(&tiles, SplitDirection::Right, &on_open, window, cx)
         }),
         ChordNode::command("s", "Split down", {
             let tiles = tiles.clone();
-            let db = db.clone();
             let on_open = on_open.clone();
-            move |window, cx| split_active(&tiles, SplitDirection::Down, &db, &on_open, window, cx)
+            move |window, cx| split_active(&tiles, SplitDirection::Down, &on_open, window, cx)
         }),
         ChordNode::command("n", "New tile…", {
             let tiles = tiles.clone();
-            let db = db.clone();
             let on_open = on_open.clone();
             move |window, cx| {
                 if let Some(pane) = tiles.read(cx).active_pane(cx) {
-                    let rows = new_panel_rows(db.clone(), pane, Some(on_open.clone()));
+                    let rows = new_panel_rows(
+                        pane.read(cx).session().clone(),
+                        pane,
+                        Some(on_open.clone()),
+                    );
                     open_centered(&on_open, rows, window, cx);
                 }
             }
@@ -234,7 +234,6 @@ fn open_centered(
 fn split_active(
     tiles: &Entity<TileGroup>,
     direction: SplitDirection,
-    db: &Arc<DB>,
     on_open: &OpenInspectorCallback,
     window: &mut Window,
     cx: &mut App,
@@ -247,7 +246,11 @@ fn split_active(
         Some(new_pane)
     });
     if let Some(new_pane) = new_pane {
-        let rows = new_panel_rows(db.clone(), new_pane, Some(on_open.clone()));
+        let rows = new_panel_rows(
+            new_pane.read(cx).session().clone(),
+            new_pane,
+            Some(on_open.clone()),
+        );
         open_centered(on_open, rows, window, cx);
     }
 }

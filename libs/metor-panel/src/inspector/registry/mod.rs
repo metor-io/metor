@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use facet::{ConstTypeId, Facet, Field, Peek, Poke};
 use gpui::{AnyEntity, App, AppContext, Entity, Global, SharedString};
-use metor_db::DB;
 
 use crate::inspector::rows::{CommandRow, InspectorRow, NavRow};
 
@@ -27,7 +26,7 @@ mod dispatch;
 
 /// Inputs threaded to every field widget factory.
 pub struct FieldBuildCtx<'a> {
-    pub db: &'a Arc<DB>,
+    pub session: &'a crate::Session,
     pub label: SharedString,
     pub field_name: &'static str,
     pub field_def: &'static Field,
@@ -43,7 +42,8 @@ pub type FieldWidgetFactory =
     Arc<dyn Fn(&FieldBuildCtx, &Peek<'_, '_>, AnyEntity, usize) -> Box<dyn InspectorRow>>;
 
 /// Builds the complete row set for an entity type, bypassing field reflection.
-pub type TypeRowBuilder = Arc<dyn Fn(AnyEntity, &Arc<DB>, &App) -> Vec<Box<dyn InspectorRow>>>;
+pub type TypeRowBuilder =
+    Arc<dyn Fn(AnyEntity, &crate::Session, &App) -> Vec<Box<dyn InspectorRow>>>;
 
 pub(crate) type PeekAdapterVisitor<'v> = dyn FnMut(&Peek<'_, 'static>) + 'v;
 pub(crate) type PokeAdapterVisitor<'v> = dyn FnMut(Poke<'_, 'static>) + 'v;
@@ -62,16 +62,17 @@ pub struct EntityAdapter {
 
 /// Builds the nav row for a `Vec<Entity<T>>` field.
 pub type EntityListHandler =
-    Arc<dyn Fn(gpui::AnyEntity, SharedString, &Arc<DB>, &App) -> Box<dyn InspectorRow>>;
+    Arc<dyn Fn(gpui::AnyEntity, SharedString, &crate::Session, &App) -> Box<dyn InspectorRow>>;
 
 /// How the "Add" affordance works inside a `Vec<Entity<T>>` list.
 pub enum AddBehavior<T: 'static> {
-    /// Push a freshly-defaulted item with no user interaction.
-    Default(Arc<dyn Fn(&mut App) -> T>),
+    /// Push a freshly-defaulted item with no user interaction. The factory
+    /// gets the parent, so an item can share its session.
+    Default(Arc<dyn Fn(&AnyEntity, &mut App) -> T>),
     /// Cascade into a multi-step wizard that eventually appends the items.
     /// The wizard reads and writes the parent's list through [`EntityList`],
     /// so its append runs the parent's edit hook like any other edit.
-    Wizard(Arc<dyn Fn(EntityList<T>, &Arc<DB>, &App) -> Vec<Box<dyn InspectorRow>>>),
+    Wizard(Arc<dyn Fn(EntityList<T>, &crate::Session, &App) -> Vec<Box<dyn InspectorRow>>>),
 }
 
 /// One parent's `Vec<Entity<T>>` field, erased of the parent type.
@@ -147,7 +148,7 @@ pub struct InspectorRegistry {
 impl Global for InspectorRegistry {}
 
 impl InspectorRegistry {
-    pub fn init(db: Arc<DB>, cx: &mut App) {
+    pub fn init(cx: &mut App) {
         let mut reg = Self {
             field_widgets: HashMap::new(),
             type_builders: HashMap::new(),
@@ -155,7 +156,7 @@ impl InspectorRegistry {
             entity_adapters: HashMap::new(),
         };
 
-        reg.register_defaults(db);
+        reg.register_defaults();
         cx.set_global(reg);
     }
 
@@ -279,11 +280,11 @@ impl InspectorRegistry {
         let field_type_id = <Vec<Entity<ItemT>> as Facet>::SHAPE.id;
         self.entity_list_handlers.insert(
             field_type_id,
-            Arc::new(move |any_entity, label, db, cx| {
+            Arc::new(move |any_entity, label, session, cx| {
                 let parent: Entity<ParentT> = any_entity.downcast().expect("parent type mismatch");
                 let items: Vec<Entity<ItemT>> = get_list(parent.read(cx)).clone();
                 let item_count = items.len();
-                let db = db.clone();
+                let session = session.clone();
                 let parent_for_remove = parent.clone();
                 let list = EntityList::new(parent, get_list, get_list_mut);
                 let add_behavior = add_behavior.clone();
@@ -302,7 +303,7 @@ impl InspectorRegistry {
                                         SharedString::from(format!("Item {}", i + 1))
                                     });
                                 let entity = entity.clone();
-                                let db = db.clone();
+                                let session = session.clone();
                                 let parent_for_remove = parent_for_remove.clone();
                                 let idx = i;
 
@@ -312,7 +313,7 @@ impl InspectorRegistry {
                                     Box::new(move |cx| {
                                         let mut sub_rows =
                                             crate::inspector::reflect::rows_for_entity(
-                                                &entity, &db, cx,
+                                                &entity, &session, cx,
                                             );
                                         let remove_parent = parent_for_remove.clone();
                                         sub_rows.push(Box::new(CommandRow::new(
@@ -340,22 +341,23 @@ impl InspectorRegistry {
                             AddBehavior::Default(factory) => {
                                 let list = list.clone();
                                 let factory = factory.clone();
+                                let parent = parent_for_remove.clone().into_any();
                                 rows.push(Box::new(CommandRow::new(
                                     "Add",
                                     Arc::new(move |_w, cx| {
-                                        let item = factory(cx);
+                                        let item = factory(&parent, cx);
                                         list.append(vec![item], cx);
                                     }),
                                 )));
                             }
                             AddBehavior::Wizard(wizard) => {
                                 let list = list.clone();
-                                let db = db.clone();
+                                let session = session.clone();
                                 let wizard = wizard.clone();
                                 rows.push(Box::new(NavRow::new(
                                     "Add",
                                     SharedString::new_static(""),
-                                    Box::new(move |cx| wizard(list.clone(), &db, cx)),
+                                    Box::new(move |cx| wizard(list.clone(), &session, cx)),
                                 )));
                             }
                         }

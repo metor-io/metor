@@ -11,10 +11,7 @@
 //! nothing, and it sent a code the table doesn't list. An unset image for
 //! any of them falls back to themed text saying which it is.
 
-use std::sync::Arc;
-
 use gpui::{App, Context, Entity, Hsla, IntoElement, SharedString, Window, div, prelude::*, px};
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use super::binding::CodeFeed;
@@ -127,7 +124,7 @@ pub struct StateImage {
     #[facet(opaque)]
     special: SpecialImages,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -189,14 +186,14 @@ impl StateImage {
                 error: CachedImage::new(&cfg.error),
             },
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             feed: CodeFeed::default(),
         }
     }
 
     pub fn to_config(&self, cx: &App) -> StateImageConfig {
         StateImageConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             element: 0,
             label: self.label.as_ref().map(|l| l.to_string()),
             states: self.states.iter().map(|e| e.read(cx).to_config()).collect(),
@@ -215,17 +212,22 @@ impl StateImage {
             return Some(error.into());
         }
         let id = self.source.id();
-        let registered = self.db.with_state(|s| s.get_component(id).is_some());
-        (!registered).then(|| format!("Unknown component: {}", self.source.text(&self.db)).into())
+        let registered = self
+            .session
+            .db()
+            .with_state(|s| s.get_component(id).is_some());
+        (!registered)
+            .then(|| format!("Unknown component: {}", self.source.text(self.session.db())).into())
     }
 }
 
 impl Render for StateImage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.source.resolve(&self.db, cx);
-        let db = self.db.clone();
+        self.source.resolve(self.session.db(), cx);
         self.feed
-            .follow(Some(self.source.id()), &db, cx, |view| &mut view.feed);
+            .follow(Some(self.source.id()), &self.session, cx, |view| {
+                &mut view.feed
+            });
 
         let theme = theme(cx);
         let table = StateTable {

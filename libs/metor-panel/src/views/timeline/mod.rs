@@ -74,6 +74,7 @@ struct Lane {
 /// One reusable timeline; only navigation and presentation are local to the widget.
 pub struct Timeline {
     db: Arc<DB>,
+    session: crate::Session,
     config: TimelineConfig,
     viewport: Option<Interval>,
     fit: Option<Interval>,
@@ -116,6 +117,7 @@ impl Timeline {
         let db = session.db().clone();
         let mut this = Self {
             db,
+            session,
             config,
             viewport: None,
             fit: None,
@@ -141,8 +143,13 @@ impl Timeline {
             frame_pending: false,
             last_frame: Instant::now(),
         };
+        let clock = this.session.temporal().clone();
         this._subscriptions
-            .push(cx.observe_global::<temporal::TemporalRevision>(|_, cx| cx.notify()));
+            .push(cx.subscribe(&clock, |_, _, event, cx| {
+                if *event == temporal::TemporalEvent::Revised {
+                    cx.notify();
+                }
+            }));
         this._subscriptions
             .push(cx.observe_global::<metor_gpui::ActiveTheme>(|_, cx| cx.notify()));
         this.sync_sources(cx);
@@ -236,10 +243,10 @@ impl Timeline {
                 Some(TimeAction::Range(range)) => Some(*range),
                 _ => None,
             })
-            .unwrap_or_else(|| temporal::config(cx).range)
+            .unwrap_or_else(|| temporal::config(&self.session, cx).range)
     }
     fn range(&self, cx: &App) -> Option<Interval> {
-        let context = temporal::snapshot(cx)?.context;
+        let context = temporal::snapshot(&self.session, cx).context;
         let r = self.range_spec(cx).resolve(&context).ok()?;
         Some(Interval::new(r.start.0, r.end.0))
     }
@@ -250,7 +257,7 @@ impl Timeline {
         if let Some((time, _)) = self.click {
             return Some(time);
         }
-        let context = temporal::snapshot(cx)?.context;
+        let context = temporal::snapshot(&self.session, cx).context;
         if let Some(TimeAction::Seek(expr)) = self.preview {
             expr.resolve(&context).ok().map(|t| t.0)
         } else {
@@ -258,7 +265,7 @@ impl Timeline {
         }
     }
     fn context(&self, cx: &App) -> Option<Interval> {
-        let snapshot = temporal::snapshot(cx)?;
+        let snapshot = temporal::snapshot(&self.session, cx);
         let mut context = snapshot
             .context
             .extent
@@ -287,7 +294,7 @@ impl Timeline {
         cx.notify();
     }
     fn update_view(&mut self, elapsed: f64, cx: &App) -> bool {
-        let config = temporal::config(cx);
+        let config = temporal::config(&self.session, cx);
         let key = format!(
             "{}:{:?}:{}",
             config.scope_prefix, config.source_clock, config.wall_clock

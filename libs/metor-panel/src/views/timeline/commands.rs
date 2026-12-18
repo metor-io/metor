@@ -92,7 +92,10 @@ impl Timeline {
         rows.push(Box::new(NavRow::new(
             "Global time controls",
             "",
-            Box::new(temporal::picker::rows),
+            Box::new({
+                let session = self.session.clone();
+                move |cx| temporal::picker::rows(&session, cx)
+            }),
         )));
         rows
     }
@@ -115,7 +118,10 @@ impl Timeline {
                     Box::new(NavRow::new(
                         format!("{} events near cursor", events.len()),
                         "",
-                        Box::new(move |cx| event_list_rows(&events, 0, cx)),
+                        Box::new({
+                            let session = self.session.clone();
+                            move |cx| event_list_rows(&events, 0, &session, cx)
+                        }),
                     )),
                 );
             }
@@ -185,7 +191,7 @@ impl Timeline {
         {
             open(
                 InspectorRequest {
-                    rows: event_list_rows(&events, 0, cx),
+                    rows: event_list_rows(&events, 0, &self.session, cx),
                     mode: InspectorMode::Anchored(position),
                 },
                 window,
@@ -282,7 +288,7 @@ impl Timeline {
             "left" | "right" => {
                 let direction = if event.keystroke.key == "left" { -1 } else { 1 };
                 if let Some(t) = self.time(cx) {
-                    let step = temporal::config(cx).step_micros;
+                    let step = temporal::config(&self.session, cx).step_micros;
                     self.emit(
                         TimeAction::Seek(TimeExpr::fixed(Timestamp(clamp(
                             i128::from(t) + i128::from(step) * direction,
@@ -304,7 +310,8 @@ impl Timeline {
                 }
             }
             "space" if self.edit.is_none() => {
-                let playing = temporal::snapshot(cx).is_some_and(|s| s.live || s.playing);
+                let snapshot = temporal::snapshot(&self.session, cx);
+                let playing = snapshot.live || snapshot.playing;
                 self.emit(
                     if playing {
                         TimeAction::Pause
@@ -324,53 +331,71 @@ impl Timeline {
 fn event_list_rows(
     events: &[Arc<TimelineEvent>],
     offset: usize,
+    session: &crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
     for event in events.iter().skip(offset).take(100) {
         let event = event.clone();
+        let session = session.clone();
         rows.push(Box::new(NavRow::new(
             format!(
                 "{} · {}",
-                temporal::display::label(event.event.ts, cx),
+                temporal::display::label(event.event.ts, &session, cx),
                 event.event.label
             ),
             "",
-            Box::new(move |cx| event_rows(event.clone(), cx)),
+            Box::new(move |cx| event_rows(event.clone(), &session, cx)),
         )));
     }
     if offset + 100 < events.len() {
         let events = events.to_vec();
+        let session = session.clone();
         rows.push(Box::new(NavRow::new(
             "More events",
             "",
-            Box::new(move |cx| event_list_rows(&events, offset + 100, cx)),
+            Box::new(move |cx| event_list_rows(&events, offset + 100, &session, cx)),
         )));
     }
     rows
 }
 
-fn event_rows(event: Arc<TimelineEvent>, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+fn event_rows(
+    event: Arc<TimelineEvent>,
+    session: &crate::Session,
+    cx: &App,
+) -> Vec<Box<dyn InspectorRow>> {
     use crate::inspector::rows::{PreviewSpec, RowAction, TextRow};
     let time = event.event.ts;
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![
         Box::new(HeaderRow::new(event.event.label.clone())),
         Box::new(TextRow::readonly(
             "Time".into(),
-            temporal::display::label(time, cx).into(),
+            temporal::display::label(time, session, cx).into(),
         )),
         Box::new(CommandRow::new(
             "Go to event time",
-            Arc::new(move |_, cx| {
-                let _ = temporal::dispatch(TimeAction::Seek(TimeExpr::fixed(time)), cx);
+            Arc::new({
+                let session = session.clone();
+                move |_, cx| {
+                    let _ =
+                        temporal::dispatch(&session, TimeAction::Seek(TimeExpr::fixed(time)), cx);
+                }
             }),
         )),
     ];
     if let Some(end) = event.end {
         rows.push(Box::new(CommandRow::new(
             "Set range to event",
-            Arc::new(move |_, cx| {
-                let _ = temporal::dispatch(TimeAction::Range(TimeRangeSpec::fixed(time..end)), cx);
+            Arc::new({
+                let session = session.clone();
+                move |_, cx| {
+                    let _ = temporal::dispatch(
+                        &session,
+                        TimeAction::Range(TimeRangeSpec::fixed(time..end)),
+                        cx,
+                    );
+                }
             }),
         )));
     }

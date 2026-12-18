@@ -96,6 +96,8 @@ pub struct SequenceControl {
     /// The channel's shared reader, re-acquired when `channel` is edited.
     #[facet(opaque)]
     reader: Option<(Entity<ChannelStatusReader>, Subscription)>,
+    #[facet(opaque)]
+    session: crate::Session,
 }
 
 /// What one render shows: the channel's declaration, its state at the
@@ -114,8 +116,13 @@ impl Shown {
 }
 
 impl SequenceControl {
-    pub fn from_config(cfg: &SequenceControlConfig, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &SequenceControlConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
+            session,
             channel: SharedString::from(cfg.channel.clone()),
             layout: cfg.layout,
             arming_stop: false,
@@ -146,10 +153,11 @@ impl SequenceControl {
         {
             return;
         }
-        self.reader = ChannelStatusReader::acquire(self.channel.clone(), cx).map(|reader| {
-            let observed = cx.observe(&reader, |_, _, cx| cx.notify());
-            (reader, observed)
-        });
+        self.reader =
+            ChannelStatusReader::acquire(self.channel.clone(), &self.session, cx).map(|reader| {
+                let observed = cx.observe(&reader, |_, _, cx| cx.notify());
+                (reader, observed)
+            });
     }
 
     /// The reader's channel and status, if the registry declares the channel.
@@ -314,7 +322,7 @@ impl SequenceControl {
             .status
             .message_at
             .filter(|_| square && message.is_some())
-            .map(|at| format_age(at, reference_time(shown.live, cx)));
+            .map(|at| format_age(at, reference_time(shown.live, &self.session, cx)));
         line.child(
             div()
                 .flex_none()
@@ -664,11 +672,11 @@ impl SequenceControl {
 
 /// The instant a message's age is measured from: now while live, the
 /// selected time while scrubbed.
-fn reference_time(live: bool, cx: &App) -> Timestamp {
+fn reference_time(live: bool, session: &crate::Session, cx: &App) -> Timestamp {
     if live {
         Timestamp::now()
     } else {
-        crate::temporal::view_time(cx).unwrap_or_else(Timestamp::now)
+        crate::temporal::view_time(session, cx).unwrap_or_else(Timestamp::now)
     }
 }
 
@@ -756,7 +764,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext};
-    use metor_db::DB;
+
     use metor_db::disruptor::Reader;
     use metor_db::msg_log::read_msg;
     use metor_proto::types::{Msg, Timestamp};
@@ -816,13 +824,14 @@ mod tests {
         cx: &'a mut VisualTestContext,
         commands: Reader,
         inspector: Rc<RefCell<Vec<InspectorRequest>>>,
+        session: crate::Session,
         _temp: tempfile::TempDir,
     }
 
     impl<'a> Rig<'a> {
         fn new(
             cx: &'a mut TestAppContext,
-            host: impl FnOnce(Arc<DB>, &mut App) -> gpui::AnyView,
+            host: impl FnOnce(crate::Session, &mut App) -> gpui::AnyView,
         ) -> Self {
             Self::with(
                 cx,
@@ -836,9 +845,9 @@ mod tests {
             cx: &'a mut TestAppContext,
             registry: SequenceRegistry,
             frames: &[(i64, Frame)],
-            host: impl FnOnce(Arc<DB>, &mut App) -> gpui::AnyView,
+            host: impl FnOnce(crate::Session, &mut App) -> gpui::AnyView,
         ) -> Self {
-            let (db, temp) = app(cx, &registry);
+            let (db, session, temp) = app(cx, &registry);
             install_status(&db, "deploy", frames);
             let inspector = Rc::new(RefCell::new(Vec::new()));
             cx.update(|cx| {
@@ -862,13 +871,14 @@ mod tests {
                 })
                 .unwrap()
                 .wal_reader();
-            let (_host, cx) = cx.add_window_view(|_, cx| Host(host(db.clone(), cx)));
+            let (_host, cx) = cx.add_window_view(|_, cx| Host(host(session.clone(), cx)));
             cx.refresh().unwrap();
             cx.run_until_parked();
             Self {
                 cx,
                 commands,
                 inspector,
+                session,
                 _temp: temp,
             }
         }
@@ -901,9 +911,14 @@ mod tests {
         }
 
         fn seek(&mut self, at: i64) {
+            let session = self.session.clone();
             self.cx.update(|_, cx| {
-                crate::temporal::dispatch(TimeAction::Seek(TimeExpr::fixed(Timestamp(at))), cx)
-                    .unwrap()
+                crate::temporal::dispatch(
+                    &session,
+                    TimeAction::Seek(TimeExpr::fixed(Timestamp(at))),
+                    cx,
+                )
+                .unwrap()
             });
             self.cx.run_until_parked();
         }
@@ -912,6 +927,7 @@ mod tests {
         /// for the tooltip, the second a double-click, and a status update
         /// repainting the control between its press and release.
         fn stop_twice(&mut self) -> (Vec<SequenceCommandKind>, Vec<SequenceCommandKind>) {
+            let session = self.session.clone();
             let stop = self.center("seq-ctl-stop");
             let cx = &mut *self.cx;
             cx.simulate_mouse_move(stop, None, Modifiers::default());
@@ -929,7 +945,7 @@ mod tests {
                 ..Default::default()
             });
             cx.update(|_, cx| {
-                let reader = ChannelStatusReader::acquire("deploy".into(), cx).unwrap();
+                let reader = ChannelStatusReader::acquire("deploy".into(), &session, cx).unwrap();
                 reader.update(cx, |_, cx| cx.notify());
             });
             cx.run_until_parked();
@@ -945,8 +961,8 @@ mod tests {
         }
     }
 
-    fn bare(_db: Arc<DB>, cx: &mut App) -> gpui::AnyView {
-        cx.new(|cx| SequenceControl::from_config(&config(), cx))
+    fn bare(session: crate::Session, cx: &mut App) -> gpui::AnyView {
+        cx.new(|cx| SequenceControl::from_config(&config(), session.clone(), cx))
             .into()
     }
 
@@ -954,10 +970,10 @@ mod tests {
     fn laid_out(
         layout: SequenceLayout,
         slot: Rc<RefCell<Option<gpui::Entity<SequenceControl>>>>,
-    ) -> impl FnOnce(Arc<DB>, &mut App) -> gpui::AnyView {
-        move |_db, cx| {
+    ) -> impl FnOnce(crate::Session, &mut App) -> gpui::AnyView {
+        move |session, cx| {
             let cfg = SequenceControlConfig { layout, ..config() };
-            let control = cx.new(|cx| SequenceControl::from_config(&cfg, cx));
+            let control = cx.new(|cx| SequenceControl::from_config(&cfg, session.clone(), cx));
             *slot.borrow_mut() = Some(control.clone());
             control.into()
         }
@@ -1024,7 +1040,7 @@ mod tests {
         assert_eq!(format_clock(-30.0), "T-00:30");
     }
 
-    fn in_dashboard(db: Arc<DB>, cx: &mut App) -> gpui::AnyView {
+    fn in_dashboard(session: crate::Session, cx: &mut App) -> gpui::AnyView {
         let widget = DashboardWidget {
             id: WidgetId(1),
             rect: WidgetRect {
@@ -1038,12 +1054,7 @@ mod tests {
             frame: true,
         };
         let blob = serde_json::json!({ "title": "t", "widgets": [widget], "zoom": 0.7 });
-        crate::views::dashboard::deserialize_dashboard(
-            crate::Session::new(db),
-            &blob.to_string(),
-            cx,
-        )
-        .into()
+        crate::views::dashboard::deserialize_dashboard(session, &blob.to_string(), cx).into()
     }
 
     #[gpui::test]
@@ -1058,8 +1069,9 @@ mod tests {
         assert!(matches!(second.as_slice(), [SequenceCommandKind::Stop]));
     }
 
-    fn in_channel_list(_db: Arc<DB>, cx: &mut App) -> gpui::AnyView {
-        cx.new(crate::views::SequenceView::new).into()
+    fn in_channel_list(session: crate::Session, cx: &mut App) -> gpui::AnyView {
+        cx.new(|cx| crate::views::SequenceView::new(session.clone(), cx))
+            .into()
     }
 
     #[gpui::test]

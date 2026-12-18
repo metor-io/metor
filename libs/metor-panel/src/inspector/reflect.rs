@@ -5,11 +5,9 @@
 //! registry's [`EntityAdapter`]. Read-back and write-back go through
 //! [`get_field`] / [`set_field`], which hide the per-type poke/peek calls so
 //! row widgets can stay generic.
-use std::sync::Arc;
 
 use facet::{Facet, FieldFlags, PokeStruct};
 use gpui::{AnyEntity, App, Entity, SharedString};
-use metor_db::DB;
 
 use crate::inspector::registry::{FieldBuildCtx, InspectorRegistry};
 use crate::inspector::rows::InspectorRow;
@@ -21,15 +19,15 @@ use crate::inspector::rows::InspectorRow;
 /// "nothing to inspect" placeholder rather than panicking.
 pub fn rows_for_any_entity(
     entity: &AnyEntity,
-    db: &Arc<DB>,
+    session: &crate::Session,
     cx: &App,
 ) -> Option<Vec<Box<dyn InspectorRow>>> {
     let registry = cx.global::<InspectorRegistry>();
     if let Some(builder) = registry.type_builder(entity.entity_type()).cloned() {
-        return Some(builder(entity.clone(), db, cx));
+        return Some(builder(entity.clone(), session, cx));
     }
     if registry.entity_adapter(entity.entity_type()).is_some() {
-        return Some(default_rows_for_any_entity(entity, db, cx));
+        return Some(default_rows_for_any_entity(entity, session, cx));
     }
     None
 }
@@ -37,10 +35,10 @@ pub fn rows_for_any_entity(
 /// Typed shortcut for callers that already have an `Entity<T>`.
 pub fn rows_for_entity<T: 'static>(
     entity: &Entity<T>,
-    db: &Arc<DB>,
+    session: &crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
-    rows_for_any_entity(&entity.clone().into_any(), db, cx).unwrap_or_default()
+    rows_for_any_entity(&entity.clone().into_any(), session, cx).unwrap_or_default()
 }
 
 /// Default field walk used when no whole-type builder is registered.
@@ -50,7 +48,7 @@ pub fn rows_for_entity<T: 'static>(
 /// (slider, checkbox, nested inspector, etc.).
 pub fn default_rows_for_any_entity(
     any_entity: &AnyEntity,
-    db: &Arc<DB>,
+    session: &crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let registry = cx.global::<InspectorRegistry>();
@@ -73,7 +71,7 @@ pub fn default_rows_for_any_entity(
             };
 
             let ctx = FieldBuildCtx {
-                db,
+                session,
                 label: SharedString::from(
                     crate::inspect::field_label(field_def).unwrap_or(field_def.name),
                 ),

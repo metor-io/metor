@@ -183,7 +183,7 @@ pub(super) fn build_option_row(
     let label = ctx.label.clone();
     let is_some = peek_option.is_some();
     let inner_shape = peek_option.def().t;
-    let db = ctx.db.clone();
+    let db = ctx.session.db().clone();
 
     let summary = if is_some {
         SharedString::from("Set")

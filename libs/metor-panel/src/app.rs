@@ -206,11 +206,10 @@ impl AppRoot {
             return;
         }
 
-        let rows = ItemRegistry::root_rows_for(self.session(cx).db(), &self.tiles, cx);
+        let rows = ItemRegistry::root_rows_for(&self.tiles, cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         if let Some(inspector) = &self.inspector {
-            let db = self.session(cx).db().clone();
-            inspector.update(cx, |inspector, _| inspector.follow_palette(db, &self.tiles));
+            inspector.update(cx, |inspector, _| inspector.follow_palette(&self.tiles));
         }
     }
 
@@ -358,7 +357,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         if let Some(rows) =
-            crate::inspector::reflect::rows_for_any_entity(entity, self.session(cx).db(), cx)
+            crate::inspector::reflect::rows_for_any_entity(entity, &self.session(cx), cx)
         {
             self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
         } else {
@@ -377,21 +376,18 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rows = crate::inspector::reflect::rows_for_any_entity(
-            &pane.clone().into_any(),
-            self.session(cx).db(),
-            cx,
-        )
-        .unwrap_or_default();
+        let session = pane.read(cx).session().clone();
+        let mut rows =
+            crate::inspector::reflect::rows_for_any_entity(&pane.clone().into_any(), &session, cx)
+                .unwrap_or_default();
         rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
-        let db = self.session(cx).db().clone();
         let on_open_inspector = crate::inspector::open_inspector(cx);
         rows.push(Box::new(crate::inspector::rows::NavRow::new(
             "Add View",
             SharedString::new_static(""),
             Box::new(move |_| {
                 crate::tiles::panels::new_panel_rows(
-                    db.clone(),
+                    session.clone(),
                     pane.clone(),
                     on_open_inspector.clone(),
                 )
@@ -510,11 +506,7 @@ impl AppRoot {
             return;
         }
 
-        let spec = crate::inspector::plot_preview::build_plot_preview(
-            self.session(cx).db().clone(),
-            traces,
-            cx,
-        );
+        let spec = crate::inspector::plot_preview::build_plot_preview(self.session(cx), traces, cx);
         let mode = InspectorMode::Anchored(action.anchor);
         let inspector = cx.new(|cx| {
             let mut insp = Inspector::with_view(spec, mode, cx);
@@ -652,7 +644,7 @@ impl Render for AppRoot {
         if let Some((item, pane, position)) = self.pending_inspector_request.take() {
             let entity = item.entity_any(cx);
             let mut rows =
-                crate::inspector::reflect::rows_for_any_entity(&entity, self.session(cx).db(), cx)
+                crate::inspector::reflect::rows_for_any_entity(&entity, &self.session(cx), cx)
                     .unwrap_or_default();
             rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
             if !rows.is_empty() {
@@ -671,7 +663,7 @@ impl Render for AppRoot {
 
         if let Some(pane) = self.pending_time_series.take() {
             let rows = crate::tiles::panels::pane_add_menu(
-                self.session(cx).db().clone(),
+                pane.read(cx).session().clone(),
                 pane,
                 crate::inspector::open_inspector(cx),
             )
@@ -1273,34 +1265,39 @@ impl AppRoot {
             .gap(px(4.0))
             .pr(px(8.0));
 
-        let time = crate::temporal::snapshot(cx);
-        let mode = if time.as_ref().is_some_and(|t| t.playing) {
+        let session = self.session(cx);
+        let time = crate::temporal::snapshot(&session, cx);
+        let mode = if time.playing {
             "Playing"
-        } else if crate::temporal::is_live(cx) {
+        } else if time.live {
             "Live"
         } else {
             "Paused"
         };
-        let config = crate::temporal::config(cx);
+        let config = crate::temporal::config(&session, cx);
         let view_label = if mode == "Live" {
             "Live".to_string()
         } else {
             format!(
                 "{mode} {}",
-                crate::temporal::view_time(cx)
-                    .map(|t| crate::temporal::display::label(t, cx))
+                time.context
+                    .view
+                    .map(|t| crate::temporal::display::label(t, &session, cx))
                     .unwrap_or_else(|| "Unavailable".into())
             )
         };
         right = right.child(
             Self::titlebar_segment(theme, "global-view-time")
                 .child(SharedString::from(view_label))
-                .tooltip(|_, cx| {
-                    let c = crate::temporal::config(cx);
-                    let text = crate::temporal::view_time(cx)
-                        .map(|t| crate::temporal::model::timestamp_text(t, &c.timezone))
-                        .unwrap_or_else(|| "Unavailable".into());
-                    metor_gpui::TooltipText::build(text.into(), cx)
+                .tooltip({
+                    let session = session.clone();
+                    move |_, cx| {
+                        let c = crate::temporal::config(&session, cx);
+                        let text = crate::temporal::view_time(&session, cx)
+                            .map(|t| crate::temporal::model::timestamp_text(t, &c.timezone))
+                            .unwrap_or_else(|| "Unavailable".into());
+                        metor_gpui::TooltipText::build(text.into(), cx)
+                    }
                 })
                 .on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
                     crate::temporal::picker::open(
@@ -1324,16 +1321,24 @@ impl AppRoot {
                 Self::titlebar_segment(theme, "time-go-live")
                     .child(metor_gpui::Icon::SkipForward.svg(14.0, theme.text_secondary))
                     .tooltip(|_, cx| metor_gpui::TooltipText::build("Go live".into(), cx))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        let _ = crate::temporal::dispatch(crate::temporal::TimeAction::Live, cx);
+                    .on_mouse_down(gpui::MouseButton::Left, {
+                        let session = session.clone();
+                        move |_, _, cx| {
+                            let _ = crate::temporal::dispatch(
+                                &session,
+                                crate::temporal::TimeAction::Live,
+                                cx,
+                            );
+                        }
                     }),
             );
         }
         right = right.child(
             Self::titlebar_segment(theme, "global-time-range")
-                .child(SharedString::from(time.as_ref().map_or_else(
-                    || config.range.to_string(),
-                    |t| crate::temporal::display::range(config.range, &config, &t.context),
+                .child(SharedString::from(crate::temporal::display::range(
+                    config.range,
+                    &config,
+                    &time.context,
                 )))
                 .child(metor_gpui::Icon::ChevronDown.svg(10.0, theme.text_secondary))
                 .on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
@@ -1375,7 +1380,7 @@ impl AppRoot {
                     )
                 })
                 .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
-                    if crate::temporal::dispatch(action.clone(), cx).is_err() {
+                    if crate::temporal::dispatch(&session, action.clone(), cx).is_err() {
                         crate::temporal::picker::open(
                             None,
                             InspectorMode::Anchored(event.position),
@@ -1912,7 +1917,7 @@ impl PanelApp {
         } = self;
 
         let db = db.expect("session selected before DB services start");
-        let session = Session::new(db.clone());
+        let session = Session::new(db.clone(), cx);
         session.install(cx);
         cx.set_global(RunningDatabase(session.clone(), offline));
         let tasks = crate::background_tasks::BackgroundTasks::default();
@@ -1932,7 +1937,8 @@ impl PanelApp {
         cx.set_global(tasks.clone());
         let leader = cx.global::<crate::config::PanelConfig>().leader.clone();
         edits::init(cx);
-        crate::temporal::TemporalController::init(db.clone(), cx)
+        session
+            .temporal()
             .update(cx, |c, cx| c.set_session_lookback(session_lookback, cx));
         ItemRegistry::init(cx);
         let evicts = storage_session.as_ref().is_some_and(|s| s.is_cache());
@@ -1944,7 +1950,7 @@ impl PanelApp {
             cx,
         );
         crate::temporal::picker::register(cx);
-        crate::inspector::registry::InspectorRegistry::init(db.clone(), cx);
+        crate::inspector::registry::InspectorRegistry::init(cx);
         crate::views::dashboard::WidgetRegistry::init(cx);
         crate::dynamic::expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
@@ -2034,7 +2040,7 @@ impl PanelApp {
                 cx.notify();
             });
         })));
-        crate::inspector::palette::register_builtin_providers(db.clone(), cx);
+        crate::inspector::palette::register_builtin_providers(cx);
 
         // Consumer extensions: register custom palette providers, run
         // init hooks, then build overlays. All happen after the built-in
@@ -2529,19 +2535,18 @@ mod window_tests {
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
             crate::inspector::edits::init(cx);
-            crate::temporal::TemporalController::init(db.clone(), cx);
+            let session = crate::Session::new(db.clone(), cx);
             cx.bind_keys([key_binding("secondary-w", ClosePane, None, cx)]);
             let tiles = cx.new(|cx| {
                 let items = (0..tabs).map(|_| item("tab", cx)).collect();
-                let mut tiles = TileGroup::new(items, crate::Session::for_tests(), cx);
+                let mut tiles = TileGroup::new(items, session.clone(), cx);
                 let first = tiles.panes()[0].clone();
-                let right = cx
-                    .new(|cx| Pane::new(Some(item("right", cx)), crate::Session::for_tests(), cx));
+                let right = cx.new(|cx| Pane::new(Some(item("right", cx)), session.clone(), cx));
                 tiles.split_pane(&first, right, SplitDirection::Right, cx);
                 tiles
             });
             let opened = crate::workspace::open_panel_window(
-                crate::Session::new(db),
+                session.clone(),
                 bounds,
                 Some(tiles.clone()),
                 false,

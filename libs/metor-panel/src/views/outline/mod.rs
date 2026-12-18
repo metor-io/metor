@@ -73,9 +73,9 @@ pub struct ComponentOutline {
 }
 
 impl ComponentOutline {
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let table = cx.new(|cx| Table::new(OutlineDelegate::new(db, cx)));
+        let table = cx.new(|cx| Table::new(OutlineDelegate::new(session, cx)));
         let filter = cx.new(|cx| FilterBar::new("Filter components…", focus_handle.clone(), cx));
         cx.subscribe(&filter, |this, bar, event, cx| {
             if matches!(event, FilterBarEvent::Changed) {
@@ -493,7 +493,7 @@ pub fn default_columns() -> OutlineColumns {
 /// they produce; the flat list is rebuilt on every change rather than per
 /// frame, since a render only indexes into it.
 pub struct OutlineDelegate {
-    db: Arc<DB>,
+    session: crate::Session,
     tree: Arc<ComponentNode>,
     disclosure: Disclosure,
     query: Query,
@@ -521,10 +521,10 @@ pub struct OutlineDelegate {
 }
 
 impl OutlineDelegate {
-    fn new(db: Arc<DB>, cx: &mut Context<Table<Self>>) -> Self {
-        let watcher = Self::spawn_watcher(db.clone(), cx);
+    fn new(session: crate::Session, cx: &mut Context<Table<Self>>) -> Self {
+        let watcher = Self::spawn_watcher(session.db().clone(), cx);
         Self {
-            db,
+            session,
             tree: build_tree_root(),
             disclosure: Disclosure::default(),
             query: Query::default(),
@@ -563,7 +563,7 @@ impl OutlineDelegate {
     }
 
     fn reflatten(&mut self, cx: &mut Context<Table<Self>>) {
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         self.rows = flatten(
             &self.tree,
             &Layout {
@@ -684,7 +684,7 @@ impl OutlineDelegate {
     fn table_configs(&self, row: &OutlineRow) -> Vec<(SharedString, PivotTableConfig)> {
         let node = &row.node;
         let mut out = Vec::new();
-        if let Some(frame) = frame_type(&self.db, node) {
+        if let Some(frame) = frame_type(self.session.db(), node) {
             out.push((
                 SharedString::from(format!("Open all {frame} frames as table")),
                 PivotTableConfig {
@@ -845,7 +845,7 @@ impl OutlineDelegate {
         }
         match (row.node.component_id, &row.kind) {
             (Some(id), _) => rows.extend(component_rows(
-                self.db.clone(),
+                self.session.clone(),
                 id,
                 row.node.full_name.clone(),
             )),
@@ -1059,11 +1059,12 @@ impl OutlineDelegate {
         id: ComponentId,
         cx: &mut Context<Table<Self>>,
     ) -> Entity<ComponentValueStrip> {
-        live_strip(&self.db, &mut self.strips, id, cx)
+        live_strip(&self.session, &mut self.strips, id, cx)
     }
 
     fn sparkline(&mut self, id: ComponentId, cx: &mut Context<Table<Self>>) -> Entity<LinePlot> {
-        let db = self.db.clone();
+        let session = self.session.clone();
+        let db = session.db().clone();
         let line_colors = theme(cx).line_colors;
         let elements = element_count(&db, id);
         self.sparks.get_or_create(id, || {
@@ -1074,7 +1075,7 @@ impl OutlineDelegate {
                     t
                 })
                 .collect();
-            let plot = cx.new(|cx| LinePlot::new(db.clone(), cx));
+            let plot = cx.new(|cx| LinePlot::new(session.clone(), cx));
             plot.update(cx, |plot, cx| plot.bind_traces(traces, cx));
             plot
         })
@@ -1190,7 +1191,11 @@ impl OutlineDelegate {
                 cx.stop_propagation();
             }),
         );
-        if let Some(id) = row.node.component_id.filter(|&id| expands(&self.db, id)) {
+        if let Some(id) = row
+            .node
+            .component_id
+            .filter(|&id| expands(self.session.db(), id))
+        {
             cell = cell.on_mouse_move(shift_hover_listener(id, SmallVec::new()));
         }
         cell.into_any_element()
@@ -1218,15 +1223,15 @@ impl OutlineDelegate {
         let Some(id) = row.node.component_id else {
             return self.render_note(count_label(row.component_count, "component"), cx);
         };
-        if let Some(label) = collapsed_label(&self.db, id) {
+        if let Some(label) = collapsed_label(self.session.db(), id) {
             return self.render_note(label, cx);
         }
 
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         let strip = self.strip(id, cx);
         let click = edit_click(db.clone(), id, row.node.full_name.clone());
         let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
-        behavior.on_element_right_click = Some(strip_menu(db.clone(), id));
+        behavior.on_element_right_click = Some(strip_menu(self.session.clone(), id));
         strip.update(cx, |s, cx| s.set_behavior(behavior, cx));
 
         // The strip wraps its element boxes; inside a fixed-height row a
@@ -1309,7 +1314,7 @@ impl OutlineDelegate {
             .enumerate()
             .map(|(field_ix, (field, &n))| {
                 field_cell(
-                    &self.db,
+                    &self.session,
                     &mut self.strips,
                     instance,
                     field_ix,
@@ -1409,18 +1414,25 @@ impl TableDelegate for OutlineDelegate {
                 div().into_any_element()
             }
             Col::Unit => {
-                let unit = row.node.component_id.and_then(|id| unit(&self.db, id));
+                let unit = row
+                    .node
+                    .component_id
+                    .and_then(|id| unit(self.session.db(), id));
                 self.render_text(unit, cx)
             }
             Col::Type => {
                 let ty = row
                     .node
                     .component_id
-                    .and_then(|id| type_label(&self.db, id));
+                    .and_then(|id| type_label(self.session.db(), id));
                 self.render_text(ty, cx)
             }
             Col::Sparkline => {
-                let Some(id) = row.node.component_id.filter(|&id| expands(&self.db, id)) else {
+                let Some(id) = row
+                    .node
+                    .component_id
+                    .filter(|&id| expands(self.session.db(), id))
+                else {
                     return div().into_any_element();
                 };
                 let plot = self.sparkline(id, cx);
@@ -1560,7 +1572,12 @@ mod tests {
         let table = cx.update(|_, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             crate::inspector::edits::init(cx);
-            cx.new(|cx| Table::new(OutlineDelegate::new(db.clone(), cx)))
+            cx.new(|cx| {
+                Table::new(OutlineDelegate::new(
+                    crate::Session::new(db.clone(), cx),
+                    cx,
+                ))
+            })
         });
         cx.run_until_parked();
         table

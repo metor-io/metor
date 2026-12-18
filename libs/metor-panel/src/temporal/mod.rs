@@ -6,8 +6,9 @@ pub(crate) mod samples;
 #[cfg(test)]
 mod tests;
 
+use crate::Session;
 pub use display::TimeDisplay;
-use gpui::{App, AppContext, Context, Entity, Global};
+use gpui::{App, AppContext, Context, Entity};
 use metor_db::{Component, DB};
 use metor_proto::types::{ComponentId, Timestamp};
 pub use model::{Anchor, DEFAULT_SESSION_LOOKBACK, T0, TimeContext, TimeExpr, TimeRangeSpec};
@@ -90,19 +91,24 @@ pub struct TemporalController {
     last_notify: Instant,
     last_bounds: Instant,
     bounds_busy: bool,
+    /// Counts published snapshots, so a reader can tell whether one moved.
+    pub(crate) published_revision: u64,
     _bounds: gpui::Task<()>,
     _tick: gpui::Task<()>,
 }
-struct TemporalGlobal(Entity<TemporalController>);
-impl Global for TemporalGlobal {}
 
-/// Temporal changes for consumers which need a global observation.
-#[derive(Default)]
-pub(crate) struct TemporalRevision(pub u64);
-impl Global for TemporalRevision {}
+/// What a session's clock tells the views that follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporalEvent {
+    /// The published snapshot changed. Views that show time repaint on
+    /// this; a full window refresh would also re-lay-out every cached pane
+    /// that doesn't.
+    Revised,
+    /// Plots were asked to line their x ranges up with each other.
+    SyncPlots,
+}
 
-#[derive(Default)]
-pub(crate) struct PlotSync(pub u64);
+impl gpui::EventEmitter<TemporalEvent> for TemporalController {}
 
 /// Tick spacing when no display reports a refresh rate.
 const FALLBACK_FRAME: Duration = Duration::from_micros(16_667);
@@ -143,13 +149,9 @@ fn frame_interval(cx: &App) -> Duration {
         .min()
         .unwrap_or(FALLBACK_FRAME)
 }
-impl Global for PlotSync {}
-
 impl TemporalController {
-    pub fn init(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
-        if let Some(g) = cx.try_global::<TemporalGlobal>() {
-            return g.0.clone();
-        }
+    /// Start the clock for `db`'s session.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
         let controller = cx.new(|cx: &mut Context<Self>| {
             let tick = cx.spawn(async move |this, cx| {
                 let mut last_tick = Instant::now();
@@ -218,11 +220,11 @@ impl TemporalController {
                 last_notify: Instant::now(),
                 last_bounds: Instant::now() - Duration::from_secs(1),
                 bounds_busy: false,
+                published_revision: 0,
                 _bounds: gpui::Task::ready(()),
                 _tick: tick,
             }
         });
-        cx.set_global(TemporalGlobal(controller.clone()));
         controller.update(cx, |this, cx| this.tick(Instant::now(), cx));
         controller
     }
@@ -333,12 +335,8 @@ impl TemporalController {
         self.snapshot.playing = self.playback.is_some();
         if self.published.as_ref() != Some(&self.snapshot) {
             self.published = Some(self.snapshot.clone());
-            let revision = cx
-                .try_global::<TemporalRevision>()
-                .map_or(1, |r| r.0.wrapping_add(1));
-            // Views that show time observe this revision; a full window
-            // refresh would also re-lay-out every cached pane that doesn't.
-            cx.set_global(TemporalRevision(revision));
+            self.published_revision = self.published_revision.wrapping_add(1);
+            cx.emit(TemporalEvent::Revised);
             self.last_notify = now;
             cx.notify();
         } else if now.saturating_duration_since(self.last_notify) >= IDLE_TICK {
@@ -475,12 +473,7 @@ impl TemporalController {
                 self.pause_if_playing();
                 self.last_bounds = Instant::now() - Duration::from_secs(1);
             }
-            TimeAction::SyncPlots => {
-                let revision = cx
-                    .try_global::<PlotSync>()
-                    .map_or(1, |v| v.0.wrapping_add(1));
-                cx.set_global(PlotSync(revision));
-            }
+            TimeAction::SyncPlots => cx.emit(TemporalEvent::SyncPlots),
             TimeAction::WallClock => {
                 self.config.wall_clock = true;
                 self.config.source_clock = None;
@@ -613,48 +606,44 @@ pub enum TimeAction {
     WallClock,
     SyncPlots,
 }
-pub fn controller(cx: &App) -> Option<Entity<TemporalController>> {
-    cx.try_global::<TemporalGlobal>().map(|g| g.0.clone())
+pub fn dispatch(session: &Session, action: TimeAction, cx: &mut App) -> Result<(), String> {
+    session.temporal().update(cx, |c, cx| c.apply(action, cx))
 }
-pub fn dispatch(action: TimeAction, cx: &mut App) -> Result<(), String> {
-    controller(cx)
-        .ok_or("Time controller unavailable")?
-        .update(cx, |c, cx| c.apply(action, cx))
+pub fn snapshot(session: &Session, cx: &App) -> TemporalSnapshot {
+    session.temporal().read(cx).snapshot.clone()
 }
-pub fn snapshot(cx: &App) -> Option<TemporalSnapshot> {
-    controller(cx).map(|c| c.read(cx).snapshot.clone())
+pub fn view_time(session: &Session, cx: &App) -> Option<Timestamp> {
+    session.temporal().read(cx).snapshot.context.view
 }
-pub fn view_time(cx: &App) -> Option<Timestamp> {
-    snapshot(cx).and_then(|s| s.context.view)
-}
-pub fn is_live(cx: &App) -> bool {
-    snapshot(cx).is_none_or(|s| s.live)
+pub fn is_live(session: &Session, cx: &App) -> bool {
+    session.temporal().read(cx).snapshot.live
 }
 /// The instant a plot's relative time labels count from: the time controls'
 /// T0, or `fallback` (the plot's earliest loaded sample) when there is none.
-pub(crate) fn plot_origin(cx: &App, fallback: impl FnOnce() -> Option<f64>) -> Option<f64> {
-    let origin = controller(cx).and_then(|c| {
-        let c = c.read(cx);
-        display::origin(&c.config, &c.snapshot.context)
-    });
+pub(crate) fn plot_origin(
+    session: &Session,
+    cx: &App,
+    fallback: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    let c = session.temporal().read(cx);
+    let origin = display::origin(&c.config, &c.snapshot.context);
     origin.map(|t| t.0 as f64).or_else(fallback)
 }
-pub fn config(cx: &App) -> TemporalConfig {
-    controller(cx)
-        .map(|c| c.read(cx).config.clone())
-        .unwrap_or_default()
+pub fn config(session: &Session, cx: &App) -> TemporalConfig {
+    session.temporal().read(cx).config.clone()
 }
 
 pub(crate) fn paint_playhead(
     area: gpui::Bounds<gpui::Pixels>,
     x: (f64, f64),
+    session: &Session,
     window: &mut gpui::Window,
     cx: &App,
 ) {
-    if is_live(cx) {
+    if is_live(session, cx) {
         return;
     }
-    let Some(t) = view_time(cx) else {
+    let Some(t) = view_time(session, cx) else {
         return;
     };
     let fraction = (t.0 as f64 - x.0) / (x.1 - x.0);
@@ -673,10 +662,8 @@ pub(crate) fn paint_playhead(
     ));
 }
 
-pub(crate) fn save_layout(cx: &App) -> metor_proto_wkt::TemporalLayout {
-    let c = controller(cx)
-        .map(|c| c.read(cx).saved())
-        .unwrap_or_default();
+pub(crate) fn save_layout(session: &Session, cx: &App) -> metor_proto_wkt::TemporalLayout {
+    let c = session.temporal().read(cx).saved();
     metor_proto_wkt::TemporalLayout {
         version: c.version,
         view_time: c.view.to_string(),
@@ -697,7 +684,11 @@ pub(crate) fn save_layout(cx: &App) -> metor_proto_wkt::TemporalLayout {
     }
 }
 
-pub(crate) fn restore_layout(saved: &metor_proto_wkt::TemporalLayout, cx: &mut App) {
+pub(crate) fn restore_layout(
+    session: &Session,
+    saved: &metor_proto_wkt::TemporalLayout,
+    cx: &mut App,
+) {
     let parse = || -> Result<TemporalConfig, String> {
         if !(1..=TEMPORAL_VERSION).contains(&saved.version) {
             return Err("Unsupported temporal version".into());
@@ -729,16 +720,14 @@ pub(crate) fn restore_layout(saved: &metor_proto_wkt::TemporalLayout, cx: &mut A
             step_micros: saved.step_micros,
         })
     };
-    if let Ok(config) = parse()
-        && let Some(c) = controller(cx)
-    {
-        c.update(cx, |c, cx| c.restore(config, cx));
+    if let Ok(config) = parse() {
+        session.temporal().update(cx, |c, cx| c.restore(config, cx));
     }
 }
 
-pub(crate) fn legacy_range(cx: &App) -> String {
+pub(crate) fn legacy_range(session: &Session, cx: &App) -> String {
     use crate::views::time_series::time_range::{Offset, TimeRangeBehavior};
-    let range = config(cx).range;
+    let range = config(session, cx).range;
     let old = |expr: TimeExpr| match (expr.anchor, expr.offset) {
         (Anchor::DataStart, n) if n >= 0 => Some(Offset::Earliest(Duration::from_micros(n as u64))),
         (Anchor::DataEnd, n) if n <= 0 => {
@@ -749,7 +738,7 @@ pub(crate) fn legacy_range(cx: &App) -> String {
     };
     if let (Some(start), Some(end)) = (old(range.start), old(range.end)) {
         TimeRangeBehavior { start, end }.to_string()
-    } else if let Some(r) = snapshot(cx).and_then(|s| s.range) {
+    } else if let Some(r) = snapshot(session, cx).range {
         TimeRangeBehavior {
             start: Offset::Fixed(r.start),
             end: Offset::Fixed(r.end),
@@ -763,25 +752,17 @@ pub(crate) fn legacy_range(cx: &App) -> String {
 pub(crate) fn resolve_range(
     override_: &crate::views::time_series::Override<crate::views::time_series::TimeRangeBehavior>,
     extent: Range<Timestamp>,
+    session: &Session,
     cx: &App,
 ) -> Option<Range<Timestamp>> {
-    if let Some(s) = snapshot(cx) {
-        match override_ {
-            crate::views::time_series::Override::Auto => s.range,
-            crate::views::time_series::Override::Custom(range) => {
-                let mut context = s.context;
-                context.extent = Some(extent);
-                TimeRangeSpec::from(*range).resolve(&context).ok()
-            }
+    let s = snapshot(session, cx);
+    match override_ {
+        crate::views::time_series::Override::Auto => s.range,
+        crate::views::time_series::Override::Custom(range) => {
+            let mut context = s.context;
+            context.extent = Some(extent);
+            TimeRangeSpec::from(*range).resolve(&context).ok()
         }
-    } else {
-        Some(
-            override_
-                .as_custom()
-                .copied()
-                .unwrap_or_default()
-                .calculate_range(extent.start, extent.end),
-        )
     }
 }
 
@@ -806,7 +787,8 @@ mod live_head_tests {
             .with_state(|state| state.get_component(id).cloned())
             .unwrap();
         cx.update(|cx| {
-            let controller = TemporalController::init(db, cx);
+            let session = crate::Session::new(db, cx);
+            let controller = session.temporal().clone();
             controller.update(cx, |controller, cx| {
                 // Model bounds discovered from the archive before any data is resident.
                 controller.bounds_busy = true;

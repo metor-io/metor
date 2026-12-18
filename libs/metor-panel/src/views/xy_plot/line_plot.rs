@@ -71,7 +71,7 @@ pub struct XyLinePlot {
     pub custom_title: Override<SharedString>,
 
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -91,7 +91,8 @@ pub struct XyLinePlot {
 }
 
 impl XyLinePlot {
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         cx.observe_self(Self::reconcile).detach();
         Self {
             traces: Vec::new(),
@@ -101,7 +102,7 @@ impl XyLinePlot {
             y_max_override: Override::Auto,
             custom_title: Override::Auto,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             tracking: HashMap::new(),
             tasks: HashMap::new(),
             inputs: Default::default(),
@@ -116,8 +117,8 @@ impl XyLinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.x_source.resolve(&self.db, cx);
-                t.y_source.resolve(&self.db, cx);
+                t.x_source.resolve(self.session.db(), cx);
+                t.y_source.resolve(self.session.db(), cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -141,14 +142,14 @@ impl XyLinePlot {
     }
 
     pub fn db(&self) -> &Arc<DB> {
-        &self.db
+        self.session.db()
     }
 
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.x_source.resolve(&self.db, cx);
-                trace.y_source.resolve(&self.db, cx);
+                trace.x_source.resolve(self.session.db(), cx);
+                trace.y_source.resolve(self.session.db(), cx);
             });
         }
 
@@ -156,7 +157,7 @@ impl XyLinePlot {
 
         for id in self.inputs.changed(
             &self.traces,
-            &self.db,
+            self.session.db(),
             |trace| {
                 vec![
                     (trace.x_source.id(), trace.x_element_index),
@@ -169,7 +170,7 @@ impl XyLinePlot {
             self.tasks.remove(&id);
         }
 
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         reconcile_trackers(
             &self.traces,
             &mut self.tracking,
@@ -362,7 +363,7 @@ impl XyLinePlot {
 
 impl Render for XyLinePlot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let range = crate::temporal::snapshot(cx).and_then(|snapshot| snapshot.range);
+        let range = crate::temporal::snapshot(&self.session, cx).range;
         if let Some(range) = &range {
             for trace in &self.traces {
                 if !trace.read(cx).visible {
@@ -437,8 +438,8 @@ impl XyLinePlot {
 impl NumericLinePlot for XyLinePlot {
     type Trace = XyTrace;
 
-    fn with_traces(db: Arc<DB>, traces: Vec<XyTrace>, cx: &mut Context<Self>) -> Self {
-        let mut lp = Self::new(db, cx);
+    fn with_traces(session: crate::Session, traces: Vec<XyTrace>, cx: &mut Context<Self>) -> Self {
+        let mut lp = Self::new(session, cx);
         lp.bind_traces(traces, cx);
         lp
     }

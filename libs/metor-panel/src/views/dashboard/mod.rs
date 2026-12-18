@@ -12,7 +12,6 @@ use gpui::{
     App, Bounds, Context, Entity, IntoElement, Pixels, Point, Render, SharedString, Size, Window,
     div, point, prelude::*, px, size,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use crate::inspector::rows::{
@@ -449,9 +448,8 @@ pub fn widget_rows(
 ) -> Option<Vec<Box<dyn InspectorRow>>> {
     let this = dashboard.read(cx);
     let live = this.widget_live.get(&widget_id)?;
-    let mut rows =
-        crate::inspector::reflect::rows_for_any_entity(&live.inspect, this.session.db(), cx)
-            .unwrap_or_default();
+    let mut rows = crate::inspector::reflect::rows_for_any_entity(&live.inspect, &this.session, cx)
+        .unwrap_or_default();
     rows.push(Box::new(BoolRow::dynamic(
         "Frame",
         Arc::new({
@@ -501,7 +499,7 @@ pub fn widget_rows(
 /// edit mode, zoom, rename.
 pub fn dashboard_rows(
     dashboard: Entity<DashboardPanel>,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
@@ -511,8 +509,8 @@ pub fn dashboard_rows(
         SharedString::new_static(""),
         {
             let dashboard = dashboard.clone();
-            let db = db.clone();
-            Box::new(move |_| add_widget_rows(dashboard.clone(), db.clone()))
+            let session = session.clone();
+            Box::new(move |_| add_widget_rows(dashboard.clone(), session.clone()))
         },
     )));
 
@@ -655,12 +653,12 @@ impl DashboardPanel {
             .iter()
             .map(|&(label, icon, entry)| {
                 let dashboard = cx.entity();
-                let db = self.session.db().clone();
+                let session = self.session.clone();
                 crate::tiles::starter::StarterCard {
                     label,
                     icon,
                     on_click: Box::new(move |_, window, cx| {
-                        add_widget_menu(dashboard.clone(), db.clone())
+                        add_widget_menu(dashboard.clone(), session.clone())
                             .open_entry(entry, window, cx);
                     }),
                 }
@@ -670,12 +668,12 @@ impl DashboardPanel {
             what: "widgets",
             on_click: Box::new({
                 let dashboard = cx.entity();
-                let db = self.session.db().clone();
+                let session = self.session.clone();
                 move |_, window, cx| {
                     let Some(open) = crate::inspector::open_inspector(cx) else {
                         return;
                     };
-                    let rows = add_widget_rows(dashboard.clone(), db.clone());
+                    let rows = add_widget_rows(dashboard.clone(), session.clone());
                     open(
                         crate::inspector::InspectorRequest {
                             rows,
@@ -692,13 +690,16 @@ impl DashboardPanel {
 }
 
 /// The shared "add view" menu aimed at `dashboard`.
-fn add_widget_rows(dashboard: Entity<DashboardPanel>, db: Arc<DB>) -> Vec<Box<dyn InspectorRow>> {
-    add_widget_menu(dashboard, db).rows()
+fn add_widget_rows(
+    dashboard: Entity<DashboardPanel>,
+    session: crate::Session,
+) -> Vec<Box<dyn InspectorRow>> {
+    add_widget_menu(dashboard, session).rows()
 }
 
-fn add_widget_menu(dashboard: Entity<DashboardPanel>, db: Arc<DB>) -> AddMenu {
+fn add_widget_menu(dashboard: Entity<DashboardPanel>, session: crate::Session) -> AddMenu {
     AddMenu {
-        db,
+        session,
         host: Host::Dashboard,
         sink: Arc::new(move |kind, config, cx| {
             dashboard.update(cx, |this, cx| {
@@ -932,7 +933,7 @@ impl crate::inspector::target::InspectHost for Entity<DashboardPanel> {
     }
 
     fn host_rows(&self, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-        dashboard_rows(self.clone(), self.read(cx).session.db().clone(), cx)
+        dashboard_rows(self.clone(), self.read(cx).session.clone(), cx)
     }
 
     fn observe(&self, changed: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription {
@@ -1013,6 +1014,8 @@ fn next_widget_id(widgets: &[DashboardWidget]) -> u64 {
 /// Fixtures for tests that need a dashboard with live widgets.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::sync::Arc;
+
     use super::*;
 
     struct Blank;
@@ -1029,10 +1032,10 @@ pub(crate) mod test_support {
 
     /// The theme and registries a dashboard reads, plus a `blank_test` kind
     /// whose widgets paint nothing and inspect as themselves.
-    pub(crate) fn install(db: &Arc<DB>, cx: &mut App) {
+    pub(crate) fn install(cx: &mut App) {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         WidgetRegistry::init(cx);
-        crate::inspector::registry::InspectorRegistry::init(db.clone(), cx);
+        crate::inspector::registry::InspectorRegistry::init(cx);
         let spec = WidgetSpec::new(
             (100.0, 100.0),
             |_| "Blank".into(),
@@ -1082,6 +1085,10 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use metor_db::DB;
+
     use super::*;
 
     /// Dashboards saved before zoom existed open at 1:1, not at the zero a
@@ -1182,12 +1189,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let (dashboard, cx) = cx.add_window_view(|_, cx| {
-            test_support::install(&db, cx);
+            test_support::install(cx);
             let widgets = test_support::two_blank_widgets();
             DashboardPanel {
                 next_id: next_widget_id(&widgets),
                 widgets,
-                ..DashboardPanel::new(crate::Session::new(db), cx)
+                ..DashboardPanel::new(crate::Session::new(db, cx), cx)
             }
         });
         cx.refresh().unwrap();
@@ -1248,8 +1255,8 @@ mod tests {
         assert_eq!(ids, [2]);
 
         cx.update(|window, cx| {
-            let db = dashboard.read(cx).session.db().clone();
-            let mut rows = dashboard_rows(dashboard.clone(), db, cx);
+            let session = dashboard.read(cx).session.clone();
+            let mut rows = dashboard_rows(dashboard.clone(), session, cx);
             let row = rows.iter_mut().find(|r| r.label() == "Edit Mode").unwrap();
             row.activate(window, cx);
             assert!(dashboard.read(cx).editing);
@@ -1327,7 +1334,7 @@ mod tests {
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let opened: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
         let (_dashboard, cx) = cx.add_window_view(|_, cx| {
-            test_support::install(&db, cx);
+            test_support::install(cx);
             let opened = opened.clone();
             cx.set_global(crate::inspector::OpenInspectorGlobal(Arc::new(
                 move |request, _, _| {
@@ -1336,7 +1343,7 @@ mod tests {
                         .push(request.rows.iter().map(|r| r.label().to_string()).collect());
                 },
             )));
-            DashboardPanel::new(crate::Session::new(db.clone()), cx)
+            DashboardPanel::new(crate::Session::new(db.clone(), cx), cx)
         });
         cx.run_until_parked();
 
@@ -1393,8 +1400,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let cx = cx.add_empty_window();
-        let dashboard = cx
-            .update(|_, cx| cx.new(|cx| DashboardPanel::new(crate::Session::new(db.clone()), cx)));
+        let dashboard = cx.update(|_, cx| {
+            cx.new(|cx| DashboardPanel::new(crate::Session::new(db.clone(), cx), cx))
+        });
         let run = |label: &str, cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 let mut rows = zoom_rows(dashboard.clone());
@@ -1409,7 +1417,7 @@ mod tests {
         run("Zoom Out", cx);
         assert_eq!(run("Actual Size", cx), 1.0);
         let labels: Vec<String> = cx.update(|_, cx| {
-            dashboard_rows(dashboard.clone(), db.clone(), cx)
+            dashboard_rows(dashboard.clone(), dashboard.read(cx).session.clone(), cx)
                 .iter()
                 .map(|r| r.label().to_string())
                 .collect()

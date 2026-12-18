@@ -10,13 +10,11 @@
 use crate::theme::PanelThemeExt;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EntityId, Focusable, IntoElement, Render, SharedString,
     Subscription, WeakEntity, Window, div, prelude::*, px,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use crate::inspector::rows::{
@@ -82,7 +80,6 @@ struct Shown {
 }
 
 pub struct InspectorPane {
-    db: Arc<DB>,
     pinned: Option<Pin>,
     shown: Option<Shown>,
     inspector: Option<Entity<Inspector>>,
@@ -98,12 +95,10 @@ pub struct InspectorPane {
 impl InspectorPane {
     pub fn from_config(
         _cfg: InspectorPaneConfig,
-        session: crate::Session,
+        _session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
         Self {
-            db,
             pinned: None,
             shown: None,
             inspector: None,
@@ -219,9 +214,10 @@ impl InspectorPane {
 
         let child = shown.and_then(|shown| shown.child);
         let pick = self.picker(cx);
-        let rows = item_rows(&*item, child, &pick, &self.db, cx);
+        // The inspected pane's session, which may not be this pane's.
+        let session = pane.read(cx).session().clone();
+        let rows = item_rows(&*item, child, &pick, &session, cx);
         let dirty = self.dirty.clone();
-        let db = self.db.clone();
         let inspector = cx.new(|cx| {
             let mut inspector = Inspector::new(rows, InspectorMode::Inline, cx);
             inspector.set_persistent();
@@ -230,7 +226,7 @@ impl InspectorPane {
                     return None;
                 }
                 let (_, item) = target.resolve(cx)?;
-                Some(item_rows(&*item, child, &pick, &db, cx))
+                Some(item_rows(&*item, child, &pick, &session, cx))
             }));
             inspector
         });
@@ -372,14 +368,14 @@ fn item_rows(
     item: &dyn PaneItemHandle,
     child: Option<u64>,
     pick: &PickChild,
-    db: &Arc<DB>,
+    session: &crate::Session,
     cx: &App,
 ) -> Vec<Box<dyn InspectorRow>> {
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
     let title = item.tab_title(cx);
     let Some(host) = item.inspect_host() else {
         rows.push(Box::new(HeaderRow::new(title)));
-        match crate::inspector::reflect::rows_for_any_entity(&item.entity_any(cx), db, cx) {
+        match crate::inspector::reflect::rows_for_any_entity(&item.entity_any(cx), session, cx) {
             Some(own) if !own.is_empty() => rows.extend(own),
             _ => rows.push(Box::new(TextRow::readonly(
                 "Nothing to inspect".into(),
@@ -472,6 +468,10 @@ impl InspectorRow for ChildRow {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use metor_db::DB;
+
     use super::*;
     use crate::views::dashboard::{DashboardPanel, WidgetKind, WidgetRegistry, test_support};
 
@@ -489,14 +489,14 @@ mod tests {
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let mut fixture = None;
         let (pane, cx) = cx.add_window_view(|_, cx| {
-            test_support::install(&db, cx);
-            let session = crate::Session::new(db.clone());
+            test_support::install(cx);
+            let session = crate::Session::new(db.clone(), cx);
             let dashboard = test_support::dashboard(&session, cx);
             let dashboard_pane =
                 cx.new(|cx| Pane::new(Some(Box::new(dashboard.clone())), session.clone(), cx));
             target::select_pane(&dashboard_pane, cx);
             fixture = Some((dashboard, dashboard_pane));
-            InspectorPane::from_config(InspectorPaneConfig {}, crate::Session::new(db.clone()), cx)
+            InspectorPane::from_config(InspectorPaneConfig {}, session.clone(), cx)
         });
         let (dashboard, dashboard_pane) = fixture.unwrap();
         cx.run_until_parked();
@@ -619,7 +619,7 @@ mod tests {
                 .unwrap();
             let mut registry = crate::tiles::ItemRegistry::default();
             registry.register_view(spec);
-            let session = crate::Session::new(f.db.clone());
+            let session = crate::Session::new(f.db.clone(), cx);
             let inspector_pane = cx.new(|cx| {
                 let mut pane = Pane::new(None, session.clone(), cx);
                 let item = registry
@@ -638,7 +638,7 @@ mod tests {
         let (f, pane, cx) = open(cx);
         pane.update(cx, |p, cx| p.toggle_pin(cx));
         let _other_pane = cx.update(|_, cx| {
-            let session = crate::Session::new(f.db.clone());
+            let session = crate::Session::new(f.db.clone(), cx);
             let other = test_support::dashboard(&session, cx);
             let other_pane = cx.new(|cx| Pane::new(Some(Box::new(other)), session, cx));
             target::select_pane(&other_pane, cx);

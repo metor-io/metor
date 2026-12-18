@@ -140,7 +140,7 @@ impl PivotTable {
             })
             .collect();
         let table = cx.new(|_| {
-            let mut delegate = PivotDelegate::new(db.clone(), arrangement);
+            let mut delegate = PivotDelegate::new(session.clone(), arrangement);
             delegate.gradients = gradients;
             Table::new(delegate)
         });
@@ -343,7 +343,7 @@ impl Render for PivotTable {
 /// Row source for the pivot table: the resolved instances, laid out on a
 /// [`Grid`] by the table's arrangement and shown in sort order.
 pub struct PivotDelegate {
-    db: Arc<DB>,
+    session: crate::Session,
     frames: Vec<Frame>,
     /// Capture names, one key column each.
     keys: Vec<SharedString>,
@@ -382,9 +382,9 @@ struct Watched {
 }
 
 impl PivotDelegate {
-    fn new(db: Arc<DB>, arrangement: Arrangement) -> Self {
+    fn new(session: crate::Session, arrangement: Arrangement) -> Self {
         Self {
-            db,
+            session,
             frames: Vec::new(),
             keys: Vec::new(),
             arrangement,
@@ -411,7 +411,7 @@ impl PivotDelegate {
     }
 
     fn relayout(&mut self, cx: &mut Context<Table<Self>>) {
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         self.grid = Arc::new(Grid::new(
             SharedString::new_static("pivot"),
             self.frames.clone(),
@@ -428,7 +428,7 @@ impl PivotDelegate {
     /// instance that has it.
     fn resolve_gradients(&self) -> Vec<Option<Gradient>> {
         let grid = &self.grid;
-        self.db.with_state(|state| {
+        self.session.db().with_state(|state| {
             grid.fields
                 .iter()
                 .enumerate()
@@ -519,7 +519,7 @@ impl PivotDelegate {
         cx: &mut Context<Table<Self>>,
     ) -> gpui::Task<()> {
         spawn_seeded_stream(
-            self.db.clone(),
+            self.session.clone(),
             id,
             cx,
             |_, _| {
@@ -716,7 +716,7 @@ impl TableDelegate for PivotDelegate {
             return div().into_any_element();
         };
         field_cell(
-            &self.db,
+            &self.session,
             &mut self.strips,
             instance,
             field_ix,
@@ -979,7 +979,7 @@ mod tests {
         let view = cx.update(|_, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             crate::inspector::edits::init(cx);
-            cx.new(|cx| PivotTable::from_config(cfg, crate::Session::new(db.clone()), cx))
+            cx.new(|cx| PivotTable::from_config(cfg, crate::Session::new(db.clone(), cx), cx))
         });
         cx.run_until_parked();
         view

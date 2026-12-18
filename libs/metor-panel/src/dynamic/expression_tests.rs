@@ -706,7 +706,11 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
                         ..Default::default()
                     };
                     cx.new(|cx| {
-                        crate::views::Monitor::from_config(cfg, crate::Session::new(db.clone()), cx)
+                        crate::views::Monitor::from_config(
+                            cfg,
+                            crate::Session::new(db.clone(), cx),
+                            cx,
+                        )
                     })
                     .into_any()
                 }
@@ -724,7 +728,7 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
                     cx.new(|cx| {
                         crate::views::TrafficLight::from_config(
                             cfg,
-                            crate::Session::new(db.clone()),
+                            crate::Session::new(db.clone(), cx),
                             cx,
                         )
                     })
@@ -743,7 +747,7 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
                                 component: saved.to_string(),
                                 ..Default::default()
                             },
-                            crate::Session::new(db.clone()),
+                            crate::Session::new(db.clone(), cx),
                             cx,
                         )
                     })
@@ -843,7 +847,7 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
                     component: "rpm".to_string(),
                     ..Default::default()
                 },
-                crate::Session::new(db.clone()),
+                crate::Session::new(db.clone(), cx),
                 cx,
             )
         });
@@ -874,7 +878,7 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
                     component: saved.clone(),
                     ..Default::default()
                 },
-                crate::Session::new(db.clone()),
+                crate::Session::new(db.clone(), cx),
                 cx,
             )
         });
@@ -935,7 +939,8 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
             }],
             ..Default::default()
         };
-        let plot = cx.new(|cx| XyPlot::from_config(config, crate::Session::new(db.clone()), cx));
+        let plot =
+            cx.new(|cx| XyPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
         plot.read(cx).to_config(cx)
     });
 
@@ -951,7 +956,7 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
     // Reloading starts it again and binds what it publishes into.
     cx.update(|cx| {
         expressions::Expressions::init(cx);
-        let plot = cx.new(|cx| XyPlot::from_config(saved, crate::Session::new(db.clone()), cx));
+        let plot = cx.new(|cx| XyPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let trace = line_plot.traces()[0].read(cx);
         assert_eq!(trace.y_source.id(), published);
@@ -1041,8 +1046,8 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
             }],
             ..Default::default()
         };
-        let plot =
-            cx.new(|cx| TimeSeriesPlot::from_config(config, crate::Session::new(db.clone()), cx));
+        let plot = cx
+            .new(|cx| TimeSeriesPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
         (plot.read(cx).to_config(cx), plot)
     });
     assert_eq!(
@@ -1060,8 +1065,8 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
     cx.update(expressions::Expressions::init);
 
     let (reloaded, _plot) = cx.update(|cx| {
-        let plot =
-            cx.new(|cx| TimeSeriesPlot::from_config(saved, crate::Session::new(db.clone()), cx));
+        let plot = cx
+            .new(|cx| TimeSeriesPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let id = line_plot.traces()[0].read(cx).source.id();
         assert!(
@@ -1104,7 +1109,8 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
             }],
             ..Default::default()
         };
-        let plot = cx.new(|cx| ListPlot::from_config(config, crate::Session::new(db.clone()), cx));
+        let plot =
+            cx.new(|cx| ListPlot::from_config(config, crate::Session::new(db.clone(), cx), cx));
         (plot.read(cx).to_config(cx), plot)
     });
     assert_eq!(saved.traces[0].expression.as_deref(), Some(typed));
@@ -1116,7 +1122,8 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
     cx.update(expressions::Expressions::init);
 
     let (reloaded, _plot) = cx.update(|cx| {
-        let plot = cx.new(|cx| ListPlot::from_config(saved, crate::Session::new(db.clone()), cx));
+        let plot =
+            cx.new(|cx| ListPlot::from_config(saved, crate::Session::new(db.clone(), cx), cx));
         let line_plot = plot.read(cx).line_plot().read(cx);
         let id = line_plot.traces()[0].read(cx).source.id();
         assert!(
@@ -1457,24 +1464,25 @@ fn an_inspector_rebind_retains_the_expression_before_the_next_render(
 
     let (db, _temp) = db_with(&[("rpm", PrimType::F64, &[])]);
     let db = Arc::new(db);
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     let published = expression_target(&db, "rpm * 2.0", ComponentId::new("rpm"));
     let window = cx.add_empty_window();
     let meter = window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         expressions::Expressions::init(cx);
         DynamicWorker::init(cx);
-        InspectorRegistry::init(db.clone(), cx);
+        InspectorRegistry::init(cx);
         let meter = cx.new(|cx| {
             Meter::from_config(
                 &MeterConfig {
                     component: "rpm".into(),
                     ..Default::default()
                 },
-                crate::Session::new(db.clone()),
+                session.clone(),
                 cx,
             )
         });
-        let mut rows = crate::inspector::reflect::rows_for_entity(&meter, &db, cx);
+        let mut rows = crate::inspector::reflect::rows_for_entity(&meter, &session, cx);
         let RowAction::CascadeWith {
             rows: picker,
             query,
@@ -1526,45 +1534,30 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
     use std::sync::Arc;
     let (db, _temp) = db_with(&[("rpm", PrimType::F64, &[])]);
     let db = Arc::new(db);
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     let window = cx.add_empty_window();
     window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         crate::inspector::edits::init(cx);
         expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
-        InspectorRegistry::init(db.clone(), cx);
+        InspectorRegistry::init(cx);
         let id = ComponentId::new("rpm");
         let color = gpui::Hsla::default();
         let views = vec![
+            cx.new(|cx| Meter::from_config(&MeterConfig::default(), session.clone(), cx))
+                .into_any(),
+            cx.new(|cx| Gauge::from_config(&GaugeConfig::default(), session.clone(), cx))
+                .into_any(),
+            cx.new(|cx| StateChip::from_config(&StateChipConfig::default(), session.clone(), cx))
+                .into_any(),
+            cx.new(|cx| Map::from_config(&MapConfig::default(), session.clone(), cx))
+                .into_any(),
             cx.new(|cx| {
-                Meter::from_config(&MeterConfig::default(), crate::Session::new(db.clone()), cx)
+                AttitudeIndicator::from_config(&AttitudeConfig::default(), session.clone(), cx)
             })
             .into_any(),
-            cx.new(|cx| {
-                Gauge::from_config(&GaugeConfig::default(), crate::Session::new(db.clone()), cx)
-            })
-            .into_any(),
-            cx.new(|cx| {
-                StateChip::from_config(
-                    &StateChipConfig::default(),
-                    crate::Session::new(db.clone()),
-                    cx,
-                )
-            })
-            .into_any(),
-            cx.new(|cx| {
-                Map::from_config(&MapConfig::default(), crate::Session::new(db.clone()), cx)
-            })
-            .into_any(),
-            cx.new(|cx| {
-                AttitudeIndicator::from_config(
-                    &AttitudeConfig::default(),
-                    crate::Session::new(db.clone()),
-                    cx,
-                )
-            })
-            .into_any(),
-            cx.new(|_| VectorMarker::empty(db.clone())).into_any(),
+            cx.new(|_| VectorMarker::empty(session.clone())).into_any(),
             cx.new(|_| crate::views::SampleSource::new(Default::default(), db.clone()))
                 .into_any(),
             cx.new(|cx| {
@@ -1572,7 +1565,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
                     component: "rpm".into(),
                     ..Default::default()
                 };
-                Monitor::from_config(cfg, crate::Session::new(db.clone()), cx)
+                Monitor::from_config(cfg, session.clone(), cx)
             })
             .into_any(),
             cx.new(|cx| {
@@ -1580,7 +1573,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
                     component: "rpm".into(),
                     color: None,
                 };
-                TrafficLight::from_config(cfg, crate::Session::new(db.clone()), cx)
+                TrafficLight::from_config(cfg, session.clone(), cx)
             })
             .into_any(),
             cx.new(|_| time_series::Trace::new(id, 0, color)).into_any(),
@@ -1610,7 +1603,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
             assert!(!fields.is_empty(), "each widget exposes an input");
             for (idx, name) in fields {
                 let mut rows =
-                    crate::inspector::reflect::rows_for_any_entity(&view, &db, cx).unwrap();
+                    crate::inspector::reflect::rows_for_any_entity(&view, &session, cx).unwrap();
                 let row = rows.iter_mut().find(|row| row.label() == name).unwrap();
                 let RowAction::CascadeWith { rows: picker, .. } = row.activate(window, cx) else {
                     panic!("binding editor")
@@ -1629,7 +1622,7 @@ fn all_widget_inputs_commit_and_clear_owned_bindings(cx: &mut gpui::TestAppConte
                 assert!(expressions::running(published, cx).is_some());
                 drop(binding);
                 let mut rows =
-                    crate::inspector::reflect::rows_for_any_entity(&view, &db, cx).unwrap();
+                    crate::inspector::reflect::rows_for_any_entity(&view, &session, cx).unwrap();
                 let row = rows.iter_mut().find(|row| row.label() == name).unwrap();
                 let RowAction::CascadeWith { mut rows, query } = row.activate(window, cx) else {
                     panic!("binding editor")
@@ -1656,12 +1649,13 @@ fn widget_snapshots_preserve_expression_syntax_and_unbound_inputs(cx: &mut gpui:
     use std::sync::Arc;
     let (db, _temp) = db_with(&[("rpm", PrimType::F64, &[])]);
     let db = Arc::new(db);
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         crate::inspector::edits::init(cx);
         expressions::Expressions::init(cx);
         crate::dynamic::worker::DynamicWorker::init(cx);
-        crate::inspector::registry::InspectorRegistry::init(db.clone(), cx);
+        crate::inspector::registry::InspectorRegistry::init(cx);
         WidgetRegistry::init(cx);
         for kind in [
             WidgetKind::text(),
@@ -1676,13 +1670,13 @@ fn widget_snapshots_preserve_expression_syntax_and_unbound_inputs(cx: &mut gpui:
             let spec = cx.global::<WidgetRegistry>().spec(&kind).unwrap();
             for text in ["=rpm * 2.0", "", "=missing * 2.0"] {
                 let config = serde_json::json!({"component": text}).to_string();
-                let live = (spec.build)(&config, &crate::Session::new(db.clone()), cx);
+                let live = (spec.build)(&config, &session.clone(), cx);
                 let saved = (spec.snapshot)(&live.state, &config, cx)
                     .expect("every input snapshots its state");
                 let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
                 assert_eq!(saved["component"], text, "{}", kind.0);
                 assert!(
-                    crate::inspector::reflect::rows_for_any_entity(&live.inspect, &db, cx)
+                    crate::inspector::reflect::rows_for_any_entity(&live.inspect, &session, cx)
                         .is_some(),
                     "unbound inputs stay editable"
                 );

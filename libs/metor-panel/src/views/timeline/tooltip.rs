@@ -26,7 +26,7 @@ impl Timeline {
         }
         let time = self.viewport?.at(self.fraction(pointer.x));
         Some(Readout::Time(self.preview_error.clone().unwrap_or_else(
-            || temporal::display::label(Timestamp(time), cx),
+            || temporal::display::label(Timestamp(time), &self.session, cx),
         )))
     }
     pub(super) fn show_readout(&self, window: &mut Window, cx: &mut Context<Self>) {

@@ -209,7 +209,7 @@ impl TimeSeriesPlot {
                 trace
             })
             .collect();
-        let mut plot = Self::new(db, traces, cx);
+        let mut plot = Self::new(session.clone(), traces, cx);
         plot.line_plot.update(cx, |line_plot, cx| {
             line_plot.custom_title = config.custom_title.map(SharedString::from);
             if let Ok(range) = config.x_range.parse() {

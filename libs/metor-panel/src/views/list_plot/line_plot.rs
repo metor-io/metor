@@ -50,7 +50,7 @@ pub struct ListLinePlot {
     pub custom_title: Override<SharedString>,
 
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -72,7 +72,8 @@ pub struct ListLinePlot {
 }
 
 impl ListLinePlot {
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         cx.observe_self(Self::reconcile).detach();
         Self {
             traces: Vec::new(),
@@ -82,7 +83,7 @@ impl ListLinePlot {
             y_max_override: Override::Auto,
             custom_title: Override::Auto,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             tracking: HashMap::new(),
             tasks: HashMap::new(),
             inputs: Default::default(),
@@ -98,7 +99,7 @@ impl ListLinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.source.resolve(&self.db, cx);
+                t.source.resolve(self.session.db(), cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -122,14 +123,14 @@ impl ListLinePlot {
     }
 
     pub fn db(&self) -> &Arc<DB> {
-        &self.db
+        self.session.db()
     }
 
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.source.resolve(&self.db, cx);
-                if let Some(len) = self.db.with_state(|s| {
+                trace.source.resolve(self.session.db(), cx);
+                if let Some(len) = self.session.db().with_state(|s| {
                     s.get_component(trace.source.id())
                         .map(|c| c.schema.dim.iter().product::<usize>().max(1))
                 }) {
@@ -142,7 +143,7 @@ impl ListLinePlot {
 
         for id in self.inputs.changed(
             &self.traces,
-            &self.db,
+            self.session.db(),
             |trace| vec![(trace.source.id(), trace.len)],
             cx,
         ) {
@@ -150,7 +151,6 @@ impl ListLinePlot {
             self.tasks.remove(&id);
         }
 
-        let db = self.db.clone();
         reconcile_trackers(
             &self.traces,
             &mut self.tracking,
@@ -158,7 +158,7 @@ impl ListLinePlot {
             |id, trace| {
                 (
                     ListTraceTracking::new(),
-                    Self::spawn_tracker(id, trace.clone(), db.clone(), cx),
+                    Self::spawn_tracker(id, trace.clone(), self.session.clone(), cx),
                 )
             },
         );
@@ -234,9 +234,10 @@ impl ListLinePlot {
     fn spawn_tracker(
         id: EntityId,
         trace: Entity<ListTrace>,
-        db: Arc<DB>,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> gpui::Task<()> {
+        let db = session.db().clone();
         cx.spawn(async move |this, cx| {
             let component_id = match this.update(cx, |_, cx| trace.read(cx).source.id()) {
                 Ok(id) => id,
@@ -257,7 +258,7 @@ impl ListLinePlot {
             }
 
             let Ok(reader) = this.update(cx, |_, cx| {
-                crate::temporal::samples::acquire(db.clone(), component_id, cx)
+                crate::temporal::samples::acquire(&session, component_id, cx)
             }) else {
                 return;
             };
@@ -304,7 +305,7 @@ impl ListLinePlot {
 
 impl Render for ListLinePlot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let revision = crate::temporal::snapshot(cx).map_or(0, |s| s.revision);
+        let revision = crate::temporal::snapshot(&self.session, cx).revision;
         if revision != self.temporal_revision {
             self.temporal_revision = revision;
             self.gpu_state.clear_frame();
@@ -312,7 +313,9 @@ impl Render for ListLinePlot {
                 let selected = tracking
                     .component
                     .as_ref()
-                    .and_then(|c| crate::temporal::samples::current(&self.db, c.component_id, cx))
+                    .and_then(|c| {
+                        crate::temporal::samples::current(&self.session, c.component_id, cx)
+                    })
                     .and_then(|s| s.sample);
                 if tracking.sample.as_ref().map(|s| (s.timestamp, &s.bytes))
                     != selected.as_ref().map(|s| (s.timestamp, &s.bytes))
@@ -378,8 +381,12 @@ impl ListLinePlot {
 impl NumericLinePlot for ListLinePlot {
     type Trace = ListTrace;
 
-    fn with_traces(db: Arc<DB>, traces: Vec<ListTrace>, cx: &mut Context<Self>) -> Self {
-        let mut lp = Self::new(db, cx);
+    fn with_traces(
+        session: crate::Session,
+        traces: Vec<ListTrace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut lp = Self::new(session, cx);
         lp.bind_traces(traces, cx);
         lp
     }

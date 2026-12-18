@@ -35,7 +35,7 @@ pub struct Monitor {
     #[facet(inspect::range(min = "0", max = "96"))]
     pub value_size: f32,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     pub source: Binding,
@@ -76,7 +76,7 @@ impl Monitor {
     ) -> Self {
         let db = session.db().clone();
         let binding = Binding::from_text(&cfg.component, &db, cx);
-        let mut monitor = Self::bind(db, binding, cx);
+        let mut monitor = Self::bind(session.clone(), binding, cx);
         if let Some(unit) = cfg.unit {
             monitor.unit = SharedString::from(unit);
         }
@@ -90,7 +90,7 @@ impl Monitor {
 
     pub fn to_config(&self) -> MonitorConfig {
         MonitorConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             unit: Some(self.unit.to_string()),
             show_sparkline: Some(self.show_sparkline),
             align: self.align,
@@ -100,7 +100,8 @@ impl Monitor {
 
     /// Stream whatever `binding` currently resolves to. A rebind replaces the
     /// whole view, which is what drops the previous strip and resolver.
-    fn bind(db: Arc<DB>, binding: Binding, cx: &mut Context<Self>) -> Self {
+    fn bind(session: crate::Session, binding: Binding, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let component_id = binding.id();
         let line_colors = theme(cx).line_colors;
 
@@ -115,7 +116,7 @@ impl Monitor {
             (name, unit)
         });
 
-        let sparkline = cx.new(|cx| LinePlot::new(db.clone(), cx));
+        let sparkline = cx.new(|cx| LinePlot::new(session.clone(), cx));
 
         // Eager bind avoids a one-frame empty sparkline when the component
         // is already registered. The async resolver below handles the case
@@ -141,8 +142,8 @@ impl Monitor {
             locked: pending_edits(cx).locked,
         };
 
-        let strip =
-            cx.new(|cx| ComponentValueStrip::new(db.clone(), component_id, style, behavior, cx));
+        let strip = cx
+            .new(|cx| ComponentValueStrip::new(session.clone(), component_id, style, behavior, cx));
 
         // Await component registration, then rebind traces to match its
         // actual element count.
@@ -168,7 +169,7 @@ impl Monitor {
             align: StripAlign::Left,
             value_size: 0.0,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session,
             source: binding,
             bound: component_id,
             sparkline,
@@ -273,11 +274,11 @@ pub(crate) fn apply_click(db: Arc<DB>, component_id: ComponentId) -> StripClick 
 impl Render for Monitor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_stats::bump(&crate::frame_stats::WIDGET_RENDERS);
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(self.session.db(), cx);
         if self.bound != self.source.id() {
             let unit = self.unit.clone();
             let (show, align, value_size) = (self.show_sparkline, self.align, self.value_size);
-            *self = Self::bind(self.db.clone(), self.source.clone(), cx);
+            *self = Self::bind(self.session.clone(), self.source.clone(), cx);
             self.unit = unit;
             self.show_sparkline = show;
             self.align = align;

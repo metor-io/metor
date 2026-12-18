@@ -108,7 +108,7 @@ impl ListPlot {
                 trace
             })
             .collect();
-        let plot = Self::new(db, traces, cx);
+        let plot = Self::new(session.clone(), traces, cx);
         plot.line_plot().update(cx, |line_plot, cx| {
             line_plot.custom_title = config.custom_title.map(SharedString::from);
             line_plot.x_min_override = config.x_min_override;

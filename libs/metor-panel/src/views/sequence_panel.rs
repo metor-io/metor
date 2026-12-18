@@ -57,10 +57,12 @@ pub struct SequenceView {
     /// Every declared channel's status, for the header's counts.
     #[facet(opaque)]
     readers: ChannelReaders,
+    #[facet(opaque)]
+    session: crate::Session,
 }
 
 impl SequenceView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         // Repaint whenever the control system declares channels or a channel
         // raises a message.
         if let Some(store) = sequences::try_global(cx) {
@@ -74,6 +76,7 @@ impl SequenceView {
             layout: SequenceLayout::default(),
             controls: Vec::new(),
             readers: ChannelReaders::default(),
+            session,
         }
     }
 
@@ -114,7 +117,7 @@ impl Render for SequenceView {
                     .text_color(theme.text_tertiary)
                     // Scrubbed, the rows show the selected time's state and
                     // their controls are disabled; the header says which.
-                    .child(if crate::temporal::is_live(cx) {
+                    .child(if crate::temporal::is_live(&self.session, cx) {
                         "Live"
                     } else {
                         "Past · read-only"
@@ -122,7 +125,7 @@ impl Render for SequenceView {
             );
 
         let channels = sequences::channel_names(cx);
-        self.readers.sync(&channels, cx);
+        self.readers.sync(&channels, &self.session, cx);
         let states: Vec<Option<SequenceChannelState>> = self
             .readers
             .iter()
@@ -283,7 +286,7 @@ impl SequenceView {
                             channel: name.to_string(),
                             layout: self.layout,
                         };
-                        cx.new(|cx| SequenceControl::from_config(&cfg, cx))
+                        cx.new(|cx| SequenceControl::from_config(&cfg, self.session.clone(), cx))
                     }
                 };
                 (name.clone(), control)

@@ -251,7 +251,7 @@ mod tests {
                 });
             }
             cx.set_global(registry);
-            Pane::new(None, crate::Session::for_tests(), cx)
+            Pane::new(None, crate::Session::for_tests(cx), cx)
         });
         let asked = Rc::new(Cell::new(false));
         let _subscription = cx.update(|_, cx| {

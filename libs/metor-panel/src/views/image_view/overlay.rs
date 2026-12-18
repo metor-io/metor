@@ -2,8 +2,6 @@
 //! component per field (`u`, `v`, `count`, and optionally `cat_id`), each
 //! read at the view time.
 
-use std::sync::Arc;
-
 use gpui::{App, Context, Entity, Subscription};
 use metor_db::DB;
 use metor_proto::types::ComponentId;
@@ -143,8 +141,8 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(db: &Arc<DB>, config: OverlayConfig, cx: &mut App) -> Self {
-        let mut reader = |name: &str| acquire(db.clone(), ComponentId::new(name), cx);
+    pub fn new(session: &crate::Session, config: OverlayConfig, cx: &mut App) -> Self {
+        let mut reader = |name: &str| acquire(session, ComponentId::new(name), cx);
         Self {
             u: reader(&config.u),
             v: reader(&config.v),

@@ -463,7 +463,7 @@ mod tests {
         use std::sync::Arc;
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
-        let session = crate::Session::new(db.clone());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let opened = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
@@ -473,7 +473,6 @@ mod tests {
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
             crate::inspector::edits::init(cx);
-            crate::temporal::TemporalController::init(db.clone(), cx);
             open_panel_window(session.clone(), None, None, false, cx)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();
