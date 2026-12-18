@@ -9,7 +9,7 @@ use metor_proto_wkt::{
     SequenceRegistry,
 };
 
-use super::{ChannelStatusReader, SequenceHistory, SequenceState};
+use super::{ChannelStatusReader, SequenceState};
 use crate::msg_ingest::{IngestSource, apply_backfill};
 use crate::temporal::{TimeAction, TimeExpr};
 use crate::views::format::format_age;
@@ -295,7 +295,6 @@ pub(crate) fn app(
     let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
     let session = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-        super::SequenceStore::init(db.clone(), cx);
         crate::Session::new(db.clone(), cx)
     });
     cx.run_until_parked();
@@ -314,9 +313,8 @@ fn acquire(
     cx: &mut TestAppContext,
     channel: &str,
 ) -> gpui::Entity<ChannelStatusReader> {
-    let reader = cx
-        .update(|cx| ChannelStatusReader::acquire(channel.to_string().into(), session, cx))
-        .expect("store installed");
+    let reader =
+        cx.update(|cx| ChannelStatusReader::acquire(channel.to_string().into(), session, cx));
     cx.run_until_parked();
     reader
 }
@@ -362,7 +360,7 @@ fn the_reader_decodes_every_field(cx: &mut TestAppContext) {
         assert_eq!(status.artifact.as_deref(), Some("libdeploy.so"));
         assert_eq!(status.elapsed, Some(12.5));
         assert_eq!(status.abort_elapsed, Some(0.0));
-        let again = ChannelStatusReader::acquire("deploy".into(), &session, cx).unwrap();
+        let again = ChannelStatusReader::acquire("deploy".into(), &session, cx);
         assert_eq!(
             again.entity_id(),
             reader.entity_id(),
@@ -424,7 +422,7 @@ fn the_reader_follows_the_scrub_time(cx: &mut TestAppContext) {
 #[gpui::test]
 fn history_has_an_entry_per_raised_message(cx: &mut TestAppContext) {
     use SequenceChannelState::{Running, Stopped};
-    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     let frame = |state| Frame {
         state,
         ..Frame::default()
@@ -442,7 +440,7 @@ fn history_has_an_entry_per_raised_message(cx: &mut TestAppContext) {
         ],
     );
     install_messages(&db, "deploy", &[(2, "started"), (4, refused), (5, refused)]);
-    let history = cx.update(|cx| SequenceHistory::global(cx)).unwrap();
+    let history = session.sequence_history().clone();
     cx.run_until_parked();
     let entries = |cx: &mut TestAppContext| {
         cx.update(|cx| {
@@ -505,7 +503,7 @@ fn history_has_an_entry_per_raised_message(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_message_landing_before_its_state_waits_for_it(cx: &mut TestAppContext) {
     use SequenceChannelState::{Completed, Running};
-    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     install_status(
         &db,
         "deploy",
@@ -518,7 +516,7 @@ fn a_message_landing_before_its_state_waits_for_it(cx: &mut TestAppContext) {
             },
         )],
     );
-    let history = cx.update(|cx| SequenceHistory::global(cx)).unwrap();
+    let history = session.sequence_history().clone();
     cx.run_until_parked();
     install_messages(&db, "deploy", &[(2, "completed")]);
     cx.run_until_parked();
@@ -551,7 +549,7 @@ fn a_message_landing_before_its_state_waits_for_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sequence_flags_mark_each_raised_message(cx: &mut TestAppContext) {
-    let (db, _session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
+    let (db, session, _temp) = app(cx, &declare("deploy", &["solar"], "dl_slot"));
     install_status(
         &db,
         "deploy",
@@ -574,12 +572,11 @@ fn sequence_flags_mark_each_raised_message(cx: &mut TestAppContext) {
             ),
         ],
     );
-    cx.update(crate::plot_events::EventSourceRegistry::init);
     cx.run_until_parked();
     cx.update(|cx| {
         let source = crate::plot_events::EventSourceRegistry::source_for(
+            session.events(),
             crate::plot_events::EventKindKey::Sequences,
-            &db,
             cx,
         )
         .unwrap();

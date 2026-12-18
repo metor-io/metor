@@ -800,7 +800,7 @@ impl Render for Gauge {
         let span = self.live.value.map(|v| fill_span(v, min, max));
         let needle = self.live.value.and_then(|v| scale_position(v, min, max));
         let marks: Vec<(f32, Hsla)> = if self.show_limits {
-            binding::limit_marks(at, cx)
+            binding::limit_marks(at, &self.live.session, cx)
                 .into_iter()
                 .filter_map(|(v, c)| super::meter::limit_position(v, min, max).map(|t| (t, c)))
                 .collect()

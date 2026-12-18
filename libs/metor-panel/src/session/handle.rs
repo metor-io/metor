@@ -4,42 +4,108 @@ use std::sync::Arc;
 
 use gpui::{App, Entity, Global};
 
+use crate::alarms::AlarmStore;
+use crate::logs::LogStore;
+use crate::plot_events::EventSourceRegistry;
+use crate::presets::TargetPresetStore;
+use crate::sequences::{SequenceHistory, SequenceStore};
 use crate::temporal::TemporalController;
 use metor_db::DB;
 
 /// One database and everything that reads, writes or schedules work
-/// against it. Cheap to clone: every field is a shared handle.
+/// against it. Cheap to clone: the parts live behind one shared pointer.
 ///
 /// A view or store is handed its session when it is built and keeps it, so
 /// what it reads never depends on which session the user is looking at.
 /// Code that acts for the user rather than for a view (the titlebar, the
 /// palette) asks [`Session::active`].
 #[derive(Clone)]
-pub struct Session {
+pub struct Session(Arc<Parts>);
+
+struct Parts {
     db: Arc<DB>,
     temporal: Entity<TemporalController>,
+    alarms: Entity<AlarmStore>,
+    logs: Entity<LogStore>,
+    presets: Entity<TargetPresetStore>,
+    sequences: Entity<SequenceStore>,
+    sequence_history: Entity<SequenceHistory>,
+    events: Entity<EventSourceRegistry>,
     #[cfg(test)]
-    _dir: Option<Arc<tempfile::TempDir>>,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Session {
     /// Start a session's services over `db`.
     pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Self {
-        Self {
-            temporal: TemporalController::new(db.clone(), cx),
+        Self::build(
             db,
             #[cfg(test)]
-            _dir: None,
-        }
+            None,
+            cx,
+        )
+    }
+
+    fn build(db: Arc<DB>, #[cfg(test)] dir: Option<tempfile::TempDir>, cx: &mut App) -> Self {
+        let alarms = AlarmStore::new(db.clone(), cx);
+        let logs = LogStore::new(db.clone(), cx);
+        let sequences = SequenceStore::new(db.clone(), cx);
+        let sequence_history = SequenceHistory::new(&sequences, cx);
+        let events = EventSourceRegistry::new(
+            db.clone(),
+            logs.clone(),
+            alarms.clone(),
+            sequence_history.clone(),
+            cx,
+        );
+        Self(Arc::new(Parts {
+            temporal: TemporalController::new(db.clone(), cx),
+            presets: TargetPresetStore::new(db.clone(), cx),
+            alarms,
+            logs,
+            sequences,
+            sequence_history,
+            events,
+            db,
+            #[cfg(test)]
+            _dir: dir,
+        }))
     }
 
     pub fn db(&self) -> &Arc<DB> {
-        &self.db
+        &self.0.db
     }
 
     /// The clock every view in the session follows.
     pub fn temporal(&self) -> &Entity<TemporalController> {
-        &self.temporal
+        &self.0.temporal
+    }
+
+    pub fn alarms(&self) -> &Entity<AlarmStore> {
+        &self.0.alarms
+    }
+
+    pub fn logs(&self) -> &Entity<LogStore> {
+        &self.0.logs
+    }
+
+    /// The layout presets the session's target ships.
+    pub fn presets(&self) -> &Entity<TargetPresetStore> {
+        &self.0.presets
+    }
+
+    pub fn sequences(&self) -> &Entity<SequenceStore> {
+        &self.0.sequences
+    }
+
+    /// The messages the session's sequence channels have raised.
+    pub fn sequence_history(&self) -> &Entity<SequenceHistory> {
+        &self.0.sequence_history
+    }
+
+    /// The event sources plots and timelines draw from.
+    pub fn events(&self) -> &Entity<EventSourceRegistry> {
+        &self.0.events
     }
 
     /// The test app's session: one fresh database in a temporary
@@ -52,10 +118,7 @@ impl Session {
         }
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
-        let session = Session {
-            _dir: Some(Arc::new(dir)),
-            ..Session::new(db, cx)
-        };
+        let session = Session::build(db, Some(dir), cx);
         cx.set_global(TestSession(session.clone()));
         session
     }
@@ -84,7 +147,7 @@ impl Session {
 /// Two handles are the same session when they share a database.
 impl PartialEq for Session {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.db, &other.db)
+        Arc::ptr_eq(self.db(), other.db())
     }
 }
 

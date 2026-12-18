@@ -1,6 +1,6 @@
 //! Shared "backfill then live-tail" ingestion for the message-log broadcasts behind
 //! the alarm and sequence stores. Both stores fold several message types into one
-//! app-global gpui entity, and the folds are order-sensitive *across* types — a
+//! gpui entity per session, and the folds are order-sensitive *across* types — a
 //! clear for a raise the store never saw is dropped, as is an event for an
 //! undeclared channel. Replaying each log to completion in turn would misorder any
 //! history that interleaves across logs (a clear folding before its raise), so the
@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, AsyncApp, Context, Entity, Global, Task, WeakEntity};
+use gpui::{AsyncApp, Context, Task, WeakEntity};
 use metor_db::DB;
 use metor_db::disruptor::Reader;
 use metor_db::msg_log::read_msg;
@@ -52,26 +52,6 @@ impl<S> IngestSource<S> {
             apply: Box::new(apply),
         }
     }
-}
-
-/// The app-global slot holding the one entity of store type `S`.
-struct GlobalStore<S>(Entity<S>);
-
-impl<S: 'static> Global for GlobalStore<S> {}
-
-/// Create the app's `S` store entity and publish it for [`global`].
-pub(crate) fn install<S: 'static>(
-    cx: &mut App,
-    build: impl FnOnce(&mut Context<S>) -> S,
-) -> Entity<S> {
-    let entity = cx.new(build);
-    cx.set_global(GlobalStore(entity.clone()));
-    entity
-}
-
-/// The shared `S` store, or `None` if it was never installed (e.g. in tests).
-pub(crate) fn global<S: 'static>(cx: &App) -> Option<Entity<S>> {
-    cx.try_global::<GlobalStore<S>>().map(|g| g.0.clone())
 }
 
 /// Spawn [`ingest_all`] for the store under construction; the store keeps the

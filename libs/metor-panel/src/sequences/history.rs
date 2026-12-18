@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription, Task};
+use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task};
 use metor_db::{Component, DB, remote::HydratePriority};
 use metor_proto::types::{ComponentId, ComponentView, Timestamp};
 use metor_proto_wkt::SequenceChannelState;
@@ -50,9 +50,6 @@ pub struct SequenceHistory {
     _registry: Subscription,
 }
 
-struct GlobalHistory(Entity<SequenceHistory>);
-impl Global for GlobalHistory {}
-
 /// The components one channel's history reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Sources {
@@ -75,25 +72,20 @@ struct ChannelLog {
 }
 
 impl SequenceHistory {
-    pub(super) fn init(store: Entity<SequenceStore>, cx: &mut App) {
+    /// The history that follows `store`'s channels.
+    pub(crate) fn new(store: &Entity<SequenceStore>, cx: &mut App) -> Entity<Self> {
         let db = store.read(cx).db().clone();
-        let history = cx.new(|cx| {
+        cx.new(|cx| {
             let mut this = Self {
                 db,
                 channels: Vec::new(),
                 next_seq: 0,
                 generation: 0,
-                _registry: cx.observe(&store, |this: &mut Self, store, cx| this.follow(&store, cx)),
+                _registry: cx.observe(store, |this: &mut Self, store, cx| this.follow(&store, cx)),
             };
-            this.follow(&store, cx);
+            this.follow(store, cx);
             this
-        });
-        cx.set_global(GlobalHistory(history));
-    }
-
-    /// The shared history, or `None` without a sequence store.
-    pub fn global(cx: &App) -> Option<Entity<Self>> {
-        cx.try_global::<GlobalHistory>().map(|g| g.0.clone())
+        })
     }
 
     pub fn generation(&self) -> u64 {

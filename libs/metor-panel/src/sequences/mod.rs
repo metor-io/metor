@@ -19,7 +19,7 @@ mod status;
 
 use std::sync::Arc;
 
-use gpui::{App, Entity, SharedString, Task};
+use gpui::{App, AppContext, Entity, SharedString, Task};
 use metor_db::DB;
 use metor_proto::types::{ComponentId, Msg, Timestamp};
 use metor_proto_wkt::{
@@ -141,30 +141,22 @@ pub struct SequenceStore {
     _task: Task<()>,
 }
 
-/// The shared sequence store, or `None` if it was never initialized (e.g. in tests).
-pub fn try_global(cx: &App) -> Option<Entity<SequenceStore>> {
-    msg_ingest::global(cx)
-}
-
-/// The declared channels' names, in display order; empty without a store.
-pub fn channel_names(cx: &App) -> Vec<SharedString> {
-    try_global(cx)
-        .map(|store| {
-            store
-                .read(cx)
-                .state()
-                .channels_ordered()
-                .iter()
-                .map(|c| c.name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The declared channels' names, in display order.
+pub fn channel_names(session: &crate::Session, cx: &App) -> Vec<SharedString> {
+    session
+        .sequences()
+        .read(cx)
+        .state()
+        .channels_ordered()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 impl SequenceStore {
-    /// Install the store and the [`SequenceHistory`] that follows its channels.
-    pub fn init(db: Arc<DB>, cx: &mut App) {
-        let store = msg_ingest::install(cx, |cx| {
+    /// A session's sequence store, folding the registry records in `db`.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
             let sources = vec![IngestSource::new(
                 SequenceRegistry::ID,
                 |store: &mut Self, _ts, reg| store.state.apply_registry(reg),
@@ -174,8 +166,7 @@ impl SequenceStore {
                 _task: msg_ingest::spawn_ingest(db.clone(), sources, cx),
                 db,
             }
-        });
-        SequenceHistory::init(store, cx);
+        })
     }
 
     pub fn state(&self) -> &SequenceState {

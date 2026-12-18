@@ -63,17 +63,17 @@ impl Global for Readers {}
 
 impl ChannelStatusReader {
     /// The reader for the channel named `name`, shared while any holder keeps
-    /// it. `None` without a sequence store.
-    pub fn acquire(name: SharedString, session: &Session, cx: &mut App) -> Option<Entity<Self>> {
+    /// it.
+    pub fn acquire(name: SharedString, session: &Session, cx: &mut App) -> Entity<Self> {
         let key = (Arc::as_ptr(session.db()) as usize, name.clone());
         if let Some(existing) = cx
             .try_global::<Readers>()
             .and_then(|r| r.0.get(&key))
             .and_then(WeakEntity::upgrade)
         {
-            return Some(existing);
+            return existing;
         }
-        let store = super::try_global(cx)?;
+        let store = session.sequences().clone();
         let clock = session.temporal().clone();
         let reader = cx.new(|cx| {
             let mut this = Self {
@@ -99,7 +99,7 @@ impl ChannelStatusReader {
         cx.default_global::<Readers>()
             .0
             .insert(key, reader.downgrade());
-        Some(reader)
+        reader
     }
 
     pub fn name(&self) -> &SharedString {
@@ -278,13 +278,13 @@ impl ChannelReaders {
         let mut old = std::mem::take(&mut self.readers);
         self.readers = names
             .iter()
-            .filter_map(
+            .map(
                 |name| match old.iter().position(|(r, _)| r.read(cx).name() == name) {
-                    Some(ix) => Some(old.swap_remove(ix)),
+                    Some(ix) => old.swap_remove(ix),
                     None => {
-                        let reader = ChannelStatusReader::acquire(name.clone(), session, cx)?;
+                        let reader = ChannelStatusReader::acquire(name.clone(), session, cx);
                         let observed = cx.observe(&reader, |_, _, cx| cx.notify());
-                        Some((reader, observed))
+                        (reader, observed)
                     }
                 },
             )

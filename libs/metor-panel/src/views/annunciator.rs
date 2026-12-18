@@ -171,9 +171,8 @@ impl Annunciator {
         let watcher = spawn_watcher(db.clone(), cx);
         // Alarm-sourced tiles have no stream task of their own, and component-sourced
         // ones still take their severity tint from the store.
-        if let Some(store) = crate::alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+        cx.observe(session.alarms(), |_, _, cx| cx.notify())
+            .detach();
         let conditions = cfg
             .conditions
             .iter()
@@ -358,10 +357,7 @@ impl Annunciator {
     /// Tiles for the declared alarms the glob matches. The store owns their state, so
     /// these are rebuilt from it each frame and hold nothing in between.
     fn alarm_visuals(&self, cx: &App) -> Vec<TileVisual> {
-        let Some(store) = crate::alarms::try_global(cx) else {
-            return Vec::new();
-        };
-        let store = store.read(cx);
+        let store = self.session.alarms().read(cx);
         let state = store.state();
         let mut visuals: Vec<TileVisual> = state
             .defs_iter()
@@ -399,7 +395,7 @@ impl Annunciator {
         }
     }
 
-    /// Acknowledge every lit tile in *this* annunciator — never the global alarm set.
+    /// Acknowledge every lit tile in *this* annunciator — never the session's whole alarm set.
     fn ack_all(&mut self, cx: &mut Context<Self>) {
         if self.source == AnnunciatorSource::Alarms {
             let occurrences: Vec<OccurrenceId> = self
@@ -411,11 +407,9 @@ impl Annunciator {
                     _ => None,
                 })
                 .collect();
-            if let Some(store) = crate::alarms::try_global(cx) {
-                let store = store.read(cx);
-                for occurrence in occurrences {
-                    store.acknowledge(occurrence);
-                }
+            let store = self.session.alarms().read(cx);
+            for occurrence in occurrences {
+                store.acknowledge(occurrence);
             }
             return;
         }
@@ -702,9 +696,7 @@ fn render_tile(
                     TileClick::Toggle(id) => this.toggle_tile(id, cx),
                     TileClick::AckLatch(id) => this.ack(id, cx),
                     TileClick::AckAlarm(occurrence) => {
-                        if let Some(store) = crate::alarms::try_global(cx) {
-                            store.read(cx).acknowledge(occurrence);
-                        }
+                        this.session.alarms().read(cx).acknowledge(occurrence);
                     }
                 }),
             )

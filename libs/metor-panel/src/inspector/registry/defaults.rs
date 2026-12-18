@@ -148,7 +148,7 @@ impl InspectorRegistry {
             |lp| &lp.event_overlays,
             |lp| &mut lp.event_overlays,
             AddBehavior::Wizard(Arc::new(|list, session, cx| {
-                builders::build_event_overlay_wizard(list, session.db(), cx)
+                builders::build_event_overlay_wizard(list, session, cx)
             })),
         );
         self.register_entity_list::<crate::views::Annunciator, crate::views::annunciator::Condition>(

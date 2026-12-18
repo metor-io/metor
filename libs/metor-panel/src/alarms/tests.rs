@@ -477,7 +477,7 @@ fn live_ingestion_orders_ack_before_a_buffered_escalation(cx: &mut gpui::TestApp
     use std::sync::Arc;
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
-    cx.update(|cx| super::AlarmStore::init(db.clone(), cx));
+    let store = cx.update(|cx| super::AlarmStore::new(db.clone(), cx));
     cx.run_until_parked();
     // All three events arrive before any UI reader gets another poll.
     db.push_msg(
@@ -506,7 +506,6 @@ fn live_ingestion_orders_ack_before_a_buffered_escalation(cx: &mut gpui::TestApp
     .unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
-        let store = super::try_global(cx).unwrap();
         let state = store.read(cx).state();
         let pending = state.pending_sorted();
         assert_eq!(pending.len(), 1);

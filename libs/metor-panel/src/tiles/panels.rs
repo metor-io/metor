@@ -26,7 +26,7 @@ use crate::views::{Col, SequenceLayout, default_columns};
 
 use super::pane::Pane;
 
-/// Persisted shape of the alarm pane. It shows global alarm state, so the
+/// Persisted shape of the alarm pane. It shows its session's alarm state, so the
 /// only persisted bit is which tab it opens on.
 ///
 /// `show_history` is the pre-shelving spelling, kept as the fallback when `mode` is
@@ -57,7 +57,7 @@ impl Default for LogPanelConfig {
     }
 }
 
-/// Persisted shape of the sequence pane. Sequence state is global, so the
+/// Persisted shape of the sequence pane. Sequence state lives in the session, so the
 /// only persisted bit is the view's list mode (defaulted).
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -68,10 +68,10 @@ pub struct SequencePanelConfig {
 
 pub(crate) fn alarm_view(
     cfg: AlarmPanelConfig,
-    _session: crate::Session,
+    session: crate::Session,
     cx: &mut Context<AlarmView>,
 ) -> AlarmView {
-    let mut view = AlarmView::new(cx);
+    let mut view = AlarmView::new(session, cx);
     match cfg.mode {
         Some(mode) => view.mode = mode,
         None => view.set_history(cfg.show_history),
@@ -88,10 +88,10 @@ pub(crate) fn alarm_config(view: &AlarmView, _cx: &App) -> AlarmPanelConfig {
 
 pub(crate) fn log_view(
     cfg: LogPanelConfig,
-    _session: crate::Session,
+    session: crate::Session,
     cx: &mut Context<LogView>,
 ) -> LogView {
-    let mut view = LogView::new(cx);
+    let mut view = LogView::new(session, cx);
     view.set_filters(cfg.min_level, cfg.source, cfg.follow);
     view
 }

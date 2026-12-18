@@ -1,5 +1,4 @@
 use gpui::App;
-use metor_db::DB;
 
 use super::binding::ElementRef;
 use super::time_series::Trace;
@@ -15,14 +14,18 @@ pub(crate) struct ScaleSeed {
     pub max: f64,
 }
 
-pub(crate) fn scale_seeds_for_traces(db: &DB, traces: &[Trace], cx: &App) -> Vec<ScaleSeed> {
+pub(crate) fn scale_seeds_for_traces(
+    session: &crate::Session,
+    traces: &[Trace],
+    cx: &App,
+) -> Vec<ScaleSeed> {
     traces
         .iter()
         .map(|trace| {
             let at = ElementRef::new(trace.source.id(), trace.element_index);
-            let (min, max) = super::meter::suggested_scale(at, cx);
+            let (min, max) = super::meter::suggested_scale(at, session, cx);
             ScaleSeed {
-                component: trace.source.text(db),
+                component: trace.source.text(session.db()),
                 element: trace.element_index,
                 label: trace.label.to_string(),
                 min,

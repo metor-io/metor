@@ -115,12 +115,11 @@ impl AppRoot {
         show_picker_if_disconnected: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Repaint the status bar when alarms change.
+        cx.observe(session.alarms(), |_, _, cx| cx.notify())
+            .detach();
         let tiles = tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], session, cx)));
         cx.subscribe(&tiles, Self::handle_tile_event).detach();
-        // Repaint the status bar when alarms change.
-        if let Some(store) = crate::alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
         // Repaint the titlebar chip when connections change, and greet a
         // fresh session (nothing connected, nothing auto-connected) with
         // the picker instead of an empty tile tree.
@@ -882,8 +881,9 @@ impl AppRoot {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.open_alarms(cx)));
 
-        if let Some(store) = crate::alarms::try_global(cx) {
-            let store = store.read(cx);
+        {
+            let session = self.session(cx);
+            let store = session.alarms().read(cx);
             let state = store.state();
             // Pending, not active: a latched alarm still wants an operator, and a
             // shelved one deliberately does not light the bar.
@@ -1961,12 +1961,7 @@ impl PanelApp {
         crate::views::map::tiles::TileStore::init(cx);
         crate::backfill::Backfiller::init(db.clone(), cx);
         crate::views::Timeline::register(cx);
-        crate::alarms::AlarmStore::init(db.clone(), cx);
-        crate::logs::LogStore::init(db.clone(), cx);
-        crate::presets::TargetPresetStore::init(db.clone(), cx);
-        crate::sequences::SequenceStore::init(db.clone(), cx);
         crate::commands::CommandCatalog::init(db.clone(), cx);
-        crate::plot_events::EventSourceRegistry::init(cx);
         register_pane_item_deserializers(cx);
         for (kind, spec) in views {
             cx.global_mut::<crate::views::dashboard::WidgetRegistry>()

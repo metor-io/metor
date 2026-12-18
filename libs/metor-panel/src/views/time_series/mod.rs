@@ -543,13 +543,12 @@ fn scan_min_max<T: gpu::PlotValue>(
 ///
 /// Called before [`LinePlot`] paints so the grid sits under the series.
 /// Highest-severity active-alarm tint across the plot's visible traces, if any.
-/// `None` when no alarm is active or the alarm store isn't initialized.
+/// `None` when no alarm is active.
 fn alarm_plot_tint(lp: &LinePlot, cx: &gpui::App) -> Option<Hsla> {
     if !lp.show_alarm_color {
         return None;
     }
-    let store = crate::alarms::try_global(cx)?;
-    let store = store.read(cx);
+    let store = lp.session.alarms().read(cx);
     let state = store.state();
     let mut worst: Option<usize> = None;
     for trace in lp.traces() {
@@ -571,10 +570,7 @@ fn alarm_limit_lines(lp: &LinePlot, cx: &gpui::App) -> Vec<(usize, f64, Hsla, Sh
     if !lp.show_alarm_limits {
         return Vec::new();
     }
-    let Some(store) = crate::alarms::try_global(cx) else {
-        return Vec::new();
-    };
-    let store = store.read(cx);
+    let store = lp.session.alarms().read(cx);
     let state = store.state();
     let theme = metor_gpui::theme(cx);
     let mut lines = Vec::new();
@@ -1190,9 +1186,8 @@ impl TimeSeriesPlot {
         .detach();
         // Repaint when alarms change so limit lines and out-of-bounds tinting
         // track the control system's broadcast.
-        if let Some(store) = crate::alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+        let alarms = line_plot.read(cx).session.alarms().clone();
+        cx.observe(&alarms, |_, _, cx| cx.notify()).detach();
         Self {
             line_plot,
             legend,
@@ -1774,7 +1769,7 @@ impl TimeSeriesPlot {
     /// [`EventSourceRegistry::source_for`] needs `&mut App` to lazily spin up a
     /// message store and observing a source needs `&mut Context`.
     fn sync_event_sources(&mut self, cx: &mut Context<Self>) {
-        let db = self.line_plot.read(cx).db().clone();
+        let events = self.line_plot.read(cx).session.events().clone();
         let overlays = self.line_plot.read(cx).event_overlays.clone();
         let mut sources: Vec<Rc<dyn EventSource>> = Vec::new();
         let mut keys: Vec<EventKindKey> = Vec::new();
@@ -1784,7 +1779,7 @@ impl TimeSeriesPlot {
                 continue;
             }
             let key = overlay.key;
-            if let Some(source) = EventSourceRegistry::source_for(key, &db, cx) {
+            if let Some(source) = EventSourceRegistry::source_for(&events, key, cx) {
                 keys.push(key);
                 sources.push(source);
             }

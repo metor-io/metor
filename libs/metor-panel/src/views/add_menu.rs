@@ -358,7 +358,7 @@ impl AddMenu {
                     menu.session.db().clone(),
                     Arc::new(|_| 0),
                     Arc::new(move |traces, _window, cx| {
-                        for seed in scale_seeds_for_traces(menu.session.db(), &traces, cx) {
+                        for seed in scale_seeds_for_traces(&menu.session, &traces, cx) {
                             menu.add(&kind, &configure(seed), cx);
                         }
                     }),
@@ -442,13 +442,18 @@ impl AddMenu {
             "",
             Box::new(move |cx| {
                 let menu = menu.clone();
-                crate::views::sequence_control::channel_picker_rows(cx, move |channel, cx| {
-                    let cfg = SequenceControlConfig {
-                        channel,
-                        ..Default::default()
-                    };
-                    menu.add(&WidgetKind::sequence_control(), &cfg, cx);
-                })
+                let session = menu.session.clone();
+                crate::views::sequence_control::channel_picker_rows(
+                    &session,
+                    cx,
+                    move |channel, cx| {
+                        let cfg = SequenceControlConfig {
+                            channel,
+                            ..Default::default()
+                        };
+                        menu.add(&WidgetKind::sequence_control(), &cfg, cx);
+                    },
+                )
             }),
         ))
     }

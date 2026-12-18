@@ -607,14 +607,16 @@ fn spawn_code_feed<E: 'static>(
 /// Limit values declared for `at` by the control system's alarm definitions,
 /// paired with the color of their severity.
 ///
-/// Empty when the alarm store was never initialized (tests) or the element
-/// has no declared limits — an instrument then draws its scale unannotated.
-pub(crate) fn limit_marks(at: ElementRef, cx: &App) -> SmallVec<[(f64, Hsla); 4]> {
-    let Some(store) = crate::alarms::try_global(cx) else {
-        return SmallVec::new();
-    };
+/// Empty when the element has no declared limits — an instrument then
+/// draws its scale unannotated.
+pub(crate) fn limit_marks(
+    at: ElementRef,
+    session: &Session,
+    cx: &App,
+) -> SmallVec<[(f64, Hsla); 4]> {
     let theme = metor_gpui::theme(cx);
-    store
+    session
+        .alarms()
         .read(cx)
         .state()
         .limits_for(at.component, at.element)
@@ -631,7 +633,8 @@ pub(crate) fn active_severity(at: ElementRef, session: &Session, cx: &App) -> Op
     if !crate::temporal::is_live(session, cx) {
         return None;
     }
-    crate::alarms::try_global(cx)?
+    session
+        .alarms()
         .read(cx)
         .state()
         .active_severity_for(at.component, at.element)

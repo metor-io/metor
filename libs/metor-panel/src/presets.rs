@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
 
-use gpui::{App, Entity, Task};
+use gpui::{App, AppContext, Entity, Task};
 use metor_db::DB;
 use metor_proto::types::Msg;
 use metor_proto_wkt::{Preset, PresetDefs};
@@ -120,14 +120,10 @@ pub struct TargetPresetStore {
     _task: Task<()>,
 }
 
-/// The shared store, or `None` if it was never initialized (e.g. in tests).
-pub fn try_target_presets(cx: &App) -> Option<Entity<TargetPresetStore>> {
-    msg_ingest::global(cx)
-}
-
 impl TargetPresetStore {
-    pub fn init(db: Arc<DB>, cx: &mut App) {
-        let entity = msg_ingest::install(cx, |cx| {
+    /// A session's store of the presets its target ships in `db`.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|cx| {
             let sources = vec![IngestSource::new(
                 PresetDefs::ID,
                 |store: &mut Self, _ts, defs: PresetDefs| store.presets = defs.presets,
@@ -138,6 +134,7 @@ impl TargetPresetStore {
             }
         });
         cx.observe(&entity, apply_shipped_preset).detach();
+        entity
     }
 
     pub fn presets(&self) -> &[Preset] {

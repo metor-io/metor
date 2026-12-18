@@ -11,7 +11,7 @@ use gpui::{AnyElement, Context, Entity, IntoElement, SharedString, Window, div, 
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::SequenceChannelState;
 
-use crate::sequences::{self, ChannelReaders, HistoryEntry, SequenceHistory, state_label};
+use crate::sequences::{self, ChannelReaders, HistoryEntry, state_label};
 use crate::views::format::format_age;
 use crate::views::sequence_control::{SequenceControl, SequenceControlConfig, SequenceLayout};
 use metor_gpui::Switch;
@@ -65,12 +65,10 @@ impl SequenceView {
     pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         // Repaint whenever the control system declares channels or a channel
         // raises a message.
-        if let Some(store) = sequences::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
-        if let Some(history) = SequenceHistory::global(cx) {
-            cx.observe(&history, |_, _, cx| cx.notify()).detach();
-        }
+        cx.observe(session.sequences(), |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(session.sequence_history(), |_, _, cx| cx.notify())
+            .detach();
         Self {
             mode: SequenceListMode::default(),
             layout: SequenceLayout::default(),
@@ -99,7 +97,6 @@ impl Render for SequenceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let history = self.mode == SequenceListMode::History;
-        let store = sequences::try_global(cx);
 
         let mut header = div()
             .flex()
@@ -124,7 +121,7 @@ impl Render for SequenceView {
                     }),
             );
 
-        let channels = sequences::channel_names(cx);
+        let channels = sequences::channel_names(&self.session, cx);
         self.readers.sync(&channels, &self.session, cx);
         let states: Vec<Option<SequenceChannelState>> = self
             .readers
@@ -156,10 +153,8 @@ impl Render for SequenceView {
             .child(
                 button::header_button("Reload", &theme)
                     .id("seq-reload")
-                    .on_click(cx.listener(|_this, _, _, cx| {
-                        if let Some(store) = sequences::try_global(cx) {
-                            store.read(cx).reload();
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.sequences().read(cx).reload();
                     })),
             )
             .child(
@@ -187,61 +182,53 @@ impl Render for SequenceView {
             .flex_grow_1()
             .overflow_y_scroll();
 
-        match &store {
-            None => {
-                list = list.child(empty_row(&theme, "Sequence store unavailable"));
+        if history {
+            let now = Timestamp::now();
+            let rows: Vec<AnyElement> = self
+                .session
+                .sequence_history()
+                .read(cx)
+                .newest_first()
+                .into_iter()
+                .map(|e| history_row(e, now, &theme))
+                .collect();
+            if rows.is_empty() {
+                list = list.child(empty_row(&theme, "No sequence history"));
+            } else {
+                list = list.children(rows);
             }
-            Some(_) if history => {
-                let now = Timestamp::now();
-                let rows: Vec<AnyElement> = SequenceHistory::global(cx)
-                    .map(|history| {
-                        history
-                            .read(cx)
-                            .newest_first()
-                            .into_iter()
-                            .map(|e| history_row(e, now, &theme))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if rows.is_empty() {
-                    list = list.child(empty_row(&theme, "No sequence history"));
-                } else {
-                    list = list.children(rows);
-                }
-            }
-            Some(_) => {
-                self.sync_controls(&channels, cx);
-                if self.controls.is_empty() {
-                    list = list.child(empty_row(&theme, "No channels declared"));
-                } else if self.layout == SequenceLayout::Square {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(ui_px(8.0))
-                            .p(ui_px(8.0))
-                            .children(self.controls.iter().map(|(_, control)| {
-                                div()
-                                    .flex()
-                                    .w(ui_px(SQUARE_TILE.0))
-                                    .min_h(ui_px(SQUARE_TILE.1))
-                                    .rounded(ui_px(6.0))
-                                    .border_1()
-                                    .border_color(theme.border_primary)
-                                    .child(control.clone())
-                            })),
-                    );
-                } else {
-                    list = list.children(self.controls.iter().map(|(_, control)| {
-                        div()
-                            .flex_none()
-                            .py(ui_px(8.0))
-                            .border_b_1()
-                            .border_color(theme.border_primary)
-                            .child(control.clone())
-                    }));
-                }
+        } else {
+            self.sync_controls(&channels, cx);
+            if self.controls.is_empty() {
+                list = list.child(empty_row(&theme, "No channels declared"));
+            } else if self.layout == SequenceLayout::Square {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(ui_px(8.0))
+                        .p(ui_px(8.0))
+                        .children(self.controls.iter().map(|(_, control)| {
+                            div()
+                                .flex()
+                                .w(ui_px(SQUARE_TILE.0))
+                                .min_h(ui_px(SQUARE_TILE.1))
+                                .rounded(ui_px(6.0))
+                                .border_1()
+                                .border_color(theme.border_primary)
+                                .child(control.clone())
+                        })),
+                );
+            } else {
+                list = list.children(self.controls.iter().map(|(_, control)| {
+                    div()
+                        .flex_none()
+                        .py(ui_px(8.0))
+                        .border_b_1()
+                        .border_color(theme.border_primary)
+                        .child(control.clone())
+                }));
             }
         }
 

@@ -1,4 +1,4 @@
-//! Ingests the flight software's [`LogEvent`] broadcast into an app-global
+//! Ingests the flight software's [`LogEvent`] broadcast into a per-session
 //! store the log viewer observes.
 //!
 //! One message type, one source: every log line — a system's health-port log
@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use gpui::{App, Entity, Task};
+use gpui::{App, AppContext, Entity, Task};
 use metor_db::DB;
 use metor_proto::types::Msg;
 use metor_proto_wkt::LogEvent;
@@ -92,14 +92,10 @@ pub struct LogStore {
     _task: Task<()>,
 }
 
-/// The shared log store, or `None` if it was never initialized (e.g. in tests).
-pub fn try_global(cx: &App) -> Option<Entity<LogStore>> {
-    msg_ingest::global(cx)
-}
-
 impl LogStore {
-    pub fn init(db: Arc<DB>, cx: &mut App) {
-        msg_ingest::install(cx, |cx| {
+    /// A session's log store, folding the log events in `db`.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
             // Display uses the event's payload timestamp (the FSW-side clock);
             // the merge timestamp only orders the backfill.
             let sources = vec![IngestSource::new(
@@ -110,7 +106,7 @@ impl LogStore {
                 state: LogState::default(),
                 _task: msg_ingest::spawn_ingest(db, sources, cx),
             }
-        });
+        })
     }
 
     pub fn state(&self) -> &LogState {

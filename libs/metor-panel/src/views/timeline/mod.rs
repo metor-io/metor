@@ -19,7 +19,6 @@ use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, MouseButton, Pixels, Point, Subscription,
     Window, canvas, div, prelude::*, px,
 };
-use metor_db::DB;
 use metor_proto::types::Timestamp;
 use model::{Interval, Navigation, clamp};
 use std::{rc::Rc, sync::Arc, time::Instant};
@@ -73,7 +72,6 @@ struct Lane {
 
 /// One reusable timeline; only navigation and presentation are local to the widget.
 pub struct Timeline {
-    db: Arc<DB>,
     session: crate::Session,
     config: TimelineConfig,
     viewport: Option<Interval>,
@@ -114,9 +112,7 @@ impl Timeline {
         session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        let db = session.db().clone();
         let mut this = Self {
-            db,
             session,
             config,
             viewport: None,
@@ -221,7 +217,7 @@ impl Timeline {
             .iter()
             .filter_map(|s| crate::plot_events::kind_key_from_string(s))
         {
-            if let Some(source) = EventSourceRegistry::source_for(key, &self.db, cx) {
+            if let Some(source) = EventSourceRegistry::source_for(self.session.events(), key, cx) {
                 if let Some(target) = source.observe_target(cx)
                     && let Some(subscription) = crate::plot_events::observe_target(target, cx)
                 {
