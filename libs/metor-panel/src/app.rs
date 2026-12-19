@@ -1289,7 +1289,7 @@ impl AppRoot {
     }
 
     /// The titlebar's session list: each open session's name, which shows
-    /// it here, and its "⋯" menu.
+    /// it here, a "+" for a new tab in it, and its menu on right-click.
     fn render_session_switcher(
         &self,
         position: Point<Pixels>,
@@ -1308,22 +1308,24 @@ impl AppRoot {
         for (ix, session) in Session::all(cx).into_iter().enumerate() {
             let show = session.clone();
             let menu = session.clone();
+            let add = session.clone();
             let border_primary = theme.border_primary;
-            let more = div()
-                .id(("session-switcher-menu", ix))
-                .debug_selector(move || format!("session-switcher-menu-{ix}"))
+            let new_tab = div()
+                .id(("session-switcher-new-tab", ix))
+                .debug_selector(move || format!("session-switcher-new-tab-{ix}"))
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(18.0))
                 .rounded(px(3.0))
-                .text_color(theme.text_tertiary)
                 .hover(move |s| s.bg(border_primary))
-                .child("⋯")
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                .child(metor_gpui::Icon::Add.svg(10.0, theme.text_tertiary))
+                .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.session_switcher = None;
-                    this.pending_session_menu = Some((menu.clone(), event.position()));
+                    this.tiles.update(cx, |tiles, cx| {
+                        tiles.new_tab_in(&add, cx);
+                    });
                     cx.notify();
                 }));
             card = card.child(
@@ -1335,7 +1337,16 @@ impl AppRoot {
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(more)
+                    .child(new_tab)
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.session_switcher = None;
+                            this.pending_session_menu = Some((menu.clone(), event.position));
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.session_switcher = None;
                         this.tiles
@@ -2928,7 +2939,7 @@ mod window_tests {
 
     /// With tabs along the titlebar, its session segment lists every open
     /// session: picking one shows it, opening a tab for it when it has none
-    /// here, and its "⋯" opens that session's menu.
+    /// here, its "+" opens a tab in it, and right-clicking it opens its menu.
     #[gpui::test]
     fn the_titlebar_switches_between_sessions(cx: &mut TestAppContext) {
         let (tiles, window) = open(1, cx);
@@ -2987,12 +2998,34 @@ mod window_tests {
         let segment = cx.debug_bounds("session-segment").unwrap().center();
         cx.simulate_click(segment, Default::default());
         cx.refresh().unwrap();
-        let more = cx.debug_bounds("session-switcher-menu-1").unwrap().center();
-        cx.simulate_click(more, Default::default());
+        let add = cx
+            .debug_bounds("session-switcher-new-tab-1")
+            .unwrap()
+            .center();
+        cx.simulate_click(add, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tiles = tiles.read(cx);
+            assert_eq!(tiles.active_session(), b);
+            assert_eq!(tiles.tabs_of(&b).count(), 2, "its + opened another tab");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let first = cx.debug_bounds("session-switcher-0").unwrap();
+        cx.simulate_mouse_down(
+            point(first.left() + px(20.0), first.center().y),
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
         cx.run_until_parked();
         let menu = cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
         assert!(menu, "the session menu opens");
-        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), a, "without switching"));
+        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), b, "without switching"));
     }
 
     #[gpui::test]

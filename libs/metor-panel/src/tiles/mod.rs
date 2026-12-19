@@ -2959,8 +2959,12 @@ mod tests {
         cx.refresh().unwrap();
         assert!(tab(0, cx).is_some());
 
-        let plus = heading(&b, cx);
-        let plus = point(plus.right() - px(30.0), plus.center().y);
+        let plus = cx
+            .debug_bounds(Box::leak(
+                format!("session-new-tab-{}", b.key()).into_boxed_str(),
+            ))
+            .unwrap()
+            .center();
         cx.simulate_click(plus, Default::default());
         cx.refresh().unwrap();
         cx.update(|_, cx| {

@@ -100,7 +100,9 @@ pub(super) fn render(
     let new_tab = {
         let group = group.clone();
         let session = session.clone();
+        let key = session.key();
         button(("session-new-tab", id), theme)
+            .debug_selector(move || format!("session-new-tab-{key}"))
             .child(Icon::Add.svg(10.0, theme.text_tertiary))
             .tooltip(|_, cx| metor_gpui::TooltipText::build("New tab".into(), cx))
             .on_click(move |_, _, cx| {
@@ -110,23 +112,6 @@ pub(super) fn render(
                 });
             })
     };
-    let menu = {
-        let group = group.clone();
-        let session = session.clone();
-        button(("session-menu", id), theme)
-            .child("⋯")
-            .on_click(move |event, _, cx| {
-                cx.stop_propagation();
-                let position = event.position();
-                group.update(cx, |_, cx| {
-                    cx.emit(super::TileGroupEvent::InspectSession {
-                        session: session.clone(),
-                        position,
-                    })
-                });
-            })
-    };
-
     let toggle_group = group.clone();
     let toggle_session = session.clone();
     let menu_group = group.clone();
@@ -168,7 +153,6 @@ pub(super) fn render(
     heading
         .child(label)
         .child(new_tab)
-        .child(menu)
         .drag_over::<DraggedSession>(move |s, _, _, _| s.border_color(drop_accent).bg(drop_fill))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
