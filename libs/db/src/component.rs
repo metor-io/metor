@@ -126,7 +126,7 @@ fn atomic_write_path(path: &Path, data: &[u8]) -> Result<(), Error> {
     })?;
     let tmp = dir.join(format!(
         "{file_name}.{}.{:08x}.tmp",
-        std::process::id(),
+        crate::fs::process_id(),
         fastrand::u32(..)
     ));
     let res = (|| -> std::io::Result<()> {

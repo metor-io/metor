@@ -57,7 +57,7 @@ impl NodeStore for LocalDirStore {
             let tmp = parent.join(format!(
                 "{}.{}.{:08x}.tmp",
                 key.start_ts.0,
-                std::process::id(),
+                crate::fs::process_id(),
                 fastrand::u32(..)
             ));
             fs::create_dir_all(&tmp)?;
@@ -88,7 +88,7 @@ impl NodeStore for LocalDirStore {
                 let backup = parent.join(format!(
                     "{}.{}.{:08x}.old",
                     key.start_ts.0,
-                    std::process::id(),
+                    crate::fs::process_id(),
                     fastrand::u32(..)
                 ));
                 fs::rename(&final_dir, &backup)?;

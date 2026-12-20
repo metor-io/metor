@@ -1,11 +1,17 @@
 //! Runs dynamic-node constructors and producers on a dedicated stellarator
 //! executor. Builds use a synchronous request/reply channel; node disposal
 //! runs on the same thread to keep timer cancellation on its owning executor.
+//!
+//! The browser has one thread, whose executor is already the producers', so
+//! there jobs and disposals run inline and no worker task exists.
 
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+#[cfg(not(target_family = "wasm"))]
+use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Sender, unbounded};
 
 use crate::dynamic::Node;
 
@@ -36,19 +42,29 @@ impl WorkerHandle {
     /// fails. Everything a caller wants to say about *its own* failure travels
     /// in `T`.
     pub fn call<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        let (reply_tx, reply_rx) = bounded(1);
-        let job: Job = Box::new(move || {
-            let _ = reply_tx.send(f());
-        });
-        if self.tx.send(job).is_err() {
-            return None;
+        #[cfg(target_family = "wasm")]
+        {
+            Some(f())
         }
-        reply_rx.recv().ok()
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            let job: Job = Box::new(move || {
+                let _ = reply_tx.send(f());
+            });
+            if self.tx.send(job).is_err() {
+                return None;
+            }
+            reply_rx.recv().ok()
+        }
     }
 
     /// Hand `arc` to the worker thread for disposal. Best-effort: if the
     /// worker is gone, we drop locally as a fallback.
     pub fn dispose(&self, arc: Arc<Node>) {
+        #[cfg(target_family = "wasm")]
+        drop(arc);
+        #[cfg(not(target_family = "wasm"))]
         if let Err(crossbeam_channel::SendError(arc)) = self.dispose_tx.send(arc) {
             drop(arc);
         }
@@ -70,6 +86,9 @@ impl DynamicWorker {
     pub(crate) fn start(tasks: crate::background_tasks::BackgroundTasks) -> Self {
         let (tx, rx) = unbounded::<Job>();
         let (dispose_tx, dispose_rx) = unbounded::<Arc<Node>>();
+        #[cfg(target_family = "wasm")]
+        drop((tasks, rx, dispose_rx));
+        #[cfg(not(target_family = "wasm"))]
         tasks.spawn(stellarator::util::CancelToken::new(), move || async move {
             run_worker(rx, dispose_rx).await;
         });
@@ -88,6 +107,7 @@ impl DynamicWorker {
 /// rather than letting the gpui main thread drop the Arc directly — keeps
 /// `Sleep::drop` (and any other timer-touching destructor inside the
 /// spawned task) on the thread that owns the timer's spinlock.
+#[cfg(not(target_family = "wasm"))]
 async fn run_worker(rx: Receiver<Job>, dispose_rx: Receiver<Arc<Node>>) {
     loop {
         // A job closes over its own reply channel; if the requester went

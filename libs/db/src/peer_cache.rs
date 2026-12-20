@@ -389,7 +389,7 @@ fn remove(dir: &Path, lock: File) -> bool {
     let target = {
         let staged = dir.with_file_name(format!(
             "{REMOVING_PREFIX}{}-{:08x}",
-            std::process::id(),
+            crate::fs::process_id(),
             fastrand::u32(..)
         ));
         match fs::rename(dir, &staged) {
