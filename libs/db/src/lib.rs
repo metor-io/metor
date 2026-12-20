@@ -1,4 +1,3 @@
-use datafusion::common::HashSet;
 use metor_proto::registry::VTableRegistry;
 use metor_proto::vtable::{ElementKey, Field, Op, RealizedField};
 use metor_proto::{
@@ -8,10 +7,12 @@ use metor_proto::{
 };
 use metor_proto_wkt::*;
 use msg_log::MsgLog;
+use std::collections::HashSet;
+#[cfg(not(target_family = "wasm"))]
+use std::net::SocketAddr;
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, PoisonError, RwLock,
@@ -25,9 +26,9 @@ use tracing::{debug, info, trace, warn};
 pub use background::{Background, Gather, Workers};
 pub use component::{Component, ComponentSchema, MetadataExt};
 pub use error::Error;
-pub use server::{
-    FixedRateStreamState, PacketTx, PlayingCell, Server, handle_conn, handle_msg_stream,
-};
+#[cfg(not(target_family = "wasm"))]
+pub use server::Server;
+pub use server::{FixedRateStreamState, PacketTx, PlayingCell, handle_conn, handle_msg_stream};
 
 pub(crate) use crate::component::max_node_age_override;
 use crate::component::{
@@ -46,20 +47,22 @@ use metor_proto::{
     vtable::builder::{component, raw_field, raw_table, schema, timestamp, vtable},
 };
 #[cfg(test)]
-use std::time::Instant;
-#[cfg(test)]
 use stellarator::net::TcpListener;
+#[cfg(test)]
+use web_time::Instant;
 #[cfg(test)]
 use zerocopy::IntoBytes;
 
 pub mod append_log;
 mod arc_ring;
+#[cfg(feature = "sql")]
 mod arrow;
 mod background;
 mod component;
 pub mod disruptor;
 mod error;
 pub mod evict;
+pub mod fs;
 pub mod lod;
 pub mod manifest;
 pub mod msg_log;
@@ -114,7 +117,7 @@ const INSTANCE_ID_FILE: &str = "instance_id";
 /// predates them (or whose file is unreadable).
 fn load_instance_id(dir: &Path) -> Result<InstanceId, Error> {
     let path = dir.join(INSTANCE_ID_FILE);
-    match std::fs::read(&path) {
+    match crate::fs::read(&path) {
         Ok(bytes) => match std::str::from_utf8(&bytes).map(|text| text.trim().parse()) {
             Ok(Ok(id)) => return Ok(id),
             _ => warn!(?path, "replacing an unreadable instance id"),
@@ -165,6 +168,7 @@ pub struct State {
     /// metadata a producer sets, and their keyed members inherit it.
     dynamic_templates: HashSet<ComponentId>,
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) udp_vtable_streams: HashSet<(SocketAddr, PacketId)>,
 
     pub db_config: DbConfig,
@@ -197,7 +201,7 @@ impl DB {
     pub fn with_time_step(path: PathBuf, time_step: Duration) -> Result<Self, Error> {
         info!(?path, "created db");
 
-        std::fs::create_dir_all(&path)?;
+        crate::fs::create_dir_all(&path)?;
         let instance_id = save_new_instance_id(&path)?;
         let default_stream_time_step = AtomicU64::new(time_step.as_nanos() as u64);
         let workers = Workers::new()?;
@@ -302,7 +306,7 @@ impl DB {
 
         info!("Opening database: {}", path.display());
         let workers = Workers::new()?;
-        for elem in std::fs::read_dir(&path)? {
+        for elem in crate::fs::read_dir(&path)? {
             let Ok(elem) = elem else { continue };
             let path = elem.path();
             if !path.is_dir() || path.file_name() == Some(OsStr::new("msgs")) {
@@ -349,7 +353,7 @@ impl DB {
             };
             components.insert(component_id, component);
         }
-        if let Ok(msgs_dir) = std::fs::read_dir(path.join("msgs")) {
+        if let Ok(msgs_dir) = crate::fs::read_dir(path.join("msgs")) {
             for elem in msgs_dir {
                 let Ok(elem) = elem else { continue };
 
@@ -964,7 +968,7 @@ fn default_metadata(component_id: ComponentId) -> ComponentMetadata {
 
 fn write_component_metadata(metadata: &ComponentMetadata, db_path: &Path) -> Result<(), Error> {
     let component_metadata_path = db_path.join(metadata.component_id.to_string());
-    std::fs::create_dir_all(&component_metadata_path)?;
+    crate::fs::create_dir_all(&component_metadata_path)?;
     let component_metadata_path = component_metadata_path.join("metadata");
     info!(component.name= ?metadata.name, component.id = ?metadata.component_id.0, "setting component metadata");
     metadata.write(component_metadata_path)
@@ -992,6 +996,7 @@ impl State {
             streams: Default::default(),
             latest_dynamic_tables: Default::default(),
             dynamic_templates: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
             udp_vtable_streams: Default::default(),
             db_config,
         }
@@ -1547,12 +1552,12 @@ mod dynamic_ingest_tests {
     /// samples, off the db's persist thread, which a loaded machine can
     /// hold up well past a fixed sleep.
     async fn persisted(db: &DB, expected: &[(&str, usize)]) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
         while expected
             .iter()
             .any(|(name, count)| sample_times(db, name).len() < *count)
         {
-            if std::time::Instant::now() > deadline {
+            if web_time::Instant::now() > deadline {
                 return;
             }
             stellarator::sleep(std::time::Duration::from_millis(10)).await;
@@ -1845,13 +1850,13 @@ mod msg_sync_tests {
         drop(created);
         assert_eq!(DB::open(path.clone()).unwrap().instance_id(), id);
 
-        std::fs::remove_file(path.join(INSTANCE_ID_FILE)).unwrap();
+        crate::fs::remove_file(path.join(INSTANCE_ID_FILE)).unwrap();
         let minted = DB::open(path.clone()).unwrap().instance_id();
         assert_ne!(minted, id);
         assert_eq!(DB::open(path.clone()).unwrap().instance_id(), minted);
 
         // A torn file is replaced rather than failing the open.
-        std::fs::write(path.join(INSTANCE_ID_FILE), [0xff, 0xfe]).unwrap();
+        crate::fs::write(path.join(INSTANCE_ID_FILE), [0xff, 0xfe]).unwrap();
         assert_ne!(DB::open(path).unwrap().instance_id(), minted);
     }
 

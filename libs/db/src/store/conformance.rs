@@ -72,7 +72,7 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
         "empty store lists nodes"
     );
     let staging_dir = scratch.join("staging-miss");
-    std::fs::create_dir_all(&staging_dir).expect("staging dir");
+    crate::fs::create_dir_all(&staging_dir).expect("staging dir");
     let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     assert!(
         store
@@ -98,7 +98,7 @@ pub async fn run(store: &dyn NodeStore, scratch: &Path) {
     );
 
     let staging_dir = scratch.join("staging-get");
-    std::fs::create_dir_all(&staging_dir).expect("staging dir");
+    crate::fs::create_dir_all(&staging_dir).expect("staging dir");
     let mut staging = NodeStaging::create(&staging_dir, &a.seal).expect("staging");
     let fetched_seal = store
         .get(key(&a.seal, component_id, &schema), &mut staging)

@@ -71,7 +71,7 @@ impl ComponentSchema {
     }
 
     pub fn read(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let data = std::fs::read(path)?;
+        let data = crate::fs::read(path)?;
         Ok(postcard::from_bytes(&data)?)
     }
 
@@ -130,19 +130,19 @@ fn atomic_write_path(path: &Path, data: &[u8]) -> Result<(), Error> {
         fastrand::u32(..)
     ));
     let res = (|| -> std::io::Result<()> {
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, path)?;
+        crate::fs::write(&tmp, data)?;
+        crate::fs::rename(&tmp, path)?;
         Ok(())
     })();
     if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = crate::fs::remove_file(&tmp);
     }
     Ok(res?)
 }
 
 pub trait MetadataExt: Sized + Serialize + DeserializeOwned {
     fn read(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let data = std::fs::read(path)?;
+        let data = crate::fs::read(path)?;
         Ok(postcard::from_bytes(&data)?)
     }
     fn write(&self, path: impl AsRef<Path>) -> Result<(), Error> {
@@ -439,7 +439,7 @@ impl Component {
         background: &Background,
     ) -> Result<Self, Error> {
         let component_path = db_path.join(component_id.to_string());
-        std::fs::create_dir_all(&component_path)?;
+        crate::fs::create_dir_all(&component_path)?;
         let component_schema_path = component_path.join("schema");
         if !component_schema_path.exists() {
             schema.write(component_schema_path)?;

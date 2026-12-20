@@ -16,7 +16,10 @@ eula = false
 
 [features]
 default = ["parquet"]
-parquet = ["dep:parquet"]
+# SQL queries over the db (datafusion) and arrow export. Off in the browser
+# build, which can't build datafusion's tokio.
+sql = ["dep:datafusion", "dep:arrow", "dep:arrow-schema", "dep:rustfft", "dep:thingbuf"]
+parquet = ["sql", "dep:parquet"]
 store-object = ["dep:object_store", "dep:tokio"]
 
 [dependencies]
@@ -38,16 +41,18 @@ metor-proto-stellar.path = "../metor-proto/stellar"
 futures-lite = "2.5.0"
 
 # data structures
-memmap2 = "0.9"
 smallvec.version = "1.11.2"
 smallvec.features = ["const_generics", "union", "serde"]
 zerocopy.version = "0.8.2"
-rustfft = "6.2"
+rustfft = { version = "6.2", optional = true }
 
 # errors
 thiserror = "2"
 miette.version = "7.2"
 miette.features = ["fancy"]
+
+# std::time's clocks panic in the browser; this is std's natively.
+web-time = "1"
 
 # logs
 tracing = "0.1.40"
@@ -78,16 +83,23 @@ directories = "5.0.1"
 # arrow
 arrow.version = "54"
 arrow.features = ["canonical_extension_types", "csv"]
+arrow.optional = true
 arrow-schema.version = "54"
 arrow-schema.features = ["canonical_extension_types"]
+arrow-schema.optional = true
 datafusion.version = "46"
 datafusion.default-features = false
+datafusion.optional = true
 thingbuf.version = "0.1"
+thingbuf.optional = true
 parquet.version = "54"
 parquet.optional = true
 
 # codegen
 postcard-c-codegen.path = "../postcard-c/codegen"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 # FSCTL_SET_SPARSE for the append log and GetCompressedFileSizeW for sparse disk accounting.

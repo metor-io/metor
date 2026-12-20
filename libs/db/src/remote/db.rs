@@ -131,7 +131,7 @@ impl RemoteDb {
             const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
             let mut backoff = INITIAL_BACKOFF;
             loop {
-                let connected_at = std::time::Instant::now();
+                let connected_at = web_time::Instant::now();
                 emit(MirrorEvent::Connecting);
                 let emit = |event| {
                     // The peer may have restarted, or run on while this side

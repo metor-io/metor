@@ -1,15 +1,21 @@
+#[cfg(feature = "sql")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{SocketAddr, ToSocketAddrs},
-    path::Path,
     sync::{
         Arc,
         atomic::{self, AtomicBool, AtomicI64, AtomicU64},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(not(target_family = "wasm"))]
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    path::Path,
+};
+use web_time::Instant;
 
+#[cfg(feature = "sql")]
 use futures_lite::StreamExt;
 use metor_proto::{
     registry::VTableRegistry,
@@ -24,15 +30,18 @@ use metor_proto::{
 };
 use metor_proto_stellar::{PacketSink, PacketStream};
 use metor_proto_wkt::*;
+#[cfg(not(target_family = "wasm"))]
+use stellarator::net::{TcpListener, UdpSocket};
 use stellarator::{
     buf::Slice,
     io::{AsyncRead, AsyncWrite, OwnedReader, OwnedWriter, SplitExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::TcpStream,
     rent,
-    struc_con::Joinable,
     sync::{Mutex, WaitQueue},
 };
-use tracing::{debug, info, trace, warn};
+#[cfg(not(target_family = "wasm"))]
+use tracing::info;
+use tracing::{debug, trace, warn};
 use zerocopy::IntoBytes;
 
 use crate::{
@@ -40,11 +49,15 @@ use crate::{
     seal::SealRecord, series, store, time_series, vtable_stream::handle_vtable_stream,
 };
 
+// A page can't listen or send datagrams, so the browser build serves no
+// one; it only ever dials out.
+#[cfg(not(target_family = "wasm"))]
 pub struct Server {
     pub listener: TcpListener,
     pub db: Arc<DB>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
@@ -53,6 +66,7 @@ impl std::fmt::Debug for Server {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Server {
     pub fn new(path: impl AsRef<Path>, addr: SocketAddr) -> Result<Server, Error> {
         info!(?addr, "listening");
@@ -266,6 +280,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             let vtable = m.parse::<VTableMsg>()?;
             db.insert_vtable(vtable)?;
         }
+        #[cfg(not(target_family = "wasm"))]
         Packet::Msg(m) if m.id == UdpUnicast::ID => {
             let udp_broadcast = m.parse::<UdpUnicast>()?;
             let db = db.clone();
@@ -444,10 +459,12 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
                 db.ingest_table_from(table.id, buf, conn.mirror)?;
             }
         }
+        #[cfg(feature = "sql")]
         Packet::Msg(m) if m.id == SQLQuery::ID => {
             let SQLQuery(query) = m.parse::<SQLQuery>()?;
             let db = db.clone();
             let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
+            use stellarator::struc_con::Joinable;
             let res = stellarator::struc_con::tokio(move |_| async move {
                 let ctx = db.as_session_context()?;
                 let df = ctx.sql(&query).await?;
@@ -560,6 +577,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             };
             tx.send_msg(&MsgBatch { data }).await?;
         }
+        #[cfg(feature = "sql")]
         Packet::Msg(m) if m.id == SaveArchive::ID => {
             let SaveArchive { path, format } = m.parse()?;
             db.save_archive(&path, format)?;
@@ -578,6 +596,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
                 m.req_id,
             )));
         }
+        #[cfg(not(target_family = "wasm"))]
         Packet::Msg(m) if m.id == UdpVTableStream::ID => {
             let UdpVTableStream { id, addr } = m.parse::<UdpVTableStream>()?;
             let addr = addr.to_socket_addrs()?.next().ok_or_else(|| {
@@ -1095,6 +1114,7 @@ impl FixedRateStreamState {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn handle_unicast_stream(addr: SocketAddr, stream: Stream, db: Arc<DB>) {
     stellarator::struc_con::stellar(move || async move {
         info!("UDP unicasting to {}", addr);

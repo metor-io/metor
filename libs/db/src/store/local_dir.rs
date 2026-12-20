@@ -1,8 +1,5 @@
-use std::{
-    fs::{self, File},
-    io::Write as _,
-    path::PathBuf,
-};
+use crate::fs::{self, File};
+use std::{io::Write as _, path::PathBuf};
 
 use metor_proto::types::ComponentId;
 

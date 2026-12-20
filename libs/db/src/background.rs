@@ -1,6 +1,8 @@
 //! Background worker threads owned by [`DB`](crate::DB) for draining WAL
 //! buffers into storage and sealing rolled time-series nodes.
 
+#[cfg(not(target_family = "wasm"))]
+use std::thread;
 use std::{
     future::Future,
     mem,
@@ -9,9 +11,10 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(not(target_family = "wasm"))]
+use web_time::Instant;
 
 use stellarator::sync::WaitQueue;
 use tracing::error;
@@ -59,6 +62,7 @@ pub enum Gather {
 }
 
 impl Gather {
+    #[cfg(not(target_family = "wasm"))]
     fn wait(self) {
         match self {
             Gather::Sleep(window) if !window.is_zero() => thread::sleep(window),
@@ -83,10 +87,24 @@ impl Default for Gather {
 /// The WALs waiting for the persist thread, which blocks on `ready` rather
 /// than running an executor: persisting is synchronous, and a condvar wakes
 /// it from any thread.
-#[derive(Default)]
 struct PersistQueue {
     state: Mutex<PersistState>,
     ready: Condvar,
+    /// The browser's persist task waits here instead: the page's only thread
+    /// can't block on a condvar.
+    #[cfg(target_family = "wasm")]
+    woken: WaitQueue,
+}
+
+impl Default for PersistQueue {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            #[cfg(target_family = "wasm")]
+            woken: WaitQueue::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +121,7 @@ impl PersistQueue {
 
     /// Persists what is queued until the queue closes, draining any remaining
     /// queued batches before exiting.
+    #[cfg(not(target_family = "wasm"))]
     fn run(&self) {
         let mut state = self.lock();
         loop {
@@ -132,9 +151,46 @@ impl PersistQueue {
         }
     }
 
+    /// [`Self::run`] as a task, for the browser.
+    #[cfg(target_family = "wasm")]
+    async fn run_task(&self) {
+        loop {
+            let ready = self
+                .woken
+                .wait_for(|| {
+                    let state = self.lock();
+                    state.closed || !state.pending.is_empty()
+                })
+                .await;
+            if ready.is_err() {
+                return;
+            }
+            let (gather, closed) = {
+                let state = self.lock();
+                (state.gather, state.closed)
+            };
+            if !closed && let Gather::Sleep(window) | Gather::Spin(window) = gather {
+                stellarator::sleep(window).await;
+            }
+            let batch = mem::take(&mut self.lock().pending);
+            for pending in batch {
+                pending.persist();
+            }
+            if closed && self.lock().pending.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn notify(&self) {
+        self.ready.notify_one();
+        #[cfg(target_family = "wasm")]
+        self.woken.wake_all();
+    }
+
     fn close(&self) {
         self.lock().closed = true;
-        self.ready.notify_one();
+        self.notify();
     }
 }
 
@@ -156,7 +212,7 @@ impl Persister {
     }
 
     pub(crate) fn wake(&self) {
-        self.0.ready.notify_one();
+        self.0.notify();
     }
 
     /// Takes effect from the next batch.
@@ -237,13 +293,36 @@ pub struct Background {
     pub(crate) sealer: Spawner,
 }
 
-/// The db's threads, closed and joined on drop.
+/// The db's threads, closed and joined on drop. In the browser they are
+/// tasks on the page-driven executor, which end once closed.
 pub struct Workers {
     background: Background,
+    #[cfg(not(target_family = "wasm"))]
     threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl Workers {
+    #[cfg(target_family = "wasm")]
+    pub fn new() -> Result<Self, Error> {
+        let persist = Arc::new(PersistQueue::default());
+        let seal = Arc::new(Jobs::new());
+        drop(stellarator::spawn({
+            let persist = persist.clone();
+            async move { persist.run_task().await }
+        }));
+        drop(stellarator::spawn({
+            let seal = seal.clone();
+            async move { seal.run().await }
+        }));
+        Ok(Self {
+            background: Background {
+                persister: Persister(persist),
+                sealer: Spawner(seal),
+            },
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn new() -> Result<Self, Error> {
         let persist = Arc::new(PersistQueue::default());
         let seal = Arc::new(Jobs::new());
@@ -277,6 +356,7 @@ impl Drop for Workers {
     fn drop(&mut self) {
         self.background.persister.0.close();
         self.background.sealer.0.close();
+        #[cfg(not(target_family = "wasm"))]
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

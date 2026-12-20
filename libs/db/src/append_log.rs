@@ -1,13 +1,9 @@
-use memmap2::MmapRaw;
 use zerocopy::{Immutable, IntoBytes};
 
 use crate::Error;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(target_os = "windows")]
-use std::os::windows::io::AsRawHandle;
+use crate::fs::OpenOptions;
+use crate::fs::Storage;
 use std::{
-    fs::OpenOptions,
     io::{self, Seek, SeekFrom, Write as _},
     marker::PhantomData,
     mem::offset_of,
@@ -25,7 +21,8 @@ use std::{
 /// implicitly; NTFS allocates every cluster up to EOF unless the file carries
 /// the sparse attribute, so this must run before the file is extended.
 #[cfg(windows)]
-fn set_sparse(file: &std::fs::File) -> std::io::Result<()> {
+fn set_sparse(file: &crate::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
@@ -51,7 +48,7 @@ fn set_sparse(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn set_sparse(_file: &std::fs::File) -> std::io::Result<()> {
+fn set_sparse(_file: &crate::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -63,7 +60,7 @@ fn set_sparse(_file: &std::fs::File) -> std::io::Result<()> {
 /// with release ordering after copying new bytes; readers observe only the
 /// committed prefix.
 pub struct AppendLog<E> {
-    map: Arc<memmap2::MmapRaw>,
+    map: Arc<Storage>,
     header_extra: PhantomData<E>,
 }
 
@@ -117,12 +114,8 @@ struct Header<E> {
     pub extra: E,
 }
 
-fn map_file(file: &std::fs::File) -> io::Result<Arc<MmapRaw>> {
-    #[cfg(unix)]
-    let map = MmapRaw::map_raw(file.as_raw_fd())?;
-    #[cfg(target_os = "windows")]
-    let map = MmapRaw::map_raw(file.as_raw_handle())?;
-    Ok(Arc::new(map))
+fn map_file(file: &crate::fs::File) -> io::Result<Arc<Storage>> {
+    Ok(Arc::new(Storage::map(file)?))
 }
 
 impl<E: IntoBytes + Immutable> AppendLog<E> {
@@ -202,7 +195,7 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
         unsafe { slice::from_raw_parts(self.map.as_ptr().add(header_size), end - header_size) }
     }
 
-    pub(crate) fn raw_mmap(&self) -> &Arc<MmapRaw> {
+    pub(crate) fn storage(&self) -> &Arc<Storage> {
         &self.map
     }
 
@@ -238,9 +231,14 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
 }
 
 impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
-    /// Creates a new sparse append log with the default 8 GiB mapping size.
+    /// Creates a new append log with the default capacity: a sparse 8 GiB
+    /// natively, 16 MiB in the browser, where it is real memory up front
+    /// (from a 4 GiB address space).
     pub fn create(path: impl AsRef<Path>, extra: E) -> Result<Self, Error> {
-        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8; // 8 GiB
+        #[cfg(not(target_family = "wasm"))]
+        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8;
+        #[cfg(target_family = "wasm")]
+        const FILE_SIZE: u64 = 1024 * 1024 * 16;
         Self::with_size(FILE_SIZE, path, extra)
     }
 
@@ -324,7 +322,7 @@ impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
 /// Pins the mapping even if its node is purged or its filename is reused.
 /// The header is copied; the body is an immutable committed prefix.
 pub(crate) struct FrozenLog {
-    map: Arc<MmapRaw>,
+    map: Arc<Storage>,
     offset: usize,
     len: usize,
     header: Vec<u8>,
@@ -349,20 +347,20 @@ mod tests {
 
         // Smaller than header.
         let tiny = dir.path().join("tiny");
-        std::fs::write(&tiny, [0u8; 8]).unwrap();
+        crate::fs::write(&tiny, [0u8; 8]).unwrap();
         assert!(AppendLog::<u64>::open(&tiny).is_err());
 
         // Committed length smaller than header size.
         let underflow = dir.path().join("underflow");
         let mut buf = vec![0u8; 64];
         buf[..8].copy_from_slice(&4u64.to_le_bytes());
-        std::fs::write(&underflow, &buf).unwrap();
+        crate::fs::write(&underflow, &buf).unwrap();
         assert!(AppendLog::<u64>::open(&underflow).is_err());
 
         // Committed length past EOF.
         let overflow = dir.path().join("overflow");
         buf[..8].copy_from_slice(&9999u64.to_le_bytes());
-        std::fs::write(&overflow, &buf).unwrap();
+        crate::fs::write(&overflow, &buf).unwrap();
         assert!(AppendLog::<u64>::open(&overflow).is_err());
     }
 }

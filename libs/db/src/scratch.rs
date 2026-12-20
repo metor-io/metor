@@ -6,10 +6,11 @@
 //! process terminates, [`sweep`] distinguishes live owners from stale
 //! remnants without relying on PID reuse.
 
-use std::fs::{self, File};
+use crate::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+use web_time::SystemTime;
 
 /// The lock file a live owner holds inside its directory.
 const LOCK_FILE: &str = ".scratch.lock";
