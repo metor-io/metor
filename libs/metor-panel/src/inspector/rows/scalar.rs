@@ -4,7 +4,7 @@ use gpui::{AnyElement, App, SharedString, Window};
 
 use super::{InspectorRow, RowAction, boxed_row, row_box};
 use crate::dynamic::tensor::TypedScalar;
-use crate::views::value_box::ValueBox;
+use metor_gpui::inspector::value_box::ValueBox;
 
 /// Numeric editor that preserves the field's type and rejects out-of-range input.
 pub struct ScalarRow {

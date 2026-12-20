@@ -9,13 +9,23 @@
 
 #![allow(clippy::type_complexity)]
 
+mod avatar;
 mod banner;
+pub mod board;
 pub mod button;
 pub mod chord;
+mod clamped_text;
+mod date_picker;
+pub mod drag;
+pub mod diff;
+pub mod editor;
+pub mod find_bar;
 mod fonts;
+pub mod fuzzy;
 pub mod gantt;
 pub mod graph;
 mod icons;
+pub mod inspector;
 pub mod list;
 pub mod markdown;
 pub mod menu;
@@ -23,14 +33,19 @@ mod modal;
 pub mod motion;
 mod page_header;
 pub mod pill;
+pub mod path_tree;
+pub mod plan;
+pub mod range_strip;
 pub mod popover;
 mod progress;
 pub mod row;
 mod scrollbar;
 pub mod selection;
 mod side_tabs;
+pub mod spell;
 mod switch;
 pub mod table;
+mod tabs;
 mod text_field;
 mod theme;
 pub mod timeline;
@@ -41,24 +56,40 @@ pub mod viewport;
 
 use gpui::{App, Modifiers};
 
+pub use avatar::Avatar;
 pub use banner::Banner;
+pub use button::SplitButton;
+pub use diff::{DiffDelegate, DiffEvent, DiffView};
+pub use find_bar::{FindBar, FindEvent};
+pub use path_tree::{PathTree, PathTreeDelegate, PathTreeEvent};
+pub use range_strip::{RangeChip, RangeStrip};
+pub use board::{Board, BoardDelegate, BoardEvent};
+pub use clamped_text::ClampedText;
+pub use date_picker::{DatePicker, DatePickerEvent};
+pub use editor::{Editor, LinkHandler, Remote};
+pub use spell::{Misspelling, SpellHandler, Spelling};
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
+pub use inspector::rows::{CommandRow, Leading};
+pub use inspector::{Inspector, InspectorMode};
 pub use list::{List, ListDelegate, ListRow, state_badge, state_icon};
 pub use markdown::Markdown;
 pub use modal::{DialogButton, Modal};
-pub use motion::{Fade, MotionPreference, Reveal};
+pub use motion::{Fade, Glide, MotionPreference, Reveal, Slide};
 pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
 pub use pill::{Pill, PillKind};
+pub use plan::{Plan, PlanDelegate, PlanEvent};
 pub use progress::ProgressBar;
 pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
+pub use inspector::scrubber::{self, Scrubber};
 pub use selection::SelectableText;
 pub use side_tabs::{
     SIDE_RAIL_WIDTH, SIDE_TABS_GAP, SIDE_TABS_PADDING, SideTab, side_tab, side_tabs,
 };
 pub use switch::{OnPick, Switch};
 pub use table::{Column, ColumnSort, Table, TableDelegate};
-pub use text_field::{TextAlign, TextField, TextFieldHost, TextFieldStyle};
+pub use tabs::{Tab, Tabs};
+pub use text_field::{Edit, TextAlign, TextField, TextFieldHost, TextFieldStyle};
 pub use theme::*;
 pub use toast::Toasts;
 pub use tooltip::TooltipText;
@@ -76,17 +107,31 @@ pub fn init(cx: &mut App) {
     cx.default_global::<UiSettings>();
 }
 
-/// Whether `modifiers` hold the platform's primary shortcut modifier: cmd on macOS and ctrl
-/// elsewhere.
+/// Whether the user is on an Apple platform: built for macOS, or in a browser running on one.
+/// Shortcuts follow it: ⌘ is primary there, and ⌃ keeps its readline meanings.
+pub fn is_mac() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        thread_local! {
+            static MAC: bool = web_sys::window()
+                .and_then(|w| w.navigator().platform().ok())
+                .is_some_and(|p| p.starts_with("Mac") || p.starts_with("iP"));
+        }
+        MAC.with(|mac| *mac)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
+/// Whether `modifiers` hold the platform's primary shortcut modifier: cmd on Apple platforms
+/// ([`is_mac`], which a browser build asks at run time) and ctrl elsewhere.
 ///
-/// `platform` off macOS is the Win/Super key, which the OS mostly reserves for itself. A wasm
-/// build can't tell which OS the browser runs on, so either key counts there.
+/// `platform` elsewhere is the Win/Super key, which the OS mostly reserves for itself.
 pub fn primary_modifier(modifiers: &Modifiers) -> bool {
-    if cfg!(target_family = "wasm") {
-        modifiers.platform || modifiers.control
-    } else if cfg!(target_os = "macos") {
-        modifiers.platform
-    } else {
-        modifiers.control
+    match is_mac() {
+        true => modifiers.platform,
+        false => modifiers.control,
     }
 }

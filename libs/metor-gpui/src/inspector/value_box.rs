@@ -8,11 +8,13 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
+use crate::Theme;
 use crate::inspector::ActivateSelectedRow;
 use crate::inspector::rows::LABEL_SIZE;
-use crate::views::scrubber::Scrubber;
-use crate::views::value_strip::BOX_RADIUS;
-use metor_gpui::Theme;
+use crate::inspector::scrubber::Scrubber;
+
+/// Corner radius of a value box, and of everything drawn to match one.
+pub const BOX_RADIUS: f32 = 3.0;
 
 /// Height of a value box: it fits inside an inspector row's selection pill
 /// and matches the edit field's 20px line.
@@ -26,8 +28,10 @@ const PADDING: f32 = HEIGHT / 3.0;
 
 /// Hover-group name set on every value box, so the scrubber's handle inside
 /// it can appear on hover.
-pub(crate) const HOVER_GROUP: &str = "value-box";
+pub const HOVER_GROUP: &str = "value-box";
 
+/// A row's value in a fixed-width box, built by a row and drawn with
+/// [`render`](Self::render).
 pub struct ValueBox {
     id: ElementId,
     text: SharedString,
@@ -39,11 +43,7 @@ pub struct ValueBox {
 impl ValueBox {
     /// A box showing `text`. When `editable`, a click on it dispatches
     /// [`ActivateSelectedRow`].
-    pub(crate) fn new(
-        id: impl Into<ElementId>,
-        text: impl Into<SharedString>,
-        editable: bool,
-    ) -> Self {
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, editable: bool) -> Self {
         Self {
             id: id.into(),
             text: text.into(),
@@ -54,13 +54,13 @@ impl ValueBox {
     }
 
     /// Show the edit field `field` in place of the text.
-    pub(crate) fn editing(mut self, field: AnyElement) -> Self {
+    pub fn editing(mut self, field: AnyElement) -> Self {
         self.editing = Some(field);
         self
     }
 
     /// Make the box a slider over the scrubber's range.
-    pub(crate) fn scrubber(mut self, scrubber: Scrubber) -> Self {
+    pub fn scrubber(mut self, scrubber: Scrubber) -> Self {
         self.scrubber = Some(scrubber);
         self
     }
@@ -68,7 +68,7 @@ impl ValueBox {
     /// The box as an element. It stops left mouse-downs from reaching the
     /// row behind it, which acts on mouse-down, so a press here can still
     /// become either a click or a drag.
-    pub(crate) fn render(self, theme: &Theme) -> Stateful<gpui::Div> {
+    pub fn render(self, theme: &Theme) -> Stateful<gpui::Div> {
         let editing = self.editing.is_some();
         let scrubs = !editing && self.scrubber.as_ref().is_some_and(Scrubber::scrubs);
         let body = div()

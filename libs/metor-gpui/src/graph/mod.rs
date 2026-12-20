@@ -8,18 +8,28 @@
 //! A [`GraphGroup`] is a box with a header and a sub-graph of its own, such as a CI job and its
 //! tasks. Layout is recursive: each expanded group's sub-graph is laid out first, and the box it
 //! needs is then one node of the outer graph.
+//!
+//! An [`editable`](GraphView::editable) view also lets the user draw and delete edges and delete
+//! nodes, and so does the inside of a group whose [`editable`](GraphGroup::editable) is set.
+//!
+//! On a touch screen a tap selects as a click does and a long press opens the menu a right-click
+//! would. A one-finger pan moves the view and a pinch zooms it; the mouse wheel zooms instead.
+//! In an editable view a touch that lands on a port draws a connection from it.
 
+mod edit;
 mod layout;
 mod route;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
+    App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, HitboxBehavior,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent,
+    Pixels, Point, Render, ScrollEvent, ScrollSource, SharedString, Size, TouchDragEvent,
+    TouchPhase, Window, canvas, div, point, prelude::*, px, size,
 };
 
+pub use edit::GraphItem;
 pub use layout::{Arrow, EdgeSpec, Layout, NodeSpec, Placement, Route, Segment, Spacing};
 
 use crate::viewport::{Viewport, Zoomed, wheel_zoom_factor};
@@ -41,6 +51,10 @@ const PAD: f32 = 10.0;
 const BODY_TOP: f32 = HEADER + PAD;
 /// Narrowest a group's box gets, so a collapsed one still shows its label.
 const GROUP_MIN_WIDTH: f32 = 220.0;
+/// Height of a group's footer at zoom 1.
+const FOOTER: f32 = 36.0;
+/// Narrowest a box with a footer gets, so its buttons leave room for a note.
+const FOOTER_MIN_WIDTH: f32 = 360.0;
 /// Width of the header's collapse toggle, from the box's left edge.
 const TOGGLE: f32 = 28.0;
 /// Corner radius of a group's box: a card's (metor-panel STYLE.md).
@@ -121,6 +135,33 @@ pub struct GraphGroup {
     pub nodes: Vec<GraphNode>,
     /// Edges between this group's nodes. Edges to anything outside the group are skipped.
     pub edges: Vec<GraphEdge>,
+    /// Lets the user edit the sub-graph, as [`GraphView::editable`] does the top level.
+    pub editable: bool,
+    /// A row of buttons under the sub-graph, shown while the group is expanded.
+    pub footer: Option<GroupFooter>,
+}
+
+/// The row of controls at the bottom of a [`GraphGroup`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupFooter {
+    pub start: Vec<GroupButton>,
+    /// One line between the buttons, cut off where it doesn't fit and whole in its tooltip.
+    pub note: Option<(StateTone, SharedString)>,
+    pub end: Vec<GroupButton>,
+}
+
+/// A button in a [`GroupFooter`]: an icon, a label or both.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupButton {
+    /// Names it in [`GraphEvent::GroupAction`], unique in its footer.
+    pub id: u32,
+    pub icon: Option<crate::Icon>,
+    pub label: Option<SharedString>,
+    pub tooltip: Option<SharedString>,
+    /// Whether it opens a menu, which a chevron shows.
+    pub menu: bool,
+    /// Whether it stands out as the main thing to do.
+    pub primary: bool,
 }
 
 impl GraphGroup {
@@ -135,7 +176,26 @@ impl GraphGroup {
             collapsed: false,
             nodes: Vec::new(),
             edges: Vec::new(),
+            editable: false,
+            footer: None,
         }
+    }
+
+    /// The box this needs around its laid-out sub-graph, or for its header alone.
+    fn size(&self, inner: Option<&Layout>) -> (f32, f32) {
+        let (width, height) = match inner {
+            Some(l) => (l.width + 2.0 * PAD, BODY_TOP + l.height + PAD),
+            None => (0.0, HEADER),
+        };
+        match self.has_footer() {
+            true => (width.max(FOOTER_MIN_WIDTH), height + FOOTER),
+            false => (width.max(GROUP_MIN_WIDTH), height),
+        }
+    }
+
+    /// Whether its footer shows.
+    fn has_footer(&self) -> bool {
+        !self.collapsed && self.footer.is_some()
     }
 }
 
@@ -198,7 +258,7 @@ impl GraphModel {
         let mut hasher = DefaultHasher::new();
         hash_graph(&self.nodes, &self.edges, &mut hasher);
         for group in &self.groups {
-            (group.id, group.collapsed).hash(&mut hasher);
+            (group.id, group.collapsed, group.has_footer()).hash(&mut hasher);
             if !group.collapsed {
                 hash_graph(&group.nodes, &group.edges, &mut hasher);
             }
@@ -220,7 +280,7 @@ impl GraphModel {
             .iter()
             .map(node_spec)
             .chain(self.groups.iter().zip(&inner).map(|(g, inner)| {
-                let (width, height) = group_size(inner.as_ref());
+                let (width, height) = g.size(inner.as_ref());
                 // Edges meet a box in its header row, which stays put as the box expands (D259).
                 NodeSpec {
                     id: g.id,
@@ -243,17 +303,6 @@ impl GraphModel {
             .chain(self.groups.iter().flat_map(|g| &g.edges))
             .map(|edge| ((edge.from, edge.to), edge.style))
             .collect()
-    }
-}
-
-/// The box a group needs around its laid-out sub-graph, or for its header alone.
-fn group_size(inner: Option<&Layout>) -> (f32, f32) {
-    match inner {
-        Some(l) => (
-            (l.width + 2.0 * PAD).max(GROUP_MIN_WIDTH),
-            BODY_TOP + l.height + PAD,
-        ),
-        None => (GROUP_MIN_WIDTH, HEADER),
     }
 }
 
@@ -366,6 +415,22 @@ pub enum GraphEvent {
     GroupToggled(u64),
     /// A group's header was right-clicked at this window position, for a context menu.
     GroupMenu(u64, Point<Pixels>),
+    /// Button `action` of a group's footer was clicked, pressed at this window position.
+    GroupAction {
+        group: u64,
+        action: u32,
+        at: Point<Pixels>,
+    },
+    /// In a view where anything can be edited, the user selected something else, or nothing.
+    Selected(Option<GraphItem>),
+    /// In an editable view, the user drew an edge that [`GraphModel::can_connect`]. The app adds
+    /// it.
+    Connect { from: u64, to: u64 },
+    /// In an editable view, this was right-clicked at this window position, for a context menu. It
+    /// is selected first.
+    ItemMenu(GraphItem, Point<Pixels>),
+    /// In an editable view, the user pressed `delete` with this selected. The app removes it.
+    Delete(GraphItem),
 }
 
 /// A graph laid out left to right, with drag to pan, wheel or pinch to zoom around the cursor,
@@ -390,6 +455,14 @@ pub struct GraphView {
     highlighted: Option<u64>,
     /// The pointer position of an ongoing pan.
     pan: Option<Point<Pixels>>,
+    /// Whether the top level can be edited.
+    whole: bool,
+    /// Set while the user can edit some of the graph.
+    editing: Option<edit::Editing>,
+    /// What to bring into view once the view has been measured.
+    focus_next: Option<u64>,
+    /// Where the last press on a footer's button was.
+    pressed: Point<Pixels>,
     focus: FocusHandle,
 }
 
@@ -407,6 +480,7 @@ impl GraphView {
         Self {
             drawing: model.drawing(),
             structure: model.structure_hash(),
+            editing: model.has_editable_group().then(Default::default),
             model,
             viewport: Viewport::with_zoom_range(MIN_ZOOM, MAX_ZOOM),
             bounds: None,
@@ -416,8 +490,16 @@ impl GraphView {
             hovered: None,
             highlighted: None,
             pan: None,
+            whole: false,
+            focus_next: None,
+            pressed: Point::default(),
             focus: cx.focus_handle(),
         }
+    }
+
+    /// Where the view was last painted, in window coordinates.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
     }
 
     /// The model being drawn.
@@ -442,11 +524,25 @@ impl GraphView {
     /// changed.
     pub fn set_model(&mut self, model: GraphModel, cx: &mut Context<Self>) {
         let structure = model.structure_hash();
-        if structure != self.structure {
+        let relaid = structure != self.structure;
+        // Panning or zooming an empty view showed nothing, so it wasn't a choice of view.
+        self.moved &= !self.model.is_empty();
+        // The box being worked in stays where it is on the screen as the graph around it changes.
+        let held = self.held_group(&model).and_then(|id| {
+            let rect = self.rect_of(id)?;
+            Some((id, rect))
+        });
+        if relaid {
             self.drawing = model.drawing();
             self.structure = structure;
         }
         self.model = model;
+        if let Some((id, old)) = held
+            && let Some(new) = self.rect_of(id)
+        {
+            self.viewport.scroll.x -= (new.x - old.x) * self.viewport.zoom;
+            self.viewport.scroll.y -= (new.y - old.y) * self.viewport.zoom;
+        }
         let model = &self.model;
         let known = |id: Option<u64>| id.filter(|id| model.contains(*id));
         let (selected, hovered, highlighted) = (
@@ -457,6 +553,14 @@ impl GraphView {
         self.selected = selected;
         self.hovered = hovered;
         self.highlighted = highlighted;
+        self.prune_editing();
+        // Fitted here and not on the next paint, which would blank the graph for a frame.
+        if let (Some(bounds), true) = (self.bounds, relaid && self.whole && !self.moved) {
+            self.apply_fit(size(bounds.size.width.into(), bounds.size.height.into()));
+            if let Some(id) = self.selected {
+                self.reveal(id);
+            }
+        }
         cx.notify();
     }
 
@@ -484,12 +588,50 @@ impl GraphView {
         cx.notify();
     }
 
+    /// Brings node or group `id` into view at a size that can be read, if it isn't so already.
+    pub fn focus_on(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.focus_next = Some(id);
+        cx.notify();
+    }
+
+    /// Does what [`focus_on`](Self::focus_on) asked for.
+    fn apply_focus(&mut self, id: u64, view: Size<f32>) {
+        let Some(rect) = self.rect_of(id) else {
+            return;
+        };
+        let margin = edit::REVEAL_MARGIN;
+        let at = self.viewport.to_screen(point(rect.x, rect.y));
+        let zoom = self.viewport.zoom;
+        let inside = |at: f32, size: f32, view: f32| at >= 0.0 && at + size * zoom <= view;
+        if zoom >= edit::MIN_FIT
+            && inside(at.x, rect.width, view.width)
+            && inside(at.y, rect.height, view.height)
+        {
+            return;
+        }
+        let zoom = ((view.width - 2.0 * margin) / rect.width)
+            .min((view.height - 2.0 * margin) / rect.height)
+            .clamp(edit::MIN_FIT, 1.0);
+        // Centered, or from its start if it is larger than the view.
+        let place =
+            |at: f32, size: f32, view: f32| ((view - size * zoom) / 2.0).max(margin) - at * zoom;
+        self.viewport.zoom = zoom;
+        self.viewport.scroll = point(
+            place(rect.x, rect.width, view.width),
+            place(rect.y, rect.height, view.height),
+        );
+        self.moved = true;
+    }
+
     fn extent(&self) -> Point<f32> {
         point(self.drawing.outer.width, self.drawing.outer.height)
     }
 
     fn apply_fit(&mut self, view: Size<f32>) {
         let mut fitted = self.viewport.fitted(self.extent(), view);
+        if self.whole {
+            fitted.zoom = fitted.zoom.max(edit::MIN_FIT);
+        }
         // Center the graph in whatever room the fit leaves.
         fitted.scroll = point(
             ((view.width - self.drawing.outer.width * fitted.zoom) / 2.0).max(0.0),
@@ -515,13 +657,16 @@ impl GraphView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        if self.edit_mouse_down(event, cx) {
+            return;
+        }
         let event = match self.hit_at(event.position) {
             Some(Hit::Node(id)) => {
-                self.selected = Some(id);
+                self.choose(id, cx);
                 GraphEvent::NodeClicked(id)
             }
             Some(Hit::Header(id)) => {
-                self.selected = Some(id);
+                self.choose(id, cx);
                 GraphEvent::GroupClicked(id)
             }
             Some(Hit::Toggle(id)) => GraphEvent::GroupToggled(id),
@@ -534,6 +679,15 @@ impl GraphView {
         cx.notify();
     }
 
+    /// Selects node or group `id` for the user. Only an editable view says so.
+    fn choose(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.pick(Some(GraphItem::Node(id)), cx);
+        } else {
+            self.selected = Some(id);
+        }
+    }
+
     /// A right-click on a group's header asks for its menu; elsewhere it does nothing.
     fn on_secondary_down(
         &mut self,
@@ -541,6 +695,9 @@ impl GraphView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.edit_secondary_down(event, cx) {
+            return;
+        }
         if let Some(Hit::Header(id) | Hit::Toggle(id)) = self.hit_at(event.position) {
             self.selected = Some(id);
             cx.emit(GraphEvent::GroupMenu(id, event.position));
@@ -550,6 +707,9 @@ impl GraphView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_mouse_move(event, cx) {
+            return;
+        }
         if let Some(last) = self.pan {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.pan = None;
@@ -566,6 +726,7 @@ impl GraphView {
         let hovered = self.hit_at(event.position).map(|hit| match hit {
             Hit::Node(id) | Hit::Header(id) | Hit::Toggle(id) => id,
         });
+        let hovered = self.hovered_by_port(event.position).or(hovered);
         if hovered != self.hovered {
             self.hovered = hovered;
             cx.emit(GraphEvent::NodeHovered(hovered));
@@ -588,7 +749,19 @@ impl GraphView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
+        // A finger's pan moves the view with it, as a drag with the mouse does; zooming is the
+        // pinch's.
+        if matches!(event.source, ScrollSource::Touch) {
+            self.viewport.scroll.x += f32::from(delta.x);
+            self.viewport.scroll.y += f32::from(delta.y);
+            self.moved |= delta != Point::default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         self.zoom_at(wheel_zoom_factor(delta.y.into()), event.position, cx);
+        // The wheel zooms the graph, so whatever it sits in doesn't scroll as well.
+        cx.stop_propagation();
     }
 
     fn on_pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -596,6 +769,10 @@ impl GraphView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_key_down(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if key == "enter" {
             if let Some(id) = self.selected {
@@ -623,7 +800,7 @@ impl GraphView {
             None => self.top_ids().first().copied(),
         };
         if let Some(next) = next {
-            self.selected = Some(next);
+            self.choose(next, cx);
             cx.stop_propagation();
             cx.notify();
         }
@@ -692,7 +869,8 @@ impl GraphView {
     fn render_node(&self, node: &GraphNode, rect: Rect, theme: &Theme) -> Option<gpui::Div> {
         let (at, size) = self.on_screen(rect)?;
         let selected = self.selected == Some(node.id);
-        let border = if self.highlighted == Some(node.id) {
+        let link = self.link_state(node.id);
+        let border = if self.highlighted == Some(node.id) || link == edit::LinkState::Target {
             theme.line_color
         } else if selected {
             theme.text_secondary
@@ -719,6 +897,9 @@ impl GraphView {
             .border_1()
             .border_color(border)
             .bg(bg)
+            .when(link == edit::LinkState::Refused, |node| {
+                node.opacity(edit::REFUSED_OPACITY)
+            })
             .overflow_hidden()
             .text_size(ui_px(12.0))
             .text_color(theme.text_primary)
@@ -743,6 +924,11 @@ impl GraphView {
                 row.child(
                     div()
                         .flex_none()
+                        // A long detail leaves the label some room.
+                        .max_w(gpui::relative(0.6))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
                         .text_size(ui_px(11.0))
                         .text_color(theme.text_tertiary)
                         .child(detail),
@@ -764,8 +950,99 @@ impl GraphView {
         }
     }
 
-    /// A group's border and header. Its fill is painted under the edges, with them.
-    fn render_group(&self, g: usize, theme: &Theme) -> Option<gpui::Div> {
+    /// A group's footer: its buttons, with the note between them.
+    fn render_footer(
+        &self,
+        group: &GraphGroup,
+        footer: &GroupFooter,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let button = |b: &GroupButton| {
+            let (group, action) = (group.id, b.id);
+            let (bg, border, hover) = match b.primary {
+                true => {
+                    let accent = theme.line_color;
+                    (Theme::dim(accent, 0.15), accent, Theme::dim(accent, 0.3))
+                }
+                false => (theme.bg_elevated, theme.border_primary, theme.selection_bg),
+            };
+            div()
+                .id(SharedString::from(format!("group-{group}-{action}")))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(ui_px(6.0))
+                .h(ui_px(24.0))
+                .min_w(ui_px(24.0))
+                .when(b.label.is_some(), |d| d.px(ui_px(8.0)))
+                .rounded(ui_px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .text_size(ui_px(12.0))
+                .text_color(theme.text_primary)
+                .children(b.icon.map(|i| i.svg(12.0, theme.text_secondary)))
+                .children(b.label.clone())
+                .when(b.menu, |d| {
+                    d.child(crate::Icon::ChevronDown.svg(10.0, theme.text_tertiary))
+                })
+                .when_some(b.tooltip.clone(), |d, tip| {
+                    d.tooltip(move |_, cx| crate::TooltipText::build(tip.clone(), cx))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        // Neither a pan nor a click on the graph, which would clear the selection.
+                        cx.stop_propagation();
+                        window.focus(&this.focus, cx);
+                        this.pressed = event.position;
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let at = this.pressed;
+                    cx.emit(GraphEvent::GroupAction { group, action, at });
+                }))
+        };
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(FOOTER * self.viewport.zoom))
+            .px(ui_px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(6.0))
+            .border_t_1()
+            .border_color(theme.border_primary)
+            .children(footer.start.iter().map(button))
+            .child(
+                div()
+                    .id(SharedString::from(format!("group-{}-note", group.id)))
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(ui_px(11.0))
+                    .when_some(footer.note.clone(), |d, (tone, note)| {
+                        let tip = note.clone();
+                        d.text_color(theme.state_color(tone))
+                            .child(note)
+                            .tooltip(move |_, cx| crate::TooltipText::build(tip.clone(), cx))
+                    }),
+            )
+            .children(footer.end.iter().map(button))
+    }
+
+    /// A group's border, header and footer. Its fill is painted under the edges, with them.
+    fn render_group(&self, g: usize, theme: &Theme, cx: &Context<Self>) -> Option<gpui::Div> {
         let group = &self.model.groups[g];
         let rect = Rect::from(self.drawing.outer.nodes[self.model.nodes.len() + g]);
         let (at, size) = self.on_screen(rect)?;
@@ -852,7 +1129,14 @@ impl GraphView {
                 .border_1()
                 .border_color(self.border(group.id, group.state, theme))
                 .overflow_hidden()
-                .child(header),
+                .child(header)
+                .children(
+                    group
+                        .footer
+                        .as_ref()
+                        .filter(|_| group.has_footer())
+                        .map(|f| self.render_footer(group, f, theme, cx)),
+                ),
         )
     }
 
@@ -917,6 +1201,7 @@ impl GraphView {
                     color: theme.axis_color,
                 }));
         }
+        self.paint_editing(theme, &mut paint);
         let Some(focus) = focus else {
             return paint;
         };
@@ -949,6 +1234,10 @@ impl GraphView {
 }
 
 impl GraphModel {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.groups.is_empty()
+    }
+
     /// Whether a node or group has `id`.
     fn contains(&self, id: u64) -> bool {
         self.nodes.iter().any(|n| n.id == id)
@@ -1136,12 +1425,12 @@ impl Render for GraphView {
         let zoom = self.viewport.zoom;
         // Until the canvas has measured the view and fitted the graph to it, the viewport is a
         // placeholder: drawing with it would flash the graph in the corner for a frame.
-        let (edges, fills, groups, nodes) = if self.needs_fit {
-            (EdgePaint::default(), Vec::new(), Vec::new(), Vec::new())
+        let (edges, fills, groups, nodes, ports) = if self.needs_fit {
+            Default::default()
         } else {
             // Group boxes first, so the nodes inside them draw on top.
             let groups: Vec<_> = (0..self.model.groups.len())
-                .filter_map(|g| self.render_group(g, &theme))
+                .filter_map(|g| self.render_group(g, &theme, cx))
                 .collect();
             let nodes: Vec<_> = self
                 .node_rects()
@@ -1153,9 +1442,11 @@ impl Render for GraphView {
                 self.group_fills(&theme),
                 groups,
                 nodes,
+                self.render_ports(&theme),
             )
         };
         let view = cx.entity().downgrade();
+        let touch_view = view.clone();
         div()
             .id("graph-view")
             .track_focus(&self.focus)
@@ -1163,11 +1454,15 @@ impl Render for GraphView {
             .size_full()
             .overflow_hidden()
             .bg(theme.bg_secondary)
+            .when_some(self.edit_cursor(), |view, cursor| view.cursor(cursor))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_secondary_down))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.pan = None),
+                cx.listener(|this, _, _, cx| {
+                    this.pan = None;
+                    this.edit_mouse_up(cx);
+                }),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
@@ -1184,14 +1479,28 @@ impl Render for GraphView {
                                 view.bounds = Some(bounds);
                                 // A window resize or a panel opening beside the graph fits it
                                 // again, unless the user has moved the view since.
-                                if resized && !view.moved {
+                                if resized && !view.moved && (view.whole || view.editing.is_none())
+                                {
                                     view.needs_fit = true;
                                 }
-                                if view.needs_fit && size.width > 0.0 {
+                                let fit = view.needs_fit && size.width > 0.0;
+                                if fit {
                                     view.apply_fit(size);
-                                    return true;
                                 }
-                                resized
+                                // What opens beside an editor is about its selection, so it
+                                // mustn't cover it.
+                                if resized
+                                    && view.editing.is_some()
+                                    && let Some(id) = view.selected
+                                {
+                                    view.reveal(id);
+                                }
+                                let focus =
+                                    (size.width > 0.0).then(|| view.focus_next.take()).flatten();
+                                if let Some(id) = focus {
+                                    view.apply_focus(id, size);
+                                }
+                                fit || resized || focus.is_some()
                             })
                             .unwrap_or(false);
                         // A notify while the window draws is dropped, which left a fresh fit
@@ -1202,9 +1511,30 @@ impl Render for GraphView {
                                 view.update(cx, |_, cx| cx.notify()).ok();
                             });
                         }
-                        bounds.origin
+                        (
+                            bounds.origin,
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                        )
                     },
-                    move |_, origin, window, _| {
+                    move |_, (origin, hitbox), window, _| {
+                        // A touch drag is offered to the whole window; only one that lands on
+                        // this view, with nothing over it, is the view's to take.
+                        let view = touch_view.clone();
+                        window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble
+                                || (event.phase == TouchPhase::Started
+                                    && !hitbox.is_hovered(window))
+                            {
+                                return;
+                            }
+                            let claimed = view
+                                .update(cx, |view, cx| view.edit_touch_drag(event, cx))
+                                .unwrap_or(false);
+                            if claimed {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        });
                         let radius = px(GROUP_RADIUS * zoom);
                         for (bounds, color) in &fills {
                             let bounds = Bounds::new(
@@ -1230,7 +1560,8 @@ impl Render for GraphView {
                     .absolute()
                     .size_full()
                     .children(groups)
-                    .children(nodes),
+                    .children(nodes)
+                    .children(ports),
             ))
     }
 }

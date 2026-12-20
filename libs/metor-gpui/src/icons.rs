@@ -120,6 +120,19 @@ icons! {
     Cancel => "cancel",
     Rerun => "rerun",
     Log => "log",
+    PullRequest => "pull_request",
+    PullDraft => "pull_draft",
+    Merge => "merge",
+    Branch => "branch",
+    Commit => "commit",
+    Comment => "comment",
+    Eye => "eye",
+    FileAdded => "file_added",
+    FileRemoved => "file_removed",
+    FileRenamed => "file_renamed",
+    ExternalLink => "external_link",
+    Copy => "copy",
+    Trash => "trash",
 }
 
 impl Icon {

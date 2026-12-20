@@ -775,17 +775,18 @@ impl Render for ComponentValueStrip {
                         MouseButton::Left,
                         cx.listener(move |this, _, _window, cx| {
                             if let Some(next) = this.toggle_bool_cell(idx, cx) {
-                                crate::inspector::drag_paint::start(next, cx);
+                                metor_gpui::inspector::drag_paint::start(next, cx);
                             }
                         }),
                     )
                     .on_mouse_move(cx.listener(
                         move |this, event: &gpui::MouseMoveEvent, _window, cx| {
                             if !event.dragging() {
-                                crate::inspector::drag_paint::clear(cx);
+                                metor_gpui::inspector::drag_paint::clear(cx);
                                 return;
                             }
-                            let Some(target) = crate::inspector::drag_paint::current(cx) else {
+                            let Some(target) = metor_gpui::inspector::drag_paint::current(cx)
+                            else {
                                 return;
                             };
                             this.set_bool_cell(idx, target, cx);
@@ -1120,8 +1121,8 @@ pub const STRIP_BOX_HEIGHT: f32 = 25.5;
 /// Text size of a box cell's value when nothing overrides it.
 pub const STRIP_BOX_VALUE_SIZE: f32 = 12.0;
 
-/// Corner radius of a value cell, and of everything drawn to match one.
-pub(crate) const BOX_RADIUS: f32 = 3.0;
+/// Corner radius of a value cell: a value box's, so the two read as one family.
+pub(crate) use metor_gpui::inspector::value_box::BOX_RADIUS;
 
 /// Corners of a box cell. A cell with an apply chevron flush against its
 /// right edge rounds only its left side, so the two read as one pill.

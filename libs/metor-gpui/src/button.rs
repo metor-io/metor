@@ -69,3 +69,165 @@ pub fn header_button(label: impl Into<SharedString>, theme: &Theme) -> Div {
         .hover(|style| style.text_color(theme.text_primary))
         .child(label.into())
 }
+
+/// Called with a click on a [`SplitButton`]'s primary part.
+type OnClick = std::rc::Rc<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>;
+
+/// Called with where a [`SplitButton`]'s chevron was clicked, in window coordinates.
+type OnMenu = std::rc::Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App)>;
+
+/// A primary action with a chevron beside it that opens a menu of related actions, such as
+/// "Squash and merge" with the other merge methods.
+///
+/// The host opens the menu, an [`Inspector`](crate::Inspector) anchored at the point the
+/// chevron reports. Like a dialog button, it is filled in a state's color when given a tone.
+#[derive(IntoElement)]
+pub struct SplitButton {
+    id: ElementId,
+    label: SharedString,
+    icon: Option<Icon>,
+    tone: Option<crate::StateTone>,
+    disabled: bool,
+    tooltip: Option<SharedString>,
+    on_click: Option<OnClick>,
+    on_menu: Option<OnMenu>,
+}
+
+impl SplitButton {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            tone: None,
+            disabled: false,
+            tooltip: None,
+            on_click: None,
+            on_menu: None,
+        }
+    }
+
+    /// An icon before the label.
+    #[must_use]
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Fills the button in `tone`'s color, for the page's primary action.
+    #[must_use]
+    pub fn tone(mut self, tone: crate::StateTone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    /// Greys the primary part out and ignores its clicks; the menu still opens, so another
+    /// action can be picked.
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Hover text for the primary part, such as why it is disabled.
+    #[must_use]
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    #[must_use]
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        self.on_click = Some(std::rc::Rc::new(handler));
+        self
+    }
+
+    /// Calls `handler` with the click's position when the chevron is clicked.
+    #[must_use]
+    pub fn on_menu(
+        mut self,
+        handler: impl Fn(gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        self.on_menu = Some(std::rc::Rc::new(handler));
+        self
+    }
+}
+
+impl gpui::RenderOnce for SplitButton {
+    fn render(self, _window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let theme = crate::theme(cx);
+        let (bg, border, text) = match self.tone {
+            Some(tone) => {
+                let color = theme.state_color(tone);
+                (Theme::dim(color, 0.2), color, theme.text_primary)
+            }
+            None => (
+                theme.bg_elevated,
+                theme.border_primary,
+                theme.text_secondary,
+            ),
+        };
+        let text = match self.disabled {
+            true => theme.text_tertiary,
+            false => text,
+        };
+        let hover = theme.selection_bg;
+        let radius = ui_px(crate::CONTROL_RADIUS);
+        let mut primary = div()
+            .id("split-primary")
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(ui_px(6.0))
+            .px(ui_px(12.0))
+            .rounded_l(radius)
+            .text_color(text)
+            .children(self.icon.map(|i| i.svg(13.0, text)))
+            .child(self.label);
+        if !self.disabled {
+            primary = primary.cursor_pointer().hover(move |s| s.bg(hover));
+            if let Some(on_click) = self.on_click {
+                primary = primary.on_click(move |event, window, cx| on_click(event, window, cx));
+            }
+        }
+        if let Some(tip) = self.tooltip {
+            primary = primary.tooltip(move |_, cx| TooltipText::build(tip.clone(), cx));
+        }
+        let mut chevron = div()
+            .id("split-menu")
+            .h_full()
+            .w(ui_px(crate::CONTROL_HEIGHT - 4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_r(radius)
+            .border_l_1()
+            .border_color(border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(Icon::ChevronDown.svg(12.0, theme.text_secondary));
+        if let Some(on_menu) = self.on_menu {
+            chevron = chevron.on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_menu(event.position(), window, cx)
+            });
+        }
+        div()
+            .id(self.id)
+            .flex_none()
+            .h(ui_px(crate::CONTROL_HEIGHT))
+            .flex()
+            .flex_row()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_size(ui_px(12.0))
+            .child(primary)
+            .child(chevron)
+    }
+}

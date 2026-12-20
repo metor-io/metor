@@ -15,6 +15,7 @@ use crate::inspector::rows::{CommandRow, DefaultActionRow, HeaderRow, InspectorR
 use crate::presets;
 use crate::tiles::TileGroup;
 use crate::views::dashboard::DashboardPanel;
+use metor_gpui::inspector::LiveRows;
 
 /// Tag shown as a pill alongside each palette row, also used to group
 /// providers. `Custom` lets external subsystems add categories without
@@ -76,19 +77,25 @@ fn palette_tiles(cx: &App) -> Option<Entity<TileGroup>> {
 type PaneStamp = (gpui::EntityId, Option<(gpui::EntityId, SharedString)>);
 
 /// Tracks the palette's owning tree so background window updates cannot retarget it.
-pub(super) struct LivePalette {
+pub(crate) struct LivePalette {
     db: Arc<DB>,
     tiles: gpui::WeakEntity<TileGroup>,
     stamp: Option<(Vec<PaneStamp>, Option<gpui::EntityId>, Vec<gpui::WindowId>)>,
 }
 
 impl LivePalette {
-    pub(super) fn new(db: Arc<DB>, tiles: &Entity<TileGroup>) -> Self {
+    pub(crate) fn new(db: Arc<DB>, tiles: &Entity<TileGroup>) -> Self {
         Self {
             db,
             tiles: tiles.downgrade(),
             stamp: None,
         }
+    }
+
+    /// The palette as an inspector's live root page, for
+    /// [`Inspector::follow`](crate::inspector::Inspector::follow).
+    pub(crate) fn into_rows(mut self) -> LiveRows {
+        Box::new(move |cx| self.refresh(cx))
     }
 
     pub(super) fn refresh(&mut self, cx: &mut App) -> Option<Vec<Box<dyn InspectorRow>>> {
@@ -230,14 +237,14 @@ fn item_rank(label: &str) -> u8 {
     }
 }
 
-fn item_to_row(item: InspectionItem, db: Arc<DB>, tag: SharedString) -> Box<dyn InspectorRow> {
+fn item_to_row(item: InspectionItem, db: Arc<DB>, category: SharedString) -> Box<dyn InspectorRow> {
     match item {
         InspectionItem::Entity {
             label,
             summary,
             entity,
         } => {
-            let identity = format!("entity:{}:{:?}", tag, entity.entity_id()).into();
+            let identity = format!("entity:{}:{:?}", category, entity.entity_id()).into();
             Box::new(
                 NavRow::new(
                     label,
@@ -247,23 +254,20 @@ fn item_to_row(item: InspectionItem, db: Arc<DB>, tag: SharedString) -> Box<dyn 
                             .unwrap_or_default()
                     }),
                 )
-                .with_tag(tag)
                 .with_identity(identity),
             )
         }
         InspectionItem::Command { label, callback } => {
-            Box::new(CommandRow::new(label, callback).with_tag(tag))
+            Box::new(CommandRow::new(label, callback).with_identity(category))
         }
         InspectionItem::SubMenu {
             label,
             summary,
             build,
         } => {
-            let identity = format!("submenu:{}:{}", tag, label).into();
+            let identity = format!("submenu:{}:{}", category, label).into();
             Box::new(
-                NavRow::new(label, summary, Box::new(move |cx| build(cx)))
-                    .with_tag(tag)
-                    .with_identity(identity),
+                NavRow::new(label, summary, Box::new(move |cx| build(cx))).with_identity(identity),
             )
         }
     }
@@ -771,16 +775,15 @@ mod live_tests {
         });
         let (inspector, cx) = cx.add_window_view(|_, cx| {
             let mut inspector = Inspector::new(vec![], InspectorMode::Centered, cx);
-            inspector.follow_palette(db.clone(), &tiles);
+            inspector.follow(LivePalette::new(db.clone(), &tiles).into_rows());
             inspector
         });
         cx.refresh().unwrap();
         let selected = cx.update(|_, cx| {
             inspector.update(cx, |inspector, _| {
-                inspector.search.set_text("Same");
-                inspector.selected_index = 1;
-                let index = inspector.filtered_indices()[1];
-                inspector.current_rows().unwrap()[index].identity()
+                inspector.search_field_mut().set_text("Same");
+                inspector.select(1);
+                inspector.selected_row().unwrap().identity()
             })
         });
         cx.update(|_, cx| {
@@ -796,10 +799,9 @@ mod live_tests {
         cx.refresh().unwrap();
         cx.update(|_, cx| {
             let inspector = inspector.read(cx);
-            assert_eq!(inspector.search.text, "Same");
-            let indices = inspector.filtered_indices();
-            assert_eq!(indices.len(), 1);
-            let row = &inspector.current_rows().unwrap()[indices[inspector.selected_index]];
+            assert_eq!(inspector.query(), "Same");
+            assert_eq!(inspector.visible_labels().len(), 1);
+            let row = inspector.selected_row().unwrap();
             assert_eq!(row.identity(), selected);
             assert_eq!(row.label(), "Same renamed");
         });

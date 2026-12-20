@@ -10,7 +10,7 @@ use crate::Scrollbar;
 
 use crate::Icon;
 use crate::row::measure;
-use crate::{theme, ui_px, ui_scale};
+use crate::{font_family, theme, ui_px, ui_scale};
 
 /// Text size and horizontal padding of a header label, and the room a
 /// sortable header keeps for its chevron and the gap before it.
@@ -140,6 +140,12 @@ pub trait TableDelegate: Sized + 'static {
     fn row_tint(&self, _row_ix: usize, _cx: &App) -> Option<Hsla> {
         None
     }
+    /// Whether row `row_ix` is one cell across every column, such as a group's heading. The
+    /// table then asks [`render_cell`](Self::render_cell) for column 0 alone and draws no
+    /// column borders in the row.
+    fn spans(&self, _row_ix: usize) -> bool {
+        false
+    }
     fn sort_column(&mut self, col_ix: usize, sort: ColumnSort, cx: &mut Context<Table<Self>>);
     /// A header was dropped so that its column now sits at `to`, counted
     /// in the column list with it removed from `from`.
@@ -217,6 +223,9 @@ impl Render for ColumnDrag {
 pub fn drag_chip(label: SharedString, cx: &App) -> impl IntoElement {
     let theme = theme(cx);
     div()
+        // A drag preview is drawn as its own root, so it inherits no font: without one it
+        // falls back to the platform default, which the web doesn't have.
+        .font_family(font_family(cx))
         .bg(theme.bg_primary)
         .border_1()
         .border_color(theme.border_primary)
@@ -641,6 +650,12 @@ impl<D: TableDelegate> Render for Table<D> {
                             .border_color(border_color);
                         if let Some(tint) = this.delegate.row_tint(row_ix, cx) {
                             row = row.bg(tint);
+                        }
+                        if this.delegate.spans(row_ix) {
+                            let cell = this.delegate.render_cell(row_ix, 0, window, cx);
+                            row = row.child(div().flex_1().h(row_height).overflow_hidden().child(cell));
+                            items.push(row.into_any_element());
+                            continue;
                         }
 
                         // `col_ix` indexes both `col_flex` and `col_states`,

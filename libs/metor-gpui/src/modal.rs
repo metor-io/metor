@@ -19,6 +19,7 @@ type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 #[derive(IntoElement)]
 pub struct Modal {
     title: SharedString,
+    max_width: f32,
     body: Vec<AnyElement>,
     actions: Vec<AnyElement>,
     on_dismiss: Option<Handler>,
@@ -29,10 +30,17 @@ impl Modal {
     pub fn new(title: impl Into<SharedString>) -> Self {
         Self {
             title: title.into(),
+            max_width: 520.0,
             body: Vec::new(),
             actions: Vec::new(),
             on_dismiss: None,
         }
+    }
+
+    /// The widest the card gets, in pixels. 520 unless set, and never wider than the window.
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self
     }
 
     /// Content under the title.
@@ -161,7 +169,7 @@ impl RenderOnce for Modal {
             .flex_col()
             .gap(px(12.0))
             .min_w(px(320.0_f32.min(room)))
-            .max_w(px(520.0_f32.min(room)))
+            .max_w(px(self.max_width.min(room)))
             .p(px(16.0))
             .rounded(px(6.0))
             .bg(theme.surface_bg())

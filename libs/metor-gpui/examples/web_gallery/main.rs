@@ -1,29 +1,44 @@
 //! A gallery of metor-gpui elements that runs in the browser: a sidebar of side tabs, a table,
-//! a graph, a Gantt chart, a banner and a modal.
+//! a kanban board with clamped titles and edge scrolling,
+//! a graph, a Gantt chart, a planning Gantt, pickers, a
+//! command palette, a banner and a modal.
 //!
 //! Build it for the web with `just gpui-gallery` and serve `target/web_gallery`, or run it
 //! natively with `cargo run -p metor-gpui --example web_gallery`.
 
 #![cfg_attr(target_family = "wasm", no_main)]
 
+mod board;
+mod plan;
+mod review;
+
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, SharedString, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Entity, Focusable, SharedString, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
+use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use metor_gpui::{
-    Banner, Column, ColumnSort, Icon, IconAssets, List, ListDelegate, ListRow, Modal, StateTone,
-    Table, TableDelegate, font_family, side_tab, side_tabs, theme,
+    Avatar, Banner, Column, ColumnSort, CommandRow, DatePicker, Icon, IconAssets, Inspector,
+    InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table,
+    TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
 use smallvec::smallvec;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Jobs,
     List,
+    Board,
+    Text,
+    EdgeScroll,
     Graph,
     Timeline,
+    Planning,
+    Pickers,
+    Review,
 }
 
 const JOBS: [(&str, StateTone, &str); 6] = [
@@ -268,8 +283,16 @@ struct Gallery {
     page: Page,
     jobs: Entity<Table<Jobs>>,
     list: Entity<List<JobList>>,
+    board: Entity<board::BoardPage>,
+    edge: Entity<board::EdgePage>,
     graph: Entity<GraphView>,
     gantt: Entity<Gantt>,
+    plan: Entity<plan::PlanPage>,
+    review: Entity<review::ReviewPage>,
+    labels: Entity<Inspector>,
+    due: Entity<DatePicker>,
+    palette: Option<Entity<Inspector>>,
+    tab: usize,
     confirming: bool,
 }
 
@@ -284,10 +307,69 @@ impl Gallery {
             page: Page::Jobs,
             jobs: cx.new(|_| Table::new(Jobs)),
             list: cx.new(|cx| List::new(JobList { open: None }, cx)),
+            board: cx.new(board::BoardPage::new),
+            edge: cx.new(|_| board::EdgePage::new()),
             graph: cx.new(|cx| GraphView::new(graph_model(), cx)),
             gantt: cx.new(|cx| Gantt::new(gantt_model(), cx)),
+            plan: cx.new(plan::PlanPage::new),
+            review: cx.new(review::ReviewPage::new),
+            labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
+            due: cx.new(|cx| DatePicker::new(None, cx)),
+            palette: None,
+            tab: 0,
             confirming: false,
         }
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = cx.new(|cx| Inspector::new(commands(), InspectorMode::Centered, cx));
+        cx.subscribe(&palette, |this, _, _: &metor_gpui::motion::Closed, cx| {
+            this.palette = None;
+            cx.notify();
+        })
+        .detach();
+        palette.focus_handle(cx).focus(window, cx);
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn pickers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let avatars = ["sphw", "Ada Lovelace", "dependabot[bot]", "grace", "linus"]
+            .map(|n| Avatar::new(n).size(24.0));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(16.0))
+            .child(
+                Tabs::new(
+                    "gallery-tabs",
+                    vec![
+                        Tab::new("Active").count(12),
+                        Tab::new("Backlog").count(40),
+                        Tab::new("All"),
+                    ],
+                    self.tab,
+                )
+                .on_select({
+                    let select = cx.listener(|this, ix: &usize, _, cx| {
+                        this.tab = *ix;
+                        cx.notify();
+                    });
+                    move |ix, window, cx| select(&ix, window, cx)
+                }),
+            )
+            .child(div().flex().flex_row().gap(px(8.0)).children(avatars))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(16.0))
+                    .child(self.labels.clone())
+                    .child(self.due.clone()),
+            )
+            .into_any_element()
     }
 
     fn tab(
@@ -308,21 +390,38 @@ impl Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let page: AnyElement = match self.page {
             Page::Jobs => self.jobs.clone().into_any_element(),
             Page::List => self.list.clone().into_any_element(),
+            Page::Board => self.board.clone().into_any_element(),
+            Page::Text => board::clamped_text_page(cx),
+            Page::EdgeScroll => self.edge.clone().into_any_element(),
             Page::Graph => self.graph.clone().into_any_element(),
             Page::Timeline => self.gantt.clone().into_any_element(),
+            Page::Planning => self.plan.clone().into_any_element(),
+            Page::Pickers => self.pickers(cx),
+            Page::Review => self.review.clone().into_any_element(),
         };
         let sidebar = side_tabs(cx)
             .w(px(200.0))
             .h_full()
             .child(self.tab(Page::Jobs, "Jobs", Icon::Job, cx))
             .child(self.tab(Page::List, "List", Icon::Queue, cx))
+            .child(self.tab(Page::Board, "Board", Icon::Dashboard, cx))
+            .child(self.tab(Page::Text, "Clamped text", Icon::Label, cx))
+            .child(self.tab(Page::EdgeScroll, "Edge scroll", Icon::VerticalChevrons, cx))
             .child(self.tab(Page::Graph, "Graph", Icon::Dag, cx))
             .child(self.tab(Page::Timeline, "Timeline", Icon::Gantt, cx))
+            .child(self.tab(Page::Planning, "Planning", Icon::Gantt, cx))
+            .child(self.tab(Page::Pickers, "Pickers", Icon::Search, cx))
+            .child(self.tab(Page::Review, "Review", Icon::PullRequest, cx))
+            .child(
+                side_tab("Palette", "Command palette…")
+                    .icon(Icon::Search)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+            )
             .child(
                 side_tab("Webhooks", "Webhooks")
                     .icon(Icon::Webhook)
@@ -367,7 +466,54 @@ impl Render for Gallery {
                     cx.listener(Self::close_confirm),
                 ))
             })
+            .children(self.palette.clone())
+            .children(Toasts::render(window, cx))
     }
+}
+
+fn label_rows() -> Vec<Box<dyn InspectorRow>> {
+    let theme = metor_gpui::DARK.clone();
+    [
+        ("bug", 0),
+        ("docs", 1),
+        ("enhancement", 2),
+        ("good first issue", 3),
+        ("wontfix", 4),
+    ]
+    .into_iter()
+    .map(|(name, c)| {
+        let row = CommandRow::toggle(name, false, Arc::new(|_, _, _| {}))
+            .with_leading(Leading::Swatch(theme.line_colors[c]));
+        Box::new(row) as Box<dyn InspectorRow>
+    })
+    .collect()
+}
+
+fn commands() -> Vec<Box<dyn InspectorRow>> {
+    let run = |label: &'static str| {
+        let row = CommandRow::new(
+            label,
+            Arc::new(move |_, cx| {
+                Toasts::push(StateTone::Success, format!("ran {label}"), cx);
+            }),
+        );
+        Box::new(row) as Box<dyn InspectorRow>
+    };
+    vec![
+        Box::new(HeaderRow::new("Issue")),
+        run("Change status…"),
+        run("Assign to…"),
+        run("Change labels…"),
+        run("Set due date…"),
+        Box::new(HeaderRow::new("Navigate")),
+        run("Go to issues"),
+        run("Go to settings"),
+        Box::new(HeaderRow::new("People")),
+        Box::new(
+            CommandRow::new("sphw", Arc::new(|_, _| {}))
+                .with_leading(Leading::Avatar(Avatar::new("sphw"))),
+        ),
+    ]
 }
 
 fn run() {

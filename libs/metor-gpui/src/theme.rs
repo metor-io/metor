@@ -145,6 +145,136 @@ pub struct Theme {
     /// Colors for the lifecycle states of jobs, tasks and sequences, or `None` to derive them
     /// from the accents above (see [`StateColors::derive`]).
     pub state: Option<StateColors>,
+    /// Colors for highlighted code, or `None` to derive them from the categorical palette (see
+    /// [`SyntaxColors::derive`]).
+    pub syntax: Option<SyntaxColors>,
+    /// Colors for diffs, or `None` to derive them from the syntax colors (see
+    /// [`DiffColors::derive`]).
+    pub diff: Option<DiffColors>,
+}
+
+/// A kind of token in highlighted code: the few a reader tells apart at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Token {
+    Keyword,
+    String,
+    Comment,
+    /// Functions, methods, macros and constructors.
+    Function,
+    /// Types, modules and tags.
+    Type,
+    Number,
+    /// Constants, booleans and labels.
+    Constant,
+    Operator,
+    Punctuation,
+    /// A diff's added line.
+    Inserted,
+    /// A diff's removed line.
+    Deleted,
+}
+
+/// The color of each [`Token`] in one palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxColors {
+    pub keyword: Hsla,
+    pub string: Hsla,
+    pub comment: Hsla,
+    pub function: Hsla,
+    pub type_: Hsla,
+    pub number: Hsla,
+    pub constant: Hsla,
+    pub operator: Hsla,
+    pub punctuation: Hsla,
+    pub inserted: Hsla,
+    pub deleted: Hsla,
+}
+
+impl SyntaxColors {
+    /// Syntax colors derived from a palette's categorical colors, which every palette already
+    /// tunes to read on its background, with comments and punctuation in the text tones.
+    pub fn derive(theme: &Theme) -> Self {
+        let [orange, blue, green, _red, purple, cyan, _yellow, _pink] = theme.line_colors;
+        Self {
+            keyword: purple,
+            string: green,
+            comment: theme.text_tertiary,
+            function: blue,
+            type_: cyan,
+            number: orange,
+            constant: orange,
+            operator: theme.text_secondary,
+            punctuation: theme.text_secondary,
+            inserted: theme.control_active,
+            deleted: theme.error_accent,
+        }
+    }
+
+    /// The color of `token`.
+    pub fn color(&self, token: Token) -> Hsla {
+        match token {
+            Token::Keyword => self.keyword,
+            Token::String => self.string,
+            Token::Comment => self.comment,
+            Token::Function => self.function,
+            Token::Type => self.type_,
+            Token::Number => self.number,
+            Token::Constant => self.constant,
+            Token::Operator => self.operator,
+            Token::Punctuation => self.punctuation,
+            Token::Inserted => self.inserted,
+            Token::Deleted => self.deleted,
+        }
+    }
+}
+
+/// The colors a diff draws with in one palette.
+///
+/// Line backgrounds are faint so highlighted code keeps its colors on them; changed words are
+/// stronger. Both are tints of the syntax colors for inserted and deleted text, so a diff and
+/// a highlighted patch agree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffColors {
+    /// An added line's background (`diff_added_bg`).
+    pub added_bg: Hsla,
+    /// A removed line's background (`diff_removed_bg`).
+    pub removed_bg: Hsla,
+    /// The changed words of an added line, over its background (`diff_added_word`).
+    pub added_word: Hsla,
+    /// The changed words of a removed line, over its background (`diff_removed_word`).
+    pub removed_word: Hsla,
+    /// Lines a change moved: the gutter bar and the label of a moved block (`diff_moved`).
+    pub moved: Hsla,
+    /// The neutral hatch of lines a rebase changed rather than the author (`diff_rebase`).
+    pub rebase: Hsla,
+    /// A find match.
+    pub find: Hsla,
+    /// The current find match.
+    pub find_current: Hsla,
+}
+
+impl DiffColors {
+    /// How strongly a changed line tints its background.
+    pub const LINE_TINT: f32 = 0.12;
+    /// How strongly a changed word tints its background, over the line's tint.
+    pub const WORD_TINT: f32 = 0.28;
+
+    /// Diff colors derived from a palette's syntax colors for inserted and deleted text, a
+    /// categorical color for moves and the text tones for rebase lines.
+    pub fn derive(theme: &Theme) -> Self {
+        let syntax = theme.syntax_colors();
+        let [_orange, _blue, _green, _red, purple, _cyan, yellow, _pink] = theme.line_colors;
+        Self {
+            added_bg: Theme::dim(syntax.inserted, Self::LINE_TINT),
+            removed_bg: Theme::dim(syntax.deleted, Self::LINE_TINT),
+            added_word: Theme::dim(syntax.inserted, Self::WORD_TINT),
+            removed_word: Theme::dim(syntax.deleted, Self::WORD_TINT),
+            moved: purple,
+            rebase: Theme::dim(theme.text_tertiary, 0.18),
+            find: Theme::dim(yellow, 0.3),
+            find_current: Theme::dim(yellow, 0.6),
+        }
+    }
 }
 
 /// A generic lifecycle state, drawn in its [`StateColors`] color.
@@ -228,6 +358,14 @@ impl Theme {
         self.text_secondary
     }
 
+    /// The filled part of a scrubber, over its `bg_secondary` box. Derived
+    /// from the text colour so it reads against the box and against the
+    /// surfaces around it (an inspector's `bg_elevated`, a selected row's
+    /// `selection_bg`) in light themes and dark.
+    pub fn scrub_fill(&self) -> Hsla {
+        Self::dim(self.text_primary, 0.2)
+    }
+
     /// How much of a sidebar's tint covers the native blurred backdrop behind it.
     pub const BACKDROP_TINT: f32 = 0.7;
 
@@ -247,6 +385,18 @@ impl Theme {
         }
     }
 
+    /// The outline of a place that would take what is being dragged, such as a board's cell:
+    /// the text selection's hue at full strength, so it reads as "here" without borrowing the
+    /// accent that marks running work. [`drop_target`](Self::drop_target) fills instead.
+    pub fn drop_outline(&self) -> Hsla {
+        Self::dim(self.text_selection, 1.0)
+    }
+
+    /// The faint fill inside a [`drop_outline`](Self::drop_outline).
+    pub fn drop_fill(&self) -> Hsla {
+        Self::dim(self.text_selection, 0.12)
+    }
+
     /// The dimming laid over a page behind a modal dialog.
     pub fn scrim(&self) -> Hsla {
         Self::dim(self.bg_primary, 0.6)
@@ -260,6 +410,16 @@ impl Theme {
     /// The colors of the lifecycle states.
     pub fn state_colors(&self) -> StateColors {
         self.state.unwrap_or_else(|| StateColors::derive(self))
+    }
+
+    /// The colors of highlighted code.
+    pub fn syntax_colors(&self) -> SyntaxColors {
+        self.syntax.unwrap_or_else(|| SyntaxColors::derive(self))
+    }
+
+    /// The colors of diffs.
+    pub fn diff_colors(&self) -> DiffColors {
+        self.diff.unwrap_or_else(|| DiffColors::derive(self))
     }
 
     /// The color of a lifecycle state.
@@ -465,6 +625,8 @@ pub static DARK: Theme = Theme {
     control_active: hex(0x40b060, 1.0),
     error_accent: hex(0xe04040, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static CATPPUCCIN_MOCHA: Theme = Theme {
@@ -514,6 +676,8 @@ pub static CATPPUCCIN_MOCHA: Theme = Theme {
     control_active: hex(0xa6e3a1, 1.0),
     error_accent: hex(0xf38ba8, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static CATPPUCCIN_MACCHIATO: Theme = Theme {
@@ -563,6 +727,8 @@ pub static CATPPUCCIN_MACCHIATO: Theme = Theme {
     control_active: hex(0xa6da95, 1.0),
     error_accent: hex(0xed8796, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static CATPPUCCIN_LATTE: Theme = Theme {
@@ -612,6 +778,8 @@ pub static CATPPUCCIN_LATTE: Theme = Theme {
     control_active: hex(0x40a02b, 1.0),
     error_accent: hex(0xd20f39, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static AYU_DARK: Theme = Theme {
@@ -661,6 +829,8 @@ pub static AYU_DARK: Theme = Theme {
     control_active: hex(0x7fd962, 1.0),
     error_accent: hex(0xff3333, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static EVERFOREST_DARK: Theme = Theme {
@@ -710,6 +880,8 @@ pub static EVERFOREST_DARK: Theme = Theme {
     control_active: hex(0xa7c080, 1.0),
     error_accent: hex(0xe67e80, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static EVERFOREST_LIGHT: Theme = Theme {
@@ -759,6 +931,8 @@ pub static EVERFOREST_LIGHT: Theme = Theme {
     control_active: hex(0x8da101, 1.0),
     error_accent: hex(0xf85552, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static ROSE_PINE: Theme = Theme {
@@ -808,6 +982,8 @@ pub static ROSE_PINE: Theme = Theme {
     control_active: hex(0x9ccfd8, 1.0),
     error_accent: hex(0xeb6f92, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static ROSE_PINE_MOON: Theme = Theme {
@@ -857,6 +1033,8 @@ pub static ROSE_PINE_MOON: Theme = Theme {
     control_active: hex(0x9ccfd8, 1.0),
     error_accent: hex(0xeb6f92, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static ROSE_PINE_DAWN: Theme = Theme {
@@ -906,6 +1084,8 @@ pub static ROSE_PINE_DAWN: Theme = Theme {
     control_active: hex(0x56949f, 1.0),
     error_accent: hex(0xb4637a, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static MAKING_SOFTWARE: Theme = Theme {
@@ -955,6 +1135,8 @@ pub static MAKING_SOFTWARE: Theme = Theme {
     control_active: hex(0x1342ff, 1.0),
     error_accent: hex(0xc02434, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 pub static DEPARTURE: Theme = Theme {
@@ -1004,6 +1186,8 @@ pub static DEPARTURE: Theme = Theme {
     control_active: hex(0xf0a040, 1.0),
     error_accent: hex(0xe05050, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 /// Port of the "Kintsugi" VS Code theme (github.com/ahatem/vscode-kintsugi),
@@ -1059,6 +1243,8 @@ pub static KINTSUGI: Theme = Theme {
     control_active: hex(0xdbad49, 1.0),
     error_accent: hex(0xd66848, 1.0),
     state: None,
+    syntax: None,
+    diff: None,
 };
 
 /// The rem gpui starts every window at. Outside a zoomed view one rem is always this many
@@ -1176,6 +1362,57 @@ mod tests {
                 theme.state_color(StateTone::Active),
                 theme.line_color
             ));
+        }
+    }
+
+    /// WCAG relative luminance of an opaque color.
+    fn luminance(c: Hsla) -> f32 {
+        let c = gpui::Rgba::from(c);
+        let lin = |v: f32| match v <= 0.03928 {
+            true => v / 12.92,
+            false => ((v + 0.055) / 1.055).powf(2.4),
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `top`, with its alpha, laid on the opaque `under`.
+    fn over(top: Hsla, under: Hsla) -> Hsla {
+        let mut c = lerp_color(under, top, top.a);
+        c.a = 1.0;
+        c
+    }
+
+    /// Text stays readable on a changed line and on its changed words, and the syntax colors
+    /// for inserted and deleted text, which a highlighted patch uses, still read on the
+    /// backgrounds that tint toward them.
+    #[test]
+    fn every_palette_keeps_diff_text_readable() {
+        for theme in builtin_themes() {
+            let diff = theme.diff_colors();
+            let syntax = theme.syntax_colors();
+            let name = &theme.name;
+            for (bg, word, token) in [
+                (diff.added_bg, diff.added_word, syntax.inserted),
+                (diff.removed_bg, diff.removed_word, syntax.deleted),
+            ] {
+                let line = over(bg, theme.bg_primary);
+                let word = over(word, line);
+                let text = contrast(theme.text_primary, line);
+                assert!(text >= 4.5, "{name}: text on a line, {text}");
+                let on_word = contrast(theme.text_primary, word);
+                assert!(on_word >= 3.0, "{name}: text on a word, {on_word}");
+                let colored = contrast(token, line);
+                assert!(colored >= 1.5, "{name}: syntax color on a line, {colored}");
+                assert!(
+                    contrast(line, theme.bg_primary) > 1.02,
+                    "{name}: the line is tinted"
+                );
+            }
         }
     }
 }

@@ -256,10 +256,7 @@ fn variant_row(variant: OwnedNamedVariant, slot: Slot) -> Box<dyn InspectorRow> 
     let name = SharedString::from(variant.name.clone());
     let current = {
         let (slot, name) = (slot.clone(), name.clone());
-        move |cx: &App| {
-            (variant_of(slot.read(cx).as_ref()) == Some(name.as_ref()))
-                .then(|| SharedString::new_static("current"))
-        }
+        move |cx: &App| variant_of(slot.read(cx).as_ref()) == Some(name.as_ref())
     };
     if variant.ty == OwnedDataModelVariant::UnitVariant {
         return Box::new(
@@ -270,7 +267,7 @@ fn variant_row(variant: OwnedNamedVariant, slot: Slot) -> Box<dyn InspectorRow> 
                     RowAction::Pop
                 }),
             )
-            .with_live_tag(Arc::new(current)),
+            .with_live_check(Arc::new(current)),
         );
     }
     let payload = slot.child(&variant.name);
@@ -301,7 +298,7 @@ fn variant_row(variant: OwnedNamedVariant, slot: Slot) -> Box<dyn InspectorRow> 
                     .collect(),
             }),
         )
-        .with_live_tag(Box::new(current))
+        .with_live_check(Box::new(current))
         .with_on_enter(Box::new(move |cx| {
             // Entering the current variant keeps what was typed into it.
             if variant_of(slot.read(cx).as_ref()) != Some(name.as_ref()) {

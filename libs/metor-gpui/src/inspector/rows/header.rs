@@ -1,7 +1,7 @@
 use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
 
 use super::{InspectorRow, ROW_HEIGHT, RowAction};
-use metor_gpui::theme;
+use crate::theme;
 
 /// Non-interactive section label separating groups of rows.
 ///

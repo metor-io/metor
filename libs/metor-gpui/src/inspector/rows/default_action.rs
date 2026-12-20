@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, SharedString, Window};
 
 use super::{InspectorRow, RowAction, render_label_row};
-use metor_gpui::theme;
+use crate::theme;
 
 /// Prompt row whose input is the inspector's search field itself.
 ///
@@ -61,15 +61,7 @@ impl InspectorRow for DefaultActionRow {
         cx: &mut App,
     ) -> AnyElement {
         let color = theme(cx).text_tertiary;
-        render_label_row(
-            row_ix,
-            selected,
-            self.label.clone(),
-            None,
-            color,
-            window,
-            cx,
-        )
+        render_label_row(row_ix, selected, self.label.clone(), color, window, cx)
     }
 
     fn activate(&mut self, window: &mut Window, cx: &mut App) -> RowAction {

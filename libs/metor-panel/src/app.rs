@@ -12,7 +12,9 @@ use crate::inspector::Inspector;
 use crate::inspector::edits::{
     self, edit_value_rows, pending_edits, pending_edits_mut, review_rows,
 };
-use crate::inspector::palette::{Category, InspectionItem, ItemProvider, ItemRegistry};
+use crate::inspector::palette::{
+    Category, InspectionItem, ItemProvider, ItemRegistry, LivePalette,
+};
 use crate::inspector::rows::InspectorRow;
 use crate::inspector::{InspectorMode, InspectorRequest, OpenInspectorGlobal};
 use crate::tiles::drag::DragSource;
@@ -206,7 +208,7 @@ impl AppRoot {
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         if let Some(inspector) = &self.inspector {
             inspector.update(cx, |inspector, _| {
-                inspector.follow_palette(self.db.clone(), &self.tiles)
+                inspector.follow(LivePalette::new(self.db.clone(), &self.tiles).into_rows())
             });
         }
     }

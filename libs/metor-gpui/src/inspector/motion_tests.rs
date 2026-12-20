@@ -1,5 +1,5 @@
 use super::*;
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 struct Host {
     inspector: gpui::Entity<Inspector>,
@@ -30,7 +30,7 @@ fn exiting_menu_releases_pointer_input_and_does_not_steal_new_focus(cx: &mut gpu
     let changes = Rc::new(Cell::new(0));
     let clicks = Rc::new(Cell::new(0));
     let (host, cx) = cx.add_window_view(|window, cx| {
-        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
         let focus = cx.focus_handle();
         let inspector = cx.new(|cx| {
             let changes = changes.clone();
@@ -121,7 +121,7 @@ fn command_executes_once_even_when_confirmed_during_entry(cx: &mut gpui::TestApp
     let count = Rc::new(Cell::new(0));
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
-        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
         let callback_count = count.clone();
         let inspector = cx.new(|cx| {
             Inspector::new(
@@ -149,7 +149,7 @@ fn entering_a_page_slides_it_in_from_the_right_and_leaving_from_the_left(
     cx: &mut gpui::TestAppContext,
 ) {
     let (inspector, cx) = cx.add_window_view(|_, cx| {
-        metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
         let row = |label: &'static str| -> Box<dyn InspectorRow> {
             Box::new(rows::BoolRow::new(label, false, Arc::new(|_, _, _| {})))
         };
@@ -186,4 +186,36 @@ fn entering_a_page_slides_it_in_from_the_right_and_leaving_from_the_left(
     cx.executor().advance_clock(Duration::from_millis(250));
     page(cx);
     assert_eq!(page(cx), settled);
+}
+
+/// A toggle row flips its check, says so, and leaves the inspector open for the next.
+#[gpui::test]
+fn toggle_rows_flip_and_stay_open(cx: &mut gpui::TestAppContext) {
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
+        let toggle = |label: &'static str, checked: bool| {
+            let seen = seen.clone();
+            Box::new(rows::CommandRow::toggle(
+                label,
+                checked,
+                Arc::new(move |on, _, _| seen.borrow_mut().push((label, on))),
+            )) as Box<dyn rows::InspectorRow>
+        };
+        let inspector = cx.new(|cx| {
+            Inspector::new(
+                vec![toggle("bug", false), toggle("docs", true)],
+                InspectorMode::Centered,
+                cx,
+            )
+        });
+        inspector.update(cx, |inspector, cx| {
+            inspector.activate_label("bug", 0, window, cx);
+            inspector.activate_label("docs", 0, window, cx);
+            inspector.activate_label("bug", 0, window, cx);
+            assert!(!inspector.dismissed);
+        });
+    });
+    assert_eq!(*seen.borrow(), [("bug", true), ("docs", false), ("bug", false)]);
 }

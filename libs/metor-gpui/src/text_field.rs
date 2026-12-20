@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, DispatchPhase, FocusHandle, HitboxBehavior, Hsla, InputHandler,
+    App, Bounds, ClipboardItem, DispatchPhase, ParentElement, FocusHandle, HitboxBehavior, Hsla, InputHandler,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas,
     fill, point, px, size,
@@ -17,7 +17,7 @@ use web_time::Instant;
 
 use crate::{Theme, theme};
 
-fn cursor_width() -> Pixels {
+pub(crate) fn cursor_width() -> Pixels {
     px(1.5)
 }
 
@@ -48,7 +48,7 @@ struct Drag {
 
 /// The caret's blink, kept between paints.
 #[derive(Default)]
-struct Blink {
+pub(crate) struct Blink {
     /// The text length, cursor and mark at the last paint, so an edit or a move restarts the
     /// blink with the caret on.
     seen: Option<(usize, usize, usize)>,
@@ -79,7 +79,26 @@ impl Painted {
 
 /// Runs an edit on the host's field and repaints the host when the edit says it changed
 /// something. Built by [`TextField::input_element`] from the host's [`TextFieldHost`] impl.
-type EditField = Rc<dyn Fn(&mut App, &mut dyn FnMut(&mut TextField) -> bool)>;
+pub(crate) type EditField = Rc<dyn Fn(&mut App, &mut dyn FnMut(&mut TextField) -> bool)>;
+
+/// One change to a field's text: `range`, in the text as it was, became `text`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+impl Edit {
+    /// Where `offset` lands once this edit is made. An offset inside the replaced range moves to
+    /// its end, and one at an insertion point moves past the inserted text.
+    pub fn shift(&self, offset: usize) -> usize {
+        match offset {
+            o if o < self.range.start => o,
+            o if o >= self.range.end => o - self.range.len() + self.text.len(),
+            _ => self.range.start + self.text.len(),
+        }
+    }
+}
 
 /// Colors and metrics a [`TextField`] paints with, taken from the theme.
 pub struct TextFieldStyle {
@@ -126,8 +145,8 @@ pub struct TextField {
     pub cursor: usize,
     /// The other end of the selection; equal to `cursor` when nothing is selected.
     pub mark: usize,
-    placeholder: String,
-    style: TextFieldStyle,
+    pub(crate) placeholder: String,
+    pub(crate) style: TextFieldStyle,
     align: TextAlign,
     /// Newlines are text rather than a submit gesture, and the field paints every line instead
     /// of scrolling one horizontally.
@@ -144,18 +163,20 @@ pub struct TextField {
     /// Where the caret's baseline landed, in window coordinates, as the last
     /// paint placed it — the anchor a completion popup hangs from. Packed
     /// f32 bits so the paint closure can write it without a lock.
-    caret_px: Arc<AtomicU64>,
+    pub(crate) caret_px: Arc<AtomicU64>,
     /// Text an input method is composing, as a byte range of `text`. It is replaced when the
     /// composition commits or changes.
-    marked: Option<Range<usize>>,
+    pub(crate) marked: Option<Range<usize>>,
     /// Whether the last paint registered this field as the window's input handler, through
     /// [`input_element`](Self::input_element). Pasting then arrives as a paste event on the web.
     platform_input: Cell<bool>,
     /// The mouse press being dragged, if any.
     drag: Option<Drag>,
-    blink: Arc<Mutex<Blink>>,
+    pub(crate) blink: Arc<Mutex<Blink>>,
     /// The line as last painted, for [`InputHandler::character_index_for_point`].
     painted: Arc<Mutex<Option<Painted>>>,
+    /// Edits made since the host last took them, while [`recording`](Self::recording).
+    edits: Option<Vec<Edit>>,
 }
 
 impl TextField {
@@ -178,6 +199,7 @@ impl TextField {
             drag: None,
             blink: Arc::default(),
             painted: Arc::default(),
+            edits: None,
         }
     }
 
@@ -191,11 +213,92 @@ impl TextField {
         point(px(x), px(y))
     }
 
+    /// Where `offset` sits in the window, at the top of its line, as a single-line field was
+    /// last drawn as the input handler; `None` before that. For menus that open under a word.
+    pub fn position_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
+        let painted = self.painted.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = painted.as_ref()?;
+        let x = match layout.placeholder {
+            true => px(0.0),
+            false => layout.line.x_for_index(offset.min(self.text.len())),
+        };
+        Some(point(layout.origin.x + x, layout.origin.y))
+    }
+
     /// Turn the field into an editor: Enter inserts a newline, Up and Down
     /// move by line, and paste keeps the newlines it was given.
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
+    }
+
+    /// Draw the text at `size`, for a field that edits a title or other text shown larger than
+    /// a label. The line height keeps the default's proportion.
+    pub fn font_size(mut self, size: Pixels) -> Self {
+        self.style.line_height = size * (20.0 / 12.0);
+        self.style.font_size = size;
+        self
+    }
+
+    /// Records every edit typing, pasting and input methods make, for the host to take with
+    /// [`take_edits`](Self::take_edits): what a collaborative document sends. Setting or
+    /// clearing the text is not recorded, nor is [`apply`](Self::apply).
+    pub fn recording(mut self) -> Self {
+        self.edits = Some(Vec::new());
+        self
+    }
+
+    /// The edits recorded since the last call, oldest first.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        self.edits.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Every change to the text goes through here, so a recording field sees it.
+    fn splice(&mut self, range: Range<usize>, text: &str) {
+        self.text.replace_range(range.clone(), text);
+        if let Some(edits) = &mut self.edits {
+            edits.push(Edit {
+                range,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    /// Replaces `range` with `text` as typing would, recorded, keeping the selection on the
+    /// text it was on.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let edit = Edit {
+            range: range.clone(),
+            text: text.to_string(),
+        };
+        self.splice(range, text);
+        self.follow(&edit);
+    }
+
+    /// Makes edits that came from elsewhere, such as a collaborator, without recording them.
+    /// The selection and any composition move with the text around them.
+    pub fn apply(&mut self, edits: &[Edit]) {
+        for edit in edits {
+            if edit.range.end > self.text.len()
+                || !self.text.is_char_boundary(edit.range.start)
+                || !self.text.is_char_boundary(edit.range.end)
+            {
+                continue;
+            }
+            self.text.replace_range(edit.range.clone(), &edit.text);
+            self.follow(edit);
+        }
+    }
+
+    /// Moves the selection and composition across `edit`.
+    fn follow(&mut self, edit: &Edit) {
+        self.cursor = edit.shift(self.cursor);
+        self.mark = edit.shift(self.mark);
+        self.marked = self
+            .marked
+            .take()
+            .map(|m| edit.shift(m.start)..edit.shift(m.end))
+            .filter(|m| !m.is_empty());
     }
 
     /// Replaces the text, keeping the cursor where it still fits.
@@ -275,7 +378,7 @@ impl TextField {
         self.mark != self.cursor
     }
 
-    fn selection_range(&self) -> std::ops::Range<usize> {
+    pub(crate) fn selection_range(&self) -> std::ops::Range<usize> {
         let start = self.mark.min(self.cursor);
         let end = self.mark.max(self.cursor);
         start..end
@@ -303,7 +406,7 @@ impl TextField {
 
     fn delete_selection(&mut self) {
         let range = self.selection_range();
-        self.text.replace_range(range.clone(), "");
+        self.splice(range.clone(), "");
         self.cursor = range.start;
         self.mark = self.cursor;
     }
@@ -312,7 +415,7 @@ impl TextField {
         if self.has_selection() {
             self.delete_selection();
         }
-        self.text.insert_str(self.cursor, s);
+        self.splice(self.cursor..self.cursor, s);
         self.cursor += s.len();
         self.mark = self.cursor;
     }
@@ -342,7 +445,7 @@ impl TextField {
         }
     }
 
-    fn move_cursor(&mut self, offset: usize, extend_selection: bool) {
+    pub(crate) fn move_cursor(&mut self, offset: usize, extend_selection: bool) {
         self.cursor = offset;
         if !extend_selection {
             self.mark = self.cursor;
@@ -568,7 +671,7 @@ impl TextField {
                     if self.has_selection() {
                         self.delete_selection();
                     } else if self.cursor > 0 {
-                        self.text.replace_range(0..self.cursor, "");
+                        self.splice(0..self.cursor, "");
                         self.cursor = 0;
                         self.mark = 0;
                     }
@@ -578,8 +681,7 @@ impl TextField {
             }
         }
 
-        #[cfg(target_os = "macos")]
-        if mods.control {
+        if crate::is_mac() && mods.control {
             match key {
                 "a" => {
                     let at = match self.multiline {
@@ -610,7 +712,7 @@ impl TextField {
                         self.delete_selection();
                     } else if self.cursor < self.text.len() {
                         let next = self.next_char_boundary(self.cursor);
-                        self.text.replace_range(self.cursor..next, "");
+                        self.splice(self.cursor..next, "");
                     }
                     return true;
                 }
@@ -622,7 +724,7 @@ impl TextField {
                     if self.cursor < end {
                         let killed = self.text[self.cursor..end].to_string();
                         cx.write_to_clipboard(ClipboardItem::new_string(killed));
-                        self.text.replace_range(self.cursor..end, "");
+                        self.splice(self.cursor..end, "");
                         self.mark = self.cursor;
                     }
                     return true;
@@ -637,7 +739,7 @@ impl TextField {
                     self.delete_selection();
                 } else if self.cursor > 0 {
                     let prev = self.prev_char_boundary(self.cursor);
-                    self.text.replace_range(prev..self.cursor, "");
+                    self.splice(prev..self.cursor, "");
                     self.cursor = prev;
                     self.mark = self.cursor;
                 } else {
@@ -651,7 +753,7 @@ impl TextField {
                     self.delete_selection();
                 } else if self.cursor < self.text.len() {
                     let next = self.next_char_boundary(self.cursor);
-                    self.text.replace_range(self.cursor..next, "");
+                    self.splice(self.cursor..next, "");
                 }
                 true
             }
@@ -835,7 +937,14 @@ impl TextField {
     /// The field as an element that takes keys only through its host's key handler.
     pub fn element(&self) -> impl IntoElement {
         self.platform_input.set(false);
-        self.render_element(None)
+        self.render_element(None, true)
+    }
+
+    /// The field's text, or its placeholder, as [`element`](Self::element) draws it but
+    /// without a caret: a field shown while another has the keys.
+    pub fn static_element(&self) -> impl IntoElement {
+        self.platform_input.set(false);
+        self.render_element(None, false)
     }
 
     /// The field as an element that is also the window's input handler while `focus` is
@@ -848,6 +957,20 @@ impl TextField {
         focus: &FocusHandle,
         view: WeakEntity<V>,
     ) -> impl IntoElement {
+        let input = self.interactive(focus, view);
+        match self.multiline {
+            true => self.wrapped_element(input).into_any_element(),
+            false => self.render_element(Some(input), true).into_any_element(),
+        }
+    }
+
+    /// What drawing the field as the input handler needs: registering it, and editing it
+    /// through the host from mouse events.
+    pub(crate) fn interactive<V: TextFieldHost>(
+        &self,
+        focus: &FocusHandle,
+        view: WeakEntity<V>,
+    ) -> Interactive {
         self.platform_input.set(true);
         let handle = focus.clone();
         let host = view.clone();
@@ -861,14 +984,191 @@ impl TextField {
                 }
             });
         });
-        self.render_element(Some(Interactive {
+        Interactive {
             focus: focus.clone(),
             register,
             edit,
-        }))
+        }
     }
 
-    fn render_element(&self, input: Option<Interactive>) -> impl IntoElement {
+    /// A multiline field drawn as the input handler: its lines wrap at the field's width, and
+    /// the field grows to hold them.
+    ///
+    /// Its height comes from an invisible copy of the text, wrapped by layout at the same width
+    /// and line height, so the field is the right height in its first frame.
+    fn wrapped_element(&self, input: Interactive) -> impl IntoElement {
+        let text = self.text.clone();
+        let placeholder = self.placeholder.clone();
+        let cursor = self.cursor;
+        let mark = self.mark;
+        let font_size = self.style.font_size;
+        let line_height = self.style.line_height;
+        let text_color = self.style.text_color;
+        let placeholder_color = self.style.placeholder_color;
+        let cursor_color = self.style.cursor_color;
+        let selection_color = self.style.selection_color;
+        let blink = self.blink.clone();
+        let caret_seen = self.caret_px.clone();
+        let snapshot = (self.text.len(), cursor, mark);
+        // A trailing newline, or nothing, still takes a line.
+        let sizer = match self.text.is_empty() || self.text.ends_with('\n') {
+            true => format!("{} ", self.text),
+            false => self.text.clone(),
+        };
+
+        let canvas = canvas(
+            move |bounds, window, _cx| {
+                let font = window.text_style().font();
+                let showing_placeholder = text.is_empty();
+                let (body, color) = match showing_placeholder {
+                    true => (placeholder.clone(), placeholder_color),
+                    false => (text.clone(), text_color),
+                };
+                // One wrapped line per paragraph, with its start in the text.
+                let mut shaped = Vec::new();
+                let mut at = 0usize;
+                for paragraph in body.split('\n') {
+                    let run = TextRun {
+                        len: paragraph.len(),
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let wrapped = window
+                        .text_system()
+                        .shape_text(
+                            SharedString::from(paragraph.to_string()),
+                            font_size,
+                            &[run],
+                            Some(bounds.size.width),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|mut lines| lines.pop());
+                    if let Some(wrapped) = wrapped {
+                        shaped.push((at, wrapped));
+                    }
+                    at += paragraph.len() + 1;
+                }
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                (shaped, showing_placeholder, hitbox)
+            },
+            move |bounds, (shaped, showing_placeholder, hitbox), window, cx| {
+                let focused = input.focus.is_focused(window);
+                let show_caret = caret_visible(&blink, focused, snapshot, &input.edit, cx);
+                (input.register)(bounds, window, cx);
+
+                // Each paragraph's top, for hit tests and painting.
+                let mut y = bounds.origin.y;
+                let laid: Rc<Vec<(usize, Pixels, gpui::WrappedLine)>> = Rc::new(
+                    shaped
+                        .into_iter()
+                        .map(|(start, line)| {
+                            let top = y;
+                            y += line.size(line_height).height;
+                            (start, top, line)
+                        })
+                        .collect(),
+                );
+                let hits = laid.clone();
+                let origin_x = bounds.origin.x;
+                let offset_at: Rc<dyn Fn(Point<Pixels>) -> usize> = Rc::new(move |p| {
+                    if showing_placeholder {
+                        return 0;
+                    }
+                    let Some((start, top, line)) = hits
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| p.y >= *top)
+                        .or(hits.first())
+                    else {
+                        return 0;
+                    };
+                    let local = point(p.x - origin_x, (p.y - *top).max(px(0.0)));
+                    let index = line
+                        .closest_index_for_position(local, line_height)
+                        .unwrap_or_else(|end| end);
+                    start + index.min(line.len())
+                });
+                listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
+
+                // Where an offset into a paragraph sits, relative to the paragraph's origin.
+                let position = |line: &gpui::WrappedLine, index: usize| {
+                    line.position_for_index(index, line_height)
+                        .unwrap_or_else(|| point(line.width(), line.size(line_height).height - line_height))
+                };
+                let selection = mark.min(cursor)..mark.max(cursor);
+                for (start, top, line) in laid.iter() {
+                    let origin = point(bounds.origin.x, *top);
+                    let end = start + line.len();
+                    if !showing_placeholder && !selection.is_empty()
+                        && selection.start <= end && selection.end >= *start
+                    {
+                        // The selection, one visual row at a time.
+                        let from = position(line, selection.start.max(*start) - start);
+                        let to = match selection.end > end {
+                            true => point(line.width() + px(4.0), line.size(line_height).height - line_height),
+                            false => position(line, selection.end - start),
+                        };
+                        let mut row_y = from.y;
+                        while row_y <= to.y {
+                            let left = if row_y == from.y { from.x } else { px(0.0) };
+                            let right = if row_y == to.y { to.x } else { bounds.size.width };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(origin.x + left, origin.y + row_y),
+                                    size(right - left, line_height),
+                                ),
+                                selection_color,
+                            ));
+                            row_y += line_height;
+                        }
+                    }
+                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+
+                    let holds_caret = match showing_placeholder {
+                        true => *start == 0,
+                        false => (*start..=end).contains(&cursor),
+                    };
+                    if holds_caret {
+                        let at = match showing_placeholder {
+                            true => point(px(0.0), px(0.0)),
+                            false => position(line, cursor - start),
+                        };
+                        let caret = point(origin.x + at.x, origin.y + at.y);
+                        let packed = ((f32::from(caret.x).to_bits() as u64) << 32)
+                            | f32::from(caret.y + line_height).to_bits() as u64;
+                        caret_seen.store(packed, Ordering::Relaxed);
+                        if show_caret {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(caret.x - cursor_width() / 2.0, caret.y),
+                                    size(cursor_width(), line_height),
+                                ),
+                                cursor_color,
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .size_full();
+        gpui::div()
+            .relative()
+            .w_full()
+            .child(
+                gpui::div()
+                    .text_size(font_size)
+                    .line_height(line_height)
+                    .text_color(gpui::transparent_black())
+                    .child(sizer),
+            )
+            .child(gpui::div().absolute().top_0().left_0().size_full().child(canvas))
+    }
+
+    fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
         let text = self.text.clone();
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
@@ -883,6 +1183,7 @@ impl TextField {
         let align = self.align;
         let blink = self.blink.clone();
         let painted = self.painted.clone();
+        let caret_seen = self.caret_px.clone();
         let snapshot = (self.text.len(), cursor, mark);
 
         canvas(
@@ -921,7 +1222,7 @@ impl TextField {
                 // A field drawn as the input handler shows its caret only while focused, blinking
                 // while idle; one drawn plainly is drawn by its host only while it is being edited.
                 let show_caret = match &input {
-                    None => true,
+                    None => caret,
                     Some(input) => {
                         let focused = input.focus.is_focused(window);
                         caret_visible(&blink, focused, snapshot, &input.edit, cx)
@@ -965,7 +1266,9 @@ impl TextField {
                     };
                     *painted.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout.clone());
                     (input.register)(bounds, window, cx);
-                    listen_for_mouse(input.focus, input.edit, hitbox, layout, window);
+                    let offset_at: Rc<dyn Fn(Point<Pixels>) -> usize> =
+                        Rc::new(move |p| layout.offset_for_x(p.x));
+                    listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
                 }
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
@@ -1004,6 +1307,12 @@ impl TextField {
                         window.paint_quad(fill(underline, cursor_color));
                     }
 
+                    // Where the caret is, blinking or not, for menus that open under it.
+                    let caret_x = bounds.origin.x + align_offset + cursor_x - scroll_offset;
+                    let packed = ((f32::from(caret_x).to_bits() as u64) << 32)
+                        | f32::from(base_y + line_height).to_bits() as u64;
+                    caret_seen.store(packed, Ordering::Relaxed);
+
                     if show_caret {
                         let cursor_screen_x = bounds.origin.x + align_offset + cursor_x
                             - scroll_offset
@@ -1023,20 +1332,20 @@ impl TextField {
 }
 
 /// Registers a field's input handler from its paint, with the field's bounds.
-type RegisterInput = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+pub(crate) type RegisterInput = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
 
 /// What a field drawn with [`TextField::input_element`] needs to take input.
-struct Interactive {
-    focus: FocusHandle,
-    register: RegisterInput,
-    edit: EditField,
+pub(crate) struct Interactive {
+    pub(crate) focus: FocusHandle,
+    pub(crate) register: RegisterInput,
+    pub(crate) edit: EditField,
 }
 
 /// Whether the caret shows in this paint, and schedules the repaint for its next toggle.
 ///
 /// The caret stays on for a blink interval after each edit, move or focus, then blinks, or stays
 /// on under reduced motion.
-fn caret_visible(
+pub(crate) fn caret_visible(
     blink: &Mutex<Blink>,
     focused: bool,
     snapshot: (usize, usize, usize),
@@ -1075,15 +1384,15 @@ fn caret_visible(
 }
 
 /// Mouse presses and drags on a field place the cursor and select, through `edit`.
-fn listen_for_mouse(
+pub(crate) fn listen_for_mouse(
     focus: FocusHandle,
     edit: EditField,
     hitbox: gpui::Hitbox,
-    layout: Painted,
+    offset_at: Rc<dyn Fn(Point<Pixels>) -> usize>,
     window: &mut Window,
 ) {
     let press_edit = edit.clone();
-    let press_layout = layout.clone();
+    let press_offset = offset_at.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
@@ -1092,7 +1401,7 @@ fn listen_for_mouse(
             return;
         }
         window.focus(&focus, cx);
-        let offset = press_layout.offset_for_x(event.position.x);
+        let offset = press_offset(event.position);
         press_edit(cx, &mut |field| {
             field.press(offset, event.click_count, event.modifiers.shift);
             true
@@ -1103,7 +1412,7 @@ fn listen_for_mouse(
         if phase != DispatchPhase::Bubble {
             return;
         }
-        let offset = layout.offset_for_x(event.position.x);
+        let offset = offset_at(event.position);
         let held = event.pressed_button == Some(MouseButton::Left);
         move_edit(cx, &mut |field| match held {
             true => field.drag_to(offset),
@@ -1191,7 +1500,7 @@ impl TextField {
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection_range());
         let text = self.accepted(text);
-        self.text.replace_range(range.clone(), &text);
+        self.splice(range.clone(), &text);
         self.cursor = range.start + text.len();
         self.mark = self.cursor;
         self.marked = None;
@@ -1210,7 +1519,7 @@ impl TextField {
             .or(self.marked.clone())
             .unwrap_or_else(|| self.selection_range());
         let text = self.accepted(text);
-        self.text.replace_range(range.clone(), &text);
+        self.splice(range.clone(), &text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         let start_utf16 = self.offset_to_utf16(range.start);
         match selected_utf16 {
