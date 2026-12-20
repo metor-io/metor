@@ -4,7 +4,8 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Window draws (the root view renders once per draw).
 pub(crate) static DRAWS: AtomicU64 = AtomicU64::new(0);

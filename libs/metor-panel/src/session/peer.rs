@@ -267,7 +267,7 @@ mod tests {
         // ever answers: an old server that records GetDbInfo as telemetry.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert!(probe(addr).is_none());
         assert!(started.elapsed() < PROBE_TIMEOUT * 2);
     }

@@ -13,7 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use metor_db::manifest::{RangeVec, SpanSource};
 use metor_db::{AtomicTimestampExt, Component, DB};

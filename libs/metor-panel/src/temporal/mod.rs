@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// The [`TemporalConfig::version`] this build writes. Version 1 layouts
 /// predate [`Anchor::Session`], and their full range was almost always the

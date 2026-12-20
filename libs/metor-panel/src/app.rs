@@ -27,8 +27,11 @@ use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, MouseUpEvent, Pixels, Point,
     Render, SharedString, Task, Window, actions, div, point, prelude::*, px, size,
 };
-use metor_db::{DB, Server};
+use metor_db::DB;
+#[cfg(not(target_family = "wasm"))]
+use metor_db::Server;
 use metor_gpui::Icon;
+#[cfg(not(target_family = "wasm"))]
 use stellarator::net::TcpListener;
 
 actions!(
@@ -2194,6 +2197,10 @@ impl PanelApp {
         session.install(cx);
         cx.set_global(RunningDatabase(session.clone(), offline));
         let tasks = crate::background_tasks::BackgroundTasks::default();
+        // A page can't listen, so the browser build serves no one.
+        #[cfg(target_family = "wasm")]
+        let _ = server_addr;
+        #[cfg(not(target_family = "wasm"))]
         if let Some(addr) = server_addr.filter(|_| !offline) {
             let server_db = db.clone();
             tasks.spawn(stellarator::util::CancelToken::new(), move || async move {

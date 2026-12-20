@@ -1086,7 +1086,7 @@ impl TileGroup {
                 pane,
                 zooming,
                 self.zoom_motion.as_ref(),
-                std::time::Instant::now(),
+                web_time::Instant::now(),
             )
         });
     }
@@ -1100,7 +1100,7 @@ impl TileGroup {
         let tab = self.tab();
         let current = motion.zooming() == (tab.zoomed.as_ref() == Some(&motion.pane));
         let frame = (current && tab.panes.contains(&motion.pane) && !cx.has_active_drag())
-            .then(|| motion.coverage(std::time::Instant::now()))
+            .then(|| motion.coverage(web_time::Instant::now()))
             .flatten()
             .map(|coverage| (motion.pane.clone(), coverage));
         if frame.is_none() {

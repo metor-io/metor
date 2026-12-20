@@ -12,8 +12,9 @@ use std::{
     collections::VecDeque,
     ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 use stellarator::util::AtomicCell;
 
 /// Owned bytes survive history installation, purging, and the WAL commit boundary.
