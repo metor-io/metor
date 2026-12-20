@@ -3,8 +3,8 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, SharedString, Window};
 
 use super::{InspectorRow, RowAction, boxed_row, passive, row_box};
-use crate::views::scrubber::Scrubber;
 use crate::views::value_box::ValueBox;
+use metor_gpui::Scrubber;
 
 /// Inspector row for a bounded numeric field, drawn as a scrubber: drag the
 /// box to move the value, click it or press Enter to type one, and press

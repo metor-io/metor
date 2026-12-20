@@ -10,23 +10,19 @@ use gpui::{
 
 use crate::inspector::ActivateSelectedRow;
 use crate::inspector::rows::LABEL_SIZE;
-use crate::views::scrubber::Scrubber;
 use crate::views::value_strip::BOX_RADIUS;
-use metor_gpui::Theme;
+use metor_gpui::scrubber::HOVER_GROUP;
+use metor_gpui::{Scrubber, Theme};
 
 /// Height of a value box: it fits inside an inspector row's selection pill
 /// and matches the edit field's 20px line.
-pub(crate) const HEIGHT: f32 = 20.0;
+const HEIGHT: f32 = 20.0;
 /// Width of every value box, so the values of different rows line up in
 /// one column.
 const WIDTH: f32 = 140.0;
 /// Horizontal padding inside the box, the same as the edit field's, so the
 /// text doesn't move when an edit starts.
 const PADDING: f32 = HEIGHT / 3.0;
-
-/// Hover-group name set on every value box, so the scrubber's handle inside
-/// it can appear on hover.
-pub(crate) const HOVER_GROUP: &str = "value-box";
 
 pub struct ValueBox {
     id: ElementId,

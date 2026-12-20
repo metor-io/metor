@@ -27,6 +27,7 @@ pub mod popover;
 mod progress;
 pub mod row;
 mod scrollbar;
+pub mod scrubber;
 pub mod selection;
 mod side_tabs;
 mod switch;
@@ -52,6 +53,7 @@ pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
 pub use pill::{Pill, PillKind};
 pub use progress::ProgressBar;
 pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
+pub use scrubber::Scrubber;
 pub use selection::SelectableText;
 pub use side_tabs::{
     SIDE_RAIL_WIDTH, SIDE_TABS_GAP, SIDE_TABS_PADDING, SideTab, side_tab, side_tabs,

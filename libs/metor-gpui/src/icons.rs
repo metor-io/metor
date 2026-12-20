@@ -120,6 +120,7 @@ icons! {
     Cancel => "cancel",
     Rerun => "rerun",
     Log => "log",
+    Trash => "trash",
 }
 
 impl Icon {

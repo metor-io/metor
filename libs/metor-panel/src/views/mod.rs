@@ -26,7 +26,6 @@ pub mod outline;
 pub(crate) mod pivot;
 pub mod plot_common;
 pub mod samples_table;
-pub(crate) mod scrubber;
 pub mod sequence_control;
 pub mod sequence_grid;
 pub mod sequence_panel;

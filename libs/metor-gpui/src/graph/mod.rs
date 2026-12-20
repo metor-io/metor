@@ -376,6 +376,9 @@ pub enum GraphEvent {
     /// In an editable view, the user drew an edge that [`GraphModel::can_connect`]. The app adds
     /// it.
     Connect { from: u64, to: u64 },
+    /// In an editable view, this was right-clicked at this window position, for a context menu. It
+    /// is selected first.
+    ItemMenu(GraphItem, Point<Pixels>),
     /// In an editable view, the user pressed `delete` with this selected. The app removes it.
     Delete(GraphItem),
 }
@@ -435,6 +438,11 @@ impl GraphView {
         }
     }
 
+    /// Where the view was last painted, in window coordinates.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
     /// The model being drawn.
     pub fn model(&self) -> &GraphModel {
         &self.model
@@ -458,6 +466,8 @@ impl GraphView {
     pub fn set_model(&mut self, model: GraphModel, cx: &mut Context<Self>) {
         let structure = model.structure_hash();
         let relaid = structure != self.structure;
+        // Panning or zooming an empty view showed nothing, so it wasn't a choice of view.
+        self.moved &= !self.model.is_empty();
         if relaid {
             self.drawing = model.drawing();
             self.structure = structure;
@@ -478,6 +488,9 @@ impl GraphView {
         if let (Some(bounds), true) = (self.bounds, relaid && self.editing.is_some() && !self.moved)
         {
             self.apply_fit(size(bounds.size.width.into(), bounds.size.height.into()));
+            if let Some(id) = self.selected {
+                self.reveal(id);
+            }
         }
         cx.notify();
     }
@@ -512,6 +525,9 @@ impl GraphView {
 
     fn apply_fit(&mut self, view: Size<f32>) {
         let mut fitted = self.viewport.fitted(self.extent(), view);
+        if self.editing.is_some() {
+            fitted.zoom = fitted.zoom.max(edit::MIN_FIT);
+        }
         // Center the graph in whatever room the fit leaves.
         fitted.scroll = point(
             ((view.width - self.drawing.outer.width * fitted.zoom) / 2.0).max(0.0),
@@ -575,6 +591,9 @@ impl GraphView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.edit_secondary_down(event, cx) {
+            return;
+        }
         if let Some(Hit::Header(id) | Hit::Toggle(id)) = self.hit_at(event.position) {
             self.selected = Some(id);
             cx.emit(GraphEvent::GroupMenu(id, event.position));
@@ -1003,6 +1022,10 @@ impl GraphView {
 }
 
 impl GraphModel {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.groups.is_empty()
+    }
+
     /// Whether a node or group has `id`.
     fn contains(&self, id: u64) -> bool {
         self.nodes.iter().any(|n| n.id == id)
