@@ -119,8 +119,8 @@ impl SessionStorage {
             let manifest = RecordingManifest {
                 format: "metor-recording".into(),
                 version: 1,
-                created_unix_micros: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                created_unix_micros: web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros(),
             };

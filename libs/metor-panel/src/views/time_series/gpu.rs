@@ -3110,7 +3110,7 @@ mod tests {
             eprintln!("skipping: no GPU available");
             return;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(30);
         cx.update(|cx| metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone())));
         let dir = tempfile::tempdir().unwrap();
         let component = synth_component(dir.path(), 1, 2_000, 0, 1_000);
@@ -3135,7 +3135,7 @@ mod tests {
         let mut trailed = 0;
         let mut drawn = start.clone();
         for f in 0..=10 {
-            assert!(std::time::Instant::now() < deadline, "drag test timed out");
+            assert!(web_time::Instant::now() < deadline, "drag test timed out");
             let current = start.clone().offset_x(-8.0 / 500.0 * f as f64);
             let handle = cx
                 .update(|cx| {
@@ -3227,7 +3227,7 @@ mod tests {
                     time_clip: None,
                 };
                 let view = PlotBounds::new(min_x as f64, 0.0, (min_x + span) as f64, 1.0);
-                let t0 = std::time::Instant::now();
+                let t0 = web_time::Instant::now();
                 assert!(gpu.submit(
                     &target,
                     view,
@@ -3241,14 +3241,14 @@ mod tests {
                     .staging
                     .slice(..)
                     .map_async(wgpu::MapMode::Read, |_| {});
-                let t1 = std::time::Instant::now();
+                let t1 = web_time::Instant::now();
                 let _ = gpu.ctx.device.poll(wgpu::PollType::wait_indefinitely());
                 let bytes =
                     read_mapped_bytes(&target.staging, w, h, target.padded_bytes_per_row).unwrap();
                 target.staging.unmap();
-                let t2 = std::time::Instant::now();
+                let t2 = web_time::Instant::now();
                 let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bytes).unwrap();
-                let t3 = std::time::Instant::now();
+                let t3 = web_time::Instant::now();
                 gpu.ctx.queue.write_texture(
                     upload_tex.as_image_copy(),
                     buffer.as_raw(),
@@ -3261,7 +3261,7 @@ mod tests {
                 );
                 gpu.ctx.queue.submit(None);
                 let _ = gpu.ctx.device.poll(wgpu::PollType::wait_indefinitely());
-                let t4 = std::time::Instant::now();
+                let t4 = web_time::Instant::now();
                 let _img =
                     RenderImage::new(SmallVec::<[Frame; 1]>::from_elem(Frame::new(buffer), 1));
                 submit += (t1 - t0).as_secs_f64();
@@ -3272,7 +3272,7 @@ mod tests {
                 // The same frame on the surface path: submit, wait, done.
                 #[cfg(target_os = "macos")]
                 {
-                    let t0 = std::time::Instant::now();
+                    let t0 = web_time::Instant::now();
                     let (resolve_view, frame) = pool.acquire(&device).unwrap();
                     assert!(gpu.submit_into(
                         Dest {

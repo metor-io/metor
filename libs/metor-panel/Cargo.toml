@@ -14,14 +14,14 @@ metor-gpui.path = "../metor-gpui"
 hifitime.version = "4.0"
 nucleo-matcher = "0.3"
 regex = "1"
-metor-db.path = "../db"
+# SQL (the sandbox server answers queries) is native-only; see the target
+# section below.
+metor-db = { path = "../db", default-features = false }
 metor-proto.path = "../metor-proto"
 metor-proto.features = ["std", "facet", "hifitime"]
 const-fnv1a-hash = "1.1.0"
 metor-proto-wkt.path = "../metor-proto/wkt"
 metor-proto-wkt.features = ["nox"]
-# mDNS/DNS-SD browsing: discover fsw links on the local network by name.
-mdns-sd = "0.13"
 nox.path = "../nox"
 facet = { version = "0.44.3", features = ["reflect", "smallvec", "gpui"] }
 # Pin the facet-format chain to the last 0.44.x set that still depends on
@@ -56,13 +56,9 @@ fast_image_resize = "6"
 # a panel that has never seen the target's filesystem.
 base64 = "0.22"
 glam = "0.33"
-# Map-tile fetching, on a dedicated current-thread tokio runtime. gpui no
-# longer pulls in an HTTP stack, so this is plain upstream reqwest.
-reqwest = { version = "0.12", default-features = false, features = [
-    "http2",
-    "rustls-tls-native-roots",
-] }
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+# std::time's clocks panic in the browser; this is std's natively.
+web-time = "1"
 crossbeam-channel = "0.5"
 futures-lite = "2.5.0"
 thingbuf = "0.1"
@@ -95,8 +91,7 @@ bevy = { git = "https://github.com/bevyengine/bevy", rev = "5036d978a294a3fbb1c4
     # Visual quality
     "tonemapping_luts",
     "bevy_anti_alias",
-    # Scheduling
-    "multi_threaded",
+    # Scheduling (multi_threaded is native-only, below)
     "async_executor",
     "bevy_log",
     # Auto-register every `#[derive(Reflect)]` type with the AppTypeRegistry
@@ -105,6 +100,27 @@ bevy = { git = "https://github.com/bevyengine/bevy", rev = "5036d978a294a3fbb1c4
     # first unregistered component it encounters in a loaded scene.
     "reflect_auto_register",
 ] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+metor-db = { path = "../db", features = ["parquet"] }
+# mDNS/DNS-SD browsing: discover fsw links on the local network by name.
+mdns-sd = "0.13"
+# Map-tile fetching, on a dedicated current-thread tokio runtime. gpui no
+# longer pulls in an HTTP stack, so this is plain upstream reqwest.
+reqwest = { version = "0.12", default-features = false, features = [
+    "http2",
+    "rustls-tls-native-roots",
+] }
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "5036d978a294a3fbb1c42bf005d6a255e2978a74", default-features = false, features = [
+    "multi_threaded",
+] }
+
+# The browser entry point (src/web.rs).
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Location", "UrlSearchParams", "Window"] }
+console_error_panic_hook = "0.1"
+tracing-web = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"

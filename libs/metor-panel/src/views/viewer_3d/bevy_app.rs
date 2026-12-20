@@ -20,7 +20,6 @@ use bevy::{
     render::{
         RenderPlugin,
         gpu_readback::ReadbackComplete,
-        pipelined_rendering::PipelinedRenderingPlugin,
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::{
             RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
@@ -51,8 +50,7 @@ pub(super) fn build_app() -> SubApps {
     );
 
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
+    let plugins = DefaultPlugins
             .set(RenderPlugin {
                 render_creation: RenderCreation::Manual(Box::new(render_resources)),
                 synchronous_pipeline_compilation: true,
@@ -66,12 +64,13 @@ pub(super) fn build_app() -> SubApps {
             .set(AssetPlugin {
                 unapproved_path_mode: UnapprovedPathMode::Allow,
                 ..default()
-            })
-            // Pipelined rendering pins the render world to its own
-            // thread, which breaks our model of migrating the app
-            // between threads on each update.
-            .disable::<PipelinedRenderingPlugin>(),
-    );
+            });
+    // Pipelined rendering pins the render world to its own thread, which
+    // breaks our model of migrating the app between threads on each update.
+    // The browser build has no threads, so no pipelining to disable.
+    #[cfg(not(target_family = "wasm"))]
+    let plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
+    app.add_plugins(plugins);
 
     app.add_systems(
         Update,

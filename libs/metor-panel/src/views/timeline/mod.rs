@@ -21,7 +21,8 @@ use gpui::{
 };
 use metor_proto::types::Timestamp;
 use model::{Interval, Navigation, clamp};
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{rc::Rc, sync::Arc};
+use web_time::Instant;
 
 /// Hosts receive edits once per frame and decide how to apply or stage them.
 pub type TimeEdit = Arc<dyn Fn(TimeAction, &mut Window, &mut App)>;
