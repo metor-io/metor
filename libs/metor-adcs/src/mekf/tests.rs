@@ -1,10 +1,10 @@
 use approx::assert_relative_eq;
 use core::f64::consts::FRAC_PI_4;
-use nox::{array, tensor};
+use nox::array;
 
 use super::*;
 
-type M3 = Matrix3<f64, ArrayRepr>;
+type M3 = Matrix3<f64>;
 
 /// A deterministic splitmix64 stream of uniform samples in [-1, 1).
 struct Rng(u64);
@@ -21,8 +21,8 @@ impl Rng {
 
     fn unit(&mut self) -> V3 {
         loop {
-            let v: V3 = tensor![self.next(), self.next(), self.next()];
-            let n: f64 = v.norm().into_buf();
+            let v: V3 = array![self.next(), self.next(), self.next()];
+            let n = v.norm();
             if n > 0.1 && n <= 1.0 {
                 return v * (1.0 / n);
             }
@@ -31,9 +31,8 @@ impl Rng {
 
     fn quat(&mut self) -> Quat {
         loop {
-            let q: Vector<f64, 4, ArrayRepr> =
-                tensor![self.next(), self.next(), self.next(), self.next()];
-            let n: f64 = q.norm().into_buf();
+            let q: Vector<f64, 4> = array![self.next(), self.next(), self.next(), self.next()];
+            let n = q.norm();
             if n > 0.1 && n <= 1.0 {
                 return Quaternion(q * (1.0 / n));
             }
@@ -43,8 +42,8 @@ impl Rng {
 
 fn filter() -> State {
     State::new(
-        tensor![0.01, 0.01, 0.01],
-        tensor![0.01, 0.01, 0.01],
+        array![0.01, 0.01, 0.01],
+        array![0.01, 0.01, 0.01],
         1.0 / 120.0,
     )
 }
@@ -58,31 +57,26 @@ fn obs(q: Quat, reference: V3, sigma: f64) -> VectorObs {
 }
 
 fn max_abs(m: M6) -> f64 {
-    m.into_buf()
-        .as_flattened()
-        .iter()
-        .fold(0.0, |a, x| a.max(x.abs()))
+    m.as_slice().iter().fold(0.0, |a, x| a.max(x.abs()))
 }
 
 fn theta_variance(p: &M6, axis: V3) -> f64 {
     let p_tt: M3 = p.fixed_slice(&[0, 0]);
-    axis.dot(&p_tt.dot(&axis)).into_buf()
+    axis.dot(&p_tt.dot(&axis))
 }
 
-/// The `test_mekf` sequence: 180 still steps, then 120 steps at 1 rad/s about x.
-/// Calls `check` with the truth and the filter after each step.
 fn run_test_mekf_sequence(
     mut step: impl FnMut(State, [V3; 2], [V3; 2]) -> State,
     mut check: impl FnMut(&Quat, &State),
 ) {
-    let ref_a = tensor![0.0, 1.0, 0.0];
-    let ref_b = tensor![1.0, 0.0, 0.0];
+    let ref_a = array![0.0, 1.0, 0.0];
+    let ref_b = array![1.0, 0.0, 0.0];
     let mut q: Quat = Quaternion::from_axis_angle(Vector::z_axis(), FRAC_PI_4);
     let mut state = filter();
     for i in 0..300 {
         if i >= 180 {
-            q = q.integrate_body(tensor![1.0 / 120.0, 0.0, 0.0]);
-            state.omega = tensor![1.0, 0.0, 0.0];
+            q = q.integrate_body(array![1.0 / 120.0, 0.0, 0.0]);
+            state.omega = array![1.0, 0.0, 0.0];
         } else {
             state.omega = Default::default();
         }
@@ -95,7 +89,7 @@ fn run_test_mekf_sequence(
 #[test]
 fn test_calculate_covariance() {
     #[rustfmt::skip]
-    let expected_q = tensor![
+    let expected_q = array![
         [8.33352623e-07, 0.00000000e+00, 0.00000000e+00, 3.47222222e-09, 0.00000000e+00, 0.00000000e+00,],
         [0.00000000e+00, 8.33352623e-07, 0.00000000e+00, 0.00000000e+00, 3.47222222e-09, 0.00000000e+00,],
         [0.00000000e+00, 0.00000000e+00, 8.33352623e-07, 0.00000000e+00, 0.00000000e+00, 3.47222222e-09,],
@@ -104,8 +98,8 @@ fn test_calculate_covariance() {
         [0.00000000e+00, 0.00000000e+00, 3.47222222e-09, 0.00000000e+00, 0.00000000e+00, 8.33333333e-07,],
     ];
     let q = calculate_covariance(
-        tensor![0.01, 0.01, 0.01],
-        tensor![0.01, 0.01, 0.01],
+        array![0.01, 0.01, 0.01],
+        array![0.01, 0.01, 0.01],
         1.0 / 120.0,
     );
     assert_relative_eq!(q, expected_q, epsilon = 1e-5);
@@ -113,9 +107,7 @@ fn test_calculate_covariance() {
 
 #[test]
 fn test_propagate_state_covariance() {
-    // from: cube-sat.py
-    // TODO(sphw): bring this function into rust
-    let yqy = tensor![
+    let yqy = array![
         [8.33352623e-07, 0.0, 0.0, -3.4722e-09, 0.0, 0.0],
         [0.0, 8.33352623e-07, 0.0, 0.0, -3.4722e-09, 0.0],
         [0.0, 0.0, 8.33352623e-07, 0.0, 0.0, -3.4722e-09],
@@ -123,9 +115,9 @@ fn test_propagate_state_covariance() {
         [0.0, -3.4722e-09, 0.0, 0.0, 8.3333e-07, 0.0],
         [0.0, 0.0, -3.4722e-09, 0.0, 0.0, 8.3333e-07]
     ];
-    let out = propagate_state_covariance(Matrix::eye(), tensor![1.0, 0.0, 0.0], yqy, 1.0 / 120.0);
+    let out = propagate_state_covariance(Matrix::eye(), array![1.0, 0.0, 0.0], yqy, 1.0 / 120.0);
     #[rustfmt::skip]
-    let expected = tensor![[ 1.00007028e+00,  0.00000000e+00,  0.00000000e+00,
+    let expected = array![[ 1.00007028e+00,  0.00000000e+00,  0.00000000e+00,
         -8.33333681e-03,  0.00000000e+00,  0.00000000e+00],
     [ 0.00000000e+00,  1.00007028e+00,  5.55768107e-19,
         0.00000000e+00, -8.33324036e-03, -3.47220213e-05],
@@ -137,15 +129,15 @@ fn test_propagate_state_covariance() {
         0.00000000e+00,  1.00000083e+00,  0.00000000e+00],
     [ 0.00000000e+00, -3.47220213e-05, -8.33324036e-03,
         0.00000000e+00,  0.00000000e+00,  1.00000083e+00]];
-    assert_relative_eq!(out.inner(), expected.inner(), epsilon = 1e-6);
+    assert_relative_eq!(out, expected, epsilon = 1e-6);
 }
 
 #[test]
 fn test_propagate_quaternion() {
-    let q = propagate_quaternion(Quaternion::identity(), tensor![1.0, 0.0, 0.0], 1.0 / 60.0);
+    let q = propagate_quaternion(Quaternion::identity(), array![1.0, 0.0, 0.0], 1.0 / 60.0);
     assert_relative_eq!(
-        q.0.inner(),
-        &array![0.00833324, 0., 0., 0.99996528],
+        q.0,
+        array![0.00833324, 0., 0., 0.99996528],
         epsilon = 1e-5
     );
 }
@@ -153,7 +145,7 @@ fn test_propagate_quaternion() {
 #[test]
 fn test_mekf() {
     #[rustfmt::skip]
-    let expected_yqy = tensor![
+    let expected_yqy = array![
         [8.33352623e-07, 0.0, 0.0, -3.4722e-09, 0.0, 0.0],
         [0.0, 8.33352623e-07, 0.0, 0.0, -3.4722e-09, 0.0],
         [0.0, 0.0, 8.33352623e-07, 0.0, 0.0, -3.4722e-09],
@@ -171,14 +163,12 @@ fn test_mekf() {
                 assert_relative_eq!(s.q_hat.0, q.0, epsilon = 1e-3);
             }
             if step == 300 {
-                assert_relative_eq!(s.b_hat.inner(), V3::zeros().inner(), epsilon = 1e-2);
+                assert_relative_eq!(s.b_hat, V3::zeros(), epsilon = 1e-2);
             }
         },
     );
 }
 
-/// Pins body←ECI (`b = q⁻¹ r = R(q)ᵀ r` with `q` stored `[x, y, z, w]` and
-/// Hamilton's product), and the sign of the error `integrate_body` applies.
 #[test]
 fn test_quaternion_convention() {
     let mut rng = Rng(7);
@@ -206,23 +196,24 @@ fn test_quaternion_convention() {
         let rv = r.into_buf();
         let rot_t_r: [f64; 3] = core::array::from_fn(|i| (0..3).map(|j| rot[j][i] * rv[j]).sum());
         assert_relative_eq!(
-            (q.inverse() * r).into_buf().as_slice(),
+            (q.inverse() * r).as_slice(),
             rot_t_r.as_slice(),
             epsilon = 1e-14
         );
 
         let d_alpha: V3 = rng.unit() * 1e-4;
         let half: V3 = d_alpha * 0.5;
-        let angle: f64 = half.norm().into_buf();
-        let exp = Quaternion((half * (angle.sin() / angle)).concat(tensor![angle.cos()]));
+        let angle = half.norm();
+        let [ex, ey, ez] = (half * (angle.sin() / angle)).parts();
+        let exp = Quaternion::new(angle.cos(), ex, ey, ez);
         let q_next = q.integrate_body(d_alpha);
-        let dq: f64 = (q_next.0 - (q * exp).0).norm().into_buf();
+        let dq = (q_next.0 - (q * exp).0).norm();
         assert!(dq < 1e-7, "integrate_body is not q ⊗ exp(δα/2): {dq}");
 
         let b = q.inverse() * r;
         let b_next = q_next.inverse() * r;
         let predicted = b + b.skew().dot(&d_alpha);
-        let err: f64 = (b_next - predicted).norm().into_buf();
+        let err = (b_next - predicted).norm();
         assert!(err < 1e-7, "body vector moved off [b×]δα: {err}");
     }
 }
@@ -233,17 +224,15 @@ fn empty_update_is_a_no_op() {
     s.q_hat = Rng(3).quat();
     let before = s.clone();
     assert_eq!(s.update_vectors(&[], 13.8), UpdateCounts::default());
-    assert_eq!(s.q_hat.0.into_buf(), before.q_hat.0.into_buf());
-    assert_eq!(s.p.into_buf(), before.p.into_buf());
+    assert_eq!(s.q_hat.0, before.q_hat.0);
+    assert_eq!(s.p, before.p);
 }
 
-/// 10⁴ tight star vector updates, 32 per step, from `P = I` and a 1° error
-/// keep `P` symmetric and positive definite.
 #[test]
 fn many_tight_vectors_keep_p_symmetric_positive_definite() {
     let mut rng = Rng(11);
     let truth = rng.quat();
-    let boresight: V3 = tensor![0.0, 0.0, 1.0];
+    let boresight: V3 = array![0.0, 0.0, 1.0];
     let stars: [VectorObs; 32] = core::array::from_fn(|_| {
         let b = (boresight + rng.unit() * 0.17).normalize();
         VectorObs {
@@ -269,11 +258,10 @@ fn many_tight_vectors_keep_p_symmetric_positive_definite() {
             "step {step}: P not positive definite"
         );
     }
-    let err: f64 = s.q_hat.angular_distance(&truth).into_buf();
+    let err = s.q_hat.angular_distance(&truth);
     assert!(err < 1e-6, "attitude error {err}");
 }
 
-/// One vector constrains the two axes across it, not the axis along it.
 #[test]
 fn one_vector_leaves_its_own_axis_at_prior() {
     let mut rng = Rng(5);
@@ -288,7 +276,6 @@ fn one_vector_leaves_its_own_axis_at_prior() {
     assert!(theta_variance(&s.p, across) < 1e-8);
 }
 
-/// A converged filter with two vectors at σ = 1 mrad.
 fn converged() -> (State, Quat, [V3; 2]) {
     let mut rng = Rng(9);
     let truth = rng.quat();
@@ -318,10 +305,9 @@ fn gate_rejects_outlier_and_keeps_inlier() {
         s.update_vectors(&[outlier], 13.8),
         UpdateCounts { used: 0, gated: 1 }
     );
-    assert_eq!(s.q_hat.0.into_buf(), before.q_hat.0.into_buf());
-    assert_eq!(s.p.into_buf(), before.p.into_buf());
+    assert_eq!(s.q_hat.0, before.q_hat.0);
+    assert_eq!(s.p, before.p);
 
-    // In a pair the outlier alone goes, and so it does among three.
     let mut pair = s.clone();
     assert_eq!(
         pair.update_vectors(&[outlier, good], 13.8),
@@ -332,12 +318,10 @@ fn gate_rejects_outlier_and_keeps_inlier() {
         s.update_vectors(&[outlier, good, other], 13.8),
         UpdateCounts { used: 2, gated: 1 }
     );
-    let err: f64 = s.q_hat.angular_distance(&truth).into_buf();
+    let err = s.q_hat.angular_distance(&truth);
     assert!(err < 1e-3, "attitude error {err}");
 }
 
-/// The half-frame floor rounds up: 3 of 5 may go only if 3 remain, so
-/// 2 outliers in 5 are dropped and 3 outliers in 5 reject the frame.
 #[test]
 fn half_frame_floor_rounds_up() {
     let mut rng = Rng(41);
@@ -364,7 +348,7 @@ fn half_frame_floor_rounds_up() {
 fn ungated_outlier_is_fused() {
     let (mut s, truth, refs) = converged();
     let mut outlier = obs(truth, refs[0], 1e-3);
-    outlier.body = (outlier.body + tensor![0.1, 0.0, 0.0]).normalize();
+    outlier.body = (outlier.body + array![0.1, 0.0, 0.0]).normalize();
     let u = s.update_vectors(&[outlier], f64::INFINITY);
     assert_eq!(u, UpdateCounts { used: 1, gated: 0 });
 }
@@ -373,7 +357,7 @@ fn ungated_outlier_is_fused() {
 fn invalid_observations_are_gated_not_fused() {
     let (mut s, truth, refs) = converged();
     let good = obs(truth, refs[0], 1e-3);
-    let nan: V3 = tensor![f64::NAN, 0.0, 0.0];
+    let nan: V3 = array![f64::NAN, 0.0, 0.0];
     let bad = [
         VectorObs { body: nan, ..good },
         VectorObs {
@@ -394,12 +378,10 @@ fn invalid_observations_are_gated_not_fused() {
     let u = s.update_vectors(&bad, f64::INFINITY);
     assert_eq!(u, UpdateCounts { used: 0, gated: 5 });
     assert!(!s.is_non_finite());
-    assert_eq!(s.q_hat.0.into_buf(), before.q_hat.0.into_buf());
-    assert_eq!(s.p.into_buf(), before.p.into_buf());
+    assert_eq!(s.q_hat.0, before.q_hat.0);
+    assert_eq!(s.p, before.p);
 }
 
-/// The gate looks only across the predicted vector, so a radial error does
-/// not gate a measurement whose direction is right.
 #[test]
 fn gate_ignores_radial_error() {
     let (mut s, truth, refs) = converged();
@@ -411,10 +393,9 @@ fn gate_ignores_radial_error() {
     );
 }
 
-/// 32 star vectors at σ = 30 µrad in a 20° field about body +z.
 fn star_field(rng: &mut Rng, truth: Quat) -> [VectorObs; 32] {
     core::array::from_fn(|_| {
-        let b = (tensor![0.0, 0.0, 1.0] + rng.unit() * 0.17).normalize();
+        let b = (array![0.0, 0.0, 1.0] + rng.unit() * 0.17).normalize();
         VectorObs {
             body: b,
             reference: truth * b,
@@ -423,18 +404,16 @@ fn star_field(rng: &mut Rng, truth: Quat) -> [VectorObs; 32] {
     })
 }
 
-/// `star_field` with each body vector turned by about `sigma` across itself.
 fn noisy_star_field(rng: &mut Rng, truth: Quat, sigma: f64) -> [VectorObs; 32] {
     let mut stars = star_field(rng, truth);
     for s in &mut stars {
         let n = rng.unit() * sigma;
-        s.body = (s.body + n - s.body * s.body.dot(&n).into_buf()).normalize();
+        s.body = (s.body + n - s.body * s.body.dot(&n)).normalize();
         s.sigma = sigma;
     }
     stars
 }
 
-/// A prior 4σ off still fuses: the gate looks at the fit, not the prior.
 #[test]
 fn prior_four_sigma_off_still_fuses() {
     let mut rng = Rng(31);
@@ -451,7 +430,6 @@ fn prior_four_sigma_off_still_fuses() {
     assert_eq!(counts, UpdateCounts { used: 32, gated: 0 });
 }
 
-/// One gross outlier among good stars is dropped and the rest fuse.
 #[test]
 fn one_outlier_in_a_frame_is_dropped() {
     let mut rng = Rng(37);
@@ -463,6 +441,6 @@ fn one_outlier_in_a_frame_is_dropped() {
     stars[9].body = Quaternion::from_axis_angle(V3::y_axis(), 0.01) * stars[9].body;
     let counts = s.update_vectors(&stars, 13.8);
     assert_eq!(counts, UpdateCounts { used: 31, gated: 1 });
-    let err: f64 = s.q_hat.angular_distance(&truth).into_buf();
+    let err = s.q_hat.angular_distance(&truth);
     assert!(err < 1e-4, "{err}");
 }

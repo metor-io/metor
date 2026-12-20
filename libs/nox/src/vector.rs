@@ -1,231 +1,206 @@
-//! Provides functionality for handling vectors in computational tasks, supporting conversion between host and Nox-specific representations, and enabling vector operations like extension, normalization, and cross products.
-use crate::{
-    ArrayRepr, DefaultRepr, Dim, Field, Matrix, OwnedRepr, RealField, Scalar, Tensor, TensorItem,
-    tensor,
-};
-use crate::{Const, DimMul, ToTypenum};
+//! Fixed-size vector aliases and operations (working seamlessly on owned and borrowed storage).
+use crate::{Array, ArrayMut, ArrayRef, Const, Field, Matrix, RealField, Storage};
 
-use core::marker::PhantomData;
+/// A fixed-size 1D vector backed by storage `S` (owned `[T; N]` by default).
+pub type Vector<T, const N: usize, S = [T; N]> = Array<T, Const<N>, S>;
 
-/// Type alias for a tensor that specifically represents a vector.
-pub type Vector<T, const N: usize, P = DefaultRepr> = Tensor<T, Const<N>, P>;
+pub type Vector3<T, S = [T; 3]> = Vector<T, 3, S>;
+pub type Vec3<T, S = [T; 3]> = Vector3<T, S>;
 
-pub type Vector3<T, R = DefaultRepr> = Vector<T, 3, R>;
+pub type VectorRef<'a, T, const N: usize> = ArrayRef<'a, T, Const<N>>;
+pub type VectorMut<'a, T, const N: usize> = ArrayMut<'a, T, Const<N>>;
 
-impl<T: Field, R: OwnedRepr> Vector<T, 3, R> {
-    pub fn new(
-        x: impl Into<Scalar<T, R>>,
-        y: impl Into<Scalar<T, R>>,
-        z: impl Into<Scalar<T, R>>,
-    ) -> Self {
-        Self::from_arr([x.into(), y.into(), z.into()])
+impl<T: Field> Vector<T, 3> {
+    #[inline]
+    pub const fn new(x: T, y: T, z: T) -> Self {
+        Self::from_buf([x, y, z])
     }
 
-    pub fn x(&self) -> Scalar<T, R> {
-        self.get(0)
+    #[inline]
+    pub const fn x_axis() -> Self {
+        Self::from_buf([T::ONE, T::ZERO, T::ZERO])
     }
 
-    pub fn y(&self) -> Scalar<T, R> {
-        self.get(1)
+    #[inline]
+    pub const fn y_axis() -> Self {
+        Self::from_buf([T::ZERO, T::ONE, T::ZERO])
     }
 
-    pub fn z(&self) -> Scalar<T, R> {
-        self.get(2)
+    #[inline]
+    pub const fn z_axis() -> Self {
+        Self::from_buf([T::ZERO, T::ZERO, T::ONE])
     }
 }
 
-impl<T: Field, R: OwnedRepr> Vector<T, 3, R>
-where
-    Self: From<Vector<T, 3, ArrayRepr>>,
-{
-    pub fn x_axis() -> Self {
-        tensor![T::one_prim(), T::zero_prim(), T::zero_prim()].into()
-    }
-    pub fn y_axis() -> Self {
-        tensor![T::zero_prim(), T::one_prim(), T::zero_prim()].into()
-    }
-    pub fn z_axis() -> Self {
-        tensor![T::zero_prim(), T::zero_prim(), T::one_prim()].into()
+impl<T: Field, const N: usize> Vector<T, N> {
+    #[inline]
+    pub const fn from_arr(arr: [T; N]) -> Self {
+        Self::from_buf(arr)
     }
 }
 
-impl<T: TensorItem + Field, const N: usize, R: OwnedRepr> Vector<T, N, R> {
-    /// Creates a vector from an array of scalar references.
-    pub fn from_arr(arr: [Scalar<T, R>; N]) -> Self
-    where
-        Const<N>: Dim,
-        Const<N>: ToTypenum,
-        Const<1>: DimMul<Const<N>, Output = Const<N>>,
-        <Const<1> as DimMul<Const<N>>>::Output: Dim,
-    {
-        let arr = arr.map(|x| x.inner);
-        let inner = R::concat_many(arr, 0);
-        Vector {
-            inner,
-            phantom: PhantomData,
-        }
+impl<T: Field, S: Storage<T, Const<3>>> Vector<T, 3, S> {
+    #[inline]
+    pub fn x(&self) -> T {
+        self.as_slice()[0]
+    }
+
+    #[inline]
+    pub fn y(&self) -> T {
+        self.as_slice()[1]
+    }
+
+    #[inline]
+    pub fn z(&self) -> T {
+        self.as_slice()[2]
     }
 }
 
-impl<T: TensorItem + Field, const N: usize, R: OwnedRepr> Vector<T, N, R> {
-    /// Returns the individual scalar components of the vector as an array.
-    pub fn parts(&self) -> [Scalar<T, R>; N] {
-        let mut i = 0;
-        [0; N].map(|_| {
-            let elem = self.get(i);
-            i += 1;
-            elem
-        })
+impl<T: Field, const N: usize, S: Storage<T, Const<N>>> Vector<T, N, S> {
+    /// Returns the components of the vector as a fixed-size array.
+    #[inline]
+    pub fn parts(&self) -> [T; N] {
+        *self.buf.as_ref()
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Vector<T, 3, R> {
+impl<T: RealField, S: Storage<T, Const<3>>> Vector<T, 3, S> {
     /// Computes the cross product of two 3-dimensional vectors.
-    pub fn cross(&self, other: &Self) -> Self {
+    #[inline]
+    pub fn cross<S2: Storage<T, Const<3>>>(&self, other: &Vector<T, 3, S2>) -> Vector<T, 3> {
         let [ax, ay, az] = self.parts();
         let [bx, by, bz] = other.parts();
-        let x = &ay * &bz - &az * &by;
-        let y = &az * &bx - &ax * &bz;
-        let z = &ax * &by - &ay * &bx;
-        Vector::from_arr([x, y, z])
+        Vector::from_buf([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx])
     }
 
     /// Computes the skew-symmetric matrix representation of the vector.
-    /// This is the matrix that, when multiplied with another vector, computes the cross product of the two vectors.
-    pub fn skew(&self) -> Matrix<T, 3, 3, R> {
+    #[inline]
+    pub fn skew(&self) -> Matrix<T, 3, 3> {
         let [x, y, z] = self.parts();
-        Matrix::from_rows(
-            [
-                [T::zero(), -z.clone(), y.clone()],
-                [z.clone(), T::zero(), -x.clone()],
-                [-y.clone(), x.clone(), T::zero()],
-            ]
-            .map(Vector::from_arr),
-        )
+        Matrix::from_buf([
+            [T::ZERO, -z, y],
+            [z, T::ZERO, -x],
+            [-y, x, T::ZERO],
+        ])
     }
 }
 
-impl<T: Field + RealField, const N: usize, R: OwnedRepr> Vector<T, N, R> {
-    /// Computes the norm squared of the vector.
-    pub fn norm_squared(&self) -> Scalar<T, R> {
+impl<T: RealField, const N: usize, S: Storage<T, Const<N>>> Vector<T, N, S> {
+    /// Computes the squared Euclidean norm of the vector.
+    #[inline]
+    pub fn norm_squared(&self) -> T {
         self.dot(self)
     }
 
-    /// Computes the norm of the vector, which is the square root of the norm squared.
-    pub fn norm(&self) -> Scalar<T, R> {
-        self.dot(self).sqrt()
+    /// Computes the Euclidean norm of the vector.
+    #[inline]
+    pub fn norm(&self) -> T {
+        self.norm_squared().sqrt()
     }
 
-    /// Normalizes the vector to a unit vector.
-    pub fn normalize(&self) -> Self {
+    /// Normalizes the vector to unit length.
+    #[inline]
+    pub fn normalize(&self) -> Vector<T, N> {
         self / self.norm()
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use core::f64::consts::FRAC_PI_4;
 
     use super::*;
-    use crate::*;
+    use crate::array;
 
     #[test]
     fn test_vector_from_arr() {
-        let a = Scalar::from(1.0f32);
-        let b = Scalar::from(2.0);
-        let c = Scalar::from(3.0);
-        let out = Vector::from_arr([a, b, c]);
-        assert_eq!(out, tensor![1.0, 2.0, 3.0]);
+        let out = Vector::from_arr([1.0f32, 2.0, 3.0]);
+        assert_eq!(out, array![1.0, 2.0, 3.0]);
     }
 
     #[test]
     fn test_vector_scalar_mult() {
-        let vec = tensor![1.0f32, 2.0, 3.0];
+        let vec = array![1.0f32, 2.0, 3.0];
         let out = 2.0 * vec;
-        assert_eq!(out, tensor![2.0, 4.0, 6.0]);
+        assert_eq!(out, array![2.0, 4.0, 6.0]);
     }
 
     #[test]
     fn test_vector_dot() {
-        let a = tensor![1.0f32, 2.0, 3.0];
-        let b = tensor![2.0, 3.0, 4.0];
-        let out = a.dot(&b);
-        assert_eq!(out, 20.0.into())
+        let a = array![1.0f32, 2.0, 3.0];
+        let b = array![2.0, 3.0, 4.0];
+        assert_eq!(a.dot(&b), 20.0);
+        // Also via VectorRef
+        assert_eq!(a.as_ref().dot(&b.as_ref()), 20.0);
     }
 
     #[test]
     fn test_norm_squared() {
-        let a = tensor![1.0f32, 2.0, 3.0];
-        let out = a.norm_squared();
-        assert_eq!(out, 14.0.into())
+        let a = array![1.0f32, 2.0, 3.0];
+        assert_eq!(a.norm_squared(), 14.0);
     }
 
     #[test]
     fn test_norm() {
-        let a = tensor![1.0f32, 2.0, 3.0];
-        let out = a.norm();
-        assert_eq!(out, 14.0f32.sqrt().into())
+        let a = array![1.0f32, 2.0, 3.0];
+        assert_eq!(a.norm(), 14.0f32.sqrt());
     }
 
     #[test]
     fn test_vector_mul() {
-        let a = tensor![2.0f32];
-        let b = tensor![2.0];
-        let out = a * b;
-        assert_eq!(out, tensor![4.0f32])
+        let a = array![2.0f32];
+        let b = array![2.0];
+        assert_eq!(a * b, array![4.0f32]);
     }
 
     #[test]
     fn test_abs() {
-        let a = tensor![-2.0f32, 1.0, -2.0];
-        let out = a.abs();
-        assert_eq!(out, tensor![2.0, 1.0, 2.0])
+        let a = array![-2.0f32, 1.0, -2.0];
+        assert_eq!(a.abs(), array![2.0, 1.0, 2.0]);
     }
 
     #[test]
     fn test_atan2() {
-        let x = tensor![3.0, -3.0];
-        let y = tensor![-3.0, 3.0];
-        let out = y.atan2(&x);
-        assert_eq!(out, tensor![-FRAC_PI_4, 3.0 * FRAC_PI_4])
+        let x = array![3.0, -3.0];
+        let y = array![-3.0, 3.0];
+        assert_eq!(y.atan2(&x), array![-FRAC_PI_4, 3.0 * FRAC_PI_4]);
     }
 
     #[test]
     fn test_cross() {
-        let a = tensor![1.0, 0.0, 0.0];
-        let b = tensor![0.0, 1.0, 0.0];
-        let out = a.cross(&b);
-        assert_eq!(out, tensor![0.0, 0.0, 1.0])
+        let a = array![1.0, 0.0, 0.0];
+        let b = array![0.0, 1.0, 0.0];
+        assert_eq!(a.cross(&b), array![0.0, 0.0, 1.0]);
+        assert_eq!(a.as_ref().cross(&b.as_ref()), array![0.0, 0.0, 1.0]);
     }
 
     #[test]
     fn test_skew() {
-        let a = tensor![1.0, 2.0, 3.0];
-        let out = a.skew();
+        let a = array![1.0, 2.0, 3.0];
         assert_eq!(
-            out,
-            tensor![[0.0, -3.0, 2.0], [3.0, 0.0, -1.0], [-2.0, 1.0, 0.0],]
-        )
+            a.skew(),
+            array![[0.0, -3.0, 2.0], [3.0, 0.0, -1.0], [-2.0, 1.0, 0.0]]
+        );
     }
 
     #[test]
     fn test_outer() {
-        let a = tensor![1.0, 2.0, 3.0];
-        let b = tensor![1.0, 2.0, 3.0];
-        let out = a.outer(&b);
-        let expected = tensor![[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]];
-        assert_eq!(out, expected);
+        let a = array![1.0, 2.0, 3.0];
+        let b = array![1.0, 2.0, 3.0];
+        assert_eq!(
+            a.outer(&b),
+            array![[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
+        );
 
-        let a = tensor![1.0, 0.0, 3.0];
-        let b = tensor![2.0, 2.0, 0.0];
-        let out = a.outer(&b);
-        let expected = tensor![[2.0, 2.0, 0.0], [0.0, 0.0, 0.0], [6.0, 6.0, 0.0]];
-        assert_eq!(out, expected);
+        let a = array![1.0, 0.0, 3.0];
+        let b = array![2.0, 2.0, 0.0];
+        assert_eq!(
+            a.outer(&b),
+            array![[2.0, 2.0, 0.0], [0.0, 0.0, 0.0], [6.0, 6.0, 0.0]]
+        );
 
-        let a = tensor![1.0, 2.0];
-        let b = tensor![1.0, 2.0, 3.0, 4.0];
-        let out = a.outer(&b);
-        assert_eq!(out, tensor![[1., 2., 3., 4.], [2., 4., 6., 8.]]);
+        let a = array![1.0, 2.0];
+        let b = array![1.0, 2.0, 3.0, 4.0];
+        assert_eq!(a.outer(&b), array![[1., 2., 3., 4.], [2., 4., 6., 8.]]);
     }
 }

@@ -1,6 +1,6 @@
 //! Mass properties and actuator and sensor limits of the spacecraft.
 
-use nox::tensor;
+use nox::array;
 
 use crate::V3;
 
@@ -9,7 +9,7 @@ pub const MASS: f64 = 2825.2 / 1000.0;
 
 /// Returns the spacecraft's principal moments of inertia (kg·m²).
 pub fn inertia_diag() -> V3 {
-    tensor![15204079.70002e-9, 14621352.61765e-9, 6237758.3131e-9]
+    array![15204079.70002e-9, 14621352.61765e-9, 6237758.3131e-9]
 }
 
 /// Stored momentum limit per wheel (N·m·s). A wheel at the limit accepts only

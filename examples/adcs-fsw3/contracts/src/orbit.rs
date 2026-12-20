@@ -1,6 +1,6 @@
 //! Earth's constants and the circular orbit the plant boots onto.
 
-use nox::tensor;
+use nox::array;
 
 use crate::V3;
 
@@ -20,8 +20,8 @@ pub fn orbit_pos_vel(radius: f64, inclination: f64, raan: f64, theta: f64) -> (V
     let (sin_o, cos_o) = raan.sin_cos();
     let (sin_i, cos_i) = inclination.sin_cos();
     // The node line and the in-plane direction 90° ahead of it.
-    let node: V3 = tensor![cos_o, sin_o, 0.0];
-    let climb: V3 = tensor![-sin_o * cos_i, cos_o * cos_i, sin_i];
+    let node: V3 = array![cos_o, sin_o, 0.0];
+    let climb: V3 = array![-sin_o * cos_i, cos_o * cos_i, sin_i];
     let (sin_th, cos_th) = theta.sin_cos();
     let v_orbit = (MU / radius).sqrt();
     (

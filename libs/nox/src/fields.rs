@@ -1,63 +1,38 @@
-//! Defines the `Field` trait for scalar operations and constants, supporting basic arithmetic, matrix multiplication, and associated utilities for numerical types.
-use core::marker::PhantomData;
+//! Element and numeric field traits for array math.
 use core::ops::{Add, Div, Mul, Neg, Sub};
-
-use crate::{OwnedRepr, Scalar, TensorItem};
 
 pub trait Elem: Copy + Default + 'static {}
 
 impl<T> Elem for T where T: Copy + Default + 'static {}
 
-/// Represents a mathematical field, supporting basic arithmetic operations,
-/// matrix multiplication, and the generation of standard constants.
-pub trait Field:
-    TensorItem<Elem = Self>
-    + Copy
-    + Elem
-    + Mul<Output = Self>
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Div<Output = Self>
-{
-    /// Returns a scalar tensor representing the additive identity (zero).
-    fn zero<R: OwnedRepr>() -> Scalar<Self, R>
-    where
-        Self: Sized;
+/// Marker trait for scalar primitive element types (excludes nested arrays so `From` conversions
+/// between `[T; N]`, `[[T; C]; R]`, and `[[[T; D3]; D2]; D1]` are unambiguous).
+pub trait Primitive: Elem {}
 
-    /// Returns a scalar tensor representing the multiplicative identity (one).
-    fn one<R: OwnedRepr>() -> Scalar<Self, R>
-    where
-        Self: Sized;
-
-    /// Returns a scalar tensor representing the integer two.
-    fn two<R: OwnedRepr>() -> Scalar<Self, R>
-    where
-        Self: Sized;
-
-    /// Returns a scalar tensor representing 6
-    fn six<R: OwnedRepr>() -> Scalar<Self, R>
-    where
-        Self: Sized;
-
-    /// Returns the primitive type representing zero.
-    fn zero_prim() -> Self
-    where
-        Self: Sized;
-
-    /// Returns the primitive type representing one.
-    fn one_prim() -> Self
-    where
-        Self: Sized;
-
-    /// Returns the primitive type representing two.
-    fn two_prim() -> Self
-    where
-        Self: Sized;
+macro_rules! impl_primitive {
+    ($($t:ty),* $(,)?) => {
+        $(impl Primitive for $t {})*
+    };
 }
 
-pub trait RealField:
-    Elem + Field + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
+impl_primitive!(bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
+
+/// Numeric types supporting basic arithmetic and standard constants.
+pub trait Field:
+    Elem + Mul<Output = Self> + Add<Output = Self> + Sub<Output = Self> + Div<Output = Self>
 {
+    const ZERO: Self;
+    const ONE: Self;
+    const TWO: Self;
+    const SIX: Self;
+}
+
+/// Floating-point numeric types supporting transcendental math and `faer` decompositions.
+pub trait RealField:
+    Field + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
+{
+    const NEG_ONE: Self;
+
     fn sqrt(self) -> Self;
     fn cos(self) -> Self;
     fn sin(self) -> Self;
@@ -65,7 +40,6 @@ pub trait RealField:
     fn atan2(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
     fn copysign(self, sign: Self) -> Self;
-    fn neg_one() -> Self;
     fn acos(self) -> Self;
     fn asin(self) -> Self;
 }
@@ -74,6 +48,8 @@ pub trait RealField:
 macro_rules! impl_real_field {
     ($t:ty) => {
         impl RealField for $t {
+            const NEG_ONE: Self = -1.0;
+
             fn sqrt(self) -> Self {
                 self.sqrt()
             }
@@ -102,10 +78,6 @@ macro_rules! impl_real_field {
                 self.copysign(sign)
             }
 
-            fn neg_one() -> Self {
-                -1.0
-            }
-
             fn acos(self) -> Self {
                 self.acos()
             }
@@ -121,6 +93,8 @@ macro_rules! impl_real_field {
 macro_rules! impl_real_field {
     ($t:ty) => {
         impl RealField for $t {
+            const NEG_ONE: Self = -1.0;
+
             fn sqrt(self) -> Self {
                 libm::Libm::<$t>::sqrt(self)
             }
@@ -149,10 +123,6 @@ macro_rules! impl_real_field {
                 libm::Libm::<$t>::copysign(self, sign)
             }
 
-            fn neg_one() -> Self {
-                -1.0
-            }
-
             fn acos(self) -> Self {
                 libm::Libm::<$t>::acos(self)
             }
@@ -167,62 +137,23 @@ macro_rules! impl_real_field {
 impl_real_field!(f32);
 impl_real_field!(f64);
 
-macro_rules! impl_real_closed_field {
-    ($t:ty, $zero:tt, $one:tt, $two:tt, $six:tt) => {
+macro_rules! impl_field {
+    ($t:ty, $zero:expr, $one:expr, $two:expr, $six:expr) => {
         impl Field for $t {
-            fn zero<R: OwnedRepr>() -> Scalar<Self, R> {
-                let inner = R::scalar_from_const($zero);
-                Scalar {
-                    inner,
-                    phantom: PhantomData,
-                }
-            }
-
-            fn one<R: OwnedRepr>() -> Scalar<Self, R> {
-                let inner = R::scalar_from_const($one);
-                Scalar {
-                    inner,
-                    phantom: PhantomData,
-                }
-            }
-
-            fn two<R: OwnedRepr>() -> Scalar<Self, R> {
-                let inner = R::scalar_from_const($two);
-                Scalar {
-                    inner,
-                    phantom: PhantomData,
-                }
-            }
-
-            fn six<R: OwnedRepr>() -> Scalar<Self, R> {
-                let inner = R::scalar_from_const($six);
-                Scalar {
-                    inner,
-                    phantom: PhantomData,
-                }
-            }
-
-            fn zero_prim() -> Self {
-                $zero
-            }
-
-            fn one_prim() -> Self {
-                $one
-            }
-
-            fn two_prim() -> Self {
-                $two
-            }
+            const ZERO: Self = $zero;
+            const ONE: Self = $one;
+            const TWO: Self = $two;
+            const SIX: Self = $six;
         }
     };
 }
 
-impl_real_closed_field!(f32, 0.0, 1.0, 2.0, 6.0);
-impl_real_closed_field!(f64, 0.0, 1.0, 2.0, 6.0);
+impl_field!(f32, 0.0, 1.0, 2.0, 6.0);
+impl_field!(f64, 0.0, 1.0, 2.0, 6.0);
 
-impl_real_closed_field!(i16, 0, 1, 2, 6);
-impl_real_closed_field!(i32, 0, 1, 2, 6);
-impl_real_closed_field!(i64, 0, 1, 2, 6);
-impl_real_closed_field!(u16, 0, 1, 2, 6);
-impl_real_closed_field!(u32, 0, 1, 2, 6);
-impl_real_closed_field!(u64, 0, 1, 2, 6);
+impl_field!(i16, 0, 1, 2, 6);
+impl_field!(i32, 0, 1, 2, 6);
+impl_field!(i64, 0, 1, 2, 6);
+impl_field!(u16, 0, 1, 2, 6);
+impl_field!(u32, 0, 1, 2, 6);
+impl_field!(u64, 0, 1, 2, 6);

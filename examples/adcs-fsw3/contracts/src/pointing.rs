@@ -17,7 +17,7 @@ fn point_minus_y_at(dir_eci: V3) -> Quat {
     let r = dir_eci.normalize();
     let body_axis: V3 = V3::from_buf(POINTING_AXIS);
     let [x, y, z] = body_axis.cross(&r).into_buf();
-    let w = 1.0 + body_axis.dot(&r).into_buf();
+    let w = 1.0 + body_axis.dot(&r);
     if w.abs() < ANTIPARALLEL {
         return Quat::new(0.0, 1.0, 0.0, 0.0);
     }
@@ -52,15 +52,15 @@ pub fn target_for(law: Law, pos_eci: &V3, vel_eci: &V3) -> Quat {
 impl BodyState {
     /// Returns the attitude error to `target` (rad) and the body rate (rad/s).
     pub fn tracking_error(&self, target: &Quat) -> (f64, f64) {
-        let err = self.q_b_eci.angular_distance(target).into_buf().abs();
-        let rate = self.omega_b.norm().into_buf();
+        let err = self.q_b_eci.angular_distance(target).abs();
+        let rate = self.omega_b.norm();
         (err, rate)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nox::tensor;
+    use nox::array;
 
     use super::*;
     use crate::{ALTITUDE, EARTH_RADIUS};
@@ -73,21 +73,21 @@ mod tests {
         let radius = EARTH_RADIUS + ALTITUDE;
         for (pos, vel) in [
             (
-                tensor![radius, 0.0, 0.0] as V3,
-                tensor![0.0, 7.6e3, 0.0] as V3,
+                array![radius, 0.0, 0.0] as V3,
+                array![0.0, 7.6e3, 0.0] as V3,
             ),
             (
-                tensor![0.0, radius, 0.0] as V3,
-                tensor![0.0, 0.0, 7.6e3] as V3,
+                array![0.0, radius, 0.0] as V3,
+                array![0.0, 0.0, 7.6e3] as V3,
             ),
             (
-                (tensor![1.0, 1.0, 1.0] as V3).normalize() * radius,
-                tensor![0.0, -7.6e3, 0.0] as V3,
+                (array![1.0, 1.0, 1.0] as V3).normalize() * radius,
+                array![0.0, -7.6e3, 0.0] as V3,
             ),
         ] {
             let aimed = nadir_point(&pos) * axis;
             let want = pos.normalize() * -1.0;
-            let err: f64 = (aimed - want).norm().into_buf();
+            let err: f64 = (aimed - want).norm();
             assert!(
                 err < 1e-12,
                 "nadir aims {:?}, want {:?}",
@@ -97,7 +97,7 @@ mod tests {
 
             let aimed = hil_point(&vel) * axis;
             let want = vel.normalize();
-            let err: f64 = (aimed - want).norm().into_buf();
+            let err: f64 = (aimed - want).norm();
             assert!(
                 err < 1e-12,
                 "hil aims {:?}, want {:?}",
@@ -112,16 +112,16 @@ mod tests {
     fn antiparallel_target_is_a_finite_half_turn() {
         let axis: V3 = V3::from_buf(POINTING_AXIS);
         // Nadir from a position along `-Y` lies along `+Y`.
-        let q = nadir_point(&(tensor![0.0, -7.0e6, 0.0] as V3));
+        let q = nadir_point(&(array![0.0, -7.0e6, 0.0] as V3));
         assert!(
             q.0.into_buf().iter().all(|f| f.is_finite()),
             "a degenerate target must stay finite"
         );
-        let norm: f64 = q.0.norm().into_buf();
+        let norm: f64 = q.0.norm();
         assert!((norm - 1.0).abs() < 1e-12, "not a unit quaternion: {norm}");
         let aimed = q * axis;
-        let want: V3 = tensor![0.0, 1.0, 0.0];
-        let err: f64 = (aimed - want).norm().into_buf();
+        let want: V3 = array![0.0, 1.0, 0.0];
+        let err: f64 = (aimed - want).norm();
         assert!(err < 1e-12, "half turn aims {:?}", aimed.into_buf());
     }
 }

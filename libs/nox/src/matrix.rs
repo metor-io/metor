@@ -1,57 +1,53 @@
-//! Provides a Matrix type alias with convenience functions for converting to various representations.
-use core::marker::PhantomData;
-
-use crate::{ArrayRepr, Const};
+//! Fixed-size matrix aliases and operations (working seamlessly on owned and borrowed storage).
 use crate::{
-    DefaultRepr, Dim, Error, NonScalarDim, NonTupleDim, OwnedRepr, RealField, SquareDim, Tensor,
-    Vector,
+    Array, ArrayMut, ArrayRef, Const, Dim, Error, NonScalarDim, NonTupleDim, RealField, SquareDim,
+    Storage, Vector,
 };
 
-/// Type alias for a tensor that specifically represents a matrix.
-pub type Matrix<T, const R: usize, const C: usize, P = DefaultRepr> =
-    Tensor<T, (Const<R>, Const<C>), P>;
+/// A fixed-size 2D matrix backed by storage `S` (owned `[[T; C]; R]` by default).
+pub type Matrix<T, const R: usize, const C: usize, S = [[T; C]; R]> =
+    Array<T, (Const<R>, Const<C>), S>;
 
-pub type Matrix3<T, R = DefaultRepr> = Matrix<T, 3, 3, R>;
-pub type Matrix3x6<T, R = DefaultRepr> = Matrix<T, 3, 6, R>;
-pub type Matrix4<T, R = DefaultRepr> = Matrix<T, 4, 4, R>;
-pub type Matrix5<T, R = DefaultRepr> = Matrix<T, 5, 5, R>;
-pub type Matrix6<T, R = DefaultRepr> = Matrix<T, 6, 6, R>;
-pub type Matrix6x3<T, R = DefaultRepr> = Matrix<T, 6, 3, R>;
+pub type Matrix3<T, S = [[T; 3]; 3]> = Matrix<T, 3, 3, S>;
+pub type Mat3<T, S = [[T; 3]; 3]> = Matrix3<T, S>;
+pub type Matrix3x6<T, S = [[T; 6]; 3]> = Matrix<T, 3, 6, S>;
+pub type Matrix4<T, S = [[T; 4]; 4]> = Matrix<T, 4, 4, S>;
+pub type Matrix5<T, S = [[T; 5]; 5]> = Matrix<T, 5, 5, S>;
+pub type Matrix6<T, S = [[T; 6]; 6]> = Matrix<T, 6, 6, S>;
+pub type Matrix6x3<T, S = [[T; 3]; 6]> = Matrix<T, 6, 3, S>;
 
-impl<const R: usize, const C: usize, T: RealField, Rep: OwnedRepr> Matrix<T, R, C, Rep> {
-    pub fn from_rows(rows: [Vector<T, C, Rep>; R]) -> Self {
-        let arr = rows.map(|x| x.inner);
-        let inner = Rep::concat_many(arr, 0);
-        Matrix {
-            inner,
-            phantom: PhantomData,
-        }
+pub type MatrixRef<'a, T, const R: usize, const C: usize> = ArrayRef<'a, T, (Const<R>, Const<C>)>;
+pub type MatrixMut<'a, T, const R: usize, const C: usize> = ArrayMut<'a, T, (Const<R>, Const<C>)>;
+
+impl<const R: usize, const C: usize, T: RealField> Matrix<T, R, C> {
+    pub fn from_rows<S: Storage<T, Const<C>>>(rows: [Vector<T, C, S>; R]) -> Self {
+        Self::from_buf(rows.map(|row| row.parts()))
     }
 }
 
-impl<T: RealField, D: Dim, R: OwnedRepr> Tensor<T, (D, D), R>
+impl<T: RealField, D: Dim, S: Storage<T, (D, D)>> Array<T, (D, D), S>
 where
     D: NonTupleDim + NonScalarDim,
     (D, D): Dim + SquareDim<SideDim = D>,
 {
-    pub fn try_inverse(&self) -> Result<Self, Error> {
-        let shape = R::shape(&self.inner);
-        match shape.as_ref().first() {
+    pub fn try_inverse(&self) -> Result<Array<T, (D, D)>, Error> {
+        let shape = self.shape();
+        match shape.first() {
             Some(2) => {
                 let m11 = self.get([0, 0]);
                 let m12 = self.get([0, 1]);
                 let m21 = self.get([1, 0]);
                 let m22 = self.get([1, 1]);
 
-                let determinant = &m11 * &m22 - &m21 * &m12;
+                let determinant = m11 * m22 - m21 * m12;
 
                 let parts = [
-                    m22 / &determinant,
-                    -m12 / &determinant,
-                    -m21 / &determinant,
-                    m11 / &determinant,
+                    m22 / determinant,
+                    -m12 / determinant,
+                    -m21 / determinant,
+                    m11 / determinant,
                 ];
-                Ok(Tensor::from_scalars_with_shape(parts, &[2, 2]))
+                Ok(Array::from_scalars_with_shape(parts, &[2, 2]))
             }
             Some(3) => {
                 let m11 = self.get([0, 0]);
@@ -66,44 +62,41 @@ where
                 let m32 = self.get([2, 1]);
                 let m33 = self.get([2, 2]);
 
-                let minor_m12_m23 = &m22 * &m33 - &m32 * &m23;
-                let minor_m11_m23 = &m21 * &m33 - &m31 * &m23;
-                let minor_m11_m22 = &m21 * &m32 - &m31 * &m22;
+                let minor_m12_m23 = m22 * m33 - m32 * m23;
+                let minor_m11_m23 = m21 * m33 - m31 * m23;
+                let minor_m11_m22 = m21 * m32 - m31 * m22;
 
                 let determinant =
-                    &m11 * &minor_m12_m23 - &m12 * &minor_m11_m23 + &m13 * &minor_m11_m22;
+                    m11 * minor_m12_m23 - m12 * minor_m11_m23 + m13 * minor_m11_m22;
 
                 let parts = [
-                    &minor_m12_m23 / &determinant,
-                    (&m13 * &m32 - &m33 * &m12) / &determinant,
-                    (&m12 * &m23 - &m22 * &m13) / &determinant,
-                    -&minor_m11_m23 / &determinant,
-                    (&m11 * &m33 - &m31 * &m13) / &determinant,
-                    (&m13 * &m21 - &m23 * &m11) / &determinant,
-                    &minor_m11_m22 / &determinant,
-                    (&m12 * &m31 - &m32 * &m11) / &determinant,
-                    (m11 * m22 - m21 * m12) / &determinant,
+                    minor_m12_m23 / determinant,
+                    (m13 * m32 - m33 * m12) / determinant,
+                    (m12 * m23 - m22 * m13) / determinant,
+                    -minor_m11_m23 / determinant,
+                    (m11 * m33 - m31 * m13) / determinant,
+                    (m13 * m21 - m23 * m11) / determinant,
+                    minor_m11_m22 / determinant,
+                    (m12 * m31 - m32 * m11) / determinant,
+                    (m11 * m22 - m21 * m12) / determinant,
                 ];
-                Ok(Tensor::from_scalars_with_shape(parts, &[3, 3]))
+                Ok(Array::from_scalars_with_shape(parts, &[3, 3]))
             }
-            _ => R::try_lu_inverse(&self.inner).map(Tensor::from_inner),
+            _ => self.try_lu_inverse(),
         }
     }
 }
 
-impl<T: RealField> Matrix3<T, ArrayRepr> {
-    pub fn look_at_rh(
-        dir: impl Into<Vector<T, 3, ArrayRepr>>,
-        up: impl Into<Vector<T, 3, ArrayRepr>>,
+impl<T: RealField> Matrix3<T> {
+    pub fn look_at_rh<S1: Storage<T, Const<3>>, S2: Storage<T, Const<3>>>(
+        dir: Vector<T, 3, S1>,
+        up: Vector<T, 3, S2>,
     ) -> Self {
-        let dir = dir.into();
-        let up = up.into();
-        // apply gram-schmidt orthogonalization to create a rot matrix
         let f = dir.normalize();
-        let up = if up.dot(&dir).abs() == T::one() {
+        let up = if up.dot(&dir).abs() == T::ONE {
             Vector::y_axis()
         } else {
-            up
+            up.to_owned()
         };
         let s = f.cross(&up).normalize();
         let u = s.cross(&f);
@@ -113,78 +106,72 @@ impl<T: RealField> Matrix3<T, ArrayRepr> {
 
 #[cfg(test)]
 mod tests {
-
-    use crate::{Vector3, tensor};
+    use crate::{Vector3, array};
 
     use super::*;
 
     #[test]
     fn test_add() {
-        let a = tensor![[1.0f32, 2.0]];
-        let b = tensor![[2.0, 3.0]];
-        let out = a + b;
-        assert_eq!(out, tensor![[3.0, 5.0]]);
+        let a = array![[1.0f32, 2.0]];
+        let b = array![[2.0, 3.0]];
+        assert_eq!(a + b, array![[3.0, 5.0]]);
     }
 
     #[test]
     fn test_sub() {
-        let a = tensor![[1.0f32, 2.0]];
-        let b = tensor![[2.0, 3.0]];
-        let out = a - b;
-        assert_eq!(out, tensor![[-1.0, -1.0]]);
+        let a = array![[1.0f32, 2.0]];
+        let b = array![[2.0, 3.0]];
+        assert_eq!(a - b, array![[-1.0, -1.0]]);
     }
 
     #[test]
     fn test_mul() {
-        let a = tensor![[1.0f32, 2.0], [2.0, 3.0]];
-        let b = tensor![[2.0, 3.0], [4.0, 5.0]];
-        let out = a * b;
-        assert_eq!(out, tensor![[2., 6.], [8., 15.]]);
+        let a = array![[1.0f32, 2.0], [2.0, 3.0]];
+        let b = array![[2.0, 3.0], [4.0, 5.0]];
+        assert_eq!(a * b, array![[2., 6.], [8., 15.]]);
     }
 
     #[test]
     fn test_fixed_slice() {
-        let mat = tensor![[1.0f32, 2.0, 3.0, 4.0]];
+        let mat = array![[1.0f32, 2.0, 3.0, 4.0]];
         let out = mat.fixed_slice::<(Const<1>, Const<1>)>(&[0, 2]);
-        assert_eq!(out, tensor![[3.0]]);
+        assert_eq!(out, array![[3.0]]);
     }
 
     #[test]
     fn test_eye() {
-        let out = Matrix::<f32, 3, 3, _>::eye();
+        let out = Matrix::<f32, 3, 3>::eye();
         assert_eq!(
             out,
-            tensor![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         );
     }
 
     #[test]
     fn test_diag() {
-        let out = Matrix::<f32, 3, 3, _>::from_diag(tensor![1.0, 4.0, 8.0]);
+        let out = Matrix::<f32, 3, 3>::from_diag(array![1.0, 4.0, 8.0]);
         assert_eq!(
             out,
-            tensor![[1.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 8.0]]
+            array![[1.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 8.0]]
         );
     }
 
     #[test]
     fn test_from_rows() {
-        let out = Matrix::<f32, 3, 3, _>::from_rows([
-            tensor![1.0, 2.0, 3.0],
-            tensor![4.0, 5.0, 6.0],
-            tensor![7.0, 8.0, 9.0],
+        let out = Matrix::<f32, 3, 3>::from_rows([
+            array![1.0, 2.0, 3.0],
+            array![4.0, 5.0, 6.0],
+            array![7.0, 8.0, 9.0],
         ]);
         assert_eq!(
             out,
-            tensor![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+            array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
         );
     }
 
     #[test]
     fn test_look_at() {
-        // source: nalgebra
-        // `Rotation3::look_at_rh(&Vector3::new(1.0,2.0,3.0).normalize(), &Vector3::y_axis())`
-        let expected = tensor![
+        let expected = array![
             [
                 -0.9486832980505139,
                 0.2672612419124244,
@@ -198,12 +185,12 @@ mod tests {
             expected
         );
 
-        let m: Matrix3<f64, crate::ArrayRepr> =
+        let m: Matrix3<f64> =
             Matrix3::look_at_rh(Vector3::new(0.0, 1.0, 0.0).normalize(), Vector3::z_axis());
         assert_eq!(m, Matrix3::eye());
 
-        let m: Matrix3<f64, crate::ArrayRepr> =
+        let m: Matrix3<f64> =
             Matrix3::look_at_rh(Vector3::new(1.0, 0.0, 0.0).normalize(), Vector3::y_axis());
-        assert_eq!(m.dot(&tensor![0.0, 0.0, -1.0]), tensor![0.0, -1.0, 0.0]);
+        assert_eq!(m.dot(&array![0.0, 0.0, -1.0]), array![0.0, -1.0, 0.0]);
     }
 }

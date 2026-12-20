@@ -1,4 +1,3 @@
-#![recursion_limit = "1024"]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
@@ -11,16 +10,12 @@ mod integrators;
 mod matrix;
 mod mrp;
 mod quaternion;
-mod repr;
-mod scalar;
 mod six_dof;
 mod spatial;
-mod tensor;
+pub mod utils;
 mod vector;
 
-pub mod utils;
-
-pub use array::prelude::*;
+pub use array::{Array, ArrayMut, ArrayRef, ArrayView, ArrayViewExt, ArrayViewMut, DynBuf, OwnedStorage, Scalar, Storage, StorageMut};
 pub use dim::*;
 pub use error::*;
 pub use fields::*;
@@ -28,11 +23,6 @@ pub use integrators::*;
 pub use matrix::*;
 pub use mrp::*;
 pub use quaternion::*;
-pub use repr::*;
-pub use scalar::*;
 pub use six_dof::*;
 pub use spatial::*;
-pub use tensor::*;
 pub use vector::*;
-
-pub use crate::array::ArrayRepr as DefaultRepr;
