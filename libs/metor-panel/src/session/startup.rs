@@ -466,11 +466,16 @@ fn open_session_with(id: &crate::connections::TargetId, cx: &App) -> Option<crat
 /// thread, since that can mean stopping a DB's executor.
 fn discard(selected: super::peer::Selected) {
     if let Ok((storage, db)) = selected {
-        std::thread::spawn(move || {
+        let release = move || {
             if let Err(error) = storage.finish(&db, Ok(())) {
                 tracing::warn!(error = %error.error, "could not release a cancelled session's db");
             }
-        });
+        };
+        // In the browser a temporary db is in memory: releasing it is quick.
+        #[cfg(target_family = "wasm")]
+        release();
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::spawn(release);
     }
 }
 

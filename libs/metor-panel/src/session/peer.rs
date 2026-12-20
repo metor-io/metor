@@ -53,15 +53,21 @@ pub(crate) fn select_for_peer(
     cancel: Arc<AtomicBool>,
 ) -> impl Future<Output = Selected> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let info = probe(addr);
+    let select = move |info: Option<DbInfoResp>| {
         let selected = if cancel.load(Ordering::Relaxed) {
             Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
         } else {
             SessionStorage::for_peer(addr, info.as_ref(), &config)
         };
         let _ = tx.send(selected);
-    });
+    };
+    // The browser has no thread to block in; the probe is a task there.
+    #[cfg(target_family = "wasm")]
+    drop(stellarator::spawn(
+        async move { select(probe_task(addr).await) },
+    ));
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::spawn(move || select(probe(addr)));
     async move {
         rx.await
             .unwrap_or_else(|_| Err(std::io::Error::other("storage selection panicked").into()))
@@ -70,18 +76,21 @@ pub(crate) fn select_for_peer(
 
 /// What a metor-db at `addr` says about itself, or `None` when something
 /// else answers (an fsw link) or nothing does in time.
+#[cfg(not(target_family = "wasm"))]
 fn probe(addr: SocketAddr) -> Option<DbInfoResp> {
-    stellarator::run(|| async move {
-        let answer = futures_lite::future::or(async { identify(addr).await.ok() }, async {
-            stellarator::sleep(PROBE_TIMEOUT).await;
-            None
-        })
-        .await;
-        match answer {
-            Some(Peer::Db(info)) => Some(info),
-            Some(Peer::Fsw { .. }) | None => None,
-        }
+    stellarator::run(|| probe_task(addr))
+}
+
+async fn probe_task(addr: SocketAddr) -> Option<DbInfoResp> {
+    let answer = futures_lite::future::or(async { identify(addr).await.ok() }, async {
+        stellarator::sleep(PROBE_TIMEOUT).await;
+        None
     })
+    .await;
+    match answer {
+        Some(Peer::Db(info)) => Some(info),
+        Some(Peer::Fsw { .. }) | None => None,
+    }
 }
 
 /// The cache a mirror of this peer may keep: only a peer that names itself

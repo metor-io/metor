@@ -14,6 +14,7 @@ pub fn start() {
     init_tracing();
     stellarator::net::set_tunnel(tunnel_url());
     gpui_platform::web_init();
+    metor_panel::gpu_context::GpuContext::init();
     metor_panel::PanelApp::choose_session().run();
 }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
 use crossbeam_channel::{Receiver, TryRecvError};
+#[cfg(not(target_family = "wasm"))]
 use crossbeam_channel::{Sender, unbounded};
 
 use crate::dynamic::Node;
@@ -19,12 +20,14 @@ use crate::dynamic::Node;
 /// rather than carried alongside, which is what lets one channel serve every
 /// return type — a node graph builds nodes, a program builds nodes and the
 /// cells that watch them, and the thread does not care which.
+#[cfg(not(target_family = "wasm"))]
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// Cheap clonable handle to the worker, cloned out of its session so it
 /// can travel into a build job and into the expression that job returns.
 #[derive(Clone)]
 pub struct WorkerHandle {
+    #[cfg(not(target_family = "wasm"))]
     tx: Sender<Job>,
     /// Disposal channel for `Arc<Node>` whose strong count is
     /// about to go to 1 (then 0) on a non-worker thread. Routing them here
@@ -32,6 +35,7 @@ pub struct WorkerHandle {
     /// `JoinHandleDropGuard` — happens on the thread that owns the
     /// stellarator timer, which avoids the cross-thread spinlock deadlock
     /// in `maitake::time::Sleep::drop`.
+    #[cfg(not(target_family = "wasm"))]
     dispose_tx: Sender<Arc<Node>>,
 }
 
@@ -84,16 +88,21 @@ impl DynamicWorker {
     }
 
     pub(crate) fn start(tasks: crate::background_tasks::BackgroundTasks) -> Self {
-        let (tx, rx) = unbounded::<Job>();
-        let (dispose_tx, dispose_rx) = unbounded::<Arc<Node>>();
         #[cfg(target_family = "wasm")]
-        drop((tasks, rx, dispose_rx));
+        drop(tasks);
+        #[cfg(not(target_family = "wasm"))]
+        let (tx, rx) = unbounded::<Job>();
+        #[cfg(not(target_family = "wasm"))]
+        let (dispose_tx, dispose_rx) = unbounded::<Arc<Node>>();
         #[cfg(not(target_family = "wasm"))]
         tasks.spawn(stellarator::util::CancelToken::new(), move || async move {
             run_worker(rx, dispose_rx).await;
         });
         Self {
+            #[cfg(not(target_family = "wasm"))]
             handle: WorkerHandle { tx, dispose_tx },
+            #[cfg(target_family = "wasm")]
+            handle: WorkerHandle {},
         }
     }
 

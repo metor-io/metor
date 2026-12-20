@@ -818,12 +818,25 @@ impl PlotGpu {
     /// readback buffers, and start their completion waits. Called from paint,
     /// which runs after every prepaint in the window has recorded its plot.
     pub(crate) fn flush(cx: &mut gpui::App) {
+        // The browser can't block on `device.poll`, so there each map
+        // reports its own completion and the frame waits for all of them.
+        #[cfg(target_family = "wasm")]
+        let mut mapped = Vec::new();
         let work = PlotGpu::with(cx, |gpu| {
             if gpu.frame.is_none() && gpu.pending_waits.is_empty() {
                 return None;
             }
             gpu.submit_frame();
             for staging in gpu.pending_maps.drain(..) {
+                #[cfg(target_family = "wasm")]
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    staging.slice(..).map_async(wgpu::MapMode::Read, move |_| {
+                        let _ = tx.send(());
+                    });
+                    mapped.push(rx);
+                }
+                #[cfg(not(target_family = "wasm"))]
                 staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             }
             Some((gpu.ctx.clone(), std::mem::take(&mut gpu.pending_waits)))
@@ -834,10 +847,33 @@ impl PlotGpu {
         if waits.is_empty() {
             return;
         }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = ctx;
+            let (handles, installs): (Vec<_>, Vec<_>) =
+                waits.into_iter().map(|w| (w.handle, w.install)).unzip();
+            cx.spawn(async move |cx| {
+                for map in mapped {
+                    let _ = map.await;
+                }
+                let frames = handles
+                    .into_iter()
+                    .map(ReadbackHandle::complete)
+                    .collect::<Vec<_>>();
+                cx.update(|cx| {
+                    for (install, frame) in installs.into_iter().zip(frames) {
+                        install(frame, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         // One wait for the whole frame: a blocking task per plot had GCD
         // spinning threads up and down for every frame.
+        #[cfg(not(target_family = "wasm"))]
         let (handles, installs): (Vec<_>, Vec<_>) =
             waits.into_iter().map(|w| (w.handle, w.install)).unzip();
+        #[cfg(not(target_family = "wasm"))]
         cx.spawn(async move |cx| {
             let frames = cx
                 .background_executor()
