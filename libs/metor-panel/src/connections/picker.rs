@@ -1009,7 +1009,9 @@ impl ConnectionPicker {
         let button_bounds = self.storage_button_bounds.clone();
         let location = div()
             .id("db-write-location")
+            .debug_selector(|| "db-write-location".into())
             .relative()
+            .text_color(theme.text_primary)
             .w_full()
             .flex()
             .items_center()
@@ -1569,6 +1571,11 @@ impl Render for ConnectionPicker {
         if self.dismissable(cx) {
             panel = panel.on_mouse_down_out(cx.listener(
                 |this, _: &gpui::MouseDownEvent, window, cx| {
+                    // A click in the storage menu, which draws outside the
+                    // panel, is not a click away from the dialog.
+                    if this.storage_picker.is_some() {
+                        return;
+                    }
                     this.dismiss(window, cx);
                     cx.notify();
                 },
@@ -1621,6 +1628,9 @@ impl Render for ConnectionPicker {
             .items_center()
             .pt(px(70.0))
             .child(panel)
+            .when_some(self.storage_picker.clone(), |overlay, picker| {
+                overlay.child(picker)
+            })
             .shadow_sm();
 
         deferred(centered).with_priority(1).into_any_element()
@@ -1659,5 +1669,48 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("a b c");
         cx.update(|_, cx| assert_eq!(picker.read(cx).search.text, "abc"));
+    }
+
+    /// Starting a session from inside the app, the storage choice opens
+    /// over the dialog, and picking in it leaves the dialog up.
+    #[gpui::test]
+    fn the_in_app_storage_choice_opens_over_the_dialog(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| {
+            cx.set_global(metor_gpui::ActiveTheme(std::sync::Arc::new(
+                metor_gpui::DARK.clone(),
+            )));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
+            });
+            crate::inspector::palette::ItemRegistry::init(cx);
+            crate::PanelApp::choose_session().prepare_connections(false, cx)
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| {
+            ConnectionPicker::for_new_session(store, gpui::WeakEntity::new_invalid(), cx)
+        });
+        cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let location = cx.debug_bounds("db-write-location").unwrap().center();
+        cx.simulate_click(location, Default::default());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let menu = cx.update(|_, cx| picker.read(cx).storage_picker.clone());
+        let menu = menu.expect("the storage choice opens");
+        assert!(cx.update(|_, cx| !menu.read(cx).dismissed), "and draws");
+
+        // Its first row, "Temporary", lies below the button.
+        cx.simulate_click(
+            gpui::point(location.x, location.y + px(44.0)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!picker.read(cx).dismissed, "the dialog stays up");
+            assert!(menu.read(cx).dismissed, "the choice closes");
+        });
     }
 }
