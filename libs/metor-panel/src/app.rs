@@ -319,10 +319,7 @@ impl AppRoot {
         {
             return;
         }
-        self.pending_connection_picker = Some(PickerFor::Targets {
-            require: false,
-            session: None,
-        });
+        self.pending_connection_picker = Some(PickerFor::NewSession);
         cx.notify();
     }
 
@@ -3118,7 +3115,8 @@ mod window_tests {
 
     /// New sessions start from the picker: "Connect…" in the titlebar's
     /// session list with tabs on top, the sidebar's top "+" with them at
-    /// the side, where the titlebar names no session.
+    /// the side, where the titlebar names no session, and the palette's
+    /// "Connect…" either way.
     #[gpui::test]
     fn the_switcher_and_the_sidebar_plus_start_a_session(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -3164,6 +3162,23 @@ mod window_tests {
         cx.simulate_click(plus, Default::default());
         cx.run_until_parked();
         assert!(picker(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // The palette's "Connect…" starts one too.
+        cx.dispatch_action(OpenConnections);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let starts = cx.read(|cx| {
+            window
+                .read(cx)
+                .unwrap()
+                .connection_picker
+                .as_ref()
+                .is_some_and(|picker| picker.read(cx).starts_session())
+        });
+        assert!(starts);
     }
 
     #[gpui::test]

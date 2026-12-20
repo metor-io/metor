@@ -157,6 +157,12 @@ impl ConnectionPicker {
         picker
     }
 
+    /// Whether a pick here starts a new session beside the open ones.
+    #[cfg(test)]
+    pub(crate) fn starts_session(&self) -> bool {
+        self.startup.is_some() && !self.splash
+    }
+
     pub fn set_parent_focus(&mut self, handle: FocusHandle) {
         self.parent_focus = Some(handle);
     }
