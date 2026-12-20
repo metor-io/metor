@@ -1,0 +1,20 @@
+[package]
+name = "panel-tunnel"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Serves the browser build of metor-panel and tunnels its TCP connections over WebSockets"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

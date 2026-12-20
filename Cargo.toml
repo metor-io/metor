@@ -23,6 +23,7 @@ members = [
     "libs/video-toolbox",
     "libs/postcard-c/codegen",
     "apps/inscriber",
+    "apps/panel-tunnel",
     "fsw/video-streamer",
     "fsw/gstreamer",
     "libs/metor-panel",

@@ -14,6 +14,22 @@ star-demo:
 check-gpui-wasm:
   cargo check -p metor-gpui --target wasm32-unknown-unknown
 
+# Check that the panel builds for the browser.
+check-panel-wasm:
+  cargo check -p metor-panel --target wasm32-unknown-unknown
+
+# Build the panel for the browser into target/panel_web.
+# Needs wasm-bindgen-cli at the version in Cargo.lock.
+panel-web:
+  cargo build -p metor-panel --bin metor-panel --target wasm32-unknown-unknown --profile wasm-release
+  wasm-bindgen --target web --out-dir target/panel_web target/wasm32-unknown-unknown/wasm-release/metor-panel.wasm
+  cp libs/metor-panel/web/index.html target/panel_web/
+
+# Serve the browser panel and its TCP tunnel at http://127.0.0.1:2250/.
+# Extra args go to panel-tunnel, e.g. `--allow 10.0.0.5` to reach a remote db.
+panel-web-serve *args: panel-web
+  cargo run -p panel-tunnel -- --serve target/panel_web {{args}}
+
 # Build the metor-gpui web gallery into target/web_gallery; serve that directory to try it.
 # Needs wasm-bindgen-cli at the version in Cargo.lock.
 gpui-gallery:

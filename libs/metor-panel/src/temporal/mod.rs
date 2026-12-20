@@ -13,11 +13,7 @@ use metor_db::{Component, DB};
 use metor_proto::types::{ComponentId, Timestamp};
 pub use model::{Anchor, DEFAULT_SESSION_LOOKBACK, T0, TimeContext, TimeExpr, TimeRangeSpec};
 use serde::{Deserialize, Serialize};
-use std::{
-    ops::Range,
-    sync::Arc,
-    time::Duration,
-};
+use std::{ops::Range, sync::Arc, time::Duration};
 use web_time::Instant;
 
 /// The [`TemporalConfig::version`] this build writes. Version 1 layouts

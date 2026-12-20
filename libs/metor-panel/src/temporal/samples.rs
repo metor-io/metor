@@ -8,14 +8,9 @@ use metor_db::{
     remote::{FetchError, HydratePriority},
 };
 use metor_proto::types::{ComponentId, Timestamp};
-use std::{
-    collections::VecDeque,
-    ops::Range,
-    sync::Arc,
-    time::Duration,
-};
-use web_time::Instant;
+use std::{collections::VecDeque, ops::Range, sync::Arc, time::Duration};
 use stellarator::util::AtomicCell;
+use web_time::Instant;
 
 /// Owned bytes survive history installation, purging, and the WAL commit boundary.
 #[derive(Clone, Debug)]

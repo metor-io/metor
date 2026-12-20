@@ -51,20 +51,20 @@ pub(super) fn build_app() -> SubApps {
 
     let mut app = App::new();
     let plugins = DefaultPlugins
-            .set(RenderPlugin {
-                render_creation: RenderCreation::Manual(Box::new(render_resources)),
-                synchronous_pipeline_compilation: true,
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .set(AssetPlugin {
-                unapproved_path_mode: UnapprovedPathMode::Allow,
-                ..default()
-            });
+        .set(RenderPlugin {
+            render_creation: RenderCreation::Manual(Box::new(render_resources)),
+            synchronous_pipeline_compilation: true,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        })
+        .set(AssetPlugin {
+            unapproved_path_mode: UnapprovedPathMode::Allow,
+            ..default()
+        });
     // Pipelined rendering pins the render world to its own thread, which
     // breaks our model of migrating the app between threads on each update.
     // The browser build has no threads, so no pipelining to disable.

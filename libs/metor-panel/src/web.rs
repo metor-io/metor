@@ -2,14 +2,11 @@
 //!
 //! The page loads the wasm module and this starts the panel on its canvas,
 //! at the startup screen. A page can't open TCP, so every connection goes
-//! through the WebSocket tunnel (`tools/panel-tunnel`): the page's
-//! `?tunnel=` query parameter names it, defaulting to port 2250 on the host
-//! that served the page.
+//! through a WebSocket tunnel (`apps/panel-tunnel`, which also serves the
+//! page): the page's `?tunnel=` query parameter names it, defaulting to
+//! `/tunnel` on the page's own origin.
 
 use wasm_bindgen::prelude::wasm_bindgen;
-
-/// Where the tunnel listens unless the page says otherwise.
-const DEFAULT_TUNNEL_PORT: u16 = 2250;
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -39,12 +36,12 @@ fn init_tracing() {
 fn tunnel_url() -> String {
     query_param("tunnel").unwrap_or_else(|| {
         let location = web_sys::window().expect("a window").location();
-        let host = location.hostname().unwrap_or_else(|_| "localhost".into());
+        let host = location.host().unwrap_or_else(|_| "localhost:2250".into());
         let scheme = match location.protocol().as_deref() {
             Ok("https:") => "wss",
             _ => "ws",
         };
-        format!("{scheme}://{host}:{DEFAULT_TUNNEL_PORT}/")
+        format!("{scheme}://{host}/tunnel")
     })
 }
 
