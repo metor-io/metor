@@ -243,29 +243,21 @@ pub enum RowAction {
     ReplaceQuery { text: String, cursor: usize },
 }
 
-/// A label row: [`row_base`] chrome wrapping a single text label in `color`,
-/// with an optional trailing [`tag_pill`]. Shared by the callback rows
-/// ([`CommandRow`], [`DefaultActionRow`]) so they don't each re-spell the
-/// same div.
+/// A label row: [`row_base`] chrome wrapping a single text label in `color`. Shared by
+/// the callback rows ([`CommandRow`], [`DefaultActionRow`]) so they don't each re-spell
+/// the same div.
 pub fn render_label_row(
     row_ix: usize,
     selected: bool,
     label: SharedString,
-    tag: Option<SharedString>,
     color: Hsla,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
-    let mut budget = label_budget(cx);
-    if let (Some(budget), Some(tag)) = (budget.as_mut(), &tag) {
-        *budget -= measure(tag, px(10.0), window) + px(24.0);
-    }
-    let mut row =
-        row_base(row_ix, selected, cx).child(path_label(&label, color, budget, window, cx));
-    if let Some(tag) = tag {
-        row = row.child(tag_pill(tag, cx));
-    }
-    row.into_any_element()
+    let budget = label_budget(cx);
+    row_base(row_ix, selected, cx)
+        .child(path_label(&label, color, budget, window, cx))
+        .into_any_element()
 }
 
 /// The room a row's label has, set by the inspector for the panel it is

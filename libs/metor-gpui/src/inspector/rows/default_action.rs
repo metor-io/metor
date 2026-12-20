@@ -61,15 +61,7 @@ impl InspectorRow for DefaultActionRow {
         cx: &mut App,
     ) -> AnyElement {
         let color = theme(cx).text_tertiary;
-        render_label_row(
-            row_ix,
-            selected,
-            self.label.clone(),
-            None,
-            color,
-            window,
-            cx,
-        )
+        render_label_row(row_ix, selected, self.label.clone(), color, window, cx)
     }
 
     fn activate(&mut self, window: &mut Window, cx: &mut App) -> RowAction {

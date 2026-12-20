@@ -20,9 +20,8 @@ pub struct NavRow {
     identity: Option<SharedString>,
     summary: Box<dyn Fn(&App) -> SharedString>,
     pub build_children: Box<dyn Fn(&gpui::App) -> Vec<Box<dyn InspectorRow>>>,
-    tag: Option<SharedString>,
-    /// A tag read on every render, for one that follows shared state.
-    live_tag: Option<Box<dyn Fn(&App) -> Option<SharedString>>>,
+    /// Whether the row is the current choice, read on every render and shown as a check.
+    live_check: Option<Box<dyn Fn(&App) -> bool>>,
     /// Run on activation, before the child page is built: the one chance a
     /// row has to change state on the way in.
     on_enter: Option<Box<dyn Fn(&mut App)>>,
@@ -44,8 +43,7 @@ impl NavRow {
             identity: None,
             summary: Box::new(move |_| summary.clone()),
             build_children,
-            tag: None,
-            live_tag: None,
+            live_check: None,
             on_enter: None,
             accessory: None,
             query: None,
@@ -62,8 +60,7 @@ impl NavRow {
             summary,
             identity: None,
             build_children,
-            tag: None,
-            live_tag: None,
+            live_check: None,
             on_enter: None,
             accessory: None,
             query: None,
@@ -79,14 +76,10 @@ impl NavRow {
         self
     }
 
-    pub fn with_tag(mut self, tag: impl Into<SharedString>) -> Self {
-        self.tag = Some(tag.into());
-        self
-    }
-
-    /// Show the tag `tag` answers, read on every render.
-    pub fn with_live_tag(mut self, tag: Box<dyn Fn(&App) -> Option<SharedString>>) -> Self {
-        self.live_tag = Some(tag);
+    /// Show a check before the summary while `checked` answers true: the current choice
+    /// among its siblings.
+    pub fn with_live_check(mut self, checked: Box<dyn Fn(&App) -> bool>) -> Self {
+        self.live_check = Some(checked);
         self
     }
 
@@ -134,25 +127,22 @@ impl InspectorRow for NavRow {
         let theme = theme(cx);
 
         let summary = (self.summary)(cx);
-        let tag = match &self.live_tag {
-            Some(live) => live(cx),
-            None => self.tag.clone(),
-        };
         // What the right side takes is what the label cannot have: the
-        // summary up to its cap, the tag, and the chevron.
+        // summary up to its cap, the check and the chevron.
+        let checked = self.live_check.as_ref().is_some_and(|checked| checked(cx));
         let budget = super::label_budget(cx).map(|width| {
             let summary_w = super::measure(&summary, px(12.0), window).min(px(260.0));
-            let tag_w = tag
-                .as_ref()
-                .map(|tag| super::measure(tag, px(10.0), window) + px(18.0))
-                .unwrap_or_default();
-            width - summary_w - tag_w - px(26.0)
+            let check_w = if checked { px(18.0) } else { px(0.0) };
+            width - summary_w - check_w - px(26.0)
         });
-        let mut right = div().flex().flex_row().items_center().gap(px(6.0));
-        if let Some(tag) = tag {
-            right = right.child(super::tag_pill(tag, cx));
-        }
-        right = right
+        let right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .when(checked, |right| {
+                right.child(Icon::Check.svg(12.0, theme.text_secondary))
+            })
             .child(
                 // Cap the summary so long descriptions (e.g. a comma-joined
                 // component list) ellipsize instead of spilling past the

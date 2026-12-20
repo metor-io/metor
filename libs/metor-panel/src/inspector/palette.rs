@@ -237,14 +237,14 @@ fn item_rank(label: &str) -> u8 {
     }
 }
 
-fn item_to_row(item: InspectionItem, db: Arc<DB>, tag: SharedString) -> Box<dyn InspectorRow> {
+fn item_to_row(item: InspectionItem, db: Arc<DB>, category: SharedString) -> Box<dyn InspectorRow> {
     match item {
         InspectionItem::Entity {
             label,
             summary,
             entity,
         } => {
-            let identity = format!("entity:{}:{:?}", tag, entity.entity_id()).into();
+            let identity = format!("entity:{}:{:?}", category, entity.entity_id()).into();
             Box::new(
                 NavRow::new(
                     label,
@@ -254,23 +254,20 @@ fn item_to_row(item: InspectionItem, db: Arc<DB>, tag: SharedString) -> Box<dyn 
                             .unwrap_or_default()
                     }),
                 )
-                .with_tag(tag)
                 .with_identity(identity),
             )
         }
         InspectionItem::Command { label, callback } => {
-            Box::new(CommandRow::new(label, callback).with_tag(tag))
+            Box::new(CommandRow::new(label, callback).with_identity(category))
         }
         InspectionItem::SubMenu {
             label,
             summary,
             build,
         } => {
-            let identity = format!("submenu:{}:{}", tag, label).into();
+            let identity = format!("submenu:{}:{}", category, label).into();
             Box::new(
-                NavRow::new(label, summary, Box::new(move |cx| build(cx)))
-                    .with_tag(tag)
-                    .with_identity(identity),
+                NavRow::new(label, summary, Box::new(move |cx| build(cx))).with_identity(identity),
             )
         }
     }

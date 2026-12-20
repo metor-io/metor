@@ -825,7 +825,7 @@ fn coloring_row(table: Entity<Table<PivotDelegate>>, field: SharedString) -> Nav
             let fitting = base.span() == Some(Span::Auto);
             let mut fit = CommandRow::new("Fit to column", set(Some(base.with_span(Span::Auto))));
             if fitting {
-                fit = fit.with_tag("current");
+                fit = fit.with_check(true);
             }
             rows.push(Box::new(fit));
             rows.push(Box::new(range_row(
@@ -840,7 +840,7 @@ fn coloring_row(table: Entity<Table<PivotDelegate>>, field: SharedString) -> Nav
                     CommandRow::new(palette.title(), set(Some(base.with_palette(palette))))
                         .with_swatches(theme.gradient_preview(palette));
                 if base.palette() == Some(palette) {
-                    row = row.with_tag("current");
+                    row = row.with_check(true);
                 }
                 rows.push(Box::new(row));
             }

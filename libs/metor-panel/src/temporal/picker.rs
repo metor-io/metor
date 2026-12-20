@@ -813,14 +813,6 @@ impl InspectorRow for TimeCandidate {
             i,
             selected,
             self.label.clone(),
-            Some(
-                if self.commit.is_some() {
-                    "Enter"
-                } else {
-                    "Tab"
-                }
-                .into(),
-            ),
             metor_gpui::theme(cx).text_primary,
             window,
             cx,

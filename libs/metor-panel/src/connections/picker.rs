@@ -890,11 +890,7 @@ impl ConnectionPicker {
                         temporary_startup.update(cx, |startup, cx| startup.temporary(cx));
                     }),
                 )
-                .with_tag(if temporary {
-                    "Selected"
-                } else {
-                    "Delete on quit"
-                }),
+                .with_check(temporary),
             ),
             Box::new(
                 CommandRow::new(
@@ -903,11 +899,7 @@ impl ConnectionPicker {
                         startup.update(cx, |startup, cx| startup.record_to(window, cx));
                     }),
                 )
-                .with_tag(if temporary {
-                    "Keep on disk"
-                } else {
-                    "Selected"
-                }),
+                .with_check(!temporary),
             ),
         ];
         let anchor = self.storage_button_bounds.get().bottom_left();

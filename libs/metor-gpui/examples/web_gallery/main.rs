@@ -490,24 +490,24 @@ fn label_rows() -> Vec<Box<dyn InspectorRow>> {
 }
 
 fn commands() -> Vec<Box<dyn InspectorRow>> {
-    let run = |label: &'static str, key: &'static str| {
+    let run = |label: &'static str| {
         let row = CommandRow::new(
             label,
             Arc::new(move |_, cx| {
                 Toasts::push(StateTone::Success, format!("ran {label}"), cx);
             }),
         );
-        Box::new(row.with_tag(key)) as Box<dyn InspectorRow>
+        Box::new(row) as Box<dyn InspectorRow>
     };
     vec![
         Box::new(HeaderRow::new("Issue")),
-        run("Change status…", "S"),
-        run("Assign to…", "A"),
-        run("Change labels…", "L"),
-        run("Set due date…", "D"),
+        run("Change status…"),
+        run("Assign to…"),
+        run("Change labels…"),
+        run("Set due date…"),
         Box::new(HeaderRow::new("Navigate")),
-        run("Go to issues", "G I"),
-        run("Go to settings", "G S"),
+        run("Go to issues"),
+        run("Go to settings"),
         Box::new(HeaderRow::new("People")),
         Box::new(
             CommandRow::new("sphw", Arc::new(|_, _| {}))

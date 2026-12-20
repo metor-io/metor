@@ -5,9 +5,11 @@ use smallvec::SmallVec;
 
 use super::{
     InspectorRow, RowAction, label_budget, measure, path_label, render_label_row, row_base,
-    tag_pill,
 };
 use crate::{Avatar, Icon, Theme, theme};
+
+/// The widest a [`CommandRow`]'s summary gets before it ellipsizes.
+const SUMMARY_WIDTH: f32 = 260.0;
 
 /// What leads a [`CommandRow`]'s label.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,15 +50,18 @@ impl Leading {
 pub struct CommandRow {
     pub label: SharedString,
     callback: Arc<dyn Fn(&mut Window, &mut App) -> RowAction>,
-    tag: Option<SharedString>,
-    /// A tag read on every render, for one that follows shared state.
-    live_tag: Option<Arc<dyn Fn(&App) -> Option<SharedString>>>,
+    /// What keeps the row apart from others with its label, for a live list that rebuilds.
+    identity: Option<SharedString>,
+    /// Muted text after the label, such as what the row adds or how big it is.
+    summary: Option<SharedString>,
     consumes_search: bool,
     /// Colours shown after the label, for a row that picks a look.
     swatches: SmallVec<[Hsla; 4]>,
     leading: Option<Leading>,
     /// Shows a check after the label: the current choice, or a toggle that is on.
     checked: bool,
+    /// A check read on every render, for a choice that follows shared state.
+    live_check: Option<Arc<dyn Fn(&App) -> bool>>,
     on_toggle: Option<Arc<dyn Fn(bool, &mut Window, &mut App)>>,
 }
 
@@ -81,12 +86,13 @@ impl CommandRow {
         Self {
             label: label.into(),
             callback,
-            tag: None,
-            live_tag: None,
+            identity: None,
+            summary: None,
             consumes_search: false,
             swatches: SmallVec::new(),
             leading: None,
             checked: false,
+            live_check: None,
             on_toggle: None,
         }
     }
@@ -111,14 +117,16 @@ impl CommandRow {
         self
     }
 
-    pub fn with_tag(mut self, tag: impl Into<SharedString>) -> Self {
-        self.tag = Some(tag.into());
+    /// Key the row by `identity` as well as its label, for rows whose label can repeat while
+    /// a live list rebuilds, so the selection stays on the same row.
+    pub fn with_identity(mut self, identity: impl Into<SharedString>) -> Self {
+        self.identity = Some(identity.into());
         self
     }
 
-    /// Show the tag `tag` answers, read on every render.
-    pub fn with_live_tag(mut self, tag: Arc<dyn Fn(&App) -> Option<SharedString>>) -> Self {
-        self.live_tag = Some(tag);
+    /// Show `summary` in muted text after the label: a description, or a count.
+    pub fn with_summary(mut self, summary: impl Into<SharedString>) -> Self {
+        self.summary = Some(summary.into());
         self
     }
 
@@ -141,24 +149,46 @@ impl CommandRow {
         self
     }
 
-    /// The row with a leading element or a check, which the plain label
-    /// row has no room for.
+    /// Show a check after the label while `checked` answers true, read on every render.
+    pub fn with_live_check(mut self, checked: Arc<dyn Fn(&App) -> bool>) -> Self {
+        self.live_check = Some(checked);
+        self
+    }
+
+    fn is_checked(&self, cx: &App) -> bool {
+        self.live_check
+            .as_ref()
+            .map_or(self.checked, |checked| checked(cx))
+    }
+
+    /// The row's colours side by side.
+    fn swatch_strip(&self) -> gpui::Div {
+        let strip = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .rounded(px(3.0))
+            .overflow_hidden();
+        self.swatches.iter().fold(strip, |strip, color| {
+            strip.child(div().w(px(12.0)).h(px(12.0)).bg(*color))
+        })
+    }
+
+    /// The row with a leading element, a summary or a check, which the plain
+    /// label row has no room for.
     fn render_choice(
         &self,
         row_ix: usize,
         selected: bool,
-        tag: Option<SharedString>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let theme = theme(cx);
-        let mut budget = label_budget(cx);
-        if let Some(budget) = budget.as_mut() {
-            *budget -= px(48.0);
-            if let Some(tag) = &tag {
-                *budget -= measure(tag, px(10.0), window) + px(24.0);
-            }
-        }
+        // The summary takes up to its cap from the label, as a NavRow's does.
+        let summary_w = self.summary.as_ref().map_or(px(0.0), |summary| {
+            measure(summary, px(12.0), window).min(px(SUMMARY_WIDTH)) + px(8.0)
+        });
+        let budget = label_budget(cx).map(|budget| budget - px(48.0) - summary_w);
         let label = path_label(&self.label, theme.text_primary, budget, window, cx);
         let lead = div()
             .flex()
@@ -174,15 +204,28 @@ impl CommandRow {
             .flex_none()
             .items_center()
             .gap(px(8.0))
-            .children(tag.map(|t| tag_pill(t, cx)))
-            .when(self.checked, |t| t.child(Icon::Check.svg(12.0, theme.text_secondary)));
-        row_base(row_ix, selected, cx).child(lead).child(trail).into_any_element()
+            .children(self.summary.clone().map(|summary| {
+                div()
+                    .max_w(px(SUMMARY_WIDTH))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(summary)
+            }))
+            .when(!self.swatches.is_empty(), |t| t.child(self.swatch_strip()))
+            .when(self.is_checked(cx), |t| {
+                t.child(Icon::Check.svg(12.0, theme.text_secondary))
+            });
+        row_base(row_ix, selected, cx)
+            .child(lead)
+            .child(trail)
+            .into_any_element()
     }
 }
 
 impl InspectorRow for CommandRow {
     fn identity(&self) -> SharedString {
-        format!("command:{:?}:{}", self.tag, self.label).into()
+        format!("command:{:?}:{}", self.identity, self.label).into()
     }
 
     fn label(&self) -> &str {
@@ -201,27 +244,24 @@ impl InspectorRow for CommandRow {
         cx: &mut App,
     ) -> AnyElement {
         let color = theme(cx).text_primary;
-        let tag = match &self.live_tag {
-            Some(live) => live(cx),
-            None => self.tag.clone(),
-        };
-        if self.leading.is_some() || self.checked || self.on_toggle.is_some() {
-            return self.render_choice(row_ix, selected, tag, window, cx);
+        if self.leading.is_some()
+            || self.summary.is_some()
+            || self.is_checked(cx)
+            || self.on_toggle.is_some()
+        {
+            return self.render_choice(row_ix, selected, window, cx);
         }
-        let row = render_label_row(row_ix, selected, self.label.clone(), tag, color, window, cx);
+        let row = render_label_row(row_ix, selected, self.label.clone(), color, window, cx);
         if self.swatches.is_empty() {
             return row;
         }
-        let strip = self.swatches.iter().fold(
-            div().flex().flex_row().flex_none().ml_auto(),
-            |strip, color| strip.child(div().w(px(12.0)).h(px(12.0)).bg(*color)),
-        );
+        let strip = self.swatch_strip().ml_auto();
         div()
             .flex()
             .flex_row()
             .items_center()
             .child(div().flex_1().min_w_0().child(row))
-            .child(strip.mr(px(10.0)).rounded(px(3.0)).overflow_hidden())
+            .child(strip.mr(px(10.0)))
             .into_any_element()
     }
 
