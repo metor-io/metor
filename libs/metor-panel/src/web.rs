@@ -37,7 +37,7 @@ fn init_tracing() {
 fn tunnel_url() -> String {
     query_param("tunnel").unwrap_or_else(|| {
         let location = web_sys::window().expect("a window").location();
-        let host = location.host().unwrap_or_else(|_| "localhost:2250".into());
+        let host = location.host().unwrap_or_else(|_| "localhost:2280".into());
         let scheme = match location.protocol().as_deref() {
             Ok("https:") => "wss",
             _ => "ws",
