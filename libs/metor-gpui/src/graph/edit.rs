@@ -2,8 +2,8 @@
 //! for what is selected to be deleted.
 //!
 //! The app owns the model. The view says what the user wants through [`GraphEvent`], and the app
-//! answers with a new model, so an edit the app refuses leaves nothing to take back. Only
-//! top-level nodes and edges can be edited.
+//! answers with a new model, so an edit the app refuses leaves nothing to take back. Either the
+//! top level can be edited, or the inside of some groups.
 
 use std::collections::HashSet;
 
@@ -12,7 +12,10 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::{ArrowMark, EdgePaint, GraphEvent, GraphModel, GraphView, Hit, Rect, Stroke};
+use super::{
+    ArrowMark, EdgePaint, GraphEdge, GraphEvent, GraphModel, GraphNode, GraphView, Hit, Layout,
+    Rect, Stroke,
+};
 use crate::{Theme, ui_px};
 
 /// Radius around a port that grabs it, in screen pixels at zoom 1 or more.
@@ -24,7 +27,7 @@ const EDGE_REACH: f32 = 6.0;
 /// How far the pointer moves before a press is a drag, in screen pixels.
 const SLOP: f32 = 3.0;
 /// Room left around a node scrolled into view, in screen pixels.
-const REVEAL_MARGIN: f32 = 16.0;
+pub(super) const REVEAL_MARGIN: f32 = 16.0;
 /// The furthest an editable graph zooms out to fit, so its labels stay readable. A larger one
 /// scrolls to what is selected instead.
 pub(super) const MIN_FIT: f32 = 0.6;
@@ -107,12 +110,35 @@ fn distance(points: &[(f32, f32)], p: (f32, f32)) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
+/// A part of the graph that can be edited: the top level, or the inside of a group.
+struct Scope<'a> {
+    nodes: &'a [GraphNode],
+    layout: &'a Layout,
+    /// Where its layout starts on the canvas.
+    origin: (f32, f32),
+}
+
 impl GraphModel {
-    /// Whether an edge from `from` to `to` can be added: both are top-level nodes, it isn't there
-    /// already, and it makes no cycle.
+    /// Whether the inside of some group can be edited.
+    pub(super) fn has_editable_group(&self) -> bool {
+        self.groups.iter().any(|g| g.editable)
+    }
+
+    /// The nodes beside node `id` and the edges between them: the top level's, or its group's.
+    fn level_of(&self, id: u64) -> Option<(&[GraphNode], &[GraphEdge])> {
+        std::iter::once((&self.nodes, &self.edges))
+            .chain(self.groups.iter().map(|g| (&g.nodes, &g.edges)))
+            .find(|(nodes, _)| nodes.iter().any(|n| n.id == id))
+            .map(|(nodes, edges)| (nodes.as_slice(), edges.as_slice()))
+    }
+
+    /// Whether an edge from `from` to `to` can be added: both are top-level nodes or in the same
+    /// group, it isn't there already, and it makes no cycle.
     pub fn can_connect(&self, from: u64, to: u64) -> bool {
-        let node = |id: u64| self.nodes.iter().any(|n| n.id == id);
-        if !node(from) || !node(to) || self.edges.iter().any(|e| (e.from, e.to) == (from, to)) {
+        let Some((nodes, edges)) = self.level_of(from) else {
+            return false;
+        };
+        if !nodes.iter().any(|n| n.id == to) || edges.iter().any(|e| (e.from, e.to) == (from, to)) {
             return false;
         }
         // It makes a cycle when `from` can already be reached from `to`.
@@ -123,7 +149,7 @@ impl GraphModel {
                 return false;
             }
             if seen.insert(at) {
-                stack.extend(self.edges.iter().filter(|e| e.from == at).map(|e| e.to));
+                stack.extend(edges.iter().filter(|e| e.from == at).map(|e| e.to));
             }
         }
         true
@@ -139,8 +165,62 @@ impl GraphView {
     /// structure until the user pans or zooms. Once the graph doesn't fit, or the user has moved
     /// the view, it scrolls to what is selected.
     pub fn editable(mut self) -> Self {
+        self.whole = true;
         self.editing = Some(Editing::default());
         self
+    }
+
+    /// The parts of the graph that can be edited now.
+    fn scopes(&self) -> Vec<Scope<'_>> {
+        let mut scopes = Vec::new();
+        if self.whole {
+            scopes.push(Scope {
+                nodes: &self.model.nodes,
+                layout: &self.drawing.outer,
+                origin: (0.0, 0.0),
+            });
+        }
+        let top = self.model.nodes.len();
+        for (g, group) in self.model.groups.iter().enumerate() {
+            if let (true, Some(layout)) = (group.editable, &self.drawing.inner[g]) {
+                scopes.push(Scope {
+                    nodes: &group.nodes,
+                    layout,
+                    origin: self.drawing.inner_origin(top, g),
+                });
+            }
+        }
+        scopes
+    }
+
+    /// Whether node `id` can be edited.
+    fn can_edit(&self, id: u64) -> bool {
+        self.scopes()
+            .iter()
+            .any(|s| s.nodes.iter().any(|n| n.id == id))
+    }
+
+    /// The route of edge `ends` on the canvas, if it can be edited.
+    fn edge_route(&self, ends: (u64, u64)) -> Option<Vec<(f32, f32)>> {
+        self.scopes().iter().find_map(|s| {
+            let route = s.layout.routes.iter().find(|r| (r.from, r.to) == ends)?;
+            Some(s.place(&route.points))
+        })
+    }
+
+    /// The group to keep in place as the model changes to `next`: the editable one that the
+    /// selection is in, or else the first.
+    pub(super) fn held_group(&self, next: &GraphModel) -> Option<u64> {
+        let mut editable = self
+            .model
+            .groups
+            .iter()
+            .filter(|g| g.editable && next.contains(g.id));
+        let first = editable.clone().next()?;
+        let selected = self
+            .selected
+            .and_then(|id| editable.find(|g| g.id == id || g.nodes.iter().any(|n| n.id == id)));
+        Some(selected.unwrap_or(first).id)
     }
 
     /// The selected node or edge.
@@ -177,7 +257,7 @@ impl GraphView {
         }
     }
 
-    /// Scrolls top-level node `id` into view, if it isn't there.
+    /// Scrolls node or group `id` into view, if it isn't there.
     pub(super) fn reveal(&mut self, id: u64) {
         let (Some(bounds), Some(rect)) = (self.bounds, self.rect_of(id)) else {
             return;
@@ -186,7 +266,7 @@ impl GraphView {
         let extent = self.extent();
         let fits = extent.x * zoom <= bounds.size.width.into()
             && extent.y * zoom <= bounds.size.height.into();
-        if fits && !self.moved {
+        if self.whole && fits && !self.moved {
             return;
         }
         let at = self.viewport.to_screen(point(rect.x, rect.y));
@@ -200,10 +280,16 @@ impl GraphView {
         self.viewport.scroll.y += shift(at.y, rect.height * zoom, bounds.size.height.into());
     }
 
-    /// The canvas rect of top-level node `id`.
-    fn rect_of(&self, id: u64) -> Option<Rect> {
-        let index = self.model.nodes.iter().position(|n| n.id == id)?;
-        Some(Rect::from(self.drawing.outer.nodes[index]))
+    /// The canvas rect of node or group `id`, unless it is inside a collapsed group.
+    pub(super) fn rect_of(&self, id: u64) -> Option<Rect> {
+        if let Some(index) = self.top_ids().iter().position(|&i| i == id) {
+            return Some(Rect::from(self.drawing.outer.nodes[index]));
+        }
+        let top = self.model.nodes.len();
+        self.model.groups.iter().enumerate().find_map(|(g, group)| {
+            let n = group.nodes.iter().position(|n| n.id == id)?;
+            self.drawing.member_rect(top, g, n)
+        })
     }
 
     /// Where `port` of node `id` is, in view-local screen pixels.
@@ -229,9 +315,9 @@ impl GraphView {
     fn port_under(&self, position: Point<Pixels>) -> Option<(u64, Port)> {
         let local = self.local(position)?;
         let reach = PORT_REACH * self.viewport.zoom.min(1.0);
-        self.model
-            .nodes
+        self.scopes()
             .iter()
+            .flat_map(|s| s.nodes)
             .flat_map(|n| [(n.id, Port::In), (n.id, Port::Out)])
             .filter_map(|(id, port)| {
                 let at = self.port_at(id, port)?;
@@ -249,12 +335,11 @@ impl GraphView {
         let at = self.viewport.to_canvas(local);
         let reach = EDGE_REACH / self.viewport.zoom;
         let near: Vec<(u64, u64)> = self
-            .drawing
-            .outer
-            .routes
+            .scopes()
             .iter()
-            .filter(|r| distance(&r.points, (at.x, at.y)) <= reach)
-            .map(|r| (r.from, r.to))
+            .flat_map(|s| s.layout.routes.iter().map(move |r| (s, r)))
+            .filter(|(s, r)| distance(&s.place(&r.points), (at.x, at.y)) <= reach)
+            .map(|(_, r)| (r.from, r.to))
             .collect();
         let selected = self.editing.as_ref().and_then(|e| e.edge);
         let next = near
@@ -264,10 +349,10 @@ impl GraphView {
         near.get(next).copied()
     }
 
-    /// The top-level node under `position`.
+    /// The node under `position` that can be edited.
     fn node_under(&self, position: Point<Pixels>) -> Option<u64> {
         match self.hit_at(position)? {
-            Hit::Node(id) => self.model.nodes.iter().any(|n| n.id == id).then_some(id),
+            Hit::Node(id) => self.can_edit(id).then_some(id),
             Hit::Header(_) | Hit::Toggle(_) => None,
         }
     }
@@ -417,7 +502,11 @@ impl GraphView {
 
     /// Handles `delete` and `escape`. Returns whether the key did something.
     pub(super) fn edit_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let selection = self.selection();
+        // What can't be edited is selected too, but keeps these keys for the app.
+        let selection = self.selection().filter(|item| match *item {
+            GraphItem::Node(id) => self.can_edit(id),
+            GraphItem::Edge { .. } => true,
+        });
         let Some(editing) = &mut self.editing else {
             return false;
         };
@@ -436,7 +525,13 @@ impl GraphView {
     /// Drops what the model no longer has from the editing state, after a new one is set.
     pub(super) fn prune_editing(&mut self) {
         let model = &self.model;
-        let has = |edge: &(u64, u64)| model.edges.iter().any(|e| (e.from, e.to) == *edge);
+        if !self.whole && !model.has_editable_group() {
+            self.editing = None;
+        } else {
+            self.editing.get_or_insert_default();
+        }
+        let styles = model.edge_styles();
+        let has = |edge: &(u64, u64)| styles.contains_key(edge);
         if let Some(editing) = &mut self.editing {
             editing.edge = editing.edge.filter(has);
             editing.hovered_edge = editing.hovered_edge.filter(has);
@@ -494,6 +589,7 @@ impl GraphView {
             None => self
                 .hovered
                 .or(self.selected)
+                .filter(|&id| self.can_edit(id))
                 .map(|id| vec![(id, Port::In), (id, Port::Out)])
                 .unwrap_or_default(),
         };
@@ -525,15 +621,10 @@ impl GraphView {
             (editing.edge, theme.line_color),
         ];
         for (edge, color) in marked {
-            let route = edge.and_then(|ends| {
-                let routes = &self.drawing.outer.routes;
-                routes.iter().find(|r| (r.from, r.to) == ends)
-            });
-            let Some(route) = route else {
+            let Some(route) = edge.and_then(|ends| self.edge_route(ends)) else {
                 continue;
             };
             let points = route
-                .points
                 .iter()
                 .map(|&(x, y)| self.viewport.to_screen(point(x, y)))
                 .collect();
@@ -569,6 +660,14 @@ impl GraphView {
     }
 }
 
+impl Scope<'_> {
+    /// `points` of its layout on the canvas.
+    fn place(&self, points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let (dx, dy) = self.origin;
+        points.iter().map(|&(x, y)| (x + dx, y + dy)).collect()
+    }
+}
+
 /// How a node takes part in the connection being drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkState {
@@ -599,7 +698,7 @@ mod tests {
 
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
-    use super::super::{EdgeStyle, GraphEdge, GraphNode};
+    use super::super::{EdgeStyle, GraphEdge, GraphGroup, GraphNode, GroupButton, GroupFooter};
     use super::*;
 
     fn model(nodes: u64, edges: &[(u64, u64)]) -> GraphModel {
@@ -779,6 +878,156 @@ mod tests {
         );
         right(node + point(px(0.0), px(120.0)), cx);
         assert_eq!(events.take(), []);
+    }
+
+    /// A job of two tasks, then an editable group of `stages`, then another job.
+    fn plan(stages: u64, edges: &[(u64, u64)]) -> GraphModel {
+        let group = |id: u64, inside: GraphModel| GraphGroup {
+            nodes: inside.nodes,
+            edges: inside.edges,
+            ..GraphGroup::new(id, format!("g{id}"))
+        };
+        let mut job = group(100, model(2, &[]));
+        job.nodes[0].id = 101;
+        job.nodes[1].id = 102;
+        let submit = GroupButton {
+            id: 7,
+            label: Some("Submit".into()),
+            ..GroupButton::default()
+        };
+        let gate = GraphGroup {
+            editable: true,
+            footer: Some(GroupFooter {
+                end: vec![submit],
+                ..GroupFooter::default()
+            }),
+            ..group(200, model(stages, edges))
+        };
+        GraphModel {
+            groups: vec![job, gate, GraphGroup::new(300, "after")],
+            edges: model(0, &[(100, 200), (200, 300)]).edges,
+            ..GraphModel::default()
+        }
+    }
+
+    fn grouped(
+        model: GraphModel,
+        cx: &mut TestAppContext,
+    ) -> (Entity<GraphView>, Events, &mut VisualTestContext) {
+        let (view, events, cx) = editor(model, cx);
+        view.update(cx, |v, cx| {
+            v.whole = false;
+            v.fit(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        (view, events, cx)
+    }
+
+    #[gpui::test]
+    fn only_the_editable_group_can_be_edited(cx: &mut TestAppContext) {
+        let (view, events, cx) = grouped(plan(3, &[(1, 2)]), cx);
+        let (from, to) = (port(&view, 2, Port::Out, cx), center(&view, 3, cx));
+        drag(from, to, cx);
+        assert_eq!(events.take(), [GraphEvent::Connect { from: 2, to: 3 }]);
+        // Not to another group, nor between its nodes.
+        let outside = center(&view, 101, cx);
+        drag(from, outside, cx);
+        assert_eq!(events.take(), []);
+        view.read_with(cx, |v, _| assert!(!v.can_edit(101) && !v.can_edit(200)));
+
+        let (a, b) = (port(&view, 1, Port::Out, cx), port(&view, 2, Port::In, cx));
+        cx.simulate_click(a + (b - a) / 2.0, Modifiers::default());
+        let edge = GraphItem::Edge { from: 1, to: 2 };
+        assert_eq!(events.take(), [GraphEvent::Selected(Some(edge))]);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(events.take(), [GraphEvent::Delete(edge)]);
+
+        // A task is selected as it is clicked, but isn't for this to delete.
+        cx.simulate_click(outside, Modifiers::default());
+        cx.simulate_keystrokes("delete escape");
+        assert_eq!(
+            events.take(),
+            [
+                GraphEvent::Selected(Some(GraphItem::Node(101))),
+                GraphEvent::NodeClicked(101)
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn footer_buttons_are_clicks_of_their_own(cx: &mut TestAppContext) {
+        let (view, events, cx) = grouped(plan(1, &[]), cx);
+        let at = view.read_with(cx, |v, _| {
+            let r = v.rect_of(200).unwrap();
+            let corner = point(r.x + r.width - 20.0, r.y + r.height - 18.0);
+            window_point(v, v.viewport.to_screen(corner))
+        });
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(
+            events.take(),
+            [GraphEvent::GroupAction {
+                group: 200,
+                action: 7,
+                at
+            }]
+        );
+    }
+
+    /// Working in a group doesn't move it, though the graph around it is laid out again.
+    #[gpui::test]
+    fn the_edited_group_stays_in_place(cx: &mut TestAppContext) {
+        let (view, _, cx) = grouped(plan(1, &[]), cx);
+        let corner = |v: &GraphView| {
+            let r = v.rect_of(200).unwrap();
+            v.viewport.to_screen(point(r.x, r.y))
+        };
+        view.update(cx, |v, cx| {
+            let (before, zoom) = (corner(v), v.viewport.zoom);
+            let mut next = plan(4, &[(1, 2), (2, 3)]);
+            next.groups[0]
+                .nodes
+                .extend(model(12, &[]).nodes.into_iter().map(|n| GraphNode {
+                    id: n.id + 110,
+                    ..n
+                }));
+            let tall = v.rect_of(200).unwrap();
+            v.set_model(next.clone(), cx);
+            assert_ne!(v.rect_of(200).unwrap(), tall);
+            let after = corner(v);
+            assert!((after.x - before.x).abs() < 0.01 && (after.y - before.y).abs() < 0.01);
+            assert_eq!(v.viewport.zoom, zoom);
+            // So too when it can't be edited any more.
+            next.groups[1].editable = false;
+            next.groups[1].collapsed = true;
+            v.set_model(next, cx);
+            assert!((corner(v).y - before.y).abs() < 0.01);
+            assert!(v.editing.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn focus_brings_a_group_into_view(cx: &mut TestAppContext) {
+        let (view, _, cx) = grouped(plan(3, &[(1, 2), (2, 3)]), cx);
+        view.update(cx, |v, cx| {
+            let middle = v.bounds.unwrap().center();
+            v.zoom_at(0.1, middle, cx);
+            v.focus_on(200, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            let zoom = v.viewport.zoom;
+            assert!((MIN_FIT..=1.0).contains(&zoom), "{zoom}");
+            let at = v.port_at(1, Port::In).unwrap();
+            assert!(at.x > 0.0 && at.y > 0.0);
+            v.focus_on(200, cx);
+        });
+        let before = view.read_with(cx, |v, _| v.viewport.scroll);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.viewport.scroll, before, "already there")
+        });
     }
 
     /// Scrolling a page moves the wheel over the view, which zoomed it out with nothing to see.
