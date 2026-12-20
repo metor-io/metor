@@ -174,11 +174,33 @@ const NODE_HEADER_SLACK: u64 = 64;
 /// Size of a new node's data file: `NODE_SIZE`, or enough for
 /// `NODE_MIN_ELEMENTS` samples of `element_size` bytes.
 pub fn node_data_size(element_size: u64) -> u64 {
-    NODE_SIZE.max(
+    node_data_size_for(NODE_SIZE, element_size)
+}
+
+fn node_data_size_for(capacity: u64, element_size: u64) -> u64 {
+    capacity.max(
         element_size
             .saturating_mul(NODE_MIN_ELEMENTS)
             .saturating_add(NODE_HEADER_SLACK),
     )
+}
+
+/// Smallest node a series starts with in the browser. Each node it rolls
+/// into is twice the size of the last, up to `NODE_SIZE`, so the many
+/// series that see few samples stay cheap.
+#[cfg(target_family = "wasm")]
+const NODE_START_SIZE: u64 = 4 * 1024;
+
+/// Capacity of the node a series rolls into after a node of `prev` bytes
+/// (`None` for its first node).
+#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
+fn next_node_size(prev: Option<u64>) -> u64 {
+    #[cfg(target_family = "wasm")]
+    return prev
+        .map_or(NODE_START_SIZE, |prev| prev.saturating_mul(2))
+        .clamp(NODE_START_SIZE, NODE_SIZE);
+    #[cfg(not(target_family = "wasm"))]
+    NODE_SIZE
 }
 
 /// Exclusive writer handle for a [`TimeSeriesNode`].
@@ -209,11 +231,21 @@ impl TimeSeriesNode {
         start_timestamp: Timestamp,
         element_size: u64,
     ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
+        Self::create_with_capacity(path, start_timestamp, element_size, NODE_SIZE)
+    }
+
+    /// [`Self::create`] with an index file of `capacity` bytes.
+    pub fn create_with_capacity(
+        path: impl AsRef<Path>,
+        start_timestamp: Timestamp,
+        element_size: u64,
+        capacity: u64,
+    ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
         let path = path.as_ref();
         crate::fs::create_dir_all(path)?;
-        let index = AppendLogWriter::with_size(NODE_SIZE, path.join("index"), start_timestamp)?;
+        let index = AppendLogWriter::with_size(capacity, path.join("index"), start_timestamp)?;
         let data = AppendLogWriter::with_size(
-            node_data_size(element_size),
+            node_data_size_for(capacity, element_size),
             path.join("data"),
             element_size,
         )?;
@@ -2303,7 +2335,18 @@ impl TimeSeriesWriter {
             .roll_pending
             .store(false, Ordering::Release);
         let node_dir = self.time_series.inner.path.join(timestamp.0.to_string());
-        let (node, mut writer) = TimeSeriesNode::create(&node_dir, timestamp, buf.len() as u64)?;
+        let prev = self
+            .time_series
+            .inner
+            .list
+            .head()
+            .map(|head| head.index.storage().len() as u64);
+        let (node, mut writer) = TimeSeriesNode::create_with_capacity(
+            &node_dir,
+            timestamp,
+            buf.len() as u64,
+            next_node_size(prev),
+        )?;
         if self.time_series.inner.mirror_run.load(Ordering::Acquire) != 0 {
             tag_source(&node_dir, SpanSource::Mirrored)?;
         }
