@@ -1400,6 +1400,7 @@ impl AppRoot {
             card = card.child(
                 metor_gpui::row::row_base(ix, session == shown, cx)
                     .debug_selector(move || format!("session-switcher-{ix}"))
+                    .gap(px(6.0))
                     .when_some(status, |row, status| {
                         row.child(metor_gpui::Icon::Dot.svg(
                             7.0,
