@@ -192,7 +192,7 @@ impl NodeStaging {
         static NEXT_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let attempt = NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = component_dir.join(format!("{}.{attempt}.fetching", start_ts.0));
-        std::fs::create_dir_all(&dir)?;
+        crate::fs::create_dir_all(&dir)?;
         let size = NODE_SIZE
             .max(index_len.saturating_add(64))
             .max(data_len.saturating_add(64));
@@ -352,12 +352,12 @@ impl NodeStaging {
         #[cfg(windows)]
         let node = {
             drop(node);
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::open(&final_dir)?
         };
         #[cfg(not(windows))]
         {
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
         }
         if let Some(parent) = final_dir.parent() {
             sync_dir(parent)?;
@@ -380,12 +380,12 @@ impl NodeStaging {
         #[cfg(windows)]
         let mut node = {
             drop(logs);
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::open(&final_dir)?
         };
         #[cfg(not(windows))]
         let mut node = {
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::from_logs(logs.index.into_log(), logs.data.into_log())
         };
         self.committed = true;
@@ -399,7 +399,7 @@ impl Drop for NodeStaging {
         if !self.committed {
             // Drop open mmaps before removing the directory so cleanup works on Windows.
             self.logs.take();
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = crate::fs::remove_dir_all(&self.dir);
         }
     }
 }

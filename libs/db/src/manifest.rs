@@ -320,7 +320,7 @@ impl ComponentManifest {
     }
 
     pub fn read_from(dir: &Path) -> Result<Option<Self>, Error> {
-        let buf = match std::fs::read(dir.join(MANIFEST_FILE)) {
+        let buf = match crate::fs::read(dir.join(MANIFEST_FILE)) {
             Ok(buf) => buf,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -686,7 +686,7 @@ mod tests {
 
         // Writing back upgrades the file.
         read.write_to(dir.path()).unwrap();
-        let buf = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
+        let buf = crate::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
         let (version, _) = postcard::take_from_bytes::<u32>(&buf).unwrap();
         assert_eq!(version, MANIFEST_VERSION);
     }

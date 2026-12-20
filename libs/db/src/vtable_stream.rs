@@ -7,8 +7,8 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
 };
+use web_time::Instant;
 
 use metor_proto::{
     types::{

@@ -14,8 +14,9 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, Timestamp};
 use serde::{Deserialize, Serialize};

@@ -17,8 +17,9 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, Timestamp};
 use metor_proto_wkt::{GetTimeSeries, SeriesEnd};

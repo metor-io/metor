@@ -57,7 +57,7 @@ impl Debug for MsgLogNode {
 impl MsgLogNode {
     pub fn create(path: impl AsRef<Path>) -> Result<(Self, MsgLogNodeWriter), Error> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path)?;
+        crate::fs::create_dir_all(path)?;
         let timestamps = AppendLogWriter::create(path.join("timestamps"), ())?;
         let offsets = AppendLogWriter::create(path.join("offsets"), ())?;
         let data_log = AppendLogWriter::create(path.join("data_log"), ())?;
@@ -569,7 +569,7 @@ impl MsgLog {
 
     pub fn set_metadata(&mut self, metadata: MsgMetadata) -> Result<(), Error> {
         let metadata = self.metadata.insert(metadata);
-        std::fs::create_dir_all(&self.path)?;
+        crate::fs::create_dir_all(&self.path)?;
         let metadata_path = self.path.join("metadata");
         metadata.write(&metadata_path)?;
         Ok(())

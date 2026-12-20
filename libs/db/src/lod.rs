@@ -17,8 +17,9 @@ use std::{
     collections::HashSet,
     rc::{Rc, Weak},
     sync::{Arc, atomic},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, PrimType, Timestamp};
 use metor_proto_wkt::ComponentMetadata;
@@ -1094,7 +1095,7 @@ mod tests {
             .unwrap()
             .seal_rolled_nodes()
             .unwrap();
-        std::fs::remove_dir_all(component_path.join("100")).unwrap();
+        crate::fs::remove_dir_all(component_path.join("100")).unwrap();
 
         let src = Component::from_time_series(
             component_id,

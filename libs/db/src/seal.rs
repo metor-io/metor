@@ -1,8 +1,5 @@
-use std::{
-    fs::{self, File},
-    io::Write as _,
-    path::Path,
-};
+use crate::fs::{self, File};
+use std::{io::Write as _, path::Path};
 
 use metor_proto::types::Timestamp;
 use zerocopy::FromBytes;

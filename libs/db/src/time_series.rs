@@ -12,8 +12,9 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentView, Timestamp};
 use metor_proto_wkt::UnsealedHead;
@@ -159,7 +160,12 @@ impl Debug for TimeSeriesNode {
 
 /// Capacity of each node's index and data files. Sealed nodes are sparse
 /// up to this size; only the committed prefix ever travels over a store.
+/// In the browser a node's files are allocated in full, so nodes are smaller
+/// there and a series rolls into more of them.
+#[cfg(not(target_family = "wasm"))]
 pub const NODE_SIZE: u64 = 1024 * 1024 * 32;
+#[cfg(target_family = "wasm")]
+pub const NODE_SIZE: u64 = 1024 * 1024;
 /// Samples a node's data file holds at least, whatever the element size.
 const NODE_MIN_ELEMENTS: u64 = 64;
 /// Room for the append log's header.
@@ -193,7 +199,7 @@ impl TimeSeriesNodeWriter {
     }
 
     fn matches(&self, node: &TimeSeriesNode) -> bool {
-        Arc::ptr_eq(self.index.raw_mmap(), node.index.raw_mmap())
+        Arc::ptr_eq(self.index.storage(), node.index.storage())
     }
 }
 
@@ -204,7 +210,7 @@ impl TimeSeriesNode {
         element_size: u64,
     ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path)?;
+        crate::fs::create_dir_all(path)?;
         let index = AppendLogWriter::with_size(NODE_SIZE, path.join("index"), start_timestamp)?;
         let data = AppendLogWriter::with_size(
             node_data_size(element_size),
@@ -272,7 +278,7 @@ impl Superseded {
     /// still holding slices keep the unlinked mappings alive.
     fn delete(&self) {
         for dir in &self.dirs {
-            if let Err(err) = std::fs::remove_dir_all(dir) {
+            if let Err(err) = crate::fs::remove_dir_all(dir) {
                 warn!(?dir, ?err, "failed to delete a replaced fragment");
             }
         }
@@ -329,7 +335,7 @@ const SOURCE_TAGS: [(&str, SpanSource); 2] = [
 
 fn tag_source(node_dir: &Path, source: SpanSource) -> Result<(), Error> {
     if let Some((name, _)) = SOURCE_TAGS.iter().find(|(_, s)| *s == source) {
-        std::fs::File::create(node_dir.join(name))?.sync_all()?;
+        crate::fs::File::create(node_dir.join(name))?.sync_all()?;
     }
     Ok(())
 }
@@ -433,7 +439,7 @@ fn reconcile_manifest(path: &Path, list: &AtomicStack<TimeSeriesNode>) -> Compon
 /// without advancing its timestamp) and ignores staging/fragment directories.
 pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut dirs: Vec<((i64, u64), PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    for entry in crate::fs::read_dir(path)? {
         let node_path = entry?.path();
         if !node_path.is_dir() {
             continue;
@@ -458,7 +464,7 @@ pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error>
 /// that lasts one run. Runs at open, before any fetch task exists, so every
 /// `.fetching` directory is guaranteed orphaned.
 fn remove_stale_staging_dirs(path: &Path) {
-    let Ok(entries) = std::fs::read_dir(path) else {
+    let Ok(entries) = crate::fs::read_dir(path) else {
         return;
     };
     for entry in entries.flatten() {
@@ -467,7 +473,7 @@ fn remove_stale_staging_dirs(path: &Path) {
             && dir
                 .extension()
                 .is_some_and(|ext| ext == "fetching" || ext == "fragment")
-            && let Err(e) = std::fs::remove_dir_all(&dir)
+            && let Err(e) = crate::fs::remove_dir_all(&dir)
         {
             warn!(?dir, ?e, "failed to remove stale staging directory");
         }
@@ -1130,7 +1136,7 @@ impl TimeSeries {
     fn unlink_nodes(&self, gone: &Superseded, start_ts: Timestamp) -> Result<(), Error> {
         self.link(Vec::new(), &gone.nodes)?;
         gone.delete();
-        std::fs::remove_dir_all(self.inner.path.join(start_ts.0.to_string()))?;
+        crate::fs::remove_dir_all(self.inner.path.join(start_ts.0.to_string()))?;
         sync_dir(&self.inner.path)?;
         Ok(())
     }
@@ -1303,7 +1309,7 @@ impl TimeSeries {
         }
         if let Err(err) = self.link(nodes, &[]) {
             for dir in fragments.iter().filter_map(|f| f.dir.as_ref()) {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = crate::fs::remove_dir_all(dir);
             }
             return Err(err);
         }
@@ -1627,7 +1633,7 @@ impl TimeSeries {
             for (_, piece_seal) in &landed {
                 if let Some(piece_seal) = piece_seal {
                     let dir = self.inner.path.join(piece_seal.start_ts.0.to_string());
-                    let _ = std::fs::remove_dir_all(dir);
+                    let _ = crate::fs::remove_dir_all(dir);
                 }
             }
             return Err(err);
@@ -3018,7 +3024,7 @@ mod tests {
         drop(series);
 
         // Simulate a purge: the node dir is gone but the manifest remembers.
-        std::fs::remove_dir_all(dir.path().join("10")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("10")).unwrap();
         let series = TimeSeries::open(dir.path()).unwrap();
         let manifest = series.manifest();
         assert_eq!(manifest.spans.len(), 1);
@@ -3094,10 +3100,10 @@ mod tests {
         let series = TimeSeries::open(dir.path()).unwrap();
         series.seal_rolled_nodes().unwrap();
         drop(series);
-        std::fs::remove_dir_all(dir.path().join("10")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("10")).unwrap();
         // Drop the resident node too so only remote data overlaps the
         // queried range.
-        std::fs::remove_dir_all(dir.path().join("200")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("200")).unwrap();
 
         let series = TimeSeries::open(dir.path()).unwrap();
         let mut gaps = GapVec::new();
@@ -3157,7 +3163,7 @@ mod tests {
     }
 
     fn staging_dirs(dir: &Path) -> usize {
-        std::fs::read_dir(dir)
+        crate::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .filter(|entry| {
@@ -3336,7 +3342,7 @@ mod tests {
     }
 
     fn data_file_len(dir: &Path, start: i64) -> u64 {
-        std::fs::metadata(dir.join(start.to_string()).join("data"))
+        crate::fs::metadata(dir.join(start.to_string()).join("data"))
             .unwrap()
             .len()
     }
@@ -3367,7 +3373,7 @@ mod tests {
     fn node_sized_before_scaling_opens_and_appends() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("0");
-        std::fs::create_dir_all(&node_dir).unwrap();
+        crate::fs::create_dir_all(&node_dir).unwrap();
         let mut old_index =
             AppendLogWriter::with_size(NODE_SIZE, node_dir.join("index"), Timestamp(0)).unwrap();
         let mut old_data =
@@ -3399,7 +3405,7 @@ mod tests {
     fn full_index_rolls_before_data() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("0");
-        std::fs::create_dir_all(&node_dir).unwrap();
+        crate::fs::create_dir_all(&node_dir).unwrap();
         // A 24-byte header plus room for four timestamps.
         let mut index =
             AppendLogWriter::with_size(24 + 4 * 8, node_dir.join("index"), Timestamp(0)).unwrap();
