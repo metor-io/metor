@@ -25,7 +25,7 @@ panel-web:
   wasm-bindgen --target web --out-dir target/panel_web target/wasm32-unknown-unknown/wasm-release/metor-panel.wasm
   cp libs/metor-panel/web/index.html target/panel_web/
 
-# Serve the browser panel and its TCP tunnel at http://127.0.0.1:2250/.
+# Serve the browser panel and its TCP tunnel at http://127.0.0.1:2280/.
 # Extra args go to panel-tunnel, e.g. `--allow 10.0.0.5` to reach a remote db.
 panel-web-serve *args: panel-web
   cargo run -p panel-tunnel -- --serve target/panel_web {{args}}

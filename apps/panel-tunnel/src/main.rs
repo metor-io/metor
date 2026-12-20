@@ -33,7 +33,7 @@ use tower_http::services::ServeDir;
 #[command(version, about)]
 struct Args {
     /// Address to listen on.
-    #[arg(long, default_value = "127.0.0.1:2250")]
+    #[arg(long, default_value = "127.0.0.1:2280")]
     listen: SocketAddr,
     /// Directory holding the built page (`just panel-web`), served at `/`.
     #[arg(long)]
