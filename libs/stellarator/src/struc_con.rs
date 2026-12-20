@@ -12,8 +12,15 @@ pub trait Joinable<T> {
     fn cancel(self) -> impl Future<Output = Result<(), Error>> + Send + Sync;
 }
 
+/// What a [`Thread`] runs on: an OS thread, or in the browser (which has
+/// none) a task on the page-driven executor.
+#[cfg(not(target_family = "wasm"))]
+type Handle = std::thread::JoinHandle<()>;
+#[cfg(target_family = "wasm")]
+type Handle = crate::JoinHandle<()>;
+
 pub struct Thread<T> {
-    handle: std::thread::JoinHandle<()>,
+    handle: Handle,
     cancel_token: CancelToken,
     rx: OneshotRx<T>,
 }
@@ -47,7 +54,7 @@ pub struct JoinFuture<T, F> {
     #[pin]
     f: F,
     phantom_data: PhantomData<T>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<Handle>,
     cancel_token: CancelToken,
 }
 
@@ -69,7 +76,10 @@ where
         let this = self.project();
         match this.f.poll(cx) {
             Poll::Ready(res) => {
+                #[cfg(not(target_family = "wasm"))]
                 let _ = this.handle.take().unwrap().join();
+                #[cfg(target_family = "wasm")]
+                drop(this.handle.take());
                 Poll::Ready(res.ok_or(Error::JoinFailed))
             }
             Poll::Pending => Poll::Pending,
@@ -77,7 +87,7 @@ where
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 pub fn tokio<T, F, Fut>(f: F) -> Thread<T>
 where
     T: Send + 'static,
@@ -115,7 +125,14 @@ impl ThreadBuilder {
         let (tx, rx) = oneshot::<T>();
         let cancel_token = self.cancel_token.unwrap_or_default();
         let thread_cancel_token = cancel_token.clone();
+        #[cfg(not(target_family = "wasm"))]
         let handle = std::thread::spawn(move || {
+            tx.send(f(thread_cancel_token));
+        });
+        // The browser has no threads: `f` runs as a task, so it must not
+        // block — it holds the page's only thread until it returns.
+        #[cfg(target_family = "wasm")]
+        let handle = crate::spawn(async move {
             tx.send(f(thread_cancel_token));
         });
         Thread {
@@ -131,14 +148,37 @@ impl ThreadBuilder {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = T> + 'static,
     {
-        self.thread(|cancel| {
-            crate::run(move || {
-                future::race(async { Some(f().await) }, async move {
-                    cancel.wait().await;
-                    None
-                })
+        let race = |cancel: CancelToken| {
+            future::race(async { Some(f().await) }, async move {
+                cancel.wait().await;
+                None
             })
-        })
+        };
+        #[cfg(not(target_family = "wasm"))]
+        return self.thread(move |cancel| crate::run(move || race(cancel)));
+        #[cfg(target_family = "wasm")]
+        return self.task(race);
+    }
+
+    /// The browser's stand-in for a thread running its own executor: a task
+    /// on the page-driven one, sharing the page's thread with everything else.
+    #[cfg(target_family = "wasm")]
+    fn task<T, Fut>(self, f: impl FnOnce(CancelToken) -> Fut) -> Thread<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + 'static,
+    {
+        let (tx, rx) = oneshot::<T>();
+        let cancel_token = self.cancel_token.unwrap_or_default();
+        let fut = f(cancel_token.clone());
+        let handle = crate::spawn(async move {
+            tx.send(fut.await);
+        });
+        Thread {
+            handle,
+            rx,
+            cancel_token,
+        }
     }
 
     pub fn stellar_with_cancel<T, F, Fut>(self, f: F) -> Thread<T>
@@ -147,10 +187,13 @@ impl ThreadBuilder {
         F: FnOnce(CancelToken) -> Fut + Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
     {
-        self.thread(|cancel| crate::run(move || f(cancel)))
+        #[cfg(not(target_family = "wasm"))]
+        return self.thread(|cancel| crate::run(move || f(cancel)));
+        #[cfg(target_family = "wasm")]
+        return self.task(f);
     }
 
-    #[cfg(feature = "tokio")]
+    #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
     pub fn tokio<T, F, Fut>(self, f: F) -> Thread<T>
     where
         T: Send + 'static,

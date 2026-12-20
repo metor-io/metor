@@ -12344,6 +12344,7 @@ dependencies = [
  "futures",
  "futures-lite",
  "io-uring",
+ "js-sys",
  "libc",
  "maitake",
  "miette",
@@ -12361,6 +12362,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "waker-fn",
+ "wasm-bindgen",
+ "web-sys",
  "windows-sys 0.52.0",
 ]
 
