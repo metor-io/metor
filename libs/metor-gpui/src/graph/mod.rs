@@ -11,6 +11,10 @@
 //!
 //! An [`editable`](GraphView::editable) view also lets the user draw and delete edges and delete
 //! nodes, and so does the inside of a group whose [`editable`](GraphGroup::editable) is set.
+//!
+//! On a touch screen a tap selects as a click does and a long press opens the menu a right-click
+//! would. A one-finger pan moves the view and a pinch zooms it; the mouse wheel zooms instead.
+//! In an editable view a touch that lands on a port draws a connection from it.
 
 mod edit;
 mod layout;
@@ -19,9 +23,10 @@ mod route;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, Size, Window, canvas, div, point, prelude::*, px, size,
+    App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, HitboxBehavior,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent,
+    Pixels, Point, Render, ScrollEvent, ScrollSource, SharedString, Size, TouchDragEvent,
+    TouchPhase, Window, canvas, div, point, prelude::*, px, size,
 };
 
 pub use edit::GraphItem;
@@ -744,6 +749,16 @@ impl GraphView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
+        // A finger's pan moves the view with it, as a drag with the mouse does; zooming is the
+        // pinch's.
+        if matches!(event.source, ScrollSource::Touch) {
+            self.viewport.scroll.x += f32::from(delta.x);
+            self.viewport.scroll.y += f32::from(delta.y);
+            self.moved |= delta != Point::default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         self.zoom_at(wheel_zoom_factor(delta.y.into()), event.position, cx);
         // The wheel zooms the graph, so whatever it sits in doesn't scroll as well.
         cx.stop_propagation();
@@ -1431,6 +1446,7 @@ impl Render for GraphView {
             )
         };
         let view = cx.entity().downgrade();
+        let touch_view = view.clone();
         div()
             .id("graph-view")
             .track_focus(&self.focus)
@@ -1495,9 +1511,30 @@ impl Render for GraphView {
                                 view.update(cx, |_, cx| cx.notify()).ok();
                             });
                         }
-                        bounds.origin
+                        (
+                            bounds.origin,
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                        )
                     },
-                    move |_, origin, window, _| {
+                    move |_, (origin, hitbox), window, _| {
+                        // A touch drag is offered to the whole window; only one that lands on
+                        // this view, with nothing over it, is the view's to take.
+                        let view = touch_view.clone();
+                        window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble
+                                || (event.phase == TouchPhase::Started
+                                    && !hitbox.is_hovered(window))
+                            {
+                                return;
+                            }
+                            let claimed = view
+                                .update(cx, |view, cx| view.edit_touch_drag(event, cx))
+                                .unwrap_or(false);
+                            if claimed {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        });
                         let radius = px(GROUP_RADIUS * zoom);
                         for (bounds, color) in &fills {
                             let bounds = Bounds::new(

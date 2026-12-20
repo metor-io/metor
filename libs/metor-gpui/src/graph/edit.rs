@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    Context, CursorStyle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, Pixels, Point, point,
-    prelude::*, px,
+    Context, CursorStyle, KeyDownEvent, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    TouchDragEvent, TouchPhase, point, prelude::*, px,
 };
 
 use super::{
@@ -20,12 +20,17 @@ use crate::{Theme, ui_px};
 
 /// Radius around a port that grabs it, in screen pixels at zoom 1 or more.
 const PORT_REACH: f32 = 10.0;
+/// Radius around a port that a touch grabs, in screen pixels at any zoom: a fingertip covers more
+/// than a pointer and can't aim at a port drawn smaller as the graph zooms out.
+const TOUCH_PORT_REACH: f32 = 22.0;
 /// Diameter of a port's mark at zoom 1.
 const PORT_SIZE: f32 = 10.0;
 /// How far from an edge a click still picks it, in screen pixels.
 const EDGE_REACH: f32 = 6.0;
 /// How far the pointer moves before a press is a drag, in screen pixels.
 const SLOP: f32 = 3.0;
+/// How far a touch moves before a press on a port is a drag, in screen pixels: fingers jitter more.
+const TOUCH_SLOP: f32 = 8.0;
 /// Room left around a node scrolled into view, in screen pixels.
 pub(super) const REVEAL_MARGIN: f32 = 16.0;
 /// The furthest an editable graph zooms out to fit, so its labels stay readable. A larger one
@@ -58,6 +63,8 @@ struct Link {
     /// Where the press began and where the pointer is, in window coordinates.
     start: Point<Pixels>,
     pointer: Point<Pixels>,
+    /// How far the pointer moves before the press is a drag.
+    slop: f32,
     /// Whether the pointer has left the press's slop, which makes it a drag and not a click.
     dragged: bool,
     /// The node under the pointer, if it can be the other end.
@@ -65,6 +72,19 @@ struct Link {
 }
 
 impl Link {
+    /// A connection pressed out of `node`'s `port` at `start`, not yet dragged past `slop`.
+    fn new(node: u64, port: Port, start: Point<Pixels>, slop: f32) -> Self {
+        Self {
+            node,
+            port,
+            start,
+            pointer: start,
+            slop,
+            dragged: false,
+            target: None,
+        }
+    }
+
     /// The edge between the drawn node and `other`, as `(from, to)`.
     fn ends(&self, other: u64) -> (u64, u64) {
         match self.port {
@@ -86,10 +106,10 @@ pub(super) struct Editing {
     press: Option<Point<Pixels>>,
 }
 
-/// Whether `b` is further from `a` than a click's jitter.
-fn past_slop(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+/// Whether `b` is further from `a` than `slop`, a press's jitter.
+fn past_slop(a: Point<Pixels>, b: Point<Pixels>, slop: f32) -> bool {
     let d = b - a;
-    f32::from(d.x).hypot(d.y.into()) > SLOP
+    f32::from(d.x).hypot(d.y.into()) > slop
 }
 
 /// Distance from `p` to the nearest point of a polyline.
@@ -311,10 +331,15 @@ impl GraphView {
         Some(point(local.x.into(), local.y.into()))
     }
 
-    /// The port `position` is close enough to grab. The nearest wins.
-    fn port_under(&self, position: Point<Pixels>) -> Option<(u64, Port)> {
+    /// How far from a port the pointer still grabs it, in screen pixels: less as the graph zooms
+    /// out, so neighbouring ports stay apart.
+    fn pointer_reach(&self) -> f32 {
+        PORT_REACH * self.viewport.zoom.min(1.0)
+    }
+
+    /// The port within `reach` screen pixels of `position`. The nearest wins.
+    fn port_under(&self, position: Point<Pixels>, reach: f32) -> Option<(u64, Port)> {
         let local = self.local(position)?;
-        let reach = PORT_REACH * self.viewport.zoom.min(1.0);
         self.scopes()
             .iter()
             .flat_map(|s| s.nodes)
@@ -366,7 +391,7 @@ impl GraphView {
         if self.editing.is_none() {
             return false;
         }
-        let port = self.port_under(event.position);
+        let port = self.port_under(event.position, self.pointer_reach());
         let hit = self.hit_at(event.position);
         let edge = (port.is_none() && hit.is_none())
             .then(|| self.edge_under(event.position))
@@ -375,14 +400,7 @@ impl GraphView {
             return false;
         };
         if let Some((node, port)) = port {
-            editing.link = Some(Link {
-                node,
-                port,
-                start: event.position,
-                pointer: event.position,
-                dragged: false,
-                target: None,
-            });
+            editing.link = Some(Link::new(node, port, event.position, SLOP));
         } else if let Some((from, to)) = edge {
             self.pick(Some(GraphItem::Edge { from, to }), cx);
         } else {
@@ -432,27 +450,36 @@ impl GraphView {
             return false;
         };
         if let Some(press) = editing.press {
-            if event.dragging() && !past_slop(press, event.position) {
+            if event.dragging() && !past_slop(press, event.position, SLOP) {
                 return true;
             }
             editing.press = None;
             return false;
         }
-        let Some(mut link) = editing.link else {
+        if editing.link.is_none() {
             if self.pan.is_none() {
                 self.hover(event.position, cx);
             }
             return false;
-        };
+        }
         // The button came up outside the view.
         if !event.dragging() {
             editing.link = None;
             cx.notify();
             return false;
         }
-        link.pointer = event.position;
-        link.dragged |= past_slop(link.start, event.position);
-        link.target = self.node_under(event.position).filter(|&other| {
+        self.drag_link(event.position, cx);
+        true
+    }
+
+    /// Moves the end of the connection being drawn to `position`, and finds what it would join.
+    fn drag_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(mut link) = self.editing.as_ref().and_then(|e| e.link) else {
+            return;
+        };
+        link.pointer = position;
+        link.dragged |= past_slop(link.start, position, link.slop);
+        link.target = self.node_under(position).filter(|&other| {
             let (from, to) = link.ends(other);
             self.model.can_connect(from, to)
         });
@@ -460,12 +487,61 @@ impl GraphView {
             editing.link = Some(link);
         }
         cx.notify();
-        true
+    }
+
+    /// Handles a direct touch drag. One that starts on a port draws a connection, as a mouse
+    /// drag from the port does, and a release without a drag is a tap on its node. Returns
+    /// whether the view claims the touch: one anywhere else is left to pan the view.
+    ///
+    /// Only ports claim a touch. gpui offers the drag when the finger lands, before it can be a
+    /// long press, so claiming a touch on a node would take away the long press that opens its
+    /// menu; a node's body is also where a pan most often starts. A long press on a port opens
+    /// nothing, which its node's long press makes up for.
+    pub(super) fn edit_touch_drag(
+        &mut self,
+        event: &TouchDragEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editing.is_none() {
+            return false;
+        }
+        let drawing = self.editing.as_ref().is_some_and(|e| e.link.is_some());
+        match event.phase {
+            TouchPhase::Started => {
+                let Some((node, port)) = self.port_under(event.start_position, TOUCH_PORT_REACH)
+                else {
+                    return false;
+                };
+                if let Some(editing) = &mut self.editing {
+                    editing.press = None;
+                    editing.link = Some(Link::new(node, port, event.start_position, TOUCH_SLOP));
+                }
+                cx.notify();
+                true
+            }
+            TouchPhase::Moved if drawing => {
+                self.drag_link(event.position, cx);
+                true
+            }
+            TouchPhase::Ended if drawing => {
+                self.drag_link(event.position, cx);
+                self.edit_mouse_up(cx);
+                true
+            }
+            TouchPhase::Cancelled if drawing => {
+                if let Some(editing) = &mut self.editing {
+                    editing.link = None;
+                }
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Tracks the port or edge under the pointer.
     fn hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let over_port = self.port_under(position).is_some();
+        let over_port = self.port_under(position, self.pointer_reach()).is_some();
         let edge = (!over_port && self.hit_at(position).is_none())
             .then(|| self.edge_under(position))
             .flatten();
@@ -545,7 +621,8 @@ impl GraphView {
     /// The node a port's reach keeps hovered, as a port sticks out of its node.
     pub(super) fn hovered_by_port(&self, position: Point<Pixels>) -> Option<u64> {
         self.editing.as_ref()?;
-        self.port_under(position).map(|(id, _)| id)
+        self.port_under(position, self.pointer_reach())
+            .map(|(id, _)| id)
     }
 
     /// The pointer's shape over the view.
@@ -696,7 +773,10 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use gpui::{
+        Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
+        TouchEvent, TouchId, VisualTestContext,
+    };
 
     use super::super::{EdgeStyle, GraphEdge, GraphGroup, GraphNode, GroupButton, GroupFooter};
     use super::*;
@@ -769,6 +849,30 @@ mod tests {
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    }
+
+    /// Finger `id` down at `from`, moved to `to` in two steps, then lifted there.
+    fn swipe(id: u64, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        let steps = [
+            (TouchPhase::Started, from),
+            (TouchPhase::Moved, from + (to - from) / 2.0),
+            (TouchPhase::Moved, to),
+            (TouchPhase::Ended, to),
+        ];
+        for (phase, position) in steps {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(id),
+                phase,
+                position,
+                predicted_position: None,
+                force: None,
+            });
+        }
+    }
+
+    /// The view's scroll and zoom.
+    fn view_of(view: &Entity<GraphView>, cx: &mut VisualTestContext) -> (Point<f32>, f32) {
+        view.read_with(cx, |v, _| (v.viewport.scroll, v.viewport.zoom))
     }
 
     #[test]
@@ -846,6 +950,64 @@ mod tests {
         assert_eq!(events.take(), []);
         cx.simulate_click(empty, Modifiers::default());
         assert_eq!(events.take(), [GraphEvent::Selected(None)]);
+    }
+
+    #[gpui::test]
+    fn a_touch_from_a_port_draws_a_connection(cx: &mut TestAppContext) {
+        let (view, events, cx) = editor(model(3, &[(1, 2)]), cx);
+        let (from, to) = (port(&view, 2, Port::Out, cx), center(&view, 3, cx));
+        let before = view_of(&view, cx);
+        swipe(1, from, to, cx);
+        assert_eq!(events.take(), [GraphEvent::Connect { from: 2, to: 3 }]);
+        assert_eq!(view_of(&view, cx), before, "a claimed touch doesn't pan");
+        // A finger is less precise than a pointer: a touch a little off the port still takes it,
+        // and lifting it without a drag taps the node.
+        let near = port(&view, 1, Port::Out, cx) + point(px(12.0), px(4.0));
+        swipe(2, near, near + point(px(2.0), px(1.0)), cx);
+        assert_eq!(
+            events.take(),
+            [
+                GraphEvent::Selected(Some(GraphItem::Node(1))),
+                GraphEvent::NodeClicked(1)
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_touch_elsewhere_pans_and_the_wheel_zooms(cx: &mut TestAppContext) {
+        let (view, events, cx) = editor(model(3, &[(1, 2)]), cx);
+        let node = center(&view, 1, cx);
+        let empty = node + point(px(0.0), px(120.0));
+        for (id, from) in [(1, empty), (2, node)] {
+            let (scroll, zoom) = view_of(&view, cx);
+            swipe(id, from, from + point(px(60.0), px(0.0)), cx);
+            let (moved, zoomed) = view_of(&view, cx);
+            assert!(moved.x > scroll.x, "{moved:?} after {scroll:?}");
+            assert_eq!(zoomed, zoom, "a pan doesn't zoom");
+        }
+        assert_eq!(events.take(), []);
+        let (_, zoom) = view_of(&view, cx);
+        cx.simulate_event(ScrollEvent {
+            position: empty,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-50.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        assert_ne!(view_of(&view, cx).1, zoom, "the wheel zooms");
+    }
+
+    #[gpui::test]
+    fn a_read_only_graph_never_claims_a_touch(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|_, cx| GraphView::new(model(2, &[(1, 2)]), cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let from = view.read_with(cx, |v, _| window_point(v, v.port_at(1, Port::Out).unwrap()));
+        let (scroll, _) = view_of(&view, cx);
+        swipe(1, from, from + point(px(60.0), px(0.0)), cx);
+        assert!(view_of(&view, cx).0.x > scroll.x, "the touch pans");
     }
 
     #[gpui::test]
