@@ -21,9 +21,7 @@ use bevy::{
         RenderPlugin,
         gpu_readback::ReadbackComplete,
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
-        renderer::{
-            RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
-        },
+        renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue},
         settings::{RenderCreation, RenderResources},
     },
 };

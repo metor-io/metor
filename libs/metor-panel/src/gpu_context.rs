@@ -14,6 +14,10 @@
 
 use std::sync::{Arc, OnceLock};
 
+/// The browser's context, once [`GpuContext::init`] has made it.
+#[cfg(target_family = "wasm")]
+static WEB_CTX: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
+
 /// Process-wide wgpu handles, created lazily on first [`GpuContext::get`].
 pub struct GpuContext {
     pub instance: wgpu::Instance,
@@ -27,7 +31,11 @@ impl GpuContext {
     /// (typical of headless CI hosts); views should fall back to a no-GPU path
     /// rather than panic.
     pub fn get() -> Option<Arc<GpuContext>> {
+        #[cfg(target_family = "wasm")]
+        return WEB_CTX.get().cloned().flatten();
+        #[cfg(not(target_family = "wasm"))]
         static CTX: OnceLock<Option<Arc<GpuContext>>> = OnceLock::new();
+        #[cfg(not(target_family = "wasm"))]
         CTX.get_or_init(|| match pollster::block_on(Self::create()) {
             Ok(ctx) => Some(Arc::new(ctx)),
             Err(e) => {
@@ -41,6 +49,24 @@ impl GpuContext {
             }
         })
         .clone()
+    }
+
+    /// Start creating the context in the browser, where adapter and device
+    /// requests are promises nothing can block on. Until it is ready,
+    /// [`Self::get`] returns `None` and GPU views draw nothing; they ask
+    /// again each frame.
+    #[cfg(target_family = "wasm")]
+    pub fn init() {
+        drop(stellarator::spawn(async {
+            let ctx = match Self::create().await {
+                Ok(ctx) => Some(Arc::new(ctx)),
+                Err(e) => {
+                    tracing::error!(%e, "WebGPU init failed — plots and the 3D viewer are disabled");
+                    None
+                }
+            };
+            let _ = WEB_CTX.set(ctx);
+        }));
     }
 
     async fn create() -> Result<GpuContext, String> {
