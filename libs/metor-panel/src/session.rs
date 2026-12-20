@@ -3,7 +3,7 @@
 //! plus the per-peer cache a single-peer mirror reopens next time.
 use gpui::App;
 use metor_db::DB;
-use metor_db::scratch::{self, ScratchDir};
+use metor_db::scratch::ScratchDir;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,9 +42,11 @@ const IMPORT_PREFIX: &str = "metor-open-";
 /// Removes the temporary session directories that crashed or killed panels
 /// left behind, on a background thread so startup doesn't wait for it.
 pub(crate) fn sweep_stale() {
+    // The browser's in-memory tree starts empty: nothing to sweep.
+    #[cfg(not(target_family = "wasm"))]
     std::thread::spawn(|| {
-        scratch::sweep(SESSION_PREFIX);
-        scratch::sweep(IMPORT_PREFIX);
+        metor_db::scratch::sweep(SESSION_PREFIX);
+        metor_db::scratch::sweep(IMPORT_PREFIX);
     });
 }
 

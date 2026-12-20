@@ -92,7 +92,7 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 pub(crate) fn atomic_write(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), Error> {
     let tmp = dir.join(format!(
         "{file_name}.{}.{:08x}.tmp",
-        std::process::id(),
+        crate::fs::process_id(),
         fastrand::u32(..)
     ));
     let mut file = File::create(&tmp)?;

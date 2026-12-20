@@ -28,8 +28,13 @@ use crate::dynamic::ops::replay::{ReplayPlan, replay};
 /// lands anything, and the size of the stretch a plot sees appear at once.
 pub const CHUNK_SAMPLES: usize = 65_536;
 /// Frames one job emits before handing the rest back to the queue, so a
-/// year-wide window never monopolises the thread.
+/// year-wide window never monopolises the thread. In the browser the
+/// "thread" is the page's, so a job is a slice short enough not to drop
+/// frames.
+#[cfg(not(target_family = "wasm"))]
 pub const JOB_BUDGET: usize = 1_000_000;
+#[cfg(target_family = "wasm")]
+pub const JOB_BUDGET: usize = 20_000;
 /// Requests waiting; past this the oldest is dropped — the newest view wins.
 const QUEUE_CAP: usize = 64;
 /// How long a stretch the inputs could not fill stays out of the queue.
@@ -54,8 +59,19 @@ struct Inner {
     db: Arc<DB>,
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// What the browser's serve task waits on in place of `wake`.
+    #[cfg(target_family = "wasm")]
+    woken: stellarator::sync::WaitQueue,
     stopped: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Inner {
+    fn notify(&self) {
+        self.wake.notify_one();
+        #[cfg(target_family = "wasm")]
+        self.woken.wake_all();
+    }
 }
 
 /// The backfill service. Cheap to clone — a shared handle.
@@ -98,7 +114,7 @@ impl Backfiller {
             plan,
         });
         drop(queue);
-        self.0.wake.notify_one();
+        self.0.notify();
     }
 
     /// Start a service thread computing into `db`.
@@ -107,15 +123,22 @@ impl Backfiller {
             db,
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
+            #[cfg(target_family = "wasm")]
+            woken: stellarator::sync::WaitQueue::new(),
             stopped: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
         let served = inner.clone();
-        let thread = std::thread::Builder::new()
-            .name("backfill".into())
-            .spawn(move || serve(served))
-            .expect("spawn the backfill thread");
-        *inner.thread.lock().unwrap() = Some(thread);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let thread = std::thread::Builder::new()
+                .name("backfill".into())
+                .spawn(move || serve(served))
+                .expect("spawn the backfill thread");
+            *inner.thread.lock().unwrap() = Some(thread);
+        }
+        #[cfg(target_family = "wasm")]
+        drop(stellarator::spawn(serve_task(served)));
         Backfiller(inner)
     }
 
@@ -123,7 +146,8 @@ impl Backfiller {
         let mut queue = self.0.queue.lock().unwrap();
         self.0.stopped.store(true, Ordering::Release);
         queue.waiting.clear();
-        self.0.wake.notify_one();
+        drop(queue);
+        self.0.notify();
     }
 
     pub(crate) fn join(&self) -> std::io::Result<()> {
@@ -136,6 +160,7 @@ impl Backfiller {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn serve(inner: Arc<Inner>) {
     loop {
         let request = {
@@ -151,6 +176,39 @@ fn serve(inner: Arc<Inner>) {
                 queue = inner.wake.wait(queue).unwrap();
             }
         };
+        serve_one(&inner, request);
+    }
+}
+
+/// [`serve`] as a task on the page's executor, yielding between jobs.
+#[cfg(target_family = "wasm")]
+async fn serve_task(inner: Arc<Inner>) {
+    loop {
+        let ready = inner
+            .woken
+            .wait_for(|| {
+                inner.stopped.load(Ordering::Acquire)
+                    || !inner.queue.lock().unwrap().waiting.is_empty()
+            })
+            .await;
+        if ready.is_err() || inner.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let request = {
+            let mut queue = inner.queue.lock().unwrap();
+            let Some(request) = queue.waiting.pop_front() else {
+                continue;
+            };
+            queue.in_flight = Some((request.component, request.range.clone()));
+            request
+        };
+        serve_one(&inner, request);
+        stellarator::yield_now().await;
+    }
+}
+
+fn serve_one(inner: &Inner, request: Request) {
+    {
         let key = (request.component, request.range.clone());
         let emitted = match fill_until(
             &inner.db,
