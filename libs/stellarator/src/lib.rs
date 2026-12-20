@@ -7,22 +7,28 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub mod poll;
 #[cfg(target_os = "linux")]
 pub mod uring;
+#[cfg(target_family = "wasm")]
+pub mod web;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 type DefaultReactor = poll::PollingReactor;
 #[cfg(target_os = "linux")]
 type DefaultReactor = uring::UringReactor;
+#[cfg(target_family = "wasm")]
+type DefaultReactor = web::WebReactor;
 
 pub use stellarator_buf as buf;
+#[cfg(not(target_family = "wasm"))]
 pub mod fs;
 pub mod io;
 pub mod net;
+#[cfg(not(target_family = "wasm"))]
 pub mod os;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 pub mod serial;
 pub mod struc_con;
 pub mod time;
@@ -32,7 +38,7 @@ mod noop_waker;
 
 use maitake::{scheduler::ExternalWaker, task::TaskRef, time::Timer};
 use pin_project::pin_project;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub(crate) use poll as reactor;
 #[cfg(target_os = "linux")]
 pub(crate) use uring as reactor;
@@ -130,6 +136,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<rustix::io::Errno> for Error {
     fn from(err: rustix::io::Errno) -> Self {
         Error::Io(std::io::Error::from_raw_os_error(err.raw_os_error()))
@@ -314,6 +321,8 @@ impl Executor {
         f(unsafe { &*exec })
     }
 
+    // The browser reactor has no IO state for ops to reach.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn with_reactor<R>(f: impl for<'a> FnOnce(&'a mut DefaultReactor) -> R) -> R {
         Self::with(|exec| {
             let mut reactor = exec
@@ -326,6 +335,7 @@ impl Executor {
 
     /// Like [`Self::with_reactor`], but a no-op when the executor is gone or
     /// the reactor is busy — for drop paths that may run during teardown.
+    #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn try_with_reactor(f: impl for<'a> FnOnce(&'a mut DefaultReactor)) {
         let exec = EXEC.try_with(Cell::get).unwrap_or(std::ptr::null());
@@ -351,15 +361,24 @@ where
     F: Future + 'static,
     F::Output: Send + 'static,
 {
-    JoinHandle(Executor::with(|exec| {
+    let handle = JoinHandle(Executor::with(|exec| {
         let handle = exec.scheduler.spawn(f);
         exec.track(handle.task_ref());
         handle
-    }))
+    }));
+    // A spawn doesn't go through the scheduler's external waker, and in the
+    // browser nothing else would turn the executor to poll the new task.
+    #[cfg(target_family = "wasm")]
+    web::request_turn();
+    handle
 }
 
 pub fn sleep(duration: Duration) -> maitake::time::Sleep<'static> {
     let timer: &'static Timer = unsafe { &*Executor::with(|e| &e.timer as *const _) };
+    // The driver only arms a browser timeout for deadlines it saw at the end
+    // of a turn; one set from outside a turn needs a turn to be noticed.
+    #[cfg(target_family = "wasm")]
+    web::request_turn();
     timer.sleep(duration)
 }
 
