@@ -23,7 +23,6 @@ use bevy::{
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::{
             RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
-            WgpuWrapper,
         },
         settings::{RenderCreation, RenderResources},
     },
@@ -43,10 +42,10 @@ pub(super) fn build_app() -> SubApps {
 
     let render_resources = RenderResources(
         RenderDevice::from(ctx.device.clone()),
-        RenderQueue(Arc::new(WgpuWrapper::new(ctx.queue.clone()))),
-        RenderAdapterInfo(WgpuWrapper::new(ctx.adapter.get_info())),
-        RenderAdapter(Arc::new(WgpuWrapper::new(ctx.adapter.clone()))),
-        RenderInstance(Arc::new(WgpuWrapper::new(ctx.instance.clone()))),
+        RenderQueue::new(ctx.queue.clone()),
+        RenderAdapterInfo::new(ctx.adapter.get_info()),
+        RenderAdapter::new(ctx.adapter.clone()),
+        RenderInstance::new(ctx.instance.clone()),
     );
 
     let mut app = App::new();

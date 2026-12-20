@@ -220,6 +220,7 @@ impl RenderTarget {
             format: TARGET_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let unpadded = width * 4;
@@ -286,6 +287,7 @@ fn msaa_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureVie
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
@@ -3197,6 +3199,7 @@ mod tests {
                 format: TARGET_FORMAT,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             #[cfg(target_os = "macos")]
             let device = gpu.ctx.device.clone();

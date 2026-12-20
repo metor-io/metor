@@ -140,8 +140,10 @@ impl Slot {
                     format: TARGET_FORMAT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::TextureUses::UNINITIALIZED,
+                false,
             )
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
