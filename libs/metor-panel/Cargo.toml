@@ -46,7 +46,7 @@ metor-expr.path = "../metor-expr"
 wasmi = { version = "1.1", default-features = false, features = ["std"] }
 # Shares a device with Bevy, so it must be the wgpu (and glam) the Bevy rev
 # below is built on. See CLAUDE.md, "wgpu and Bevy".
-wgpu = "30"
+wgpu = "31"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 image = "0.25"
@@ -55,7 +55,7 @@ fast_image_resize = "6"
 # Image widgets carry their bytes inline so a target-shipped preset works on
 # a panel that has never seen the target's filesystem.
 base64 = "0.22"
-glam = "0.33"
+glam = "0.34"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 # std::time's clocks panic in the browser; this is std's natively.
 web-time = "1"
@@ -66,7 +66,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 dirs.workspace = true
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "5036d978a294a3fbb1c42bf005d6a255e2978a74", default-features = false, features = [
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "538d9c128c2d69eeb023065ed78a769e37c6d6be", default-features = false, features = [
     "std",
     # Core rendering
     "bevy_asset",
@@ -111,7 +111,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2",
     "rustls-tls-native-roots",
 ] }
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "5036d978a294a3fbb1c42bf005d6a255e2978a74", default-features = false, features = [
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "538d9c128c2d69eeb023065ed78a769e37c6d6be", default-features = false, features = [
     "multi_threaded",
 ] }
 
