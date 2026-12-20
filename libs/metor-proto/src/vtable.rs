@@ -784,10 +784,7 @@ impl<Ops: Buf<Op>, Data: Buf<u8>, Fields: Buf<Field>> VTable<Ops, Data, Fields> 
         f: &mut dyn FnMut(RealizedField<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
         let schema = schema.as_ref().ok_or(Error::SchemaNotFound)?;
-        // NOTE(sphw): bogan version of zerocopy::transmute_ref; see the original
-        // realize_fields for the upstream zerocopy issue this works around.
-        let shape: &[usize] =
-            <[usize]>::ref_from_bytes(schema.dim.as_bytes()).map_err(Error::from)?;
+        let shape: &[usize] = crate::schema::usize_dims(schema.dim);
         let offset = ctx.base + field.offset.to_index();
         let view = if let Some(table) = table {
             let data = table
