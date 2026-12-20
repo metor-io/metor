@@ -55,6 +55,18 @@ const TITLEBAR_HEIGHT: f32 = 36.0;
 /// events, pending-edit flushes). They're queued into `pending_*` fields and
 /// drained inside `render` so entity creation always happens on the render
 /// thread with access to [`Window`] for focus transfer.
+/// What a queued connection picker is for.
+enum PickerFor {
+    /// Adding targets to `session` (else the one on screen). `require`
+    /// keeps it up until something connects: the first-open case.
+    Targets {
+        require: bool,
+        session: Option<Session>,
+    },
+    /// Starting a new session, shown in this window.
+    NewSession,
+}
+
 pub(crate) struct AppRoot {
     tiles: Entity<TileGroup>,
     /// This window's own instances of the consumer-supplied overlays. Built
@@ -88,11 +100,9 @@ pub(crate) struct AppRoot {
     transient: Option<Entity<metor_gpui::chord::Transient>>,
     /// The connection picker, present only while open, mirroring `inspector`.
     connection_picker: Option<Entity<crate::connections::ConnectionPicker>>,
-    /// Queued picker open; `true` means the picker must stay up until
-    /// something connects (the first-open case), and a session is the one
-    /// it adds a target to (else the one on screen). Drained in `render`
-    /// like the other pending requests so focus transfer has a `Window`.
-    pending_connection_picker: Option<(bool, Option<Session>)>,
+    /// Queued picker open, drained in `render` like the other pending
+    /// requests so focus transfer has a `Window`.
+    pending_connection_picker: Option<PickerFor>,
     /// A session heading's menu, waiting for `render` to open it.
     pending_session_menu: Option<(Session, Point<Pixels>)>,
     /// Every open session's connections, watched so the sidebar's headings
@@ -140,7 +150,10 @@ impl AppRoot {
             cx.observe(session.connections(), |_, _, cx| cx.notify())
                 .detach();
             if show_picker_if_disconnected && session.connections().read(cx).active().is_empty() {
-                pending_connection_picker = Some((true, None));
+                pending_connection_picker = Some(PickerFor::Targets {
+                    require: true,
+                    session: None,
+                });
             }
         }
         let overlays = build_overlays(cx);
@@ -306,7 +319,27 @@ impl AppRoot {
         {
             return;
         }
-        self.pending_connection_picker = Some((false, None));
+        self.pending_connection_picker = Some(PickerFor::Targets {
+            require: false,
+            session: None,
+        });
+        cx.notify();
+    }
+
+    fn open_new_session_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = crate::connections::try_global(cx) else {
+            return;
+        };
+        let parent_focus = self.focus_handle.clone();
+        let tiles = self.tiles.downgrade();
+        let picker = cx.new(|cx| {
+            let mut picker =
+                crate::connections::ConnectionPicker::for_new_session(store, tiles, cx);
+            picker.set_parent_focus(parent_focus);
+            picker
+        });
+        picker.focus_handle(cx).focus(window, cx);
+        self.connection_picker = Some(picker);
         cx.notify();
     }
 
@@ -350,7 +383,10 @@ impl AppRoot {
                 "Add target…",
                 Arc::new(move |_, cx| {
                     let _ = root.update(cx, |root, cx| {
-                        root.pending_connection_picker = Some((false, Some(add.clone())));
+                        root.pending_connection_picker = Some(PickerFor::Targets {
+                            require: false,
+                            session: Some(add.clone()),
+                        });
                         cx.notify();
                     });
                 }),
@@ -722,8 +758,12 @@ impl Render for AppRoot {
             self.focus_handle.focus(window, cx);
         }
 
-        if let Some((require_connection, session)) = self.pending_connection_picker.take() {
-            self.open_connection_picker(require_connection, session, window, cx);
+        match self.pending_connection_picker.take() {
+            Some(PickerFor::Targets { require, session }) => {
+                self.open_connection_picker(require, session, window, cx)
+            }
+            Some(PickerFor::NewSession) => self.open_new_session_picker(window, cx),
+            None => {}
         }
 
         if let Some((item, pane, position)) = self.pending_inspector_request.take() {
@@ -1173,12 +1213,37 @@ impl AppRoot {
     ) -> gpui::AnyElement {
         use crate::tiles::tab_bar;
         let width = tab_bar::sidebar_width(cx);
+        let new_session = crate::connections::try_global(cx).map(|_| {
+            div()
+                .id("new-session")
+                .debug_selector(|| "new-session".into())
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(metor_gpui::CONTROL_HEIGHT))
+                .rounded(px(metor_gpui::CONTROL_RADIUS))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_primary))
+                .child(metor_gpui::Icon::Add.svg(13.0, theme.text_secondary))
+                .tooltip(|_, cx| metor_gpui::TooltipText::build("New session".into(), cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pending_connection_picker = Some(PickerFor::NewSession);
+                    cx.notify();
+                }))
+        });
         let header = self.window_drag_area(
             div()
                 .id("tab-sidebar-header")
                 .w_full()
                 .h(px(TITLEBAR_HEIGHT))
-                .flex_shrink_0(),
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(6.0))
+                .children(new_session),
             window,
             cx,
         );
@@ -1289,7 +1354,8 @@ impl AppRoot {
     }
 
     /// The titlebar's session list: each open session's name, which shows
-    /// it here, a "+" for a new tab in it, and its menu on right-click.
+    /// it here, a "+" for a new tab in it, and its menu on right-click; then
+    /// "Connect…" to start another.
     fn render_session_switcher(
         &self,
         position: Point<Pixels>,
@@ -1328,9 +1394,21 @@ impl AppRoot {
                     });
                     cx.notify();
                 }));
+            let status = session
+                .connections()
+                .read(cx)
+                .active()
+                .first()
+                .map(|connection| connection.status());
             card = card.child(
                 metor_gpui::row::row_base(ix, session == shown, cx)
                     .debug_selector(move || format!("session-switcher-{ix}"))
+                    .when_some(status, |row, status| {
+                        row.child(metor_gpui::Icon::Dot.svg(
+                            7.0,
+                            crate::tiles::session_header::status_color(&status, &theme),
+                        ))
+                    })
                     .child(
                         metor_gpui::row::row_label(session.name(cx), theme.text_primary)
                             .flex_1()
@@ -1355,6 +1433,18 @@ impl AppRoot {
                     })),
             );
         }
+        if crate::connections::try_global(cx).is_some() {
+            let ix = Session::all(cx).len();
+            card = card.child(metor_gpui::menu::menu_separator(cx)).child(
+                metor_gpui::menu::menu_item(ix, "Connect…", false, cx)
+                    .debug_selector(|| "session-switcher-connect".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session_switcher = None;
+                        this.pending_connection_picker = Some(PickerFor::NewSession);
+                        cx.notify();
+                    })),
+            );
+        }
         metor_gpui::menu::floating(
             ("session-switcher-open", self.switcher_openings),
             Some(position + gpui::point(px(0.0), px(12.0))),
@@ -1362,59 +1452,6 @@ impl AppRoot {
             card,
             cx,
         )
-    }
-
-    /// The titlebar's identity: which system(s) this panel is looking at.
-    /// Sits on the left like an editor's project breadcrumb; clicking opens
-    /// the connection dialog.
-    fn render_connection_segment(
-        &self,
-        theme: &metor_gpui::Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        use crate::connections::ConnectionStatus;
-
-        let summary = crate::connections::try_global(cx).map(|_| {
-            let session = self.session(cx);
-            let active = session.connections().read(cx).active();
-            let label: SharedString = match active {
-                [] => SharedString::new_static("not connected"),
-                [only] => only.target.name.clone(),
-                many => SharedString::from(format!("{} systems", many.len())),
-            };
-            // The dot shows the worst status so a degraded mirror is
-            // visible even while other connections are healthy.
-            let worst = active
-                .iter()
-                .map(|c| match c.status() {
-                    ConnectionStatus::Failed(_) => 2,
-                    ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => 1,
-                    _ => 0,
-                })
-                .max();
-            let dot = match worst {
-                None => theme.text_tertiary,
-                Some(2) => theme.error_accent,
-                Some(1) => theme.text_secondary,
-                Some(_) => theme.control_active,
-            };
-            (label, dot)
-        });
-        let Some((label, dot)) = summary else {
-            return div().into_any_element();
-        };
-
-        Self::titlebar_segment(theme, "connection-segment")
-            .child(metor_gpui::Icon::Dot.svg(7.0, dot))
-            .child(label)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    this.pending_connection_picker = Some((false, None));
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
     }
 
     fn render_titlebar(
@@ -1462,20 +1499,18 @@ impl AppRoot {
         // Occluded so these controls win the non-client hit-test: without it,
         // Windows resolves clicks over the segments to the surrounding
         // titlebar drag area (HTCAPTION) and drags the window instead of
-        // clicking. Left: the panel's identity — what it's connected to.
-        // With tabs in the sidebar, the traffic lights sit above it.
-        let traffic_lights = cfg!(target_os = "macos") && placement == TabPlacement::Top;
-        let left = div()
-            .occlude()
-            .flex()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .pl(px(if traffic_lights { 78.0 } else { 8.0 }))
-            .child(match placement {
-                TabPlacement::Top => self.render_session_segment(theme, cx),
-                TabPlacement::Side => self.render_connection_segment(theme, cx),
-            });
+        // clicking. Left, with tabs along the top: the session on screen.
+        // With tabs in the sidebar, its headings name the sessions instead.
+        let left = (placement == TabPlacement::Top).then(|| {
+            div()
+                .occlude()
+                .flex()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 8.0 }))
+                .child(self.render_session_segment(theme, cx))
+        });
         let tabs = div()
             .flex()
             .flex_1()
@@ -1657,7 +1692,7 @@ impl AppRoot {
             .flex()
             .flex_row()
             .items_center()
-            .child(left)
+            .children(left)
             .child(tabs)
             .child(right)
             .when(
@@ -2153,6 +2188,10 @@ impl PanelApp {
         } = self;
 
         let db = db.expect("session selected before DB services start");
+        cx.set_global(SessionDefaults {
+            storage: storage.clone(),
+            lookback: session_lookback,
+        });
         let session = Session::new(db.clone(), cx);
         session.install(cx);
         cx.set_global(RunningDatabase(session.clone(), offline));
@@ -2369,7 +2408,7 @@ impl PanelApp {
         cx.spawn(async move |cx| {
             if let (Some(window), Some(workspace)) = (window.await, workspace) {
                 let _ = window.update(cx, |_, _, cx| {
-                    crate::workspace::restore_workspace(&workspace, session, cx);
+                    crate::workspace::restore_workspace(&workspace, session, None, cx);
                 });
             }
         })
@@ -2395,6 +2434,55 @@ pub(crate) fn key_binding(
 
 struct RunningDatabase(Session, bool);
 impl gpui::Global for RunningDatabase {}
+
+/// What a session opened after startup is built with: the app's storage
+/// rules and default time-range lookback.
+struct SessionDefaults {
+    storage: metor_db::storage::StorageConfig,
+    lookback: std::time::Duration,
+}
+impl gpui::Global for SessionDefaults {}
+
+pub(crate) fn session_storage_config(cx: &App) -> metor_db::storage::StorageConfig {
+    cx.try_global::<SessionDefaults>()
+        .map(|defaults| defaults.storage.clone())
+        .unwrap_or_default()
+}
+
+/// Start a session from inside the app on the storage its picker chose,
+/// connect it to `target`, and show it in `tiles`' window: the target's
+/// saved layout when it has one (its first window here), else a new tab.
+pub(crate) fn open_session(
+    storage: crate::session::SessionStorage,
+    db: Arc<DB>,
+    target: ConnectionTarget,
+    tiles: &Entity<TileGroup>,
+    cx: &mut App,
+) -> Session {
+    let (config, lookback) = cx
+        .try_global::<SessionDefaults>()
+        .map(|d| (d.storage.clone(), d.lookback))
+        .unwrap_or_default();
+    let evicts = storage.is_cache();
+    let session = Session::new(db, cx);
+    session.install(cx);
+    session
+        .temporal()
+        .update(cx, |c, cx| c.set_session_lookback(lookback, cx));
+    crate::session::init(&session, Some(storage), None, None, cx);
+    if evicts {
+        crate::eviction::spawn(&session, config.eviction, cx);
+    }
+    let id = target.id.clone();
+    if let Some(store) = crate::connections::try_global(cx) {
+        store.update(cx, |store, cx| store.connect(target, &session, cx));
+    }
+    if let Some(layout) = crate::connections::persist::load_layout(&id) {
+        crate::workspace::restore_workspace(&layout, session.clone(), Some(tiles), cx);
+    }
+    tiles.update(cx, |tiles, cx| tiles.show_session(&session, cx));
+    session
+}
 
 fn initialize_appearance(
     themes: Vec<metor_gpui::Theme>,
@@ -3026,6 +3114,56 @@ mod window_tests {
         let menu = cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
         assert!(menu, "the session menu opens");
         cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), b, "without switching"));
+    }
+
+    /// New sessions start from the picker: "Connect…" in the titlebar's
+    /// session list with tabs on top, the sidebar's top "+" with them at
+    /// the side, where the titlebar names no session.
+    #[gpui::test]
+    fn the_switcher_and_the_sidebar_plus_start_a_session(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (store, _) = crate::connections::ConnectionsStore::prepare(cx);
+            crate::connections::ConnectionsStore::activate(store, cx);
+        });
+        let (_tiles, window) = open(1, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let picker = |cx: &mut VisualTestContext| {
+            cx.read(|cx| window.read(cx).unwrap().connection_picker.is_some())
+        };
+
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("new-session").is_none(), "no sidebar");
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let connect = cx
+            .debug_bounds("session-switcher-connect")
+            .unwrap()
+            .center();
+        cx.simulate_click(connect, Default::default());
+        cx.run_until_parked();
+        assert!(picker(cx));
+        assert!(
+            cx.debug_bounds("session-switcher").is_none(),
+            "the list closes"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!picker(cx));
+
+        cx.update(|_, cx| {
+            let mut config = cx.global::<crate::config::PanelConfig>().clone();
+            config.tab_placement = TabPlacement::Side;
+            cx.set_global(config);
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("session-segment").is_none());
+        let plus = cx.debug_bounds("new-session").unwrap().center();
+        cx.simulate_click(plus, Default::default());
+        cx.run_until_parked();
+        assert!(picker(cx));
     }
 
     #[gpui::test]

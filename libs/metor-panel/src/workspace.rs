@@ -304,8 +304,14 @@ pub(crate) fn parse_workspace(json: &str) -> Result<WorkspaceLayout, LoadError> 
 /// window's tree replaces the session's tabs in the first open panel
 /// window, the second in the second, and every saved window past the open
 /// ones opens at its saved bounds. Other sessions' tabs stay where they are.
-/// Returns whether the first tree loaded.
-pub(crate) fn restore_workspace(json: &str, session: crate::Session, cx: &mut App) -> bool {
+/// `first`, when given, takes the first saved window in place of the
+/// first open one. Returns whether the first tree loaded.
+pub(crate) fn restore_workspace(
+    json: &str,
+    session: crate::Session,
+    first: Option<&Entity<TileGroup>>,
+    cx: &mut App,
+) -> bool {
     let workspace = match parse_workspace(json) {
         Ok(workspace) => workspace,
         Err(err) => {
@@ -325,6 +331,12 @@ pub(crate) fn restore_workspace(json: &str, session: crate::Session, cx: &mut Ap
         })
         .unwrap_or_default();
     open.sort_by_key(|(id, _)| *id);
+    if let Some(first) = first
+        && let Some(at) = open.iter().position(|(_, tiles)| tiles == first)
+    {
+        let first = open.remove(at);
+        open.insert(0, first);
+    }
     let mut loaded = false;
     for (n, saved) in workspace.windows.into_iter().enumerate() {
         if let Some((_, tiles)) = open.get(n) {
@@ -502,7 +514,7 @@ mod tests {
             window
                 .update(cx, |root, window, cx| {
                     // This is exactly the lease held by recording-open startup.
-                    assert!(restore_workspace(&json, session.clone(), cx));
+                    assert!(restore_workspace(&json, session.clone(), None, cx));
                     assert_eq!(tiles_for(window, cx).unwrap(), root.tiles().clone());
                     assert!(window_in_hand(window, cx).is_some());
                 })
