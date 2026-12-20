@@ -5,7 +5,7 @@
 //! `<name>_ret_ptr()` — and whole results are compared elementwise against
 //! nox at fixed shapes.
 
-use nox::{ArrayRepr, Const, ReprMonad, Tensor};
+use nox::{Array, Const};
 use wasmi::{Instance, Store, Val};
 
 use super::{build, instantiate, reject};
@@ -101,12 +101,12 @@ pub(super) fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
-fn nox3(v: [f64; 3]) -> Tensor<f64, Const<3>, ArrayRepr> {
+fn nox3(v: [f64; 3]) -> Array<f64, Const<3>> {
     v.into()
 }
 
-fn nox_values<const N: usize>(t: Tensor<f64, Const<N>, ArrayRepr>) -> Vec<f64> {
-    t.into_inner().view().buf().to_vec()
+fn nox_values<const N: usize>(t: Array<f64, Const<N>>) -> Vec<f64> {
+    t.as_slice().to_vec()
 }
 
 #[test]
@@ -186,8 +186,8 @@ fn a_scalar_broadcasts_against_a_tensor() {
     driver.run().unwrap();
     let got = driver.read(3);
 
-    let k = Tensor::<f64, Const<3>, ArrayRepr>::from([2.5, 2.5, 2.5]);
-    let one = Tensor::<f64, Const<3>, ArrayRepr>::from([1.0, 1.0, 1.0]);
+    let k = Array::<f64, Const<3>>::from([2.5, 2.5, 2.5]);
+    let one = Array::<f64, Const<3>>::from([1.0, 1.0, 1.0]);
     let want = nox_values(nox3(v) * k + one);
     assert_eq!(bits(&got), bits(&want));
 }
@@ -399,7 +399,7 @@ fn the_inner_product_and_sum_agree_with_nox() {
     driver.write(0, &a);
     driver.write(1, &b);
     driver.run().unwrap();
-    let want = nox3(a).dot(&nox3(b)).into_inner().view().buf()[0];
+    let want = nox3(a).dot(&nox3(b));
     assert_eq!(driver.read_scalar().to_bits(), want.to_bits());
 
     let wasm = build("def total(v: Tensor[f64, 3]) -> f64:\n    return sum(v)\n");
@@ -436,10 +436,9 @@ fn matrix_products_agree_with_nox() {
         &[&m, &v],
         2,
     );
-    let nm: Tensor<f64, (Const<2>, Const<3>), ArrayRepr> =
-        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].into();
-    let nv: Tensor<f64, Const<3>, ArrayRepr> = v.into();
-    let want = nm.dot(&nv).into_inner().view().buf().to_vec();
+    let nm: Array<f64, (Const<2>, Const<3>)> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].into();
+    let nv: Array<f64, Const<3>> = v.into();
+    let want = nm.dot(&nv).as_slice().to_vec();
     assert_eq!(bits(&got), bits(&want));
 
     let a = [1.0f64, 2.0, 3.0, 4.0];
@@ -451,9 +450,9 @@ fn matrix_products_agree_with_nox() {
         &[&a, &b],
         4,
     );
-    let na: Tensor<f64, (Const<2>, Const<2>), ArrayRepr> = [[1.0, 2.0], [3.0, 4.0]].into();
-    let nb: Tensor<f64, (Const<2>, Const<2>), ArrayRepr> = [[5.0, 6.0], [7.0, 8.0]].into();
-    let want = na.dot(&nb).into_inner().view().buf().to_vec();
+    let na: Array<f64, (Const<2>, Const<2>)> = [[1.0, 2.0], [3.0, 4.0]].into();
+    let nb: Array<f64, (Const<2>, Const<2>)> = [[5.0, 6.0], [7.0, 8.0]].into();
+    let want = na.dot(&nb).as_slice().to_vec();
     assert_eq!(bits(&got), bits(&want));
 }
 
@@ -539,7 +538,7 @@ fn a_realistic_tensor_program_agrees_with_nox() {
     let no = nox3(omega);
     let nk = nox3(gain);
     let magnitude = libm::sqrt(sequential_dot(&omega, &omega));
-    let spread = Tensor::<f64, Const<3>, ArrayRepr>::from([magnitude; 3]);
+    let spread = Array::<f64, Const<3>>::from([magnitude; 3]);
     let want = nox_values(-(nk * no) * spread);
     assert_eq!(bits(&got), bits(&want));
 }
@@ -552,9 +551,7 @@ fn sequential_dot(a: &[f64], b: &[f64]) -> f64 {
     acc
 }
 
-/// A contraction is a sequential sum, not a fused one — nox's `dot` reaches
-/// faer's FMA and core wasm has no FMA instruction to answer with. Pinned so
-/// the divergence stays a known fact.
+/// A contraction is a sequential sum, matching nox's rank-1 `dot` bit-for-bit.
 #[test]
 fn a_contraction_is_not_fused() {
     let v = [0.01f64, -0.02, 0.005];
@@ -565,18 +562,7 @@ fn a_contraction_is_not_fused() {
     let compiled = driver.read_scalar();
 
     assert_eq!(compiled.to_bits(), sequential_dot(&v, &v).to_bits());
-
-    let fused = nox3(v).dot(&nox3(v)).into_inner().view().buf()[0];
-    assert_ne!(
-        compiled.to_bits(),
-        fused.to_bits(),
-        "if nox stopped fusing, this note and the harness docs are stale"
-    );
-    assert_eq!(
-        fused.to_bits(),
-        v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2]))
-            .to_bits()
-    );
+    assert_eq!(compiled.to_bits(), nox3(v).dot(&nox3(v)).to_bits());
 }
 
 #[test]

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use nox::{ArrayRepr, Const, ReprMonad, Tensor};
+use nox::{Array, Const};
 use wasmi::{Instance, Store, Val};
 
 use super::instantiate;
@@ -207,7 +207,7 @@ pub(super) fn refuse(source: &str, table: &Table) -> String {
     }
 }
 
-fn nox3(v: [f64; 3]) -> Tensor<f64, Const<3>, ArrayRepr> {
+fn nox3(v: [f64; 3]) -> Array<f64, Const<3>> {
     v.into()
 }
 
@@ -251,7 +251,7 @@ def watchdog(imu: Imu) -> Rate:
     assert_eq!(run.eval(0), 0);
 
     let squared = nox3(omega) * nox3(omega);
-    let want = squared.into_inner().view().buf().iter().sum::<f64>().sqrt();
+    let want = squared.as_slice().iter().sum::<f64>().sqrt();
     assert_eq!(run.scalar("rate").to_bits(), want.to_bits());
     assert!(run.flag("hot"));
 }
@@ -315,9 +315,7 @@ def rate(omega_b, rpm) -> f64:
 
     let squared = nox3(omega) * nox3(omega);
     let want = squared
-        .into_inner()
-        .view()
-        .buf()
+        .as_slice()
         .iter()
         .fold(0.0, |acc, v| acc + v)
         .sqrt()
@@ -519,12 +517,7 @@ def watchdog(imu: Imu) -> Rate:
 
     let scaled = nox3(omega) * nox3([2.0; 3]) - nox3(accel);
     let squared = scaled * scaled;
-    let want = squared
-        .into_inner()
-        .view()
-        .buf()
-        .iter()
-        .fold(0.0, |acc, v| acc + v);
+    let want = squared.as_slice().iter().fold(0.0, |acc, v| acc + v);
     assert_eq!(run.scalar("rate").to_bits(), want.to_bits());
-    assert_eq!(run.flag("hot"), scaled.into_inner().view().buf()[0] < 0.0);
+    assert_eq!(run.flag("hot"), scaled.as_slice()[0] < 0.0);
 }

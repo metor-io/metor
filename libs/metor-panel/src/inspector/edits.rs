@@ -5,7 +5,6 @@ use metor_db::DB;
 use metor_proto::types::Msg;
 use metor_proto::types::{ComponentId, ElementValue, Timestamp};
 use metor_proto_wkt::{ComponentValue, UpdateComponent};
-use nox::ArrayBuf;
 
 use crate::dynamic::tensor::TypedScalar;
 use crate::inspector::rows::{CommandRow, DefaultActionRow, InspectorRow, NavRow};
@@ -380,9 +379,9 @@ pub fn upsert_string_value(
     };
     let bytes = text.as_bytes();
     if let ComponentValue::U8(arr) = &mut value
-        && bytes.len() <= arr.buf.as_buf().len().saturating_sub(1)
+        && bytes.len() <= arr.as_slice().len().saturating_sub(1)
     {
-        let slot = arr.buf.as_mut_buf();
+        let slot = arr.as_mut_slice();
         for (i, cell) in slot.iter_mut().enumerate() {
             *cell = *bytes.get(i).unwrap_or(&0);
         }
@@ -489,17 +488,17 @@ fn build_updated_value_typed(
 
 fn set_element_typed(value: &mut ComponentValue, idx: usize, element: ElementValue) -> Option<()> {
     match (value, element) {
-        (ComponentValue::U8(a), ElementValue::U8(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::U16(a), ElementValue::U16(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::U32(a), ElementValue::U32(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::U64(a), ElementValue::U64(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::I8(a), ElementValue::I8(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::I16(a), ElementValue::I16(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::I32(a), ElementValue::I32(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::I64(a), ElementValue::I64(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::Bool(a), ElementValue::Bool(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::F32(a), ElementValue::F32(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
-        (ComponentValue::F64(a), ElementValue::F64(v)) => *a.buf.as_mut_buf().get_mut(idx)? = v,
+        (ComponentValue::U8(a), ElementValue::U8(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::U16(a), ElementValue::U16(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::U32(a), ElementValue::U32(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::U64(a), ElementValue::U64(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::I8(a), ElementValue::I8(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::I16(a), ElementValue::I16(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::I32(a), ElementValue::I32(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::I64(a), ElementValue::I64(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::Bool(a), ElementValue::Bool(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::F32(a), ElementValue::F32(v)) => *a.as_mut_slice().get_mut(idx)? = v,
+        (ComponentValue::F64(a), ElementValue::F64(v)) => *a.as_mut_slice().get_mut(idx)? = v,
         _ => return None,
     }
     Some(())

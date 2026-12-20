@@ -1,7 +1,7 @@
 //! The frames the systems exchange.
 
 use metor_fsw_3::Timestamp;
-use nox::{ArrayRepr, Matrix6};
+use nox::Matrix6;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -104,7 +104,7 @@ pub struct AttitudeEstimate {
     /// Estimated gyro bias (rad/s).
     pub b_hat_b: V3,
     /// Error covariance over attitude and gyro bias.
-    pub p: Matrix6<f64, ArrayRepr>,
+    pub p: Matrix6<f64>,
 }
 
 /// What nav's last update fused and what it gated.

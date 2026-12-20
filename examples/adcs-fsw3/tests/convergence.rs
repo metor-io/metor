@@ -93,7 +93,7 @@ fn watch(
     record.track.push(body.tracking_error(&target));
     if let Ok(Some(estimate)) = estimate.latest() {
         let error = body.q_b_eci.angular_distance(&estimate.q_hat_b_eci);
-        record.estimate.push(error.into_buf().abs());
+        record.estimate.push(error.abs());
     }
 }
 

@@ -8277,7 +8277,6 @@ dependencies = [
  "serde",
  "smallvec 1.16.0",
  "thiserror 2.0.20",
- "typenum",
  "zerocopy",
 ]
 

@@ -1476,7 +1476,7 @@ mod tests {
     use nox::array::ArrayViewExt;
     use std::collections::HashMap;
 
-    use nox::{Array, ArrayBuf, Dyn};
+    use nox::{Array, Dyn};
     use zerocopy::{Immutable, IntoBytes};
 
     use crate::{
@@ -1553,10 +1553,10 @@ mod tests {
         let mut sink = TestSink::default();
         v.apply(foo.as_bytes(), &mut sink).unwrap().unwrap();
         let test = sink.f32_components.get(&ComponentId::new("test")).unwrap();
-        assert_eq!(test.buf.as_buf(), &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(test.as_slice(), &[1.0, 2.0, 3.0, 4.0]);
 
         let bar = sink.f64_components.get(&ComponentId::new("bar")).unwrap();
-        assert_eq!(bar.buf.as_buf(), &[5.0]);
+        assert_eq!(bar.as_slice(), &[5.0]);
         assert_eq!(sink.timestamp, Some(foo.timestamp));
     }
 
@@ -1594,7 +1594,7 @@ mod tests {
         let mut sink = TestSink::default();
         v.apply(outer.as_bytes(), &mut sink).unwrap().unwrap();
         let value = sink.f64_components.get(&ComponentId::new("value")).unwrap();
-        assert_eq!(value.buf.as_buf(), &[7.0]);
+        assert_eq!(value.as_slice(), &[7.0]);
         assert_eq!(sink.timestamp, Some(Timestamp(4242)));
     }
 

@@ -17,7 +17,7 @@ use metor_fsw_3::coordinator::{
     BuildOptions, Clock, Coordinator, CoordinatorConfig, InputConfig, PortRef, SystemConfig,
 };
 use metor_fsw_3::{Input, system};
-use nox::{ArrayRepr, Matrix3};
+use nox::Matrix3;
 
 /// Cycles per run, 30 s at 120 Hz.
 const CYCLES: u64 = 3600;
@@ -40,22 +40,19 @@ fn watch(
     let (Ok(Some(body)), Ok(Some(estimate))) = (body.latest(), estimate.latest()) else {
         return;
     };
-    let error: f64 = body
-        .q_b_eci
-        .angular_distance(&estimate.q_hat_b_eci)
-        .into_buf();
+    let error: f64 = body.q_b_eci.angular_distance(&estimate.q_hat_b_eci);
     let d = estimate.q_hat_b_eci.inverse() * body.q_b_eci;
     let [x, y, z, w] = d.0.into_buf();
     let e = [x, y, z].map(|c| 2.0 * c * w.signum());
     let p = estimate.p.into_buf();
-    let p_tt = Matrix3::<f64, ArrayRepr>::from_buf([
+    let p_tt = Matrix3::<f64>::from_buf([
         [p[0][0], p[0][1], p[0][2]],
         [p[1][0], p[1][1], p[1][2]],
         [p[2][0], p[2][1], p[2][2]],
     ]);
     let nees = p_tt.try_inverse().map_or(f64::NAN, |inv| {
         let e = V3::from_buf(e);
-        e.dot(&inv.dot(&e)).into_buf()
+        e.dot(&inv.dot(&e))
     });
     state.0.borrow_mut().push((error.abs(), nees));
 }

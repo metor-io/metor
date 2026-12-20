@@ -10,7 +10,7 @@ use adcs_contracts::{
     inertia_diag, target_for,
 };
 use metor_fsw_3::{AlarmCell, AlarmSpec, Alarms, Input, Output, Timestamp, system};
-use nox::{Quaternion, tensor};
+use nox::{Quaternion, array};
 
 /// Stored wheel momentum the magnetorquers have not unloaded.
 const WHEEL_MOMENTUM: AlarmSpec = AlarmSpec::warning("wheel_momentum").debounce(5);
@@ -30,8 +30,8 @@ pub struct CtrlSystem {
 
 impl CtrlSystem {
     pub fn new(p: CtrlParams) -> Self {
-        let q = tensor![p.q_weight, p.q_weight, p.q_weight];
-        let r = tensor![p.r_weight, p.r_weight, p.r_weight];
+        let q = array![p.q_weight, p.q_weight, p.q_weight];
+        let r = array![p.r_weight, p.r_weight, p.r_weight];
         let lqr = metor_adcs::yang_lqr::YangLQR::new(inertia_diag(), q, q, r);
         Self {
             lqr,

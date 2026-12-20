@@ -11,7 +11,7 @@
 //! the reference is drawn from three places and each is deliberate:
 //!
 //! - **`f64` arithmetic and the ops nox has** — `+ - * /`, `sqrt`, `sin`,
-//!   `cos`, `asin`, `acos`, `atan2` — go through `Scalar<f64, ArrayRepr>`,
+//!   `cos`, `asin`, `acos`, `atan2` — go through `Scalar<f64>`,
 //!   nox's rank-0 tensor. This is the fixed-shape path, which the M0 spike
 //!   established is the correct one; the `Dyn` path is not used here or
 //!   anywhere else in this crate.
@@ -40,18 +40,18 @@
 //! place, and `tensors::a_contraction_is_not_fused` pins exactly that so it
 //! stays a known fact rather than a later surprise.
 
-use nox::{Array, ArrayRepr, ReprMonad, Scalar, Tensor};
+use nox::Scalar;
 
 use super::{build, call_f64};
 
-/// A rank-0 nox tensor — the oracle's scalar.
-pub(super) fn nox_scalar(v: f64) -> Scalar<f64, ArrayRepr> {
-    Tensor::from_inner(Array::from(v))
+/// A rank-0 nox array — the oracle's scalar.
+pub(super) fn nox_scalar(v: f64) -> Scalar<f64> {
+    Scalar::from(v)
 }
 
 /// Read a nox scalar back out.
-pub(super) fn nox_value(t: Scalar<f64, ArrayRepr>) -> f64 {
-    t.into_inner().view().buf()[0]
+pub(super) fn nox_value(t: Scalar<f64>) -> f64 {
+    t.into_buf()
 }
 
 /// Compile an `f64` expression, run it under wasmi, and require it to equal

@@ -15,7 +15,7 @@
 //! batched shapes nox has nothing to offer at all, so the reference is written
 //! out here.
 
-use nox::{ArrayRepr, Const, ReprMonad, Tensor};
+use nox::{Array, Const};
 
 use super::tensors::{Driver, annotation_of, bits, evaluate, reaches_kernels};
 use super::{build, reject};
@@ -185,14 +185,9 @@ fn matrix_products_agree_with_nox() {
         &[&m, &v],
         2,
     );
-    let nm: Tensor<f64, (Const<2>, Const<3>), ArrayRepr> =
-        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].into();
-    let nv: Tensor<f64, Const<3>, ArrayRepr> = v.into();
-    assert_eq!(
-        bits(&got),
-        bits(nm.dot(&nv).into_inner().view().buf()),
-        "matrix times vector"
-    );
+    let nm: Array<f64, (Const<2>, Const<3>)> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].into();
+    let nv: Array<f64, Const<3>> = v.into();
+    assert_eq!(bits(&got), bits(nm.dot(&nv).as_slice()), "matrix times vector");
 
     let a = [1.0f64, 2.0, 3.0, 4.0];
     let b = [5.0f64, 6.0, 7.0, 8.0];
@@ -203,9 +198,9 @@ fn matrix_products_agree_with_nox() {
         &[&a, &b],
         4,
     );
-    let na: Tensor<f64, (Const<2>, Const<2>), ArrayRepr> = [[1.0, 2.0], [3.0, 4.0]].into();
-    let nb: Tensor<f64, (Const<2>, Const<2>), ArrayRepr> = [[5.0, 6.0], [7.0, 8.0]].into();
-    assert_eq!(bits(&got), bits(na.dot(&nb).into_inner().view().buf()));
+    let na: Array<f64, (Const<2>, Const<2>)> = [[1.0, 2.0], [3.0, 4.0]].into();
+    let nb: Array<f64, (Const<2>, Const<2>)> = [[5.0, 6.0], [7.0, 8.0]].into();
+    assert_eq!(bits(&got), bits(na.dot(&nb).as_slice()));
 }
 
 /// A vector on the left is promoted to a row and the row is dropped again, so

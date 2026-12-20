@@ -1,14 +1,14 @@
 //! The vector update: one sequential Joseph-form pass from the prior, gated
 //! on the fit residuals.
 
-use nox::{ArrayRepr, Const, Matrix, Vector, tensor};
+use nox::{Const, Matrix, Vector, array};
 
 use super::{M6, Quat, State, UpdateCounts, V3, V6, VectorObs};
 
-type V2 = Vector<f64, 2, ArrayRepr>;
-type M2 = Matrix<f64, 2, 2, ArrayRepr>;
-type M2x6 = Matrix<f64, 2, 6, ArrayRepr>;
-type M6x2 = Matrix<f64, 6, 2, ArrayRepr>;
+type V2 = Vector<f64, 2>;
+type M2 = Matrix<f64, 2, 2>;
+type M2x6 = Matrix<f64, 2, 6>;
+type M6x2 = Matrix<f64, 6, 2>;
 
 /// The most observations one update considers; later ones count as gated.
 pub const MAX_OBS: usize = 64;
@@ -49,7 +49,7 @@ impl Mask {
 }
 
 fn is_valid(o: &VectorObs) -> bool {
-    let finite = |v: V3| v.into_buf().iter().all(|x| x.is_finite());
+    let finite = |v: V3| v.as_slice().iter().all(|x| x.is_finite());
     finite(o.body) && finite(o.reference) && o.sigma.is_finite() && o.sigma > 0.0
 }
 
@@ -160,7 +160,7 @@ fn fit_d2(e: &Estimate, o: &VectorObs) -> f64 {
         return f64::NAN;
     };
     let nu = m.residual(o.body);
-    nu.dot(&c_inv.dot(&nu)).into_buf()
+    nu.dot(&c_inv.dot(&nu))
 }
 
 /// `c` if both its eigenvalues are at least [`RESIDUAL_FLOOR`]`·σ²`, else
@@ -173,7 +173,6 @@ fn floor_residual(c: M2, sigma: f64) -> M2 {
     if mean - spread >= floor {
         return c;
     }
-    // Shift both eigenvalues up so the smaller one sits on the floor.
     c + M2::eye() * (floor - (mean - spread))
 }
 
@@ -196,13 +195,12 @@ impl Tangent {
         let mut e = [0.0; 3];
         e[least] = 1.0;
         let t1 = body_r.cross(&V3::from_buf(e));
-        let n: f64 = t1.norm().into_buf();
+        let n = t1.norm();
         if n.is_nan() || n <= 0.0 {
             return None;
         }
         let t1 = t1 * (1.0 / n);
         let t2 = body_r.cross(&t1);
-        // tᵀ[b×] = (t × b)ᵀ, with t1 × b = −t2 and t2 × b = t1.
         let [a0, a1, a2] = (t2 * -1.0).into_buf();
         let [c0, c1, c2] = t1.into_buf();
         let h = Matrix::from_buf([[a0, a1, a2, 0.0, 0.0, 0.0], [c0, c1, c2, 0.0, 0.0, 0.0]]);
@@ -217,10 +215,7 @@ impl Tangent {
     /// The measured `body` less the predicted vector, across it.
     fn residual(&self, body: V3) -> V2 {
         let e = body - self.body_r;
-        tensor![
-            e.dot(&self.basis[0]).into_buf(),
-            e.dot(&self.basis[1]).into_buf()
-        ]
+        array![e.dot(&self.basis[0]), e.dot(&self.basis[1])]
     }
 }
 
@@ -244,7 +239,7 @@ fn fuse(p: &mut M6, dx: &mut V6, q_inv: Quat, o: &VectorObs) {
 fn finite_inverse(m: M2) -> Option<M2> {
     m.try_inverse()
         .ok()
-        .filter(|m| m.into_buf().as_flattened().iter().all(|x| x.is_finite()))
+        .filter(|m| m.as_slice().iter().all(|x| x.is_finite()))
 }
 
 /// The Joseph-form update `(I − KH)P(I − KH)ᵀ + KRKᵀ`, symmetrised.

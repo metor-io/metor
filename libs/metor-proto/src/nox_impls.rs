@@ -6,9 +6,7 @@ use crate::{
     types::ComponentView,
     util::concat_str,
 };
-use nox::{
-    Array, ArrayRepr, ConstDim, Dim, Field, OwnedRepr, ReprMonad, Tensor, array::ArrayViewExt,
-};
+use nox::{Array, ConstDim, Dim, Field, array::ArrayViewExt};
 
 macro_rules! impl_array {
     ($ty:tt, $prim:tt) => {
@@ -40,68 +38,59 @@ impl_array!(u64, U64);
 impl_array!(bool, Bool);
 
 macro_rules! impl_spatial_ty {
-    ($ty:ty; $elem:tt) => {
-        impl<$elem> FromComponentView for $ty
+    ($ty:ident, $len:literal) => {
+        impl<T> FromComponentView for nox::$ty<T>
         where
-            $elem: Field,
-            $ty: ReprMonad<ArrayRepr>,
-            Array<<$ty as ReprMonad<ArrayRepr>>::Elem, <$ty as ReprMonad<ArrayRepr>>::Dim>:
-                FromComponentView,
+            T: Field,
+            nox::Vector<T, $len>: FromComponentView,
         {
             fn from_component_view(view: ComponentView<'_>) -> Result<Self, Error> {
-                let arr = Array::from_component_view(view)?;
-                Ok(<$ty>::from_inner(arr))
+                let inner = nox::Vector::<T, $len>::from_component_view(view)?;
+                Ok(nox::$ty { inner })
             }
         }
 
-        impl<$elem> AsComponentView for $ty
+        impl<T> AsComponentView for nox::$ty<T>
         where
-            $elem: Field,
-            $ty: ReprMonad<ArrayRepr>,
-            Array<<$ty as ReprMonad<ArrayRepr>>::Elem, <$ty as ReprMonad<ArrayRepr>>::Dim>:
-                AsComponentView,
+            T: Field,
+            nox::Vector<T, $len>: AsComponentView,
         {
             fn as_component_view(&self) -> ComponentView<'_> {
-                self.inner().as_component_view()
+                self.inner.as_component_view()
             }
         }
     };
 }
 
-impl_spatial_ty!(nox::SpatialMotion<T, ArrayRepr>; T);
-impl_spatial_ty!(nox::SpatialTransform<T, ArrayRepr>; T);
-impl_spatial_ty!(nox::SpatialForce<T, ArrayRepr>; T);
-impl_spatial_ty!(nox::SpatialInertia<T, ArrayRepr>; T);
-impl_spatial_ty!(nox::Quaternion<T, ArrayRepr>; T);
+impl_spatial_ty!(SpatialMotion, 6);
+impl_spatial_ty!(SpatialTransform, 7);
+impl_spatial_ty!(SpatialForce, 6);
+impl_spatial_ty!(SpatialInertia, 7);
 
-impl<T, D> FromComponentView for nox::Tensor<T, D, ArrayRepr>
+impl<T> FromComponentView for nox::Quaternion<T>
 where
     T: Field,
-    D: Dim + ConstDim,
-    nox::Tensor<T, D, ArrayRepr>: ReprMonad<ArrayRepr>,
-    Array<T, D>: FromComponentView,
+    nox::Vector<T, 4>: FromComponentView,
 {
     fn from_component_view(view: ComponentView<'_>) -> Result<Self, Error> {
-        let arr = Array::from_component_view(view)?;
-        Ok(<nox::Tensor<T, D, ArrayRepr>>::from_inner(arr))
+        let inner = nox::Vector::<T, 4>::from_component_view(view)?;
+        Ok(nox::Quaternion(inner))
     }
 }
 
-impl<T, D> AsComponentView for nox::Tensor<T, D, ArrayRepr>
+impl<T> AsComponentView for nox::Quaternion<T>
 where
     T: Field,
-    D: Dim,
-    Array<T, D>: AsComponentView,
+    nox::Vector<T, 4>: AsComponentView,
 {
     fn as_component_view(&self) -> ComponentView<'_> {
-        self.inner().as_component_view()
+        self.0.as_component_view()
     }
 }
 
-impl<T, R> Component for nox::SpatialTransform<T, R>
+impl<T> Component for nox::SpatialTransform<T>
 where
     T: Field + PrimTypeElem,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("spatial_transform_", T::PRIM_TYPE.as_str());
 
@@ -111,10 +100,9 @@ where
     }
 }
 
-impl<T, R> Component for nox::SpatialMotion<T, R>
+impl<T> Component for nox::SpatialMotion<T>
 where
     T: Field + PrimTypeElem,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("spatial_motion_", T::PRIM_TYPE.as_str());
 
@@ -124,10 +112,9 @@ where
     }
 }
 
-impl<T, R> Component for nox::SpatialForce<T, R>
+impl<T> Component for nox::SpatialForce<T>
 where
     T: Field + PrimTypeElem,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("spatial_force_", T::PRIM_TYPE.as_str());
 
@@ -137,10 +124,9 @@ where
     }
 }
 
-impl<T, R> Component for nox::SpatialInertia<T, R>
+impl<T> Component for nox::SpatialInertia<T>
 where
     T: Field + PrimTypeElem,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("spatial_inertia_", T::PRIM_TYPE.as_str());
 
@@ -150,10 +136,9 @@ where
     }
 }
 
-impl<T, R> Component for nox::Quaternion<T, R>
+impl<T> Component for nox::Quaternion<T>
 where
     T: Field + PrimTypeElem,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("quaternion_", T::PRIM_TYPE.as_str());
 
@@ -163,11 +148,10 @@ where
     }
 }
 
-impl<T, D, R> Component for Tensor<T, D, R>
+impl<T, D> Component for Array<T, D>
 where
     T: Field + PrimTypeElem,
     D: Dim + ConstDim,
-    R: OwnedRepr,
 {
     const NAME: &'static str = concat_str!("tensor_", T::PRIM_TYPE.as_str());
 
