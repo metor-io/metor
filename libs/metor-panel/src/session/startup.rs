@@ -125,6 +125,11 @@ pub(crate) fn open(mut app: PanelApp, path: Option<PathBuf>, cx: &mut App) {
 /// Close the startup window once the session's own is open. Where the app quits with its last
 /// window, closing it any sooner could end the app.
 fn close_once(started: gpui::Task<()>, window: &Window, cx: &mut App) {
+    // In the browser the session's window is this one, its root swapped.
+    if cfg!(target_family = "wasm") {
+        started.detach();
+        return;
+    }
     let this = window.window_handle();
     cx.spawn(async move |cx| {
         started.await;

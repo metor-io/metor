@@ -2712,7 +2712,11 @@ fn torn_size(source: &DragSource, window: &Window, cx: &App) -> gpui::Size<Pixel
 /// `source` unless the picker is holding it open. Deferred, so it can run
 /// mid-dispatch.
 pub(crate) fn close_if_emptied(source: gpui::AnyWindowHandle, cx: &mut App) {
-    let Some(source) = source.downcast::<AppRoot>() else {
+    // The browser's one window never closes.
+    if cfg!(target_family = "wasm") {
+        return;
+    }
+    let Some(source) = crate::workspace::as_panel_window(source, cx) else {
         return;
     };
     cx.defer(move |cx| {
