@@ -23,7 +23,11 @@ pub fn temp_dir() -> std::path::PathBuf {
     #[cfg(not(target_family = "wasm"))]
     return std::env::temp_dir();
     #[cfg(target_family = "wasm")]
-    return std::path::PathBuf::from("/tmp");
+    {
+        // The tree starts empty; callers create entries under this.
+        let _ = create_dir_all("/tmp");
+        std::path::PathBuf::from("/tmp")
+    }
 }
 
 /// This process's id, for naming temporary files and owning locks. The
