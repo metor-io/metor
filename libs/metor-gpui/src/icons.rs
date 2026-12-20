@@ -132,6 +132,7 @@ icons! {
     FileRenamed => "file_renamed",
     ExternalLink => "external_link",
     Copy => "copy",
+    Trash => "trash",
 }
 
 impl Icon {

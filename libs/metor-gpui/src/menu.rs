@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::row::{ROW_HEIGHT, row_base, row_label};
-use crate::{Icon, SURFACE_BLUR, motion, theme};
+use crate::{Icon, SURFACE_BLUR, Switch, motion, theme};
 
 /// Corner radius of a floating inspector, as the panel's.
 pub const MENU_RADIUS: f32 = 6.0;
@@ -72,6 +72,40 @@ pub fn menu_item(
                     .child(Icon::Check.svg(12.0, theme.text_secondary)),
             )
         })
+}
+
+/// A [`menu_item`] led by `icon`.
+pub fn menu_icon_item(
+    ix: usize,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = theme(cx);
+    row_base(ix, false, cx).child(
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(icon.svg(12.0, theme.text_secondary))
+            .child(row_label(label, theme.text_primary)),
+    )
+}
+
+/// A row that turns `label` on and off, with a switch at its end, for menus that pick several
+/// things. The menu stays open as they are picked.
+pub fn menu_switch(ix: usize, label: impl Into<SharedString>, on: bool, cx: &App) -> Stateful<Div> {
+    let theme = theme(cx);
+    row_base(ix, false, cx)
+        .gap(px(16.0))
+        .child(row_label(label, theme.text_primary).relative())
+        .child(
+            Switch::new(on, 14.0, cx)
+                // Each needs an id of its own to slide by.
+                .apply(div().id(("menu-switch", ix)).relative(), &theme),
+        )
 }
 
 /// `card` at `position`, in window coordinates, or where it is laid out when `None`, drawn above

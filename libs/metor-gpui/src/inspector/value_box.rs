@@ -28,7 +28,7 @@ const PADDING: f32 = HEIGHT / 3.0;
 
 /// Hover-group name set on every value box, so the scrubber's handle inside
 /// it can appear on hover.
-pub(crate) const HOVER_GROUP: &str = "value-box";
+pub const HOVER_GROUP: &str = "value-box";
 
 /// A row's value in a fixed-width box, built by a row and drawn with
 /// [`render`](Self::render).

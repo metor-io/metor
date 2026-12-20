@@ -358,6 +358,14 @@ impl Theme {
         self.text_secondary
     }
 
+    /// The filled part of a scrubber, over its `bg_secondary` box. Derived
+    /// from the text colour so it reads against the box and against the
+    /// surfaces around it (an inspector's `bg_elevated`, a selected row's
+    /// `selection_bg`) in light themes and dark.
+    pub fn scrub_fill(&self) -> Hsla {
+        Self::dim(self.text_primary, 0.2)
+    }
+
     /// How much of a sidebar's tint covers the native blurred backdrop behind it.
     pub const BACKDROP_TINT: f32 = 0.7;
 
@@ -417,14 +425,6 @@ impl Theme {
     /// The color of a lifecycle state.
     pub fn state_color(&self, tone: StateTone) -> Hsla {
         self.state_colors().color(tone)
-    }
-
-    /// The filled part of a scrubber, over its `bg_secondary` box. Derived
-    /// from the text colour so it reads against the box and against the
-    /// surfaces around it (an inspector's `bg_elevated`, a selected row's
-    /// `selection_bg`) in light themes and dark.
-    pub fn scrub_fill(&self) -> Hsla {
-        Self::dim(self.text_primary, 0.2)
     }
 
     /// A theme token at reduced alpha, for tints and dimmed borders derived from accent colors

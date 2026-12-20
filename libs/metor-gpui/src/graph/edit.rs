@@ -25,6 +25,9 @@ const EDGE_REACH: f32 = 6.0;
 const SLOP: f32 = 3.0;
 /// Room left around a node scrolled into view, in screen pixels.
 const REVEAL_MARGIN: f32 = 16.0;
+/// The furthest an editable graph zooms out to fit, so its labels stay readable. A larger one
+/// scrolls to what is selected instead.
+pub(super) const MIN_FIT: f32 = 0.6;
 /// Opacity of the nodes a connection being drawn can't reach.
 pub(super) const REFUSED_OPACITY: f32 = 0.4;
 
@@ -133,7 +136,8 @@ impl GraphView {
     /// [`GraphEvent::Delete`].
     ///
     /// The view also follows the graph as it grows: it fits it again after each change of
-    /// structure until the user pans or zooms, and from then on scrolls to what is selected.
+    /// structure until the user pans or zooms. Once the graph doesn't fit, or the user has moved
+    /// the view, it scrolls to what is selected.
     pub fn editable(mut self) -> Self {
         self.editing = Some(Editing::default());
         self
@@ -173,12 +177,18 @@ impl GraphView {
         }
     }
 
-    /// Scrolls top-level node `id` into view, if the user has moved the view off it.
-    fn reveal(&mut self, id: u64) {
-        let (Some(bounds), Some(rect), true) = (self.bounds, self.rect_of(id), self.moved) else {
+    /// Scrolls top-level node `id` into view, if it isn't there.
+    pub(super) fn reveal(&mut self, id: u64) {
+        let (Some(bounds), Some(rect)) = (self.bounds, self.rect_of(id)) else {
             return;
         };
         let zoom = self.viewport.zoom;
+        let extent = self.extent();
+        let fits = extent.x * zoom <= bounds.size.width.into()
+            && extent.y * zoom <= bounds.size.height.into();
+        if fits && !self.moved {
+            return;
+        }
         let at = self.viewport.to_screen(point(rect.x, rect.y));
         // A node larger than the view shows its start.
         let shift = |at: f32, size: f32, view: f32| {
@@ -295,6 +305,34 @@ impl GraphView {
             return false;
         }
         cx.notify();
+        true
+    }
+
+    /// Asks for the menu of the node or edge under the pointer. Returns whether there was one.
+    pub(super) fn edit_secondary_down(
+        &mut self,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editing.is_none() {
+            return false;
+        }
+        let node = self
+            .node_under(event.position)
+            .or(self.hovered_by_port(event.position));
+        let item = match node {
+            Some(id) => Some(GraphItem::Node(id)),
+            None if self.hit_at(event.position).is_some() => None,
+            None => self
+                .edge_under(event.position)
+                .map(|(from, to)| GraphItem::Edge { from, to }),
+        };
+        let Some(item) = item else {
+            return false;
+        };
+        self.pick(Some(item), cx);
+        cx.emit(GraphEvent::ItemMenu(item, event.position));
+        cx.stop_propagation();
         true
     }
 
@@ -712,6 +750,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn right_clicks_ask_for_a_menu(cx: &mut TestAppContext) {
+        let (view, events, cx) = editor(model(2, &[(1, 2)]), cx);
+        let node = center(&view, 2, cx);
+        let (a, b) = (port(&view, 1, Port::Out, cx), port(&view, 2, Port::In, cx));
+        let right = |at, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        };
+        right(node, cx);
+        let item = GraphItem::Node(2);
+        assert_eq!(
+            events.take(),
+            [
+                GraphEvent::Selected(Some(item)),
+                GraphEvent::ItemMenu(item, node)
+            ]
+        );
+        let middle = a + (b - a) / 2.0;
+        right(middle, cx);
+        let item = GraphItem::Edge { from: 1, to: 2 };
+        assert_eq!(
+            events.take(),
+            [
+                GraphEvent::Selected(Some(item)),
+                GraphEvent::ItemMenu(item, middle)
+            ]
+        );
+        right(node + point(px(0.0), px(120.0)), cx);
+        assert_eq!(events.take(), []);
+    }
+
+    /// Scrolling a page moves the wheel over the view, which zoomed it out with nothing to see.
+    #[gpui::test]
+    fn zooming_an_empty_view_is_forgotten(cx: &mut TestAppContext) {
+        let (view, _, cx) = editor(GraphModel::default(), cx);
+        view.update(cx, |v, cx| {
+            let middle = v.bounds.unwrap().center();
+            v.zoom_at(0.1, middle, cx);
+            v.set_model(model(2, &[(1, 2)]), cx);
+            assert_eq!(v.viewport.zoom, 1.0);
+            // With something to see, it is the user's choice.
+            v.zoom_at(0.5, middle, cx);
+            v.set_model(model(3, &[(1, 2)]), cx);
+            assert_eq!(v.viewport.zoom, 0.5);
+        });
+    }
+
+    #[gpui::test]
     fn the_view_follows_a_growing_graph(cx: &mut TestAppContext) {
         let chain = |n: u64| {
             let edges: Vec<_> = (1..n).map(|i| (i, i + 1)).collect();
@@ -726,9 +812,15 @@ mod tests {
             at.x > 0.0 && at.x <= f32::from(view_size.width)
         };
         view.update(cx, |v, cx| {
-            v.set_model(chain(20), cx);
+            v.set_model(chain(3), cx);
             assert!(!v.needs_fit, "it refits without a blank frame");
-            assert!(shown(v, 1) && shown(v, 20));
+            assert!(shown(v, 1) && shown(v, 3));
+            // Too long to fit and still be read.
+            v.set_model(chain(20), cx);
+            assert_eq!(v.viewport.zoom, MIN_FIT);
+            assert!(!shown(v, 20));
+            v.select_item(Some(GraphItem::Node(20)), cx);
+            assert!(shown(v, 20));
             // Once the user has moved the view, only the selection is followed.
             v.zoom_at(4.0, v.bounds.unwrap().origin, cx);
             v.set_model(chain(21), cx);

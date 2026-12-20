@@ -1,6 +1,10 @@
 //! A value box that is also a slider. Dragging anywhere in the box moves
 //! the value by how far the pointer travels (ten times slower with Shift),
 //! and a fill and a hover handle show where the value sits in its range.
+//!
+//! A host outside the inspector draws the box and the value's text. It puts the box in the [`HOVER_GROUP`] group, adds
+//! [`Scrubber::fill`] and [`Scrubber::handle`] under the text, and wraps the box with
+//! [`Scrubber::attach`].
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -11,7 +15,8 @@ use gpui::{
 };
 
 use crate::Theme;
-use crate::inspector::value_box::{BOX_RADIUS, HEIGHT, HOVER_GROUP};
+pub use crate::inspector::value_box::HOVER_GROUP;
+use crate::inspector::value_box::{BOX_RADIUS, HEIGHT};
 
 /// Called with each new value while the scrubber is dragged.
 pub type OnScrub = Arc<dyn Fn(f64, &mut Window, &mut App)>;
@@ -49,8 +54,22 @@ impl Scrubber {
         }
     }
 
+    /// This scrubber, calling `on_change` with each new value of a drag.
+    pub fn on_change(mut self, on_change: OnScrub) -> Self {
+        self.on_change = Some(on_change);
+        self
+    }
+
+    /// This scrubber at `value`.
+    pub fn with_value(&self, value: f64) -> Self {
+        Self {
+            value,
+            ..self.clone()
+        }
+    }
+
     /// Whether the range is finite and neither empty nor inverted.
-    fn ranged(&self) -> bool {
+    pub fn ranged(&self) -> bool {
         self.max > self.min && (self.max - self.min).is_finite()
     }
 
