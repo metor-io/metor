@@ -1269,11 +1269,19 @@ impl Render for GraphView {
                                 if resized && !view.moved {
                                     view.needs_fit = true;
                                 }
-                                if view.needs_fit && size.width > 0.0 {
+                                let fit = view.needs_fit && size.width > 0.0;
+                                if fit {
                                     view.apply_fit(size);
-                                    return true;
                                 }
-                                resized
+                                // What opens beside an editor is about its selection, so it
+                                // mustn't cover it.
+                                if resized
+                                    && view.editing.is_some()
+                                    && let Some(id) = view.selected
+                                {
+                                    view.reveal(id);
+                                }
+                                fit || resized
                             })
                             .unwrap_or(false);
                         // A notify while the window draws is dropped, which left a fresh fit
