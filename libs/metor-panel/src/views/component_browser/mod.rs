@@ -102,7 +102,7 @@ impl Selection {
 /// always rendered and shows the union of component values at or below the
 /// current tail, or the effective root when selection is empty.
 pub struct ComponentBrowserDelegate {
-    db: Arc<DB>,
+    session: crate::Session,
     tree: Arc<ComponentNode>,
     selection: Selection,
     filters: Vec<FilterEntry>,
@@ -380,7 +380,7 @@ impl ComponentBrowserDelegate {
                 && node.children.is_empty()
             {
                 rows.extend(component_rows(
-                    self.db.clone(),
+                    self.session.clone(),
                     component_id,
                     node.full_name.clone(),
                 ));
@@ -399,9 +399,12 @@ impl ComponentBrowserDelegate {
                     }),
                 )));
                 match node.component_id {
-                    Some(id) => {
-                        rows.extend(copy_rows(self.db.clone(), id, node.full_name.clone(), None))
-                    }
+                    Some(id) => rows.extend(copy_rows(
+                        self.session.clone(),
+                        id,
+                        node.full_name.clone(),
+                        None,
+                    )),
                     None => rows.push(copy_name_row(node.full_name.clone())),
                 }
             }
@@ -542,7 +545,7 @@ impl ComponentBrowserDelegate {
     /// expand.
     fn preview_row(&mut self, ix: usize, cx: &mut Context<ComponentBrowser>) -> PreviewRow {
         let (id, full_name) = self.detail_components[ix].clone();
-        let value = match collapsed_label(&self.db, id) {
+        let value = match collapsed_label(self.session.db(), id) {
             Some(label) => PreviewValue::Note(label.into()),
             None => PreviewValue::Strip(self.detail_strip(id, &full_name, cx)),
         };
@@ -550,7 +553,7 @@ impl ComponentBrowserDelegate {
             component_id: id,
             full_name,
             value,
-            db: self.db.clone(),
+            session: self.session.clone(),
         }
     }
 
@@ -560,18 +563,23 @@ impl ComponentBrowserDelegate {
         full_name: &SharedString,
         cx: &mut Context<ComponentBrowser>,
     ) -> Entity<ComponentValueStrip> {
-        let db = self.db.clone();
+        let session = self.session.clone();
         let strip = self.strip_cache.get_or_create(id, || {
-            let db = db.clone();
             cx.new(|cx| {
-                ComponentValueStrip::new(db, id, StripStyle::boxes(), StripBehavior::default(), cx)
+                ComponentValueStrip::new(
+                    session.clone(),
+                    id,
+                    StripStyle::boxes(),
+                    StripBehavior::default(),
+                    cx,
+                )
             })
         });
         // Refresh the pending-edit snapshot each frame; click callbacks are
         // cheap Arc captures (`db.clone()` + id).
-        let click = edit_click(db.clone(), id, full_name.clone());
-        let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
-        behavior.on_element_right_click = Some(strip_menu(db, id));
+        let click = edit_click(self.session.clone(), id, full_name.clone());
+        let mut behavior = behavior_snapshot(cx, &self.session, id, click);
+        behavior.on_element_right_click = Some(strip_menu(self.session.clone(), id));
         strip.update(cx, |s, cx| s.set_behavior(behavior, cx));
         strip
     }
@@ -580,12 +588,13 @@ impl ComponentBrowserDelegate {
 /// "Plot component" and the copy rows, for every surface that names a
 /// component. A component that does not expand has no plot row.
 pub(crate) fn component_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     component_id: ComponentId,
     name: SharedString,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db();
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
-    if is_image(&db, component_id) {
+    if is_image(db, component_id) {
         rows.push(Box::new(CommandRow::new(
             "Open as image",
             Arc::new(move |window, cx| {
@@ -593,14 +602,14 @@ pub(crate) fn component_rows(
             }),
         )));
     }
-    if expands(&db, component_id) {
-        let count = element_count(&db, component_id);
+    if expands(db, component_id) {
+        let count = element_count(db, component_id);
         rows.push(Box::new(CommandRow::new(
             "Plot component",
             Arc::new(move |window, cx| plot_component(component_id, count, window, cx)),
         )));
     }
-    rows.extend(copy_rows(db, component_id, name, None));
+    rows.extend(copy_rows(session.clone(), component_id, name, None));
     rows
 }
 
@@ -617,12 +626,12 @@ fn plot_component(component_id: ComponentId, count: usize, window: &mut Window, 
 
 /// The right-click menu of a strip cell: plot the element, or copy it or
 /// the component's name.
-pub(crate) fn strip_menu(db: Arc<DB>, component_id: ComponentId) -> StripClick {
+pub(crate) fn strip_menu(session: crate::Session, component_id: ComponentId) -> StripClick {
     Arc::new(move |element_index, position, window, cx| {
         let Some(open) = open_inspector(cx) else {
             return;
         };
-        let name = component_name(&db, component_id);
+        let name = component_name(session.db(), component_id);
         let mut rows: Vec<Box<dyn InspectorRow>> = vec![Box::new(CommandRow::new(
             SharedString::from(format!("Plot element [{}]", element_index)),
             Arc::new(move |window, cx| {
@@ -636,7 +645,7 @@ pub(crate) fn strip_menu(db: Arc<DB>, component_id: ComponentId) -> StripClick {
             }),
         ))];
         rows.extend(copy_rows(
-            db.clone(),
+            session.clone(),
             component_id,
             name,
             Some(element_index),
@@ -736,7 +745,9 @@ impl ColumnBrowserDelegate for ComponentBrowserDelegate {
         anchor: gpui::Point<gpui::Pixels>,
         _cx: &App,
     ) -> Option<Box<dyn gpui::Action>> {
-        let component_id = item.component_id.filter(|&id| expands(&self.db, id))?;
+        let component_id = item
+            .component_id
+            .filter(|&id| expands(self.session.db(), id))?;
         Some(Box::new(crate::tiles::PreviewPlotAction {
             component_id,
             indices: SmallVec::new(),
@@ -1050,10 +1061,13 @@ impl ColumnBrowserDelegate for ComponentBrowserDelegate {
 }
 
 /// Build a [`ComponentBrowser`] rooted at `db`'s component namespace.
-pub fn new_component_browser(db: Arc<DB>, cx: &mut Context<ComponentBrowser>) -> ComponentBrowser {
-    let watcher = ComponentBrowserDelegate::spawn_watcher(db.clone(), cx);
+pub fn new_component_browser(
+    session: crate::Session,
+    cx: &mut Context<ComponentBrowser>,
+) -> ComponentBrowser {
+    let watcher = ComponentBrowserDelegate::spawn_watcher(session.db().clone(), cx);
     let delegate = ComponentBrowserDelegate {
-        db,
+        session,
         tree: Arc::new(ComponentNode {
             segment: SharedString::new_static(""),
             full_name: SharedString::new_static(""),
@@ -1163,7 +1177,7 @@ struct PreviewRow {
     component_id: ComponentId,
     full_name: SharedString,
     value: PreviewValue,
-    db: Arc<DB>,
+    session: crate::Session,
 }
 
 enum PreviewValue {
@@ -1174,7 +1188,7 @@ enum PreviewValue {
 /// The right-click menu of a detail row's name: plot every element, or
 /// copy the value or the name.
 fn open_detail_menu(
-    db: &Arc<DB>,
+    session: &crate::Session,
     component_id: ComponentId,
     name: &SharedString,
     position: gpui::Point<gpui::Pixels>,
@@ -1184,7 +1198,7 @@ fn open_detail_menu(
     let Some(open) = open_inspector(cx) else {
         return;
     };
-    let rows = component_rows(db.clone(), component_id, name.clone());
+    let rows = component_rows(session.clone(), component_id, name.clone());
     open(
         InspectorRequest {
             rows,
@@ -1211,10 +1225,10 @@ fn render_preview_entry(row: &PreviewRow, theme: &Arc<Theme>) -> AnyElement {
         .text_size(px(12.0))
         .text_color(theme.text_secondary)
         .on_mouse_down(MouseButton::Right, {
-            let db = row.db.clone();
+            let session = row.session.clone();
             let name = row.full_name.clone();
             move |event: &gpui::MouseDownEvent, window, cx| {
-                open_detail_menu(&db, component_id, &name, event.position, window, cx);
+                open_detail_menu(&session, component_id, &name, event.position, window, cx);
                 cx.stop_propagation();
             }
         })
@@ -1226,7 +1240,7 @@ fn render_preview_entry(row: &PreviewRow, theme: &Arc<Theme>) -> AnyElement {
         ));
     }
     let value = match &row.value {
-        PreviewValue::Strip(strip) => detail_strip_line(&row.db, component_id, strip),
+        PreviewValue::Strip(strip) => detail_strip_line(row.session.db(), component_id, strip),
         PreviewValue::Note(note) => div()
             .whitespace_nowrap()
             .text_size(px(12.0))
@@ -1249,7 +1263,7 @@ fn render_preview_entry(row: &PreviewRow, theme: &Arc<Theme>) -> AnyElement {
                 .justify_between()
                 .gap(px(4.0))
                 .child(name)
-                .children(strip.map(|_| detail_plot_icon(&row.db, component_id, theme))),
+                .children(strip.map(|_| detail_plot_icon(row.session.db(), component_id, theme))),
         )
         .child(value)
         .into_any_element()
@@ -1319,8 +1333,7 @@ mod tests {
     fn browser(db: &Arc<DB>, cx: &mut gpui::TestAppContext) -> Entity<ComponentBrowser> {
         let browser = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            crate::inspector::edits::init(cx);
-            cx.new(|cx| new_component_browser(db.clone(), cx))
+            cx.new(|cx| new_component_browser(crate::Session::new(db.clone(), cx), cx))
         });
         cx.run_until_parked();
         browser
@@ -1335,27 +1348,33 @@ mod tests {
             .expect("the component is in the tree")
     }
 
-    #[test]
-    fn component_rows_plot_only_what_expands() {
+    #[gpui::test]
+    fn component_rows_plot_only_what_expands(cx: &mut gpui::TestAppContext) {
         let (db, _temp) = image_db();
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         for name in COLLAPSED {
-            let rows = component_rows(db.clone(), ComponentId::new(name), name.into());
+            let rows = component_rows(session.clone(), ComponentId::new(name), name.into());
             assert!(!labels(&rows).iter().any(|l| l == PLOT), "{name}");
         }
-        let rows = component_rows(db.clone(), ComponentId::new("cam.exposure"), "x".into());
+        let rows = component_rows(
+            session.clone(),
+            ComponentId::new("cam.exposure"),
+            "x".into(),
+        );
         assert_eq!(labels(&rows)[0], PLOT);
     }
 
-    #[test]
-    fn only_images_open_as_images() {
+    #[gpui::test]
+    fn only_images_open_as_images(cx: &mut gpui::TestAppContext) {
         let (db, _temp) = image_db();
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         for (name, want) in [
             ("cam.pixels", true),
             ("cam.broken", true),
             ("cam.raw", false),
             ("cam.exposure", false),
         ] {
-            let rows = component_rows(db.clone(), ComponentId::new(name), name.into());
+            let rows = component_rows(session.clone(), ComponentId::new(name), name.into());
             assert_eq!(
                 labels(&rows).iter().any(|l| l == "Open as image"),
                 want,

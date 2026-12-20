@@ -40,7 +40,6 @@ use gpui::{
     SharedString, Subscription, Window, canvas, div, prelude::*, px,
 };
 use image::{Frame, ImageBuffer, Rgba};
-use metor_db::DB;
 use metor_proto::types::{ComponentId, ComponentView};
 use smallvec::SmallVec;
 
@@ -112,7 +111,7 @@ pub struct Viewer3d {
     #[facet(skip)]
     render_layer: usize,
     #[facet(opaque)]
-    db: Option<Arc<DB>>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -228,21 +227,9 @@ enum DragMode {
 }
 
 impl Viewer3d {
-    /// Build a viewer without a DB connection.
-    ///
-    /// Models can still load from the filesystem, but component-driven
-    /// bindings are unavailable.
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::new_inner(None, cx)
-    }
-
-    /// Build a viewer bound to `db` so model transforms can follow
+    /// Build a viewer bound to `session` so model transforms can follow
     /// component values.
-    pub fn with_db(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        Self::new_inner(Some(db), cx)
-    }
-
-    fn new_inner(db: Option<Arc<DB>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
         let entities: Arc<OnceLock<ViewerEntities>> = Arc::new(OnceLock::new());
         let frame_queue = new_frame_queue();
 
@@ -340,11 +327,8 @@ impl Viewer3d {
         let mut viewer = Self {
             entities,
             render_layer,
-            _binding_changes: db
-                .as_ref()
-                .map(|db| crate::data_binding::watch_registrations(db.clone(), cx))
-                .unwrap_or_else(|| gpui::Task::ready(())),
-            db,
+            _binding_changes: crate::data_binding::watch_registrations(session.db().clone(), cx),
+            session,
             camera,
             models: Vec::new(),
             camera_fov,
@@ -430,18 +414,16 @@ impl Viewer3d {
             work = true;
         }
 
-        if let Some(db) = &self.db {
-            for model in &self.models {
-                model.update(cx, |model, cx| {
-                    model.position_binding.resolve(db, cx);
-                    model.orientation_binding.resolve(db, cx);
-                });
-            }
+        for model in &self.models {
+            model.update(cx, |model, cx| {
+                model.position_binding.resolve(&self.session, cx);
+                model.orientation_binding.resolve(&self.session, cx);
+            });
         }
         // Snapshot up-front so we can borrow `self.tracking` mutably
         // without aliasing `self.models`.
         let layer = self.render_layer;
-        let db = self.db.clone();
+        let session = self.session.clone();
         type ModelSnapshot = (
             EntityId,
             gpui::Entity<ModelEntry>,
@@ -518,51 +500,50 @@ impl Viewer3d {
                 track.position_binding = pos_bind;
                 track.orientation_binding = orient_bind;
 
-                if let Some(db) = db.clone() {
-                    let entity_cell = track.entity.clone();
-                    let cell_for_reset = entity_cell.clone();
-                    cx.update_global::<BevyBridge, _>(|bridge, _| {
-                        bridge.with_world(move |world| {
-                            if let Some(e) = cell_for_reset.get().copied() {
-                                world.entity_mut(e).insert(LiveDelta {
-                                    position_missing: pos_bind.is_some(),
-                                    rotation_missing: orient_bind.is_some(),
-                                    ..LiveDelta::default()
-                                });
-                            }
-                        });
+                let session = session.clone();
+                let entity_cell = track.entity.clone();
+                let cell_for_reset = entity_cell.clone();
+                cx.update_global::<BevyBridge, _>(|bridge, _| {
+                    bridge.with_world(move |world| {
+                        if let Some(e) = cell_for_reset.get().copied() {
+                            world.entity_mut(e).insert(LiveDelta {
+                                position_missing: pos_bind.is_some(),
+                                rotation_missing: orient_bind.is_some(),
+                                ..LiveDelta::default()
+                            });
+                        }
                     });
+                });
 
-                    let mut tasks: SmallVec<[gpui::Task<()>; 2]> = SmallVec::new();
-                    if let Some(component_id) = pos_bind {
-                        tasks.push(Self::spawn_binding_stream(
-                            db.clone(),
-                            entity_cell.clone(),
-                            component_id,
-                            cx,
-                            pick_position,
-                            |v, delta| {
-                                delta.translation = v;
-                                delta.position_missing = v.is_none();
-                            },
-                        ));
-                    }
-                    if let Some(component_id) = orient_bind {
-                        tasks.push(Self::spawn_binding_stream(
-                            db,
-                            entity_cell,
-                            component_id,
-                            cx,
-                            pick_attitude,
-                            |q, delta| {
-                                delta.rotation = q;
-                                delta.rotation_missing = q.is_none();
-                            },
-                        ));
-                    }
-                    let track = self.tracking.get_mut(&id).expect("inserted above");
-                    track.tasks = tasks;
+                let mut tasks: SmallVec<[gpui::Task<()>; 2]> = SmallVec::new();
+                if let Some(component_id) = pos_bind {
+                    tasks.push(Self::spawn_binding_stream(
+                        session.clone(),
+                        entity_cell.clone(),
+                        component_id,
+                        cx,
+                        pick_position,
+                        |v, delta| {
+                            delta.translation = v;
+                            delta.position_missing = v.is_none();
+                        },
+                    ));
                 }
+                if let Some(component_id) = orient_bind {
+                    tasks.push(Self::spawn_binding_stream(
+                        session,
+                        entity_cell,
+                        component_id,
+                        cx,
+                        pick_attitude,
+                        |q, delta| {
+                            delta.rotation = q;
+                            delta.rotation_missing = q.is_none();
+                        },
+                    ));
+                }
+                let track = self.tracking.get_mut(&id).expect("inserted above");
+                track.tasks = tasks;
                 work = true;
             }
         }
@@ -639,7 +620,7 @@ impl Viewer3d {
     /// A new readback entity prevents an in-flight image from an earlier seek
     /// being tagged as the current pose when its GPU callback finally arrives.
     fn invalidate_time_frame(&mut self, cx: &mut Context<Self>) {
-        let revision = crate::temporal::snapshot(cx).map_or(0, |s| s.revision);
+        let revision = crate::temporal::snapshot(&self.session, cx).revision;
         if revision == self.temporal_revision {
             return;
         }
@@ -698,7 +679,7 @@ impl Viewer3d {
     /// Shared between the position and orientation binding paths; the
     /// per-axis behavior lives in the `extract` and `apply` fn pointers.
     fn spawn_binding_stream<T: Send + 'static>(
-        db: Arc<DB>,
+        session: crate::Session,
         entity_cell: Arc<OnceLock<Entity>>,
         component_id: ComponentId,
         cx: &mut Context<Self>,
@@ -706,7 +687,7 @@ impl Viewer3d {
         apply: fn(Option<T>, &mut LiveDelta),
     ) -> gpui::Task<()> {
         spawn_seeded_stream(
-            db,
+            session.clone(),
             component_id,
             cx,
             move |_, _| ((), move |view| Some(extract(&view))),

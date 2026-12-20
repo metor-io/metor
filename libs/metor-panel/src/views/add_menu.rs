@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use gpui::{AnyEntity, App, Window};
-use metor_db::DB;
 use serde::Serialize;
 
 use crate::inspector::rows::{CommandRow, DefaultActionRow, InspectorRow, NavRow, RowAction};
@@ -36,7 +35,7 @@ pub(crate) enum Host {
 /// One host's "add view" menu.
 #[derive(Clone)]
 pub(crate) struct AddMenu {
-    pub db: Arc<DB>,
+    pub session: crate::Session,
     pub host: Host,
     pub sink: ViewSink,
     /// Opened on what a trace wizard creates, so the new plot's traces can
@@ -55,9 +54,9 @@ impl AddMenu {
                 self.wizard(
                     "XY Plot",
                     WidgetKind::new("xy_plot"),
-                    |db, commit| {
+                    |session, commit| {
                         crate::views::xy_plot::trace_picker::select_xy_trace_wizard_rows(
-                            db,
+                            session,
                             Arc::new(|_| 0),
                             commit,
                         )
@@ -73,9 +72,9 @@ impl AddMenu {
                 self.wizard(
                     "List Plot",
                     WidgetKind::new("list_plot"),
-                    |db, commit| {
+                    |session, commit| {
                         crate::views::list_plot::trace_picker::select_list_trace_wizard_rows(
-                            db,
+                            session,
                             Arc::new(|_| 0),
                             commit,
                         )
@@ -91,9 +90,9 @@ impl AddMenu {
                 self.wizard(
                     "Spectrogram",
                     WidgetKind::new("spectrogram"),
-                    |db, commit| {
+                    |session, commit| {
                         crate::views::spectrogram::trace_picker::select_spectrogram_trace_wizard_rows(
-                            db, commit,
+                            session, commit,
                         )
                     },
                     |trace| SpectrogramPanelConfig {
@@ -262,9 +261,9 @@ impl AddMenu {
     pub(crate) fn time_series_rows(&self) -> Vec<Box<dyn InspectorRow>> {
         self.wizard_rows(
             WidgetKind::plot(),
-            &|db, commit: crate::inspector::trace_picker::OnTracesSelected| {
+            &|session, commit: crate::inspector::trace_picker::OnTracesSelected| {
                 crate::inspector::trace_picker::select_traces_wizard_rows(
-                    db,
+                    session,
                     Arc::new(|_| 0),
                     commit,
                 )
@@ -282,7 +281,10 @@ impl AddMenu {
         &self,
         label: &'static str,
         kind: WidgetKind,
-        pick: impl Fn(Arc<DB>, Arc<dyn Fn(T, &mut Window, &mut App)>) -> Vec<Box<dyn InspectorRow>>
+        pick: impl Fn(
+            crate::Session,
+            Arc<dyn Fn(T, &mut Window, &mut App)>,
+        ) -> Vec<Box<dyn InspectorRow>>
         + 'static,
         configure: fn(T) -> C,
     ) -> Box<dyn InspectorRow> {
@@ -298,12 +300,15 @@ impl AddMenu {
     fn wizard_rows<T: 'static, C: Serialize + 'static>(
         &self,
         kind: WidgetKind,
-        pick: &dyn Fn(Arc<DB>, Arc<dyn Fn(T, &mut Window, &mut App)>) -> Vec<Box<dyn InspectorRow>>,
+        pick: &dyn Fn(
+            crate::Session,
+            Arc<dyn Fn(T, &mut Window, &mut App)>,
+        ) -> Vec<Box<dyn InspectorRow>>,
         configure: fn(T) -> C,
     ) -> Vec<Box<dyn InspectorRow>> {
         let menu = self.clone();
         pick(
-            self.db.clone(),
+            self.session.clone(),
             Arc::new(move |selected, window, cx| {
                 if let Some(entity) = menu.add(&kind, &configure(selected), cx) {
                     menu.inspect_created(entity, window, cx);
@@ -330,9 +335,9 @@ impl AddMenu {
                 let menu = menu.clone();
                 let kind = kind.clone();
                 crate::inspector::trace_picker::binding_picker_rows(
-                    menu.db.clone(),
+                    menu.session.clone(),
                     move |binding, cx| {
-                        menu.add(&kind, &configure(binding.text(&menu.db)), cx);
+                        menu.add(&kind, &configure(binding.text(menu.session.db())), cx);
                     },
                 )
             }),
@@ -355,10 +360,10 @@ impl AddMenu {
                 let menu = menu.clone();
                 let kind = kind.clone();
                 crate::inspector::trace_picker::select_traces_wizard_rows(
-                    menu.db.clone(),
+                    menu.session.clone(),
                     Arc::new(|_| 0),
                     Arc::new(move |traces, _window, cx| {
-                        for seed in scale_seeds_for_traces(&menu.db, &traces, cx) {
+                        for seed in scale_seeds_for_traces(&menu.session, &traces, cx) {
                             menu.add(&kind, &configure(seed), cx);
                         }
                     }),
@@ -404,7 +409,9 @@ impl AddMenu {
             "",
             Box::new(move |_| {
                 let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
-                for frame in crate::views::pivot::source::FrameIndex::from_db(&menu.db).types() {
+                for frame in
+                    crate::views::pivot::source::FrameIndex::from_db(menu.session.db()).types()
+                {
                     let menu = menu.clone();
                     rows.push(Box::new(CommandRow::new(
                         frame.clone(),
@@ -440,13 +447,18 @@ impl AddMenu {
             "",
             Box::new(move |cx| {
                 let menu = menu.clone();
-                crate::views::sequence_control::channel_picker_rows(cx, move |channel, cx| {
-                    let cfg = SequenceControlConfig {
-                        channel,
-                        ..Default::default()
-                    };
-                    menu.add(&WidgetKind::sequence_control(), &cfg, cx);
-                })
+                let session = menu.session.clone();
+                crate::views::sequence_control::channel_picker_rows(
+                    &session,
+                    cx,
+                    move |channel, cx| {
+                        let cfg = SequenceControlConfig {
+                            channel,
+                            ..Default::default()
+                        };
+                        menu.add(&WidgetKind::sequence_control(), &cfg, cx);
+                    },
+                )
             }),
         ))
     }
@@ -483,7 +495,7 @@ impl AddMenu {
             Box::new(move |_| {
                 let menu = menu.clone();
                 crate::views::image_view::image_picker_rows(
-                    menu.db.clone(),
+                    menu.session.db().clone(),
                     move |component, cx| {
                         let config = crate::views::image_view::image_view_config(component);
                         (menu.sink)(&WidgetKind::image_view(), config, cx);
@@ -522,7 +534,7 @@ impl AddMenu {
         let Some(on_open) = &self.on_open_inspector else {
             return;
         };
-        let Some(rows) = crate::inspector::reflect::rows_for_any_entity(&entity, &self.db, cx)
+        let Some(rows) = crate::inspector::reflect::rows_for_any_entity(&entity, &self.session, cx)
         else {
             return;
         };

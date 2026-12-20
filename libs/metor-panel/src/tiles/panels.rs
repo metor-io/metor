@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{App, Context, Entity, SharedString};
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use crate::inspector::OpenInspectorCallback;
@@ -27,7 +26,7 @@ use crate::views::{Col, SequenceLayout, default_columns};
 
 use super::pane::Pane;
 
-/// Persisted shape of the alarm pane. It shows global alarm state, so the
+/// Persisted shape of the alarm pane. It shows its session's alarm state, so the
 /// only persisted bit is which tab it opens on.
 ///
 /// `show_history` is the pre-shelving spelling, kept as the fallback when `mode` is
@@ -58,7 +57,7 @@ impl Default for LogPanelConfig {
     }
 }
 
-/// Persisted shape of the sequence pane. Sequence state is global, so the
+/// Persisted shape of the sequence pane. Sequence state lives in the session, so the
 /// only persisted bit is the view's list mode (defaulted).
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -69,10 +68,10 @@ pub struct SequencePanelConfig {
 
 pub(crate) fn alarm_view(
     cfg: AlarmPanelConfig,
-    _db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<AlarmView>,
 ) -> AlarmView {
-    let mut view = AlarmView::new(cx);
+    let mut view = AlarmView::new(session, cx);
     match cfg.mode {
         Some(mode) => view.mode = mode,
         None => view.set_history(cfg.show_history),
@@ -87,8 +86,12 @@ pub(crate) fn alarm_config(view: &AlarmView, _cx: &App) -> AlarmPanelConfig {
     }
 }
 
-pub(crate) fn log_view(cfg: LogPanelConfig, _db: Arc<DB>, cx: &mut Context<LogView>) -> LogView {
-    let mut view = LogView::new(cx);
+pub(crate) fn log_view(
+    cfg: LogPanelConfig,
+    session: crate::Session,
+    cx: &mut Context<LogView>,
+) -> LogView {
+    let mut view = LogView::new(session, cx);
     view.set_filters(cfg.min_level, cfg.source, cfg.follow);
     view
 }
@@ -103,10 +106,10 @@ pub(crate) fn log_config(view: &LogView, _cx: &App) -> LogPanelConfig {
 
 pub(crate) fn sequence_view(
     cfg: SequencePanelConfig,
-    _db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<SequenceView>,
 ) -> SequenceView {
-    let mut view = SequenceView::new(cx);
+    let mut view = SequenceView::new(session, cx);
     view.set_history(cfg.show_history);
     view.layout = cfg.layout;
     view
@@ -215,10 +218,10 @@ impl Arrangement {
 /// An outline restored from `cfg`.
 pub(crate) fn outline_view(
     cfg: OutlinePanelConfig,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<ComponentOutline>,
 ) -> ComponentOutline {
-    let mut outline = ComponentOutline::new(db, cx);
+    let mut outline = ComponentOutline::new(session.clone(), cx);
     outline.set_filter_visible(cfg.filter_bar, cx);
     outline.set_filter_text(&cfg.filter, cx);
     let columns: OutlineColumns = cfg.columns.iter().filter_map(|k| Col::parse(k)).collect();
@@ -325,10 +328,10 @@ pub struct BrowserPanelConfig {
 
 pub(crate) fn browser_view(
     cfg: BrowserPanelConfig,
-    db: Arc<DB>,
+    session: crate::Session,
     cx: &mut Context<ComponentBrowser>,
 ) -> ComponentBrowser {
-    let mut browser = new_component_browser(db, cx);
+    let mut browser = new_component_browser(session.clone(), cx);
     let custom = cfg.custom_title.map(SharedString::from);
     let segments: smallvec::SmallVec<[SharedString; 8]> = cfg
         .root_override
@@ -392,7 +395,8 @@ pub(crate) fn add_registered_panel_state(
 ) -> Option<gpui::AnyEntity> {
     let registry = cx.global::<super::ItemRegistry>().clone();
     pane.update(cx, |pane, cx| {
-        let item = registry.deserialize(key, state, cx)?;
+        let session = pane.session().clone();
+        let item = registry.deserialize(key, state, &session, cx)?;
         let inspect = item.entity_any(cx);
         pane.add_item(item, cx);
         Some(inspect)
@@ -403,21 +407,21 @@ pub(crate) fn add_registered_panel_state(
 /// key; a kind with no widget spec (the dashboard itself) is a pane key
 /// already.
 pub(crate) fn new_panel_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     pane: Entity<Pane>,
     on_open_inspector: Option<OpenInspectorCallback>,
 ) -> Vec<Box<dyn InspectorRow>> {
-    pane_add_menu(db, pane, on_open_inspector).rows()
+    pane_add_menu(session, pane, on_open_inspector).rows()
 }
 
 /// The [`AddMenu`] whose views land as new tabs in `pane`.
 pub(crate) fn pane_add_menu(
-    db: Arc<DB>,
+    session: crate::Session,
     pane: Entity<Pane>,
     on_open_inspector: Option<OpenInspectorCallback>,
 ) -> AddMenu {
     AddMenu {
-        db,
+        session,
         host: Host::Pane,
         sink: Arc::new(move |kind, config, cx| {
             let key = cx

@@ -1,9 +1,9 @@
-//! The connection system: a reactive registry of connectable targets and
-//! the set of connections currently feeding the shared DB.
+//! The connection system: a reactive registry of connectable targets, and
+//! per session the set of connections currently feeding its DB.
 //!
-//! All connections write into the one local [`DB`] — component namespaces
-//! are assumed largely disjoint, so concurrent targets coexist the same way
-//! concurrent producers always have. A target's [`ConnectionBackend`] spawns
+//! All of a session's connections write into its one local [`DB`] —
+//! component namespaces are assumed largely disjoint, so concurrent targets
+//! coexist the same way concurrent producers always have. A target's [`ConnectionBackend`] spawns
 //! its feed on stellar threads raced against a per-connection
 //! [`CancelToken`]; disconnecting cancels the token and the executor tears
 //! the backend down. Name collisions across targets are not defended
@@ -38,8 +38,6 @@ use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task, Wi
 use metor_db::DB;
 use metor_db::remote::Hydrator;
 use stellarator::util::CancelToken;
-
-use crate::hydration::Hydrators;
 
 /// How often the store drains registry ops and polls backend status.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -395,17 +393,14 @@ impl ConnectionsState {
     }
 }
 
-/// Owns the registry state and the active-connection set. Views observe the
-/// entity ([`try_global`]) and re-read on notify; backends report in through
-/// their [`StatusHandle`]s, folded by the poll task.
+/// Owns the registry state: the targets, favorites and options every
+/// session picks from. Views observe the entity ([`try_global`]) and
+/// re-read on notify. What a session is connected to lives on the session
+/// ([`SessionConnections`]); connecting goes through here because it reads
+/// the target's options and records it as recent.
 pub struct ConnectionsStore {
     state: ConnectionsState,
-    active: Vec<ActiveConnection>,
-    db: Option<Arc<DB>>,
     _registry_lifetime: Arc<()>,
-    /// The LoD companion task is DB-wide and runs until quit, spawning at
-    /// most once — on the first local-authority connection.
-    lod_spawned: bool,
     tasks: crate::background_tasks::BackgroundTasks,
     /// Last successful layout write per target; skips rewrites while idle. Pane and
     /// item mutations don't notify the tile group, so autosave poll-compares
@@ -413,6 +408,19 @@ pub struct ConnectionsStore {
     saved_layouts: SavedLayouts,
     registry_rx: mpsc::Receiver<RegistryOp>,
     _poll: Task<()>,
+}
+
+/// The targets one session is fed from. Backends report in through their
+/// [`StatusHandle`]s, folded by a poll task that runs once anything has
+/// connected.
+pub struct SessionConnections {
+    active: Vec<ActiveConnection>,
+    db: Arc<DB>,
+    hydrators: crate::hydration::Hydrators,
+    /// The LoD companion task is DB-wide and runs until quit, spawning at
+    /// most once — on the first local-authority connection.
+    lod_spawned: bool,
+    _poll: Option<Task<()>>,
 }
 
 #[derive(Default)]
@@ -457,15 +465,15 @@ pub(crate) fn flush_layout_including(window: &Window, cx: &mut App) {
     let Some(store) = try_global(cx) else {
         return;
     };
-    let extra = crate::workspace::window_layout(window, cx);
-    store.update(cx, |store, cx| store.flush_layout(extra, cx));
+    let extra = crate::workspace::window_in_hand(window, cx);
+    store.update(cx, |store, cx| store.flush_layout(extra.as_ref(), cx));
 }
 
 impl ConnectionsStore {
     /// Install the store and hand back the producer side of the registry.
-    pub fn init(db: Arc<DB>, cx: &mut App) -> RegistryHandle {
+    pub fn init(cx: &mut App) -> RegistryHandle {
         let (entity, registry) = Self::prepare(cx);
-        Self::activate(entity, db, cx);
+        Self::activate(entity, cx);
         registry
     }
 
@@ -481,16 +489,11 @@ impl ConnectionsStore {
         (entity, registry)
     }
 
-    pub(crate) fn activate(entity: Entity<Self>, db: Arc<DB>, cx: &mut App) {
+    pub(crate) fn activate(entity: Entity<Self>, cx: &mut App) {
         let tasks = cx
             .default_global::<crate::background_tasks::BackgroundTasks>()
             .clone();
         entity.update(cx, |store, cx| {
-            assert!(
-                store.db.is_none(),
-                "connection store already has a database"
-            );
-            store.db = Some(db);
             store.tasks = tasks;
             cx.notify();
         });
@@ -521,35 +524,6 @@ impl ConnectionsStore {
                         store.state.apply(op);
                         changed = true;
                     }
-                    // Apply late-bound discovery resolutions: the backend
-                    // learned its mode after connect() returned, and the
-                    // hydrator/authority routing happens here instead.
-                    let mut resolutions = Vec::new();
-                    for conn in &mut store.active {
-                        if let Some(rx) = &conn.resolved
-                            && let Ok(resolved) = rx.try_recv()
-                        {
-                            conn.resolved = None;
-                            conn.hydrator = resolved.hydrator.clone();
-                            resolutions.push((conn.target.id.clone(), resolved));
-                            changed = true;
-                        }
-                    }
-                    for (id, resolved) in resolutions {
-                        if let Some(hydrator) = resolved.hydrator {
-                            Hydrators::global(cx).insert(id, hydrator);
-                        }
-                        if resolved.local_authority {
-                            store.spawn_lod_once();
-                        }
-                    }
-                    for conn in &mut store.active {
-                        let generation = conn.status.generation();
-                        if generation != conn.last_generation {
-                            conn.last_generation = generation;
-                            changed = true;
-                        }
-                    }
                     if autosave {
                         store.flush_layout(None, cx);
                     }
@@ -566,10 +540,7 @@ impl ConnectionsStore {
         state.load_index(persist::load_index());
         Self {
             state,
-            active: Vec::new(),
-            db: None,
             _registry_lifetime: lifetime,
-            lod_spawned: false,
             tasks: Default::default(),
             saved_layouts: Default::default(),
             registry_rx,
@@ -577,36 +548,38 @@ impl ConnectionsStore {
         }
     }
 
-    /// Snapshot every window's layout to every active connection's file when
-    /// it moved since the last write. The layout is "what the user ran while
-    /// connected to X" — on reconnect to any X it is offered back. `extra`
-    /// rides along for a window that is mid-close (see
-    /// [`crate::workspace::window_layout`]).
+    /// Snapshot each session's layout to each of its connections' files
+    /// when it moved since the last write. The layout is "what the user ran
+    /// while connected to X" — on reconnect to any X it is offered back.
+    /// `extra` rides along for a window that is mid-close (see
+    /// [`crate::workspace::WindowInHand`]).
     fn flush_layout(
         &mut self,
-        extra: Option<(gpui::WindowId, crate::workspace::WindowLayout)>,
+        extra: Option<&crate::workspace::WindowInHand>,
         cx: &mut Context<Self>,
     ) {
-        if self.active.is_empty() {
-            return;
-        }
-        let Some(json) = crate::workspace::serialize_workspace(extra, cx) else {
-            // No panel window open: keep the snapshot taken while one was,
-            // rather than wiping every saved layout with emptiness.
-            return;
-        };
-        for conn in &self.active {
-            let id = &conn.target.id;
-            if let Err(err) = self.saved_layouts.save(id, &json, persist::save_layout) {
-                tracing::error!(%err, %id, "layout autosave failed");
+        for session in crate::Session::all(cx) {
+            let ids: Vec<TargetId> = session
+                .connections()
+                .read(cx)
+                .active
+                .iter()
+                .map(|conn| conn.target.id.clone())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let Some(json) = crate::workspace::serialize_workspace(&session, extra, cx) else {
+                // No tab of the session open: keep the snapshot taken while
+                // one was, rather than wiping its saved layout with emptiness.
+                continue;
+            };
+            for id in &ids {
+                if let Err(err) = self.saved_layouts.save(id, &json, persist::save_layout) {
+                    tracing::error!(%err, %id, "layout autosave failed");
+                }
             }
         }
-    }
-
-    pub(crate) fn db(&self) -> &Arc<DB> {
-        self.db
-            .as_ref()
-            .expect("storage selected before connecting")
     }
 
     pub fn set_resolver(&mut self, resolver: AddressResolver) {
@@ -617,10 +590,10 @@ impl ConnectionsStore {
         self.state.set_default_options(options);
     }
 
-    /// Record an answer to one of `target`'s knobs and, when the target is
-    /// live, restart its backend so the new value takes effect. Options are
-    /// a connect-time snapshot; cancel-and-reconnect is the existing
-    /// uniform teardown, so no backend needs live-update code.
+    /// Record an answer to one of `target`'s knobs and, in every session
+    /// where the target is live, restart its backend so the new value takes
+    /// effect. Options are a connect-time snapshot; cancel-and-reconnect is
+    /// the existing uniform teardown, so no backend needs live-update code.
     pub fn set_option(
         &mut self,
         target: &ConnectionTarget,
@@ -635,9 +608,11 @@ impl ConnectionsStore {
         if let Err(err) = persist::save_index(&self.state.index()) {
             tracing::error!(%err, "save connections index failed");
         }
-        if self.is_connected(&target.id) {
-            self.disconnect(&target.id, cx);
-            self.connect(target.clone(), cx);
+        for session in crate::Session::all(cx) {
+            if session.connections().read(cx).is_connected(&target.id) {
+                self.disconnect(&target.id, &session, cx);
+                self.connect(target.clone(), &session, cx);
+            }
         }
         cx.notify();
     }
@@ -654,46 +629,47 @@ impl ConnectionsStore {
         &self.state
     }
 
-    pub fn active(&self) -> &[ActiveConnection] {
-        &self.active
-    }
-
-    pub fn is_connected(&self, id: &TargetId) -> bool {
-        self.active.iter().any(|c| &c.target.id == id)
-    }
-
     pub fn upsert_target(&mut self, target: ConnectionTarget, cx: &mut Context<Self>) {
         self.state.upsert_target(target);
         cx.notify();
     }
 
-    /// Stand up `target`'s backend against the shared DB. A no-op when the
-    /// target is already connected.
+    /// Stand up `target`'s backend against `session`'s DB. A no-op when the
+    /// session is already connected to it.
     ///
     /// A session whose DB is a peer's cache mirrors only that peer: any
     /// other target is listed as failed, with no backend behind it, until
     /// it is disconnected.
-    pub fn connect(&mut self, target: ConnectionTarget, cx: &mut Context<Self>) {
-        if self.is_connected(&target.id) {
+    pub fn connect(
+        &mut self,
+        target: ConnectionTarget,
+        session: &crate::Session,
+        cx: &mut Context<Self>,
+    ) {
+        let connections = session.connections().clone();
+        if connections.read(cx).is_connected(&target.id) {
             return;
         }
-        let Some(db) = self.db.clone() else {
-            return;
-        };
+        let db = session.db().clone();
         let cancel = CancelToken::new();
         let status = StatusHandle::default();
-        let cached = crate::session::cached_peer(cx);
-        let others = self.active.iter().any(|c| !c.refused);
+        let cached = crate::session::cached_peer(session, cx);
+        let others = connections.read(cx).active.iter().any(|c| !c.refused);
         if let Some(reason) = cache_refusal(cached, &target, others) {
             status.set(ConnectionStatus::Failed(reason));
-            self.active.push(ActiveConnection {
-                target,
-                cancel,
-                status,
-                hydrator: None,
-                resolved: None,
-                last_generation: 0,
-                refused: true,
+            connections.update(cx, |connections, cx| {
+                connections.push(
+                    ActiveConnection {
+                        target,
+                        cancel,
+                        status,
+                        hydrator: None,
+                        resolved: None,
+                        last_generation: 0,
+                        refused: true,
+                    },
+                    cx,
+                )
             });
             cx.notify();
             return;
@@ -707,10 +683,13 @@ impl ConnectionsStore {
             tasks: self.tasks.clone(),
         });
         if let Some(hydrator) = &connected.hydrator {
-            Hydrators::global(cx).insert(target.id.clone(), hydrator.clone());
+            session
+                .hydrators()
+                .insert(target.id.clone(), hydrator.clone());
         }
+        let tasks = self.tasks.clone();
         if connected.local_authority {
-            self.spawn_lod_once();
+            connections.update(cx, |connections, _| connections.spawn_lod_once(&tasks));
         }
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -720,47 +699,145 @@ impl ConnectionsStore {
         if let Err(err) = persist::save_index(&self.state.index()) {
             tracing::error!(%err, "save connections index failed");
         }
-        self.active.push(ActiveConnection {
-            target,
-            cancel,
-            status,
-            hydrator: connected.hydrator,
-            resolved: connected.resolved,
-            last_generation: 0,
-            refused: false,
+        connections.update(cx, |connections, cx| {
+            connections.push(
+                ActiveConnection {
+                    target,
+                    cancel,
+                    status,
+                    hydrator: connected.hydrator,
+                    resolved: connected.resolved,
+                    last_generation: 0,
+                    refused: false,
+                },
+                cx,
+            )
         });
         cx.notify();
+    }
+
+    /// Cancel `id`'s backend in `session`. The stellar executor drops the
+    /// backend's tasks and IO when the token fires; there is no per-backend
+    /// teardown.
+    pub fn disconnect(&mut self, id: &TargetId, session: &crate::Session, cx: &mut Context<Self>) {
+        let connections = session.connections().clone();
+        if !connections.read(cx).is_connected(id) {
+            return;
+        }
+        self.flush_layout(None, cx);
+        let conn = connections.update(cx, |connections, cx| {
+            let index = connections
+                .active
+                .iter()
+                .position(|c| &c.target.id == id)
+                .expect("checked above");
+            cx.notify();
+            connections.active.remove(index)
+        });
+        conn.cancel.cancel();
+        conn.status.set(ConnectionStatus::Disconnected);
+        if conn.hydrator.is_some() {
+            session.hydrators().remove(id);
+        }
+        cx.notify();
+    }
+}
+
+impl SessionConnections {
+    pub(crate) fn new(
+        db: Arc<DB>,
+        hydrators: crate::hydration::Hydrators,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|_| Self {
+            active: Vec::new(),
+            db,
+            hydrators,
+            lod_spawned: false,
+            _poll: None,
+        })
+    }
+
+    pub fn active(&self) -> &[ActiveConnection] {
+        &self.active
+    }
+
+    pub fn is_connected(&self, id: &TargetId) -> bool {
+        self.active.iter().any(|c| &c.target.id == id)
+    }
+
+    fn push(&mut self, connection: ActiveConnection, cx: &mut Context<Self>) {
+        self.active.push(connection);
+        if self._poll.is_none() {
+            self._poll = Some(self.poll(cx));
+        }
+        cx.notify();
+    }
+
+    /// Fold what backends report into the UI: late-bound discovery
+    /// resolutions, and status changes.
+    fn poll(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let alive = this.update(cx, |connections, cx| {
+                    let mut changed = false;
+                    // Apply late-bound discovery resolutions: the backend
+                    // learned its mode after connect() returned, and the
+                    // hydrator/authority routing happens here instead.
+                    let mut resolutions = Vec::new();
+                    for conn in &mut connections.active {
+                        if let Some(rx) = &conn.resolved
+                            && let Ok(resolved) = rx.try_recv()
+                        {
+                            conn.resolved = None;
+                            conn.hydrator = resolved.hydrator.clone();
+                            resolutions.push((conn.target.id.clone(), resolved));
+                            changed = true;
+                        }
+                    }
+                    for (id, resolved) in resolutions {
+                        if let Some(hydrator) = resolved.hydrator {
+                            connections.hydrators.insert(id, hydrator);
+                        }
+                        if resolved.local_authority {
+                            let tasks = cx
+                                .default_global::<crate::background_tasks::BackgroundTasks>()
+                                .clone();
+                            connections.spawn_lod_once(&tasks);
+                        }
+                    }
+                    for conn in &mut connections.active {
+                        let generation = conn.status.generation();
+                        if generation != conn.last_generation {
+                            conn.last_generation = generation;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Spawn the DB-wide LoD companion for the first local-authority
     /// connection. Deliberately outlives the connection: the companion
     /// serves the whole DB, and its buckets stay valid after a disconnect.
-    fn spawn_lod_once(&mut self) {
+    fn spawn_lod_once(&mut self, tasks: &crate::background_tasks::BackgroundTasks) {
         if self.lod_spawned {
             return;
         }
         self.lod_spawned = true;
-        let db = self.db().clone();
-        self.tasks.spawn(CancelToken::new(), move || async move {
+        let db = self.db.clone();
+        tasks.spawn(CancelToken::new(), move || async move {
             metor_db::lod::spawn(db);
             std::future::pending::<()>().await
         });
-    }
-
-    /// Cancel `id`'s backend. The stellar executor drops the backend's tasks
-    /// and IO when the token fires; there is no per-backend teardown.
-    pub fn disconnect(&mut self, id: &TargetId, cx: &mut Context<Self>) {
-        let Some(index) = self.active.iter().position(|c| &c.target.id == id) else {
-            return;
-        };
-        self.flush_layout(None, cx);
-        let conn = self.active.remove(index);
-        conn.cancel.cancel();
-        conn.status.set(ConnectionStatus::Disconnected);
-        if conn.hydrator.is_some() {
-            Hydrators::global(cx).remove(id);
-        }
-        cx.notify();
     }
 }
 

@@ -1,5 +1,5 @@
 //! Ingests the control system's alarm broadcast (declaration, raised, cleared, and
-//! operator-ack messages) into a single app-global store that views observe.
+//! operator-ack messages) into one store per session that views observe.
 //!
 //! The panel never decides whether an alarm fires — the control system does that and
 //! reports it via [`AlarmRaised`]/[`AlarmCleared`]. The limits carried on an
@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{App, Context, Entity, Task};
+use gpui::{App, AppContext, Context, Entity, Task};
 use metor_db::DB;
 use metor_proto::types::{ComponentId, Msg, Timestamp};
 use metor_proto_wkt::{
@@ -553,14 +553,10 @@ pub struct AlarmStore {
     _ticker: Task<()>,
 }
 
-/// The shared alarm store, or `None` if it was never initialized (e.g. in tests).
-pub fn try_global(cx: &App) -> Option<Entity<AlarmStore>> {
-    msg_ingest::global(cx)
-}
-
 impl AlarmStore {
-    pub fn init(db: Arc<DB>, cx: &mut App) {
-        msg_ingest::install(cx, |cx| {
+    /// A session's alarm store, folding the alarm records in `db`.
+    pub(crate) fn new(db: Arc<DB>, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
             let operator = std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_else(|_| "operator".to_string());
@@ -571,7 +567,7 @@ impl AlarmStore {
                 operator,
                 _ticker: spawn_shelf_ticker(cx),
             }
-        });
+        })
     }
 
     /// Sources list cause before effect: defs and raises must fold before the clears

@@ -116,11 +116,19 @@ pub struct Pane {
     docked: bool,
     /// Cached apart from the view, which may redraw every frame.
     header: Option<Entity<PaneHeader>>,
+    /// What the pane's item reads, and what an empty pane's starter builds
+    /// against. Fixed for the pane's life.
+    session: crate::Session,
 }
 
 impl Pane {
-    pub fn new(item: Option<Box<dyn PaneItemHandle>>, _cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        item: Option<Box<dyn PaneItemHandle>>,
+        session: crate::Session,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
+            session,
             item,
             bounds: Bounds::default(),
             hide_header: false,
@@ -129,6 +137,10 @@ impl Pane {
             docked: false,
             header: None,
         }
+    }
+
+    pub fn session(&self) -> &crate::Session {
+        &self.session
     }
 
     pub fn hide_header(&self) -> bool {
@@ -327,7 +339,7 @@ mod tests {
             cx.new(|cx| {
                 metor_gpui::set_theme(cx, std::sync::Arc::new(metor_gpui::DARK.clone()));
                 let item = Box::new(cx.new(|_| TestItem(closable))) as Box<dyn PaneItemHandle>;
-                TileGroup::new(vec![item], cx)
+                TileGroup::new(vec![item], crate::Session::for_tests(cx), cx)
             })
         })
     }

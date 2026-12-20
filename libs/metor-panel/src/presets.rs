@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
 
-use gpui::{App, Entity, Task};
+use gpui::{App, AppContext, Entity, Task};
 use metor_db::DB;
 use metor_proto::types::Msg;
 use metor_proto_wkt::{Preset, PresetDefs};
@@ -120,14 +120,14 @@ pub struct TargetPresetStore {
     _task: Task<()>,
 }
 
-/// The shared store, or `None` if it was never initialized (e.g. in tests).
-pub fn try_target_presets(cx: &App) -> Option<Entity<TargetPresetStore>> {
-    msg_ingest::global(cx)
-}
-
 impl TargetPresetStore {
-    pub fn init(db: Arc<DB>, cx: &mut App) {
-        let entity = msg_ingest::install(cx, |cx| {
+    /// A session's store of the presets its target ships in `db`.
+    pub(crate) fn new(
+        db: Arc<DB>,
+        connections: &Entity<crate::connections::SessionConnections>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let entity = cx.new(|cx| {
             let sources = vec![IngestSource::new(
                 PresetDefs::ID,
                 |store: &mut Self, _ts, defs: PresetDefs| store.presets = defs.presets,
@@ -137,7 +137,12 @@ impl TargetPresetStore {
                 _task: msg_ingest::spawn_ingest(db, sources, cx),
             }
         });
-        cx.observe(&entity, apply_shipped_preset).detach();
+        let connections = connections.clone();
+        cx.observe(&entity, move |store, cx| {
+            apply_shipped_preset(store, &connections, cx)
+        })
+        .detach();
+        entity
     }
 
     pub fn presets(&self) -> &[Preset] {
@@ -145,18 +150,18 @@ impl TargetPresetStore {
     }
 }
 
-/// Apply a target-shipped preset to a blank slate: an active connection whose
-/// target has no locally saved layout (the user's own arrangement always
+/// Apply a target-shipped preset to a blank slate: an active connection of
+/// the session whose target has no locally saved layout (the user's own arrangement always
 /// wins) and an untouched tile tree. Runs on every store notify; once tiles
 /// hold anything — including a just-applied preset — it is a no-op, and the
 /// layout autosave then owns persistence like any other layout.
-fn apply_shipped_preset(store: Entity<TargetPresetStore>, cx: &mut App) {
-    let Some(connections) = crate::connections::try_global(cx) else {
-        return;
-    };
+fn apply_shipped_preset(
+    store: Entity<TargetPresetStore>,
+    connections: &Entity<crate::connections::SessionConnections>,
+    cx: &mut App,
+) {
     {
-        let conns = connections.read(cx);
-        let active = conns.active();
+        let active = connections.read(cx).active();
         if active.is_empty() {
             return;
         }

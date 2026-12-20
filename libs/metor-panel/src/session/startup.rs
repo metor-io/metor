@@ -10,13 +10,23 @@ use super::SessionStorage;
 use crate::PanelApp;
 
 pub(crate) struct SessionStartup {
-    app: Option<PanelApp>,
+    /// What a chosen connection starts; taken once it has.
+    launch: Option<Launch>,
     selecting: bool,
     path: Option<PathBuf>,
     pub(crate) error: Option<SharedString>,
     opening: Option<Opening>,
     /// The peer being asked who it is before its session DB is chosen.
     probing: Option<Probing>,
+}
+
+/// Where a session this flow starts goes.
+pub(crate) enum Launch {
+    /// The startup screen: the whole app starts on it.
+    App(Box<PanelApp>),
+    /// From inside the app: the session opens beside the others, shown in
+    /// this tile group's window.
+    InApp(gpui::WeakEntity<crate::tiles::TileGroup>),
 }
 
 struct Probing {
@@ -79,7 +89,7 @@ pub(crate) fn open(mut app: PanelApp, path: Option<PathBuf>, cx: &mut App) {
             true
         });
         let startup = cx.new(|_| SessionStartup {
-            app: Some(app),
+            launch: Some(Launch::App(Box::new(app))),
             selecting: false,
             path: None,
             error: None,
@@ -130,7 +140,17 @@ impl SessionStartup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.app.is_none() || self.busy() {
+        if self.launch.is_none() || self.busy() {
+            return;
+        }
+        if let Some(Launch::InApp(tiles)) = &self.launch
+            && let Some(open) = open_session_with(&target.id, cx)
+        {
+            // Already open: show the session that has it rather than
+            // starting a second.
+            let _ = tiles.update(cx, |tiles, cx| tiles.show_session(&open, cx));
+            self.launch = None;
+            cx.notify();
             return;
         }
         let result = match (self.path.clone(), target.peer) {
@@ -138,7 +158,7 @@ impl SessionStartup {
             (None, Some(addr)) => {
                 // Which DB depends on who answers, so ask first, off the UI
                 // thread; the screen shows the wait as busy.
-                let config = self.app.as_ref().unwrap().storage_config().clone();
+                let config = self.storage_config(cx);
                 let cancel = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
                 let selected = super::select_for_peer(addr, config, cancel.clone());
                 self.probing = Some(Probing {
@@ -193,12 +213,20 @@ impl SessionStartup {
                         cx.set_global(config);
                     }
                 }
-                let started = self
-                    .app
-                    .take()
-                    .unwrap()
-                    .start_connected(storage, db, target, cx);
-                close_once(started, window, cx);
+                match self.launch.take().unwrap() {
+                    Launch::App(app) => {
+                        let started = app.start_connected(storage, db, target, cx);
+                        close_once(started, window, cx);
+                    }
+                    Launch::InApp(tiles) => match tiles.upgrade() {
+                        Some(tiles) => {
+                            crate::app::open_session(storage, db, target, &tiles, cx);
+                        }
+                        // The window closed while the peer answered.
+                        None => discard(Ok((storage, db))),
+                    },
+                }
+                cx.notify();
             }
             Err(error) => {
                 self.error = Some(error.to_string().into());
@@ -233,7 +261,7 @@ impl SessionStartup {
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.app.is_none() {
+        if self.busy() || !matches!(self.launch, Some(Launch::App(_))) {
             return;
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -268,12 +296,11 @@ impl SessionStartup {
                         this.opening = None;
                         match result {
                             Ok((storage, db, imported)) => {
-                                let started = this.app.take().unwrap().start_imported(
-                                    storage,
-                                    db,
-                                    imported.workspace,
-                                    cx,
-                                );
+                                let Some(Launch::App(app)) = this.launch.take() else {
+                                    unreachable!("only the startup screen opens recordings")
+                                };
+                                let started =
+                                    app.start_imported(storage, db, imported.workspace, cx);
                                 close_once(started, window, cx);
                             }
                             Err(error) => {
@@ -294,7 +321,7 @@ impl SessionStartup {
     }
 
     pub(crate) fn record_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.app.is_none() {
+        if self.busy() || self.launch.is_none() {
             return;
         }
         self.selecting = true;
@@ -342,6 +369,31 @@ impl SessionStartup {
 }
 
 impl SessionStartup {
+    /// Choosing where a session opens from inside the app, into `tiles`'
+    /// window.
+    pub(crate) fn in_app(tiles: gpui::WeakEntity<crate::tiles::TileGroup>) -> Self {
+        Self {
+            launch: Some(Launch::InApp(tiles)),
+            selecting: false,
+            path: None,
+            error: None,
+            opening: None,
+            probing: None,
+        }
+    }
+
+    /// Whether this flow has started (or shown) its session.
+    pub(crate) fn finished(&self) -> bool {
+        self.launch.is_none()
+    }
+
+    fn storage_config(&self, cx: &App) -> metor_db::storage::StorageConfig {
+        match &self.launch {
+            Some(Launch::App(app)) => app.storage_config().clone(),
+            _ => crate::app::session_storage_config(cx),
+        }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.selecting || self.opening.is_some() || self.probing.is_some()
     }
@@ -397,6 +449,18 @@ impl SessionStartup {
     }
 }
 
+/// The open session already connected to `id`.
+fn open_session_with(id: &crate::connections::TargetId, cx: &App) -> Option<crate::Session> {
+    crate::Session::all(cx).into_iter().find(|session| {
+        session
+            .connections()
+            .read(cx)
+            .active()
+            .iter()
+            .any(|c| &c.target.id == id)
+    })
+}
+
 /// Release storage chosen for a connect that was cancelled meanwhile: a
 /// temporary DB is deleted, a peer cache flushed and unlocked. Off the UI
 /// thread, since that can mean stopping a DB's executor.
@@ -418,7 +482,7 @@ mod tests {
     fn cancelling_or_rejecting_a_path_keeps_startup_uninitialized(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         let picker = cx.new(|_| SessionStartup {
-            app: Some(PanelApp::choose_session()),
+            launch: Some(Launch::App(Box::new(PanelApp::choose_session()))),
             selecting: false,
             path: None,
             error: None,
@@ -432,7 +496,7 @@ mod tests {
         cx.update(|_, cx| {
             let picker = picker.read(cx);
             assert!(!picker.selecting);
-            assert!(picker.app.is_some());
+            assert!(picker.launch.is_some());
             assert!(picker.error.is_none());
             assert!(
                 cx.try_global::<crate::background_tasks::BackgroundTasks>()
@@ -450,7 +514,7 @@ mod tests {
         cx.update(|_, cx| {
             let picker = picker.read(cx);
             assert!(!picker.selecting);
-            assert!(picker.app.is_some());
+            assert!(picker.launch.is_some());
             assert!(picker.error.is_some());
             assert!(crate::connections::try_global(cx).is_none());
         });
@@ -465,7 +529,7 @@ mod tests {
         let target = crate::connections::ConnectionTarget::tcp("Silent", addr);
         let visual = cx.add_empty_window();
         let startup = visual.new(|_| SessionStartup {
-            app: Some(PanelApp::choose_session()),
+            launch: Some(Launch::App(Box::new(PanelApp::choose_session()))),
             selecting: false,
             path: None,
             error: None,
@@ -490,7 +554,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_, cx| {
             let startup = startup.read(cx);
-            assert!(startup.app.is_some() && !startup.busy());
+            assert!(startup.launch.is_some() && !startup.busy());
             assert!(startup.error.is_none());
             assert!(crate::connections::try_global(cx).is_none());
         });
@@ -504,7 +568,7 @@ mod tests {
         let path = target.path().join("new.metor");
         let visual = cx.add_empty_window();
         let startup = visual.new(|_| SessionStartup {
-            app: Some(PanelApp::choose_session()),
+            launch: Some(Launch::App(Box::new(PanelApp::choose_session()))),
             selecting: false,
             path: None,
             error: None,
@@ -524,6 +588,72 @@ mod tests {
             );
             startup.update(cx, |startup, cx| startup.temporary(cx));
             assert!(startup.read(cx).is_temporary());
+        });
+    }
+
+    /// From inside the app, connecting starts a session beside the open
+    /// one and shows it in the asking window; asking for that target again
+    /// shows it rather than starting a second.
+    #[gpui::test]
+    fn connecting_in_app_opens_a_session_beside_the_others(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        let target = crate::connections::ConnectionTarget::custom(
+            "in-app-session-test",
+            "Test",
+            "",
+            |_: crate::connections::ConnectContext| crate::connections::Connected::default(),
+        );
+        let first = cx.update(|cx| {
+            cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
+            });
+            cx.set_global(crate::tiles::ItemRegistry::default());
+            crate::inspector::palette::ItemRegistry::init(cx);
+            let (store, _) = crate::connections::ConnectionsStore::prepare(cx);
+            store.update(cx, |store, cx| store.upsert_target(target.clone(), cx));
+            crate::connections::ConnectionsStore::activate(store, cx);
+            let first = crate::Session::for_tests(cx);
+            first.install(cx);
+            first
+        });
+        let visual = cx.add_empty_window();
+        let tiles = visual.new(|cx| crate::tiles::TileGroup::new(vec![], first.clone(), cx));
+        let start = |visual: &mut gpui::VisualTestContext| {
+            let startup = visual.new(|_| SessionStartup::in_app(tiles.downgrade()));
+            visual.update(|window, cx| {
+                startup.update(cx, |startup, cx| {
+                    startup.connect(target.clone(), window, cx)
+                })
+            });
+            visual.run_until_parked();
+            startup
+        };
+
+        let startup = start(visual);
+        let opened = visual.update(|_, cx| {
+            assert!(startup.read(cx).finished());
+            let sessions = crate::Session::all(cx);
+            assert_eq!(sessions.len(), 2, "a second session opened");
+            let opened = sessions.into_iter().find(|s| *s != first).unwrap();
+            assert_eq!(opened.connections().read(cx).active().len(), 1);
+            assert!(first.connections().read(cx).active().is_empty());
+            assert_eq!(tiles.read(cx).active_session(), opened, "shown here");
+            opened
+        });
+
+        visual.update(|_, cx| tiles.update(cx, |tiles, cx| tiles.show_session(&first, cx)));
+        let startup = start(visual);
+        visual.update(|_, cx| {
+            assert!(startup.read(cx).finished());
+            assert_eq!(crate::Session::all(cx).len(), 2, "no third session");
+            assert_eq!(tiles.read(cx).active_session(), opened);
+        });
+        cx.update(|cx| {
+            cx.shutdown();
+            cx.clear_globals();
         });
     }
 
@@ -557,7 +687,7 @@ mod tests {
         });
         let visual = cx.add_empty_window();
         let startup = visual.new(|_| SessionStartup {
-            app: Some(app),
+            launch: Some(Launch::App(Box::new(app))),
             selecting: false,
             path: Some(path.clone()),
             error: None,
@@ -570,8 +700,8 @@ mod tests {
         cx.update(crate::views::map::tiles::TileStore::shut_down);
         cx.run_until_parked();
         cx.update(|cx| {
-            let store = crate::connections::try_global(cx).unwrap();
-            assert_eq!(store.read(cx).active().len(), 1);
+            let session = crate::Session::active(cx).unwrap();
+            assert_eq!(session.connections().read(cx).active().len(), 1);
             assert_eq!(crate::workspace::panel_windows(cx).len(), 1);
             assert_eq!(cx.windows().len(), 1);
             assert_eq!(

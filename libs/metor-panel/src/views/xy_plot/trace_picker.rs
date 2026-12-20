@@ -13,7 +13,6 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::{App, SharedString, Window};
-use metor_db::DB;
 
 use crate::inspector::rows::{InspectorRow, RowAction};
 use crate::inspector::trace_picker::{Channel, ColorBasis, OnChannel, channel_picker_rows};
@@ -32,12 +31,12 @@ struct XyDraft {
 
 /// Build the wizard's first page: the X axis channel.
 pub fn select_xy_trace_wizard_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     color_basis: ColorBasis,
     on_select: OnXyTraceSelected,
 ) -> Vec<Box<dyn InspectorRow>> {
     let draft = Arc::new(Mutex::new(XyDraft::default()));
-    let db_for_y = db.clone();
+    let session_for_y = session.clone();
     let on_x: OnChannel = Arc::new(move |x, _window, _cx| {
         draft.lock().unwrap().x = Some(x);
         let draft = draft.clone();
@@ -54,12 +53,16 @@ pub fn select_xy_trace_wizard_rows(
             RowAction::Dismiss
         });
         RowAction::Cascade(channel_picker_rows(
-            db_for_y.clone(),
+            session_for_y.clone(),
             "Pick Y axis component, or type an expression",
             on_y,
         ))
     });
-    channel_picker_rows(db, "Pick X axis component, or type an expression", on_x)
+    channel_picker_rows(
+        session,
+        "Pick X axis component, or type an expression",
+        on_x,
+    )
 }
 
 /// One XY trace over two picked channels, labelled `x vs y`.

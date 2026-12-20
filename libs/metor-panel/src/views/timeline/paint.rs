@@ -124,9 +124,8 @@ impl Timeline {
         if !thin {
             window.paint_quad(fill(rect(0.0, 0.0, w, lane_top), theme.bg_secondary));
         }
-        if let Some(snapshot) = temporal::snapshot(cx)
-            && let Some(extent) = snapshot.context.extent
-        {
+        let snapshot = temporal::snapshot(&self.session, cx);
+        if let Some(extent) = snapshot.context.extent.clone() {
             let left = x(extent.start.0).clamp(gutter, w);
             let right = x(snapshot
                 .context
@@ -156,8 +155,8 @@ impl Timeline {
             ));
         }
         let step = model::tick_step(view.span(), w);
-        let config = temporal::config(cx);
-        if let Some(snapshot) = temporal::snapshot(cx) {
+        let config = temporal::config(&self.session, cx);
+        {
             let origin = if config.display == temporal::TimeDisplay::Elapsed {
                 temporal::display::origin(&config, &snapshot.context).map(|t| t.0)
             } else {
@@ -370,7 +369,7 @@ impl Timeline {
                 ));
             }
         }
-        if !temporal::is_live(cx)
+        if !temporal::is_live(&self.session, cx)
             && let Some(t) = self.time(cx).filter(|t| *t >= view.start && *t <= view.end)
         {
             let tx = x(t).clamp(gutter, (w - 1.0).max(gutter));

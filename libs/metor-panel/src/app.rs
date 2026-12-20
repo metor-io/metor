@@ -4,14 +4,13 @@ use crate::theme::PanelThemeExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::Session;
 use crate::config::TabPlacement;
 use crate::connections::{
     AddressResolver, ConnectionOption, ConnectionTarget, OptionSpec, RegistryHandle, TargetId,
 };
 use crate::inspector::Inspector;
-use crate::inspector::edits::{
-    self, edit_value_rows, pending_edits, pending_edits_mut, review_rows,
-};
+use crate::inspector::edits::{self, change_pending, edit_value_rows, pending_edits, review_rows};
 use crate::inspector::palette::{
     Category, InspectionItem, ItemProvider, ItemRegistry, LivePalette,
 };
@@ -56,8 +55,19 @@ const TITLEBAR_HEIGHT: f32 = 36.0;
 /// events, pending-edit flushes). They're queued into `pending_*` fields and
 /// drained inside `render` so entity creation always happens on the render
 /// thread with access to [`Window`] for focus transfer.
+/// What a queued connection picker is for.
+enum PickerFor {
+    /// Adding targets to `session` (else the one on screen). `require`
+    /// keeps it up until something connects: the first-open case.
+    Targets {
+        require: bool,
+        session: Option<Session>,
+    },
+    /// Starting a new session, shown in this window.
+    NewSession,
+}
+
 pub(crate) struct AppRoot {
-    db: Arc<DB>,
     tiles: Entity<TileGroup>,
     /// This window's own instances of the consumer-supplied overlays. Built
     /// per window from [`OverlayBuilders`] — two windows never share one
@@ -78,16 +88,26 @@ pub(crate) struct AppRoot {
     pending_tab_menu: Option<(crate::tiles::TabId, Point<Pixels>)>,
     /// An empty pane whose Time Series button opened the trace wizard.
     pending_time_series: Option<Entity<crate::tiles::Pane>>,
+    /// A new tab's pane, waiting for `render` to offer it the views.
+    pending_new_tab: Option<Entity<crate::tiles::Pane>>,
+    /// The titlebar's session list (tabs along the titlebar), open where
+    /// it was clicked; the count keys each opening's fade.
+    session_switcher: Option<Point<Pixels>>,
+    switcher_openings: usize,
     pending_inspector_open: Option<InspectorRequest>,
     /// The transient chord menu, retained through its passive exit fade.
     /// Logical dismissal releases focus before the visual is removed.
     transient: Option<Entity<metor_gpui::chord::Transient>>,
     /// The connection picker, present only while open, mirroring `inspector`.
     connection_picker: Option<Entity<crate::connections::ConnectionPicker>>,
-    /// Queued picker open; `true` means the picker must stay up until
-    /// something connects (the first-open case). Drained in `render` like
-    /// the other pending requests so focus transfer has a `Window`.
-    pending_connection_picker: Option<bool>,
+    /// Queued picker open, drained in `render` like the other pending
+    /// requests so focus transfer has a `Window`.
+    pending_connection_picker: Option<PickerFor>,
+    /// A session heading's menu, waiting for `render` to open it.
+    pending_session_menu: Option<(Session, Point<Pixels>)>,
+    /// Every open session's connections, watched so the sidebar's headings
+    /// repaint as their status changes.
+    watched: Vec<(Session, gpui::Subscription)>,
     /// Armed by mouse-down on the titlebar's open space; the next mouse-move
     /// moves the window via `start_window_move` (macOS and Linux — Windows
     /// drags natively through the HTCAPTION hit-test).
@@ -110,30 +130,41 @@ struct HoverPreview {
 
 impl AppRoot {
     pub(crate) fn new(
-        db: Arc<DB>,
+        session: Session,
         tiles: Option<Entity<TileGroup>>,
         show_picker_if_disconnected: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let tiles = tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], cx)));
-        cx.subscribe(&tiles, Self::handle_tile_event).detach();
         // Repaint the status bar when alarms change.
-        if let Some(store) = crate::alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+        cx.observe(session.alarms(), |_, _, cx| cx.notify())
+            .detach();
+        let tiles =
+            tiles.unwrap_or_else(|| cx.new(|cx| TileGroup::new(vec![], session.clone(), cx)));
+        cx.subscribe(&tiles, Self::handle_tile_event).detach();
         // Repaint the titlebar chip when connections change, and greet a
         // fresh session (nothing connected, nothing auto-connected) with
         // the picker instead of an empty tile tree.
         let mut pending_connection_picker = None;
         if let Some(store) = crate::connections::try_global(cx) {
             cx.observe(&store, |_, _, cx| cx.notify()).detach();
-            if show_picker_if_disconnected && store.read(cx).active().is_empty() {
-                pending_connection_picker = Some(true);
+            cx.observe(session.connections(), |_, _, cx| cx.notify())
+                .detach();
+            if show_picker_if_disconnected && session.connections().read(cx).active().is_empty() {
+                pending_connection_picker = Some(PickerFor::Targets {
+                    require: true,
+                    session: None,
+                });
             }
         }
         let overlays = build_overlays(cx);
-        Self {
-            db,
+        if let Some(registry) = crate::session::SessionRegistry::global(cx) {
+            cx.observe(&registry, |this, _, cx| {
+                this.watch_sessions(cx);
+                cx.notify();
+            })
+            .detach();
+        }
+        let mut this = Self {
             tiles,
             overlays,
             inspector: None,
@@ -142,13 +173,33 @@ impl AppRoot {
             pending_pane_inspector_request: None,
             pending_tab_menu: None,
             pending_time_series: None,
+            pending_new_tab: None,
+            session_switcher: None,
+            switcher_openings: 0,
             pending_inspector_open: None,
             transient: None,
             connection_picker: None,
             pending_connection_picker,
+            pending_session_menu: None,
+            watched: Vec::new(),
             should_move: false,
             sidebar_left: Default::default(),
             focus_handle: cx.focus_handle(),
+        };
+        this.watch_sessions(cx);
+        this
+    }
+
+    /// Watch the connections of every open session, and of no other.
+    fn watch_sessions(&mut self, cx: &mut Context<Self>) {
+        let sessions = Session::all(cx);
+        self.watched
+            .retain(|(session, _)| sessions.contains(session));
+        for session in sessions {
+            if self.watched.iter().all(|(watched, _)| *watched != session) {
+                let subscription = cx.observe(session.connections(), |_, _, cx| cx.notify());
+                self.watched.push((session, subscription));
+            }
         }
     }
 
@@ -192,6 +243,11 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// The session the user is looking at in this window.
+    fn session(&self, cx: &App) -> Session {
+        self.tiles.read(cx).active_session()
+    }
+
     pub(crate) fn tiles(&self) -> &Entity<TileGroup> {
         &self.tiles
     }
@@ -204,11 +260,11 @@ impl AppRoot {
             return;
         }
 
-        let rows = ItemRegistry::root_rows_for(&self.db, &self.tiles, cx);
+        let rows = ItemRegistry::root_rows_for(&self.tiles, cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         if let Some(inspector) = &self.inspector {
             inspector.update(cx, |inspector, _| {
-                inspector.follow(LivePalette::new(self.db.clone(), &self.tiles).into_rows())
+                inspector.follow(LivePalette::new(&self.tiles).into_rows())
             });
         }
     }
@@ -226,7 +282,7 @@ impl AppRoot {
             .clone()
             .into();
         let nodes =
-            crate::transient::menu::default_menu(self.db.clone(), self.tiles.clone(), on_open);
+            crate::transient::menu::default_menu(self.session(cx), self.tiles.clone(), on_open);
         let parent_focus = self.focus_handle.clone();
         let transient = cx.new(|cx| {
             let mut t = metor_gpui::chord::Transient::new(leader, nodes, cx);
@@ -263,13 +319,31 @@ impl AppRoot {
         {
             return;
         }
-        self.pending_connection_picker = Some(false);
+        self.pending_connection_picker = Some(PickerFor::NewSession);
+        cx.notify();
+    }
+
+    fn open_new_session_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = crate::connections::try_global(cx) else {
+            return;
+        };
+        let parent_focus = self.focus_handle.clone();
+        let tiles = self.tiles.downgrade();
+        let picker = cx.new(|cx| {
+            let mut picker =
+                crate::connections::ConnectionPicker::for_new_session(store, tiles, cx);
+            picker.set_parent_focus(parent_focus);
+            picker
+        });
+        picker.focus_handle(cx).focus(window, cx);
+        self.connection_picker = Some(picker);
         cx.notify();
     }
 
     fn open_connection_picker(
         &mut self,
         require_connection: bool,
+        session: Option<Session>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -277,15 +351,55 @@ impl AppRoot {
             return;
         };
         let parent_focus = self.focus_handle.clone();
+        let session = session.unwrap_or_else(|| self.session(cx));
         let picker = cx.new(|cx| {
-            let mut picker =
-                crate::connections::ConnectionPicker::new(store, require_connection, cx);
+            let mut picker = crate::connections::ConnectionPicker::new(
+                store,
+                Some(session),
+                require_connection,
+                cx,
+            );
             picker.set_parent_focus(parent_focus);
             picker
         });
         picker.focus_handle(cx).focus(window, cx);
         self.connection_picker = Some(picker);
         cx.notify();
+    }
+
+    /// A session heading's menu: add a target to it, rename it, or look at
+    /// its storage.
+    fn session_menu(&self, session: Session, cx: &mut Context<Self>) -> Vec<Box<dyn InspectorRow>> {
+        use crate::inspector::rows::{CommandRow, NavRow};
+        let root = cx.entity().downgrade();
+        let tiles = self.tiles.clone();
+        let add = session.clone();
+        let rename = session.clone();
+        vec![
+            Box::new(CommandRow::new(
+                "Add target…",
+                Arc::new(move |_, cx| {
+                    let _ = root.update(cx, |root, cx| {
+                        root.pending_connection_picker = Some(PickerFor::Targets {
+                            require: false,
+                            session: Some(add.clone()),
+                        });
+                        cx.notify();
+                    });
+                }),
+            )),
+            Box::new(CommandRow::new(
+                "Rename",
+                Arc::new(move |window, cx| {
+                    tiles.update(cx, |tiles, cx| tiles.begin_rename(&rename, window, cx));
+                }),
+            )),
+            Box::new(NavRow::new(
+                "Storage & snapshot",
+                "",
+                Box::new(move |cx| crate::session::rows(&session, cx)),
+            )),
+        ]
     }
 
     fn cycle_tab_forward(
@@ -331,8 +445,7 @@ impl AppRoot {
     }
 
     fn toggle_cmd_lock(&mut self, _: &ToggleCmdLock, _window: &mut Window, cx: &mut Context<Self>) {
-        let locked = !pending_edits(cx).locked;
-        pending_edits_mut(cx).locked = locked;
+        edits::toggle_lock(&self.session(cx), cx);
         cx.notify();
     }
 
@@ -342,7 +455,7 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = review_rows(self.db.clone(), cx);
+        let rows = review_rows(self.session(cx), cx);
         self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
     }
 
@@ -353,7 +466,9 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rows) = crate::inspector::reflect::rows_for_any_entity(entity, &self.db, cx) {
+        if let Some(rows) =
+            crate::inspector::reflect::rows_for_any_entity(entity, &self.session(cx), cx)
+        {
             self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
         } else {
             tracing::debug!("no inspector rows for entity");
@@ -371,18 +486,18 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let session = pane.read(cx).session().clone();
         let mut rows =
-            crate::inspector::reflect::rows_for_any_entity(&pane.clone().into_any(), &self.db, cx)
+            crate::inspector::reflect::rows_for_any_entity(&pane.clone().into_any(), &session, cx)
                 .unwrap_or_default();
         rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
-        let db = self.db.clone();
         let on_open_inspector = crate::inspector::open_inspector(cx);
         rows.push(Box::new(crate::inspector::rows::NavRow::new(
             "Add View",
             SharedString::new_static(""),
             Box::new(move |_| {
                 crate::tiles::panels::new_panel_rows(
-                    db.clone(),
+                    session.clone(),
                     pane.clone(),
                     on_open_inspector.clone(),
                 )
@@ -415,7 +530,7 @@ impl AppRoot {
             &action.indices
         };
         let traces = crate::views::time_series::traces_for_component(
-            &self.db,
+            self.session(cx).db(),
             action.component_id,
             indices,
             cx,
@@ -438,7 +553,8 @@ impl AppRoot {
         };
         let id = action.component_id;
         let Some(name) = self
-            .db
+            .session(cx)
+            .db()
             .with_state(|s| s.get_component_metadata(id).map(|m| m.name.clone()))
         else {
             return;
@@ -491,7 +607,7 @@ impl AppRoot {
         }
 
         let traces = crate::inspector::plot_preview::preview_traces(
-            &self.db,
+            self.session(cx).db(),
             action.component_id,
             &action.indices,
             cx,
@@ -500,7 +616,7 @@ impl AppRoot {
             return;
         }
 
-        let spec = crate::inspector::plot_preview::build_plot_preview(self.db.clone(), traces, cx);
+        let spec = crate::inspector::plot_preview::build_plot_preview(self.session(cx), traces, cx);
         let mode = InspectorMode::Anchored(action.anchor);
         let inspector = cx.new(|cx| {
             let mut insp = Inspector::with_view(spec, mode, cx);
@@ -541,7 +657,7 @@ impl AppRoot {
             px((TITLEBAR_HEIGHT - metor_gpui::CONTROL_HEIGHT) / 2.0),
         );
         let origin = window.bounds().origin + event.position - drag.grab - titlebar_inset;
-        let db = self.db.clone();
+        let session = self.session(cx);
         // Deferred: opening and closing windows mid-dispatch re-enters the
         // platform layer.
         cx.defer(move |cx: &mut App| {
@@ -560,7 +676,7 @@ impl AppRoot {
                 return;
             };
             let opened = crate::workspace::open_panel_window(
-                db,
+                session,
                 Some(Bounds {
                     origin,
                     size: window_size,
@@ -602,12 +718,20 @@ impl AppRoot {
                 self.pending_tab_menu = Some((*tab, *position));
                 cx.notify();
             }
+            TileGroupEvent::InspectSession { session, position } => {
+                self.pending_session_menu = Some((session.clone(), *position));
+                cx.notify();
+            }
             TileGroupEvent::InspectPane { pane, position } => {
                 self.pending_pane_inspector_request = Some((pane.clone(), *position));
                 cx.notify();
             }
             TileGroupEvent::NewTimeSeries { pane } => {
                 self.pending_time_series = Some(pane.clone());
+                cx.notify();
+            }
+            TileGroupEvent::NewTab { pane } => {
+                self.pending_new_tab = Some(pane.clone());
                 cx.notify();
             }
         }
@@ -631,14 +755,19 @@ impl Render for AppRoot {
             self.focus_handle.focus(window, cx);
         }
 
-        if let Some(require_connection) = self.pending_connection_picker.take() {
-            self.open_connection_picker(require_connection, window, cx);
+        match self.pending_connection_picker.take() {
+            Some(PickerFor::Targets { require, session }) => {
+                self.open_connection_picker(require, session, window, cx)
+            }
+            Some(PickerFor::NewSession) => self.open_new_session_picker(window, cx),
+            None => {}
         }
 
         if let Some((item, pane, position)) = self.pending_inspector_request.take() {
             let entity = item.entity_any(cx);
-            let mut rows = crate::inspector::reflect::rows_for_any_entity(&entity, &self.db, cx)
-                .unwrap_or_default();
+            let mut rows =
+                crate::inspector::reflect::rows_for_any_entity(&entity, &self.session(cx), cx)
+                    .unwrap_or_default();
             rows.extend(crate::tiles::dock::pane_rows(&pane, cx));
             if !rows.is_empty() {
                 self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
@@ -650,13 +779,18 @@ impl Render for AppRoot {
             self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
         }
 
+        if let Some((session, position)) = self.pending_session_menu.take() {
+            let rows = self.session_menu(session, cx);
+            self.open_inspector_with(rows, InspectorMode::Anchored(position), window, cx);
+        }
+
         if let Some((pane, position)) = self.pending_pane_inspector_request.take() {
             self.open_pane_inspector(pane, position, window, cx);
         }
 
         if let Some(pane) = self.pending_time_series.take() {
             let rows = crate::tiles::panels::pane_add_menu(
-                self.db.clone(),
+                pane.read(cx).session().clone(),
                 pane,
                 crate::inspector::open_inspector(cx),
             )
@@ -664,26 +798,39 @@ impl Render for AppRoot {
             self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         }
 
+        if let Some(pane) = self.pending_new_tab.take() {
+            let rows = crate::tiles::panels::new_panel_rows(
+                pane.read(cx).session().clone(),
+                pane,
+                crate::inspector::open_inspector(cx),
+            );
+            self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
+        }
+
         if let Some(request) = self.pending_inspector_open.take() {
             self.open_inspector_with(request.rows, request.mode, window, cx);
         }
 
-        // Look before taking: a mutable access counts as a change to the
-        // global, which redraws every cached view that reads it.
-        if pending_edits(cx).pending_request.is_some()
-            && let Some(request) = pending_edits_mut(cx).pending_request.take()
+        // Look before taking: a change notifies the queue, which redraws
+        // every cached view that reads it.
+        let session = self.session(cx);
+        if pending_edits(&session, cx).pending_request.is_some()
+            && let Some(request) =
+                change_pending(&session, cx, |pending| pending.pending_request.take())
         {
             let mode = request
                 .anchor
                 .map(InspectorMode::Anchored)
                 .unwrap_or(InspectorMode::Centered);
-            let rows = edit_value_rows(self.db.clone(), request);
+            let rows = edit_value_rows(session.clone(), request);
             self.open_inspector_with(rows, mode, window, cx);
         }
 
-        if pending_edits(cx).open_review_requested {
-            pending_edits_mut(cx).open_review_requested = false;
-            let rows = review_rows(self.db.clone(), cx);
+        if pending_edits(&session, cx).open_review_requested {
+            change_pending(&session, cx, |pending| {
+                pending.open_review_requested = false
+            });
+            let rows = review_rows(session, cx);
             self.open_inspector_with(rows, InspectorMode::Centered, window, cx);
         }
 
@@ -796,6 +943,10 @@ impl Render for AppRoot {
                     .child(div().flex_1().min_h_0().child(self.tiles.clone())),
             );
 
+        if let Some(position) = self.session_switcher {
+            root = root.child(self.render_session_switcher(position, cx));
+        }
+
         if let Some(inspector) = &self.inspector {
             root = root.child(inspector.clone());
         }
@@ -871,8 +1022,9 @@ impl AppRoot {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.open_alarms(cx)));
 
-        if let Some(store) = crate::alarms::try_global(cx) {
-            let store = store.read(cx);
+        {
+            let session = self.session(cx);
+            let store = session.alarms().read(cx);
             let state = store.state();
             // Pending, not active: a latched alarm still wants an operator, and a
             // shelved one deliberately does not light the bar.
@@ -931,9 +1083,10 @@ impl AppRoot {
         };
         target::select_pane(&active, cx);
         let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
+        let session = active.read(cx).session().clone();
         let pane = cx.new(|cx| {
-            let item = registry.deserialize(INSPECTOR_PANE_KEY, "{}", cx);
-            crate::tiles::Pane::new(item, cx)
+            let item = registry.deserialize(INSPECTOR_PANE_KEY, "{}", &session, cx);
+            crate::tiles::Pane::new(item, session, cx)
         });
         self.tiles.update(cx, |tiles, cx| {
             tiles.split_pane(&active, pane, crate::tiles::SplitDirection::Right, cx)
@@ -946,7 +1099,12 @@ impl AppRoot {
     fn open_alarms(&mut self, cx: &mut Context<Self>) {
         let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
         self.tiles.update(cx, |tiles, cx| {
-            tiles.focus_or_open("alarm", |cx| registry.deserialize("alarm", "{}", cx), cx);
+            let session = tiles.active_session();
+            tiles.focus_or_open(
+                "alarm",
+                |cx| registry.deserialize("alarm", "{}", &session, cx),
+                cx,
+            );
         });
     }
 
@@ -1052,12 +1210,37 @@ impl AppRoot {
     ) -> gpui::AnyElement {
         use crate::tiles::tab_bar;
         let width = tab_bar::sidebar_width(cx);
+        let new_session = crate::connections::try_global(cx).map(|_| {
+            div()
+                .id("new-session")
+                .debug_selector(|| "new-session".into())
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(metor_gpui::CONTROL_HEIGHT))
+                .rounded(px(metor_gpui::CONTROL_RADIUS))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_primary))
+                .child(metor_gpui::Icon::Add.svg(13.0, theme.text_secondary))
+                .tooltip(|_, cx| metor_gpui::TooltipText::build("New session".into(), cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pending_connection_picker = Some(PickerFor::NewSession);
+                    cx.notify();
+                }))
+        });
         let header = self.window_drag_area(
             div()
                 .id("tab-sidebar-header")
                 .w_full()
                 .h(px(TITLEBAR_HEIGHT))
-                .flex_shrink_0(),
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(6.0))
+                .children(new_session),
             window,
             cx,
         );
@@ -1126,57 +1309,147 @@ impl AppRoot {
             .into_any_element()
     }
 
-    /// The titlebar's identity: which system(s) this panel is looking at.
-    /// Sits on the left like an editor's project breadcrumb; clicking opens
-    /// the connection dialog.
-    fn render_connection_segment(
+    /// With tabs along the titlebar, the titlebar's identity is the session
+    /// on screen; clicking lists every session to switch to.
+    fn render_session_segment(
         &self,
         theme: &metor_gpui::Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        use crate::connections::ConnectionStatus;
-
-        let summary = crate::connections::try_global(cx).map(|store| {
-            let store = store.read(cx);
-            let active = store.active();
-            let label: SharedString = match active {
-                [] => SharedString::new_static("not connected"),
-                [only] => only.target.name.clone(),
-                many => SharedString::from(format!("{} systems", many.len())),
-            };
-            // The dot shows the worst status so a degraded mirror is
-            // visible even while other connections are healthy.
-            let worst = active
-                .iter()
-                .map(|c| match c.status() {
-                    ConnectionStatus::Failed(_) => 2,
-                    ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => 1,
-                    _ => 0,
-                })
-                .max();
-            let dot = match worst {
-                None => theme.text_tertiary,
-                Some(2) => theme.error_accent,
-                Some(1) => theme.text_secondary,
-                Some(_) => theme.control_active,
-            };
-            (label, dot)
-        });
-        let Some((label, dot)) = summary else {
-            return div().into_any_element();
-        };
-
-        Self::titlebar_segment(theme, "connection-segment")
-            .child(metor_gpui::Icon::Dot.svg(7.0, dot))
-            .child(label)
+        let session = self.session(cx);
+        let status = session
+            .connections()
+            .read(cx)
+            .active()
+            .first()
+            .map(|connection| connection.status());
+        Self::titlebar_segment(theme, "session-segment")
+            .debug_selector(|| "session-segment".into())
+            .when_some(status, |segment, status| {
+                segment.child(metor_gpui::Icon::Dot.svg(
+                    7.0,
+                    crate::tiles::session_header::status_color(&status, theme),
+                ))
+            })
+            .child(session.name(cx))
+            .child(metor_gpui::Icon::ChevronDown.svg(9.0, theme.text_tertiary))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    this.pending_connection_picker = Some(false);
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.session_switcher = match this.session_switcher {
+                        Some(_) => None,
+                        None => {
+                            this.switcher_openings += 1;
+                            Some(event.position)
+                        }
+                    };
                     cx.notify();
                 }),
             )
             .into_any_element()
+    }
+
+    /// The titlebar's session list: each open session's name, which shows
+    /// it here, a "+" for a new tab in it, and its menu on right-click; then
+    /// "Connect…" to start another.
+    fn render_session_switcher(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = metor_gpui::theme(cx);
+        let shown = self.session(cx);
+        let mut card = metor_gpui::menu::menu_card(cx)
+            .id("session-switcher")
+            .debug_selector(|| "session-switcher".into())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.session_switcher = None;
+                cx.notify();
+            }));
+        for (ix, session) in Session::all(cx).into_iter().enumerate() {
+            let show = session.clone();
+            let menu = session.clone();
+            let add = session.clone();
+            let border_primary = theme.border_primary;
+            let new_tab = div()
+                .id(("session-switcher-new-tab", ix))
+                .debug_selector(move || format!("session-switcher-new-tab-{ix}"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.0))
+                .rounded(px(3.0))
+                .hover(move |s| s.bg(border_primary))
+                .child(metor_gpui::Icon::Add.svg(10.0, theme.text_tertiary))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.session_switcher = None;
+                    this.tiles.update(cx, |tiles, cx| {
+                        tiles.new_tab_in(&add, cx);
+                    });
+                    cx.notify();
+                }));
+            let status = session
+                .connections()
+                .read(cx)
+                .active()
+                .first()
+                .map(|connection| connection.status());
+            card = card.child(
+                metor_gpui::row::row_base(ix, session == shown, cx)
+                    .debug_selector(move || format!("session-switcher-{ix}"))
+                    .gap(px(6.0))
+                    .when_some(status, |row, status| {
+                        row.child(metor_gpui::Icon::Dot.svg(
+                            7.0,
+                            crate::tiles::session_header::status_color(&status, &theme),
+                        ))
+                    })
+                    .child(
+                        metor_gpui::row::row_label(session.name(cx), theme.text_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(new_tab)
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.session_switcher = None;
+                            this.pending_session_menu = Some((menu.clone(), event.position));
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session_switcher = None;
+                        this.tiles
+                            .update(cx, |tiles, cx| tiles.show_session(&show, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        if crate::connections::try_global(cx).is_some() {
+            let ix = Session::all(cx).len();
+            card = card.child(metor_gpui::menu::menu_separator(cx)).child(
+                metor_gpui::menu::menu_item(ix, "Connect…", false, cx)
+                    .debug_selector(|| "session-switcher-connect".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session_switcher = None;
+                        this.pending_connection_picker = Some(PickerFor::NewSession);
+                        cx.notify();
+                    })),
+            );
+        }
+        metor_gpui::menu::floating(
+            ("session-switcher-open", self.switcher_openings),
+            Some(position + gpui::point(px(0.0), px(12.0))),
+            gpui::Anchor::TopLeft,
+            card,
+            cx,
+        )
     }
 
     fn render_titlebar(
@@ -1186,7 +1459,8 @@ impl AppRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let pending = pending_edits(cx);
+        let session = self.session(cx);
+        let pending = pending_edits(&session, cx);
         let edit_count = pending.edits.len();
         let locked = pending.locked;
 
@@ -1212,26 +1486,29 @@ impl AppRoot {
             .child(icon.svg(13.0, icon_color))
             .cursor_pointer()
             .hover(|s| s.bg(theme.bg_primary))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
-                let locked = !pending_edits(cx).locked;
-                pending_edits_mut(cx).locked = locked;
-                cx.refresh_windows();
+            .on_mouse_down(gpui::MouseButton::Left, {
+                let session = session.clone();
+                move |_, _window, cx| {
+                    edits::toggle_lock(&session, cx);
+                    cx.refresh_windows();
+                }
             });
 
         // Occluded so these controls win the non-client hit-test: without it,
         // Windows resolves clicks over the segments to the surrounding
         // titlebar drag area (HTCAPTION) and drags the window instead of
-        // clicking. Left: the panel's identity — what it's connected to.
-        // With tabs in the sidebar, the traffic lights sit above it.
-        let traffic_lights = cfg!(target_os = "macos") && placement == TabPlacement::Top;
-        let left = div()
-            .occlude()
-            .flex()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .pl(px(if traffic_lights { 78.0 } else { 8.0 }))
-            .child(self.render_connection_segment(theme, cx));
+        // clicking. Left, with tabs along the top: the session on screen.
+        // With tabs in the sidebar, its headings name the sessions instead.
+        let left = (placement == TabPlacement::Top).then(|| {
+            div()
+                .occlude()
+                .flex()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 8.0 }))
+                .child(self.render_session_segment(theme, cx))
+        });
         let tabs = div()
             .flex()
             .flex_1()
@@ -1252,34 +1529,39 @@ impl AppRoot {
             .gap(px(4.0))
             .pr(px(8.0));
 
-        let time = crate::temporal::snapshot(cx);
-        let mode = if time.as_ref().is_some_and(|t| t.playing) {
+        let session = self.session(cx);
+        let time = crate::temporal::snapshot(&session, cx);
+        let mode = if time.playing {
             "Playing"
-        } else if crate::temporal::is_live(cx) {
+        } else if time.live {
             "Live"
         } else {
             "Paused"
         };
-        let config = crate::temporal::config(cx);
+        let config = crate::temporal::config(&session, cx);
         let view_label = if mode == "Live" {
             "Live".to_string()
         } else {
             format!(
                 "{mode} {}",
-                crate::temporal::view_time(cx)
-                    .map(|t| crate::temporal::display::label(t, cx))
+                time.context
+                    .view
+                    .map(|t| crate::temporal::display::label(t, &session, cx))
                     .unwrap_or_else(|| "Unavailable".into())
             )
         };
         right = right.child(
             Self::titlebar_segment(theme, "global-view-time")
                 .child(SharedString::from(view_label))
-                .tooltip(|_, cx| {
-                    let c = crate::temporal::config(cx);
-                    let text = crate::temporal::view_time(cx)
-                        .map(|t| crate::temporal::model::timestamp_text(t, &c.timezone))
-                        .unwrap_or_else(|| "Unavailable".into());
-                    metor_gpui::TooltipText::build(text.into(), cx)
+                .tooltip({
+                    let session = session.clone();
+                    move |_, cx| {
+                        let c = crate::temporal::config(&session, cx);
+                        let text = crate::temporal::view_time(&session, cx)
+                            .map(|t| crate::temporal::model::timestamp_text(t, &c.timezone))
+                            .unwrap_or_else(|| "Unavailable".into());
+                        metor_gpui::TooltipText::build(text.into(), cx)
+                    }
                 })
                 .on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
                     crate::temporal::picker::open(
@@ -1303,16 +1585,24 @@ impl AppRoot {
                 Self::titlebar_segment(theme, "time-go-live")
                     .child(metor_gpui::Icon::SkipForward.svg(14.0, theme.text_secondary))
                     .tooltip(|_, cx| metor_gpui::TooltipText::build("Go live".into(), cx))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        let _ = crate::temporal::dispatch(crate::temporal::TimeAction::Live, cx);
+                    .on_mouse_down(gpui::MouseButton::Left, {
+                        let session = session.clone();
+                        move |_, _, cx| {
+                            let _ = crate::temporal::dispatch(
+                                &session,
+                                crate::temporal::TimeAction::Live,
+                                cx,
+                            );
+                        }
                     }),
             );
         }
         right = right.child(
             Self::titlebar_segment(theme, "global-time-range")
-                .child(SharedString::from(time.as_ref().map_or_else(
-                    || config.range.to_string(),
-                    |t| crate::temporal::display::range(config.range, &config, &t.context),
+                .child(SharedString::from(crate::temporal::display::range(
+                    config.range,
+                    &config,
+                    &time.context,
                 )))
                 .child(metor_gpui::Icon::ChevronDown.svg(10.0, theme.text_secondary))
                 .on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
@@ -1354,7 +1644,7 @@ impl AppRoot {
                     )
                 })
                 .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
-                    if crate::temporal::dispatch(action.clone(), cx).is_err() {
+                    if crate::temporal::dispatch(&session, action.clone(), cx).is_err() {
                         crate::temporal::picker::open(
                             None,
                             InspectorMode::Anchored(event.position),
@@ -1375,9 +1665,14 @@ impl AppRoot {
                 Self::titlebar_segment(theme, "pending-edits")
                     .text_color(theme.text_secondary)
                     .child(label)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
-                        pending_edits_mut(cx).open_review_requested = true;
-                        cx.refresh_windows();
+                    .on_mouse_down(gpui::MouseButton::Left, {
+                        let session = self.session(cx);
+                        move |_, _window, cx| {
+                            change_pending(&session, cx, |pending| {
+                                pending.open_review_requested = true
+                            });
+                            cx.refresh_windows();
+                        }
                     }),
             );
         }
@@ -1395,7 +1690,7 @@ impl AppRoot {
             .flex()
             .flex_row()
             .items_center()
-            .child(left)
+            .children(left)
             .child(tabs)
             .child(right)
             .when(
@@ -1819,11 +2114,11 @@ impl PanelApp {
         let app = gpui_platform::application().with_assets(metor_gpui::IconAssets);
         app.on_reopen(|cx| {
             if crate::workspace::panel_windows(cx).is_empty()
-                && let Some((db, offline)) = cx
+                && let Some((session, offline)) = cx
                     .try_global::<RunningDatabase>()
                     .map(|state| (state.0.clone(), state.1))
             {
-                crate::workspace::open_panel_window(db, None, None, !offline, cx).detach();
+                crate::workspace::open_panel_window(session, None, None, !offline, cx).detach();
             }
         });
         app.run(move |cx| {
@@ -1866,7 +2161,7 @@ impl PanelApp {
     fn start(self, cx: &mut App) -> Task<()> {
         let PanelApp {
             db,
-            session,
+            session: storage_session,
             offline,
             workspace,
             startup_open: _,
@@ -1891,7 +2186,13 @@ impl PanelApp {
         } = self;
 
         let db = db.expect("session selected before DB services start");
-        cx.set_global(RunningDatabase(db.clone(), offline));
+        cx.set_global(SessionDefaults {
+            storage: storage.clone(),
+            lookback: session_lookback,
+        });
+        let session = Session::new(db.clone(), cx);
+        session.install(cx);
+        cx.set_global(RunningDatabase(session.clone(), offline));
         let tasks = crate::background_tasks::BackgroundTasks::default();
         if let Some(addr) = server_addr.filter(|_| !offline) {
             let server_db = db.clone();
@@ -1908,27 +2209,25 @@ impl PanelApp {
 
         cx.set_global(tasks.clone());
         let leader = cx.global::<crate::config::PanelConfig>().leader.clone();
-        edits::init(cx);
-        crate::temporal::TemporalController::init(db.clone(), cx)
+        session
+            .temporal()
             .update(cx, |c, cx| c.set_session_lookback(session_lookback, cx));
         ItemRegistry::init(cx);
-        let evicts = session.as_ref().is_some_and(|s| s.is_cache());
-        crate::session::init(session, db.clone(), open_handler, storage.peer_cache(), cx);
+        let evicts = storage_session.as_ref().is_some_and(|s| s.is_cache());
+        crate::session::init(
+            &session,
+            storage_session,
+            open_handler,
+            storage.peer_cache(),
+            cx,
+        );
         crate::temporal::picker::register(cx);
-        crate::inspector::registry::InspectorRegistry::init(db.clone(), cx);
+        crate::inspector::registry::InspectorRegistry::init(cx);
         crate::views::dashboard::WidgetRegistry::init(cx);
-        crate::dynamic::expressions::Expressions::init(cx);
-        crate::dynamic::worker::DynamicWorker::init(cx);
         crate::views::map::tiles::TileStore::init(cx);
-        crate::backfill::Backfiller::init(db.clone(), cx);
         crate::views::Timeline::register(cx);
-        crate::alarms::AlarmStore::init(db.clone(), cx);
-        crate::logs::LogStore::init(db.clone(), cx);
-        crate::presets::TargetPresetStore::init(db.clone(), cx);
-        crate::sequences::SequenceStore::init(db.clone(), cx);
-        crate::commands::CommandCatalog::init(db.clone(), cx);
-        crate::plot_events::EventSourceRegistry::init(cx);
-        register_pane_item_deserializers(db.clone(), cx);
+        crate::commands::CommandCatalog::register_provider(cx);
+        register_pane_item_deserializers(cx);
         for (kind, spec) in views {
             cx.global_mut::<crate::views::dashboard::WidgetRegistry>()
                 .register(kind, spec);
@@ -1938,7 +2237,7 @@ impl PanelApp {
             .tile_specs();
         for spec in registered_tiles {
             cx.global_mut::<crate::tiles::ItemRegistry>()
-                .register_view(spec, db.clone());
+                .register_view(spec);
         }
         // Layouts written before the annunciator rename still name it
         // `traffic_light_grid`, and Component Text panes were folded into
@@ -1954,14 +2253,14 @@ impl PanelApp {
 
         // Connections: seed builder-registered targets, hand the
         // registry to discovery sources, then fire auto-connects.
-        // LoD spawning is a store concern — it starts with the first
+        // LoD spawning is a session concern — it starts with the first
         // local-authority connection rather than at boot.
         if !offline {
             let registry = if let Some((store, registry)) = prepared_connections {
-                crate::connections::ConnectionsStore::activate(store, db.clone(), cx);
+                crate::connections::ConnectionsStore::activate(store, cx);
                 registry
             } else {
-                crate::connections::ConnectionsStore::init(db.clone(), cx)
+                crate::connections::ConnectionsStore::init(cx)
             };
             if let Some(store) = crate::connections::try_global(cx) {
                 store.update(cx, |store, cx| {
@@ -1979,7 +2278,7 @@ impl PanelApp {
                             tracing::warn!(%id, "auto-connect target not registered");
                             continue;
                         };
-                        store.connect(target, cx);
+                        store.connect(target, &session, cx);
                     }
                 });
             }
@@ -1989,7 +2288,7 @@ impl PanelApp {
             register_connection_commands(cx);
             register_inspector_command(cx);
             if evicts {
-                crate::eviction::spawn(db.clone(), storage.eviction, cx);
+                crate::eviction::spawn(&session, storage.eviction, cx);
             }
         }
 
@@ -2005,7 +2304,7 @@ impl PanelApp {
                 cx.notify();
             });
         })));
-        crate::inspector::palette::register_builtin_providers(db.clone(), cx);
+        crate::inspector::palette::register_builtin_providers(cx);
 
         // Consumer extensions: register custom palette providers, run
         // init hooks, then build overlays. All happen after the built-in
@@ -2101,13 +2400,13 @@ impl PanelApp {
         })
         .detach();
 
-        register_shutdown(db.clone(), tasks, cx);
+        register_shutdown(tasks, cx);
 
-        let window = crate::workspace::open_panel_window(db.clone(), None, None, !offline, cx);
+        let window = crate::workspace::open_panel_window(session.clone(), None, None, !offline, cx);
         cx.spawn(async move |cx| {
             if let (Some(window), Some(workspace)) = (window.await, workspace) {
-                let _ = window.update(cx, |_, window, cx| {
-                    crate::workspace::restore_workspace(&workspace, window, cx, db);
+                let _ = window.update(cx, |_, _, cx| {
+                    crate::workspace::restore_workspace(&workspace, session, None, cx);
                 });
             }
         })
@@ -2131,8 +2430,57 @@ pub(crate) fn key_binding(
         .expect("key binding parses")
 }
 
-struct RunningDatabase(Arc<DB>, bool);
+struct RunningDatabase(Session, bool);
 impl gpui::Global for RunningDatabase {}
+
+/// What a session opened after startup is built with: the app's storage
+/// rules and default time-range lookback.
+struct SessionDefaults {
+    storage: metor_db::storage::StorageConfig,
+    lookback: std::time::Duration,
+}
+impl gpui::Global for SessionDefaults {}
+
+pub(crate) fn session_storage_config(cx: &App) -> metor_db::storage::StorageConfig {
+    cx.try_global::<SessionDefaults>()
+        .map(|defaults| defaults.storage.clone())
+        .unwrap_or_default()
+}
+
+/// Start a session from inside the app on the storage its picker chose,
+/// connect it to `target`, and show it in `tiles`' window: the target's
+/// saved layout when it has one (its first window here), else a new tab.
+pub(crate) fn open_session(
+    storage: crate::session::SessionStorage,
+    db: Arc<DB>,
+    target: ConnectionTarget,
+    tiles: &Entity<TileGroup>,
+    cx: &mut App,
+) -> Session {
+    let (config, lookback) = cx
+        .try_global::<SessionDefaults>()
+        .map(|d| (d.storage.clone(), d.lookback))
+        .unwrap_or_default();
+    let evicts = storage.is_cache();
+    let session = Session::new(db, cx);
+    session.install(cx);
+    session
+        .temporal()
+        .update(cx, |c, cx| c.set_session_lookback(lookback, cx));
+    crate::session::init(&session, Some(storage), None, None, cx);
+    if evicts {
+        crate::eviction::spawn(&session, config.eviction, cx);
+    }
+    let id = target.id.clone();
+    if let Some(store) = crate::connections::try_global(cx) {
+        store.update(cx, |store, cx| store.connect(target, &session, cx));
+    }
+    if let Some(layout) = crate::connections::persist::load_layout(&id) {
+        crate::workspace::restore_workspace(&layout, session.clone(), Some(tiles), cx);
+    }
+    tiles.update(cx, |tiles, cx| tiles.show_session(&session, cx));
+    session
+}
 
 fn initialize_appearance(
     themes: Vec<metor_gpui::Theme>,
@@ -2145,28 +2493,37 @@ fn initialize_appearance(
     set_dock_icon();
 }
 
-pub(crate) fn register_shutdown(
-    db: Arc<DB>,
-    tasks: crate::background_tasks::BackgroundTasks,
-    cx: &mut App,
-) {
+pub(crate) fn register_shutdown(tasks: crate::background_tasks::BackgroundTasks, cx: &mut App) {
     cx.on_app_quit(move |cx| {
-        crate::session::finish_export(cx);
+        let sessions = crate::Session::all(cx);
+        for session in &sessions {
+            crate::session::finish_export(session, cx);
+        }
         crate::connections::flush_layout_now(cx);
         crate::session::save_workspace(None, cx);
-        let backfill = crate::backfill::backfiller(cx);
-        if let Some(backfill) = &backfill {
+        let backfills: Vec<_> = sessions
+            .iter()
+            .filter_map(|session| session.backfill().cloned())
+            .collect();
+        for backfill in &backfills {
             backfill.stop();
         }
         let workers = tasks.shutdown().map_err(std::io::Error::other);
-        let backfill = backfill.map(|b| b.join()).unwrap_or(Ok(()));
-        let shutdown = workers.and(backfill);
-        if let Some(session) = crate::session::take(cx) {
-            if let Err(err) = session.finish(&db, shutdown) {
+        let backfill = backfills.iter().try_for_each(|b| b.join());
+        // Every session's storage closes on the same shutdown: a failure
+        // keeps each one's files for recovery.
+        let shutdown = workers.and(backfill).map_err(|err| err.to_string());
+        if let Err(err) = &shutdown {
+            tracing::error!(%err, "panel background shutdown failed");
+        }
+        for session in &sessions {
+            let Some(storage) = crate::session::take(session, cx) else {
+                continue;
+            };
+            let shutdown = shutdown.clone().map_err(std::io::Error::other);
+            if let Err(err) = storage.finish(session.db(), shutdown) {
                 tracing::error!(%err, "session database finalization failed");
             }
-        } else if let Err(err) = shutdown {
-            tracing::error!(%err, "panel background shutdown failed");
         }
         async {}
     })
@@ -2207,15 +2564,17 @@ fn register_connection_commands(cx: &mut App) {
             let Some(store) = crate::connections::try_global(cx) else {
                 return items;
             };
-            for conn in store.read(cx).active() {
-                let id = conn.target.id.clone();
-                let store = store.clone();
-                items.push(InspectionItem::Command {
-                    label: SharedString::from(format!("Disconnect {}", conn.target.name)),
-                    callback: Arc::new(move |_window, cx| {
-                        store.update(cx, |store, cx| store.disconnect(&id, cx));
-                    }),
-                });
+            if let Some(session) = crate::inspector::palette::palette_session(cx) {
+                for conn in session.connections().read(cx).active() {
+                    let id = conn.target.id.clone();
+                    let (store, session) = (store.clone(), session.clone());
+                    items.push(InspectionItem::Command {
+                        label: SharedString::from(format!("Disconnect {}", conn.target.name)),
+                        callback: Arc::new(move |_window, cx| {
+                            store.update(cx, |store, cx| store.disconnect(&id, &session, cx));
+                        }),
+                    });
+                }
             }
             // Every configurable target would otherwise add its own top-level
             // "{name} · options" row, swamping the palette when discovery
@@ -2288,10 +2647,10 @@ pub const EXIT_ZOOM: &str = "PaneZoomed && !TextInput && !Transient";
 /// Every other built-in pane is adapted from its widget spec afterwards. The
 /// populated registry is a gpui `Global` so palette callbacks can fetch it
 /// without threading.
-fn register_pane_item_deserializers(db: Arc<DB>, cx: &mut App) {
+fn register_pane_item_deserializers(cx: &mut App) {
     let mut reg = crate::tiles::ItemRegistry::default();
-    reg.register::<DashboardPanel>(move |state, cx| {
-        Some(deserialize_dashboard(db.clone(), state, cx))
+    reg.register::<DashboardPanel>(move |state, session, cx| {
+        Some(deserialize_dashboard(session.clone(), state, cx))
     });
     cx.set_global(reg);
 }
@@ -2471,26 +2830,18 @@ mod window_tests {
     fn open(
         tabs: usize,
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<TileGroup>,
-        gpui::WindowHandle<AppRoot>,
-        tempfile::TempDir,
-    ) {
+    ) -> (Entity<TileGroup>, gpui::WindowHandle<AppRoot>) {
         open_at(tabs, None, cx)
     }
 
     /// [`open`], at `bounds` on screen.
+    /// Every window shares the test app's session, so tabs move freely
+    /// between them.
     fn open_at(
         tabs: usize,
         bounds: Option<Bounds<Pixels>>,
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<TileGroup>,
-        gpui::WindowHandle<AppRoot>,
-        tempfile::TempDir,
-    ) {
-        let directory = tempfile::tempdir().unwrap();
-        let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
+    ) -> (Entity<TileGroup>, gpui::WindowHandle<AppRoot>) {
         let (tiles, opened) = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
@@ -2499,28 +2850,32 @@ mod window_tests {
             });
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
-            crate::inspector::edits::init(cx);
-            crate::temporal::TemporalController::init(db.clone(), cx);
+            let session = crate::Session::for_tests(cx);
             cx.bind_keys([key_binding("secondary-w", ClosePane, None, cx)]);
             let tiles = cx.new(|cx| {
                 let items = (0..tabs).map(|_| item("tab", cx)).collect();
-                let mut tiles = TileGroup::new(items, cx);
+                let mut tiles = TileGroup::new(items, session.clone(), cx);
                 let first = tiles.panes()[0].clone();
-                let right = cx.new(|cx| Pane::new(Some(item("right", cx)), cx));
+                let right = cx.new(|cx| Pane::new(Some(item("right", cx)), session.clone(), cx));
                 tiles.split_pane(&first, right, SplitDirection::Right, cx);
                 tiles
             });
-            let opened =
-                crate::workspace::open_panel_window(db, bounds, Some(tiles.clone()), false, cx);
+            let opened = crate::workspace::open_panel_window(
+                session.clone(),
+                bounds,
+                Some(tiles.clone()),
+                false,
+                cx,
+            );
             (tiles, opened)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();
-        (tiles, window, directory)
+        (tiles, window)
     }
 
     #[gpui::test]
     fn a_pane_dragged_by_its_header_in_a_real_window_splits_its_target(cx: &mut TestAppContext) {
-        let (tiles, window, _dir) = open(1, cx);
+        let (tiles, window) = open(1, cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -2555,7 +2910,7 @@ mod window_tests {
     fn a_dragged_tab_rides_in_its_own_chip_window_and_tears_out_on_release(
         cx: &mut TestAppContext,
     ) {
-        let (tiles, window, _dir) = open(2, cx);
+        let (tiles, window) = open(2, cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -2594,7 +2949,7 @@ mod window_tests {
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn the_chip_goes_when_a_tab_is_dropped_back_on_the_bar(cx: &mut TestAppContext) {
-        let (_tiles, window, _dir) = open(2, cx);
+        let (_tiles, window) = open(2, cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -2616,7 +2971,7 @@ mod window_tests {
 
     #[gpui::test]
     fn a_tab_dragged_along_the_bar_of_a_real_window_lands_in_the_gap(cx: &mut TestAppContext) {
-        let (tiles, window, _dir) = open(3, cx);
+        let (tiles, window) = open(3, cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -2654,12 +3009,185 @@ mod window_tests {
         );
     }
 
+    /// A new tab offers the views it could show straight away.
+    #[gpui::test]
+    fn a_new_tab_opens_the_view_palette(cx: &mut TestAppContext) {
+        let (tiles, window) = open(1, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let root =
+            |cx: &mut VisualTestContext| cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
+        assert!(!root(cx));
+        cx.update(|_, cx| tiles.update(cx, |tiles, cx| tiles.new_tab(cx)));
+        cx.run_until_parked();
+        assert!(root(cx), "the palette opens on the new tab");
+    }
+
+    /// With tabs along the titlebar, its session segment lists every open
+    /// session: picking one shows it, opening a tab for it when it has none
+    /// here, its "+" opens a tab in it, and right-clicking it opens its menu.
+    #[gpui::test]
+    fn the_titlebar_switches_between_sessions(cx: &mut TestAppContext) {
+        let (tiles, window) = open(1, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = cx.update(|cx| {
+            let a = crate::Session::for_tests(cx);
+            let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+            let b = crate::Session::new(db, cx);
+            a.install(cx);
+            b.install(cx);
+            (a, b)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("session-switcher-1").is_some());
+        let second = cx.debug_bounds("session-switcher-1").unwrap();
+        cx.simulate_click(
+            point(second.left() + px(20.0), second.center().y),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tiles = tiles.read(cx);
+            assert_eq!(tiles.active_session(), b);
+            assert_eq!(
+                tiles.tabs_of(&b).count(),
+                1,
+                "b had no tab here, so one opened"
+            );
+        });
+        assert!(
+            cx.debug_bounds("session-switcher").is_none(),
+            "picking closes it"
+        );
+        // The new tab's view palette is up; put it away.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let first = cx.debug_bounds("session-switcher-0").unwrap();
+        cx.simulate_click(
+            point(first.left() + px(20.0), first.center().y),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), a));
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let add = cx
+            .debug_bounds("session-switcher-new-tab-1")
+            .unwrap()
+            .center();
+        cx.simulate_click(add, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tiles = tiles.read(cx);
+            assert_eq!(tiles.active_session(), b);
+            assert_eq!(tiles.tabs_of(&b).count(), 2, "its + opened another tab");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.refresh().unwrap();
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let first = cx.debug_bounds("session-switcher-0").unwrap();
+        cx.simulate_mouse_down(
+            point(first.left() + px(20.0), first.center().y),
+            gpui::MouseButton::Right,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        let menu = cx.read(|cx| window.read(cx).unwrap().inspector.is_some());
+        assert!(menu, "the session menu opens");
+        cx.update(|_, cx| assert_eq!(tiles.read(cx).active_session(), b, "without switching"));
+    }
+
+    /// New sessions start from the picker: "Connect…" in the titlebar's
+    /// session list with tabs on top, the sidebar's top "+" with them at
+    /// the side, where the titlebar names no session, and the palette's
+    /// "Connect…" either way.
+    #[gpui::test]
+    fn the_switcher_and_the_sidebar_plus_start_a_session(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (store, _) = crate::connections::ConnectionsStore::prepare(cx);
+            crate::connections::ConnectionsStore::activate(store, cx);
+        });
+        let (_tiles, window) = open(1, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let picker = |cx: &mut VisualTestContext| {
+            cx.read(|cx| window.read(cx).unwrap().connection_picker.is_some())
+        };
+
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("new-session").is_none(), "no sidebar");
+        let segment = cx.debug_bounds("session-segment").unwrap().center();
+        cx.simulate_click(segment, Default::default());
+        cx.refresh().unwrap();
+        let connect = cx
+            .debug_bounds("session-switcher-connect")
+            .unwrap()
+            .center();
+        cx.simulate_click(connect, Default::default());
+        cx.run_until_parked();
+        assert!(picker(cx));
+        assert!(
+            cx.debug_bounds("session-switcher").is_none(),
+            "the list closes"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!picker(cx));
+
+        cx.update(|_, cx| {
+            let mut config = cx.global::<crate::config::PanelConfig>().clone();
+            config.tab_placement = TabPlacement::Side;
+            cx.set_global(config);
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("session-segment").is_none());
+        let plus = cx.debug_bounds("new-session").unwrap().center();
+        cx.simulate_click(plus, Default::default());
+        cx.run_until_parked();
+        assert!(picker(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // The palette's "Connect…" starts one too.
+        cx.dispatch_action(OpenConnections);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let starts = cx.read(|cx| {
+            window
+                .read(cx)
+                .unwrap()
+                .connection_picker
+                .as_ref()
+                .is_some_and(|picker| picker.read(cx).starts_session())
+        });
+        assert!(starts);
+    }
+
     #[gpui::test]
     fn a_tab_dragged_onto_another_windows_bar_moves_there(cx: &mut TestAppContext) {
         let size = gpui::size(px(800.0), px(500.0));
-        let (source, source_window, _a) =
+        let (source, source_window) =
             open_at(2, Some(Bounds::new(point(px(0.0), px(0.0)), size)), cx);
-        let (target, target_window, _b) =
+        let (target, target_window) =
             open_at(1, Some(Bounds::new(point(px(1000.0), px(0.0)), size)), cx);
         let into = &mut VisualTestContext::from_window(target_window.into(), cx);
         into.run_until_parked();
@@ -2710,7 +3238,7 @@ mod window_tests {
     fn cmd_w_closes_the_focused_panel_and_the_window_only_once_nothing_is_left(
         cx: &mut TestAppContext,
     ) {
-        let (tiles, window, _dir) = open(1, cx);
+        let (tiles, window) = open(1, cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         window

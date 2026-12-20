@@ -232,13 +232,13 @@ impl StripStyle {
 ///
 /// Receives the element index and the cursor position so callers can anchor
 /// a popover next to the clicked cell. Typically stashes an
-/// [`EditRequest`](crate::inspector::edits::EditRequest) onto the pending
-/// edits global, which the root view drains on the next render.
+/// [`EditRequest`](crate::inspector::edits::EditRequest) onto its session's
+/// pending edits, which the root view drains on the next render.
 pub type StripClick = Arc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
 
 /// Interactive state supplied afresh by the host each render.
 ///
-/// Snapshot pattern keeps the strip decoupled from the pending-edits global
+/// Snapshot pattern keeps the strip decoupled from the session's pending edits
 /// and lets `Monitor`, `StateChip`, and `ComponentOutline` share one
 /// widget with different policies.
 #[derive(Default, Clone)]
@@ -301,7 +301,7 @@ struct EditingCell {
 /// `ComponentOutline`. The strip owns its stream task; hosts refresh the
 /// visible [`StripStyle`] and [`StripBehavior`] every render.
 pub struct ComponentValueStrip {
-    db: Arc<DB>,
+    session: crate::Session,
     component_id: ComponentId,
     component_name: SharedString,
     element_names: Vec<SharedString>,
@@ -323,14 +323,14 @@ pub struct ComponentValueStrip {
 
 impl ComponentValueStrip {
     pub fn new(
-        db: Arc<DB>,
+        session: crate::Session,
         component_id: ComponentId,
         style: StripStyle,
         behavior: StripBehavior,
         cx: &mut Context<Self>,
     ) -> Self {
         let task = spawn_seeded_stream(
-            db.clone(),
+            session.clone(),
             component_id,
             cx,
             |db, component_id| {
@@ -380,7 +380,7 @@ impl ComponentValueStrip {
         );
 
         Self {
-            db,
+            session,
             component_id,
             component_name: SharedString::default(),
             element_names: Vec::new(),
@@ -433,7 +433,9 @@ impl ComponentValueStrip {
 
 impl ComponentValueStrip {
     fn displayed_bool(&self, idx: usize, cx: &App) -> Option<bool> {
-        let value = match crate::inspector::edits::pending_edits(cx).get(self.component_id) {
+        let value = match crate::inspector::edits::pending_edits(&self.session, cx)
+            .get(self.component_id)
+        {
             Some(edit) => edit.value.as_view().iter().nth(idx)?,
             None => self.raw_values.get(idx).copied()?,
         };
@@ -461,7 +463,7 @@ impl ComponentValueStrip {
             return;
         }
         crate::inspector::edits::upsert_element_value(
-            &self.db,
+            &self.session,
             self.component_id,
             self.component_name.clone(),
             self.element_names.clone(),
@@ -473,7 +475,7 @@ impl ComponentValueStrip {
     }
 
     fn enter_text_edit(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::temporal::is_live(cx) {
+        if !crate::temporal::is_live(&self.session, cx) {
             return;
         }
         if self.behavior.locked {
@@ -507,7 +509,7 @@ impl ComponentValueStrip {
     }
 
     fn commit_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::temporal::is_live(cx) {
+        if !crate::temporal::is_live(&self.session, cx) {
             self.editing = None;
             return;
         }
@@ -519,7 +521,7 @@ impl ComponentValueStrip {
             CellKind::Numeric => match parse_numeric(&text, self.prim_type()) {
                 Some(value) => {
                     crate::inspector::edits::upsert_element_value(
-                        &self.db,
+                        &self.session,
                         self.component_id,
                         self.component_name.clone(),
                         self.element_names.clone(),
@@ -537,7 +539,7 @@ impl ComponentValueStrip {
             },
             CellKind::String => {
                 crate::inspector::edits::upsert_string_value(
-                    &self.db,
+                    &self.session,
                     self.component_id,
                     self.component_name.clone(),
                     self.element_names.clone(),
@@ -557,7 +559,7 @@ impl ComponentValueStrip {
     }
 
     fn prim_type(&self) -> Option<PrimType> {
-        self.db.with_state(|s| {
+        self.session.db().with_state(|s| {
             s.get_component(self.component_id)
                 .map(|c| c.schema.prim_type)
         })
@@ -643,9 +645,9 @@ impl Render for ComponentValueStrip {
 
         // Pending edits shadow WAL samples so typed changes stay visible
         // until the user applies or discards them.
-        let pending = crate::inspector::edits::pending_edits(cx)
+        let pending = crate::inspector::edits::pending_edits(&self.session, cx)
             .get(self.component_id)
-            .filter(|_| crate::temporal::is_live(cx))
+            .filter(|_| crate::temporal::is_live(&self.session, cx))
             .map(|edit| {
                 let view = edit.value.as_view();
                 let raw: Vec<ElementValue> = view.iter().collect();
@@ -669,8 +671,8 @@ impl Render for ComponentValueStrip {
         let kind = self.kind.clone();
         let style = self.style.clone();
         let mut behavior = self.behavior.clone();
-        behavior.locked |= !crate::temporal::is_live(cx);
-        if !crate::temporal::is_live(cx) {
+        behavior.locked |= !crate::temporal::is_live(&self.session, cx);
+        if !crate::temporal::is_live(&self.session, cx) {
             behavior.highlighted.clear();
         }
         let component_id = self.component_id;

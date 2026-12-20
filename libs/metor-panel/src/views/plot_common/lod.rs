@@ -140,6 +140,7 @@ pub(crate) struct GapCollector {
     span: f64,
     visible: Range<Timestamp>,
     now: std::time::Instant,
+    session: crate::Session,
     hydrator: Option<crate::hydration::Hydrators>,
     gaps: metor_db::manifest::GapVec,
     bands: GapBands,
@@ -147,14 +148,15 @@ pub(crate) struct GapCollector {
 
 impl GapCollector {
     /// Start collecting over the visible window `[min_x, max_x]`, in
-    /// microseconds.
-    pub fn new(min_x: f64, max_x: f64, cx: &gpui::App) -> Self {
+    /// microseconds, fetching and computing through `session`.
+    pub fn new(min_x: f64, max_x: f64, session: &crate::Session) -> Self {
         Self {
             min_x,
             span: (max_x - min_x).max(1.0),
             visible: Timestamp(min_x as i64)..Timestamp(max_x as i64),
             now: std::time::Instant::now(),
-            hydrator: crate::hydration::hydrator(cx),
+            hydrator: session.hydrators().connected(),
+            session: session.clone(),
             gaps: metor_db::manifest::GapVec::new(),
             bands: GapBands::new(),
         }
@@ -221,6 +223,7 @@ impl GapCollector {
         let history = crate::data_binding::BoundHistory {
             component: component.clone(),
             plan: plan.clone(),
+            session: self.session.clone(),
         };
         let uncomputed = if lod.replay_over_budget() {
             history.uncomputed(self.visible.clone())

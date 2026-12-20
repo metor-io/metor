@@ -1,4 +1,6 @@
 //! Shared asynchronous predecessor reads. Views retain leases; the registry is weak.
+use crate::Session;
+use crate::hydration::Hydrators;
 use gpui::{App, AppContext, Context, Entity, Global, Subscription, WeakEntity};
 use metor_db::{
     Component, DB,
@@ -7,7 +9,7 @@ use metor_db::{
 };
 use metor_proto::types::{ComponentId, Timestamp};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -62,13 +64,10 @@ impl Default for Selection {
     }
 }
 
-#[derive(Default)]
-struct Readers(HashMap<(usize, ComponentId), WeakEntity<SelectedReader>>);
-impl Global for Readers {}
-
 /// One WAL subscription and at most one historical query per displayed component.
 pub(crate) struct SelectedReader {
     db: Arc<DB>,
+    session: Session,
     id: ComponentId,
     pub component: Option<Component>,
     pub selection: Selection,
@@ -107,24 +106,44 @@ struct PointRead {
 
 /// Point reads queued during one effect flush, sent together when it ends:
 /// a scrub refreshes every reader in the same flush, so a dashboard's
-/// reads leave in one batch and cost one round trip.
+/// reads leave in one batch per session and cost one round trip.
 #[derive(Default)]
-struct PointBatch(Vec<(ComponentId, Timestamp, WeakEntity<SelectedReader>)>);
+struct PointBatch(Vec<PointAsk>);
 impl Global for PointBatch {}
 
-/// Send the queued point reads, then await each for its reader.
+/// One queued point read, with the hydrators of the reader's session.
+struct PointAsk {
+    hydrators: Hydrators,
+    id: ComponentId,
+    at: Timestamp,
+    reader: WeakEntity<SelectedReader>,
+}
+
+/// Send the queued point reads, one batch per session, then await each
+/// for its reader.
 fn send_points(cx: &mut App) {
-    let reads = std::mem::take(&mut cx.default_global::<PointBatch>().0);
-    let Some(hydrators) = crate::hydration::hydrator(cx) else {
-        // The last peer went meanwhile: nothing is in flight.
-        for (_, _, reader) in reads {
-            let _ = reader.update(cx, |reader, _| reader.point = None);
+    let mut reads = std::mem::take(&mut cx.default_global::<PointBatch>().0);
+    while let Some(first) = reads.first() {
+        let hydrators = first.hydrators.clone();
+        let (batch, rest) = reads
+            .into_iter()
+            .partition::<Vec<_>, _>(|ask| ask.hydrators.same(&hydrators));
+        reads = rest;
+        send_batch(hydrators, batch, cx);
+    }
+}
+
+fn send_batch(hydrators: Hydrators, reads: Vec<PointAsk>, cx: &mut App) {
+    let Some(hydrators) = hydrators.connected() else {
+        // The session's last peer went meanwhile: nothing is in flight.
+        for ask in reads {
+            let _ = ask.reader.update(cx, |reader, _| reader.point = None);
         }
         return;
     };
-    let asks: Vec<_> = reads.iter().map(|(id, at, _)| (*id, *at)).collect();
+    let asks: Vec<_> = reads.iter().map(|ask| (ask.id, ask.at)).collect();
     hydrators.request_points(&asks, HydratePriority::Selected);
-    for (id, at, reader) in reads {
+    for PointAsk { id, at, reader, .. } in reads {
         let read = hydrators.point(id, at, HydratePriority::Selected);
         let landed = reader.clone();
         let task = cx.spawn(async move |cx| {
@@ -135,29 +154,22 @@ fn send_points(cx: &mut App) {
     }
 }
 
-/// Have every live reader mark the history it shows as read. Readers touch
-/// as they refresh, but a paused clock doesn't refresh them; the evictor
-/// calls this before purging so a value view's instant survives however
-/// long it sits still.
-pub(crate) fn touch_selected(now: Instant, cx: &App) {
-    let Some(readers) = cx.try_global::<Readers>() else {
-        return;
-    };
-    for reader in readers.0.values().filter_map(|r| r.upgrade()) {
+/// Have every live reader in `session` mark the history it shows as read.
+/// Readers touch as they refresh, but a paused clock doesn't refresh them;
+/// the evictor calls this before purging so a value view's instant survives
+/// however long it sits still.
+pub(crate) fn touch_selected(session: &Session, now: Instant, cx: &App) {
+    for reader in session.sample_readers().read(cx).live() {
         reader.read(cx).touch(now, cx);
     }
 }
 
-pub(crate) fn acquire(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Entity<SelectedReader> {
-    let key = (Arc::as_ptr(&db) as usize, id);
-    if let Some(existing) = cx
-        .try_global::<Readers>()
-        .and_then(|r| r.0.get(&key))
-        .and_then(|r| r.upgrade())
-    {
+pub(crate) fn acquire(session: &Session, id: ComponentId, cx: &mut App) -> Entity<SelectedReader> {
+    if let Some(existing) = session.sample_readers().read(cx).get(&id) {
         return existing;
     }
-    let clock = super::TemporalController::init(db.clone(), cx);
+    let db = session.db().clone();
+    let clock = session.temporal().clone();
     let reader = cx.new(|cx| {
         let subscription = cx.observe(&clock, |this: &mut SelectedReader, _, cx| this.refresh(cx));
         let wal_db = db.clone();
@@ -170,7 +182,7 @@ pub(crate) fn acquire(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Entity<Sele
                     if let Some(sample) = component.time_series.latest() {
                         this.health_age = this.freshness.observe(
                             Some(sample.timestamp()),
-                            if super::config(cx).wall_clock {
+                            if super::config(&this.session, cx).wall_clock {
                                 Timestamp::now()
                             } else {
                                 sample.timestamp()
@@ -198,7 +210,7 @@ pub(crate) fn acquire(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Entity<Sele
                         let now = Instant::now();
                         this.health_age = this.freshness.observe(
                             Some(owned.timestamp),
-                            if super::config(cx).wall_clock {
+                            if super::config(&this.session, cx).wall_clock {
                                 Timestamp::now()
                             } else {
                                 owned.timestamp
@@ -236,6 +248,7 @@ pub(crate) fn acquire(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Entity<Sele
         });
         SelectedReader {
             db,
+            session: session.clone(),
             id,
             component: None,
             selection: Selection::default(),
@@ -258,9 +271,9 @@ pub(crate) fn acquire(db: Arc<DB>, id: ComponentId, cx: &mut App) -> Entity<Sele
             _point: gpui::Task::ready(()),
         }
     });
-    let readers = cx.default_global::<Readers>();
-    readers.0.retain(|_, weak| weak.upgrade().is_some());
-    readers.0.insert(key, reader.downgrade());
+    session
+        .sample_readers()
+        .update(cx, |readers, _| readers.insert(id, &reader));
     reader
 }
 
@@ -269,12 +282,13 @@ impl SelectedReader {
     /// instant's predecessor, and while playing, the read-ahead window the
     /// prefetch below fills.
     fn touch(&self, now: Instant, cx: &App) {
-        let (Some(component), Some(t)) = (&self.component, super::view_time(cx)) else {
+        let (Some(component), Some(t)) = (&self.component, super::view_time(&self.session, cx))
+        else {
             return;
         };
         let series = &component.time_series;
-        if super::snapshot(cx).is_some_and(|s| s.playing) {
-            series.touch(t..read_ahead(t, cx), now);
+        if super::snapshot(&self.session, cx).playing {
+            series.touch(t..read_ahead(t, &self.session, cx), now);
         } else {
             series.touch(t..Timestamp(t.0.saturating_add(1)), now);
         }
@@ -291,7 +305,7 @@ impl SelectedReader {
         let stale = sample.as_ref().zip(t).is_some_and(|(s, t)| {
             t.0.saturating_sub(s.timestamp.0).max(0) as u64 >= threshold.as_micros() as u64
         }) || (sample.is_some()
-            && super::is_live(cx)
+            && super::is_live(&self.session, cx)
             && self
                 .health_age
                 .saturating_add(self.health_observed.elapsed())
@@ -328,7 +342,7 @@ impl SelectedReader {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let requested = super::view_time(cx);
+        let requested = super::view_time(&self.session, cx);
         let Some(t) = requested else {
             self.publish(None, SampleStatus::Loading, None, cx);
             return;
@@ -340,7 +354,7 @@ impl SelectedReader {
         let Some(component) = &self.component else {
             return;
         };
-        let running = crate::dynamic::expressions::running(self.id, cx);
+        let running = crate::dynamic::expressions::running(self.id, &self.session, cx);
         let expression = has_text || running.is_some();
         // A recorded plan answers only for the tree it was resolved against;
         // a running expression carries its own.
@@ -356,9 +370,13 @@ impl SelectedReader {
         // Prefetch the next remote stretch within a second of forward play,
         // a page at most. The hydrator owns deduplication and its bounded
         // request queue.
-        if super::snapshot(cx).is_some_and(|s| s.playing)
-            && let Some(hydrator) = crate::hydration::hydrator(cx)
-            && let Some(range) = prefetch(&component.time_series.manifest(), t, read_ahead(t, cx))
+        if super::snapshot(&self.session, cx).playing
+            && let Some(hydrator) = self.session.hydrators().connected()
+            && let Some(range) = prefetch(
+                &component.time_series.manifest(),
+                t,
+                read_ahead(t, &self.session, cx),
+            )
         {
             hydrator.request_range(self.id, range, HydratePriority::Prefetch);
         }
@@ -394,14 +412,13 @@ impl SelectedReader {
         // in the same batch.
         if hidden_predecessor(component, t, &self.tail)
             .is_some_and(|gap| gap.state == SpanState::RemoteOnly)
-            && crate::hydration::hydrator(cx).is_some()
+            && self.session.hydrators().connected().is_some()
         {
             self.request_point(self.id, t, cx);
         }
         // A seek never presents the old result as the new selected instant.
-        let clock = super::snapshot(cx);
-        let seeking = clock.as_ref().is_some_and(|s| !s.live && !s.playing)
-            && self.selection.requested != Some(t);
+        let clock = super::snapshot(&self.session, cx);
+        let seeking = !clock.live && !clock.playing && self.selection.requested != Some(t);
         if seeking
             || self
                 .selection
@@ -474,7 +491,7 @@ impl SelectedReader {
                     this.replay_plan = Some((key, plan));
                 }
                 if this.cache.as_ref().is_some_and(|cache| {
-                    super::view_time(cx).is_some_and(|t| cache.contains(t))
+                    super::view_time(&this.session, cx).is_some_and(|t| cache.contains(t))
                         && this
                             .component
                             .as_ref()
@@ -485,7 +502,7 @@ impl SelectedReader {
                     return;
                 }
                 // Samples arriving before the WAL commits remain eligible through Pause.
-                let selected = super::view_time(cx);
+                let selected = super::view_time(&this.session, cx);
                 let complete_at = selected.filter(|now| result.contains(*now)).unwrap_or(t);
                 for sample in &this.tail {
                     result.take(sample.clone(), complete_at);
@@ -511,7 +528,7 @@ impl SelectedReader {
                 }
                 if let Some(missing) = result.missing.clone() {
                     this.retry = Some((Instant::now() + RETRY_BACKOFF, result.manifest));
-                    if crate::hydration::hydrator(cx).is_some() {
+                    if this.session.hydrators().connected().is_some() {
                         // A stretch mid-fetch as a whole node lands by
                         // itself, waking the history task.
                         let failed = if missing.remote {
@@ -585,7 +602,7 @@ impl SelectedReader {
             return point.failed.clone();
         }
         if self.point.as_ref().is_some_and(|point| !point.landed)
-            && super::snapshot(cx).is_some_and(|s| s.playing)
+            && super::snapshot(&self.session, cx).playing
         {
             return None;
         }
@@ -596,10 +613,15 @@ impl SelectedReader {
             landed: false,
             failed: None,
         });
-        let reader = cx.weak_entity();
+        let ask = PointAsk {
+            hydrators: self.session.hydrators().clone(),
+            id,
+            at,
+            reader: cx.weak_entity(),
+        };
         let batch = cx.default_global::<PointBatch>();
         let first = batch.0.is_empty();
-        batch.0.push((id, at, reader));
+        batch.0.push(ask);
         if first {
             cx.defer(send_points);
         }
@@ -663,8 +685,8 @@ impl SelectedReader {
 }
 
 /// The end of playback's read-ahead from `t`: one second of forward play.
-fn read_ahead(t: Timestamp, cx: &App) -> Timestamp {
-    Timestamp(t.0.saturating_add((super::config(cx).rate * 1_000_000.0) as i64))
+fn read_ahead(t: Timestamp, session: &Session, cx: &App) -> Timestamp {
+    Timestamp(t.0.saturating_add((super::config(session, cx).rate * 1_000_000.0) as i64))
 }
 
 /// The first remote stretch playback from `t` reaches by `horizon`, as one
@@ -1054,14 +1076,13 @@ fn query_selected(
     result
 }
 
-pub(crate) fn current(db: &Arc<DB>, id: ComponentId, cx: &App) -> Option<Selection> {
-    let key = (Arc::as_ptr(db) as usize, id);
-    let reader = cx.try_global::<Readers>()?.0.get(&key)?.upgrade()?;
+pub(crate) fn current(session: &Session, id: ComponentId, cx: &App) -> Option<Selection> {
+    let reader = session.sample_readers().read(cx).get(&id)?;
     Some(reader.read(cx).selection.clone())
 }
 
-pub(crate) fn status_text(db: &Arc<DB>, id: ComponentId, cx: &App) -> String {
-    let Some(selection) = current(db, id, cx) else {
+pub(crate) fn status_text(session: &Session, id: ComponentId, cx: &App) -> String {
+    let Some(selection) = current(session, id, cx) else {
         return "Loading".into();
     };
     match selection.status {
@@ -1074,7 +1095,7 @@ pub(crate) fn status_text(db: &Arc<DB>, id: ComponentId, cx: &App) -> String {
             };
             let mode = if sample.reconstructed {
                 "Reconstructed · stateless"
-            } else if super::is_live(cx) {
+            } else if super::is_live(session, cx) {
                 "Live"
             } else {
                 "Historical · provenance unknown"
@@ -1082,7 +1103,10 @@ pub(crate) fn status_text(db: &Arc<DB>, id: ComponentId, cx: &App) -> String {
             format!(
                 "{mode}{} · sample {}",
                 if selection.stale { " · stale" } else { "" },
-                super::model::timestamp_text(sample.timestamp, &super::config(cx).timezone)
+                super::model::timestamp_text(
+                    sample.timestamp,
+                    &super::config(session, cx).timezone
+                )
             )
         }
     }
@@ -1327,13 +1351,14 @@ mod tests {
                 .unwrap();
             install(&out, &[10]);
             let reader = cx.update(|cx| {
-                super::super::TemporalController::init(db.clone(), cx);
+                let session = crate::Session::new(db.clone(), cx);
                 super::super::dispatch(
+                    &session,
                     super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(99))),
                     cx,
                 )
                 .unwrap();
-                acquire(db.clone(), id, cx)
+                acquire(&session, id, cx)
             });
             cx.run_until_parked();
             cx.update(|cx| {
@@ -1354,14 +1379,15 @@ mod tests {
     #[gpui::test]
     fn committed_future_appends_preserve_paused_cache(cx: &mut gpui::TestAppContext) {
         let (_temp, db, c) = fixture();
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let reader = cx.update(|cx| {
-            super::super::TemporalController::init(db.clone(), cx);
             super::super::dispatch(
+                &session,
                 super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(99))),
                 cx,
             )
             .unwrap();
-            acquire(db.clone(), c.component_id, cx)
+            acquire(&session, c.component_id, cx)
         });
         cx.run_until_parked();
         let bytes = cx.update(|cx| {
@@ -1402,6 +1428,7 @@ mod tests {
         });
         cx.update(|cx| {
             super::super::dispatch(
+                &session,
                 super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(125))),
                 cx,
             )
@@ -1428,7 +1455,8 @@ mod tests {
     #[gpui::test]
     fn committed_sample_ages_without_a_new_wal_arrival(cx: &mut gpui::TestAppContext) {
         let (_temp, db, c) = fixture();
-        let reader = cx.update(|cx| acquire(db.clone(), c.component_id, cx));
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+        let reader = cx.update(|cx| acquire(&session, c.component_id, cx));
         cx.run_until_parked();
         cx.update(|cx| {
             reader.update(cx, |reader, cx| {
@@ -1438,6 +1466,7 @@ mod tests {
                 reader.refresh(cx);
                 assert!(reader.selection.stale);
                 super::super::dispatch(
+                    &session,
                     super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(100))),
                     cx,
                 )
@@ -1453,17 +1482,18 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (_temp, db, c) = fixture();
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let reader = cx.update(|cx| {
-            super::super::TemporalController::init(db.clone(), cx);
             super::super::dispatch(
+                &session,
                 super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(99))),
                 cx,
             )
             .unwrap();
-            let reader = acquire(db.clone(), c.component_id, cx);
+            let reader = acquire(&session, c.component_id, cx);
             assert_eq!(
                 reader.entity_id(),
-                acquire(db.clone(), c.component_id, cx).entity_id()
+                acquire(&session, c.component_id, cx).entity_id()
             );
             reader
         });
@@ -1474,6 +1504,7 @@ mod tests {
                 Timestamp(20)
             );
             super::super::dispatch(
+                &session,
                 super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(5))),
                 cx,
             )
@@ -1506,7 +1537,8 @@ mod tests {
     #[gpui::test]
     fn republishing_a_sample_notifies_once(cx: &mut gpui::TestAppContext) {
         let (_temp, db, c) = fixture();
-        let reader = cx.update(|cx| acquire(db.clone(), c.component_id, cx));
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+        let reader = cx.update(|cx| acquire(&session, c.component_id, cx));
         cx.run_until_parked();
         let frame: Arc<[u8]> = Arc::from(&[7u8; 64][..]);
         cx.update(|cx| {
@@ -1663,6 +1695,8 @@ mod tests {
     struct Remote {
         _temp: tempfile::TempDir,
         mirror: Arc<DB>,
+        /// The mirror's session, fetching from the peer.
+        session: crate::Session,
         store: Arc<Counting>,
         ids: Vec<ComponentId>,
         _threads: Vec<Box<dyn std::any::Any>>,
@@ -1717,12 +1751,13 @@ mod tests {
         let hydrator = metor_db::remote::Hydrator::new();
         let (run, run_db, run_store) = (hydrator.clone(), mirror.clone(), store.clone());
         let worker = stellarator::struc_con::stellar(move || run.run(run_db, run_store));
-        cx.update(|cx| {
-            crate::hydration::Hydrators::global(cx)
-                .insert(crate::connections::TargetId("peer".into()), hydrator);
-        });
+        let session = cx.update(|cx| crate::Session::new(mirror.clone(), cx));
+        session
+            .hydrators()
+            .insert(crate::connections::TargetId("peer".into()), hydrator);
         Remote {
             _temp: temp,
+            session,
             mirror,
             store,
             ids,
@@ -1746,9 +1781,10 @@ mod tests {
         }
     }
 
-    fn seek(t: i64, cx: &mut gpui::TestAppContext) {
+    fn seek(session: &crate::Session, t: i64, cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             super::super::dispatch(
+                session,
                 super::super::TimeAction::Seek(super::super::TimeExpr::fixed(Timestamp(t))),
                 cx,
             )
@@ -1769,12 +1805,10 @@ mod tests {
     #[gpui::test]
     fn a_scrub_into_remote_history_point_reads_the_instant(cx: &mut gpui::TestAppContext) {
         let remote = remote(1, cx);
+        let session = remote.session.clone();
         let id = remote.ids[0];
-        let reader = cx.update(|cx| {
-            super::super::TemporalController::init(remote.mirror.clone(), cx);
-            acquire(remote.mirror.clone(), id, cx)
-        });
-        seek(1234, cx);
+        let reader = cx.update(|cx| acquire(&session, id, cx));
+        seek(&session, 1234, cx);
         settle(cx, |cx| shown(&reader, cx).is_some());
         assert_eq!(shown(&reader, cx), Some(1230.0));
         assert_eq!(remote.store.nodes.load(Ordering::Relaxed), 0);
@@ -1788,14 +1822,14 @@ mod tests {
         let asked = remote.store.batches.lock().unwrap().clone();
         assert!(!asked.is_empty());
         // Inside what the read vouched for, the reader answers itself.
-        seek(1232, cx);
+        seek(&session, 1232, cx);
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(50));
         cx.run_until_parked();
         assert_eq!(shown(&reader, cx), Some(1230.0));
         assert_eq!(*remote.store.batches.lock().unwrap(), asked);
         // Before it, it asks again.
-        seek(1225, cx);
+        seek(&session, 1225, cx);
         settle(cx, |cx| shown(&reader, cx) == Some(1220.0));
         assert_eq!(remote.store.batches.lock().unwrap().len(), asked.len() + 1);
     }
@@ -1804,18 +1838,18 @@ mod tests {
     fn a_scrubbed_dashboard_point_reads_in_one_batch(cx: &mut gpui::TestAppContext) {
         const READERS: usize = 12;
         let remote = remote(READERS, cx);
+        let session = remote.session.clone();
         let readers: Vec<_> = cx.update(|cx| {
-            super::super::TemporalController::init(remote.mirror.clone(), cx);
             remote
                 .ids
                 .iter()
-                .map(|id| acquire(remote.mirror.clone(), *id, cx))
+                .map(|id| acquire(&session, *id, cx))
                 .collect()
         });
-        seek(555, cx);
+        seek(&session, 555, cx);
         settle(cx, |cx| readers.iter().all(|r| shown(r, cx) == Some(550.0)));
         remote.store.batches.lock().unwrap().clear();
-        seek(1555, cx);
+        seek(&session, 1555, cx);
         settle(cx, |cx| {
             readers.iter().all(|r| shown(r, cx) == Some(1550.0))
         });
@@ -1829,11 +1863,9 @@ mod tests {
     #[gpui::test]
     fn a_playing_reader_keeps_one_point_read_in_flight(cx: &mut gpui::TestAppContext) {
         let (_temp, db, c) = fixture();
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let id = c.component_id;
-        let reader = cx.update(|cx| {
-            super::super::TemporalController::init(db.clone(), cx);
-            acquire(db.clone(), id, cx)
-        });
+        let reader = cx.update(|cx| acquire(&session, id, cx));
         cx.run_until_parked();
         let queued = |instants: [i64; 2], cx: &mut gpui::TestAppContext| {
             cx.update(|cx| {
@@ -1848,7 +1880,12 @@ mod tests {
         };
         assert_eq!(queued([50, 60], cx), 2);
         cx.update(|cx| {
-            super::super::dispatch(super::super::TimeAction::Play { from_start: true }, cx).unwrap()
+            super::super::dispatch(
+                &session,
+                super::super::TimeAction::Play { from_start: true },
+                cx,
+            )
+            .unwrap()
         });
         assert_eq!(queued([70, 80], cx), 1);
     }

@@ -154,18 +154,18 @@ pub struct SampleSource {
     #[facet(opaque)]
     _tail: Task<()>,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
 }
 
 impl SampleSource {
-    pub fn new(source: Binding, db: Arc<DB>) -> Self {
+    pub fn new(source: Binding, session: crate::Session) -> Self {
         Self {
-            name: source.text(&db).into(),
+            name: source.text(session.db()).into(),
             source,
             bound: None,
             data: None,
             _tail: Task::ready(()),
-            db,
+            session,
         }
     }
 
@@ -176,20 +176,20 @@ impl SampleSource {
         table: WeakEntity<SamplesTable>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<SourceData>> {
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(&self.session, cx);
         let id = self.source.id();
         if self.bound != Some(id) {
             self.bound = Some(id);
             self.data = None;
-            self.name = self.source.text(&self.db).into();
+            self.name = self.source.text(self.session.db()).into();
             self._tail = if id == ComponentId(0) {
                 Task::ready(())
             } else {
-                let db = self.db.clone();
+                let session = self.session.clone();
                 cx.spawn(async move |_, cx| {
-                    let component = crate::wait_for_component(&db, id).await;
+                    let component = crate::wait_for_component(session.db(), id).await;
                     let Ok(plan) = table.update(cx, |_, cx| {
-                        crate::dynamic::expressions::replay_plan(id, &db, cx)
+                        crate::dynamic::expressions::replay_plan(id, &session, cx)
                     }) else {
                         return;
                     };
@@ -210,8 +210,9 @@ impl SampleSource {
             };
         }
         if self.data.is_none() && id != ComponentId(0) {
-            let component = self.db.with_state(|s| s.get_component(id).cloned());
-            self.data = component.map(|component| Arc::new(SourceData::new(&self.db, component)));
+            let db = self.session.db();
+            let component = db.with_state(|s| s.get_component(id).cloned());
+            self.data = component.map(|component| Arc::new(SourceData::new(db, component)));
             if let Some(data) = &self.data {
                 self.name = data.name.clone();
             }
@@ -228,15 +229,16 @@ type Picked = Arc<Mutex<Vec<(ComponentId, SharedString)>>>;
 /// expression, which commits on its own as one more component. There are no
 /// element pages, since a sample row shows every element of its value.
 pub(crate) fn add_sources_rows(
-    db: Arc<DB>,
+    session: crate::Session,
     on_add: Arc<dyn Fn(Vec<Binding>, &mut App)>,
 ) -> Vec<Box<dyn InspectorRow>> {
+    let db = session.db().clone();
     let picked = Picked::default();
     let commit_expression: OnExpression = {
-        let db = db.clone();
+        let session = session.clone();
         let on_add = on_add.clone();
         Arc::new(move |id, text, _window, cx| {
-            let binding = Binding::from_legacy(id, Some(&text), &db, cx);
+            let binding = Binding::from_legacy(id, Some(&text), &session, cx);
             if binding.error().is_none() {
                 on_add(vec![binding], cx);
             }
@@ -252,7 +254,7 @@ pub(crate) fn add_sources_rows(
     };
     let continue_row = AddSourcesRow {
         picked: picked.clone(),
-        db: db.clone(),
+        session: session.clone(),
         on_add,
     };
     let tail: TailRowBuilder = {
@@ -264,7 +266,7 @@ pub(crate) fn add_sources_rows(
     };
     let mut rows: Vec<Box<dyn InspectorRow>> = vec![
         Box::new(ExpressionRow::new(
-            db.clone(),
+            session,
             commit_expression,
             check_row,
             Some(tail),
@@ -303,7 +305,7 @@ fn source_check_row(picked: &Picked, id: ComponentId, name: SharedString) -> Box
 #[derive(Clone)]
 struct AddSourcesRow {
     picked: Picked,
-    db: Arc<DB>,
+    session: crate::Session,
     on_add: Arc<dyn Fn(Vec<Binding>, &mut App)>,
 }
 
@@ -340,7 +342,7 @@ impl InspectorRow for AddSourcesRow {
         }
         let bindings = picked
             .into_iter()
-            .map(|(id, name)| Binding::from_legacy(id, Some(&name), &self.db, cx))
+            .map(|(id, name)| Binding::from_legacy(id, Some(&name), &self.session, cx))
             .collect();
         (self.on_add)(bindings, cx);
         RowAction::Dismiss
@@ -383,21 +385,26 @@ pub struct SamplesTable {
     #[facet(opaque)]
     table: Entity<Table<SamplesDelegate>>,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: Task<()>,
 }
 
 impl SamplesTable {
-    pub fn from_config(cfg: &SamplesTableConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &SamplesTableConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let table = cx.new(|_| Table::new(SamplesDelegate::new()));
         let components = cfg
             .components
             .iter()
             .map(|text| {
-                let source = Binding::from_text(text, &db, cx);
-                let db = db.clone();
-                cx.new(|_| SampleSource::new(source, db))
+                let source = Binding::from_text(text, &session, cx);
+                let session = session.clone();
+                cx.new(|_| SampleSource::new(source, session))
             })
             .collect();
         let mut view = Self {
@@ -413,7 +420,7 @@ impl SamplesTable {
             newer: 0,
             table,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session,
         };
         view.sync_sources(cx);
         view
@@ -424,7 +431,7 @@ impl SamplesTable {
             components: self
                 .components
                 .iter()
-                .map(|source| source.read(cx).source.text(&self.db))
+                .map(|source| source.read(cx).source.text(self.session.db()))
                 .collect(),
             time_format: self.time_format,
         }
@@ -473,9 +480,11 @@ impl SamplesTable {
             }
         };
         let time_format = self.time_format;
-        let config = crate::temporal::config(cx);
-        let origin = crate::temporal::snapshot(cx)
-            .and_then(|snapshot| crate::temporal::display::origin(&config, &snapshot.context));
+        let config = crate::temporal::config(&self.session, cx);
+        let origin = crate::temporal::display::origin(
+            &config,
+            &crate::temporal::snapshot(&self.session, cx).context,
+        );
         self.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             let clock = &mut delegate.clock;
@@ -511,7 +520,7 @@ impl SamplesTable {
             .filter_map(|source| {
                 crate::data_binding::BoundHistory::for_binding(
                     &source.read(cx).source,
-                    &self.db,
+                    &self.session,
                     cx,
                 )
             })
@@ -530,15 +539,15 @@ impl SamplesTable {
         else {
             return;
         };
-        let selected = (!crate::temporal::is_live(cx))
-            .then(|| crate::temporal::view_time(cx))
+        let selected = (!crate::temporal::is_live(&self.session, cx))
+            .then(|| crate::temporal::view_time(&self.session, cx))
             .flatten();
         if self.head.is_none() || self.table.read(cx).at_top() {
             if selected != self.selected_time {
                 self.selected_time = selected;
                 self.history_start = None;
             }
-            self.head = crate::temporal::view_time(cx).or(Some(latest));
+            self.head = crate::temporal::view_time(&self.session, cx).or(Some(latest));
         }
         let head = self.head.expect("anchored above");
         if !histories.is_empty() {
@@ -1121,6 +1130,7 @@ mod tests {
     fn browsing_preserves_anchor_and_page_until_returning_to_top(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let id = ComponentId::new("samples.test");
         db.with_state_mut(|state| {
             state.insert_component(id, ComponentSchema::new(PrimType::F64, &[][..]), &db.path)
@@ -1146,8 +1156,8 @@ mod tests {
             )
             .unwrap();
         let view = cx.update(|cx| {
-            crate::temporal::TemporalController::init(db.clone(), cx);
             crate::temporal::dispatch(
+                &session,
                 crate::temporal::TimeAction::Seek(crate::temporal::TimeExpr::fixed(Timestamp(20))),
                 cx,
             )
@@ -1158,7 +1168,7 @@ mod tests {
                         components: vec!["samples.test".into()],
                         ..Default::default()
                     },
-                    db.clone(),
+                    session.clone(),
                     cx,
                 )
             })
@@ -1181,6 +1191,7 @@ mod tests {
         for selected in [30, 80, 10] {
             cx.update(|cx| {
                 crate::temporal::dispatch(
+                    &session,
                     crate::temporal::TimeAction::Seek(crate::temporal::TimeExpr::fixed(Timestamp(
                         selected,
                     ))),
@@ -1239,7 +1250,7 @@ mod tests {
         window.update(|window, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             let mut rows = add_sources_rows(
-                db.clone(),
+                crate::Session::new(db.clone(), cx),
                 Arc::new({
                     let added = added.clone();
                     let db = db.clone();

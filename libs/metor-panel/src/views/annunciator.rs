@@ -125,7 +125,7 @@ pub struct Annunciator {
     #[facet(inspect::range(min = "0", max = "12"))]
     pub columns: usize,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     /// Pattern the current `regex` was compiled from. Compared against
     /// `pattern` at render time so direct field writes (via the reflective
     /// inspector) trigger a recompile without going through `set_pattern`.
@@ -149,32 +149,36 @@ pub struct Annunciator {
 }
 
 impl Annunciator {
-    pub fn new(db: Arc<DB>, pattern: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, pattern: SharedString, cx: &mut Context<Self>) -> Self {
         Self::from_config(
             AnnunciatorConfig {
                 pattern: pattern.to_string(),
                 ..Default::default()
             },
-            db,
+            session,
             cx,
         )
     }
 
-    pub fn from_config(cfg: AnnunciatorConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: AnnunciatorConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let pattern = SharedString::from(cfg.pattern);
         let regex = compile_pattern(&pattern);
         let watcher = spawn_watcher(db.clone(), cx);
         // Alarm-sourced tiles have no stream task of their own, and component-sourced
         // ones still take their severity tint from the store.
-        if let Some(store) = crate::alarms::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+        cx.observe(session.alarms(), |_, _, cx| cx.notify())
+            .detach();
         let conditions = cfg
             .conditions
             .iter()
             .map(|text| {
                 cx.new(|cx| Condition {
-                    source: crate::data_binding::Binding::from_text(text, &db, cx),
+                    source: crate::data_binding::Binding::from_text(text, &session, cx),
                 })
             })
             .collect();
@@ -193,7 +197,7 @@ impl Annunciator {
             show_values: cfg.show_values,
             latch: cfg.latch,
             columns: cfg.columns,
-            db,
+            session: session.clone(),
             regex,
             tiles: Vec::new(),
             focus: cx.focus_handle(),
@@ -206,7 +210,7 @@ impl Annunciator {
             conditions: self
                 .conditions
                 .iter()
-                .map(|c| c.read(cx).source.text(&self.db))
+                .map(|c| c.read(cx).source.text(self.session.db()))
                 .collect(),
             pattern: self.pattern.to_string(),
             color: Some(self.color),
@@ -256,7 +260,7 @@ impl Annunciator {
             return;
         }
         let mut matches: Vec<(ComponentId, String)> = match &self.regex {
-            Some(re) => crate::inspector::trace_picker::list_components(&self.db)
+            Some(re) => crate::inspector::trace_picker::list_components(self.session.db())
                 .into_iter()
                 .filter(|(_, name)| re.is_match(name))
                 .collect(),
@@ -268,7 +272,7 @@ impl Annunciator {
             if source.id() != ComponentId(0) && !matches.iter().any(|(id, _)| *id == source.id()) {
                 matches.push((
                     source.id(),
-                    crate::dynamic::expressions::body(&source.text(&self.db)).to_string(),
+                    crate::dynamic::expressions::body(&source.text(self.session.db())).to_string(),
                 ));
             }
         }
@@ -282,14 +286,20 @@ impl Annunciator {
                 // A kept tile may have been built before its component
                 // registered; re-read metadata so is_bool/element_names
                 // catch up without tearing down the stream task.
-                let meta = component_meta(&self.db, id);
+                let meta = component_meta(self.session.db(), id);
                 tile.is_bool = meta.is_bool;
                 tile.unit = meta.unit;
                 tile.element_names = meta.element_names;
                 tile.label = label;
                 continue;
             }
-            let tile = build_tile(self.db.clone(), id, SharedString::from(name), label, cx);
+            let tile = build_tile(
+                &self.session.clone(),
+                id,
+                SharedString::from(name),
+                label,
+                cx,
+            );
             self.tiles.push(tile);
         }
 
@@ -317,7 +327,7 @@ impl Annunciator {
 
     /// Tiles for the components the glob matches, from their local latches.
     fn component_visuals(&self, cx: &App) -> Vec<TileVisual> {
-        let latching = self.latch && crate::temporal::is_live(cx);
+        let latching = self.latch && crate::temporal::is_live(&self.session, cx);
         let toggles = !latching && self.alarm_when == AlarmWhen::On;
         self.tiles
             .iter()
@@ -328,7 +338,7 @@ impl Annunciator {
                 value: (self.show_values && !tile.is_bool).then(|| value_text(tile)),
                 click: match (
                     latching,
-                    toggles && tile.is_bool && crate::temporal::is_live(cx),
+                    toggles && tile.is_bool && crate::temporal::is_live(&self.session, cx),
                 ) {
                     (true, _) => Some(TileClick::AckLatch(tile.id)),
                     (false, true) => Some(TileClick::Toggle(tile.id)),
@@ -338,7 +348,7 @@ impl Annunciator {
                 since: tile.latch.since(),
                 reported: tile.latest_on.is_some(),
                 first_out: false,
-                severity: active_severity(ElementRef::new(tile.id, 0), cx),
+                severity: active_severity(ElementRef::new(tile.id, 0), &self.session, cx),
                 hover: Some(tile.id),
             })
             .collect()
@@ -347,10 +357,7 @@ impl Annunciator {
     /// Tiles for the declared alarms the glob matches. The store owns their state, so
     /// these are rebuilt from it each frame and hold nothing in between.
     fn alarm_visuals(&self, cx: &App) -> Vec<TileVisual> {
-        let Some(store) = crate::alarms::try_global(cx) else {
-            return Vec::new();
-        };
-        let store = store.read(cx);
+        let store = self.session.alarms().read(cx);
         let state = store.state();
         let mut visuals: Vec<TileVisual> = state
             .defs_iter()
@@ -388,7 +395,7 @@ impl Annunciator {
         }
     }
 
-    /// Acknowledge every lit tile in *this* annunciator — never the global alarm set.
+    /// Acknowledge every lit tile in *this* annunciator — never the session's whole alarm set.
     fn ack_all(&mut self, cx: &mut Context<Self>) {
         if self.source == AnnunciatorSource::Alarms {
             let occurrences: Vec<OccurrenceId> = self
@@ -400,11 +407,9 @@ impl Annunciator {
                     _ => None,
                 })
                 .collect();
-            if let Some(store) = crate::alarms::try_global(cx) {
-                let store = store.read(cx);
-                for occurrence in occurrences {
-                    store.acknowledge(occurrence);
-                }
+            let store = self.session.alarms().read(cx);
+            for occurrence in occurrences {
+                store.acknowledge(occurrence);
             }
             return;
         }
@@ -423,7 +428,7 @@ impl Annunciator {
         }
         let next = !tile.latest_on.unwrap_or(false);
         crate::inspector::edits::upsert_element_value(
-            &self.db,
+            &self.session,
             tile.id,
             tile.name.clone(),
             tile.element_names.clone(),
@@ -444,10 +449,16 @@ impl Focusable for Annunciator {
 impl Render for Annunciator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for condition in &self.conditions {
-            condition.update(cx, |condition, cx| condition.source.resolve(&self.db, cx));
+            condition.update(cx, |condition, cx| {
+                condition.source.resolve(&self.session, cx)
+            });
         }
-        self.condition_inputs
-            .changed(&self.conditions, &self.db, |c| vec![(c.source.id(), 0)], cx);
+        self.condition_inputs.changed(
+            &self.conditions,
+            &self.session,
+            |c| vec![(c.source.id(), 0)],
+            cx,
+        );
         let conditions: Vec<_> = self
             .conditions
             .iter()
@@ -508,7 +519,7 @@ impl Render for Annunciator {
             }
         }
 
-        let ack_all = ((self.latch && crate::temporal::is_live(cx))
+        let ack_all = ((self.latch && crate::temporal::is_live(&self.session, cx))
             || self.source == AnnunciatorSource::Alarms)
             .then(|| {
                 div().flex().flex_row().justify_end().child(
@@ -543,7 +554,8 @@ impl Render for Annunciator {
                 )
             })
             .when(
-                self.source == AnnunciatorSource::Components && !crate::temporal::is_live(cx),
+                self.source == AnnunciatorSource::Components
+                    && !crate::temporal::is_live(&self.session, cx),
                 |d| {
                     d.child(
                         div()
@@ -684,9 +696,7 @@ fn render_tile(
                     TileClick::Toggle(id) => this.toggle_tile(id, cx),
                     TileClick::AckLatch(id) => this.ack(id, cx),
                     TileClick::AckAlarm(occurrence) => {
-                        if let Some(store) = crate::alarms::try_global(cx) {
-                            store.read(cx).acknowledge(occurrence);
-                        }
+                        this.session.alarms().read(cx).acknowledge(occurrence);
                     }
                 }),
             )
@@ -792,18 +802,19 @@ pub fn seeded_config(pattern: &str) -> AnnunciatorConfig {
 }
 
 fn build_tile(
-    db: Arc<DB>,
+    session: &crate::Session,
     id: ComponentId,
     name: SharedString,
     label: SharedString,
     cx: &mut Context<Annunciator>,
 ) -> Tile {
-    let binding = crate::data_binding::Binding::from_legacy(id, None, &db, cx);
-    let meta = component_meta(&db, id);
-    let task = spawn_on_stream(db, id, cx, move |grid, on, value, cx| {
+    let db = session.db();
+    let binding = crate::data_binding::Binding::from_legacy(id, None, session, cx);
+    let meta = component_meta(db, id);
+    let task = spawn_on_stream(session.clone(), id, cx, move |grid, on, value, cx| {
         let inverted = grid.alarm_when == AlarmWhen::Off;
-        let now = crate::temporal::view_time(cx).unwrap_or_else(Timestamp::now);
-        let live = crate::temporal::is_live(cx);
+        let now = crate::temporal::view_time(&grid.session, cx).unwrap_or_else(Timestamp::now);
+        let live = crate::temporal::is_live(&grid.session, cx);
         if let Some(tile) = grid.tiles.iter_mut().find(|t| t.id == id) {
             tile.latest_on = on;
             tile.latest_value = value;

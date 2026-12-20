@@ -1,9 +1,6 @@
 //! Persisted 3D-viewer state.
 
-use std::sync::Arc;
-
 use gpui::{App, Context};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -87,8 +84,12 @@ impl From<&ModelEntry> for ModelConfig {
 }
 
 impl Viewer3d {
-    pub fn from_config(config: Viewer3dPanelConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let mut viewer = Self::with_db(db.clone(), cx);
+    pub fn from_config(
+        config: Viewer3dPanelConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut viewer = Self::new(session.clone(), cx);
         for model in config.models {
             viewer.add_model(model.label, model.path, cx);
             if let Some(entry) = viewer.models.last().cloned() {
@@ -96,13 +97,13 @@ impl Viewer3d {
                     entry.position_binding = crate::data_binding::Binding::from_legacy(
                         model.position_binding.unwrap_or(ComponentId(0)),
                         model.position_expression.as_deref(),
-                        &db,
+                        &session,
                         cx,
                     );
                     entry.orientation_binding = crate::data_binding::Binding::from_legacy(
                         model.orientation_binding.unwrap_or(ComponentId(0)),
                         model.orientation_expression.as_deref(),
-                        &db,
+                        &session,
                         cx,
                     );
                     cx.notify();

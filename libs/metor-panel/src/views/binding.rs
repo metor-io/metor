@@ -2,6 +2,7 @@
 //! resolve metadata for late-registering components. Alarm limits and colors
 //! come from the shared alarm store.
 
+use crate::Session;
 use crate::theme::PanelThemeExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -189,7 +190,7 @@ pub(crate) fn rebound(want: ElementRef, bound: &mut Option<ElementRef>) -> bool 
 pub(crate) struct LiveBinding<V> {
     bound: Option<ElementRef>,
     pub value: Option<V>,
-    pub db: Arc<DB>,
+    pub session: Session,
     _registrations: gpui::Task<()>,
     stream: gpui::Task<()>,
     resolver: gpui::Task<()>,
@@ -197,26 +198,26 @@ pub(crate) struct LiveBinding<V> {
 
 impl<V> LiveBinding<V> {
     /// Bound to `at`; the caller starts the stream with [`restream`](Self::restream).
-    pub(crate) fn new<E: 'static>(at: ElementRef, db: Arc<DB>, cx: &mut Context<E>) -> Self {
+    pub(crate) fn new<E: 'static>(at: ElementRef, session: Session, cx: &mut Context<E>) -> Self {
         Self {
             bound: Some(at),
             value: None,
-            _registrations: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            _registrations: crate::data_binding::watch_registrations(session.db().clone(), cx),
+            session,
             stream: gpui::Task::ready(()),
             resolver: gpui::Task::ready(()),
         }
     }
 
     /// Bound to nothing, as an inspector "add" creates an entry.
-    pub(crate) fn idle(db: Arc<DB>) -> Self {
+    pub(crate) fn idle(session: Session) -> Self {
         Self {
             bound: Some(ElementRef::new(
                 crate::data_binding::Binding::default().id(),
                 0,
             )),
             value: None,
-            db,
+            session,
             _registrations: gpui::Task::ready(()),
             stream: gpui::Task::ready(()),
             resolver: gpui::Task::ready(()),
@@ -232,13 +233,17 @@ impl<V> LiveBinding<V> {
         element: usize,
         cx: &mut App,
     ) -> Option<(ElementRef, ComponentMeta)> {
-        source.resolve(&self.db, cx);
+        source.resolve(&self.session, cx);
         let want = ElementRef::new(source.id(), element);
         if !rebound(want, &mut self.bound) {
             return None;
         }
         self.value = None;
-        Some((want, component_meta(&self.db, want.component)))
+        Some((want, component_meta(self.session.db(), want.component)))
+    }
+
+    pub(crate) fn db(&self) -> &Arc<DB> {
+        self.session.db()
     }
 
     pub(crate) fn restream(&mut self, stream: gpui::Task<()>, resolver: gpui::Task<()>) {
@@ -264,7 +269,7 @@ pub(crate) fn stream_scalar<E: ScalarInstrument>(
     cx: &mut Context<E>,
 ) {
     let stream = spawn_scalar_stream(
-        live.db.clone(),
+        live.session.clone(),
         at.component,
         at.element,
         cx,
@@ -278,7 +283,7 @@ pub(crate) fn stream_scalar<E: ScalarInstrument>(
         },
     );
     let resolver = spawn_meta_resolver(
-        live.db.clone(),
+        live.db().clone(),
         at.component,
         cx,
         move |view: &mut E, meta, cx| {
@@ -315,7 +320,7 @@ pub(crate) fn default_label(
 
 /// Deliver source initialization, the latest committed value, then updates.
 pub(crate) fn spawn_seeded_stream<E, I, V, P, D, A>(
-    db: Arc<DB>,
+    session: Session,
     component_id: ComponentId,
     cx: &mut Context<E>,
     prepare: P,
@@ -330,7 +335,7 @@ where
     A: Fn(&mut E, StreamUpdate<I, V>, &mut Context<E>) + Send + 'static,
 {
     spawn_stamped_stream(
-        db,
+        session,
         component_id,
         cx,
         move |db, id| {
@@ -345,7 +350,7 @@ where
 /// component written only when something happens, where when it was written
 /// is part of the value.
 pub(crate) fn spawn_stamped_stream<E, I, V, P, D, A>(
-    db: Arc<DB>,
+    session: Session,
     component_id: ComponentId,
     cx: &mut Context<E>,
     prepare: P,
@@ -359,7 +364,8 @@ where
     D: for<'a> Fn(Timestamp, ComponentView<'a>) -> Option<V> + Send + 'static,
     A: Fn(&mut E, StreamUpdate<I, V>, &mut Context<E>) + Send + 'static,
 {
-    let reader = crate::temporal::samples::acquire(db.clone(), component_id, cx);
+    let reader = crate::temporal::samples::acquire(&session, component_id, cx);
+    let db = session.db().clone();
     cx.spawn(async move |this, cx| {
         let component = crate::wait_for_component(&db, component_id).await;
         let (initial, decode) = prepare(&db, component_id);
@@ -401,7 +407,7 @@ where
 /// Seeds from the last committed sample before the first live one arrives.
 /// The task exits when the entity is dropped (the `update` returns `Err`).
 pub(crate) fn spawn_scalar_stream<E, F>(
-    db: Arc<DB>,
+    session: Session,
     component_id: ComponentId,
     element: usize,
     cx: &mut Context<E>,
@@ -412,7 +418,7 @@ where
     F: Fn(&mut E, Option<f64>, &mut Context<E>) + Send + 'static,
 {
     spawn_seeded_stream(
-        db,
+        session,
         component_id,
         cx,
         move |_, _| {
@@ -435,7 +441,7 @@ where
 /// `count` are skipped rather than padded — a half-read attitude is worse
 /// than a stale one.
 pub(crate) fn spawn_elements_stream<E, F>(
-    db: Arc<DB>,
+    session: Session,
     component: ComponentId,
     count: usize,
     cx: &mut Context<E>,
@@ -446,7 +452,7 @@ where
     F: Fn(&mut E, Option<&[f64]>, &mut Context<E>) + Send + 'static,
 {
     spawn_seeded_stream(
-        db,
+        session,
         component,
         cx,
         move |_, _| {
@@ -476,7 +482,7 @@ where
 ///
 /// The task exits when the entity is dropped (the `update` returns `Err`).
 pub(crate) fn spawn_on_stream<E, F>(
-    db: Arc<DB>,
+    session: Session,
     component_id: ComponentId,
     cx: &mut Context<E>,
     apply: F,
@@ -486,7 +492,7 @@ where
     F: Fn(&mut E, Option<bool>, Option<f64>, &mut Context<E>) + Send + 'static,
 {
     spawn_seeded_stream(
-        db,
+        session,
         component_id,
         cx,
         |_, _| {
@@ -544,7 +550,7 @@ impl CodeFeed {
     pub(crate) fn follow<E: 'static>(
         &mut self,
         want: Option<ComponentId>,
-        db: &Arc<DB>,
+        session: &Session,
         cx: &mut Context<E>,
         feed: fn(&mut E) -> &mut CodeFeed,
     ) {
@@ -553,20 +559,20 @@ impl CodeFeed {
         }
         *self = Self {
             streaming: want,
-            _task: want.map(|id| spawn_code_feed(db.clone(), id, cx, feed)),
+            _task: want.map(|id| spawn_code_feed(session.clone(), id, cx, feed)),
             ..Self::default()
         };
     }
 }
 
 fn spawn_code_feed<E: 'static>(
-    db: Arc<DB>,
+    session: Session,
     id: ComponentId,
     cx: &mut Context<E>,
     feed: fn(&mut E) -> &mut CodeFeed,
 ) -> gpui::Task<()> {
     spawn_seeded_stream(
-        db,
+        session,
         id,
         cx,
         |db, id| {
@@ -601,14 +607,16 @@ fn spawn_code_feed<E: 'static>(
 /// Limit values declared for `at` by the control system's alarm definitions,
 /// paired with the color of their severity.
 ///
-/// Empty when the alarm store was never initialized (tests) or the element
-/// has no declared limits — an instrument then draws its scale unannotated.
-pub(crate) fn limit_marks(at: ElementRef, cx: &App) -> SmallVec<[(f64, Hsla); 4]> {
-    let Some(store) = crate::alarms::try_global(cx) else {
-        return SmallVec::new();
-    };
+/// Empty when the element has no declared limits — an instrument then
+/// draws its scale unannotated.
+pub(crate) fn limit_marks(
+    at: ElementRef,
+    session: &Session,
+    cx: &App,
+) -> SmallVec<[(f64, Hsla); 4]> {
     let theme = metor_gpui::theme(cx);
-    store
+    session
+        .alarms()
         .read(cx)
         .state()
         .limits_for(at.component, at.element)
@@ -621,19 +629,20 @@ pub(crate) fn limit_marks(at: ElementRef, cx: &App) -> SmallVec<[(f64, Hsla); 4]
 }
 
 /// Severity of the worst alarm currently raised against `at`, if any.
-pub(crate) fn active_severity(at: ElementRef, cx: &App) -> Option<Severity> {
-    if !crate::temporal::is_live(cx) {
+pub(crate) fn active_severity(at: ElementRef, session: &Session, cx: &App) -> Option<Severity> {
+    if !crate::temporal::is_live(session, cx) {
         return None;
     }
-    crate::alarms::try_global(cx)?
+    session
+        .alarms()
         .read(cx)
         .state()
         .active_severity_for(at.component, at.element)
 }
 
 /// Wash color for an instrument whose element currently has an active alarm.
-pub(crate) fn alarm_tint(at: ElementRef, cx: &App) -> Option<Hsla> {
-    let severity = active_severity(at, cx)?;
+pub(crate) fn alarm_tint(at: ElementRef, session: &Session, cx: &App) -> Option<Hsla> {
+    let severity = active_severity(at, session, cx)?;
     Some(metor_gpui::theme(cx).alarm_tint(crate::alarms::severity_index(severity)))
 }
 

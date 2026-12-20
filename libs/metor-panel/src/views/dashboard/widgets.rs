@@ -3,6 +3,7 @@
 //! [`WidgetRegistry`] is a gpui `Global` mapping [`WidgetKind`] to its
 //! [`WidgetSpec`]. Downstream consumers can register or override specs at
 //! startup via [`WidgetRegistry::register`].
+use crate::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,7 +11,6 @@ use gpui::{
     AnyEntity, AnyView, App, Context, Entity, IntoElement, Render, RenderImage, SharedString,
     Window, div, prelude::*,
 };
-use metor_db::DB;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -59,7 +59,7 @@ pub struct WidgetSpec {
     /// Build receives the widget's persisted config string. Each builder
     /// chooses how to parse it (typically `serde_json::from_str` into a
     /// kind-specific config struct).
-    pub build: Arc<dyn Fn(&str, &Arc<DB>, &mut App) -> WidgetLive>,
+    pub build: Arc<dyn Fn(&str, &Session, &mut App) -> WidgetLive>,
     /// Snapshot mutable state from the entity returned by `build`. Returning
     /// `None` keeps the last persisted blob verbatim.
     pub snapshot: Arc<dyn Fn(&AnyEntity, &str, &App) -> Option<String>>,
@@ -86,7 +86,7 @@ impl WidgetSpec {
     pub fn new(
         default_size: (f32, f32),
         label: impl Fn(&DashboardWidget) -> SharedString + 'static,
-        build: impl Fn(&str, &Arc<DB>, &mut App) -> WidgetLive + 'static,
+        build: impl Fn(&str, &Session, &mut App) -> WidgetLive + 'static,
         snapshot: impl Fn(&AnyEntity, &str, &App) -> Option<String> + 'static,
     ) -> Self {
         Self {
@@ -106,7 +106,7 @@ impl WidgetSpec {
     pub fn typed<T, C>(
         default_size: (f32, f32),
         label: impl Fn(&DashboardWidget) -> SharedString + 'static,
-        from_config: impl Fn(C, Arc<DB>, &mut Context<T>) -> T + 'static,
+        from_config: impl Fn(C, Session, &mut Context<T>) -> T + 'static,
         to_config: impl Fn(&T, &App) -> C + 'static,
     ) -> Self
     where
@@ -116,9 +116,9 @@ impl WidgetSpec {
         Self::new(
             default_size,
             label,
-            move |blob, db, cx| {
+            move |blob, session, cx| {
                 let cfg = parse_or_default::<C>(blob);
-                as_live(cx.new(|cx| from_config(cfg, db.clone(), cx)))
+                as_live(cx.new(|cx| from_config(cfg, session.clone(), cx)))
             },
             move |state, _, cx| {
                 let view = state.clone().downcast::<T>().ok()?;
@@ -437,7 +437,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<MeterConfig>(&w.config);
                     subject("Meter", &cfg.label.unwrap_or(cfg.component))
                 },
-                |cfg, db, cx| Meter::from_config(&cfg, db, cx),
+                |cfg, session, cx| Meter::from_config(&cfg, session, cx),
                 |meter, _| meter.to_config(),
             )
             .with_tile("meter", |blob| {
@@ -453,7 +453,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<GaugeConfig>(&w.config);
                     subject("Gauge", &cfg.label.unwrap_or(cfg.component))
                 },
-                |cfg, db, cx| Gauge::from_config(&cfg, db, cx),
+                |cfg, session, cx| Gauge::from_config(&cfg, session, cx),
                 |gauge, _| gauge.to_config(),
             )
             .with_tile("gauge", |blob| {
@@ -469,7 +469,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<StateChipConfig>(&w.config);
                     subject("State", &cfg.label.unwrap_or(cfg.component))
                 },
-                |cfg, db, cx| StateChip::from_config(&cfg, db, cx),
+                |cfg, session, cx| StateChip::from_config(&cfg, session, cx),
                 StateChip::to_config,
             )
             .cached()
@@ -488,7 +488,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<SequenceControlConfig>(&w.config);
                     subject("Sequence", &cfg.channel)
                 },
-                |cfg, _db, cx| SequenceControl::from_config(&cfg, cx),
+                |cfg, session, cx| SequenceControl::from_config(&cfg, session, cx),
                 |control, _| control.to_config(),
             )
             .with_tile("sequence_control", |blob| {
@@ -507,7 +507,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<MapConfig>(&w.config);
                     subject("Map", &cfg.component)
                 },
-                |cfg, db, cx| Map::from_config(&cfg, db, cx),
+                |cfg, session, cx| Map::from_config(&cfg, session, cx),
                 |map, _| map.to_config(),
             )
             .with_tile("map", |blob| {
@@ -527,7 +527,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<SamplesTableConfig>(&w.config);
                     subject("Samples", cfg.components.first().map_or("", String::as_str))
                 },
-                |cfg, db, cx| SamplesTable::from_config(&cfg, db, cx),
+                |cfg, session, cx| SamplesTable::from_config(&cfg, session, cx),
                 |table, cx| table.to_config(cx),
             )
             .with_tile("samples_table", |_| "Samples".into())
@@ -552,7 +552,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<ImageViewConfig>(&w.config);
                     subject("Image", &cfg.component)
                 },
-                |cfg, db, cx| ImageView::from_config(&cfg, db, cx),
+                |cfg, session, cx| ImageView::from_config(&cfg, session, cx),
                 |view, _| view.to_config(),
             )
             .with_tile("image_view", |blob| {
@@ -571,7 +571,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<AttitudeConfig>(&w.config);
                     subject("Attitude", &cfg.label.unwrap_or(cfg.component))
                 },
-                |cfg, db, cx| AttitudeIndicator::from_config(&cfg, db, cx),
+                |cfg, session, cx| AttitudeIndicator::from_config(&cfg, session, cx),
                 AttitudeIndicator::to_config,
             )
             .with_tile("attitude", |blob| {
@@ -652,7 +652,7 @@ impl WidgetRegistry {
                     let cfg = parse_or_default::<StateImageConfig>(&w.config);
                     subject("State Image", &cfg.label.unwrap_or(cfg.component))
                 },
-                |cfg, db, cx| StateImage::from_config(&cfg, db, cx),
+                |cfg, session, cx| StateImage::from_config(&cfg, session, cx),
                 StateImage::to_config,
             )
             .with_tile("state_image", |blob| {
@@ -660,13 +660,13 @@ impl WidgetRegistry {
                 cfg.label.unwrap_or(cfg.component).into()
             }),
         );
-        // The grid reads the global sequence store and persists nothing.
+        // The grid reads its session's sequence store and persists nothing.
         self.register(
             WidgetKind::new("sequence_grid"),
             WidgetSpec::new(
                 (400.0, 300.0),
                 |_| "Sequence Grid".into(),
-                |_, _, cx| as_live(cx.new(SequenceGrid::new)),
+                |_, session, cx| as_live(cx.new(|cx| SequenceGrid::new(session.clone(), cx))),
                 no_snapshot,
             )
             .with_tile("sequence_grid", |_| "Sequence Grid".into()),
@@ -739,11 +739,11 @@ fn no_snapshot(_entity: &AnyEntity, _config: &str, _cx: &App) -> Option<String> 
 pub(super) fn create_widget_view(
     kind: &WidgetKind,
     config: &str,
-    db: &Arc<DB>,
+    session: &Session,
     cx: &mut App,
 ) -> WidgetLive {
     let spec = widget_spec(kind, cx);
-    (spec.build)(config, db, cx)
+    (spec.build)(config, session, cx)
 }
 
 fn as_live<T: Render + 'static>(e: Entity<T>) -> WidgetLive {

@@ -25,7 +25,7 @@ use crate::views::plot_common::lod::{GapBands, GapCollector, LodTracking, gap_ba
 use crate::views::plot_common::{
     gpu_frame, link_traces, reconcile_trackers, replace_view_override,
 };
-use crate::views::time_series::time_range::{GlobalTimeRange, TimeRangeBehavior};
+use crate::views::time_series::time_range::{TimeRangeBehavior, session_range};
 use crate::views::time_series::{
     Colormap, IntensityDraw, IntensityScale, Override, PlotBounds, PlotRenderState, ReadbackHandle,
     TimeFormat,
@@ -80,7 +80,7 @@ pub struct SpectrogramPlot {
     /// occlude each other — but the list shape is kept so the trace machinery
     /// (reconcile, entity-list inspector rows, config) is shared verbatim.
     pub traces: Vec<Entity<SpectrogramTrace>>,
-    /// `Auto` follows the app-wide [`GlobalTimeRange`]; `Custom` pins this
+    /// `Auto` follows the session's [`session_range`]; `Custom` pins this
     /// pane to its own window.
     pub x_range: Override<TimeRangeBehavior>,
     pub x_time_format: TimeFormat,
@@ -98,7 +98,7 @@ pub struct SpectrogramPlot {
     pub custom_title: Override<SharedString>,
 
     #[facet(opaque)]
-    db: Arc<DB>,
+    pub(crate) session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -122,9 +122,13 @@ pub struct SpectrogramPlot {
 }
 
 impl SpectrogramPlot {
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         cx.observe_self(Self::reconcile).detach();
-        cx.observe_global::<crate::temporal::PlotSync>(|this, cx| {
+        cx.subscribe(session.temporal(), |this, _, event, cx| {
+            if *event != crate::temporal::TemporalEvent::SyncPlots {
+                return;
+            }
             this.x_range = Override::Auto;
             this.set_view_override(None, cx);
             cx.notify();
@@ -142,7 +146,7 @@ impl SpectrogramPlot {
             show_colorbar: true,
             custom_title: Override::Auto,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             tracking: HashMap::new(),
             tasks: HashMap::new(),
             inputs: Default::default(),
@@ -162,7 +166,7 @@ impl SpectrogramPlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.source.resolve(&self.db, cx);
+                t.source.resolve(&self.session, cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -186,7 +190,7 @@ impl SpectrogramPlot {
     }
 
     pub fn db(&self) -> &Arc<DB> {
-        &self.db
+        self.session.db()
     }
 
     pub fn traces(&self) -> &[Entity<SpectrogramTrace>] {
@@ -202,11 +206,11 @@ impl SpectrogramPlot {
     }
 
     /// The time window this pane actually uses: its own `Custom` range, or the
-    /// app-wide [`GlobalTimeRange`] when set to `Auto`.
+    /// session's [`session_range`] when set to `Auto`.
     pub fn resolved_x_range(&self, cx: &gpui::App) -> TimeRangeBehavior {
         match self.x_range.as_custom() {
             Some(behavior) => *behavior,
-            None => GlobalTimeRange::get(cx),
+            None => session_range(&self.session, cx),
         }
     }
 
@@ -226,7 +230,7 @@ impl SpectrogramPlot {
     /// The instant relative x labels count from; see
     /// [`crate::temporal::plot_origin`].
     pub fn time_origin(&self, cx: &gpui::App) -> Option<f64> {
-        crate::temporal::plot_origin(cx, || self.data_start())
+        crate::temporal::plot_origin(&self.session, cx, || self.data_start())
     }
 
     /// Earliest loaded sample across resolved sources.
@@ -294,6 +298,7 @@ impl SpectrogramPlot {
         let range = crate::temporal::resolve_range(
             &self.x_range,
             Timestamp(start as i64)..Timestamp(end as i64),
+            &self.session,
             cx,
         )?;
         let (min_x, mut max_x) = (range.start.0 as f64, range.end.0 as f64);
@@ -391,7 +396,7 @@ impl SpectrogramPlot {
                 continue;
             };
             tracking.lod.select(
-                &self.db,
+                self.session.db(),
                 cfg.source.id(),
                 component,
                 tracking.plan.as_ref(),
@@ -413,7 +418,7 @@ impl SpectrogramPlot {
         let Some(component) = tracking.component.as_ref() else {
             return GapBands::new();
         };
-        let mut gaps = GapCollector::new(view.min_x, view.max_x, cx);
+        let mut gaps = GapCollector::new(view.min_x, view.max_x, &self.session);
         gaps.add(
             component,
             trace.read(cx).source.id(),
@@ -427,8 +432,8 @@ impl SpectrogramPlot {
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.source.resolve(&self.db, cx);
-                if let Some(len) = self.db.with_state(|s| {
+                trace.source.resolve(&self.session, cx);
+                if let Some(len) = self.session.db().with_state(|s| {
                     s.get_component(trace.source.id())
                         .map(|c| c.schema.dim.iter().product::<usize>().max(1))
                 }) {
@@ -441,7 +446,7 @@ impl SpectrogramPlot {
 
         for id in self.inputs.changed(
             &self.traces,
-            &self.db,
+            &self.session,
             |trace| vec![(trace.source.id(), trace.len)],
             cx,
         ) {
@@ -449,7 +454,7 @@ impl SpectrogramPlot {
             self.tasks.remove(&id);
         }
 
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         reconcile_trackers(
             &self.traces,
             &mut self.tracking,
@@ -490,7 +495,8 @@ impl SpectrogramPlot {
             };
             let component = wait_for_component(&db, component_id).await;
             let installed = this.update(cx, |plot, cx| {
-                let plan = crate::dynamic::expressions::replay_plan(component_id, &db, cx);
+                let plan =
+                    crate::dynamic::expressions::replay_plan(component_id, &plot.session, cx);
                 if let Some(tracking) = plot.tracking.get_mut(&id) {
                     tracking.component = Some(component.clone());
                     tracking.plan = plan;

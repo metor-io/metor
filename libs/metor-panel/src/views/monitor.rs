@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use gpui::{Context, Entity, IntoElement, SharedString, Window, div, prelude::*};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -10,7 +9,7 @@ use super::time_series::{LinePlot, Trace};
 use super::value_strip::{ComponentValueStrip, StripAlign, StripBehavior, StripClick, StripStyle};
 use crate::data_binding::Binding;
 use crate::inspect;
-use crate::inspector::edits::{EditRequest, pending_edits, pending_edits_mut};
+use crate::inspector::edits::{EditRequest, change_pending, pending_edits};
 use crate::inspector::plot_preview::shift_hover_listener;
 use metor_gpui::{theme, ui_px};
 
@@ -35,7 +34,7 @@ pub struct Monitor {
     #[facet(inspect::range(min = "0", max = "96"))]
     pub value_size: f32,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     pub source: Binding,
@@ -69,9 +68,13 @@ pub struct MonitorConfig {
 }
 
 impl Monitor {
-    pub fn from_config(cfg: MonitorConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let binding = Binding::from_text(&cfg.component, &db, cx);
-        let mut monitor = Self::bind(db, binding, cx);
+    pub fn from_config(
+        cfg: MonitorConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let binding = Binding::from_text(&cfg.component, &session, cx);
+        let mut monitor = Self::bind(session.clone(), binding, cx);
         if let Some(unit) = cfg.unit {
             monitor.unit = SharedString::from(unit);
         }
@@ -85,7 +88,7 @@ impl Monitor {
 
     pub fn to_config(&self) -> MonitorConfig {
         MonitorConfig {
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             unit: Some(self.unit.to_string()),
             show_sparkline: Some(self.show_sparkline),
             align: self.align,
@@ -95,7 +98,8 @@ impl Monitor {
 
     /// Stream whatever `binding` currently resolves to. A rebind replaces the
     /// whole view, which is what drops the previous strip and resolver.
-    fn bind(db: Arc<DB>, binding: Binding, cx: &mut Context<Self>) -> Self {
+    fn bind(session: crate::Session, binding: Binding, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         let component_id = binding.id();
         let line_colors = theme(cx).line_colors;
 
@@ -110,7 +114,7 @@ impl Monitor {
             (name, unit)
         });
 
-        let sparkline = cx.new(|cx| LinePlot::new(db.clone(), cx));
+        let sparkline = cx.new(|cx| LinePlot::new(session.clone(), cx));
 
         // Eager bind avoids a one-frame empty sparkline when the component
         // is already registered. The async resolver below handles the case
@@ -124,8 +128,8 @@ impl Monitor {
         let name_shared = SharedString::from(name);
         let unit_shared = SharedString::from(unit);
 
-        let click = edit_click(db.clone(), component_id, name_shared.clone());
-        let apply = apply_click(db.clone(), component_id);
+        let click = edit_click(session.clone(), component_id, name_shared.clone());
+        let apply = apply_click(session.clone(), component_id);
 
         let style = StripStyle::dashboard().with_unit(unit_shared.clone());
         let behavior = StripBehavior {
@@ -133,11 +137,11 @@ impl Monitor {
             on_apply_element: Some(apply.clone()),
             on_element_right_click: None,
             highlighted: SmallVec::new(),
-            locked: pending_edits(cx).locked,
+            locked: pending_edits(&session, cx).locked,
         };
 
-        let strip =
-            cx.new(|cx| ComponentValueStrip::new(db.clone(), component_id, style, behavior, cx));
+        let strip = cx
+            .new(|cx| ComponentValueStrip::new(session.clone(), component_id, style, behavior, cx));
 
         // Await component registration, then rebind traces to match its
         // actual element count.
@@ -163,7 +167,7 @@ impl Monitor {
             align: StripAlign::Left,
             value_size: 0.0,
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session,
             source: binding,
             bound: component_id,
             sparkline,
@@ -195,41 +199,45 @@ fn build_traces(
 /// leave the palette showing stale labels. The cursor position travels with
 /// the request so the inspector anchors next to the clicked cell.
 pub(crate) fn edit_click(
-    db: Arc<DB>,
+    session: crate::Session,
     component_id: ComponentId,
     component_name: SharedString,
 ) -> StripClick {
     Arc::new(move |element_index, position, _window, cx| {
         let element_names: Vec<SharedString> =
-            crate::inspector::trace_picker::element_names_for_component(&db, component_id)
+            crate::inspector::trace_picker::element_names_for_component(session.db(), component_id)
                 .into_iter()
                 .map(SharedString::from)
                 .collect();
-        pending_edits_mut(cx).pending_request = Some(EditRequest {
+        let request = EditRequest {
             component_id,
             component_name: component_name.clone(),
             element_names,
             element_index,
             anchor: Some(position),
+        };
+        change_pending(&session, cx, |pending| {
+            pending.pending_request = Some(request)
         });
     })
 }
 
-/// Build a fresh [`StripBehavior`] each frame from the global pending-edit state.
+/// Build a fresh [`StripBehavior`] each frame from the session's pending-edit state.
 ///
 /// Centralises the snapshot so Monitor, StateChip, and ComponentOutline
 /// share the same edit semantics (highlighted indices and lock state).
 pub(crate) fn behavior_snapshot(
     cx: &gpui::App,
-    db: Arc<DB>,
+    session: &crate::Session,
     component_id: ComponentId,
     on_element_click: StripClick,
 ) -> StripBehavior {
     behavior_with(
         cx,
+        session,
         component_id,
         on_element_click,
-        apply_click(db, component_id),
+        apply_click(session.clone(), component_id),
     )
 }
 
@@ -239,11 +247,12 @@ pub(crate) fn behavior_snapshot(
 /// as a change, redraws the strip, and through it the view, every frame.
 pub(crate) fn behavior_with(
     cx: &gpui::App,
+    session: &crate::Session,
     component_id: ComponentId,
     on_element_click: StripClick,
     on_apply_element: StripClick,
 ) -> StripBehavior {
-    let pending = pending_edits(cx);
+    let pending = pending_edits(session, cx);
     let highlighted = pending
         .get(component_id)
         .map(|edit| edit.modified_elements.iter().copied().collect())
@@ -259,20 +268,20 @@ pub(crate) fn behavior_with(
 
 /// Chevron-click adapter: sends the component's full pending value and
 /// clears `element_index` from the UI's modified list.
-pub(crate) fn apply_click(db: Arc<DB>, component_id: ComponentId) -> StripClick {
+pub(crate) fn apply_click(session: crate::Session, component_id: ComponentId) -> StripClick {
     Arc::new(move |element_index, _position, _window, cx| {
-        crate::inspector::edits::apply_element(&db, component_id, element_index, cx);
+        crate::inspector::edits::apply_element(&session, component_id, element_index, cx);
     })
 }
 
 impl Render for Monitor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_stats::bump(&crate::frame_stats::WIDGET_RENDERS);
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(&self.session, cx);
         if self.bound != self.source.id() {
             let unit = self.unit.clone();
             let (show, align, value_size) = (self.show_sparkline, self.align, self.value_size);
-            *self = Self::bind(self.db.clone(), self.source.clone(), cx);
+            *self = Self::bind(self.session.clone(), self.source.clone(), cx);
             self.unit = unit;
             self.show_sparkline = show;
             self.align = align;
@@ -284,7 +293,13 @@ impl Render for Monitor {
             .with_unit(self.unit.clone())
             .with_align(self.align)
             .with_value_size((self.value_size > 0.0).then_some(self.value_size));
-        let behavior = behavior_with(cx, self.source.id(), self.click.clone(), self.apply.clone());
+        let behavior = behavior_with(
+            cx,
+            &self.session,
+            self.source.id(),
+            self.click.clone(),
+            self.apply.clone(),
+        );
         self.strip.update(cx, |strip, cx| {
             strip.set_style(style, cx);
             strip.set_behavior(behavior, cx);

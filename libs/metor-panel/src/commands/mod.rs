@@ -19,7 +19,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Task};
 use metor_db::DB;
 use metor_proto::types::{PacketId, Timestamp};
 use metor_proto_wkt::{CommandInfo, CommandKind, ComponentMetadata};
@@ -121,24 +121,22 @@ pub(crate) struct CommandCatalog {
     _watch: Task<()>,
 }
 
-struct GlobalCatalog(Entity<CommandCatalog>);
-impl Global for GlobalCatalog {}
-
 impl CommandCatalog {
-    /// Install the catalog, gated on the panel's connections, and offer its
-    /// commands in the palette.
-    pub(crate) fn init(db: Arc<DB>, cx: &mut App) {
-        let link: LinkProbe = Arc::new(|cx| {
-            crate::connections::try_global(cx)
-                .map(|store| store.read(cx).active().iter().map(|c| c.status()).collect())
-                .unwrap_or_default()
+    /// A session's catalog over `db`, gated on the session's connections.
+    /// Unwatched, it describes the commands `db` holds now and never
+    /// rebuilds.
+    pub(crate) fn new(
+        db: Arc<DB>,
+        connections: &Entity<crate::connections::SessionConnections>,
+        watch: bool,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let connections = connections.clone();
+        let link: LinkProbe = Arc::new(move |cx| {
+            let connections = connections.read(cx);
+            connections.active().iter().map(|c| c.status()).collect()
         });
-        Self::install(db, link, cx);
-        Self::register_provider(cx);
-    }
-
-    fn install(db: Arc<DB>, link: LinkProbe, cx: &mut App) -> Entity<Self> {
-        let catalog = cx.new(|cx| {
+        cx.new(|cx| {
             let seen = db.metadata_gen.latest();
             let watched = db.clone();
             let mut catalog = Self {
@@ -147,37 +145,42 @@ impl CommandCatalog {
                 commands: Vec::new(),
                 drafts: HashMap::new(),
                 outcomes: HashMap::new(),
-                _watch: cx.spawn(async move |this, cx| {
-                    let mut seen = seen;
-                    loop {
-                        watched.metadata_gen.wait_for(|g| g != seen).await;
-                        seen = watched.metadata_gen.latest();
-                        if this
-                            .update(cx, |catalog: &mut Self, cx| catalog.rebuild(cx))
-                            .is_err()
-                        {
-                            break;
+                _watch: if !watch {
+                    Task::ready(())
+                } else {
+                    cx.spawn(async move |this, cx| {
+                        let mut seen = seen;
+                        loop {
+                            watched.metadata_gen.wait_for(|g| g != seen).await;
+                            seen = watched.metadata_gen.latest();
+                            if this
+                                .update(cx, |catalog: &mut Self, cx| catalog.rebuild(cx))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                }),
+                    })
+                },
             };
             catalog.rebuild(cx);
             catalog
-        });
-        cx.set_global(GlobalCatalog(catalog.clone()));
-        catalog
+        })
     }
 
-    pub(crate) fn global(cx: &App) -> Option<Entity<Self>> {
-        cx.try_global::<GlobalCatalog>()
-            .map(|global| global.0.clone())
+    /// Answer link checks from `link` instead of the panel's connections.
+    #[cfg(test)]
+    pub(crate) fn set_link(&mut self, link: LinkProbe) {
+        self.link = link;
     }
 
-    fn register_provider(cx: &mut App) {
+    /// Offer the palette's session's commands under "Send".
+    pub(crate) fn register_provider(cx: &mut App) {
         let provider: ItemProvider = Arc::new(|cx: &App| {
-            let Some(catalog) = Self::global(cx) else {
+            let Some(session) = crate::inspector::palette::palette_session(cx) else {
                 return Vec::new();
             };
+            let catalog = session.commands().clone();
             catalog
                 .read(cx)
                 .commands

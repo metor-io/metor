@@ -18,13 +18,10 @@
 //! fill's slice of the scale — so the fill follows the outline exactly with
 //! nothing rasterized, and the same trick clips limit ticks to the outline.
 
-use std::sync::Arc;
-
 use gpui::{
     App, Bounds, ContentMask, Context, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -152,11 +149,12 @@ impl ScalarInstrument for Meter {
 }
 
 impl Meter {
-    pub fn from_config(cfg: &MeterConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+    pub fn from_config(cfg: &MeterConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), cfg.element);
         let meta = component_meta(&db, at.component);
-        let mut live = LiveBinding::new(at, db, cx);
+        let mut live = LiveBinding::new(at, session.clone(), cx);
         stream_scalar(&mut live, at, cfg.label.is_some(), cfg.unit.is_some(), cx);
         Self {
             label: cfg
@@ -201,7 +199,7 @@ impl Meter {
         MeterConfig {
             // An expression's component is named by a content hash, so what
             // round-trips is the text of whatever is bound now.
-            component: self.source.text(&self.live.db),
+            component: self.source.text(self.live.db()),
             element: self.element,
             label: Some(self.label.to_string()),
             min: self.min,
@@ -251,8 +249,8 @@ pub(crate) fn scale_position(value: f64, min: f64, max: f64) -> Option<f32> {
 /// track rather than exactly at its end, and stays symmetric about zero when
 /// any limit is negative — signed quantities read wrong on a one-sided scale.
 /// Falls back to unit scale when nothing is declared.
-pub(crate) fn suggested_scale(at: ElementRef, cx: &App) -> (f64, f64) {
-    let marks = binding::limit_marks(at, cx);
+pub(crate) fn suggested_scale(at: ElementRef, session: &crate::Session, cx: &App) -> (f64, f64) {
+    let marks = binding::limit_marks(at, session, cx);
     let extent = marks.iter().map(|(v, _)| v.abs()).fold(0.0_f64, f64::max);
     if extent <= 0.0 || !extent.is_finite() {
         return (0.0, 1.0);
@@ -289,9 +287,9 @@ impl Render for Meter {
         let (min, max) = (self.min, self.max);
         let color = self.color;
         let track_color = theme.border_primary;
-        let tint = binding::alarm_tint(at, cx);
+        let tint = binding::alarm_tint(at, &self.live.session, cx);
         let marks: Vec<(f32, Hsla)> = if self.show_limits {
-            binding::limit_marks(at, cx)
+            binding::limit_marks(at, &self.live.session, cx)
                 .into_iter()
                 .filter_map(|(v, c)| limit_position(v, min, max).map(|t| (t, c)))
                 .collect()

@@ -62,7 +62,14 @@ enum Slot {
 
 pub struct ConnectionPicker {
     store: Entity<ConnectionsStore>,
+    /// The session a pick connects into; `None` on the startup screen,
+    /// where the startup flow opens one for it.
+    session: Option<crate::Session>,
+    /// Choosing storage for a new session: on the startup screen, or for
+    /// one opened beside the others.
     startup: Option<Entity<crate::session::startup::SessionStartup>>,
+    /// The full-window startup screen, rather than a dialog over the app.
+    splash: bool,
     logo: Option<super::logo::Logo>,
     search: TextField,
     phase: Phase,
@@ -86,13 +93,20 @@ pub struct ConnectionPicker {
 impl ConnectionPicker {
     pub fn new(
         store: Entity<ConnectionsStore>,
+        session: Option<crate::Session>,
         require_connection: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        if let Some(session) = &session {
+            cx.observe(session.connections(), |_, _, cx| cx.notify())
+                .detach();
+        }
         Self {
             store,
+            session,
             startup: None,
+            splash: false,
             logo: None,
             search: TextField::new("Search systems...", cx),
             phase: Phase::Browse,
@@ -114,19 +128,67 @@ impl ConnectionPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&startup, |_, _, cx| cx.notify()).detach();
-        let mut picker = Self::new(store, true, cx);
+        let mut picker = Self::new(store, None, true, cx);
         picker.startup = Some(startup);
+        picker.splash = true;
         picker.logo = Some(super::logo::Logo::for_splash(cx));
         picker.overlays = crate::app::build_overlays(cx);
         picker
+    }
+
+    /// Start a new session from inside the app, shown in `tiles`' window.
+    /// The picker closes once it has opened (or found an open session on
+    /// the chosen target).
+    pub(crate) fn for_new_session(
+        store: Entity<ConnectionsStore>,
+        tiles: gpui::WeakEntity<crate::tiles::TileGroup>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let startup = cx.new(|_| crate::session::startup::SessionStartup::in_app(tiles));
+        cx.observe(&startup, |this, startup, cx| {
+            if startup.read(cx).finished() {
+                this.dismissed = true;
+            }
+            cx.notify();
+        })
+        .detach();
+        let mut picker = Self::new(store, None, false, cx);
+        picker.startup = Some(startup);
+        picker
+    }
+
+    /// Whether a pick here starts a new session beside the open ones.
+    #[cfg(test)]
+    pub(crate) fn starts_session(&self) -> bool {
+        self.startup.is_some() && !self.splash
     }
 
     pub fn set_parent_focus(&mut self, handle: FocusHandle) {
         self.parent_focus = Some(handle);
     }
 
+    /// What the picker's session is connected to; nothing before there is
+    /// a session.
+    fn active<'a>(&self, cx: &'a App) -> &'a [super::ActiveConnection] {
+        match &self.session {
+            Some(session) => session.connections().read(cx).active(),
+            None => &[],
+        }
+    }
+
+    /// Connected in the picker's session; for a new session, open in any.
+    fn is_connected(&self, id: &TargetId, cx: &App) -> bool {
+        let has = |active: &[super::ActiveConnection]| active.iter().any(|c| &c.target.id == id);
+        match &self.session {
+            Some(session) => has(session.connections().read(cx).active()),
+            None => crate::Session::all(cx)
+                .iter()
+                .any(|session| has(session.connections().read(cx).active())),
+        }
+    }
+
     fn dismissable(&self, cx: &App) -> bool {
-        !self.require_connection || !self.store.read(cx).active().is_empty()
+        !self.require_connection || !self.active(cx).is_empty()
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,7 +246,10 @@ impl ConnectionPicker {
         );
         slots.push(Slot::ManualAddress);
         if self.startup.is_some() {
-            slots.extend([Slot::WriteLocation, Slot::OpenRecording]);
+            slots.push(Slot::WriteLocation);
+        }
+        if self.splash {
+            slots.push(Slot::OpenRecording);
         }
         slots
     }
@@ -265,13 +330,16 @@ impl ConnectionPicker {
             startup.update(cx, |startup, cx| startup.connect(target, window, cx));
             return;
         }
-        let connected = self.store.read(cx).is_connected(&target.id);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let connected = self.is_connected(&target.id, cx);
         let id = target.id.clone();
         self.store.update(cx, |store, cx| {
             if connected {
-                store.disconnect(&id, cx);
+                store.disconnect(&id, &session, cx);
             } else {
-                store.connect(target, cx);
+                store.connect(target, &session, cx);
             }
         });
         if !connected {
@@ -296,8 +364,10 @@ impl ConnectionPicker {
     }
 
     fn load_layout(&mut self, layout: String, window: &mut Window, cx: &mut Context<Self>) {
-        let db = self.store.read(cx).db().clone();
-        crate::workspace::restore_workspace(&layout, window, cx, db);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        crate::workspace::restore_workspace(&layout, session, None, cx);
         self.dismiss(window, cx);
     }
 
@@ -346,7 +416,7 @@ impl ConnectionPicker {
                 }
                 return;
             }
-            if key == "o" && event.keystroke.modifiers.platform {
+            if self.splash && key == "o" && event.keystroke.modifiers.platform {
                 self.open_recording(window, cx);
                 return;
             }
@@ -424,9 +494,7 @@ impl ConnectionPicker {
     }
 
     fn status_of(&self, id: &TargetId, cx: &App) -> Option<ConnectionStatus> {
-        self.store
-            .read(cx)
-            .active()
+        self.active(cx)
             .iter()
             .find(|c| &c.target.id == id)
             .map(|c| c.status())
@@ -697,9 +765,7 @@ impl ConnectionPicker {
             .child(
                 cell()
                     .flex_shrink_0()
-                    .when(self.startup.is_some(), |cell| {
-                        cell.max_w(px(160.)).overflow_hidden()
-                    })
+                    .when(self.splash, |cell| cell.max_w(px(160.)).overflow_hidden())
                     .text_size(px(13.0))
                     .text_color(if available {
                         theme.text_primary
@@ -766,7 +832,7 @@ impl ConnectionPicker {
             .flex()
             .flex_col()
             .min_h_0()
-            .when(self.startup.is_some(), |body| body.flex_1());
+            .when(self.splash, |body| body.flex_1());
 
         // Pinned systems first — the fast path sits right under the caption.
         if !favorites.is_empty() {
@@ -804,8 +870,8 @@ impl ConnectionPicker {
             .flex_col()
             .min_h_0()
             .overflow_y_scroll()
-            .when(self.startup.is_none(), |list| list.max_h(px(288.0)))
-            .when(self.startup.is_some(), |list| list.flex_1())
+            .when(!self.splash, |list| list.max_h(px(288.0)))
+            .when(self.splash, |list| list.flex_1())
             // The caption bar already draws a bottom border; only a card
             // strip above needs its own separator.
             .when(!favorites.is_empty(), |l| {
@@ -935,11 +1001,17 @@ impl ConnectionPicker {
         let label = startup.write_location_label();
         let summary = startup.summary();
         let error = startup.error.clone();
-        let first_slot = self.slots(cx).len() - 2;
+        let first_slot = self
+            .slots(cx)
+            .iter()
+            .position(|slot| matches!(slot, Slot::WriteLocation))
+            .unwrap_or_default();
         let button_bounds = self.storage_button_bounds.clone();
         let location = div()
             .id("db-write-location")
+            .debug_selector(|| "db-write-location".into())
             .relative()
+            .text_color(theme.text_primary)
             .w_full()
             .flex()
             .items_center()
@@ -998,33 +1070,35 @@ impl ConnectionPicker {
                         view.child(div().text_color(theme.error_accent).child(error))
                     }),
             )
-            .child(
-                div()
-                    .id("open-saved-recording")
-                    .border_t_1()
-                    .border_color(theme.border_primary)
-                    .px(px(16.))
-                    .py(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_secondary))
-                    .when(self.selected == first_slot + 1, |s| {
-                        s.bg(theme.bg_secondary)
-                    })
-                    .child(Icon::Folder.svg(14., theme.text_secondary))
-                    .child("Open recording…")
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.selected = first_slot + 1;
-                            this.open_recording(window, cx);
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .when(self.splash, |storage| {
+                storage.child(
+                    div()
+                        .id("open-saved-recording")
+                        .border_t_1()
+                        .border_color(theme.border_primary)
+                        .px(px(16.))
+                        .py(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_secondary))
+                        .when(self.selected == first_slot + 1, |s| {
+                            s.bg(theme.bg_secondary)
+                        })
+                        .child(Icon::Folder.svg(14., theme.text_secondary))
+                        .child("Open recording…")
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.selected = first_slot + 1;
+                                this.open_recording(window, cx);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1039,7 +1113,7 @@ impl ConnectionPicker {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let connected = self.store.read(cx).is_connected(&target.id);
+        let connected = self.is_connected(&target.id, cx);
         let title = SharedString::from(format!("{} \u{00b7} options", target.name));
 
         div()
@@ -1325,7 +1399,7 @@ impl Render for ConnectionPicker {
             .justify_between()
             .px(px(16.0))
             .py(px(5.0))
-            .when(self.startup.is_none(), |caption| {
+            .when(!self.splash, |caption| {
                 caption.border_b_1().border_color(theme.border_primary)
             })
             .child(
@@ -1335,7 +1409,7 @@ impl Render for ConnectionPicker {
                     .child("Connections"),
             )
             .child(caption_right)
-            .when(self.startup.is_some(), |caption| {
+            .when(self.splash, |caption| {
                 caption
                     .window_control_area(gpui::WindowControlArea::Drag)
                     .occlude()
@@ -1406,7 +1480,7 @@ impl Render for ConnectionPicker {
             }
         };
 
-        let body = if self.startup.is_some() {
+        let body = if self.splash {
             div()
                 .flex()
                 .flex_1()
@@ -1459,6 +1533,14 @@ impl Render for ConnectionPicker {
                         ),
                 )
                 .into_any_element()
+        } else if self.startup.is_some() {
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(body)
+                .child(self.render_storage(&theme, cx))
+                .into_any_element()
         } else {
             body
         };
@@ -1473,7 +1555,7 @@ impl Render for ConnectionPicker {
             }))
             .flex()
             .flex_col()
-            .when(self.startup.is_none(), |panel| {
+            .when(!self.splash, |panel| {
                 panel
                     .bg(theme.bg_elevated)
                     .w(px(DIALOG_WIDTH))
@@ -1482,20 +1564,25 @@ impl Render for ConnectionPicker {
                     .border_color(theme.border_primary)
                     .rounded(px(8.))
             })
-            .when(self.startup.is_some(), |panel| panel.size_full())
+            .when(self.splash, |panel| panel.size_full())
             .child(caption)
             .child(body);
 
         if self.dismissable(cx) {
             panel = panel.on_mouse_down_out(cx.listener(
                 |this, _: &gpui::MouseDownEvent, window, cx| {
+                    // A click in the storage menu, which draws outside the
+                    // panel, is not a click away from the dialog.
+                    if this.storage_picker.is_some() {
+                        return;
+                    }
                     this.dismiss(window, cx);
                     cx.notify();
                 },
             ));
         }
 
-        if self.startup.is_some() {
+        if self.splash {
             let root = div()
                 .relative()
                 .size_full()
@@ -1541,6 +1628,9 @@ impl Render for ConnectionPicker {
             .items_center()
             .pt(px(70.0))
             .child(panel)
+            .when_some(self.storage_picker.clone(), |overlay, picker| {
+                overlay.child(picker)
+            })
             .shadow_sm();
 
         deferred(centered).with_priority(1).into_any_element()
@@ -1564,7 +1654,7 @@ mod tests {
             });
             crate::PanelApp::choose_session().prepare_connections(false, cx)
         });
-        let (picker, cx) = cx.add_window_view(|_, cx| ConnectionPicker::new(store, true, cx));
+        let (picker, cx) = cx.add_window_view(|_, cx| ConnectionPicker::new(store, None, true, cx));
         cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
         cx.run_until_parked();
 
@@ -1579,5 +1669,48 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("a b c");
         cx.update(|_, cx| assert_eq!(picker.read(cx).search.text, "abc"));
+    }
+
+    /// Starting a session from inside the app, the storage choice opens
+    /// over the dialog, and picking in it leaves the dialog up.
+    #[gpui::test]
+    fn the_in_app_storage_choice_opens_over_the_dialog(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| {
+            cx.set_global(metor_gpui::ActiveTheme(std::sync::Arc::new(
+                metor_gpui::DARK.clone(),
+            )));
+            cx.set_global(crate::config::PanelConfig::default());
+            cx.set_global(metor_gpui::UiSettings {
+                font_family: "monospace".into(),
+                ..Default::default()
+            });
+            crate::inspector::palette::ItemRegistry::init(cx);
+            crate::PanelApp::choose_session().prepare_connections(false, cx)
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| {
+            ConnectionPicker::for_new_session(store, gpui::WeakEntity::new_invalid(), cx)
+        });
+        cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let location = cx.debug_bounds("db-write-location").unwrap().center();
+        cx.simulate_click(location, Default::default());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let menu = cx.update(|_, cx| picker.read(cx).storage_picker.clone());
+        let menu = menu.expect("the storage choice opens");
+        assert!(cx.update(|_, cx| !menu.read(cx).dismissed), "and draws");
+
+        // Its first row, "Temporary", lies below the button.
+        cx.simulate_click(
+            gpui::point(location.x, location.y + px(44.0)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!picker.read(cx).dismissed, "the dialog stays up");
+            assert!(menu.read(cx).dismissed, "the choice closes");
+        });
     }
 }

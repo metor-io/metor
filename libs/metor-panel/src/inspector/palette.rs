@@ -41,11 +41,13 @@ impl Category {
 
 /// One selectable entry returned by an [`ItemProvider`].
 pub enum InspectionItem {
-    /// Drill into an entity's reflected properties.
+    /// Drill into an entity's reflected properties, read through the
+    /// session of the pane it sits in.
     Entity {
         label: SharedString,
         summary: SharedString,
         entity: AnyEntity,
+        session: crate::Session,
     },
     /// Run a callback and dismiss.
     Command {
@@ -74,19 +76,24 @@ fn palette_tiles(cx: &App) -> Option<Entity<TileGroup>> {
     }
 }
 
+/// The session the palette acts in: its window's active tab's.
+pub(crate) fn palette_session(cx: &App) -> Option<crate::Session> {
+    palette_tiles(cx)
+        .map(|tiles| tiles.read(cx).active_session())
+        .or_else(|| crate::Session::active(cx))
+}
+
 type PaneStamp = (gpui::EntityId, Option<(gpui::EntityId, SharedString)>);
 
 /// Tracks the palette's owning tree so background window updates cannot retarget it.
 pub(crate) struct LivePalette {
-    db: Arc<DB>,
     tiles: gpui::WeakEntity<TileGroup>,
     stamp: Option<(Vec<PaneStamp>, Option<gpui::EntityId>, Vec<gpui::WindowId>)>,
 }
 
 impl LivePalette {
-    pub(crate) fn new(db: Arc<DB>, tiles: &Entity<TileGroup>) -> Self {
+    pub(crate) fn new(tiles: &Entity<TileGroup>) -> Self {
         Self {
-            db,
             tiles: tiles.downgrade(),
             stamp: None,
         }
@@ -121,7 +128,7 @@ impl LivePalette {
             return None;
         }
         self.stamp = Some(stamp);
-        Some(ItemRegistry::root_rows_for(&self.db, &tiles, cx))
+        Some(ItemRegistry::root_rows_for(&tiles, cx))
     }
 }
 
@@ -134,13 +141,12 @@ impl Global for ItemRegistry {}
 
 impl ItemRegistry {
     pub(crate) fn root_rows_for(
-        db: &Arc<DB>,
         tiles: &Entity<TileGroup>,
         cx: &mut App,
     ) -> Vec<Box<dyn InspectorRow>> {
         let previous = cx.try_global::<PaletteTarget>().cloned();
         cx.set_global(PaletteTarget(tiles.downgrade()));
-        let rows = Self::root_rows(db, cx);
+        let rows = Self::root_rows(cx);
         match previous {
             Some(previous) => cx.set_global(previous),
             None => {
@@ -177,7 +183,7 @@ impl ItemRegistry {
     /// regardless of provider registration order and the most-used entries
     /// ("New Panel") surface first. Rows still carry their category as a
     /// tag pill, which stays useful once a query hides the headers.
-    pub fn root_rows(db: &Arc<DB>, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    pub fn root_rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
         let snapshot = Self::snapshot(cx);
 
         // Providers may share a category, so merge into one group each
@@ -190,7 +196,7 @@ impl ItemRegistry {
             let tag = category.label();
             let built: Vec<Box<dyn InspectorRow>> = items
                 .into_iter()
-                .map(|item| item_to_row(item, db.clone(), tag.clone()))
+                .map(|item| item_to_row(item, tag.clone()))
                 .collect();
             match groups.iter_mut().find(|(c, _)| *c == category) {
                 Some((_, rows)) => rows.extend(built),
@@ -237,12 +243,13 @@ fn item_rank(label: &str) -> u8 {
     }
 }
 
-fn item_to_row(item: InspectionItem, db: Arc<DB>, category: SharedString) -> Box<dyn InspectorRow> {
+fn item_to_row(item: InspectionItem, category: SharedString) -> Box<dyn InspectorRow> {
     match item {
         InspectionItem::Entity {
             label,
             summary,
             entity,
+            session,
         } => {
             let identity = format!("entity:{}:{:?}", category, entity.entity_id()).into();
             Box::new(
@@ -250,7 +257,7 @@ fn item_to_row(item: InspectionItem, db: Arc<DB>, category: SharedString) -> Box
                     label,
                     summary,
                     Box::new(move |cx| {
-                        crate::inspector::reflect::rows_for_any_entity(&entity, &db, cx)
+                        crate::inspector::reflect::rows_for_any_entity(&entity, &session, cx)
                             .unwrap_or_default()
                     }),
                 )
@@ -279,12 +286,12 @@ fn item_to_row(item: InspectionItem, db: Arc<DB>, category: SharedString) -> Box
 /// active window's tile tree on every evaluation — the palette always opens
 /// inside the window it describes, so its snapshot follows the window it
 /// was opened in rather than capturing any one tree.
-pub fn register_builtin_providers(db: Arc<DB>, cx: &mut App) {
+pub fn register_builtin_providers(cx: &mut App) {
     register_panel_provider(cx);
     register_pane_settings_provider(cx);
     register_widget_provider(cx);
     register_preset_provider(cx);
-    register_command_provider(db, cx);
+    register_command_provider(cx);
 }
 
 /// Reachable even when the tab bar is hidden.
@@ -306,6 +313,7 @@ fn register_pane_settings_provider(cx: &mut App) {
                     label,
                     summary: SharedString::new_static(""),
                     entity: pane.clone().into_any(),
+                    session: pane.read(cx).session().clone(),
                 }
             })
             .collect()
@@ -333,6 +341,7 @@ fn register_panel_provider(cx: &mut App) {
                     label,
                     summary,
                     entity: item.entity_any(cx),
+                    session: pane.read(cx).session().clone(),
                 });
             }
         }
@@ -360,6 +369,7 @@ fn register_widget_provider(cx: &mut App) {
                         label,
                         summary: dashboard_title.clone(),
                         entity: widget_entity,
+                        session: pane.read(cx).session().clone(),
                     });
                 }
             }
@@ -408,23 +418,24 @@ fn open_image_rows(db: &DB) -> Vec<Box<dyn InspectorRow>> {
         .collect()
 }
 
-fn register_command_provider(db: Arc<DB>, cx: &mut App) {
+fn register_command_provider(cx: &mut App) {
     let provider: ItemProvider = Arc::new(move |cx: &App| {
         let mut items: Vec<InspectionItem> = Vec::new();
         let tiles = palette_tiles(cx);
+        // The component commands act on the palette's window's session.
+        let session = palette_session(cx);
         let on_open_inspector = crate::inspector::open_inspector(cx);
 
         // New Panel targets the current pane so palette-created panels land in
         // the tile the user last interacted with (falling back to the first).
         if let Some(pane) = tiles.and_then(|tiles| tiles.read(cx).active_pane(cx)) {
-            let new_db = db.clone();
             let new_open = on_open_inspector.clone();
             items.push(InspectionItem::SubMenu {
                 label: "New Panel".into(),
                 summary: SharedString::new_static(""),
-                build: Arc::new(move |_| {
+                build: Arc::new(move |cx| {
                     crate::tiles::panels::new_panel_rows(
-                        new_db.clone(),
+                        pane.read(cx).session().clone(),
                         pane.clone(),
                         new_open.clone(),
                     )
@@ -443,74 +454,83 @@ fn register_command_provider(db: Arc<DB>, cx: &mut App) {
             });
         }
 
-        let window_db = db.clone();
         items.push(InspectionItem::Command {
             label: SharedString::new_static("New Window"),
-            callback: Arc::new(move |_window, cx| {
-                let db = window_db.clone();
+            callback: Arc::new(move |window, cx| {
+                let Some(session) = crate::workspace::tiles_for(window, cx)
+                    .map(|tiles| tiles.read(cx).active_session())
+                    .or_else(|| crate::Session::active(cx))
+                else {
+                    return;
+                };
                 // Deferred: opening a window mid-dispatch re-enters the
                 // platform layer.
                 cx.defer(move |cx| {
-                    crate::workspace::open_panel_window(db, None, None, false, cx).detach();
+                    crate::workspace::open_panel_window(session, None, None, false, cx).detach();
                 });
             }),
         });
 
-        let update_db = db.clone();
-        items.push(InspectionItem::SubMenu {
-            label: "Update Component".into(),
-            summary: SharedString::new_static(""),
-            build: Arc::new(move |_cx| {
-                crate::inspector::edits::update_component_rows(update_db.clone())
-            }),
-        });
-
-        let plot_db = db.clone();
-        items.push(InspectionItem::SubMenu {
-            label: "Plot Component".into(),
-            summary: SharedString::new_static(
-                "Pick traces \u{2192} preview without leaving the palette",
-            ),
-            build: Arc::new(move |_cx| {
-                let preview_db = plot_db.clone();
-                crate::inspector::trace_picker::select_traces_wizard_view(
-                    plot_db.clone(),
-                    Arc::new(|_| 0),
-                    Arc::new(move |traces, cx| {
-                        crate::inspector::plot_preview::build_plot_preview(
-                            preview_db.clone(),
-                            traces,
-                            cx,
-                        )
-                    }),
-                )
-            }),
-        });
-
-        let image_db = db.clone();
-        items.push(InspectionItem::SubMenu {
-            label: "Open Image".into(),
-            summary: SharedString::new_static("A live view of an image component"),
-            build: Arc::new(move |_cx| open_image_rows(&image_db)),
-        });
-
-        let pending_count = crate::inspector::edits::pending_edits(cx).edits.len();
-        if let Some(review_open) = on_open_inspector.filter(|_| pending_count > 0) {
-            let review_db = db.clone();
-            items.push(InspectionItem::Command {
-                label: SharedString::from(format!("Review Edits ({})", pending_count)),
-                callback: Arc::new(move |window, cx| {
-                    let rows = crate::inspector::edits::review_rows(review_db.clone(), cx);
-                    review_open(
-                        crate::inspector::InspectorRequest {
-                            rows,
-                            mode: crate::inspector::InspectorMode::Centered,
-                        },
-                        window,
-                        cx,
-                    );
+        if let Some(session) = &session {
+            let db = session.db().clone();
+            let update_session = session.clone();
+            items.push(InspectionItem::SubMenu {
+                label: "Update Component".into(),
+                summary: SharedString::new_static(""),
+                build: Arc::new(move |_cx| {
+                    crate::inspector::edits::update_component_rows(update_session.clone())
                 }),
             });
+
+            let plot_session = session.clone();
+            items.push(InspectionItem::SubMenu {
+                label: "Plot Component".into(),
+                summary: SharedString::new_static(
+                    "Pick traces \u{2192} preview without leaving the palette",
+                ),
+                build: Arc::new(move |_cx| {
+                    let preview_session = plot_session.clone();
+                    crate::inspector::trace_picker::select_traces_wizard_view(
+                        plot_session.clone(),
+                        Arc::new(|_| 0),
+                        Arc::new(move |traces, cx| {
+                            crate::inspector::plot_preview::build_plot_preview(
+                                preview_session.clone(),
+                                traces,
+                                cx,
+                            )
+                        }),
+                    )
+                }),
+            });
+
+            let image_db = db.clone();
+            items.push(InspectionItem::SubMenu {
+                label: "Open Image".into(),
+                summary: SharedString::new_static("A live view of an image component"),
+                build: Arc::new(move |_cx| open_image_rows(&image_db)),
+            });
+
+            let pending_count = crate::inspector::edits::pending_edits(session, cx)
+                .edits
+                .len();
+            if let Some(review_open) = on_open_inspector.filter(|_| pending_count > 0) {
+                let review_session = session.clone();
+                items.push(InspectionItem::Command {
+                    label: SharedString::from(format!("Review Edits ({})", pending_count)),
+                    callback: Arc::new(move |window, cx| {
+                        let rows = crate::inspector::edits::review_rows(review_session.clone(), cx);
+                        review_open(
+                            crate::inspector::InspectorRequest {
+                                rows,
+                                mode: crate::inspector::InspectorMode::Centered,
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                });
+            }
         }
 
         items.push(InspectionItem::SubMenu {
@@ -553,17 +573,18 @@ fn register_command_provider(db: Arc<DB>, cx: &mut App) {
             }),
         });
 
-        items.push(InspectionItem::Command {
-            label: if crate::inspector::edits::pending_edits(cx).locked {
-                "Unlock Editing".into()
-            } else {
-                "Lock Editing".into()
-            },
-            callback: Arc::new(|_window, cx| {
-                let locked = !crate::inspector::edits::pending_edits(cx).locked;
-                crate::inspector::edits::pending_edits_mut(cx).locked = locked;
-            }),
-        });
+        if let Some(session) = session {
+            items.push(InspectionItem::Command {
+                label: if crate::inspector::edits::pending_edits(&session, cx).locked {
+                    "Unlock Editing".into()
+                } else {
+                    "Lock Editing".into()
+                },
+                callback: Arc::new(move |_window, cx| {
+                    crate::inspector::edits::toggle_lock(&session, cx);
+                }),
+            });
+        }
 
         items
     });
@@ -690,15 +711,14 @@ pub(crate) fn preset_load_rows(tiles: Entity<TileGroup>, cx: &App) -> Vec<Box<dy
     let mut rows: Vec<Box<dyn InspectorRow>> = Vec::new();
     // Target-shipped presets first: on a fresh connection they're the rows
     // the operator came for, and the local list below can grow long.
-    if let Some(store) = presets::try_target_presets(cx) {
-        for preset in store.read(cx).presets() {
-            let tiles = tiles.clone();
-            let layout = preset.layout.clone();
-            rows.push(Box::new(CommandRow::new(
-                SharedString::from(format!("{} — from target", preset.name)),
-                Arc::new(move |_window, cx| presets::load_into_tiles(&layout, &tiles, cx)),
-            )));
-        }
+    let session = tiles.read(cx).active_session();
+    for preset in session.presets().read(cx).presets() {
+        let tiles = tiles.clone();
+        let layout = preset.layout.clone();
+        rows.push(Box::new(CommandRow::new(
+            SharedString::from(format!("{} — from target", preset.name)),
+            Arc::new(move |_window, cx| presets::load_into_tiles(&layout, &tiles, cx)),
+        )));
     }
     for (name, path) in presets::list_presets() {
         let tiles = tiles.clone();
@@ -760,8 +780,6 @@ mod live_tests {
     fn live_palette_keeps_query_and_entity_selection_through_tab_changes(
         cx: &mut gpui::TestAppContext,
     ) {
-        let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         let (tiles, first, second) = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             ItemRegistry::init(cx);
@@ -769,13 +787,17 @@ mod live_tests {
             let first = cx.new(|_| Item("Same".into()));
             let second = cx.new(|_| Item("Same".into()));
             let tiles = cx.new(|cx| {
-                TileGroup::new(vec![Box::new(first.clone()), Box::new(second.clone())], cx)
+                TileGroup::new(
+                    vec![Box::new(first.clone()), Box::new(second.clone())],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
             });
             (tiles, first, second)
         });
         let (inspector, cx) = cx.add_window_view(|_, cx| {
             let mut inspector = Inspector::new(vec![], InspectorMode::Centered, cx);
-            inspector.follow(LivePalette::new(db.clone(), &tiles).into_rows());
+            inspector.follow(LivePalette::new(&tiles).into_rows());
             inspector
         });
         cx.refresh().unwrap();
@@ -793,8 +815,14 @@ mod live_tests {
             });
             let pane = tiles.read(cx).panes()[0].clone();
             pane.update(cx, |pane, cx| pane.close(cx));
-            let other = cx.new(|cx| TileGroup::new(vec![Box::new(first.clone())], cx));
-            let _ = ItemRegistry::root_rows_for(&db, &other, cx);
+            let other = cx.new(|cx| {
+                TileGroup::new(
+                    vec![Box::new(first.clone())],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            });
+            let _ = ItemRegistry::root_rows_for(&other, cx);
         });
         cx.refresh().unwrap();
         cx.update(|_, cx| {

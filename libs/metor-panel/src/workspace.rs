@@ -6,13 +6,10 @@
 //! is the one constructor — boot, dock reopen, and tab tear-out all go
 //! through it.
 
-use std::sync::Arc;
-
 use gpui::{
     App, AppContext as _, Bounds, Entity, Pixels, Task, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowHandle, WindowId, WindowOptions, point, px, size,
 };
-use metor_db::DB;
 
 use crate::app::AppRoot;
 use crate::tiles::{LoadError, TileGroup, TileLayout};
@@ -22,8 +19,8 @@ use crate::tiles::{LoadError, TileGroup, TileLayout};
 /// carries and checks.
 pub(crate) const WORKSPACE_LAYOUT_VERSION: u32 = 1;
 
-/// The document written to per-target layout files: one tile tree per open
-/// window plus its screen bounds. Named presets and target-shipped presets
+/// The document written to per-target layout files: one session's tile tree
+/// in each window it has tabs in, plus the window's screen bounds. Named presets and target-shipped presets
 /// deliberately stay single-window [`TileLayout`] documents — a preset
 /// describes an arrangement, not the user's monitor setup.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -126,7 +123,7 @@ pub(crate) fn any_window_has_items(cx: &App) -> bool {
 /// gpui opens windows asynchronously: the task ends once it is open, or with `None` if it
 /// couldn't be, and dropping the task cancels it.
 pub(crate) fn open_panel_window(
-    db: Arc<DB>,
+    session: crate::Session,
     bounds: Option<Bounds<Pixels>>,
     tiles: Option<Entity<TileGroup>>,
     show_picker_if_disconnected: bool,
@@ -183,10 +180,10 @@ pub(crate) fn open_panel_window(
             // is what lets closing the last window behave like quitting.
             window.on_window_should_close(cx, |window, cx| {
                 crate::connections::flush_layout_including(window, cx);
-                crate::session::save_workspace(window_layout(window, cx), cx);
+                crate::session::save_workspace(window_in_hand(window, cx).as_ref(), cx);
                 true
             });
-            let root = cx.new(|cx| AppRoot::new(db, tiles, show_picker_if_disconnected, cx));
+            let root = cx.new(|cx| AppRoot::new(session, tiles, show_picker_if_disconnected, cx));
             #[cfg(target_os = "macos")]
             {
                 if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
@@ -218,56 +215,69 @@ pub(crate) fn open_panel_window(
     })
 }
 
-/// Serialize every open panel window into a [`WorkspaceLayout`] JSON
-/// document, or `None` when no panel window is open — the caller keeps its
-/// previous snapshot rather than persisting emptiness.
+/// A panel window a caller holds, which gpui can't reach through its
+/// handle while it dispatches (closing, or running the caller's own
+/// update): its tiles and where it sits.
+pub(crate) struct WindowInHand {
+    id: WindowId,
+    bounds: Bounds<Pixels>,
+    tiles: Entity<TileGroup>,
+}
+
+/// Take `window` in hand, when it is a panel window.
+pub(crate) fn window_in_hand(window: &Window, cx: &App) -> Option<WindowInHand> {
+    Some(WindowInHand {
+        id: window.window_handle().window_id(),
+        bounds: window.bounds(),
+        tiles: tiles_for(window, cx)?,
+    })
+}
+
+/// Serialize `session`'s part of every open panel window into a
+/// [`WorkspaceLayout`] JSON document, or `None` when it has a tab in none —
+/// the caller keeps its previous snapshot rather than persisting emptiness.
 ///
-/// `extra` carries a window that can't be reached through its handle: the
-/// one currently dispatching its own close, whose slot gpui has taken.
-/// Build it with [`window_layout`].
+/// `extra` carries a window that can't be reached through its handle (see
+/// [`WindowInHand`]).
 pub(crate) fn serialize_workspace(
-    extra: Option<(WindowId, WindowLayout)>,
+    session: &crate::Session,
+    extra: Option<&WindowInHand>,
     cx: &mut App,
 ) -> Option<String> {
-    let mut windows: Vec<(WindowId, WindowLayout)> = panel_windows(cx)
+    let mut windows: Vec<(WindowId, Bounds<Pixels>, Entity<TileGroup>)> = panel_windows(cx)
         .into_iter()
         .filter_map(|handle| {
-            let layout = handle
-                .update(cx, |root, window, cx| WindowLayout {
-                    bounds: Some(bounds_tuple(window.bounds())),
-                    layout: root.tiles().read(cx).serialize(cx),
+            let (bounds, tiles) = handle
+                .update(cx, |root, window, _| {
+                    (window.bounds(), root.tiles().clone())
                 })
                 .ok()?;
-            Some((handle.window_id(), layout))
+            Some((handle.window_id(), bounds, tiles))
         })
         .collect();
-    if let Some((id, layout)) = extra
-        && !windows.iter().any(|(existing, _)| *existing == id)
+    if let Some(extra) = extra
+        && !windows.iter().any(|(existing, ..)| *existing == extra.id)
     {
-        windows.push((id, layout));
+        windows.push((extra.id, extra.bounds, extra.tiles.clone()));
     }
+    windows.sort_by_key(|(id, ..)| *id);
+    let windows: Vec<WindowLayout> = windows
+        .into_iter()
+        .filter_map(|(_, bounds, tiles)| {
+            Some(WindowLayout {
+                bounds: Some(bounds_tuple(bounds)),
+                layout: tiles.read(cx).serialize_session(session, cx)?,
+            })
+        })
+        .collect();
     if windows.is_empty() {
         return None;
     }
-    windows.sort_by_key(|(id, _)| *id);
     let workspace = WorkspaceLayout {
         version: WORKSPACE_LAYOUT_VERSION,
-        windows: windows.into_iter().map(|(_, layout)| layout).collect(),
+        windows,
     };
     Some(serde_json::to_string(&workspace).expect("workspace layout always serializes"))
-}
-
-/// Snapshot one window from in-hand references, for close-time hooks that
-/// run while the window is mid-dispatch and unreachable through its handle.
-pub(crate) fn window_layout(window: &Window, cx: &App) -> Option<(WindowId, WindowLayout)> {
-    let tiles = tiles_for(window, cx)?;
-    Some((
-        window.window_handle().window_id(),
-        WindowLayout {
-            bounds: Some(bounds_tuple(window.bounds())),
-            layout: tiles.read(cx).serialize(cx),
-        },
-    ))
 }
 
 /// Parse a layout file: the multi-window document, or — for files written
@@ -290,15 +300,17 @@ pub(crate) fn parse_workspace(json: &str) -> Result<WorkspaceLayout, LoadError> 
     })
 }
 
-/// Restore a workspace document: the first window's tree replaces
-/// `window`'s tiles in place (keeping the live bounds the user is looking
-/// at), and every further window opens at its saved bounds. Returns whether
-/// the first tree loaded.
+/// Restore `session`'s workspace document by position: the first saved
+/// window's tree replaces the session's tabs in the first open panel
+/// window, the second in the second, and every saved window past the open
+/// ones opens at its saved bounds. Other sessions' tabs stay where they are.
+/// `first`, when given, takes the first saved window in place of the
+/// first open one. Returns whether the first tree loaded.
 pub(crate) fn restore_workspace(
     json: &str,
-    window: &mut Window,
+    session: crate::Session,
+    first: Option<&Entity<TileGroup>>,
     cx: &mut App,
-    db: Arc<DB>,
 ) -> bool {
     let workspace = match parse_workspace(json) {
         Ok(workspace) => workspace,
@@ -307,22 +319,38 @@ pub(crate) fn restore_workspace(
             return false;
         }
     };
-    let mut windows = workspace.windows.into_iter();
-    let Some(first) = windows.next() else {
-        return false;
-    };
-    let Some(tiles) = tiles_for(window, cx) else {
-        return false;
-    };
-    let loaded = tiles.update(cx, |tiles, cx| {
-        tiles
-            .replace_from_layout(first.layout, cx)
-            .inspect_err(|err| tracing::error!(%err, "failed to load layout"))
-            .is_ok()
-    });
-    for saved in windows {
-        let db = db.clone();
-        // Deferred: the caller is mid-dispatch inside `window`.
+    // Through the window-id map, not window handles: a caller restoring
+    // from inside a window's dispatch has that window's root leased.
+    let mut open: Vec<(WindowId, Entity<TileGroup>)> = cx
+        .try_global::<WindowTiles>()
+        .map(|map| {
+            map.0
+                .iter()
+                .filter_map(|(id, weak)| Some((*id, weak.upgrade()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    open.sort_by_key(|(id, _)| *id);
+    if let Some(first) = first
+        && let Some(at) = open.iter().position(|(_, tiles)| tiles == first)
+    {
+        let first = open.remove(at);
+        open.insert(0, first);
+    }
+    let mut loaded = false;
+    for (n, saved) in workspace.windows.into_iter().enumerate() {
+        if let Some((_, tiles)) = open.get(n) {
+            let restored = tiles.update(cx, |tiles, cx| {
+                tiles
+                    .restore_session(&session, saved.layout, cx)
+                    .inspect_err(|err| tracing::error!(%err, "failed to load layout"))
+                    .is_ok()
+            });
+            loaded |= n == 0 && restored;
+            continue;
+        }
+        let session = session.clone();
+        // Deferred: the caller may be mid-dispatch inside a window.
         cx.defer(move |cx| {
             if saved.layout.version != crate::tiles::SUPPORTED_LAYOUT_VERSION {
                 tracing::error!(
@@ -332,12 +360,13 @@ pub(crate) fn restore_workspace(
                 return;
             }
             let registry = cx.global::<crate::tiles::ItemRegistry>().clone();
-            let tiles = cx.new(|cx| TileGroup::deserialize(saved.layout, &registry, cx));
+            let tiles =
+                cx.new(|cx| TileGroup::deserialize(saved.layout, &registry, session.clone(), cx));
             let bounds = saved.bounds.map(|(x, y, w, h)| Bounds {
                 origin: point(px(x), px(y)),
                 size: size(px(w), px(h)),
             });
-            open_panel_window(db, bounds, Some(tiles), false, cx).detach();
+            open_panel_window(session, bounds, Some(tiles), false, cx).detach();
         });
     }
     loaded
@@ -387,6 +416,7 @@ mod tests {
             active_tab: 0,
             top_dock: None,
             bottom_dock: None,
+            collapsed: false,
         }
     }
 
@@ -461,8 +491,11 @@ mod tests {
     fn restoring_and_saving_layout_inside_a_root_update_does_not_reborrow_root(
         cx: &mut gpui::TestAppContext,
     ) {
+        use metor_db::DB;
+        use std::sync::Arc;
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(directory.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let opened = cx.update(|cx| {
             cx.set_global(crate::config::PanelConfig::default());
             cx.set_global(metor_gpui::UiSettings {
@@ -471,9 +504,7 @@ mod tests {
             });
             cx.set_global(metor_gpui::ActiveTheme(Arc::new(metor_gpui::DARK.clone())));
             cx.set_global(crate::tiles::ItemRegistry::default());
-            crate::inspector::edits::init(cx);
-            crate::temporal::TemporalController::init(db.clone(), cx);
-            open_panel_window(db.clone(), None, None, false, cx)
+            open_panel_window(session.clone(), None, None, false, cx)
         });
         let window = cx.foreground_executor().block_test(opened).unwrap();
         cx.update(|cx| {
@@ -483,9 +514,9 @@ mod tests {
             window
                 .update(cx, |root, window, cx| {
                     // This is exactly the lease held by recording-open startup.
-                    assert!(restore_workspace(&json, window, cx, db));
+                    assert!(restore_workspace(&json, session.clone(), None, cx));
                     assert_eq!(tiles_for(window, cx).unwrap(), root.tiles().clone());
-                    assert!(window_layout(window, cx).is_some());
+                    assert!(window_in_hand(window, cx).is_some());
                 })
                 .unwrap();
             cx.shutdown();

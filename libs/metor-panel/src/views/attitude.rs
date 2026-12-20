@@ -23,13 +23,10 @@
 //! clipping a rectangle to a circle. Exact, no clip region needed, and the
 //! geometry is a pure function worth testing.
 
-use std::sync::Arc;
-
 use gpui::{
     Bounds, Context, Entity, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString, Window,
     canvas, div, point, prelude::*, px,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -95,10 +92,14 @@ pub struct VectorMarker {
 }
 
 impl VectorMarker {
-    fn from_config(cfg: &VectorMarkerConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+    fn from_config(
+        cfg: &VectorMarkerConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), 0);
-        let mut live = LiveBinding::new(at, db, cx);
+        let mut live = LiveBinding::new(at, session.clone(), cx);
         stream_marker(&mut live, at, cx);
         Self {
             source,
@@ -112,7 +113,7 @@ impl VectorMarker {
         VectorMarkerConfig {
             // An expression's component is named by a content hash, so what
             // round-trips is the text that made it.
-            component: self.source.text(&self.live.db),
+            component: self.source.text(self.live.db()),
             label: self.label.to_string(),
             color: self.color,
         }
@@ -130,21 +131,27 @@ impl VectorMarker {
     /// An empty marker, as the inspector's "add" affordance creates it. It
     /// binds to nothing until a component is picked, which the next render
     /// then acts on.
-    pub fn empty(db: Arc<DB>) -> Self {
+    pub fn empty(session: crate::Session) -> Self {
         Self {
             source: crate::data_binding::Binding::default(),
             label: SharedString::new_static(""),
             color: None,
-            live: LiveBinding::idle(db),
+            live: LiveBinding::idle(session.clone()),
         }
     }
 }
 
 fn stream_marker(live: &mut LiveBinding<[f32; 3]>, at: ElementRef, cx: &mut Context<VectorMarker>) {
-    let stream = spawn_elements_stream(live.db.clone(), at.component, 3, cx, |marker, v, cx| {
-        marker.live.value = v.map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]);
-        cx.notify();
-    });
+    let stream = spawn_elements_stream(
+        live.session.clone(),
+        at.component,
+        3,
+        cx,
+        |marker, v, cx| {
+            marker.live.value = v.map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]);
+            cx.notify();
+        },
+    );
     live.restream(stream, gpui::Task::ready(()));
 }
 
@@ -164,8 +171,13 @@ pub struct AttitudeIndicator {
 }
 
 impl AttitudeIndicator {
-    pub fn from_config(cfg: &AttitudeConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+    pub fn from_config(
+        cfg: &AttitudeConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), cfg.element_offset);
         let meta = component_meta(&db, at.component);
         let vectors = cfg
@@ -173,11 +185,11 @@ impl AttitudeIndicator {
             .iter()
             .map(|v| {
                 let v = v.clone();
-                let db = db.clone();
-                cx.new(|cx| VectorMarker::from_config(&v, db, cx))
+                let session = session.clone();
+                cx.new(|cx| VectorMarker::from_config(&v, session, cx))
             })
             .collect();
-        let mut live = LiveBinding::new(at, db, cx);
+        let mut live = LiveBinding::new(at, session.clone(), cx);
         stream_quat(&mut live, at, cfg.label.is_some(), cx);
 
         Self {
@@ -194,6 +206,10 @@ impl AttitudeIndicator {
         }
     }
 
+    pub(crate) fn session(&self) -> &crate::Session {
+        &self.live.session
+    }
+
     /// Restart the quaternion stream when the inspector has re-pointed the
     /// ball, and let each marker do the same for itself.
     pub(crate) fn rebind(&mut self, cx: &mut Context<Self>) {
@@ -208,7 +224,7 @@ impl AttitudeIndicator {
 
     pub fn to_config(&self, cx: &gpui::App) -> AttitudeConfig {
         AttitudeConfig {
-            component: self.source.text(&self.live.db),
+            component: self.source.text(self.live.db()),
             element_offset: self.element_offset,
             label: Some(self.label.to_string()),
             vectors: self
@@ -231,7 +247,7 @@ fn stream_quat(
 ) {
     let offset = at.element;
     let stream = spawn_elements_stream(
-        live.db.clone(),
+        live.session.clone(),
         at.component,
         offset + 4,
         cx,
@@ -247,12 +263,17 @@ fn stream_quat(
             cx.notify();
         },
     );
-    let resolver = spawn_meta_resolver(live.db.clone(), at.component, cx, move |view, meta, cx| {
-        if !keep_label {
-            view.label = meta.name;
-        }
-        cx.notify();
-    });
+    let resolver = spawn_meta_resolver(
+        live.db().clone(),
+        at.component,
+        cx,
+        move |view, meta, cx| {
+            if !keep_label {
+                view.label = meta.name;
+            }
+            cx.notify();
+        },
+    );
     live.restream(stream, resolver);
 }
 

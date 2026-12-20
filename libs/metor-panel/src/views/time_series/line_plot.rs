@@ -25,7 +25,7 @@ use super::{NodeBoundsCache, TimeFormat, Trace, YAxis, expand_value_bounds};
 use crate::data_binding::RAW_SAMPLE_BUDGET;
 use crate::views::plot_common::lod::{GapBands, GapCollector, LodTracking, gap_band_overlay};
 use crate::views::plot_common::{gpu_frame_over, link_traces, reconcile_trackers};
-use crate::views::time_series::time_range::{GlobalTimeRange, TimeRangeBehavior};
+use crate::views::time_series::time_range::{TimeRangeBehavior, session_range};
 use crate::wait_for_component;
 
 /// Background state for one trace, keyed by the trace's [`EntityId`] so
@@ -123,8 +123,8 @@ impl TitleSnapshot {
                     (trace.source.id(), trace.element_index)
                 })
                 .collect(),
-            vtable_generation: lp.db.vtable_gen.latest(),
-            metadata_generation: lp.db.metadata_gen.latest(),
+            vtable_generation: lp.session.db().vtable_gen.latest(),
+            metadata_generation: lp.session.db().metadata_gen.latest(),
         }
     }
 }
@@ -144,7 +144,7 @@ pub struct LinePlot {
     /// Event-flag overlays drawn in the plot's top gutter. Each names an
     /// event source by key; a visible overlay is queried and flagged per frame.
     pub event_overlays: Vec<Entity<super::EventOverlay>>,
-    /// `Auto` follows the app-wide [`GlobalTimeRange`]; `Custom` pins this
+    /// `Auto` follows the session's [`session_range`]; `Custom` pins this
     /// plot to its own window.
     pub x_range: Override<TimeRangeBehavior>,
     pub x_time_format: TimeFormat,
@@ -155,7 +155,7 @@ pub struct LinePlot {
     pub show_alarm_color: bool,
 
     #[facet(opaque)]
-    db: Arc<DB>,
+    pub(crate) session: crate::Session,
     #[facet(opaque)]
     _configuration_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -198,9 +198,13 @@ impl LinePlot {
     /// chrome; beyond this the plot area collapses on a typical panel.
     pub const MAX_AXES: usize = 4;
 
-    pub fn new(db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
         cx.observe_self(Self::reconcile).detach();
-        cx.observe_global::<crate::temporal::PlotSync>(|this, cx| {
+        cx.subscribe(session.temporal(), |this, _, event, cx| {
+            if *event != crate::temporal::TemporalEvent::SyncPlots {
+                return;
+            }
             this.x_range = Override::Auto;
             this.set_view_override(None, cx);
             this.configuration_changed(cx);
@@ -219,7 +223,7 @@ impl LinePlot {
             _configuration_changes: Self::watch_configuration(db.clone(), cx),
             configuration_dirty: true,
             axis_subscriptions: HashMap::new(),
-            db,
+            session: session.clone(),
             tracking: HashMap::new(),
             tasks: HashMap::new(),
             inputs: Default::default(),
@@ -278,7 +282,7 @@ impl LinePlot {
         self.traces = traces
             .into_iter()
             .map(|mut t| {
-                t.source.resolve(&self.db, cx);
+                t.source.resolve(&self.session, cx);
                 cx.new(|_| t)
             })
             .collect();
@@ -310,15 +314,15 @@ impl LinePlot {
     }
 
     pub fn db(&self) -> &Arc<DB> {
-        &self.db
+        self.session.db()
     }
 
     /// The time window this plot actually uses: its own `Custom` range, or
-    /// the app-wide [`GlobalTimeRange`] when set to `Auto`.
+    /// the session's [`session_range`] when set to `Auto`.
     pub fn resolved_x_range(&self, cx: &gpui::App) -> TimeRangeBehavior {
         match self.x_range.as_custom() {
             Some(behavior) => *behavior,
-            None => GlobalTimeRange::get(cx),
+            None => session_range(&self.session, cx),
         }
     }
 
@@ -341,7 +345,7 @@ impl LinePlot {
                 continue;
             }
             tracking.lod.select(
-                &self.db,
+                self.session.db(),
                 cfg.source.id(),
                 component,
                 tracking.plan.as_ref(),
@@ -359,7 +363,7 @@ impl LinePlot {
             return GapBands::new();
         };
         let (min_x, max_x) = view.x;
-        let mut gaps = GapCollector::new(min_x, max_x, cx);
+        let mut gaps = GapCollector::new(min_x, max_x, &self.session);
         for trace in &self.traces {
             let cfg = trace.read(cx);
             if !cfg.visible {
@@ -396,7 +400,7 @@ impl LinePlot {
         }
         for trace in &self.traces {
             trace.update(cx, |trace, cx| {
-                trace.source.resolve(&self.db, cx);
+                trace.source.resolve(&self.session, cx);
             });
         }
 
@@ -431,7 +435,7 @@ impl LinePlot {
 
         for id in self.inputs.changed_with(
             &self.traces,
-            &self.db,
+            &self.session,
             |trace| vec![(trace.source.id(), trace.element_index)],
             Self::configuration_changed,
             cx,
@@ -440,7 +444,7 @@ impl LinePlot {
             self.tasks.remove(&id);
         }
 
-        let db = self.db.clone();
+        let db = self.session.db().clone();
         reconcile_trackers(
             &self.traces,
             &mut self.tracking,
@@ -463,7 +467,7 @@ impl LinePlot {
         if self.last_title.as_ref() != Some(&title) {
             self.title_cache = match &self.custom_title {
                 Override::Custom(custom) => custom.clone(),
-                Override::Auto => derive_title(&self.traces, &self.db, cx),
+                Override::Auto => derive_title(&self.traces, self.session.db(), cx),
             };
             self.last_title = Some(title);
             #[cfg(test)]
@@ -557,6 +561,7 @@ impl LinePlot {
         let range = crate::temporal::resolve_range(
             &self.x_range,
             Timestamp(start as i64)..Timestamp(end as i64),
+            &self.session,
             cx,
         )?;
         let (min_x, mut max_x) = (range.start.0 as f64, range.end.0 as f64);
@@ -609,7 +614,7 @@ impl LinePlot {
     /// The instant relative x labels count from; see
     /// [`crate::temporal::plot_origin`].
     pub fn time_origin(&self, cx: &gpui::App) -> Option<f64> {
-        crate::temporal::plot_origin(cx, || self.data_start())
+        crate::temporal::plot_origin(&self.session, cx, || self.data_start())
     }
 
     /// Earliest loaded sample across resolved traces.
@@ -730,7 +735,7 @@ impl LinePlot {
             };
             let component = wait_for_component(&db, trace_id).await;
             let installed = this.update(cx, |lp, cx| {
-                let plan = crate::dynamic::expressions::replay_plan(trace_id, &db, cx);
+                let plan = crate::dynamic::expressions::replay_plan(trace_id, &lp.session, cx);
                 if let Some(tracking) = lp.tracking.get_mut(&id) {
                     tracking.component = Some(component.clone());
                     tracking.plan = plan;
@@ -1037,8 +1042,9 @@ mod rebind_tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
         cx.update(|cx| {
-            let controller = crate::temporal::TemporalController::init(db.clone(), cx);
-            let plot = cx.new(|cx| LinePlot::new(db, cx));
+            let session = crate::Session::new(db.clone(), cx);
+            let controller = session.temporal().clone();
+            let plot = cx.new(|cx| LinePlot::new(session.clone(), cx));
             controller.update(cx, |c, _| {
                 c.snapshot.context.extent = Some(Timestamp(10)..Timestamp(100));
             });
@@ -1052,11 +1058,11 @@ mod rebind_tests {
     fn temporal_zoom_is_local_until_explicit_sync(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let (a, b) = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            crate::temporal::TemporalController::init(db.clone(), cx);
-            let a = cx.new(|cx| LinePlot::new(db.clone(), cx));
-            let b = cx.new(|cx| LinePlot::new(db, cx));
+            let a = cx.new(|cx| LinePlot::new(session.clone(), cx));
+            let b = cx.new(|cx| LinePlot::new(session.clone(), cx));
             for plot in [&a, &b] {
                 plot.update(cx, |p, cx| p.reconcile(cx));
             }
@@ -1082,6 +1088,7 @@ mod rebind_tests {
                 )
             });
             crate::temporal::dispatch(
+                &session,
                 crate::temporal::TimeAction::Range(crate::temporal::TimeRangeSpec::fixed(
                     Timestamp(100)..Timestamp(200),
                 )),
@@ -1093,7 +1100,8 @@ mod rebind_tests {
         cx.update(|cx| {
             assert_eq!(a.read(cx).effective_view(cx).unwrap().x, (20.0, 30.0));
             assert_eq!(b.read(cx).effective_view(cx).unwrap().x, (50.0, 80.0));
-            crate::temporal::dispatch(crate::temporal::TimeAction::SyncPlots, cx).unwrap();
+            crate::temporal::dispatch(&session, crate::temporal::TimeAction::SyncPlots, cx)
+                .unwrap();
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -1122,7 +1130,7 @@ mod rebind_tests {
         let plot = cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             cx.new(|cx| {
-                let mut lp = LinePlot::new(db.clone(), cx);
+                let mut lp = LinePlot::new(crate::Session::new(db.clone(), cx), cx);
                 let trace = Trace::new(
                     ComponentId::new("adcs.rate"),
                     0,

@@ -173,7 +173,8 @@ impl Pane {
         let Some(registry) = cx.try_global::<super::ItemRegistry>().cloned() else {
             return;
         };
-        if let Some(item) = registry.deserialize(key, "{}", cx) {
+        let session = self.session().clone();
+        if let Some(item) = registry.deserialize(key, "{}", &session, cx) {
             self.add_item(item, cx);
         }
     }
@@ -245,12 +246,12 @@ mod tests {
             metor_gpui::set_theme(cx, std::sync::Arc::new(metor_gpui::DARK.clone()));
             let mut registry = ItemRegistry::default();
             for key in ["component_outline", "dashboard"] {
-                registry.register_erased(key, move |_, cx| {
+                registry.register_erased(key, move |_, _, cx| {
                     Some(Box::new(cx.new(|_| Stub(key))) as Box<dyn PaneItemHandle>)
                 });
             }
             cx.set_global(registry);
-            Pane::new(None, cx)
+            Pane::new(None, crate::Session::for_tests(cx), cx)
         });
         let asked = Rc::new(Cell::new(false));
         let _subscription = cx.update(|_, cx| {

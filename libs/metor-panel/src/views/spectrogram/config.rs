@@ -1,9 +1,6 @@
 //! Persisted spectrogram state.
 
-use std::sync::Arc;
-
 use gpui::{App, Context, SharedString};
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +14,7 @@ pub struct SpectrogramPanelConfig {
     pub traces: Vec<SpectrogramTraceConfig>,
     pub custom_title: Override<String>,
     /// [`TimeRangeBehavior`](crate::views::time_series::TimeRangeBehavior) as
-    /// text; empty means follow the app-wide range.
+    /// text; empty means follow the session's range.
     pub x_range: String,
     pub x_time_format: TimeFormat,
     /// Visible bin range. Bins, not Hz — `sample_rate` only relabels the axis.
@@ -123,7 +120,7 @@ impl From<SpectrogramTraceConfig> for SpectrogramTrace {
 impl Spectrogram {
     pub fn from_config(
         config: SpectrogramPanelConfig,
-        db: Arc<DB>,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
         // A source written as an expression is compiled and started before it
@@ -134,11 +131,11 @@ impl Spectrogram {
             .into_iter()
             .map(|config| {
                 let mut trace = SpectrogramTrace::from(config);
-                trace.source.resolve(&db, cx);
+                trace.source.resolve(&session, cx);
                 trace
             })
             .collect();
-        let plot = Self::new(db, traces, cx);
+        let plot = Self::new(session.clone(), traces, cx);
         plot.plot.update(cx, |plot, cx| {
             plot.custom_title = config.custom_title.map(SharedString::from);
             if let Ok(range) = config.x_range.parse() {

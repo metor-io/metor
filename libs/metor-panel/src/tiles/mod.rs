@@ -7,6 +7,7 @@ mod motion;
 pub(crate) mod pane;
 pub mod panels;
 pub(crate) mod serial;
+pub(crate) mod session_header;
 mod split_preview;
 pub(crate) mod starter;
 pub(crate) mod tab_bar;
@@ -75,8 +76,15 @@ pub enum TileGroupEvent {
     },
     /// An empty pane's Time Series button: open the trace wizard aimed at it.
     NewTimeSeries { pane: Entity<Pane> },
+    /// A new tab opened: offer the views it could show, aimed at its pane.
+    NewTab { pane: Entity<Pane> },
     /// A top-level tab was right-clicked.
     InspectTab { tab: TabId, position: Point<Pixels> },
+    /// A session heading's menu was opened.
+    InspectSession {
+        session: crate::Session,
+        position: Point<Pixels>,
+    },
 }
 
 impl EventEmitter<TileGroupEvent> for TileGroup {}
@@ -559,16 +567,20 @@ struct Tab {
     /// changes which panes exist so the user is never left staring past a
     /// new one.
     zoomed: Option<Entity<Pane>>,
+    /// The session every pane in the tab reads. A pane only ever moves
+    /// between tabs of one session.
+    session: crate::Session,
 }
 
 impl Tab {
-    fn new(id: TabId, root: Member, panes: Vec<Entity<Pane>>) -> Self {
+    fn new(id: TabId, root: Member, panes: Vec<Entity<Pane>>, session: crate::Session) -> Self {
         Self {
             id,
             focused_pane: panes.first().cloned(),
             root,
             panes,
             zoomed: None,
+            session,
         }
     }
 
@@ -602,17 +614,23 @@ impl Tab {
 /// Tabs exist only here, at the top of the window — a pane shows exactly one
 /// item — so there is one place to look for everything open, and a dragged
 /// pane either splits the pane it is dropped on or moves into the tab it is
-/// dropped on. The tab bar itself is drawn by the window chrome (see
+/// dropped on. Each tab belongs to a session, and the window shows one
+/// session at a time: the active tab's, with that session's docks. Panes
+/// and tabs never cross from one session into another's. The tab bar itself is drawn by the window chrome (see
 /// [`tab_bar`]); this view draws the active tab's tree. Axis bounds are
 /// cached during paint so resize drags can convert pixel positions into flex
 /// weights without a second traversal.
 pub struct TileGroup {
     tabs: Vec<Tab>,
     active_tab: usize,
-    /// Panes pinned along the window's top and bottom, shown whichever tab
-    /// is.
-    top_dock: Option<dock::Dock>,
-    bottom_dock: Option<dock::Dock>,
+    /// Each session's panes pinned along the window's top and bottom, shown
+    /// whichever of its tabs is.
+    docks: Vec<dock::Docks>,
+    /// The tab each session last showed here, which is the one switching
+    /// back to it shows.
+    shown: Vec<(crate::Session, TabId)>,
+    /// The sessions whose tabs the sidebar folds away here.
+    collapsed: Vec<crate::Session>,
     /// Where the whole group, docks included, was last drawn.
     bounds: gpui::Bounds<Pixels>,
     /// One per pane this group holds. Dropping it is how a pane that moved
@@ -634,14 +652,19 @@ pub struct TileGroup {
 impl TileGroup {
     /// Build a group with one tab per item, or a single empty tab when
     /// `items` is empty.
-    pub fn new(items: Vec<Box<dyn PaneItemHandle>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        items: Vec<Box<dyn PaneItemHandle>>,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self::empty();
         if items.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
+            let pane = this.empty_pane(&session, cx);
             this.push_tab(pane, cx);
         }
         for item in items {
-            let pane = cx.new(|cx| Pane::new(Some(item), cx));
+            let session = session.clone();
+            let pane = cx.new(|cx| Pane::new(Some(item), session, cx));
             this.push_tab(pane, cx);
         }
         this
@@ -657,12 +680,14 @@ impl TileGroup {
         this
     }
 
+    /// A group with no tabs yet, which its builder gives at least one.
     fn empty() -> Self {
         Self {
             tabs: Vec::new(),
             active_tab: 0,
-            top_dock: None,
-            bottom_dock: None,
+            docks: Vec::new(),
+            shown: Vec::new(),
+            collapsed: Vec::new(),
             bounds: Default::default(),
             subscriptions: HashMap::new(),
             axis_bounds: HashMap::new(),
@@ -672,6 +697,30 @@ impl TileGroup {
             spring: None,
             bar: Default::default(),
         }
+    }
+
+    /// The session the user is looking at: the active tab's.
+    pub fn active_session(&self) -> crate::Session {
+        self.tab().session.clone()
+    }
+
+    /// The tabs of `session` here, in bar order.
+    pub fn tabs_of<'a>(&'a self, session: &'a crate::Session) -> impl Iterator<Item = TabId> + 'a {
+        self.tabs
+            .iter()
+            .filter(move |tab| &tab.session == session)
+            .map(|tab| tab.id)
+    }
+
+    /// The session tab `id` belongs to.
+    pub fn session_of(&self, id: TabId) -> Option<&crate::Session> {
+        Some(&self.tabs[self.tab_index(id)?].session)
+    }
+
+    /// A pane showing its starters, in `session`.
+    fn empty_pane(&self, session: &crate::Session, cx: &mut Context<Self>) -> Entity<Pane> {
+        let session = session.clone();
+        cx.new(|cx| Pane::new(None, session, cx))
     }
 
     /// Unique across every window's group, so a tab dragged between windows
@@ -702,8 +751,13 @@ impl TileGroup {
     fn push_tab(&mut self, pane: Entity<Pane>, cx: &mut Context<Self>) -> usize {
         self.adopt(&pane, cx);
         let id = self.next_id();
-        self.tabs
-            .push(Tab::new(id, Member::Pane(pane.clone()), vec![pane]));
+        let session = pane.read(cx).session().clone();
+        self.tabs.push(Tab::new(
+            id,
+            Member::Pane(pane.clone()),
+            vec![pane],
+            session,
+        ));
         self.tabs.len() - 1
     }
 
@@ -722,18 +776,25 @@ impl TileGroup {
     }
 
     /// Take tab `ix` out of the group, keeping one empty tab behind when it
-    /// was the last.
+    /// was the last. Closing the tab on screen shows its neighbour in the
+    /// same session, while the session has one here.
     fn remove_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) -> Tab {
         let tab = self.tabs.remove(ix);
         for pane in &tab.panes {
             self.release(pane);
         }
         if self.tabs.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
+            let pane = self.empty_pane(&tab.session, cx);
             self.push_tab(pane, cx);
-        }
-        if ix < self.active_tab || self.active_tab >= self.tabs.len() {
-            self.active_tab = self.active_tab.saturating_sub(1);
+            self.active_tab = 0;
+        } else if ix == self.active_tab {
+            let same = |t: &Tab| t.session == tab.session;
+            self.active_tab = (ix..self.tabs.len())
+                .find(|&i| same(&self.tabs[i]))
+                .or_else(|| (0..ix).rev().find(|&i| same(&self.tabs[i])))
+                .unwrap_or(ix.min(self.tabs.len() - 1));
+        } else if ix < self.active_tab {
+            self.active_tab -= 1;
         }
         self.forget_layout();
         cx.notify();
@@ -803,13 +864,103 @@ impl TileGroup {
         }
     }
 
-    /// Open a tab holding one empty pane and switch to it.
+    /// Open a tab holding one empty pane, in the session on screen, and
+    /// switch to it.
     pub fn new_tab(&mut self, cx: &mut Context<Self>) -> Entity<Pane> {
-        let pane = cx.new(|cx| Pane::new(None, cx));
+        self.new_tab_in(&self.active_session(), cx)
+    }
+
+    /// Open a tab holding one empty pane in `session`, and switch to it.
+    pub fn new_tab_in(&mut self, session: &crate::Session, cx: &mut Context<Self>) -> Entity<Pane> {
+        let pane = self.empty_pane(session, cx);
         self.active_tab = self.push_tab(pane.clone(), cx);
         self.forget_layout();
+        cx.emit(TileGroupEvent::NewTab { pane: pane.clone() });
         cx.notify();
         pane
+    }
+
+    /// Show `session` here: its last tab, or a new one when it has none.
+    pub fn show_session(&mut self, session: &crate::Session, cx: &mut Context<Self>) {
+        if self.tabs_of(session).next().is_some() {
+            self.activate_session(session, cx);
+        } else {
+            self.new_tab_in(session, cx);
+        }
+    }
+
+    /// Whether the sidebar folds `session`'s tabs away here.
+    pub fn is_collapsed(&self, session: &crate::Session) -> bool {
+        self.collapsed.contains(session)
+    }
+
+    /// Fold `session`'s tabs away in the sidebar, or unfold them.
+    pub fn toggle_collapsed(&mut self, session: &crate::Session, cx: &mut Context<Self>) {
+        match self.collapsed.iter().position(|s| s == session) {
+            Some(at) => {
+                self.collapsed.remove(at);
+            }
+            None => self.collapsed.push(session.clone()),
+        }
+        cx.notify();
+    }
+
+    /// Retype `session`'s heading in place.
+    pub fn begin_rename(
+        &mut self,
+        session: &crate::Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = session.clone();
+        let field = cx.new(|cx| session_header::RenameField::new(session, window, cx));
+        cx.subscribe(
+            &field,
+            |group, field, _: &session_header::RenameDone, cx| {
+                if group.bar.renaming.as_ref() == Some(&field) {
+                    group.bar.renaming = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        self.bar.renaming = Some(field);
+        cx.notify();
+    }
+
+    /// Show `session`: the tab it last showed here, or its first.
+    pub fn activate_session(&mut self, session: &crate::Session, cx: &mut Context<Self>) {
+        let last = self
+            .shown
+            .iter()
+            .find(|(shown, _)| shown == session)
+            .map(|(_, id)| *id)
+            .filter(|id| self.session_of(*id) == Some(session));
+        if let Some(id) = last.or_else(|| self.tabs_of(session).next()) {
+            self.activate_tab(id, cx);
+        }
+    }
+
+    /// Remember the tab on screen as its session's, for switching back.
+    fn note_shown(&mut self) {
+        let (session, id) = (self.tab().session.clone(), self.tab().id);
+        match self.shown.iter_mut().find(|(shown, _)| *shown == session) {
+            Some(entry) => entry.1 = id,
+            None => self.shown.push((session, id)),
+        }
+    }
+
+    /// The tab `session` shows here: the one on screen, or the one it last
+    /// showed, or its first.
+    fn shown_tab_of(&self, session: &crate::Session) -> Option<TabId> {
+        if &self.tab().session == session {
+            return Some(self.tab().id);
+        }
+        self.shown
+            .iter()
+            .find(|(shown, id)| shown == session && self.session_of(*id) == Some(session))
+            .map(|(_, id)| *id)
+            .or_else(|| self.tabs_of(session).next())
     }
 
     /// Close tab `id` and every pane in it, unless one of its items refuses
@@ -822,19 +973,26 @@ impl TileGroup {
         }
     }
 
+    /// Show the next (or previous) tab of the session on screen.
     pub fn cycle_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let len = self.tabs.len();
+        let ids: Vec<TabId> = self.tabs_of(&self.active_session()).collect();
+        let len = ids.len();
         if len > 1 {
+            let at = ids
+                .iter()
+                .position(|id| *id == self.active_tab())
+                .unwrap_or(0);
             let ix = if forward {
-                (self.active_tab + 1) % len
+                (at + 1) % len
             } else {
-                (self.active_tab + len - 1) % len
+                (at + len - 1) % len
             };
-            self.activate_tab(self.tabs[ix].id, cx);
+            self.activate_tab(ids[ix], cx);
         }
     }
 
-    /// Move tab `id` so it sits before `before`, or last without one.
+    /// Move tab `id` so it sits before `before`, or last without one. A tab
+    /// stays among its own session's.
     pub fn move_tab(&mut self, id: TabId, before: Option<TabId>, cx: &mut Context<Self>) {
         if Some(id) == before {
             return;
@@ -842,6 +1000,9 @@ impl TileGroup {
         let Some(from) = self.tab_index(id) else {
             return;
         };
+        if before.is_some_and(|before| self.session_of(before) != Some(&self.tabs[from].session)) {
+            return;
+        }
         let active = self.tab().id;
         let tab = self.tabs.remove(from);
         let to = before
@@ -861,8 +1022,12 @@ impl TileGroup {
         before: Option<TabId>,
         cx: &mut Context<Self>,
     ) {
+        let landing = before.and_then(|before| self.session_of(before).cloned());
         let Some(tab) = source.update(cx, |source, cx| {
             let ix = source.tab_index(id)?;
+            if landing.is_some_and(|landing| landing != source.tabs[ix].session) {
+                return None;
+            }
             Some(source.remove_tab_at(ix, cx))
         }) else {
             return;
@@ -1018,7 +1183,8 @@ impl TileGroup {
         cx: &mut Context<Self>,
     ) {
         if let Some(edge) = self.docked(target) {
-            if let Some(dock) = self.dock_mut(edge)
+            let session = target.read(cx).session().clone();
+            if let Some(dock) = self.session_dock_mut(&session, edge)
                 && dock
                     .root
                     .split(target, &Member::Pane(new_pane.clone()), direction)
@@ -1074,10 +1240,11 @@ impl TileGroup {
             if self.tabs.len() > 1 {
                 self.remove_tab_at(ix, cx);
             } else {
-                let pane = cx.new(|cx| Pane::new(None, cx));
+                let session = self.tabs[ix].session.clone();
+                let pane = self.empty_pane(&session, cx);
                 self.adopt(&pane, cx);
                 let id = self.tabs[ix].id;
-                self.tabs[ix] = Tab::new(id, Member::Pane(pane.clone()), vec![pane]);
+                self.tabs[ix] = Tab::new(id, Member::Pane(pane.clone()), vec![pane], session);
             }
         }
         cx.notify();
@@ -1097,7 +1264,8 @@ impl TileGroup {
     }
 
     /// Move `pane` beside `target`, splitting toward `direction`. The pane
-    /// keeps its entity, so its item keeps its state.
+    /// keeps its entity, so its item keeps its state. A pane never moves
+    /// into another session's tab.
     pub fn move_pane(
         &mut self,
         pane: Entity<Pane>,
@@ -1105,7 +1273,11 @@ impl TileGroup {
         direction: SplitDirection,
         cx: &mut Context<Self>,
     ) {
-        if &pane == target || self.tab_of(target).is_none() || !self.detach(&pane, cx) {
+        if &pane == target
+            || self.tab_of(target).is_none()
+            || pane.read(cx).session() != target.read(cx).session()
+            || !self.detach(&pane, cx)
+        {
             return;
         }
         self.split_pane(target, pane.clone(), direction, cx);
@@ -1122,7 +1294,7 @@ impl TileGroup {
             self.activate_tab(id, cx);
             return;
         }
-        if !self.detach(&pane, cx) {
+        if pane.read(cx).session() != &self.tabs[ix].session || !self.detach(&pane, cx) {
             return;
         }
         let Some(ix) = self.tab_index(id) else {
@@ -1136,7 +1308,8 @@ impl TileGroup {
         if let Some(empty) = lone_empty {
             self.release(&empty);
             self.adopt(&pane, cx);
-            self.tabs[ix] = Tab::new(id, Member::Pane(pane.clone()), vec![pane.clone()]);
+            let session = self.tabs[ix].session.clone();
+            self.tabs[ix] = Tab::new(id, Member::Pane(pane.clone()), vec![pane.clone()], session);
         } else if let Some(anchor) = tab.active_pane() {
             let direction = SplitDirection::along_longer(anchor.read(cx).bounds().size);
             self.split_pane(&anchor, pane.clone(), direction, cx);
@@ -1207,28 +1380,45 @@ impl TileGroup {
         self.all_panes().any(|pane| !pane.read(cx).is_empty())
     }
 
-    /// Snapshot the full layout (tabs, tree shapes, flexes, and each item's
-    /// own persisted state) for saving to disk.
+    /// Snapshot the session on screen's layout here (its tabs, tree shapes,
+    /// flexes, docks, and each item's own persisted state) for saving to
+    /// disk.
     pub fn serialize(&self, cx: &App) -> TileLayout {
-        TileLayout {
+        self.serialize_session(&self.active_session(), cx)
+            .expect("the session on screen has a tab here")
+    }
+
+    /// Snapshot `session`'s part of this window, or `None` when it has no
+    /// tab or dock here.
+    pub fn serialize_session(&self, session: &crate::Session, cx: &App) -> Option<TileLayout> {
+        let tabs: Vec<&Tab> = self.tabs.iter().filter(|t| &t.session == session).collect();
+        let docks = self.docks_of(session);
+        if tabs.is_empty() && docks.is_none() {
+            return None;
+        }
+        let shown = self.shown_tab_of(session);
+        Some(TileLayout {
             version: SUPPORTED_LAYOUT_VERSION,
-            global_time_range: crate::temporal::legacy_range(cx),
-            temporal: Some(crate::temporal::save_layout(cx)),
-            tabs: self
-                .tabs
+            global_time_range: crate::temporal::legacy_range(session, cx),
+            temporal: Some(crate::temporal::save_layout(session, cx)),
+            active_tab: tabs
+                .iter()
+                .position(|tab| Some(tab.id) == shown)
+                .unwrap_or(0),
+            tabs: tabs
                 .iter()
                 .map(|tab| TileTab {
                     root: tab.root.serialize(cx),
                 })
                 .collect(),
-            active_tab: self.active_tab,
-            top_dock: self.serialize_dock(Edge::Top, cx),
-            bottom_dock: self.serialize_dock(Edge::Bottom, cx),
-        }
+            top_dock: Self::serialize_dock(docks.and_then(|d| d.edge(Edge::Top)), cx),
+            bottom_dock: Self::serialize_dock(docks.and_then(|d| d.edge(Edge::Bottom)), cx),
+            collapsed: self.is_collapsed(session),
+        })
     }
 
-    fn serialize_dock(&self, edge: Edge, cx: &App) -> Option<serial::TileDock> {
-        self.dock(edge).map(|dock| serial::TileDock {
+    fn serialize_dock(dock: Option<&dock::Dock>, cx: &App) -> Option<serial::TileDock> {
+        dock.map(|dock| serial::TileDock {
             root: dock.root.serialize(cx),
             height: dock.height.into(),
         })
@@ -1248,16 +1438,17 @@ impl TileGroup {
     pub fn from_json(
         json: &str,
         registry: &ItemRegistry,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Result<Self, LoadError> {
         let serialized: TileLayout = serde_json::from_str(json)?;
         if serialized.version != SUPPORTED_LAYOUT_VERSION {
             return Err(LoadError::UnsupportedVersion(serialized.version));
         }
-        Ok(Self::deserialize(serialized, registry, cx))
+        Ok(Self::deserialize(serialized, registry, session, cx))
     }
 
-    /// Parse `json` and swap the layout in place.
+    /// Parse `json` and swap the session on screen's layout in place.
     pub fn replace_from_json(
         &mut self,
         json: &str,
@@ -1266,13 +1457,25 @@ impl TileGroup {
         self.replace_from_layout(serde_json::from_str(json)?, cx)
     }
 
-    /// Swap the layout in place from an already-parsed document.
+    /// Swap the session on screen's layout in place from an already-parsed
+    /// document.
+    pub fn replace_from_layout(
+        &mut self,
+        layout: TileLayout,
+        cx: &mut Context<Self>,
+    ) -> Result<(), LoadError> {
+        self.restore_session(&self.active_session(), layout, cx)
+    }
+
+    /// Replace `session`'s tabs and docks here with `layout`'s, and show
+    /// them. Other sessions' tabs stay.
     ///
     /// Pulls the panel-item registry from gpui globals so callers don't have
     /// to thread it. The clone keeps the global borrow short so the rest of
     /// the deserialization can take `&mut Context<Self>` freely.
-    pub fn replace_from_layout(
+    pub fn restore_session(
         &mut self,
+        session: &crate::Session,
         layout: TileLayout,
         cx: &mut Context<Self>,
     ) -> Result<(), LoadError> {
@@ -1280,7 +1483,24 @@ impl TileGroup {
             return Err(LoadError::UnsupportedVersion(layout.version));
         }
         let registry = cx.global::<ItemRegistry>().clone();
-        *self = Self::deserialize(layout, &registry, cx);
+        let old: Vec<usize> = (0..self.tabs.len())
+            .filter(|&ix| &self.tabs[ix].session == session)
+            .collect();
+        for ix in old.into_iter().rev() {
+            let tab = self.tabs.remove(ix);
+            for pane in &tab.panes {
+                self.release(pane);
+            }
+        }
+        self.collapsed.retain(|s| s != session);
+        if let Some(at) = self.docks.iter().position(|d| &d.session == session) {
+            let docks = self.docks.remove(at);
+            for pane in docks.panes() {
+                self.release(pane);
+            }
+        }
+        self.load_section(layout, &registry, session, cx);
+        self.forget_layout();
         cx.notify();
         Ok(())
     }
@@ -1290,39 +1510,54 @@ impl TileGroup {
     pub fn deserialize(
         serialized: TileLayout,
         registry: &ItemRegistry,
+        session: crate::Session,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Always reset: a layout that never narrowed the global range
-        // (or predates it) must not inherit the previous layout's window.
-        crate::views::time_series::time_range::GlobalTimeRange::set(
-            cx,
-            serialized.global_time_range.parse().unwrap_or_default(),
-        );
-        if let Some(controller) = crate::temporal::controller(cx) {
-            let config = crate::temporal::TemporalConfig {
-                range: crate::temporal::config(cx).range,
-                ..Default::default()
-            };
-            controller.update(cx, |c, cx| c.restore(config, cx));
-        }
-        if let Some(time) = serialized.temporal {
-            crate::temporal::restore_layout(&time, cx);
-        }
         let mut this = Self::empty();
+        this.load_section(serialized, registry, &session, cx);
+        this
+    }
+
+    /// Add `serialized`'s tabs and docks for `session`, show its active
+    /// tab, and set the session's clock as the layout saved it.
+    fn load_section(
+        &mut self,
+        serialized: TileLayout,
+        registry: &ItemRegistry,
+        session: &crate::Session,
+        cx: &mut Context<Self>,
+    ) {
+        // Always reset: a layout that never narrowed the session's range
+        // (or predates it) must not inherit the previous layout's window.
+        let range: crate::views::time_series::TimeRangeBehavior =
+            serialized.global_time_range.parse().unwrap_or_default();
+        let config = crate::temporal::TemporalConfig {
+            range: range.into(),
+            ..Default::default()
+        };
+        session.temporal().update(cx, |c, cx| c.restore(config, cx));
+        if let Some(time) = serialized.temporal {
+            crate::temporal::restore_layout(session, &time, cx);
+        }
+        cx.refresh_windows();
+        if serialized.collapsed && !self.is_collapsed(session) {
+            self.collapsed.push(session.clone());
+        }
+        let first = self.tabs.len();
         for tab in &serialized.tabs {
             let mut panes = Vec::new();
-            let root = Self::deserialize_member(&tab.root, registry, &mut panes, cx);
+            let root = self.deserialize_member(&tab.root, registry, session, &mut panes, cx);
             for pane in &panes {
-                this.adopt(pane, cx);
+                self.adopt(pane, cx);
             }
-            let id = this.next_id();
-            this.tabs.push(Tab::new(id, root, panes));
+            let id = self.next_id();
+            self.tabs.push(Tab::new(id, root, panes, session.clone()));
         }
-        if this.tabs.is_empty() {
-            let pane = cx.new(|cx| Pane::new(None, cx));
-            this.push_tab(pane, cx);
+        if self.tabs.len() == first {
+            let pane = self.empty_pane(session, cx);
+            self.push_tab(pane, cx);
         }
-        this.active_tab = serialized.active_tab.min(this.tabs.len() - 1);
+        self.active_tab = first + serialized.active_tab.min(self.tabs.len() - first - 1);
         for (edge, dock) in [
             (Edge::Top, &serialized.top_dock),
             (Edge::Bottom, &serialized.bottom_dock),
@@ -1331,26 +1566,28 @@ impl TileGroup {
                 continue;
             };
             let mut panes = Vec::new();
-            let root = Self::deserialize_member(&dock.root, registry, &mut panes, cx);
-            this.dock_in(edge, root, panes, px(dock.height), cx);
+            let root = self.deserialize_member(&dock.root, registry, session, &mut panes, cx);
+            self.dock_in(session, edge, root, panes, px(dock.height), cx);
         }
-        this
     }
 
     fn deserialize_member(
+        &self,
         serialized: &TileNode,
         registry: &ItemRegistry,
+        session: &crate::Session,
         panes: &mut Vec<Entity<Pane>>,
         cx: &mut Context<Self>,
     ) -> Member {
         match serialized {
             TileNode::Pane(sp) => {
+                let session = session.clone();
                 let pane = cx.new(|cx| {
                     let item = sp
                         .item
                         .as_ref()
-                        .and_then(|si| registry.deserialize(&si.kind, &si.state, cx));
-                    let mut pane = Pane::new(item, cx);
+                        .and_then(|si| registry.deserialize(&si.kind, &si.state, &session, cx));
+                    let mut pane = Pane::new(item, session, cx);
                     pane.set_hide_header(sp.hide_header, cx);
                     pane.set_locked_size(
                         sp.locked_size.map(|(w, h)| gpui::Size {
@@ -1368,7 +1605,7 @@ impl TileGroup {
                 let members: Vec<Member> = ss
                     .children
                     .iter()
-                    .map(|child| Self::deserialize_member(child, registry, panes, cx))
+                    .map(|child| self.deserialize_member(child, registry, session, panes, cx))
                     .collect();
                 let mut axis = SplitAxis::new(serial::gpui_axis(ss.axis), members);
                 if ss.flexes.len() == axis.members.len() {
@@ -1432,9 +1669,12 @@ impl TileGroup {
         direction: SplitDirection,
         cx: &mut Context<Self>,
     ) {
+        let session = target.read(cx).session().clone();
         let take = |group: &mut TileGroup, cx: &mut Context<TileGroup>| {
             let ix = group.tab_index(id)?;
-            (!group.tabs[ix].panes.contains(target)).then(|| group.remove_tab_at(ix, cx))
+            let tab = &group.tabs[ix];
+            (!tab.panes.contains(target) && tab.session == session)
+                .then(|| group.remove_tab_at(ix, cx))
         };
         let tab = if source.entity_id() == cx.entity_id() {
             take(self, cx)
@@ -1467,7 +1707,8 @@ impl TileGroup {
         match event {
             PaneEvent::Split { direction, item } => {
                 let item = item.as_ref().map(|item| item.clone_handle());
-                let new_pane = cx.new(|cx| Pane::new(item, cx));
+                let session = pane.read(cx).session().clone();
+                let new_pane = cx.new(|cx| Pane::new(item, session, cx));
                 self.split_pane(&pane, new_pane, *direction, cx);
             }
             PaneEvent::Empty => {
@@ -1586,6 +1827,7 @@ impl Render for TileGroup {
         {
             drop(task);
         }
+        self.note_shown();
         // While zoomed the pane stands in for the whole tree, so a drag's
         // split preview opens its gap inside the zoomed area; the drop then
         // edits the real tree and un-zooms.
@@ -1807,12 +2049,12 @@ mod tests {
     }
 
     fn pane(title: &'static str, cx: &mut App) -> Entity<Pane> {
-        cx.new(|cx| Pane::new(Some(item(title, cx)), cx))
+        cx.new(|cx| Pane::new(Some(item(title, cx)), crate::Session::for_tests(cx), cx))
     }
 
     fn registry() -> ItemRegistry {
         let mut registry = ItemRegistry::default();
-        registry.register::<TestItem>(|state, cx| {
+        registry.register::<TestItem>(|state, _, cx| {
             let config: TestItemConfig = serde_json::from_str(state).ok()?;
             Some(cx.new(|_| TestItem {
                 title: config.title.into(),
@@ -1850,20 +2092,30 @@ mod tests {
             active_tab: 0,
             top_dock: None,
             bottom_dock: None,
+            collapsed: false,
         })
         .expect("serialize")
     }
 
     #[gpui::test]
     fn each_item_opens_as_its_own_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         cx.read(|cx| {
             assert_eq!(titles(&group, cx), ["a", "b"]);
             assert_eq!(group.read(cx).panes().len(), 1);
             assert!(group.read(cx).has_items(cx));
         });
-        let blank = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let blank = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(cx), cx))
+        });
         cx.read(|cx| {
             assert_eq!(titles(&blank, cx), ["New tab"]);
             assert!(!blank.read(cx).has_items(cx));
@@ -1872,7 +2124,9 @@ mod tests {
 
     #[gpui::test]
     fn a_tab_is_named_for_its_current_pane(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("plot", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(vec![item("plot", cx)], crate::Session::for_tests(cx), cx))
+        });
         cx.update(|cx| {
             let first = group.read(cx).panes()[0].clone();
             let outline = pane("outline", cx);
@@ -1887,7 +2141,9 @@ mod tests {
 
     #[gpui::test]
     fn adding_to_a_full_pane_splits_beside_it(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(cx), cx))
+        });
         // Pane events reach the group as each update's effects flush.
         let first = cx.read(|cx| group.read(cx).panes()[0].clone());
         cx.update(|cx| first.update(cx, |pane, cx| pane.add_item(item("a", cx), cx)));
@@ -1917,8 +2173,15 @@ mod tests {
 
     #[gpui::test]
     fn closing_a_tabs_last_pane_closes_the_tab_but_never_the_last(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         let a = cx.read(|cx| group.read(cx).panes()[0].clone());
         cx.update(|cx| a.update(cx, |pane, cx| pane.close(cx)));
         let b = cx.read(|cx| {
@@ -1938,8 +2201,15 @@ mod tests {
 
     #[gpui::test]
     fn a_tab_holding_an_item_that_refuses_to_close_stays(cx: &mut TestAppContext) {
-        let group = cx
-            .update(|cx| cx.new(|cx| TileGroup::new(vec![fixed("pinned", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![fixed("pinned", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let id = group.read(cx).tabs[0].id;
             group.update(cx, |group, cx| group.close_tab(id, cx));
@@ -1953,7 +2223,13 @@ mod tests {
     #[gpui::test]
     fn tabs_cycle_and_reorder_keeping_the_active_one(cx: &mut TestAppContext) {
         let group = cx.update(|cx| {
-            cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx), item("c", cx)], cx))
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx), item("c", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
         });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
@@ -1970,8 +2246,15 @@ mod tests {
 
     #[gpui::test]
     fn moving_a_pane_keeps_its_entity_and_drops_an_emptied_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let a = group.read(cx).tabs[0].panes[0].clone();
             let b = group.read(cx).tabs[1].panes[0].clone();
@@ -1991,8 +2274,15 @@ mod tests {
 
     #[gpui::test]
     fn dropping_a_pane_on_a_tab_moves_it_there(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             let a = group.read(cx).tabs[0].panes[0].clone();
             let extra = pane("extra", cx);
@@ -2028,8 +2318,14 @@ mod tests {
     ) {
         let (left, right) = cx.update(|cx| {
             (
-                cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)),
-                cx.new(|cx| TileGroup::new(vec![item("c", cx)], cx)),
+                cx.new(|cx| {
+                    TileGroup::new(
+                        vec![item("a", cx), item("b", cx)],
+                        crate::Session::for_tests(cx),
+                        cx,
+                    )
+                }),
+                cx.new(|cx| TileGroup::new(vec![item("c", cx)], crate::Session::for_tests(cx), cx)),
             )
         });
         let (a, c) = cx.update(|cx| {
@@ -2072,8 +2368,15 @@ mod tests {
 
     #[gpui::test]
     fn focus_or_open_reveals_a_panel_in_another_tab(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), fixed("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), fixed("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
                 group.focus_or_open("test_item", |_| None, cx);
@@ -2094,7 +2397,9 @@ mod tests {
 
     #[gpui::test]
     fn zoom_clears_when_the_layout_changes_under_it(cx: &mut TestAppContext) {
-        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(vec![item("a", cx)], crate::Session::for_tests(cx), cx))
+        });
         cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let left = group.panes()[0].clone();
@@ -2121,14 +2426,21 @@ mod tests {
 
     #[gpui::test]
     fn the_layout_round_trips_tabs_and_the_active_one(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         let json = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let a = group.tabs[0].panes[0].clone();
                 group.split_pane(
                     &a,
-                    cx.new(|cx| Pane::new(None, cx)),
+                    cx.new(|cx| Pane::new(None, crate::Session::for_tests(cx), cx)),
                     SplitDirection::Right,
                     cx,
                 );
@@ -2137,8 +2449,11 @@ mod tests {
             });
             group.read(cx).to_json(cx)
         });
-        let restored =
-            cx.update(|cx| cx.new(|cx| TileGroup::from_json(&json, &registry(), cx).unwrap()));
+        let restored = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::from_json(&json, &registry(), crate::Session::for_tests(cx), cx).unwrap()
+            })
+        });
         cx.read(|cx| {
             assert_eq!(titles(&restored, cx), ["a", "b"]);
             let restored = restored.read(cx);
@@ -2148,14 +2463,165 @@ mod tests {
         });
     }
 
+    /// A second session over its own database, beside the test app's.
+    fn other_session(cx: &mut App) -> (crate::Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(metor_db::DB::create(dir.path().join("db")).unwrap());
+        (crate::Session::new(db, cx), dir)
+    }
+
+    fn session_pane(title: &'static str, session: &crate::Session, cx: &mut App) -> Entity<Pane> {
+        let session = session.clone();
+        cx.new(|cx| Pane::new(Some(item(title, cx)), session, cx))
+    }
+
+    /// Two sessions' tabs in one window: each switches, cycles, saves and
+    /// restores as its own section, and a pane never crosses between them.
+    #[gpui::test]
+    fn each_session_keeps_its_own_tabs_in_a_shared_window(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(registry()));
+        let (b, _dir) = cx.update(other_session);
+        let a = cx.update(crate::Session::for_tests);
+        let group = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(vec![item("a1", cx), item("a2", cx)], a.clone(), cx))
+        });
+        let b1 = cx.update(|cx| {
+            group.update(cx, |group, cx| {
+                let b1 = group.new_tab_in(&b, cx);
+                group.new_tab_in(&b, cx);
+                b1
+            })
+        });
+        cx.update(|cx| {
+            let group = group.read(cx);
+            assert_eq!(group.active_session(), b, "the new tab shows its session");
+            assert_eq!(group.tabs_of(&a).count(), 2);
+            assert_eq!(group.tabs_of(&b).count(), 2);
+        });
+
+        // Cycling stays in the session on screen.
+        group.update(cx, |group, cx| {
+            group.cycle_tab(true, cx);
+            group.cycle_tab(true, cx);
+        });
+        cx.update(|cx| assert_eq!(group.read(cx).active_session(), b));
+
+        // A pane can't join another session's tab, or split beside its pane.
+        cx.update(|cx| {
+            group.update(cx, |group, cx| {
+                let (a1, a1_pane) = (group.tabs[0].id, group.tabs[0].panes[0].clone());
+                group.move_pane_to_tab(b1.clone(), a1, cx);
+                group.move_pane(b1.clone(), &a1_pane, SplitDirection::Right, cx);
+            })
+        });
+        cx.update(|cx| {
+            let group = group.read(cx);
+            assert_eq!(group.tabs[0].panes.len(), 1, "a's tab took nothing of b's");
+            assert_eq!(group.tabs_of(&b).count(), 2);
+        });
+
+        // Switching back shows the tab a last showed.
+        cx.update(|cx| {
+            group.update(cx, |group, cx| {
+                let a2 = group.tabs[1].id;
+                group.activate_tab(a2, cx);
+                group.note_shown();
+                let b_first = group.tabs_of(&b).next().unwrap();
+                group.activate_tab(b_first, cx);
+                group.note_shown();
+                group.activate_session(&a, cx);
+                assert_eq!(group.active_tab(), a2);
+            })
+        });
+
+        // Each session saves only its own tabs, and restoring one leaves
+        // the other's alone.
+        let saved_b = cx.update(|cx| group.read(cx).serialize_session(&b, cx).unwrap());
+        assert_eq!(saved_b.tabs.len(), 2);
+        let saved_a = cx.update(|cx| group.read(cx).serialize_session(&a, cx).unwrap());
+        assert_eq!(saved_a.tabs.len(), 2);
+        assert_eq!(saved_a.active_tab, 1, "the tab a showed last");
+        let mut one = saved_b.clone();
+        one.tabs.truncate(1);
+        cx.update(|cx| {
+            group.update(cx, |group, cx| group.restore_session(&b, one, cx).unwrap());
+        });
+        cx.update(|cx| {
+            let group = group.read(cx);
+            assert_eq!(group.tabs_of(&a).count(), 2);
+            assert_eq!(group.tabs_of(&b).count(), 1);
+            assert_eq!(group.active_session(), b, "the restored session shows");
+        });
+    }
+
+    /// Each session pins its own docks, which show only with its tabs.
+    #[gpui::test]
+    fn docks_swap_with_the_session_on_screen(cx: &mut TestAppContext) {
+        let (b, _dir) = cx.update(other_session);
+        let a = cx.update(crate::Session::for_tests);
+        let group = cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx)], a.clone(), cx)));
+        let (timeline, b_tab) = cx.update(|cx| {
+            group.update(cx, |group, cx| {
+                let timeline = session_pane("timeline", &a, cx);
+                let first = group.tabs[0].panes[0].clone();
+                group.split_pane(&first, timeline.clone(), SplitDirection::Down, cx);
+                group.pin(timeline.clone(), Edge::Bottom, cx);
+                group.new_tab_in(&b, cx);
+                (timeline, group.active_tab())
+            })
+        });
+        cx.update(|cx| {
+            let group = group.read(cx);
+            assert_eq!(group.active_tab(), b_tab);
+            assert!(group.dock(Edge::Bottom).is_none(), "b pinned nothing");
+            assert_eq!(
+                group.docked(&timeline),
+                Some(Edge::Bottom),
+                "a's stays pinned"
+            );
+            assert!(
+                group
+                    .serialize_session(&b, cx)
+                    .unwrap()
+                    .bottom_dock
+                    .is_none()
+            );
+            assert!(
+                group
+                    .serialize_session(&a, cx)
+                    .unwrap()
+                    .bottom_dock
+                    .is_some()
+            );
+        });
+        cx.update(|cx| group.update(cx, |group, cx| group.activate_session(&a, cx)));
+        cx.update(|cx| {
+            let dock = group.read(cx).dock(Edge::Bottom).unwrap();
+            assert_eq!(dock.panes, vec![timeline.clone()]);
+        });
+    }
+
     #[gpui::test]
     fn a_pinned_pane_stays_on_screen_across_tabs_until_unpinned(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         let timeline = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let a = group.tabs[0].panes[0].clone();
-                let timeline = cx.new(|cx| Pane::new(Some(item("timeline", cx)), cx));
+                let timeline = cx.new(|cx| {
+                    Pane::new(
+                        Some(item("timeline", cx)),
+                        crate::Session::for_tests(cx),
+                        cx,
+                    )
+                });
                 group.split_pane(&a, timeline.clone(), SplitDirection::Down, cx);
                 group.pin(timeline.clone(), Edge::Bottom, cx);
                 let b = group.tabs[1].id;
@@ -2174,28 +2640,35 @@ mod tests {
         cx.read(|cx| {
             let group = group.read(cx);
             assert_eq!(group.docked(&timeline), Some(Edge::Top));
-            assert!(group.bottom_dock.is_none());
+            assert!(group.dock(Edge::Bottom).is_none());
         });
         cx.update(|cx| group.update(cx, |group, cx| group.unpin(timeline.clone(), cx)));
         cx.read(|cx| {
             let group = group.read(cx);
             assert_eq!(group.docked(&timeline), None);
             assert!(!timeline.read(cx).is_docked());
-            assert!(group.top_dock.is_none());
+            assert!(group.dock(Edge::Top).is_none());
             assert!(group.tabs[1].panes.contains(&timeline));
         });
     }
 
     #[gpui::test]
     fn a_pinned_tab_closes_and_docks_its_layout_which_round_trips(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         let json = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let b = group.tabs[1].panes[0].clone();
                 group.split_pane(
                     &b,
-                    cx.new(|cx| Pane::new(Some(item("c", cx)), cx)),
+                    cx.new(|cx| Pane::new(Some(item("c", cx)), crate::Session::for_tests(cx), cx)),
                     SplitDirection::Right,
                     cx,
                 );
@@ -2206,13 +2679,16 @@ mod tests {
         });
         cx.read(|cx| {
             assert_eq!(titles(&group, cx), ["a"]);
-            assert_eq!(group.read(cx).top_dock.as_ref().unwrap().panes.len(), 2);
+            assert_eq!(group.read(cx).dock(Edge::Top).unwrap().panes.len(), 2);
         });
-        let restored =
-            cx.update(|cx| cx.new(|cx| TileGroup::from_json(&json, &registry(), cx).unwrap()));
+        let restored = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::from_json(&json, &registry(), crate::Session::for_tests(cx), cx).unwrap()
+            })
+        });
         cx.read(|cx| {
             let restored = restored.read(cx);
-            let dock = restored.top_dock.as_ref().unwrap();
+            let dock = restored.dock(Edge::Top).unwrap();
             let docked: Vec<_> = dock
                 .panes
                 .iter()
@@ -2221,14 +2697,21 @@ mod tests {
             assert_eq!(docked, ["b", "c"]);
             assert_eq!(dock.height, dock::DEFAULT_HEIGHT);
             assert!(dock.panes.iter().all(|pane| pane.read(cx).is_docked()));
-            assert!(restored.bottom_dock.is_none());
+            assert!(restored.dock(Edge::Bottom).is_none());
         });
     }
 
     #[gpui::test]
     fn closing_a_docks_last_pane_closes_the_dock(cx: &mut TestAppContext) {
-        let group =
-            cx.update(|cx| cx.new(|cx| TileGroup::new(vec![item("a", cx), item("b", cx)], cx)));
+        let group = cx.update(|cx| {
+            cx.new(|cx| {
+                TileGroup::new(
+                    vec![item("a", cx), item("b", cx)],
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+            })
+        });
         let pinned = cx.update(|cx| {
             group.update(cx, |group, cx| {
                 let pinned = group.tabs[1].panes[0].clone();
@@ -2240,7 +2723,7 @@ mod tests {
         cx.update(|cx| pinned.update(cx, |pane, cx| pane.close(cx)));
         cx.run_until_parked();
         cx.read(|cx| {
-            assert!(group.read(cx).bottom_dock.is_none());
+            assert!(group.read(cx).dock(Edge::Bottom).is_none());
             assert_eq!(titles(&group, cx), ["a"]);
         });
     }
@@ -2256,10 +2739,19 @@ mod tests {
             active_tab: 0,
             top_dock: None,
             bottom_dock: None,
+            collapsed: false,
         })
         .unwrap();
         let tg = cx.update(|cx| {
-            cx.new(|cx| TileGroup::from_json(&json, &ItemRegistry::default(), cx).unwrap())
+            cx.new(|cx| {
+                TileGroup::from_json(
+                    &json,
+                    &ItemRegistry::default(),
+                    crate::Session::for_tests(cx),
+                    cx,
+                )
+                .unwrap()
+            })
         });
         cx.read(|cx| {
             let item = tg.read(cx).panes()[0].read(cx).item().unwrap();
@@ -2275,11 +2767,11 @@ mod tests {
             let rejected = cx.update(|cx| {
                 cx.new(|cx| {
                     let rejected = matches!(
-                        TileGroup::from_json(&json, &ItemRegistry::default(), cx),
+                        TileGroup::from_json(&json, &ItemRegistry::default(), crate::Session::for_tests(cx), cx),
                         Err(LoadError::UnsupportedVersion(v)) if v == version
                     );
                     assert!(rejected, "version {version} must be rejected");
-                    TileGroup::new(Vec::new(), cx)
+                    TileGroup::new(Vec::new(), crate::Session::for_tests(cx), cx)
                 })
             });
             drop(rejected);
@@ -2325,7 +2817,7 @@ mod tests {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             let items = items(cx);
             Host {
-                group: cx.new(|cx| TileGroup::new(items, cx)),
+                group: cx.new(|cx| TileGroup::new(items, crate::Session::for_tests(cx), cx)),
             }
         });
         cx.refresh().unwrap();
@@ -2369,6 +2861,182 @@ mod tests {
         let rows = labels(&pinned, cx);
         assert!(rows.iter().any(|label| label == "Show Header"));
         assert!(rows.iter().any(|label| label == "Pin to Bottom"));
+    }
+
+    struct SideHost {
+        group: Entity<TileGroup>,
+    }
+
+    impl Render for SideHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .child(
+                    div()
+                        .w(px(200.0))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(tab_bar::tab_list(
+                            &self.group,
+                            crate::config::TabPlacement::Side,
+                            cx,
+                        )),
+                )
+                .child(div().flex_1().child(self.group.clone()))
+        }
+    }
+
+    /// A sidebar over two open sessions: the test app's (`a`, two tabs)
+    /// and `b` (one tab), listed in that order.
+    fn side_host(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<TileGroup>,
+        crate::Session,
+        crate::Session,
+        tempfile::TempDir,
+        &mut gpui::VisualTestContext,
+    ) {
+        let (b, dir) = cx.update(other_session);
+        let a = cx.update(crate::Session::for_tests);
+        cx.update(|cx| {
+            a.install(cx);
+            b.install(cx);
+        });
+        let (host, cx) = cx.add_window_view({
+            let (a, b) = (a.clone(), b.clone());
+            move |_, cx| {
+                metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
+                let items = vec![item("a1", cx), item("a2", cx)];
+                let group = cx.new(|cx| {
+                    let mut group = TileGroup::new(items, a, cx);
+                    group.new_tab_in(&b, cx);
+                    group
+                });
+                SideHost { group }
+            }
+        });
+        cx.refresh().unwrap();
+        let group = cx.update(|_, cx| host.read(cx).group.clone());
+        (group, a, b, dir, cx)
+    }
+
+    fn heading(session: &crate::Session, cx: &mut gpui::VisualTestContext) -> gpui::Bounds<Pixels> {
+        let selector = format!("session-header-{}", session.key());
+        cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+            .expect("the session has a heading")
+    }
+
+    fn sessions(cx: &mut gpui::VisualTestContext) -> Vec<crate::Session> {
+        cx.update(|_, cx| crate::Session::all(cx))
+    }
+
+    /// Each session gets a heading over its tabs; clicking one folds them
+    /// away and back, and its "+" opens a tab in that session.
+    #[gpui::test]
+    fn the_sidebar_lists_each_sessions_tabs_under_its_heading(cx: &mut TestAppContext) {
+        let (group, a, b, _dir, cx) = side_host(cx);
+        let (a_head, b_head) = (heading(&a, cx), heading(&b, cx));
+        let tab = |ix: usize, cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(Box::leak(format!("top-tab-{ix}").into_boxed_str()))
+        };
+        assert!(a_head.top() < tab(0, cx).unwrap().top());
+        assert!(tab(1, cx).unwrap().bottom() < b_head.top());
+        assert!(b_head.bottom() < tab(2, cx).unwrap().top());
+
+        cx.simulate_click(a_head.center(), Default::default());
+        cx.refresh().unwrap();
+        assert!(cx.update(|_, cx| group.read(cx).is_collapsed(&a)));
+        assert!(tab(0, cx).is_none(), "a's tabs fold away");
+        assert!(tab(2, cx).is_some(), "b's stay");
+        let saved = cx.update(|_, cx| group.read(cx).serialize_session(&a, cx).unwrap());
+        assert!(saved.collapsed, "the fold is saved with the window");
+        let a_head = heading(&a, cx);
+        cx.simulate_click(a_head.center(), Default::default());
+        cx.refresh().unwrap();
+        assert!(tab(0, cx).is_some());
+
+        let plus = cx
+            .debug_bounds(Box::leak(
+                format!("session-new-tab-{}", b.key()).into_boxed_str(),
+            ))
+            .unwrap()
+            .center();
+        cx.simulate_click(plus, Default::default());
+        cx.refresh().unwrap();
+        cx.update(|_, cx| {
+            let group = group.read(cx);
+            assert_eq!(group.tabs_of(&b).count(), 2);
+            assert_eq!(group.active_session(), b);
+        });
+    }
+
+    /// Renaming retypes the heading in place: Enter keeps the new name,
+    /// Escape the old, and an emptied name goes back to the derived one.
+    #[gpui::test]
+    fn a_heading_renames_in_place(cx: &mut TestAppContext) {
+        let (group, a, _b, _dir, cx) = side_host(cx);
+        let derived = cx.update(|_, cx| a.name(cx));
+        let rename = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                group.update(cx, |group, cx| group.begin_rename(&a, window, cx))
+            });
+            cx.refresh().unwrap();
+        };
+        rename(cx);
+        cx.simulate_keystrokes("R i g enter");
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(|_, cx| a.name(cx)), "Rig");
+        assert!(cx.update(|_, cx| group.read(cx).bar.renaming.is_none()));
+
+        rename(cx);
+        cx.simulate_keystrokes("X escape");
+        assert_eq!(cx.update(|_, cx| a.name(cx)), "Rig");
+
+        rename(cx);
+        cx.simulate_keystrokes("backspace enter");
+        assert_eq!(cx.update(|_, cx| a.name(cx)), derived);
+    }
+
+    /// Dragging a heading onto another moves its session there, in every
+    /// list of sessions.
+    #[gpui::test]
+    fn dragging_a_heading_reorders_the_sessions(cx: &mut TestAppContext) {
+        let (_group, a, b, _dir, cx) = side_host(cx);
+        assert_eq!(sessions(cx), [a.clone(), b.clone()]);
+        let from = heading(&b, cx).center();
+        let to = heading(&a, cx).center();
+        drag(cx, from, to);
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.refresh().unwrap();
+        assert_eq!(sessions(cx), [b, a]);
+    }
+
+    /// A tab dragged down the sidebar lands among its own session's tabs:
+    /// dropped past them, it goes last in its section, not into the next.
+    #[gpui::test]
+    fn a_tab_dragged_in_the_sidebar_stays_in_its_section(cx: &mut TestAppContext) {
+        let (group, a, b, _dir, cx) = side_host(cx);
+        let ids: Vec<TabId> = cx.update(|_, cx| group.read(cx).tabs.iter().map(|t| t.id).collect());
+        let first = cx.debug_bounds("top-tab-0").unwrap().center();
+        let b_tab = cx.debug_bounds("top-tab-2").unwrap();
+        let end = point(b_tab.center().x, b_tab.bottom() - px(2.0));
+        drag(cx, first, end);
+        cx.update(|_, cx| {
+            let preview = group.read(cx).bar.preview.clone().expect("a gap opens");
+            assert_eq!(preview.session, a);
+            assert_eq!(preview.before, None, "last in a's section");
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.refresh().unwrap();
+        cx.update(|_, cx| {
+            let group = group.read(cx);
+            assert_eq!(group.tabs_of(&a).collect::<Vec<_>>(), [ids[1], ids[0]]);
+            assert_eq!(group.tabs_of(&b).collect::<Vec<_>>(), [ids[2]]);
+        });
     }
 
     fn drag(
@@ -2517,7 +3185,7 @@ mod tests {
         cx.simulate_mouse_move(away, MouseButton::Left, Default::default());
         cx.refresh().unwrap();
         cx.update(|_, cx| {
-            let preview = group.read(cx).bar.preview.expect("the gap stays");
+            let preview = group.read(cx).bar.preview.clone().expect("the gap stays");
             assert_eq!(preview.before, None, "at the end, where it was last");
         });
 
@@ -2538,7 +3206,11 @@ mod tests {
         cx.update(|_, cx| {
             let group = group.read(cx);
             assert_eq!(group.bar.lifted, Some(ids[0]));
-            let preview = group.bar.preview.expect("the bar previews a landing gap");
+            let preview = group
+                .bar
+                .preview
+                .clone()
+                .expect("the bar previews a landing gap");
             assert_eq!(preview.before, None);
             assert_eq!(
                 group.tabs[0].id, ids[0],
@@ -2703,7 +3375,7 @@ mod tests {
             .with_tile("registered_test", |_| "Registered test".into()),
         );
         let mut panes = ItemRegistry::default();
-        panes.register_view(spec.clone(), db.clone());
+        panes.register_view(spec.clone());
         let config = serde_json::to_string("hello").unwrap();
 
         let dashboard = cx.update(|cx| {
@@ -2711,7 +3383,7 @@ mod tests {
             cx.global_mut::<WidgetRegistry>()
                 .register_shared(WidgetKind::new("registered_test"), spec);
             deserialize_dashboard(
-                db,
+                crate::Session::new(db, cx),
                 &serde_json::to_string(&DashboardPanelConfig {
                     title: "Downstream".into(),
                     widgets: vec![DashboardWidget {
@@ -2752,12 +3424,16 @@ mod tests {
             active_tab: 0,
             top_dock: None,
             bottom_dock: None,
+            collapsed: false,
         };
         let json = serde_json::to_string(&layout).unwrap();
-        let tg = cx.update(|cx| cx.new(|cx| TileGroup::new(Vec::new(), cx)));
+        let tg = cx.update(|cx| {
+            cx.new(|cx| TileGroup::new(Vec::new(), crate::Session::for_tests(cx), cx))
+        });
         cx.update(|cx| {
             tg.update(cx, |this, cx| {
-                *this = TileGroup::from_json(&json, &panes, cx).unwrap();
+                *this =
+                    TileGroup::from_json(&json, &panes, crate::Session::for_tests(cx), cx).unwrap();
             })
         });
         cx.read(|cx| {

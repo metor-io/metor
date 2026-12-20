@@ -9,7 +9,6 @@ use gpui::{
     AnyElement, App, Context, Entity, IntoElement, Render, SharedString, Window, div, prelude::*,
     px,
 };
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 
 use super::model::{Grid, Instance};
@@ -39,15 +38,21 @@ pub(crate) fn cell_width(n: usize, label: &str) -> f32 {
 
 /// The live strip for `id`, kept in `strips` while it stays on screen.
 pub(crate) fn live_strip<T: 'static>(
-    db: &Arc<DB>,
+    session: &crate::Session,
     strips: &mut VisibleEntityCache<ComponentValueStrip>,
     id: ComponentId,
     cx: &mut Context<T>,
 ) -> Entity<ComponentValueStrip> {
     strips.get_or_create(id, || {
-        let db = db.clone();
+        let session = session.clone();
         cx.new(|cx| {
-            ComponentValueStrip::new(db, id, StripStyle::boxes(), StripBehavior::default(), cx)
+            ComponentValueStrip::new(
+                session,
+                id,
+                StripStyle::boxes(),
+                StripBehavior::default(),
+                cx,
+            )
         })
     })
 }
@@ -66,7 +71,7 @@ pub(crate) enum CellFit {
 /// lacks the field.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn field_cell<T: 'static>(
-    db: &Arc<DB>,
+    session: &crate::Session,
     strips: &mut VisibleEntityCache<ComponentValueStrip>,
     instance: &Instance,
     field_ix: usize,
@@ -76,6 +81,7 @@ pub(crate) fn field_cell<T: 'static>(
     style: StripStyle,
     cx: &mut Context<T>,
 ) -> AnyElement {
+    let db = session.db();
     let theme = theme(cx);
     let cell = div()
         .h_full()
@@ -107,11 +113,11 @@ pub(crate) fn field_cell<T: 'static>(
             .child(SharedString::from(label))
             .into_any_element();
     }
-    let strip = live_strip(db, strips, id, cx);
+    let strip = live_strip(session, strips, id, cx);
     let name = SharedString::from(format!("{}.{}", instance.node.full_name, field));
-    let click = edit_click(db.clone(), id, name);
-    let mut behavior = behavior_snapshot(cx, db.clone(), id, click);
-    behavior.on_element_right_click = Some(strip_menu(db.clone(), id));
+    let click = edit_click(session.clone(), id, name);
+    let mut behavior = behavior_snapshot(cx, session, id, click);
+    behavior.on_element_right_click = Some(strip_menu(session.clone(), id));
     strip.update(cx, |s, cx| {
         s.set_behavior(behavior, cx);
         s.set_style(style, cx);

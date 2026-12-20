@@ -15,7 +15,10 @@ use gpui::{
 use super::TileGroup;
 use super::drag::{ActiveDrag, DragGhost, DragSource, DraggedPane, DraggedTab, set_active_drag};
 use super::motion::{MovingTab, Rail, TabSizes};
+use super::session_header::{self, HeaderView, RenameField};
+use crate::Session;
 use crate::config::TabPlacement;
+use crate::session::SessionRegistry;
 use metor_gpui::Icon;
 use metor_gpui::{CONTROL_HEIGHT, CONTROL_RADIUS, Theme, side_tab, theme};
 
@@ -49,30 +52,84 @@ pub(super) struct BarState {
     pub(super) lifted: Option<TabId>,
     /// The active tab last scrolled into view.
     pub(super) revealed: Option<TabId>,
+    /// A session heading being retyped.
+    pub(super) renaming: Option<Entity<RenameField>>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct DragPreview {
     pub tab: TabId,
+    /// The dragged tab's session, whose section the gap opens in.
+    pub session: Session,
     pub before: Option<TabId>,
     pub extent: Pixels,
+}
+
+/// One thing along the bar: a session's heading (sidebar only), or a tab.
+#[derive(Clone)]
+enum BarItem {
+    Header(Session),
+    Tab(TabId, Session),
+}
+
+impl BarItem {
+    fn slot(&self) -> TabId {
+        match self {
+            BarItem::Header(session) => session_header::slot(session),
+            BarItem::Tab(id, _) => *id,
+        }
+    }
+}
+
+/// What `group`'s bar shows, in order. Along the titlebar that is the
+/// tabs of the session on screen; down the sidebar it is every session's
+/// heading in the order the sessions are listed, each followed by its tabs
+/// here unless it is folded away.
+fn bar_items(group: &TileGroup, vertical: bool, cx: &App) -> Vec<BarItem> {
+    let tabs_of = |session: &Session| {
+        group
+            .tabs_of(session)
+            .map(|id| BarItem::Tab(id, session.clone()))
+            .collect::<Vec<_>>()
+    };
+    if !vertical {
+        return tabs_of(&group.active_session());
+    }
+    let mut sessions: Vec<Session> = SessionRegistry::global(cx)
+        .map(|registry| registry.read(cx).sessions().cloned().collect())
+        .unwrap_or_default();
+    for tab in &group.tabs {
+        if !sessions.contains(&tab.session) {
+            sessions.push(tab.session.clone());
+        }
+    }
+    let mut items = Vec::new();
+    for session in sessions {
+        items.push(BarItem::Header(session.clone()));
+        if !group.is_collapsed(&session) {
+            items.extend(tabs_of(&session));
+        }
+    }
+    items
 }
 
 /// The tab the dragged one lands before, judged from slot centres along
 /// the bar as it shows while the tab is lifted — its own slot closed, no
 /// gap open yet — rather than from animated hitboxes, so a still pointer
-/// cannot keep swapping the target as neighbours slide past it.
+/// cannot keep swapping the target as neighbours slide past it. Only the
+/// slots marked as targets (the dragged tab's own session's) are landed
+/// before; the rest only take up room.
 fn insertion_before(
-    slots: impl IntoIterator<Item = (TabId, Pixels)>,
+    slots: impl IntoIterator<Item = (TabId, Pixels, bool)>,
     dragged: TabId,
     pointer: Pixels,
 ) -> Option<TabId> {
     let mut start = px(0.0);
-    for (id, extent) in slots {
+    for (id, extent, target) in slots {
         if id == dragged {
             continue;
         }
-        if pointer < start + extent / 2.0 {
+        if target && pointer < start + extent / 2.0 {
             return Some(id);
         }
         start += extent;
@@ -135,11 +192,13 @@ fn slot_extent(sizes: &TabSizes, tab: TabId, vertical: bool) -> Pixels {
     extent + px(TAB_GAP)
 }
 
-/// `group`'s tabs laid out for `placement`: a row that scrolls sideways in
-/// the titlebar, or a column for the sidebar. Either ends in a "new tab"
-/// button and a stretch of open bar that takes a dropped pane as a new
-/// last tab. Tabs slide when the order changes, and a tab dragged over the
-/// bar opens a gap where it would land.
+/// `group`'s tabs laid out for `placement`: a row of the session on
+/// screen's tabs that scrolls sideways in the titlebar, or a column for the
+/// sidebar with every session's tabs under its heading. Either ends in a
+/// stretch of open bar that takes a dropped pane as a new last tab, and the
+/// row in a "new tab" button (in the sidebar each heading has its own).
+/// Tabs slide when the order changes, and a tab dragged over the bar opens
+/// a gap where it would land, among its own session's tabs.
 pub(crate) fn tab_list(
     group: &Entity<TileGroup>,
     placement: TabPlacement,
@@ -148,29 +207,40 @@ pub(crate) fn tab_list(
     let theme = theme(cx);
     let vertical = placement == TabPlacement::Side;
     let dragging = cx.has_active_drag();
-    let (active, tabs, preview, lifted, sizes, scroll, reveal) = group.update(cx, |group, cx| {
-        if !dragging {
-            group.bar.preview = None;
-            group.bar.lifted = None;
-        }
-        let active = group.active_tab();
-        let tabs: Vec<_> = group
-            .tabs
-            .iter()
-            .map(|tab| (tab.id, tab.title(cx), tab.can_close(cx)))
-            .collect();
-        let reveal = group.bar.revealed != Some(active);
-        group.bar.revealed = Some(active);
-        (
-            active,
-            tabs,
-            group.bar.preview,
-            group.bar.lifted,
-            group.bar.sizes.clone(),
-            group.bar.scroll.clone(),
-            reveal,
-        )
-    });
+    let (active, items, tabs, headers, preview, lifted, sizes, scroll, reveal) =
+        group.update(cx, |group, cx| {
+            if !dragging {
+                group.bar.preview = None;
+                group.bar.lifted = None;
+            }
+            let active = group.active_tab();
+            let items = bar_items(group, vertical, cx);
+            let tabs: Vec<(TabId, SharedString, bool)> = group
+                .tabs
+                .iter()
+                .map(|tab| (tab.id, tab.title(cx), tab.can_close(cx)))
+                .collect();
+            let headers: Vec<HeaderView> = items
+                .iter()
+                .filter_map(|item| match item {
+                    BarItem::Header(session) => Some(HeaderView::new(group, session, cx)),
+                    BarItem::Tab(..) => None,
+                })
+                .collect();
+            let reveal = group.bar.revealed != Some(active);
+            group.bar.revealed = Some(active);
+            (
+                active,
+                items,
+                tabs,
+                headers,
+                group.bar.preview.clone(),
+                group.bar.lifted,
+                group.bar.sizes.clone(),
+                group.bar.scroll.clone(),
+                reveal,
+            )
+        });
     let lone = tabs.len() == 1;
 
     let rail = Rc::new(Rail::new(sizes.clone()));
@@ -208,44 +278,76 @@ pub(crate) fn tab_list(
     // Along the titlebar a plain wheel scrolls the row sideways.
     list.style().restrict_scroll_to_axis = Some(vertical);
 
-    let mut order: Vec<Option<usize>> = (0..tabs.len())
-        .filter(|ix| {
-            let id = tabs[*ix].0;
-            Some(id) != lifted && preview.is_none_or(|preview| preview.tab != id)
-        })
-        .map(Some)
-        .collect();
     // A lifted tab leaves its slot open until the pointer, over the bar,
     // picks another; the gap stays put while the pointer is off the bar.
-    let landing = preview.or_else(|| {
+    let landing = preview.clone().or_else(|| {
         let tab = lifted?;
-        let ix = tabs.iter().position(|(id, ..)| *id == tab)?;
+        let at = items.iter().position(|item| item.slot() == tab)?;
+        let BarItem::Tab(_, session) = &items[at] else {
+            return None;
+        };
         Some(DragPreview {
             tab,
-            before: tabs.get(ix + 1).map(|(id, ..)| *id),
+            session: session.clone(),
+            before: match items.get(at + 1) {
+                Some(BarItem::Tab(next, next_session)) if next_session == session => Some(*next),
+                _ => None,
+            },
             extent: slot_extent(&sizes, tab, vertical),
         })
     });
-    if let Some(landing) = landing {
-        let slot = order
-            .iter()
-            .position(|ix| Some(tabs[ix.unwrap()].0) == landing.before)
-            .unwrap_or(order.len());
-        order.insert(slot, None);
+    let hidden =
+        |id: TabId| Some(id) == lifted || preview.as_ref().is_some_and(|preview| preview.tab == id);
+    // A gap landing last goes after the last thing in the dragged tab's
+    // section: its last tab here, or its heading when it has none. A folded
+    // section opens no gap.
+    let section_end = landing.as_ref().and_then(|landing| {
+        if !vertical {
+            return Some(items.len().checked_sub(1));
+        }
+        if headers_collapsed(&headers, &landing.session) {
+            return None;
+        }
+        Some(items.iter().rposition(|item| match item {
+            BarItem::Header(session) | BarItem::Tab(_, session) => *session == landing.session,
+        }))
+    });
+    // `None` is the landing gap.
+    let mut order: Vec<Option<BarItem>> = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        if let (Some(landing), BarItem::Tab(id, _)) = (&landing, item)
+            && landing.before == Some(*id)
+        {
+            order.push(None);
+        }
+        if !hidden(item.slot()) {
+            order.push(Some(item.clone()));
+        }
+        if section_end == Some(Some(at)) && landing.as_ref().is_some_and(|l| l.before.is_none()) {
+            order.push(None);
+        }
+    }
+    // Its session has no place on this bar yet: the gap goes last.
+    if section_end == Some(None) && landing.as_ref().is_some_and(|l| l.before.is_none()) {
+        order.push(None);
     }
     if reveal
         && let Some(slot) = order
             .iter()
-            .position(|ix| ix.is_some_and(|ix| tabs[ix].0 == active))
+            .position(|item| item.as_ref().is_some_and(|item| item.slot() == active))
     {
         // The measuring canvas is the bar's first child.
         scroll.scroll_to_item(slot + 1);
     }
 
     let animate = !dragging || preview.is_some() || lifted.is_some();
-    for ix in order {
-        match ix {
-            Some(ix) => {
+    let mut headers = headers.into_iter();
+    for item in order {
+        match item {
+            Some(BarItem::Tab(id, _)) => {
+                let Some(ix) = tabs.iter().position(|tab| tab.0 == id) else {
+                    continue;
+                };
                 let (id, title, can_close) = tabs[ix].clone();
                 let tab = render_tab(
                     group,
@@ -262,8 +364,22 @@ pub(crate) fn tab_list(
                 );
                 list = list.child(MovingTab::new(id, tab, rail.clone(), animate, vertical));
             }
+            Some(BarItem::Header(session)) => {
+                let Some(header) = headers.find(|header| header.session == session) else {
+                    continue;
+                };
+                let slot = session_header::slot(&session);
+                let header = session_header::render(group, header, &theme);
+                list = list.child(MovingTab::new(
+                    slot,
+                    header,
+                    rail.clone(),
+                    animate,
+                    vertical,
+                ));
+            }
             None => {
-                let extent = landing.map(|landing| landing.extent - px(TAB_GAP));
+                let extent = landing.as_ref().map(|landing| landing.extent - px(TAB_GAP));
                 let gap = div().flex_shrink_0();
                 list = list.child(match (vertical, extent) {
                     (true, Some(extent)) => gap.w_full().h(extent),
@@ -274,10 +390,10 @@ pub(crate) fn tab_list(
         }
     }
 
-    let bg_primary = theme.bg_primary;
-    let new_tab = {
+    if !vertical {
+        let bg_primary = theme.bg_primary;
         let group = group.clone();
-        div()
+        let new_tab = div()
             .id("new-top-tab")
             .debug_selector(|| "new-top-tab".into())
             .occlude()
@@ -293,22 +409,21 @@ pub(crate) fn tab_list(
             .text_color(theme.text_tertiary)
             .hover(move |s| s.bg(bg_primary))
             .child(Icon::Add.svg(12.0, theme.text_tertiary))
-            .when(vertical, |row| row.child("New tab"))
             .tooltip(|_, cx| metor_gpui::TooltipText::build("New tab".into(), cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 group.update(cx, |group, cx| {
                     group.new_tab(cx);
                 });
-            })
-    };
-    list = list.child(MovingTab::new(
-        NEW_TAB_SLOT,
-        new_tab,
-        rail.clone(),
-        animate,
-        vertical,
-    ));
+            });
+        list = list.child(MovingTab::new(
+            NEW_TAB_SLOT,
+            new_tab,
+            rail.clone(),
+            animate,
+            vertical,
+        ));
+    }
 
     // Open bar past the last tab. Not occluded, so it stays part of the
     // titlebar's window-drag area.
@@ -324,10 +439,14 @@ pub(crate) fn tab_list(
             .when(!vertical, |tail| tail.h(px(CONTROL_HEIGHT)))
             .rounded(px(CONTROL_RADIUS))
             .drag_over::<DraggedPane>(move |s, _, _, _| s.bg(drop_fill))
+            .drag_over::<session_header::DraggedSession>(move |s, _, _, _| s.bg(drop_fill))
             .on_drop(move |dragged: &DraggedPane, _, cx| {
                 group.update(cx, |group, cx| {
                     group.move_pane_to_new_tab(dragged.pane.clone(), cx)
                 });
+            })
+            .on_drop(|dragged: &session_header::DraggedSession, _, cx| {
+                session_header::reorder(&dragged.session, None, cx)
             })
     };
 
@@ -347,30 +466,38 @@ pub(crate) fn tab_list(
                 }
                 return;
             }
-            let next = Some({
+            let next = {
                 let dragged = event.drag(cx);
-                let extent = slot_extent(&dragged.group.read(cx).bar.sizes, dragged.tab, vertical);
-                let bar = &preview_group.read(cx).bar;
+                let source = dragged.group.read(cx);
+                let Some(session) = source.session_of(dragged.tab).cloned() else {
+                    return;
+                };
+                let extent = slot_extent(&source.bar.sizes, dragged.tab, vertical);
+                let group = preview_group.read(cx);
+                let bar = &group.bar;
                 let relative = event.event.position - event.bounds.origin - bar.scroll.offset();
                 let pointer = if vertical { relative.y } else { relative.x };
                 let before = insertion_before(
-                    preview_group.read(cx).tabs.iter().map(|tab| {
-                        let extent = if tab.id == dragged.tab {
+                    bar_items(group, vertical, cx).into_iter().map(|item| {
+                        let slot = item.slot();
+                        let extent = if slot == dragged.tab {
                             extent
                         } else {
-                            slot_extent(&bar.sizes, tab.id, vertical)
+                            slot_extent(&bar.sizes, slot, vertical)
                         };
-                        (tab.id, extent)
+                        let target = matches!(&item, BarItem::Tab(_, of) if *of == session);
+                        (slot, extent, target)
                     }),
                     dragged.tab,
                     pointer,
                 );
-                DragPreview {
+                Some(DragPreview {
                     tab: dragged.tab,
+                    session,
                     before,
                     extent,
-                }
-            });
+                })
+            };
             preview_group.update(cx, |group, cx| {
                 if group.bar.preview != next {
                     group.bar.preview = next;
@@ -380,6 +507,12 @@ pub(crate) fn tab_list(
         })
         .on_drop(move |dragged: &DraggedTab, _, cx| drop_tab(&drop_group, dragged, cx))
         .into_any_element()
+}
+
+fn headers_collapsed(headers: &[HeaderView], session: &Session) -> bool {
+    headers
+        .iter()
+        .any(|header| &header.session == session && header.collapsed)
 }
 
 struct TabView {
@@ -538,7 +671,7 @@ pub(super) fn close_icon(theme: &Theme) -> gpui::Div {
 
 /// Land a dragged tab in `group` where its preview gap was (last without
 /// one): a reorder within its own window, or a move from another.
-fn drop_tab(group: &Entity<TileGroup>, dragged: &DraggedTab, cx: &mut App) {
+pub(super) fn drop_tab(group: &Entity<TileGroup>, dragged: &DraggedTab, cx: &mut App) {
     let before = group.update(cx, |group, _| {
         group
             .bar
@@ -566,9 +699,9 @@ mod tests {
     #[test]
     fn insertion_follows_the_centres_of_the_bar_without_the_lifted_tab() {
         let slots = [
-            (TabId(1), px(100.0)),
-            (TabId(2), px(100.0)),
-            (TabId(3), px(100.0)),
+            (TabId(1), px(100.0), true),
+            (TabId(2), px(100.0), true),
+            (TabId(3), px(100.0), true),
         ];
         assert_eq!(insertion_before(slots, TabId(9), px(40.0)), Some(TabId(1)));
         assert_eq!(insertion_before(slots, TabId(9), px(60.0)), Some(TabId(2)));

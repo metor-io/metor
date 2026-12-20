@@ -33,7 +33,12 @@ impl InspectorRegistry {
         }
 
         if let Some(handler) = self.entity_list_handler(field_shape.id) {
-            return Some(handler(any_entity.clone(), ctx.label.clone(), ctx.db, cx));
+            return Some(handler(
+                any_entity.clone(),
+                ctx.label.clone(),
+                ctx.session,
+                cx,
+            ));
         }
 
         self.default_row_for_shape(ctx, peek, any_entity, field_idx)
@@ -331,9 +336,10 @@ mod tests {
     fn reflected_rows_track_edits_made_elsewhere(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let window = cx.add_empty_window();
         window.update(|window, cx| {
-            InspectorRegistry::init(db.clone(), cx);
+            InspectorRegistry::init(cx);
             cx.global_mut::<InspectorRegistry>()
                 .register_inspectable::<Settings>();
             let entity = cx.new(|_| Settings {
@@ -342,7 +348,7 @@ mod tests {
                 name: "a".into(),
                 mode: Mode::Off,
             });
-            let mut rows = crate::inspector::reflect::rows_for_entity(&entity, &db, cx);
+            let mut rows = crate::inspector::reflect::rows_for_entity(&entity, &session, cx);
             entity.update(cx, |s, _| {
                 s.gain = 2.5;
                 s.enabled = true;
@@ -377,16 +383,17 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         let window = cx.add_empty_window();
         window.update(|window, cx| {
-            InspectorRegistry::init(db.clone(), cx);
+            InspectorRegistry::init(cx);
             cx.global_mut::<InspectorRegistry>()
                 .register_inspectable::<Numbers>();
             let entity = cx.new(|_| Numbers {
                 counter: 9_007_199_254_740_993,
                 small: 7,
             });
-            let mut rows = crate::inspector::reflect::rows_for_entity(&entity, &db, cx);
+            let mut rows = crate::inspector::reflect::rows_for_entity(&entity, &session, cx);
             let RowAction::StartEdit {
                 current_text,
                 on_commit,

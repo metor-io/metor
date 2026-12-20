@@ -19,7 +19,6 @@ use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, MouseButton, Pixels, Point, Subscription,
     Window, canvas, div, prelude::*, px,
 };
-use metor_db::DB;
 use metor_proto::types::Timestamp;
 use model::{Interval, Navigation, clamp};
 use std::{rc::Rc, sync::Arc, time::Instant};
@@ -73,7 +72,7 @@ struct Lane {
 
 /// One reusable timeline; only navigation and presentation are local to the widget.
 pub struct Timeline {
-    db: Arc<DB>,
+    session: crate::Session,
     config: TimelineConfig,
     viewport: Option<Interval>,
     fit: Option<Interval>,
@@ -108,9 +107,13 @@ impl Timeline {
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         self.area
     }
-    pub fn from_config(config: TimelineConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        config: TimelineConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
-            db,
+            session,
             config,
             viewport: None,
             fit: None,
@@ -136,8 +139,13 @@ impl Timeline {
             frame_pending: false,
             last_frame: Instant::now(),
         };
+        let clock = this.session.temporal().clone();
         this._subscriptions
-            .push(cx.observe_global::<temporal::TemporalRevision>(|_, cx| cx.notify()));
+            .push(cx.subscribe(&clock, |_, _, event, cx| {
+                if *event == temporal::TemporalEvent::Revised {
+                    cx.notify();
+                }
+            }));
         this._subscriptions
             .push(cx.observe_global::<metor_gpui::ActiveTheme>(|_, cx| cx.notify()));
         this.sync_sources(cx);
@@ -182,12 +190,12 @@ impl Timeline {
     }
 
     pub fn preview(
-        db: Arc<DB>,
+        session: crate::Session,
         target: EditTarget,
         edit: TimeEdit,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::from_config(TimelineConfig::default(), db, cx);
+        let mut this = Self::from_config(TimelineConfig::default(), session, cx);
         this.edit = Some((target, edit));
         this
     }
@@ -209,7 +217,7 @@ impl Timeline {
             .iter()
             .filter_map(|s| crate::plot_events::kind_key_from_string(s))
         {
-            if let Some(source) = EventSourceRegistry::source_for(key, &self.db, cx) {
+            if let Some(source) = EventSourceRegistry::source_for(self.session.events(), key, cx) {
                 if let Some(target) = source.observe_target(cx)
                     && let Some(subscription) = crate::plot_events::observe_target(target, cx)
                 {
@@ -231,10 +239,10 @@ impl Timeline {
                 Some(TimeAction::Range(range)) => Some(*range),
                 _ => None,
             })
-            .unwrap_or_else(|| temporal::config(cx).range)
+            .unwrap_or_else(|| temporal::config(&self.session, cx).range)
     }
     fn range(&self, cx: &App) -> Option<Interval> {
-        let context = temporal::snapshot(cx)?.context;
+        let context = temporal::snapshot(&self.session, cx).context;
         let r = self.range_spec(cx).resolve(&context).ok()?;
         Some(Interval::new(r.start.0, r.end.0))
     }
@@ -245,7 +253,7 @@ impl Timeline {
         if let Some((time, _)) = self.click {
             return Some(time);
         }
-        let context = temporal::snapshot(cx)?.context;
+        let context = temporal::snapshot(&self.session, cx).context;
         if let Some(TimeAction::Seek(expr)) = self.preview {
             expr.resolve(&context).ok().map(|t| t.0)
         } else {
@@ -253,7 +261,7 @@ impl Timeline {
         }
     }
     fn context(&self, cx: &App) -> Option<Interval> {
-        let snapshot = temporal::snapshot(cx)?;
+        let snapshot = temporal::snapshot(&self.session, cx);
         let mut context = snapshot
             .context
             .extent
@@ -282,7 +290,7 @@ impl Timeline {
         cx.notify();
     }
     fn update_view(&mut self, elapsed: f64, cx: &App) -> bool {
-        let config = temporal::config(cx);
+        let config = temporal::config(&self.session, cx);
         let key = format!(
             "{}:{:?}:{}",
             config.scope_prefix, config.source_clock, config.wall_clock

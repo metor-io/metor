@@ -40,7 +40,6 @@
 //!   history this way and fetches it again when shown.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AsyncApp};
@@ -49,6 +48,7 @@ use metor_db::evict::{self, Evicted};
 use metor_db::lod::{LOD_RATIO_KEY, LOD_SOURCE_ID_KEY};
 use metor_proto::types::ComponentId;
 
+use crate::Session;
 use crate::connections::ConnectionStatus;
 
 pub use metor_db::evict::Eviction;
@@ -59,15 +59,20 @@ const TICK: Duration = Duration::from_secs(1);
 /// but idle have touched what they show.
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// Start the evictor for `db` under `eviction`. Runs until the app quits.
-pub(crate) fn spawn(db: Arc<DB>, eviction: Eviction, cx: &mut App) {
+/// Start the evictor for `session`'s database under `eviction`. Runs until
+/// the session closes.
+pub(crate) fn spawn(session: &Session, eviction: Eviction, cx: &mut App) {
     if eviction == Eviction::Off || !evict::SUPPORTED {
         return;
     }
+    let session = session.downgrade();
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(TICK).await;
-            tick(&db, eviction, cx).await;
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            tick(&session, eviction, cx).await;
         }
     })
     .detach();
@@ -75,12 +80,12 @@ pub(crate) fn spawn(db: Arc<DB>, eviction: Eviction, cx: &mut App) {
 
 /// One pass: see whether anything would go, let every view on screen claim
 /// what it shows, then purge.
-async fn tick(db: &Arc<DB>, eviction: Eviction, cx: &mut AsyncApp) {
-    if !cx.update(|cx| peers_reachable(cx)) {
+async fn tick(session: &Session, eviction: Eviction, cx: &mut AsyncApp) {
+    if !cx.update(|cx| peers_reachable(session, cx)) {
         return;
     }
     let due = {
-        let db = db.clone();
+        let db = session.db().clone();
         cx.background_executor()
             .spawn(async move { due(&db, eviction, Instant::now()) })
             .await
@@ -89,14 +94,14 @@ async fn tick(db: &Arc<DB>, eviction: Eviction, cx: &mut AsyncApp) {
         return;
     }
     cx.update(|cx| {
-        crate::temporal::samples::touch_selected(Instant::now(), cx);
+        crate::temporal::samples::touch_selected(session, Instant::now(), cx);
         cx.refresh_windows();
     });
     cx.background_executor().timer(SETTLE).await;
-    if !cx.update(|cx| peers_reachable(cx)) {
+    if !cx.update(|cx| peers_reachable(session, cx)) {
         return;
     }
-    let db = db.clone();
+    let db = session.db().clone();
     let evicted = cx
         .background_executor()
         .spawn(async move { purge(&db, eviction, Instant::now()) })
@@ -138,17 +143,16 @@ fn purge(db: &DB, eviction: Eviction, now: Instant) -> Evicted {
     }
 }
 
-fn peers_reachable(cx: &App) -> bool {
-    crate::connections::try_global(cx).is_some_and(|store| {
-        peers_can_refetch(
-            store
-                .read(cx)
-                .active()
-                .iter()
-                .filter(|conn| !conn.is_refused())
-                .map(|conn| (conn.status(), conn.fetches_history())),
-        )
-    })
+fn peers_reachable(session: &Session, cx: &App) -> bool {
+    peers_can_refetch(
+        session
+            .connections()
+            .read(cx)
+            .active()
+            .iter()
+            .filter(|conn| !conn.is_refused())
+            .map(|conn| (conn.status(), conn.fetches_history())),
+    )
 }
 
 /// Whether history evicted now could be fetched back: at least one

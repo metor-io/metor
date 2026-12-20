@@ -73,6 +73,7 @@ mod temporal_tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
+        let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
         cx.update(|cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
             cx.set_global(crate::config::PanelConfig::default());
@@ -80,8 +81,8 @@ mod temporal_tests {
                 font_family: "monospace".into(),
                 ..Default::default()
             });
-            temporal::TemporalController::init(db, cx);
             temporal::dispatch(
+                &session,
                 temporal::TimeAction::Seek(temporal::TimeExpr::fixed(
                     metor_proto::types::Timestamp(50_000_000),
                 )),
@@ -89,6 +90,7 @@ mod temporal_tests {
             )
             .unwrap();
             temporal::dispatch(
+                &session,
                 temporal::TimeAction::Range(temporal::TimeRangeSpec::fixed(
                     metor_proto::types::Timestamp(0)..metor_proto::types::Timestamp(100_000_000),
                 )),
@@ -97,7 +99,7 @@ mod temporal_tests {
             .unwrap();
         });
         let (inspector, cx) = cx.add_window_view(|_, cx| {
-            let rows = temporal::picker::editor(Target::Range, cx);
+            let rows = temporal::picker::editor(Target::Range, &session, cx);
             Inspector::new(
                 rows,
                 InspectorMode::Anchored(gpui::point(px(40.0), px(40.0))),
@@ -121,7 +123,7 @@ mod temporal_tests {
                 .expect("timeline painted");
             assert!(area.origin.y >= i.bounds().unwrap().bottom());
             assert!(f32::from(area.size.height) <= 31.0);
-            (area, temporal::config(cx))
+            (area, temporal::config(&session, cx))
         });
         // An immediate readout must also draw inside the inspector's deferred
         // layer, before a range drag takes ownership of the pointer.
@@ -153,13 +155,13 @@ mod temporal_tests {
                 !i.dismissed,
                 "clicking the companion stays within the menu group"
             );
-            assert_ne!(temporal::config(cx).range, before.range);
-            assert_eq!(temporal::config(cx).view, before.view);
+            assert_ne!(temporal::config(&session, cx).range, before.range);
+            assert_eq!(temporal::config(&session, cx).view, before.view);
             assert!(!i.query().contains("+00:00"));
             assert_eq!(
                 temporal::model::parse_range(i.query(), &temporal::model::ParseContext::utc())
                     .unwrap(),
-                temporal::config(cx).range,
+                temporal::config(&session, cx).range,
             );
         });
     }
@@ -171,12 +173,13 @@ mod temporal_tests {
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
             metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
-            temporal::TemporalController::init(db, cx);
+            let session = crate::Session::new(db, cx);
             for mode in [
                 InspectorMode::Centered,
                 InspectorMode::Anchored(gpui::point(px(20.0), px(20.0))),
             ] {
                 temporal::dispatch(
+                    &session,
                     temporal::TimeAction::Range(temporal::TimeRangeSpec::fixed(
                         metor_proto::types::Timestamp(0)
                             ..metor_proto::types::Timestamp(100_000_000),
@@ -184,7 +187,7 @@ mod temporal_tests {
                     cx,
                 )
                 .unwrap();
-                let rows = temporal::picker::editor(Target::Range, cx);
+                let rows = temporal::picker::editor(Target::Range, &session, cx);
                 let inspector = cx.new(|cx| Inspector::new(rows, mode, cx));
                 inspector.update(cx, |i, cx| {
                     let search = i.search_field_mut();
@@ -205,33 +208,39 @@ mod temporal_tests {
                     search.cursor = search.text.len();
                     search.mark = search.cursor;
                     i.handle_key_down(&key("m"), window, cx);
-                    assert_eq!(temporal::config(cx).range.start.offset, -150_000_000);
-                    let valid = temporal::config(cx);
+                    assert_eq!(
+                        temporal::config(&session, cx).range.start.offset,
+                        -150_000_000
+                    );
+                    let valid = temporal::config(&session, cx);
                     i.handle_key_down(&key("backspace"), window, cx);
                     assert_eq!(
-                        temporal::config(cx),
+                        temporal::config(&session, cx),
                         valid,
                         "incomplete duration keeps the last valid range"
                     );
                     i.handle_key_down(&key("tab"), window, cx);
-                    assert_eq!(temporal::config(cx), valid);
-                    let revision = cx.global::<temporal::TemporalRevision>().0;
+                    assert_eq!(temporal::config(&session, cx), valid);
+                    let revision = session.temporal().read(cx).published_revision;
                     i.handle_key_down(&key("enter"), window, cx);
                     assert_eq!(
-                        cx.global::<temporal::TemporalRevision>().0,
+                        session.temporal().read(cx).published_revision,
                         revision,
                         "Enter must not reapply the live edit"
                     );
                     assert!(i.dismissed);
-                    assert_eq!(temporal::config(cx).range.start.offset, -150_000_000);
+                    assert_eq!(
+                        temporal::config(&session, cx).range.start.offset,
+                        -150_000_000
+                    );
                 });
-                temporal::dispatch(temporal::TimeAction::Live, cx).unwrap();
-                let rows = temporal::picker::editor(Target::View, cx);
+                temporal::dispatch(&session, temporal::TimeAction::Live, cx).unwrap();
+                let rows = temporal::picker::editor(Target::View, &session, cx);
                 let inspector = cx.new(|cx| Inspector::new(rows, mode, cx));
                 inspector.update(cx, |i, cx| {
-                    let before = temporal::config(cx);
+                    let before = temporal::config(&session, cx);
                     i.set_query("2026-09-05 14:00:00 UTC", cx);
-                    let edited = temporal::config(cx);
+                    let edited = temporal::config(&session, cx);
                     assert_ne!(edited.view, before.view);
                     i.handle_key_down(
                         &KeyDownEvent {
@@ -244,7 +253,7 @@ mod temporal_tests {
                     );
                     assert!(i.dismissed);
                     assert_eq!(
-                        temporal::config(cx),
+                        temporal::config(&session, cx),
                         edited,
                         "Escape closes with the last applied value"
                     );

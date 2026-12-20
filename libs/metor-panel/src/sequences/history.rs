@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription, Task};
+use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task};
 use metor_db::{Component, DB, remote::HydratePriority};
 use metor_proto::types::{ComponentId, ComponentView, Timestamp};
 use metor_proto_wkt::SequenceChannelState;
@@ -19,6 +19,7 @@ use metor_proto_wkt::SequenceChannelState;
 use super::SequenceStore;
 use super::status::{code, text};
 use crate::data_binding::{component_extent, hydrate};
+use crate::hydration::Hydrators;
 
 /// Most entries kept per channel; the oldest go first.
 const MAX_ENTRIES: usize = 1000;
@@ -43,15 +44,13 @@ pub struct HistoryEntry {
 /// Every declared channel's message history.
 pub struct SequenceHistory {
     db: Arc<DB>,
+    hydrators: Hydrators,
     channels: Vec<ChannelLog>,
     next_seq: u64,
     /// Bumped on every change; a staleness stamp for observers.
     generation: u64,
     _registry: Subscription,
 }
-
-struct GlobalHistory(Entity<SequenceHistory>);
-impl Global for GlobalHistory {}
 
 /// The components one channel's history reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,25 +74,25 @@ struct ChannelLog {
 }
 
 impl SequenceHistory {
-    pub(super) fn init(store: Entity<SequenceStore>, cx: &mut App) {
+    /// The history that follows `store`'s channels.
+    pub(crate) fn new(
+        store: &Entity<SequenceStore>,
+        hydrators: Hydrators,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let db = store.read(cx).db().clone();
-        let history = cx.new(|cx| {
+        cx.new(|cx| {
             let mut this = Self {
                 db,
+                hydrators,
                 channels: Vec::new(),
                 next_seq: 0,
                 generation: 0,
-                _registry: cx.observe(&store, |this: &mut Self, store, cx| this.follow(&store, cx)),
+                _registry: cx.observe(store, |this: &mut Self, store, cx| this.follow(&store, cx)),
             };
-            this.follow(&store, cx);
+            this.follow(store, cx);
             this
-        });
-        cx.set_global(GlobalHistory(history));
-    }
-
-    /// The shared history, or `None` without a sequence store.
-    pub fn global(cx: &App) -> Option<Entity<Self>> {
-        cx.try_global::<GlobalHistory>().map(|g| g.0.clone())
+        })
     }
 
     pub fn generation(&self) -> u64 {
@@ -204,7 +203,13 @@ impl SequenceHistory {
                 let range =
                     Timestamp(extent.start.0.max(extent.end.0 - FETCH_WINDOW_US))..extent.end;
                 for component in [Some(&message), state.as_ref()].into_iter().flatten() {
-                    hydrate(component, range.clone(), HydratePriority::Visible, cx);
+                    hydrate(
+                        &self.hydrators,
+                        component,
+                        range.clone(),
+                        HydratePriority::Visible,
+                        cx,
+                    );
                 }
             }
         }

@@ -16,12 +16,10 @@
 //! that names them.
 
 use crate::theme::PanelThemeExt;
-use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, IntoElement, SharedString, Window, div, prelude::*,
 };
-use metor_db::DB;
 use metor_proto::types::ComponentId;
 use serde::{Deserialize, Serialize};
 
@@ -122,7 +120,7 @@ pub struct StateChip {
     #[facet(opaque)]
     bound: Option<ComponentId>,
     #[facet(opaque)]
-    db: Arc<DB>,
+    session: crate::Session,
     #[facet(opaque)]
     _binding_changes: gpui::Task<()>,
     #[facet(opaque)]
@@ -143,16 +141,21 @@ impl StateChip {
     /// component is an expression over it, so the chip's element selection
     /// rides the standard binding path and serializes back as the expression
     /// text with `element` 0.
-    pub fn from_config(cfg: &StateChipConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
+    pub fn from_config(
+        cfg: &StateChipConfig,
+        session: crate::Session,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let db = session.db().clone();
         let text = binding_text(cfg);
-        let source = crate::data_binding::Binding::from_text(&text, &db, cx);
+        let source = crate::data_binding::Binding::from_text(&text, &session, cx);
         let component_id = source.id();
 
         let name = binding::component_name(&db, component_id)
             .unwrap_or_else(|| SharedString::from(text.clone()));
-        let click = edit_click(db.clone(), component_id, name);
-        let apply = apply_click(db.clone(), component_id);
-        let strip = new_strip(db.clone(), component_id, click.clone(), apply.clone(), cx);
+        let click = edit_click(session.clone(), component_id, name);
+        let apply = apply_click(session.clone(), component_id);
+        let strip = new_strip(&session, component_id, click.clone(), apply.clone(), cx);
 
         Self {
             source,
@@ -175,7 +178,7 @@ impl StateChip {
             saved_component: SharedString::from(text),
             bound: Some(component_id),
             _binding_changes: crate::data_binding::watch_registrations(db.clone(), cx),
-            db,
+            session: session.clone(),
             strip,
             click,
             apply,
@@ -189,7 +192,7 @@ impl StateChip {
             // what gets saved. An expression's component is named by a
             // content hash and labelled with the text that made it, so what
             // round-trips is the text — a name would rehydrate onto nothing.
-            component: self.source.text(&self.db),
+            component: self.source.text(self.session.db()),
             element: 0,
             label: self.label.as_ref().map(|l| l.to_string()),
             states: self
@@ -217,20 +220,24 @@ impl StateChip {
     /// between two components that share an encoding (a commanded mode and
     /// the reported one) is the reason to edit the binding at all.
     pub(crate) fn rebind(&mut self, cx: &mut Context<Self>) {
-        self.source.resolve(&self.db, cx);
+        self.source.resolve(&self.session, cx);
         if self.bound == Some(self.source.id()) {
             return;
         }
         self.bound = Some(self.source.id());
         let component_id = self.source.id();
 
-        if let Some(name) = binding::component_name(&self.db, component_id) {
+        if let Some(name) = binding::component_name(self.session.db(), component_id) {
             self.saved_component = name;
         }
-        self.click = edit_click(self.db.clone(), component_id, self.saved_component.clone());
-        self.apply = apply_click(self.db.clone(), component_id);
+        self.click = edit_click(
+            self.session.clone(),
+            component_id,
+            self.saved_component.clone(),
+        );
+        self.apply = apply_click(self.session.clone(), component_id);
         self.strip = new_strip(
-            self.db.clone(),
+            &self.session,
             component_id,
             self.click.clone(),
             self.apply.clone(),
@@ -243,8 +250,8 @@ impl StateChip {
     /// a chip again.
     fn refresh_feed(&mut self, cx: &mut Context<Self>) {
         let want = (self.style == StateChipStyle::Toggle).then(|| self.source.id());
-        let db = self.db.clone();
-        self.feed.follow(want, &db, cx, |chip| &mut chip.feed);
+        self.feed
+            .follow(want, &self.session, cx, |chip| &mut chip.feed);
     }
 
     /// Whether a click may command the bound component right now: the
@@ -252,8 +259,8 @@ impl StateChip {
     /// past can't be commanded), and the binding names a real component —
     /// an expression's output is computed here, not commandable there.
     fn writable(&self, cx: &App) -> bool {
-        !crate::inspector::edits::pending_edits(cx).locked
-            && crate::temporal::is_live(cx)
+        !crate::inspector::edits::pending_edits(&self.session, cx).locked
+            && crate::temporal::is_live(&self.session, cx)
             && !self.source.is_unbound()
             && self.source.expression_text().is_none()
     }
@@ -266,13 +273,14 @@ impl StateChip {
         }
         let id = self.source.id();
         let Some(prim) = self
-            .db
+            .session
+            .db()
             .with_state(|s| s.get_component(id).map(|c| c.schema.prim_type))
         else {
             return;
         };
         let value = TypedScalar::from_f64(code, prim).into();
-        if crate::inspector::edits::command_element(&self.db, id, 0, value) {
+        if crate::inspector::edits::command_element(self.session.db(), id, 0, value) {
             cx.notify();
         }
     }
@@ -446,15 +454,21 @@ pub(crate) fn element_binding_text(component: &str, element: usize) -> String {
 }
 
 fn new_strip(
-    db: Arc<DB>,
+    session: &crate::Session,
     component_id: ComponentId,
     click: StripClick,
     apply: StripClick,
     cx: &mut Context<StateChip>,
 ) -> Entity<ComponentValueStrip> {
-    let behavior = behavior_with(cx, component_id, click, apply);
+    let behavior = behavior_with(cx, session, component_id, click, apply);
     cx.new(|cx| {
-        ComponentValueStrip::new(db.clone(), component_id, StripStyle::boxes(), behavior, cx)
+        ComponentValueStrip::new(
+            session.clone(),
+            component_id,
+            StripStyle::boxes(),
+            behavior,
+            cx,
+        )
     })
 }
 
@@ -481,7 +495,13 @@ impl Render for StateChip {
 impl StateChip {
     fn render_chip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let style = self.style(cx);
-        let behavior = behavior_with(cx, self.source.id(), self.click.clone(), self.apply.clone());
+        let behavior = behavior_with(
+            cx,
+            &self.session,
+            self.source.id(),
+            self.click.clone(),
+            self.apply.clone(),
+        );
         self.strip.update(cx, |strip, cx| {
             strip.set_style(style, cx);
             strip.set_behavior(behavior, cx);

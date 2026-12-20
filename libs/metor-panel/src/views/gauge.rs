@@ -25,13 +25,11 @@
 
 use crate::theme::PanelThemeExt;
 use std::f32::consts::FRAC_PI_2;
-use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, Font, Hsla, IntoElement, PathBuilder, Pixels, Point, SharedString,
     TextAlign, TextRun, Window, canvas, div, point, prelude::*, px,
 };
-use metor_db::DB;
 use serde::{Deserialize, Serialize};
 
 use super::binding::{
@@ -200,11 +198,12 @@ impl ScalarInstrument for Gauge {
 }
 
 impl Gauge {
-    pub fn from_config(cfg: &GaugeConfig, db: Arc<DB>, cx: &mut Context<Self>) -> Self {
-        let source = crate::data_binding::Binding::from_text(&cfg.component, &db, cx);
+    pub fn from_config(cfg: &GaugeConfig, session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let db = session.db().clone();
+        let source = crate::data_binding::Binding::from_text(&cfg.component, &session, cx);
         let at = ElementRef::new(source.id(), cfg.element);
         let meta = component_meta(&db, at.component);
-        let mut live = LiveBinding::new(at, db, cx);
+        let mut live = LiveBinding::new(at, session.clone(), cx);
         stream_scalar(&mut live, at, cfg.label.is_some(), cfg.unit.is_some(), cx);
         Self {
             label: cfg
@@ -252,7 +251,7 @@ impl Gauge {
         GaugeConfig {
             // An expression's component is named by a content hash, so what
             // round-trips is the text of whatever is bound now.
-            component: self.source.text(&self.live.db),
+            component: self.source.text(self.live.db()),
             element: self.element,
             label: Some(self.label.to_string()),
             min: self.min,
@@ -785,7 +784,7 @@ impl Render for Gauge {
         let (min, max) = (self.min, self.max);
         // The value arc takes the alarm's color while one is raised, so the
         // dial says "out of family" even where the wash is easy to miss.
-        let color = binding::active_severity(at, cx)
+        let color = binding::active_severity(at, &self.live.session, cx)
             .map(|s| theme.alarm_color(crate::alarms::severity_index(s)))
             .unwrap_or(self.color);
         let style = self.style;
@@ -797,11 +796,11 @@ impl Render for Gauge {
         let dash_color = Theme::dim(theme.text_secondary, DASH_ALPHA);
         let hub_color = theme.text_primary;
         let text_color = theme.text_primary;
-        let tint = binding::alarm_tint(at, cx);
+        let tint = binding::alarm_tint(at, &self.live.session, cx);
         let span = self.live.value.map(|v| fill_span(v, min, max));
         let needle = self.live.value.and_then(|v| scale_position(v, min, max));
         let marks: Vec<(f32, Hsla)> = if self.show_limits {
-            binding::limit_marks(at, cx)
+            binding::limit_marks(at, &self.live.session, cx)
                 .into_iter()
                 .filter_map(|(v, c)| super::meter::limit_position(v, min, max).map(|t| (t, c)))
                 .collect()

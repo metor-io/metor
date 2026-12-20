@@ -1,4 +1,4 @@
-//! Streaming log viewer over the global [`LogStore`](crate::logs::LogStore):
+//! Streaming log viewer over a session's [`LogStore`](crate::logs::LogStore):
 //! a virtualized table of every [`LogEvent`] off the downlink, filtered by
 //! minimum level and source, with a follow-the-tail mode.
 //!
@@ -13,7 +13,7 @@ use gpui::{
 };
 use metor_proto_wkt::LogLevel;
 
-use crate::logs::{self, LogState};
+use crate::logs::{LogState, LogStore};
 use crate::views::format::format_time;
 use metor_gpui::table::{self, Column, ColumnSort, Table, TableDelegate};
 use metor_gpui::{Theme, theme};
@@ -67,20 +67,22 @@ pub struct LogView {
     pub follow: bool,
     #[facet(opaque)]
     table: Entity<Table<LogDelegate>>,
+    #[facet(opaque)]
+    session: crate::Session,
 }
 
 impl LogView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        if let Some(store) = logs::try_global(cx) {
-            cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        }
+    pub fn new(session: crate::Session, cx: &mut Context<Self>) -> Self {
+        let store = session.logs().clone();
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let weak = cx.weak_entity();
-        let table = cx.new(|_| Table::new(LogDelegate::new(weak)));
+        let table = cx.new(|_| Table::new(LogDelegate::new(weak, store)));
         Self {
             min_level: LevelFilter::default(),
             source: String::new(),
             follow: true,
             table,
+            session,
         }
     }
 
@@ -134,18 +136,18 @@ impl LogView {
 impl Render for LogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let store = logs::try_global(cx);
+        let store = self.session.logs().clone();
 
         // Refresh the delegate's filtered index when the store grew or a
         // filter changed, then chase the tail if follow is on.
-        let mut counts = [0usize; 5];
-        let mut source_known = true;
-        if let Some(store) = &store {
+        let (counts, source_known) = {
             let state = store.read(cx).state();
-            counts = state.counts_by_level();
-            source_known = self.source.is_empty() || state.sources().any(|s| s == self.source);
-        }
-        if let Some(store) = store.clone() {
+            (
+                state.counts_by_level(),
+                self.source.is_empty() || state.sources().any(|s| s == self.source),
+            )
+        };
+        {
             let follow = self.follow;
             let min = self.min_level;
             let source = self.source.clone();
@@ -235,18 +237,7 @@ impl Render for LogView {
                 })),
         );
 
-        let body: AnyElement = if store.is_some() {
-            self.table.clone().into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .text_color(theme.text_tertiary)
-                .child("Log store unavailable")
-                .into_any_element()
-        };
+        let body = self.table.clone().into_any_element();
 
         div()
             .size_full()
@@ -296,15 +287,17 @@ const COL_MESSAGE: usize = 3;
 /// Table delegate: a filtered index of store sequence numbers.
 pub struct LogDelegate {
     view: WeakEntity<LogView>,
+    store: Entity<LogStore>,
     seqs: Vec<u64>,
     /// `(store.pushed, floor, source)` the index was built against.
     built: (u64, LogLevel, String),
 }
 
 impl LogDelegate {
-    fn new(view: WeakEntity<LogView>) -> Self {
+    fn new(view: WeakEntity<LogView>, store: Entity<LogStore>) -> Self {
         Self {
             view,
+            store,
             seqs: Vec::new(),
             built: (0, LogLevel::Trace, String::new()),
         }
@@ -360,10 +353,7 @@ impl TableDelegate for LogDelegate {
         cx: &mut Context<Table<Self>>,
     ) -> AnyElement {
         let theme = theme(cx);
-        let Some(store) = logs::try_global(cx) else {
-            return div().into_any_element();
-        };
-        let store = store.read(cx);
+        let store = self.store.read(cx);
         // A seq the ring has since evicted paints empty; the next refresh
         // drops its row.
         let Some(rec) = self.seqs.get(row_ix).and_then(|&s| store.state().by_seq(s)) else {

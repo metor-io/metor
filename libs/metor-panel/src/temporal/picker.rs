@@ -3,6 +3,7 @@ use super::{
     TemporalConfig, TimeAction, TimeExpr, TimeRangeSpec,
     model::{self, ParseContext},
 };
+use crate::Session;
 use crate::inspector::rows::header::HeaderRow;
 use crate::inspector::{
     InspectorMode, InspectorRequest,
@@ -99,20 +100,22 @@ impl Target {
     }
 }
 
-pub(crate) fn editor(target: Target, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let config = super::config(cx);
+pub(crate) fn editor(target: Target, session: &Session, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let config = super::config(session, cx);
     let now = Timestamp::now();
-    let context = ParseContext::new(&config.timezone, now, super::view_time(cx).unwrap_or(now))
-        .unwrap_or_else(|_| ParseContext::utc());
+    let context = ParseContext::new(
+        &config.timezone,
+        now,
+        super::view_time(session, cx).unwrap_or(now),
+    )
+    .unwrap_or_else(|_| ParseContext::utc());
     let base = Rc::new(RefCell::new(config.clone()));
     let provider = Provider {
         target,
         context,
         base,
-        initial: super::snapshot(cx).map_or_else(
-            || target.text(&config),
-            |s| target.edit_text(&config, &s.context),
-        ),
+        session: session.clone(),
+        initial: target.edit_text(&config, &super::snapshot(session, cx).context),
         initial_exact: target.text(&config),
         local: None,
         notice: None,
@@ -124,24 +127,31 @@ pub(crate) fn editor(target: Target, cx: &App) -> Vec<Box<dyn InspectorRow>> {
 }
 
 /// Per-panel overrides use the same parser, completions, and explicit commit row.
-pub(crate) fn local_range(current: &str, set: RangeSetter, cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let mut config = super::config(cx);
+pub(crate) fn local_range(
+    current: &str,
+    set: RangeSetter,
+    session: &Session,
+    cx: &App,
+) -> Vec<Box<dyn InspectorRow>> {
+    let mut config = super::config(session, cx);
     let now = Timestamp::now();
-    let context = ParseContext::new(&config.timezone, now, super::view_time(cx).unwrap_or(now))
-        .unwrap_or_else(|_| ParseContext::utc());
+    let context = ParseContext::new(
+        &config.timezone,
+        now,
+        super::view_time(session, cx).unwrap_or(now),
+    )
+    .unwrap_or_else(|_| ParseContext::utc());
     config.range = current
         .parse::<crate::views::time_series::TimeRangeBehavior>()
         .map(TimeRangeSpec::from)
         .unwrap_or(config.range);
     let initial_exact = config.range.to_string();
-    let initial = super::snapshot(cx).map_or_else(
-        || initial_exact.clone(),
-        |s| Target::Range.edit_text(&config, &s.context),
-    );
+    let initial = Target::Range.edit_text(&config, &super::snapshot(session, cx).context);
     vec![Box::new(Provider {
         target: Target::Range,
         context,
         base: Rc::new(RefCell::new(config)),
+        session: session.clone(),
         initial_exact,
         initial,
         local: Some(set),
@@ -150,29 +160,31 @@ pub(crate) fn local_range(current: &str, set: RangeSetter, cx: &App) -> Vec<Box<
     })]
 }
 
-fn navigation(target: Target, cx: &App) -> Box<dyn InspectorRow> {
-    let row = NavRow::new(
-        target.label(),
-        summary(target, cx),
-        Box::new(move |cx| editor(target, cx)),
-    );
+fn navigation(target: Target, session: &Session, cx: &App) -> Box<dyn InspectorRow> {
+    let row = NavRow::new(target.label(), summary(target, session, cx), {
+        let session = session.clone();
+        Box::new(move |cx| editor(target, &session, cx))
+    });
     if target != Target::View {
         return Box::new(row);
     }
     let cache = RefCell::new(None::<gpui::Entity<crate::views::Timeline>>);
+    let session = session.clone();
     Box::new(row.with_accessory(Box::new(move |cx| {
         let mut cache = cache.borrow_mut();
         let entity = if let Some(entity) = &*cache {
             entity.clone()
         } else {
-            let db = super::controller(cx)?.read(cx).db.clone();
-            let edit = Arc::new(|action: TimeAction, _: &mut Window, cx: &mut App| {
-                // The overview edits in place, keeping the same menu and drag target.
-                let _ = apply_action(action, cx);
+            let edit = Arc::new({
+                let session = session.clone();
+                move |action: TimeAction, _: &mut Window, cx: &mut App| {
+                    // The overview edits in place, keeping the same menu and drag target.
+                    let _ = apply_action(&session, action, cx);
+                }
             });
             let entity = cx.new(|cx| {
                 crate::views::Timeline::preview(
-                    db,
+                    session.clone(),
                     crate::views::timeline::EditTarget::Both,
                     edit,
                     cx,
@@ -191,11 +203,9 @@ fn navigation(target: Target, cx: &App) -> Box<dyn InspectorRow> {
     })))
 }
 
-fn summary(target: Target, cx: &App) -> String {
-    let config = super::config(cx);
-    let Some(snapshot) = super::snapshot(cx) else {
-        return target.text(&config);
-    };
+fn summary(target: Target, session: &Session, cx: &App) -> String {
+    let config = super::config(session, cx);
+    let snapshot = super::snapshot(session, cx);
     if target == Target::Range {
         return super::display::range(config.range, &config, &snapshot.context);
     }
@@ -221,15 +231,19 @@ fn summary(target: Target, cx: &App) -> String {
     target.text(&config)
 }
 
-pub(crate) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
-    let mut rows = vec![navigation(Target::View, cx), navigation(Target::Range, cx)];
+pub(crate) fn rows(session: &Session, cx: &App) -> Vec<Box<dyn InspectorRow>> {
+    let mut rows = vec![
+        navigation(Target::View, session, cx),
+        navigation(Target::Range, session, cx),
+    ];
     for (label, action) in transport_actions() {
-        rows.push(action_row(label, action));
+        rows.push(action_row(label, action, session));
     }
+    let session = session.clone();
     rows.push(Box::new(NavRow::new(
         "More time settings",
         "",
-        Box::new(|cx| {
+        Box::new(move |cx| {
             [
                 Target::Start,
                 Target::End,
@@ -242,7 +256,7 @@ pub(crate) fn rows(cx: &App) -> Vec<Box<dyn InspectorRow>> {
                 Target::Step,
             ]
             .into_iter()
-            .map(|t| navigation(t, cx))
+            .map(|t| navigation(t, &session, cx))
             .collect()
         }),
     )));
@@ -265,29 +279,36 @@ fn transport_actions() -> Vec<(&'static str, TimeAction)> {
     ]
 }
 
-pub(crate) fn plot_actions(x: (f64, f64)) -> Vec<Box<dyn InspectorRow>> {
+pub(crate) fn plot_actions(x: (f64, f64), session: &Session) -> Vec<Box<dyn InspectorRow>> {
     vec![
         action_row(
             "Use this zoom as global time range",
             TimeAction::Range(TimeRangeSpec::fixed(
                 Timestamp(x.0 as i64)..Timestamp(x.1 as i64),
             )),
+            session,
         ),
-        action_row("Sync all plots to global range", TimeAction::SyncPlots),
+        action_row(
+            "Sync all plots to global range",
+            TimeAction::SyncPlots,
+            session,
+        ),
     ]
 }
 
 pub(crate) fn open_plot_actions(
     x: (f64, f64),
     position: gpui::Point<gpui::Pixels>,
+    session: &Session,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut rows = plot_actions(x);
+    let mut rows = plot_actions(x, session);
+    let session = session.clone();
     rows.push(Box::new(NavRow::new(
         "Time controls",
         "",
-        Box::new(self::rows),
+        Box::new(move |cx| self::rows(&session, cx)),
     )));
     if let Some(open) = crate::inspector::open_inspector(cx) {
         open(
@@ -302,21 +323,28 @@ pub(crate) fn open_plot_actions(
     cx.stop_propagation();
 }
 
-fn action_row(label: &str, action: TimeAction) -> Box<dyn InspectorRow> {
+fn action_row(label: &str, action: TimeAction, session: &Session) -> Box<dyn InspectorRow> {
+    let session = session.clone();
     Box::new(CommandRow::action(
         SharedString::from(label.to_string()),
-        Arc::new(move |_, cx| match super::dispatch(action.clone(), cx) {
-            Ok(()) => RowAction::Dismiss,
-            Err(error) => RowAction::Cascade(vec![Box::new(HeaderRow::new(error))]),
-        }),
+        Arc::new(
+            move |_, cx| match super::dispatch(&session, action.clone(), cx) {
+                Ok(()) => RowAction::Dismiss,
+                Err(error) => RowAction::Cascade(vec![Box::new(HeaderRow::new(error))]),
+            },
+        ),
     ))
 }
 
+/// Open the time controls for the session `window` shows.
 pub(crate) fn open(target: Option<Target>, mode: InspectorMode, window: &mut Window, cx: &mut App) {
+    let Some(session) = Session::of_window(window, cx) else {
+        return;
+    };
     if let Some(open) = crate::inspector::open_inspector(cx) {
         open(
             InspectorRequest {
-                rows: target.map_or_else(|| rows(cx), |t| editor(t, cx)),
+                rows: target.map_or_else(|| rows(&session, cx), |t| editor(t, &session, cx)),
                 mode,
             },
             window,
@@ -331,10 +359,16 @@ pub(crate) fn register(cx: &mut App) {
         cx,
         Category::Custom("Time".into()),
         Arc::new(|cx| {
+            let Some(session) = Session::active(cx) else {
+                return Vec::new();
+            };
             let mut items = vec![InspectionItem::SubMenu {
                 label: "Time controls".into(),
                 summary: "".into(),
-                build: Arc::new(rows),
+                build: Arc::new({
+                    let session = session.clone();
+                    move |cx| rows(&session, cx)
+                }),
             }];
             for target in [
                 Target::View,
@@ -346,16 +380,22 @@ pub(crate) fn register(cx: &mut App) {
             ] {
                 items.push(InspectionItem::SubMenu {
                     label: format!("Time: {}…", target.label()).into(),
-                    summary: summary(target, cx).into(),
-                    build: Arc::new(move |cx| editor(target, cx)),
+                    summary: summary(target, &session, cx).into(),
+                    build: Arc::new({
+                        let session = session.clone();
+                        move |cx| editor(target, &session, cx)
+                    }),
                 });
             }
             for (label, action) in transport_actions() {
                 items.push(InspectionItem::Command {
                     label: format!("Time: {label}").into(),
-                    callback: Arc::new(move |window, cx| {
-                        if super::dispatch(action.clone(), cx).is_err() {
-                            open(None, InspectorMode::Centered, window, cx);
+                    callback: Arc::new({
+                        let session = session.clone();
+                        move |window, cx| {
+                            if super::dispatch(&session, action.clone(), cx).is_err() {
+                                open(None, InspectorMode::Centered, window, cx);
+                            }
                         }
                     }),
                 });
@@ -374,23 +414,22 @@ struct Provider {
     initial: String,
     initial_exact: String,
     local: Option<RangeSetter>,
+    session: Session,
     notice: Option<String>,
     accessory: Rc<RefCell<Option<(gpui::Entity<crate::views::Timeline>, String, u64)>>>,
 }
 /// Avoid restarting playback or re-resolving an unchanged expression on finish.
-fn apply_action(action: TimeAction, cx: &mut App) -> Result<(), String> {
-    let current = super::config(cx);
+fn apply_action(session: &Session, action: TimeAction, cx: &mut App) -> Result<(), String> {
+    let current = super::config(session, cx);
     let unchanged = match &action {
         TimeAction::Range(range) => *range == current.range,
-        TimeAction::Seek(time) => {
-            *time == current.view && !super::snapshot(cx).is_some_and(|s| s.playing)
-        }
+        TimeAction::Seek(time) => *time == current.view && !super::snapshot(session, cx).playing,
         _ => false,
     };
     if unchanged {
         Ok(())
     } else {
-        super::dispatch(action, cx)
+        super::dispatch(session, action, cx)
     }
 }
 
@@ -403,14 +442,14 @@ impl Provider {
             )
     }
     fn apply_edit(&self, query: &str, cx: &mut App) {
-        if !self.live() || self.conflict(&super::config(cx)) {
+        if !self.live() || self.conflict(&super::config(&self.session, cx)) {
             return;
         }
         if let Ok((action, _)) = self.action(query, cx)
-            && apply_action(action, cx).is_ok()
+            && apply_action(&self.session, action, cx).is_ok()
         {
             // Our own live changes must not look like an external edit on Enter.
-            *self.base.borrow_mut() = super::config(cx);
+            *self.base.borrow_mut() = super::config(&self.session, cx);
         }
     }
 
@@ -421,8 +460,8 @@ impl Provider {
         } else {
             query
         };
-        let snapshot = super::snapshot(cx).ok_or("Time controller unavailable")?;
-        let config = super::config(cx);
+        let snapshot = super::snapshot(&self.session, cx);
+        let config = super::config(&self.session, cx);
         let expanded = if matches!(
             self.target,
             Target::View | Target::Range | Target::Start | Target::End
@@ -437,130 +476,130 @@ impl Provider {
             query.to_string()
         };
         let query = expanded.as_str();
-        let (action, preview) = match self.target {
-            Target::View => {
-                let expr = model::parse_instant(query, &self.context, false)?;
-                let t = expr.resolve(&snapshot.context)?;
-                (
-                    TimeAction::Seek(expr),
-                    format!(
-                        "{} · {}",
-                        super::display::label(t, cx),
-                        if expr == TimeExpr::LIVE {
-                            "Live"
+        let (action, preview) =
+            match self.target {
+                Target::View => {
+                    let expr = model::parse_instant(query, &self.context, false)?;
+                    let t = expr.resolve(&snapshot.context)?;
+                    (
+                        TimeAction::Seek(expr),
+                        format!(
+                            "{} · {}",
+                            super::display::label(t, &self.session, cx),
+                            if expr == TimeExpr::LIVE {
+                                "Live"
+                            } else {
+                                "pauses view time"
+                            }
+                        ),
+                    )
+                }
+                Target::Range | Target::Start | Target::End => {
+                    let range = match self.target {
+                        Target::Start => TimeRangeSpec {
+                            start: model::parse_instant(query, &self.context, true)?,
+                            end: config.range.end,
+                        },
+                        Target::End => TimeRangeSpec {
+                            start: config.range.start,
+                            end: model::parse_instant(query, &self.context, true)?,
+                        },
+                        _ => model::parse_range(query, &self.context)?,
+                    };
+                    let r = range.resolve(&snapshot.context)?;
+                    (
+                        TimeAction::Range(range),
+                        format!(
+                            "{} → {}",
+                            super::display::label(r.start, &self.session, cx),
+                            super::display::label(r.end, &self.session, cx)
+                        ),
+                    )
+                }
+                Target::Format => {
+                    let display = match query.trim().to_ascii_lowercase().as_str() {
+                        "timestamp" | "absolute" => super::TimeDisplay::Timestamp,
+                        "elapsed / t0" | "elapsed" | "offset" | "t0" => super::TimeDisplay::Elapsed,
+                        _ => return Err("Choose timestamp or elapsed / T0".into()),
+                    };
+                    let mut preview_config = config.clone();
+                    preview_config.display = display;
+                    let preview = snapshot
+                        .context
+                        .view
+                        .map(|t| super::display::timestamp(t, &preview_config, &snapshot.context))
+                        .unwrap_or_else(|| "No selected time".into());
+                    (TimeAction::Display(display), preview)
+                }
+                Target::T0 => {
+                    let t0 = match super::T0::named(query) {
+                        Some(t0) => t0,
+                        None => super::T0::Fixed(
+                            model::parse_instant(query, &self.context, true)?
+                                .resolve(&snapshot.context)?
+                                .0,
+                        ),
+                    };
+                    let preview = match t0 {
+                        super::T0::Session => "Zero at the start of this session",
+                        super::T0::DataStart => "Zero follows data start",
+                        super::T0::RangeStart => "Zero at the left edge of the range",
+                        super::T0::RangeEnd => "Zero at the right edge; earlier times read T-",
+                        super::T0::Fixed(_) => "Fixed zero; selected time stays unchanged",
+                    };
+                    (TimeAction::T0(t0), preview.into())
+                }
+                Target::Zone => {
+                    ParseContext::new(query.trim(), Timestamp::now(), Timestamp::now())?;
+                    (
+                        TimeAction::Timezone(query.trim().into()),
+                        "Display timezone; committed instants remain unchanged".into(),
+                    )
+                }
+                Target::Scope => (
+                    TimeAction::Scope(if query.trim() == "all" {
+                        String::new()
+                    } else {
+                        query.trim().into()
+                    }),
+                    "Component-name prefix; all selects the complete session".into(),
+                ),
+                Target::Clock => {
+                    let id = self.session.temporal().read(cx).clock_source(
+                        if query.trim() == "wall" {
+                            "session"
                         } else {
-                            "pauses view time"
-                        }
-                    ),
-                )
-            }
-            Target::Range | Target::Start | Target::End => {
-                let range = match self.target {
-                    Target::Start => TimeRangeSpec {
-                        start: model::parse_instant(query, &self.context, true)?,
-                        end: config.range.end,
-                    },
-                    Target::End => TimeRangeSpec {
-                        start: config.range.start,
-                        end: model::parse_instant(query, &self.context, true)?,
-                    },
-                    _ => model::parse_range(query, &self.context)?,
-                };
-                let r = range.resolve(&snapshot.context)?;
-                (
-                    TimeAction::Range(range),
-                    format!(
-                        "{} → {}",
-                        super::display::label(r.start, cx),
-                        super::display::label(r.end, cx)
-                    ),
-                )
-            }
-            Target::Format => {
-                let display = match query.trim().to_ascii_lowercase().as_str() {
-                    "timestamp" | "absolute" => super::TimeDisplay::Timestamp,
-                    "elapsed / t0" | "elapsed" | "offset" | "t0" => super::TimeDisplay::Elapsed,
-                    _ => return Err("Choose timestamp or elapsed / T0".into()),
-                };
-                let mut preview_config = config.clone();
-                preview_config.display = display;
-                let preview = snapshot
-                    .context
-                    .view
-                    .map(|t| super::display::timestamp(t, &preview_config, &snapshot.context))
-                    .unwrap_or_else(|| "No selected time".into());
-                (TimeAction::Display(display), preview)
-            }
-            Target::T0 => {
-                let t0 = match super::T0::named(query) {
-                    Some(t0) => t0,
-                    None => super::T0::Fixed(
-                        model::parse_instant(query, &self.context, true)?
-                            .resolve(&snapshot.context)?
-                            .0,
-                    ),
-                };
-                let preview = match t0 {
-                    super::T0::Session => "Zero at the start of this session",
-                    super::T0::DataStart => "Zero follows data start",
-                    super::T0::RangeStart => "Zero at the left edge of the range",
-                    super::T0::RangeEnd => "Zero at the right edge; earlier times read T-",
-                    super::T0::Fixed(_) => "Fixed zero; selected time stays unchanged",
-                };
-                (TimeAction::T0(t0), preview.into())
-            }
-            Target::Zone => {
-                ParseContext::new(query.trim(), Timestamp::now(), Timestamp::now())?;
-                (
-                    TimeAction::Timezone(query.trim().into()),
-                    "Display timezone; committed instants remain unchanged".into(),
-                )
-            }
-            Target::Scope => (
-                TimeAction::Scope(if query.trim() == "all" {
-                    String::new()
-                } else {
-                    query.trim().into()
-                }),
-                "Component-name prefix; all selects the complete session".into(),
-            ),
-            Target::Clock => {
-                let id = super::controller(cx)
-                    .ok_or("Time controller unavailable")?
-                    .read(cx)
-                    .clock_source(if query.trim() == "wall" {
-                        "session"
-                    } else {
-                        query.trim()
-                    })?;
-                (
-                    if query.trim() == "wall" {
-                        TimeAction::WallClock
-                    } else {
-                        TimeAction::Clock(id)
-                    },
-                    "Live follows telemetry timestamps; wall selects the computer clock".into(),
-                )
-            }
-            Target::Rate => {
-                let rate: f64 = query
-                    .trim()
-                    .trim_end_matches(['x', '×'])
-                    .parse()
-                    .map_err(|_| "Enter a speed such as 2x")?;
-                if !rate.is_finite() || rate <= 0.0 || rate > 100.0 {
-                    return Err("Rate must be greater than zero and at most 100x".into());
+                            query.trim()
+                        },
+                    )?;
+                    (
+                        if query.trim() == "wall" {
+                            TimeAction::WallClock
+                        } else {
+                            TimeAction::Clock(id)
+                        },
+                        "Live follows telemetry timestamps; wall selects the computer clock".into(),
+                    )
                 }
-                (TimeAction::Rate(rate), format!("{rate}× recorded time"))
-            }
-            Target::Step => {
-                let step = model::duration(query)?;
-                if step <= 0 {
-                    return Err("Step must be positive".into());
+                Target::Rate => {
+                    let rate: f64 = query
+                        .trim()
+                        .trim_end_matches(['x', '×'])
+                        .parse()
+                        .map_err(|_| "Enter a speed such as 2x")?;
+                    if !rate.is_finite() || rate <= 0.0 || rate > 100.0 {
+                        return Err("Rate must be greater than zero and at most 100x".into());
+                    }
+                    (TimeAction::Rate(rate), format!("{rate}× recorded time"))
                 }
-                (TimeAction::StepSize(step), model::format_duration(step))
-            }
-        };
+                Target::Step => {
+                    let step = model::duration(query)?;
+                    if step <= 0 {
+                        return Err("Step must be positive".into());
+                    }
+                    (TimeAction::StepSize(step), model::format_duration(step))
+                }
+            };
         Ok((action, preview))
     }
     fn conflict(&self, current: &TemporalConfig) -> bool {
@@ -587,16 +626,16 @@ impl Provider {
                 _ => RowAction::Handled,
             };
         }
-        let current = super::config(cx);
+        let current = super::config(&self.session, cx);
         if self.conflict(&current) {
             *self.base.borrow_mut() = current;
             let mut refreshed = self.clone();
             refreshed.notice =
                 Some("Time settings changed. Review the new preview before applying.".into());
             refreshed.context = ParseContext::new(
-                &super::config(cx).timezone,
+                &super::config(&self.session, cx).timezone,
                 Timestamp::now(),
-                super::view_time(cx).unwrap_or_else(Timestamp::now),
+                super::view_time(&self.session, cx).unwrap_or_else(Timestamp::now),
             )
             .unwrap_or_else(|_| ParseContext::utc());
             return RowAction::CascadeWith {
@@ -611,7 +650,7 @@ impl Provider {
         }
         match self
             .action(query, cx)
-            .and_then(|(action, _)| apply_action(action, cx))
+            .and_then(|(action, _)| apply_action(&self.session, action, cx))
         {
             Ok(()) => RowAction::Dismiss,
             Err(_) => RowAction::Handled,
@@ -625,19 +664,20 @@ impl Provider {
         if !query.trim().is_empty() {
             match self.action(query, cx) {
                 Ok((action, preview)) => {
-                    let config = super::config(cx);
-                    let label = match (&action, super::snapshot(cx)) {
-                        (TimeAction::Range(range), Some(s)) => {
+                    let config = super::config(&self.session, cx);
+                    let s = super::snapshot(&self.session, cx);
+                    let label = match &action {
+                        TimeAction::Range(range) => {
                             super::display::range(*range, &config, &s.context)
                         }
-                        (TimeAction::Seek(expr), Some(s))
+                        TimeAction::Seek(expr)
                             if matches!(expr.anchor, super::Anchor::Timestamp(_)) =>
                         {
                             expr.resolve(&s.context)
-                                .map(|t| super::display::label(t, cx))
+                                .map(|t| super::display::label(t, &self.session, cx))
                                 .unwrap_or_else(|_| query.into())
                         }
-                        (TimeAction::T0(super::T0::Fixed(t)), Some(s)) => {
+                        TimeAction::T0(super::T0::Fixed(t)) => {
                             let absolute = TemporalConfig {
                                 display: super::TimeDisplay::Timestamp,
                                 ..config
@@ -653,21 +693,19 @@ impl Provider {
                         commit: Some(self.clone()),
                     }));
                     rows.push(Box::new(HeaderRow::new(preview)));
-                    if let Some(extent) = super::snapshot(cx).and_then(|s| s.context.extent) {
+                    if let Some(extent) = s.context.extent {
                         rows.push(Box::new(HeaderRow::new(format!(
                             "Coverage: {} → {}",
-                            super::display::label(extent.start, cx),
-                            super::display::label(extent.end, cx)
+                            super::display::label(extent.start, &self.session, cx),
+                            super::display::label(extent.end, &self.session, cx)
                         ))));
                     }
                 }
                 Err(error) => rows.push(Box::new(HeaderRow::new(error))),
             }
         }
-        if self.target == Target::Clock
-            && let Some(controller) = super::controller(cx)
-        {
-            for (id, name) in controller.read(cx).source_names(query.trim()) {
+        if self.target == Target::Clock {
+            for (id, name) in self.session.temporal().read(cx).source_names(query.trim()) {
                 let text = format!("id:{}", id.0);
                 rows.push(Box::new(TimeCandidate {
                     label: name.into(),
@@ -709,11 +747,11 @@ impl InspectorRow for Provider {
         };
         let mut cached = self.accessory.borrow_mut();
         if cached.is_none() {
-            let db = super::controller(cx)?.read(cx).db.clone();
+            let session = self.session.clone();
             let field = self.target;
             let callback = Arc::new(
                 move |action: TimeAction, window: &mut Window, cx: &mut App| {
-                    let mut config = super::config(cx);
+                    let mut config = super::config(&session, cx);
                     match (field, action) {
                         (Target::View, TimeAction::Seek(time)) => config.view = time,
                         (Target::Range | Target::Start | Target::End, TimeAction::Range(range)) => {
@@ -721,17 +759,15 @@ impl InspectorRow for Provider {
                         }
                         _ => return,
                     };
-                    let text = super::snapshot(cx).map_or_else(
-                        || field.text(&config),
-                        |s| field.edit_text(&config, &s.context),
-                    );
+                    let text = field.edit_text(&config, &super::snapshot(&session, cx).context);
                     window.dispatch_action(
                         Box::new(crate::inspector::EditInspectorQuery { text }),
                         cx,
                     );
                 },
             );
-            let entity = cx.new(|cx| Timeline::preview(db, target, callback, cx));
+            let session = self.session.clone();
+            let entity = cx.new(|cx| Timeline::preview(session, target, callback, cx));
             *cached = Some((entity, String::new(), u64::MAX));
         }
         let (entity, old_query, revision) = cached.as_mut()?;
@@ -779,8 +815,7 @@ impl InspectorRow for Provider {
         Some(self.initial.clone())
     }
     fn query_revision(&self, cx: &App) -> u64 {
-        cx.try_global::<super::TemporalRevision>()
-            .map_or(0, |r| r.0)
+        self.session.temporal().read(cx).published_revision
     }
     fn query_rows(
         &self,
@@ -1066,7 +1101,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
         cx.update(|cx| {
-            super::super::TemporalController::init(db, cx);
+            let session = crate::Session::new(db, cx);
             for action in [
                 TimeAction::Seek(TimeExpr::fixed(Timestamp(1_123_456))),
                 TimeAction::Range(TimeRangeSpec::fixed(
@@ -1074,14 +1109,14 @@ mod tests {
                 )),
                 TimeAction::T0(super::super::T0::Fixed(1_123_456)),
             ] {
-                super::super::dispatch(action, cx).unwrap();
+                super::super::dispatch(&session, action, cx).unwrap();
             }
             for display in [
                 super::super::TimeDisplay::Timestamp,
                 super::super::TimeDisplay::Elapsed,
             ] {
-                super::super::dispatch(TimeAction::Display(display), cx).unwrap();
-                let original = super::super::config(cx);
+                super::super::dispatch(&session, TimeAction::Display(display), cx).unwrap();
+                let original = super::super::config(&session, cx);
                 for target in [
                     Target::View,
                     Target::Range,
@@ -1089,7 +1124,7 @@ mod tests {
                     Target::End,
                     Target::T0,
                 ] {
-                    let rows = editor(target, cx);
+                    let rows = editor(target, &session, cx);
                     let query = rows[0].initial_query().unwrap();
                     assert!(!query.contains("+00:00"), "{query}");
                     assert!(!query.contains(".123456"), "{query}");
@@ -1099,7 +1134,7 @@ mod tests {
                     assert!(!label.contains("+00:00"), "{label}");
                     assert!(!label.contains(".123456"), "{label}");
                     rows[0].query_edited(&query, cx);
-                    assert_eq!(super::super::config(cx), original);
+                    assert_eq!(super::super::config(&session, cx), original);
                 }
             }
         });
@@ -1146,8 +1181,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
         cx.update(|cx| {
-            super::super::TemporalController::init(db, cx);
+            let session = crate::Session::new(db, cx);
             super::super::dispatch(
+                &session,
                 TimeAction::Range(TimeRangeSpec {
                     start: TimeExpr::fixed(Timestamp(0)),
                     end: TimeExpr::LIVE,
@@ -1155,27 +1191,30 @@ mod tests {
                 cx,
             )
             .unwrap();
-            let rows = editor(Target::Start, cx);
+            let rows = editor(Target::Start, &session, cx);
             rows[0].query_edited("1970-01-01 00:00:10 UTC", cx);
-            let valid = super::super::config(cx);
+            let valid = super::super::config(&session, cx);
             assert_eq!(valid.range.start, TimeExpr::fixed(Timestamp(10_000_000)));
             assert_eq!(valid.range.end, TimeExpr::LIVE);
             rows[0].query_edited("1970-", cx);
-            assert_eq!(super::super::config(cx), valid);
+            assert_eq!(super::super::config(&session, cx), valid);
             // Completion/clock refreshes alone never publish a new value.
             rows[0].query_rows("1970-01-01 00:00:20 UTC", 23, cx);
-            assert_eq!(super::super::config(cx), valid);
-            let rows = editor(Target::End, cx);
+            assert_eq!(super::super::config(&session, cx), valid);
+            let rows = editor(Target::End, &session, cx);
             rows[0].query_edited("1970-01-01 00:00:05 UTC", cx);
             assert_eq!(
-                super::super::config(cx),
+                super::super::config(&session, cx),
                 valid,
                 "reversed ranges are not applied"
             );
             rows[0].query_edited("1970-01-01 00:00:30 UTC", cx);
-            assert_eq!(super::super::config(cx).range.start, valid.range.start);
             assert_eq!(
-                super::super::config(cx).range.end,
+                super::super::config(&session, cx).range.start,
+                valid.range.start
+            );
+            assert_eq!(
+                super::super::config(&session, cx).range.end,
                 TimeExpr::fixed(Timestamp(30_000_000))
             );
         });
@@ -1189,42 +1228,42 @@ mod tests {
         let db = Arc::new(metor_db::DB::create(temp.path().join("db")).unwrap());
         let cx = cx.add_empty_window();
         cx.update(|window, cx| {
-            super::super::TemporalController::init(db, cx);
-            let rows = editor(Target::Range, cx);
+            let session = crate::Session::new(db, cx);
+            let rows = editor(Target::Range, &session, cx);
             let provider = &rows[0];
             let mut candidates = provider.query_rows("last 2.5m", 9, cx).unwrap();
-            let before = super::super::config(cx);
+            let before = super::super::config(&session, cx);
             assert!(matches!(
                 candidates[0].insert("", window, cx),
                 RowAction::ReplaceQuery { .. }
             ));
-            assert_eq!(super::super::config(cx), before);
+            assert_eq!(super::super::config(&session, cx), before);
             assert!(matches!(
                 candidates[0].activate(window, cx),
                 RowAction::Dismiss
             ));
-            assert_eq!(super::super::config(cx).range.end, TimeExpr::LIVE);
+            assert_eq!(super::super::config(&session, cx).range.end, TimeExpr::LIVE);
 
-            let rows = editor(Target::View, cx);
+            let rows = editor(Target::View, &session, cx);
             let mut candidate = rows[0]
                 .query_rows("2026-09-05 14:00:00 UTC", 23, cx)
                 .unwrap()
                 .remove(0);
-            super::super::dispatch(TimeAction::Rate(2.0), cx).unwrap();
+            super::super::dispatch(&session, TimeAction::Rate(2.0), cx).unwrap();
             assert!(matches!(candidate.activate(window, cx), RowAction::Dismiss));
-            assert_eq!(super::super::config(cx).rate, 2.0);
+            assert_eq!(super::super::config(&session, cx).rate, 2.0);
 
-            let rows = editor(Target::View, cx);
+            let rows = editor(Target::View, &session, cx);
             let mut candidate = rows[0]
                 .query_rows("2026-09-05 15:00:00 UTC", 23, cx)
                 .unwrap()
                 .remove(0);
-            super::super::dispatch(TimeAction::Live, cx).unwrap();
+            super::super::dispatch(&session, TimeAction::Live, cx).unwrap();
             assert!(matches!(
                 candidate.activate(window, cx),
                 RowAction::CascadeWith { .. }
             ));
-            assert!(super::super::is_live(cx));
+            assert!(super::super::is_live(&session, cx));
         });
     }
 }

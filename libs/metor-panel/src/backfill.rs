@@ -1,4 +1,4 @@
-//! App-wide handle for computing history an expression never produced.
+//! A session's handle for computing history an expression never produced.
 //!
 //! The counterpart to [`hydration`](crate::hydration): where a hydrator
 //! fetches history that exists elsewhere, the backfiller computes history
@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::Global;
 use metor_db::manifest::{RangeVec, SpanSource};
 use metor_db::{AtomicTimestampExt, Component, DB};
 use metor_proto::types::{ComponentId, Timestamp};
@@ -101,8 +100,8 @@ impl Backfiller {
         self.0.wake.notify_one();
     }
 
-    /// Start the service thread and install the handle.
-    pub fn init(db: Arc<DB>, cx: &mut gpui::App) {
+    /// Start a service thread computing into `db`.
+    pub(crate) fn start(db: Arc<DB>) -> Self {
         let inner = Arc::new(Inner {
             db,
             queue: Mutex::new(Queue::default()),
@@ -116,7 +115,7 @@ impl Backfiller {
             .spawn(move || serve(served))
             .expect("spawn the backfill thread");
         *inner.thread.lock().unwrap() = Some(thread);
-        cx.set_global(BackfillGlobal(Backfiller(inner)));
+        Backfiller(inner)
     }
 
     pub(crate) fn stop(&self) {
@@ -134,16 +133,6 @@ impl Backfiller {
         }
         Ok(())
     }
-}
-
-struct BackfillGlobal(Backfiller);
-
-impl Global for BackfillGlobal {}
-
-/// The installed backfiller, if the app started one. `None` in contexts
-/// (tests, tools) that show what exists and compute nothing.
-pub fn backfiller(cx: &gpui::App) -> Option<Backfiller> {
-    cx.try_global::<BackfillGlobal>().map(|b| b.0.clone())
 }
 
 fn serve(inner: Arc<Inner>) {

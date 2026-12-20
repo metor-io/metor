@@ -389,15 +389,14 @@ fn browsing_targets_needs_no_database_and_discovery_can_stop(cx: &mut gpui::Test
             cx.try_global::<crate::background_tasks::BackgroundTasks>()
                 .is_none()
         );
+        // Connecting takes the session it feeds, so there is nothing to
+        // start a producer into until storage is selected.
         store.update(cx, |store, cx| {
-            assert!(store.db.is_none());
             let target = ConnectionTarget::custom("unstarted", "Unstarted", "", |_| {
                 panic!("browsing must not start a producer before storage is selected")
             });
-            store.upsert_target(target.clone(), cx);
-            store.connect(target, cx);
+            store.upsert_target(target, cx);
             assert_eq!(store.state().targets().len(), 1);
-            assert!(store.active().is_empty());
         });
     });
     drop(store);
