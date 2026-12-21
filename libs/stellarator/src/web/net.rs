@@ -185,9 +185,11 @@ impl TcpStream {
             if !state.rx.is_empty() {
                 let out = deref_mut(&mut buf);
                 let n = out.len().min(state.rx.len());
-                for (dst, src) in out[..n].iter_mut().zip(state.rx.drain(..n)) {
-                    *dst = src;
-                }
+                let (front, back) = state.rx.as_slices();
+                let from_front = n.min(front.len());
+                out[..from_front].copy_from_slice(&front[..from_front]);
+                out[from_front..n].copy_from_slice(&back[..n - from_front]);
+                state.rx.drain(..n);
                 Poll::Ready(Ok(n))
             } else if state.closed {
                 Poll::Ready(Ok(0))
