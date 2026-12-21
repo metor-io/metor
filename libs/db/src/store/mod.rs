@@ -31,7 +31,7 @@ use crate::{
     Error,
     append_log::AppendLogWriter,
     seal::{SealRecord, SealRecordExt, sync_dir},
-    time_series::{NODE_SIZE, TimeSeriesNode},
+    time_series::TimeSeriesNode,
 };
 
 /// Store futures run on background tasks of a local executor; they do not
@@ -193,7 +193,15 @@ impl NodeStaging {
         let attempt = NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = component_dir.join(format!("{}.{attempt}.fetching", start_ts.0));
         crate::fs::create_dir_all(&dir)?;
-        let size = NODE_SIZE
+        // Natively the files are sparse, so staging allocates a full node
+        // for free. In the browser every byte is real, and a view over
+        // thousands of series backfills thousands of nodes at once: stage
+        // exactly what the span needs (a live head that fills rolls anew).
+        #[cfg(not(target_family = "wasm"))]
+        let floor = crate::time_series::NODE_SIZE;
+        #[cfg(target_family = "wasm")]
+        let floor = 0;
+        let size = floor
             .max(index_len.saturating_add(64))
             .max(data_len.saturating_add(64));
         let index = AppendLogWriter::with_size(size, dir.join("index"), start_ts)?;

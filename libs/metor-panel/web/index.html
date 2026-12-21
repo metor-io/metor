@@ -10,9 +10,23 @@
     </style>
   </head>
   <body>
+    <script>
+      // Once the module traps, every later call into it traps too and the
+      // console fills with echoes: keep the first error where it can be read.
+      window.metorFirstError = null;
+      const keep = (text) => { if (!window.metorFirstError) window.metorFirstError = text; };
+      addEventListener("error", (e) => keep(String(e.error?.stack ?? e.message)));
+      addEventListener("unhandledrejection", (e) => keep(String(e.reason?.stack ?? e.reason)));
+      const consoleError = console.error;
+      console.error = (...args) => {
+        if (String(args[0]).includes("panicked")) keep(args.join(" "));
+        consoleError(...args);
+      };
+    </script>
     <script type="module">
       import init from "./metor-panel.js";
-      init();
+      // The module's exports, for reading its memory size from the console.
+      window.metorWasm = await init();
     </script>
   </body>
 </html>
