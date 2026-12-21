@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
