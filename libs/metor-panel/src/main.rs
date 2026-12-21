@@ -5,6 +5,8 @@
 mod startup_args;
 #[cfg(target_family = "wasm")]
 mod web;
+#[cfg(target_family = "wasm")]
+mod web_alloc;
 
 #[cfg(not(target_family = "wasm"))]
 use metor_db::Server;

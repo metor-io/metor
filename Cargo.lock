@@ -8749,6 +8749,7 @@ dependencies = [
  "const-fnv1a-hash",
  "crossbeam-channel",
  "dirs 5.0.1",
+ "dlmalloc",
  "facet",
  "facet-dessert",
  "facet-format",

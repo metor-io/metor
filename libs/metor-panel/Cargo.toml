@@ -121,6 +121,7 @@ bevy = { git = "https://github.com/bevyengine/bevy", rev = "538d9c128c2d69eeb023
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
+dlmalloc = "0.2"
 web-sys = { version = "0.3", features = ["Location", "UrlSearchParams", "Window"] }
 console_error_panic_hook = "0.1"
 tracing-web = "0.1"
