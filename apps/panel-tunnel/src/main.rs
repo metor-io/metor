@@ -176,7 +176,14 @@ async fn main() {
         .route("/tunnel", get(tunnel))
         .with_state(allow);
     if let Some(dir) = &args.serve {
-        app = app.fallback_service(ServeDir::new(dir));
+        // `js-profiling` lets the page sample itself (wasm frames included)
+        // with the JS Self-Profiling API, to see what blocks a slow load.
+        app = app.fallback_service(ServeDir::new(dir)).layer(
+            tower_http::set_header::SetResponseHeaderLayer::overriding(
+                axum::http::header::HeaderName::from_static("document-policy"),
+                axum::http::HeaderValue::from_static("js-profiling"),
+            ),
+        );
     }
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(listener) => listener,
