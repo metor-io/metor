@@ -13,6 +13,10 @@ pub fn start() {
     console_error_panic_hook::set_once();
     init_tracing();
     stellarator::net::set_tunnel(tunnel_url());
+    // `?memory_mb=`: resident history the session keeps before offloading.
+    if let Some(mb) = query_param("memory_mb").and_then(|mb| mb.parse::<u64>().ok()) {
+        metor_panel::web_storage::set_budget(mb * 1024 * 1024);
+    }
     gpui_platform::web_init();
     metor_panel::gpu_context::GpuContext::init();
     metor_panel::PanelApp::choose_session().run();

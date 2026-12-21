@@ -101,6 +101,28 @@ postcard-c-codegen.path = "../postcard-c/codegen"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 memmap2 = "0.9"
 
+# The browser's origin-private file system backs `store::OpfsStore`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "DomException",
+    "File",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemGetDirectoryOptions",
+    "FileSystemGetFileOptions",
+    "FileSystemRemoveOptions",
+    "FileSystemWritableFileStream",
+    "Navigator",
+    "StorageManager",
+    "Window",
+    "WorkerGlobalScope",
+    "WorkerNavigator",
+] }
+
 [target.'cfg(windows)'.dependencies]
 # FSCTL_SET_SPARSE for the append log and GetCompressedFileSizeW for sparse disk accounting.
 windows-sys = { version = "0.61", features = [

@@ -30,6 +30,11 @@ pub struct TieringConfig {
     pub min_resident: Duration,
     /// Delay between tiering passes.
     pub check_interval: Duration,
+    /// Spare spans read within this long, and over budget evict the least
+    /// recently read first rather than the oldest. For a DB held in memory
+    /// (the browser), where what's on screen must stay resident and
+    /// anything else can be read back from the store.
+    pub idle_grace: Option<Duration>,
 }
 
 impl Default for TieringConfig {
@@ -39,6 +44,7 @@ impl Default for TieringConfig {
             max_age: None,
             min_resident: Duration::from_secs(600),
             check_interval: Duration::from_secs(30),
+            idle_grace: None,
         }
     }
 }
@@ -77,6 +83,8 @@ pub struct TieringScratch {
     components: Vec<(ComponentId, Component)>,
     frontiers: HashMap<ComponentId, i64>,
     victims: Vec<Victim>,
+    /// One component's nodes by first timestamp, with their last read.
+    reads: Vec<(i64, u64)>,
 }
 
 /// One evictable sealed span, with everything needed to offload it. Owns its
@@ -95,6 +103,8 @@ struct Victim {
     /// Set once the age pass purges this span, so the budget pass skips it
     /// without a second survivor buffer.
     evicted: bool,
+    /// The node's last read, when [`TieringConfig::idle_grace`] orders by it.
+    last_read: u64,
 }
 
 impl Victim {
@@ -141,11 +151,16 @@ pub async fn tier_once(
     let min_resident_cutoff = Timestamp(now.0.saturating_sub(min_resident_us));
     lod::summarized_frontiers(db, &mut scratch.frontiers);
     scratch.victims.clear();
+    let idle_cutoff = config
+        .idle_grace
+        .map(|grace| crate::evict::idle_cutoff(web_time::Instant::now(), grace));
     let mut resident_bytes = collect_victims(
         &scratch.components,
         min_resident_cutoff,
+        idle_cutoff,
         &scratch.frontiers,
         &mut scratch.victims,
+        &mut scratch.reads,
     );
 
     if let Some(max_age) = config.max_age {
@@ -161,9 +176,15 @@ pub async fn tier_once(
     }
 
     if let Some(budget) = config.max_db_bytes {
-        scratch
-            .victims
-            .sort_unstable_by_key(|v| (v.class(), v.end_ts.0));
+        if idle_cutoff.is_some() {
+            scratch
+                .victims
+                .sort_unstable_by_key(|v| (v.class(), v.last_read, v.end_ts.0));
+        } else {
+            scratch
+                .victims
+                .sort_unstable_by_key(|v| (v.class(), v.end_ts.0));
+        }
         for victim in scratch.victims.iter() {
             if victim.evicted {
                 continue;
@@ -189,16 +210,29 @@ pub async fn tier_once(
 /// total resident sealed bytes (including spans too fresh to evict). The
 /// live head is unsealed and never appears in manifests, so it is
 /// implicitly protected.
+///
+/// With an `idle_cutoff` (an access stamp), spans read since then are
+/// spared too, and each victim carries its node's last read.
 fn collect_victims(
     components: &[(ComponentId, Component)],
     min_resident_cutoff: Timestamp,
+    idle_cutoff: Option<u64>,
     frontiers: &HashMap<ComponentId, i64>,
     victims: &mut Vec<Victim>,
+    reads: &mut Vec<(i64, u64)>,
 ) -> u64 {
     let mut resident_bytes = 0u64;
     for (component_id, component) in components {
         let manifest = component.time_series.manifest();
         let frontier = frontiers.get(component_id).copied();
+        if idle_cutoff.is_some() {
+            reads.clear();
+            reads.extend(component.time_series.list().iter().filter_map(|node| {
+                let first = node.timestamps().first()?;
+                (!node.fragment).then(|| (first.0, node.last_access.last()))
+            }));
+            reads.sort_unstable();
+        }
         for span in manifest
             .spans
             .iter()
@@ -216,6 +250,15 @@ fn collect_victims(
             if frontier.is_some_and(|f| f <= span.cover_end.0) {
                 continue;
             }
+            let mut last_read = 0;
+            if let Some(cutoff) = idle_cutoff {
+                last_read = reads
+                    .binary_search_by_key(&span.seal.start_ts.0, |&(start, _)| start)
+                    .map_or(0, |i| reads[i].1);
+                if last_read >= cutoff {
+                    continue;
+                }
+            }
             victims.push(Victim {
                 component_id: *component_id,
                 component: component.clone(),
@@ -225,6 +268,7 @@ fn collect_victims(
                 acked: span.acked,
                 cache_copy: matches!(span.source, SpanSource::RemoteFetch | SpanSource::Mirrored),
                 evicted: false,
+                last_read,
             });
         }
     }
@@ -426,6 +470,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resident_starts(&db), vec![200]);
+    }
+
+    /// With an idle grace the budget spares what was just read and takes
+    /// the least recently read instead of the oldest.
+    #[stellarator::test]
+    async fn idle_grace_evicts_unread_before_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = build_db(&dir.path().join("db"), &[100, 200, 300, 400]);
+        let store = LocalDirStore::new(dir.path().join("store"));
+        let series = db
+            .with_state(|s| s.components.get(&COMPONENT).cloned())
+            .unwrap()
+            .time_series;
+        let span_bytes = series.manifest().spans[0].bytes();
+        // Read the oldest span after every node's creation stamp.
+        series.touch(
+            Timestamp(100)..Timestamp(104),
+            web_time::Instant::now() + Duration::from_secs(3600),
+        );
+        let config = TieringConfig {
+            max_db_bytes: Some(span_bytes + span_bytes / 2),
+            min_resident: Duration::ZERO,
+            idle_grace: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        tier_once(
+            &db,
+            Some(&store),
+            &config,
+            Timestamp(1000),
+            &mut TieringScratch::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resident_starts(&db), vec![100]);
     }
 
     /// A hydrated span the peer stopped listing is the only copy left, so

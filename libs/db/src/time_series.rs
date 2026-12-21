@@ -164,8 +164,12 @@ impl Debug for TimeSeriesNode {
 /// there and a series rolls into more of them.
 #[cfg(not(target_family = "wasm"))]
 pub const NODE_SIZE: u64 = 1024 * 1024 * 32;
+///
+/// In the browser every byte of a node is heap, and the live head of every
+/// series stays resident: small nodes keep a peer with thousands of series
+/// affordable, and seal often enough that tiering can move them out.
 #[cfg(target_family = "wasm")]
-pub const NODE_SIZE: u64 = 1024 * 1024;
+pub const NODE_SIZE: u64 = 16 * 1024;
 /// Samples a node's data file holds at least, whatever the element size.
 const NODE_MIN_ELEMENTS: u64 = 64;
 /// Room for the append log's header.
