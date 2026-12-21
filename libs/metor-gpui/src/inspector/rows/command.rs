@@ -17,6 +17,9 @@ pub enum Leading {
     Icon(Icon, Hsla),
     /// A small filled square, such as a label's color.
     Swatch(Hsla),
+    /// A state's badge: its icon on a square tinted with its color, or an empty dashed square
+    /// for a state without one.
+    Badge(Option<Icon>, Hsla),
     /// A user's avatar, drawn 16 pixels across.
     Avatar(Avatar),
 }
@@ -32,6 +35,25 @@ impl Leading {
                 .border_1()
                 .border_color(Theme::dim(theme.text_primary, 0.2))
                 .into_any_element(),
+            Self::Badge(icon, color) => {
+                let badge = div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(14.0))
+                    .rounded(px(3.0));
+                match icon {
+                    Some(icon) => badge
+                        .bg(Theme::dim(color, 0.25))
+                        .child(icon.svg(8.5, color))
+                        .into_any_element(),
+                    None => badge
+                        .border_1()
+                        .border_dashed()
+                        .border_color(color)
+                        .into_any_element(),
+                }
+            }
             Self::Avatar(avatar) => avatar.size(16.0).into_any_element(),
         }
     }

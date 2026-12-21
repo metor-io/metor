@@ -133,6 +133,12 @@ icons! {
     ExternalLink => "external_link",
     Copy => "copy",
     Trash => "trash",
+    Person => "person",
+    Tag => "tag",
+    Calendar => "calendar",
+    Dashes => "dashes",
+    Blocked => "blocked",
+    Blocking => "blocking",
 }
 
 impl Icon {
