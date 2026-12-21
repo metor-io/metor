@@ -540,7 +540,7 @@ impl TextSwap {
             return line.child(self.text.clone()).into_any_element();
         };
         window.request_animation_frame();
-        let t = ease_in_out(t);
+        let t = ease_out(t);
         let old = self.leaving.as_ref().map(|(old, _)| old.clone());
         line.child(
             div()
@@ -561,13 +561,9 @@ impl TextSwap {
     }
 }
 
-/// Cubic ease in and out, for things that move from one place to another.
-pub fn ease_in_out(t: f32) -> f32 {
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (2.0 - 2.0 * t).powi(3) / 2.0
-    }
+/// Cubic ease out: moves at once and settles gently, for motion that answers a click or a key.
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
 }
 
 #[cfg(test)]
