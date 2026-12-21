@@ -141,12 +141,102 @@ pub struct DatePreset {
     pub date: Date,
 }
 
+/// How long the selection takes to reach a day that was picked.
+const PICK_GLIDE: Duration = Duration::from_millis(220);
+/// How long it takes to reach one that typed text previews, short enough to keep up with typing.
+/// The pointer's preview doesn't glide, or it would trail the pointer.
+const TYPED_GLIDE: Duration = Duration::from_millis(120);
+
+/// Where one end of the drawn selection is, in cells of an endless grid of weeks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mark {
+    /// Days along the grid, which the band follows from week to week.
+    day: f32,
+    /// The square's column and row, which it crosses in a straight line.
+    x: f32,
+    y: f32,
+    opacity: f32,
+}
+
+impl Mark {
+    /// The mark on the day `days` after the grid's first.
+    fn new(days: i32) -> Self {
+        Self {
+            day: days as f32,
+            x: days.rem_euclid(7) as f32,
+            y: days.div_euclid(7) as f32,
+            opacity: 1.0,
+        }
+    }
+
+    fn lerp(self, to: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            day: mix(self.day, to.day),
+            x: mix(self.x, to.x),
+            y: mix(self.y, to.y),
+            opacity: mix(self.opacity, to.opacity),
+        }
+    }
+
+    /// Where a glide from `self` to `to` starts and stops. An end that appears or goes away
+    /// fades where it is.
+    fn toward(self, to: Option<Self>) -> (Self, Self) {
+        match to {
+            Some(to) if self.opacity == 0.0 => (Self { opacity: 0.0, ..to }, to),
+            Some(to) => (self, to),
+            None => (self, Self { opacity: 0.0, ..self }),
+        }
+    }
+}
+
+/// The selection as drawn, between days while it glides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Selection {
+    start: Mark,
+    end: Mark,
+    /// 1 when the span is picked and 0 when it is a preview, which is outlined.
+    fill: f32,
+}
+
+/// The selection's way from where it was to the span shown now.
+struct Glide {
+    span: DateSpan,
+    /// The span picked when the glide began, which tells a pick from a preview.
+    value: DateSpan,
+    /// Whether the span shown is the pointer's preview.
+    hovered: bool,
+    from: Selection,
+    to: Selection,
+    since: Instant,
+    lasts: Duration,
+}
+
+impl Glide {
+    /// The selection now, and whether it has arrived.
+    fn sample(&self) -> (Selection, bool) {
+        let elapsed = self.since.elapsed();
+        if elapsed >= self.lasts {
+            return (self.to, true);
+        }
+        let t = motion::ease_out(elapsed.as_secs_f32() / self.lasts.as_secs_f32());
+        let now = Selection {
+            start: self.from.start.lerp(self.to.start, t),
+            end: self.from.end.lerp(self.to.end, t),
+            fill: self.from.fill + (self.to.fill - self.from.fill) * t,
+        };
+        (now, false)
+    }
+}
+
 /// What the date picker tells its host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DatePickerEvent {
-    /// Dates were picked or cleared. The host closes the picker.
+    /// Dates were picked or cleared. The picker stays open, so the host saves the change and
+    /// keeps showing it.
     Picked(DateChange),
-    /// Escape, or a click outside.
+    /// The host closes the picker: Escape, a click outside, or a pick that finishes, which is
+    /// Enter or a preset and comes just after its [`Picked`](Self::Picked).
     Dismissed,
 }
 
@@ -180,6 +270,8 @@ pub struct DatePicker {
     drag: Option<Date>,
     /// The month sliding out, by its first day, and since when.
     leaving: Option<(Date, Instant)>,
+    /// The drawn selection, once there has been one.
+    glide: Option<Glide>,
 }
 
 impl DatePicker {
@@ -227,6 +319,7 @@ impl DatePicker {
             hover: None,
             drag: None,
             leaving: None,
+            glide: None,
         }
     }
 
@@ -304,9 +397,22 @@ impl DatePicker {
         cx.notify();
     }
 
+    /// Picks `change` and stays open on the active end's day, so another pick can correct it.
+    /// Typed text goes, as it no longer says what is picked.
     fn pick(&mut self, change: DateChange, cx: &mut Context<Self>) {
         self.value = self.value.after(change);
+        self.field.clear();
+        self.read_field(cx);
+        if let Some(date) = self.value.at(self.active) {
+            self.move_to(date, cx);
+        }
         cx.emit(DatePickerEvent::Picked(change));
+    }
+
+    /// Picks `change` and closes.
+    fn finish(&mut self, change: DateChange, cx: &mut Context<Self>) {
+        self.pick(change, cx);
+        cx.emit(DatePickerEvent::Dismissed);
     }
 
     /// The change picking `date` makes: the active end moves there.
@@ -360,14 +466,14 @@ impl DatePicker {
             "enter" if typed => match self.reading() {
                 Some(reading) => {
                     let change = self.change_for(reading);
-                    self.pick(change, cx);
+                    self.finish(change, cx);
                 }
                 None => {
                     self.hint = true;
                     cx.notify();
                 }
             },
-            "enter" => self.pick(self.change_to(self.cursor), cx),
+            "enter" => self.finish(self.change_to(self.cursor), cx),
             "tab" => {
                 let other = match self.active {
                     DateEnd::Start => DateEnd::End,
@@ -410,34 +516,130 @@ impl DatePicker {
     /// The span the pointer or the text would pick, if it isn't the one picked now.
     fn preview(&self) -> Option<DateSpan> {
         let change = match (self.drag, self.hover) {
-            (Some(from), Some(to)) => DateChange::both(from, to),
-            (None, Some(day)) => self.change_to(day),
+            (Some(from), Some(to)) if from != to => DateChange::both(from, to),
+            (_, Some(day)) => self.change_to(day),
             _ => self.change_for(self.reading()?),
         };
         Some(self.value.after(change)).filter(|span| *span != self.value)
+    }
+
+    /// Days from the first of the endless grid the selection glides on, which starts at the top
+    /// left of this month.
+    fn grid_days(&self, date: Date) -> i32 {
+        let base = grid_start(self.today.first_of_month(), self.week_start);
+        (date - base).get_days()
+    }
+
+    /// Moves the drawn selection on toward the span shown now, asking for frames until it gets
+    /// there.
+    fn glide(&mut self, window: &Window, cx: &App) -> Selection {
+        let preview = self.preview();
+        let span = preview.unwrap_or(self.value);
+        let fill = if preview.is_some() { 0.0 } else { 1.0 };
+        let hovered = preview.is_some() && self.hover.is_some();
+        let moved = self
+            .glide
+            .as_ref()
+            .is_none_or(|g| g.span != span || g.to.fill != fill || g.value != self.value);
+        if moved {
+            let mark = |date: Option<Date>| date.map(|d| Mark::new(self.grid_days(d)));
+            let (now, lasts) = match &self.glide {
+                Some(g) if g.value != self.value => (g.sample().0, PICK_GLIDE),
+                // Snaps to the pointer, and back when it leaves.
+                Some(g) if hovered || g.hovered => (g.sample().0, Duration::ZERO),
+                Some(g) => (g.sample().0, TYPED_GLIDE),
+                None => (Selection::default(), Duration::ZERO),
+            };
+            let (start, to_start) = now.start.toward(mark(span.start));
+            let (end, to_end) = now.end.toward(mark(span.end));
+            self.glide = Some(Glide {
+                span,
+                value: self.value,
+                hovered,
+                from: Selection { start, end, ..now },
+                to: Selection { start: to_start, end: to_end, fill },
+                since: Instant::now(),
+                lasts,
+            });
+        }
+        let Some(glide) = &mut self.glide else {
+            return Selection::default();
+        };
+        if !motion::enabled(cx) {
+            glide.lasts = Duration::ZERO;
+        }
+        let (now, arrived) = glide.sample();
+        if !arrived {
+            window.request_animation_frame();
+        }
+        now
+    }
+
+    /// The band and the ends' squares, under the days of the grid that starts at `start`.
+    fn selection(&self, start: Date, shown: Selection, cx: &App) -> Vec<Div> {
+        let theme = theme(cx);
+        let accent = theme.state_color(StateTone::Active);
+        let first = self.grid_days(start);
+        let mut layer = Vec::new();
+        // The band runs between the middles of the span's first and last days, fainter while it
+        // is only a preview.
+        let strength = (0.10 + 0.08 * shown.fill) * shown.start.opacity.min(shown.end.opacity);
+        let from = shown.start.day - first as f32 + 0.5;
+        let to = shown.end.day - first as f32 + 0.5;
+        for week in 0..WEEKS {
+            let left = from.max((week * 7) as f32) - (week * 7) as f32;
+            let right = to.min((week * 7 + 7) as f32) - (week * 7) as f32;
+            if strength > 0.0 && right > left {
+                layer.push(
+                    div()
+                        .absolute()
+                        .top(px(week as f32 * CELL_HEIGHT))
+                        .left(px(left * CELL_WIDTH))
+                        .w(px((right - left) * CELL_WIDTH))
+                        .h(px(CELL_HEIGHT))
+                        .bg(Theme::dim(accent, strength)),
+                );
+            }
+        }
+        for mark in [shown.start, shown.end] {
+            if mark.opacity > 0.0 {
+                let row = mark.y - first.div_euclid(7) as f32;
+                layer.push(
+                    div()
+                        .absolute()
+                        .top(px(row * CELL_HEIGHT + 1.0))
+                        .left(px(mark.x * CELL_WIDTH + (CELL_WIDTH - CELL_HEIGHT) / 2.0))
+                        .w(px(CELL_HEIGHT))
+                        .h(px(CELL_HEIGHT - 2.0))
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(accent)
+                        .bg(theme.bg_elevated.blend(accent.opacity(shown.fill)))
+                        .opacity(mark.opacity),
+                );
+            }
+        }
+        layer
     }
 
     fn day(
         &self,
         date: Date,
         month: Date,
-        preview: Option<DateSpan>,
+        shown: Selection,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = theme(cx);
         let accent = theme.state_color(StateTone::Active);
-        let span = preview.unwrap_or(self.value);
+        let span = self.preview().unwrap_or(self.value);
         let is_end = span.start == Some(date) || span.end == Some(date);
-        let picked = is_end && preview.is_none();
-        // The band runs between the middles of the span's first and last days, fainter while it
-        // is only a preview.
-        let band = Theme::dim(accent, if preview.is_some() { 0.10 } else { 0.18 });
-        let (before, after) = match (span.start, span.end) {
-            (Some(s), Some(e)) => (s < date && date <= e, s <= date && date < e),
-            _ => (false, false),
-        };
-        let half = |on: bool| div().flex_1().h_full().when(on, |d| d.bg(band));
-        let color = if picked {
+        // The number turns dark as a filled square covers it, not when the square sets off.
+        let here = Mark::new(self.grid_days(date));
+        let covered = shown.fill > 0.5
+            && [shown.start, shown.end].iter().any(|m| {
+                m.opacity > 0.5 && (m.x - here.x).abs() < 0.5 && (m.y - here.y).abs() < 0.5
+            });
+        let color = if covered {
             theme.bg_primary
         } else if date == self.today {
             accent
@@ -456,16 +658,8 @@ impl DatePicker {
             .items_center()
             .justify_center()
             .rounded(px(CONTROL_RADIUS))
-            .border_1()
-            .border_color(if is_end && !picked {
-                accent
-            } else {
-                gpui::transparent_black()
-            })
             .text_size(px(TEXT))
             .text_color(color)
-            .when(picked, |d| d.bg(accent))
-            .when(is_end && !picked, |d| d.bg(theme.bg_elevated))
             .when(self.cursor == date && !is_end, |d| {
                 d.bg(theme.selection_bg)
             })
@@ -479,8 +673,6 @@ impl DatePicker {
             .w(px(CELL_WIDTH))
             .h(px(CELL_HEIGHT))
             .cursor_pointer()
-            .child(half(before))
-            .child(half(after))
             .child(number)
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.hover != Some(date) {
@@ -507,21 +699,26 @@ impl DatePicker {
                     } else {
                         DateChange::both(from, date)
                     };
-                    this.pick(change, cx);
+                    // A double click picks once.
+                    if this.value.after(change) != this.value {
+                        this.pick(change, cx);
+                    }
                 }),
             )
     }
 
     /// The six weeks around the month starting at `month`.
-    fn month(&self, month: Date, cx: &mut Context<Self>) -> Div {
-        let preview = self.preview();
+    fn month(&self, month: Date, shown: Selection, cx: &mut Context<Self>) -> Div {
         let start = grid_start(month, self.week_start);
-        let mut weeks = div().flex().flex_col().w(px(GRID_WIDTH));
+        let mut weeks = div()
+            .relative()
+            .children(self.selection(start, shown, cx))
+            .flex().flex_col().w(px(GRID_WIDTH));
         for week in 0..WEEKS {
             let mut row = div().flex().flex_row();
             for day in 0..7 {
                 if let Ok(date) = start.checked_add((week * 7 + day).days()) {
-                    row = row.child(self.day(date, month, preview, cx));
+                    row = row.child(self.day(date, month, shown, cx));
                 }
             }
             weeks = weeks.child(row);
@@ -532,6 +729,7 @@ impl DatePicker {
     /// The shown month, with the last one sliding out beside it.
     fn calendar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let month = self.cursor.first_of_month();
+        let shown = self.glide(window, cx);
         let frame = div()
             .id("month")
             .relative()
@@ -556,11 +754,11 @@ impl DatePicker {
         let sliding = self.leaving.and_then(|(from, since)| {
             let t = since.elapsed().as_secs_f32() / MONTH_SLIDE.as_secs_f32();
             (t < 1.0 && from != month && motion::enabled(cx))
-                .then(|| (from, motion::ease_in_out(t)))
+                .then(|| (from, motion::ease_out(t)))
         });
         let Some((from, t)) = sliding else {
             self.leaving = None;
-            return frame.child(self.month(month, cx));
+            return frame.child(self.month(month, shown, cx));
         };
         window.request_animation_frame();
         let way = if month > from { 1.0 } else { -1.0 };
@@ -575,7 +773,7 @@ impl DatePicker {
                 .opacity(if near { 1.0 } else { opacity })
                 .child(month)
         };
-        let (old, new) = (self.month(from, cx), self.month(month, cx));
+        let (old, new) = (self.month(from, shown, cx), self.month(month, shown, cx));
         frame
             .child(slide(-way * reach * t, 1.0 - t, old))
             .child(slide(way * reach * (1.0 - t), t, new))
@@ -693,7 +891,7 @@ impl DatePicker {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.pick(this.value.moving(DateEnd::End, date), cx);
+                this.finish(this.value.moving(DateEnd::End, date), cx);
             }))
             .child(preset.label.clone())
             .child(
@@ -893,6 +1091,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_mark_glides_between_days_and_fades_when_it_comes_or_goes() {
+        let (from, to) = Mark::new(5).toward(Some(Mark::new(15)));
+        let half = from.lerp(to, 0.5);
+        assert_eq!((half.day, half.x, half.y), (10.0, 3.0, 1.0));
+        // A day before the grid's first is in the week above.
+        assert_eq!((Mark::new(-1).x, Mark::new(-1).y), (6.0, -1.0));
+        let (from, to) = Mark::default().toward(Some(Mark::new(15)));
+        assert_eq!((from.x, from.opacity, to.opacity), (to.x, 0.0, 1.0));
+        let (from, to) = Mark::new(15).toward(None);
+        assert_eq!((from.day, to.day, to.opacity), (15.0, 15.0, 0.0));
+    }
+
     #[gpui::test]
     fn moves_and_reads(cx: &mut TestAppContext) {
         cx.update(crate::init);
@@ -918,5 +1129,37 @@ mod tests {
             assert_eq!(p.reading(), None);
             assert!(p.reading.is_some());
         });
+    }
+
+    #[gpui::test]
+    fn a_pick_stays_open_and_a_finished_one_closes(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let today = date(2026, 12, 12);
+        let picker =
+            cx.new(|cx| DatePicker::with_today(DateSpan::default(), DateEnd::End, today, cx));
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&picker, move |_, event: &DatePickerEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        let day = date(2027, 1, 5);
+        let change = DateSpan::default().moving(DateEnd::End, day);
+        picker.update(cx, |p, cx| {
+            p.field.set_text("2026-03-04");
+            p.read_field(cx);
+            p.pick(change, cx);
+            // The text's reading no longer hides what was picked.
+            assert_eq!((p.reading(), p.preview()), (None, None));
+            assert_eq!((p.value.end, p.cursor(), p.active()), (Some(day), day, DateEnd::End));
+        });
+        assert_eq!(events.take(), [DatePickerEvent::Picked(change)]);
+        picker.update(cx, |p, cx| p.finish(change, cx));
+        assert_eq!(
+            events.take(),
+            [DatePickerEvent::Picked(change), DatePickerEvent::Dismissed]
+        );
     }
 }
