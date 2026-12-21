@@ -2228,6 +2228,9 @@ impl PanelApp {
             storage.peer_cache(),
             cx,
         );
+        // The browser has no page cache to keep cold history on disk.
+        #[cfg(target_family = "wasm")]
+        crate::web_storage::spawn(&session);
         crate::temporal::picker::register(cx);
         crate::inspector::registry::InspectorRegistry::init(cx);
         crate::views::dashboard::WidgetRegistry::init(cx);

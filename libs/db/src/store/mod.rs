@@ -12,11 +12,16 @@
 
 pub mod conformance;
 mod local_dir;
+mod node_file;
+#[cfg(target_family = "wasm")]
+mod opfs;
 #[cfg(feature = "store-object")]
 mod object;
 pub(crate) mod peer;
 
 pub use local_dir::LocalDirStore;
+#[cfg(target_family = "wasm")]
+pub use opfs::OpfsStore;
 #[cfg(feature = "store-object")]
 pub use object::ObjectStoreAdapter;
 pub use peer::{MAX_BATCH, PeerStore};
