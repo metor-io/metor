@@ -163,6 +163,25 @@ pub async fn tier_once(
         &mut scratch.reads,
     );
 
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let (mut nodes, mut node_bytes) = (0usize, 0u64);
+        for (_, component) in &scratch.components {
+            for node in component.time_series.list().iter() {
+                nodes += 1;
+                node_bytes += (node.index.storage().len() + node.data.storage().len()) as u64;
+            }
+        }
+        let msg_logs = db.with_state(|s| s.msg_logs.len());
+        debug!(
+            resident_bytes,
+            victims = scratch.victims.len(),
+            components = scratch.components.len(),
+            nodes,
+            node_bytes,
+            msg_logs,
+            "tiering pass"
+        );
+    }
     if let Some(max_age) = config.max_age {
         let max_age_us = i64::try_from(max_age.as_micros()).unwrap_or(i64::MAX);
         let cutoff = Timestamp(now.0.saturating_sub(max_age_us));
