@@ -346,6 +346,12 @@ impl StateColors {
 const ALLOWED_ALPHA: f32 = 0.5;
 
 impl Theme {
+    /// The color of a caution that isn't an error, such as a date that could be read two ways.
+    pub fn caution(&self) -> Hsla {
+        let [.., yellow, _pink] = self.line_colors;
+        yellow
+    }
+
     /// The color of a link in running text: the text color, so links don't borrow the accent
     /// that marks running work and the primary action. Links underline on hover.
     pub fn link(&self) -> Hsla {
