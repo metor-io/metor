@@ -68,6 +68,19 @@ impl<A: AsyncRead, L: Length> LengthDelReader<A, L> {
         }
     }
 
+    /// Where the next read lands, `need` being the end of what the frame
+    /// needs so far. Reads from the reader fill the whole buffer, so one
+    /// call can bring in many frames; reads from `scratch` stop at `need`.
+    /// Otherwise every frame would copy the whole backlog out of `scratch`
+    /// and the rest back in, quadratic in the backlog.
+    fn read_range(&self, start: usize, need: usize, len: usize) -> std::ops::Range<usize> {
+        if self.scratch.is_empty() {
+            start..len
+        } else {
+            start..need.min(len)
+        }
+    }
+
     async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
         if !self.scratch.is_empty() {
             let take_len = self.scratch.len().min(buf.total_len());
@@ -108,8 +121,9 @@ impl<A: AsyncRead, L: Length> LengthDelReader<A, L> {
     ) -> Result<Slice<B>, Error> {
         let mut total_read = 0;
         while total_read < size_of::<L>() {
+            let range = self.read_range(total_read, L::SIZE, buf.init_len());
             let mut slice = buf
-                .try_slice(total_read..)
+                .try_slice(range)
                 .ok_or(Error::BufferOverflow)
                 .unwrap();
             let len = rent!(self.read(slice).await, slice)?;
@@ -135,7 +149,10 @@ impl<A: AsyncRead, L: Length> LengthDelReader<A, L> {
             return Err(Error::BufferOverflow);
         }
         while total_read < required_len {
-            let mut slice = buf.try_slice(total_read..).ok_or(Error::BufferOverflow)?;
+            let range = self.read_range(total_read, required_len, buf.init_len());
+            let mut slice = buf
+                .try_slice(range)
+                .ok_or(Error::BufferOverflow)?;
             let read_len = rent!(self.read(slice).await, slice)?;
             if read_len == 0 {
                 return Err(Error::EOF);
@@ -275,6 +292,36 @@ mod tests {
     use crate::test;
 
     use super::*;
+
+    /// Many frames in one write: every frame after the first is served
+    /// from the reader's backlog, including lengths split across reads.
+    #[test]
+    async fn test_length_del_backlog() {
+        let frames: Vec<Vec<u8>> = (0..500u32)
+            .map(|i| (0..(i * 7) % 61).map(|b| (b + i) as u8).collect())
+            .collect();
+        let mut wire = Vec::new();
+        for frame in &frames {
+            wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            wire.extend_from_slice(frame);
+        }
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = crate::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            stream.write(wire).await.0.unwrap();
+            stream
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut stream = LengthDelReader::<_, u32>::new(stream);
+        let mut buf = vec![0u8; 4096];
+        for frame in &frames {
+            let out = stream.recv_growable(buf).await.unwrap();
+            assert_eq!(&out[..], &frame[..]);
+            buf = out.into_inner();
+        }
+        drop(handle.await.unwrap());
+    }
 
     #[test]
     async fn test_length_del_tcp() {
