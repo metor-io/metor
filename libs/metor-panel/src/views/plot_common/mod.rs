@@ -124,7 +124,7 @@ pub fn paint_y_value_labels(
     let labels = crate::views::format::axis_labels(&values);
     let font_size = label_font_size(window);
     let clear_below = labels.base.as_ref().map(|base| {
-        let base = shape_label(base.clone(), color, window);
+        let base = shape_label(base.clone(), color, window, cx);
         paint_shaped(&base, point(x(base.width), top), window, cx);
         top + font_size * 1.5
     });
@@ -132,7 +132,7 @@ pub fn paint_y_value_labels(
         if clear_below.is_some_and(|clear| *y < clear) {
             continue;
         }
-        let label = shape_label(text, color, window);
+        let label = shape_label(text, color, window, cx);
         paint_shaped(
             &label,
             point(x(label.width), *y - font_size / 2.0),
@@ -158,13 +158,13 @@ pub fn paint_x_value_labels(
     let labels = crate::views::format::axis_labels(&values);
     let gap = label_font_size(window) / 2.0;
     let clear_right = labels.base.as_ref().map(|base| {
-        let base = shape_label(base.clone(), color, window);
+        let base = shape_label(base.clone(), color, window, cx);
         let left = right - base.width;
         paint_shaped(&base, point(left, y), window, cx);
         left - gap
     });
     for ((_, x), text) in ticks.iter().zip(labels.ticks) {
-        let label = shape_label(text, color, window);
+        let label = shape_label(text, color, window, cx);
         let left = *x - label.width / 2.0;
         if clear_right.is_some_and(|clear| left + label.width > clear) {
             continue;
@@ -183,18 +183,32 @@ pub fn paint_text_label(
     cx: &mut gpui::App,
 ) {
     let font_size = label_font_size(window);
-    let shaped = shape_label(text.into(), color, window);
+    let shaped = shape_label(text.into(), color, window, cx);
     paint_shaped(&shaped, origin(shaped.width, font_size), window, cx);
+}
+
+/// The inherited text style in the UI font. Plot chrome is painted from
+/// closures that can run outside the element tree, where the window's text
+/// style is gpui's default, whose `.SystemUIFont` exists only on desktop.
+pub(crate) fn ui_font(window: &Window, cx: &gpui::App) -> gpui::Font {
+    let mut font = window.text_style().font();
+    font.family = metor_gpui::font_family(cx);
+    font
 }
 
 fn label_font_size(window: &Window) -> Pixels {
     px(LABEL_FONT_SIZE * ui_scale(window))
 }
 
-fn shape_label(text: SharedString, color: Hsla, window: &mut Window) -> gpui::ShapedLine {
+fn shape_label(
+    text: SharedString,
+    color: Hsla,
+    window: &mut Window,
+    cx: &gpui::App,
+) -> gpui::ShapedLine {
     let run = TextRun {
         len: text.len(),
-        font: window.text_style().font(),
+        font: ui_font(window, cx),
         color,
         background_color: None,
         underline: None,
