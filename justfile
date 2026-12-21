@@ -23,12 +23,6 @@ check-panel-wasm:
 panel-web:
   cargo build -p metor-panel --bin metor-panel --target wasm32-unknown-unknown --profile wasm-release
   wasm-bindgen --target web --out-dir target/panel_web target/wasm32-unknown-unknown/wasm-release/metor-panel.wasm
-  # wasm-bindgen's glue writes values returned to Rust through a return
-  # slot it reads as a signed i32: past 2 GiB of wasm memory the slot is
-  # negative and the write throws, killing the page. Read it unsigned.
-  sed -i.bak -E 's/getDataViewMemory0\(\)\.(set[A-Za-z0-9]+)\(arg0 \+/getDataViewMemory0().\1((arg0 >>> 0) +/g' target/panel_web/metor-panel.js
-  rm target/panel_web/metor-panel.js.bak
-  ! grep -qE 'getDataViewMemory0\(\)\.set[A-Za-z0-9]+\(arg0 \+' target/panel_web/metor-panel.js
   cp libs/metor-panel/web/index.html target/panel_web/
 
 # Serve the browser panel and its TCP tunnel at http://127.0.0.1:2280/.
