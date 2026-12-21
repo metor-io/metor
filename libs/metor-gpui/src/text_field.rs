@@ -153,6 +153,9 @@ pub struct TextField {
     multiline: bool,
     /// Byte ranges to underline and their colors, such as compiler diagnostics.
     pub marks: Vec<(std::ops::Range<usize>, Hsla)>,
+    /// Byte ranges to tint and their colors, such as a phrase the host recognized. Only a
+    /// single-line field draws them, behind its text.
+    pub tints: Vec<(std::ops::Range<usize>, Hsla)>,
     /// First visible line, kept following the cursor.
     scroll_line: usize,
     /// Lines that fit, as the last paint measured them. Written from the
@@ -191,6 +194,7 @@ impl TextField {
             align: TextAlign::Left,
             multiline: false,
             marks: Vec::new(),
+            tints: Vec::new(),
             scroll_line: 0,
             rows: Arc::new(AtomicUsize::new(1)),
             caret_px: Arc::new(AtomicU64::new(0)),
@@ -1170,6 +1174,7 @@ impl TextField {
 
     fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
         let text = self.text.clone();
+        let tints = self.tints.clone();
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
         let cursor = self.cursor;
@@ -1272,6 +1277,16 @@ impl TextField {
                 }
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for (range, color) in tints.iter().filter(|_| !is_placeholder) {
+                        let from = shaped.x_for_index(range.start);
+                        let to = shaped.x_for_index(range.end);
+                        let tint = gpui::Bounds::new(
+                            point(text_origin.x + from - px(2.0), base_y + px(1.0)),
+                            size(to - from + px(4.0), line_height - px(2.0)),
+                        );
+                        window.paint_quad(fill(tint, *color).corner_radii(px(3.0)));
+                    }
+
                     if !is_placeholder && mark != cursor {
                         let sel_start = mark.min(cursor);
                         let sel_end = mark.max(cursor);
