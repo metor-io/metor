@@ -14,6 +14,8 @@
       // Once the module traps, every later call into it traps too and the
       // console fills with echoes: keep the first error where it can be read.
       window.metorFirstError = null;
+      // Panics unwind through gpui's deep call stacks; keep every frame.
+      Error.stackTraceLimit = 200;
       const keep = (text) => { if (!window.metorFirstError) window.metorFirstError = text; };
       addEventListener("error", (e) => keep(String(e.error?.stack ?? e.message)));
       addEventListener("unhandledrejection", (e) => keep(String(e.reason?.stack ?? e.reason)));

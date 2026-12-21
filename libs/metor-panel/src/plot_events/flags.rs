@@ -169,7 +169,7 @@ pub(crate) fn paint_event_flags(
     let chip_font_size = px(CHIP_FONT_SIZE * s);
     let chip_h = px(CHIP_H * s);
     let chip_pad = px(CHIP_PAD_X * s);
-    let font = window.text_style().font();
+    let font = crate::views::plot_common::ui_font(window, cx);
     let top = pb.origin.y;
     let right = pb.origin.x + pb.size.width;
 
