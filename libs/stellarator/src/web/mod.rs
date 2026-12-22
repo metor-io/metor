@@ -104,6 +104,8 @@ impl Executor {
 struct Driver {
     /// Whether a turn is already queued, so a burst of wakes queues one.
     queued: Cell<bool>,
+    /// Whether `turn()` is currently executing on this stack.
+    in_turn: Cell<bool>,
     channel: web_sys::MessageChannel,
     _on_message: Closure<dyn FnMut()>,
     /// The armed deadline timeout and when it fires, in `performance.now()`
@@ -129,6 +131,7 @@ impl Driver {
         });
         Driver {
             queued: Cell::new(false),
+            in_turn: Cell::new(false),
             channel,
             _on_message: on_message,
             timeout: Cell::new(None),
@@ -153,7 +156,9 @@ impl Driver {
             }
             clear_timeout(&id);
         }
-        let millis = after.as_millis().min(i32::MAX as u128) as i32;
+        // Round up so sub-millisecond remainders don't arm `setTimeout(0)`
+        // before the microsecond-precision maitake deadline elapses.
+        let millis = after.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         let id = set_timeout(self.on_timeout.as_ref().unchecked_ref(), millis);
         self.timeout.set(Some((at, id)));
     }
@@ -166,11 +171,25 @@ pub fn request_turn() {
     let _ = DRIVER.try_with(Driver::queue);
 }
 
+/// Like [`request_turn`], but a no-op when already inside a turn (which will
+/// inspect timer deadlines when it finishes).
+pub(crate) fn request_turn_if_idle() {
+    let _ = DRIVER.try_with(|d| {
+        if !d.in_turn.get() {
+            d.queue();
+        }
+    });
+}
+
 fn turn() {
-    DRIVER.with(|d| d.queued.set(false));
+    DRIVER.with(|d| {
+        d.queued.set(false);
+        d.in_turn.set(true);
+    });
     let exec = Executor::own();
     let turned = exec.turn();
     DRIVER.with(|d| {
+        d.in_turn.set(false);
         if turned.runnable {
             d.queue();
         } else if let Some(after) = turned.next_deadline {

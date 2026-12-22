@@ -378,7 +378,7 @@ pub fn sleep(duration: Duration) -> maitake::time::Sleep<'static> {
     // The driver only arms a browser timeout for deadlines it saw at the end
     // of a turn; one set from outside a turn needs a turn to be noticed.
     #[cfg(target_family = "wasm")]
-    web::request_turn();
+    web::request_turn_if_idle();
     timer.sleep(duration)
 }
 

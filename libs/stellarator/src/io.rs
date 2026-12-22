@@ -122,10 +122,7 @@ impl<A: AsyncRead, L: Length> LengthDelReader<A, L> {
         let mut total_read = 0;
         while total_read < size_of::<L>() {
             let range = self.read_range(total_read, L::SIZE, buf.init_len());
-            let mut slice = buf
-                .try_slice(range)
-                .ok_or(Error::BufferOverflow)
-                .unwrap();
+            let mut slice = buf.try_slice(range).ok_or(Error::BufferOverflow).unwrap();
             let len = rent!(self.read(slice).await, slice)?;
             if len == 0 {
                 return Err(Error::EOF);
@@ -150,9 +147,7 @@ impl<A: AsyncRead, L: Length> LengthDelReader<A, L> {
         }
         while total_read < required_len {
             let range = self.read_range(total_read, required_len, buf.init_len());
-            let mut slice = buf
-                .try_slice(range)
-                .ok_or(Error::BufferOverflow)?;
+            let mut slice = buf.try_slice(range).ok_or(Error::BufferOverflow)?;
             let read_len = rent!(self.read(slice).await, slice)?;
             if read_len == 0 {
                 return Err(Error::EOF);

@@ -43,7 +43,10 @@ struct State {
     open: bool,
     closed: bool,
     error: Option<String>,
-    rx: VecDeque<u8>,
+    /// Queued WebSocket binary frames and the read offset into the front chunk.
+    /// Storing discrete chunks avoids copying into a contiguous ring buffer and
+    /// releases peak-burst memory as soon as chunks are drained.
+    rx: VecDeque<(Box<[u8]>, usize)>,
     /// The task waiting to read, or waiting for the socket to open.
     waker: Option<Waker>,
 }
@@ -117,10 +120,12 @@ impl TcpStream {
             let state = state.clone();
             Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
                 if let Ok(buf) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                    let mut state = state.borrow_mut();
-                    state.rx.extend(bytes);
-                    state.wake();
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec().into_boxed_slice();
+                    if !bytes.is_empty() {
+                        let mut state = state.borrow_mut();
+                        state.rx.push_back((bytes, 0));
+                        state.wake();
+                    }
                 }
             })
         };
@@ -129,7 +134,8 @@ impl TcpStream {
             Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
                 let mut state = state.borrow_mut();
                 state.closed = true;
-                if !state.open && state.error.is_none() {
+                if !state.open {
+                    // Replace a generic `on_error` message with the specific close code/reason.
                     state.error = Some(format!(
                         "tunnel closed ({}): {}",
                         event.code(),
@@ -166,10 +172,9 @@ impl TcpStream {
             let mut state = socket.state.borrow_mut();
             if state.open {
                 Poll::Ready(Ok(()))
-            } else if let Some(err) = &state.error {
-                Poll::Ready(Err(io_error(format!("connect {addr}: {err}"))))
             } else if state.closed {
-                Poll::Ready(Err(io_error(format!("connect {addr}: tunnel closed"))))
+                let err = state.error.as_deref().unwrap_or("tunnel closed");
+                Poll::Ready(Err(io_error(format!("connect {addr}: {err}"))))
             } else {
                 state.waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -184,17 +189,25 @@ impl TcpStream {
             let mut state = self.socket.state.borrow_mut();
             if !state.rx.is_empty() {
                 let out = deref_mut(&mut buf);
-                let n = out.len().min(state.rx.len());
-                let (front, back) = state.rx.as_slices();
-                let from_front = n.min(front.len());
-                out[..from_front].copy_from_slice(&front[..from_front]);
-                out[from_front..n].copy_from_slice(&back[..n - from_front]);
-                state.rx.drain(..n);
-                Poll::Ready(Ok(n))
-            } else if state.closed {
-                Poll::Ready(Ok(0))
+                let mut written = 0;
+                while written < out.len() {
+                    let Some((chunk, offset)) = state.rx.front_mut() else {
+                        break;
+                    };
+                    let avail = chunk.len() - *offset;
+                    let take = avail.min(out.len() - written);
+                    out[written..written + take].copy_from_slice(&chunk[*offset..*offset + take]);
+                    written += take;
+                    *offset += take;
+                    if *offset == chunk.len() {
+                        state.rx.pop_front();
+                    }
+                }
+                Poll::Ready(Ok(written))
             } else if let Some(err) = &state.error {
                 Poll::Ready(Err(io_error(err.clone())))
+            } else if state.closed {
+                Poll::Ready(Ok(0))
             } else {
                 state.waker = Some(cx.waker().clone());
                 Poll::Pending

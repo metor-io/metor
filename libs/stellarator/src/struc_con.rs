@@ -142,43 +142,45 @@ impl ThreadBuilder {
         }
     }
 
+    /// Runs `f` on a new OS thread (natively) or a task on the page-driven
+    /// executor (in the browser).
+    fn spawn_future<T, Fut>(self, f: impl FnOnce(CancelToken) -> Fut + Send + 'static) -> Thread<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + 'static,
+    {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.thread(move |cancel| crate::run(move || f(cancel)))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let (tx, rx) = oneshot::<T>();
+            let cancel_token = self.cancel_token.unwrap_or_default();
+            let fut = f(cancel_token.clone());
+            let handle = crate::spawn(async move {
+                tx.send(fut.await);
+            });
+            Thread {
+                handle,
+                rx,
+                cancel_token,
+            }
+        }
+    }
+
     pub fn stellar<T, F, Fut>(self, f: F) -> Thread<Option<T>>
     where
         T: Send + 'static,
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = T> + 'static,
     {
-        let race = |cancel: CancelToken| {
+        self.spawn_future(move |cancel| {
             future::race(async { Some(f().await) }, async move {
                 cancel.wait().await;
                 None
             })
-        };
-        #[cfg(not(target_family = "wasm"))]
-        return self.thread(move |cancel| crate::run(move || race(cancel)));
-        #[cfg(target_family = "wasm")]
-        return self.task(race);
-    }
-
-    /// The browser's stand-in for a thread running its own executor: a task
-    /// on the page-driven one, sharing the page's thread with everything else.
-    #[cfg(target_family = "wasm")]
-    fn task<T, Fut>(self, f: impl FnOnce(CancelToken) -> Fut) -> Thread<T>
-    where
-        T: Send + 'static,
-        Fut: Future<Output = T> + 'static,
-    {
-        let (tx, rx) = oneshot::<T>();
-        let cancel_token = self.cancel_token.unwrap_or_default();
-        let fut = f(cancel_token.clone());
-        let handle = crate::spawn(async move {
-            tx.send(fut.await);
-        });
-        Thread {
-            handle,
-            rx,
-            cancel_token,
-        }
+        })
     }
 
     pub fn stellar_with_cancel<T, F, Fut>(self, f: F) -> Thread<T>
@@ -187,10 +189,7 @@ impl ThreadBuilder {
         F: FnOnce(CancelToken) -> Fut + Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
     {
-        #[cfg(not(target_family = "wasm"))]
-        return self.thread(|cancel| crate::run(move || f(cancel)));
-        #[cfg(target_family = "wasm")]
-        return self.task(f);
+        self.spawn_future(f)
     }
 
     #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
