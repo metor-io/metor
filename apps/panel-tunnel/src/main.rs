@@ -19,7 +19,7 @@ use axum::{
         Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -82,31 +82,64 @@ struct TunnelQuery {
     target: String,
 }
 
+fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.trim_end_matches('/'));
+    origin_host.is_some() && origin_host == host
+}
+
 async fn tunnel(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     Query(query): Query<TunnelQuery>,
     State(allow): State<Arc<Vec<Allow>>>,
 ) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if !origin_allowed(origin, host) {
+        tracing::warn!(?origin, ?host, "refused: cross-origin WebSocket upgrade");
+        return (StatusCode::FORBIDDEN, "cross-origin tunnel request refused").into_response();
+    }
     let addrs = match tokio::net::lookup_host(&query.target).await {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
         Err(err) => {
             return (StatusCode::BAD_REQUEST, format!("{}: {err}", query.target)).into_response();
         }
     };
-    let Some(addr) = addrs.into_iter().find(|addr| permitted(&allow, *addr)) else {
+    let permitted_addrs: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| permitted(&allow, *addr))
+        .collect();
+    if permitted_addrs.is_empty() {
         tracing::warn!(target = %query.target, "refused: not an allowed address");
         return (
             StatusCode::FORBIDDEN,
             format!("{} is not allowed (see --allow)", query.target),
         )
             .into_response();
-    };
-    let stream = match TcpStream::connect(addr).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            tracing::info!(%addr, %err, "dial failed");
-            return (StatusCode::BAD_GATEWAY, format!("{addr}: {err}")).into_response();
+    }
+    let mut connected = None;
+    let mut last_err = None;
+    for addr in permitted_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                connected = Some((addr, stream));
+                break;
+            }
+            Err(err) => {
+                tracing::info!(%addr, %err, "dial failed");
+                last_err = Some((addr, err));
+            }
         }
+    }
+    let Some((addr, stream)) = connected else {
+        let (addr, err) = last_err.expect("non-empty permitted_addrs");
+        return (StatusCode::BAD_GATEWAY, format!("{addr}: {err}")).into_response();
     };
     let _ = stream.set_nodelay(true);
     tracing::info!(%addr, "tunnel open");
@@ -216,5 +249,23 @@ mod tests {
         assert!(!permitted(&[Allow::parse("10.0.0.5:9").unwrap()], remote));
         assert!(permitted(&[Allow::parse("any").unwrap()], remote));
         assert!(Allow::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn origin_must_match_host_when_present() {
+        assert!(origin_allowed(None, Some("127.0.0.1:2280")));
+        assert!(origin_allowed(
+            Some("http://127.0.0.1:2280"),
+            Some("127.0.0.1:2280")
+        ));
+        assert!(origin_allowed(
+            Some("https://panel.example.com"),
+            Some("panel.example.com")
+        ));
+        assert!(!origin_allowed(
+            Some("https://evil.example.com"),
+            Some("127.0.0.1:2280")
+        ));
+        assert!(!origin_allowed(Some("null"), Some("127.0.0.1:2280")));
     }
 }
