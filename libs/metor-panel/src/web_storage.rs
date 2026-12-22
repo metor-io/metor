@@ -15,28 +15,31 @@
 //!   view asks for it, like a peer's hydrator does for history the session
 //!   never had.
 //!
-//! Each page keeps its store under `metor/sessions/<page>`, and holds a Web
-//! Lock of the same name while it lives. A page starting up deletes every
-//! store whose lock nobody holds: ones closed pages left behind, but never
-//! one another open tab is using.
+//! Each session keeps its store under `metor/sessions/<page>`, and holds a Web
+//! Lock of the same name while it lives. A session starting up deletes every
+//! store whose lock nobody holds: ones closed tabs or closed sessions left
+//! behind, never one another live session is using.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures_lite::future;
 use js_sys::{Function, Promise, Reflect};
 use metor_db::remote::Hydrator;
 use metor_db::store::{NodeStore, OpfsStore};
-use metor_db::tiering::{self, TieringConfig};
-use wasm_bindgen::{JsCast, JsValue};
+use metor_db::tiering::{self, TieringConfig, TieringScratch};
+use metor_proto::types::Timestamp;
+use stellarator::util::CancelToken;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::Session;
 use crate::connections::TargetId;
 
-/// Where every page's store lives in OPFS.
+/// Where every session's store lives in OPFS.
 const SESSIONS: &str = "metor/sessions";
-/// The prefix of the Web Lock a page holds on its store.
+/// The prefix of the Web Lock a session holds on its store.
 const LOCK_PREFIX: &str = "metor-session-store:";
 
 /// Resident sealed history the session keeps before offloading, unless the
@@ -50,46 +53,83 @@ pub fn set_budget(bytes: u64) {
     BUDGET.store(bytes, Ordering::Relaxed);
 }
 
-/// Give `session` its store: claim a directory for this page, clear the ones
-/// closed pages left, then start tiering into it and hydrating from it.
+/// Give `session` its store: claim a directory for it, clear the ones closed
+/// tabs/sessions left, then run tiering and hydration until `session` drops.
 pub(crate) fn spawn(session: &Session) {
-    let db = session.db().clone();
-    let hydrators = session.hydrators().clone();
-    let page = page_id();
+    let weak = session.downgrade();
+    let name = page_id();
     stellarator::spawn(async move {
-        let name = page;
-        if let Err(err) = hold_lock(&format!("{LOCK_PREFIX}{name}")) {
-            tracing::warn!(err = %describe(&err), "can't lock the session store; skipping cleanup");
-        } else if let Err(err) = clear_abandoned().await {
-            tracing::warn!(err = %describe(&err), "couldn't clear stores closed pages left");
-        }
+        let lock = match hold_lock(&format!("{LOCK_PREFIX}{name}")).await {
+            Ok(lock) => {
+                if let Err(err) = clear_abandoned().await {
+                    tracing::warn!(err = %describe(&err), "couldn't clear stores closed pages left");
+                }
+                Some(lock)
+            }
+            Err(err) => {
+                tracing::warn!(err = %describe(&err), "can't lock the session store; skipping cleanup");
+                None
+            }
+        };
+        let Some(live) = weak.upgrade() else {
+            return;
+        };
         let store: Arc<dyn NodeStore> = Arc::new(OpfsStore::new(&format!("{SESSIONS}/{name}")));
         let hydrator = Hydrator::new();
-        stellarator::spawn(hydrator.clone().run(db.clone(), store.clone()));
-        hydrators.insert(TargetId("browser-storage".into()), hydrator);
-        tiering::spawn(
-            db,
-            Some(store),
-            TieringConfig {
-                max_db_bytes: Some(BUDGET.load(Ordering::Relaxed)),
-                max_age: None,
-                // Long enough that a span a view is about to read isn't
-                // offloaded the moment it seals.
-                min_resident: Duration::from_secs(10),
-                check_interval: Duration::from_secs(2),
-                idle_grace: Some(Duration::from_secs(10)),
-            },
-        );
+        live.hydrators()
+            .insert(TargetId("browser-storage".into()), hydrator.clone());
+
+        let cancel = CancelToken::new();
+        let hydrator_cancel = cancel.clone();
+        let db = live.db().clone();
+        let hydrator_store = store.clone();
+        drop(live);
+
+        drop(stellarator::spawn(async move {
+            future::race(hydrator.run(db, hydrator_store), hydrator_cancel.wait()).await;
+        }));
+
+        let config = TieringConfig {
+            max_db_bytes: Some(BUDGET.load(Ordering::Relaxed)),
+            max_age: None,
+            // Long enough that a span a view is about to read isn't
+            // offloaded the moment it seals.
+            min_resident: Duration::from_secs(10),
+            check_interval: Duration::from_secs(2),
+            idle_grace: Some(Duration::from_secs(10)),
+        };
+        let mut scratch = TieringScratch::default();
+        while let Some(live) = weak.upgrade() {
+            if let Err(err) = tiering::tier_once(
+                live.db(),
+                Some(store.as_ref()),
+                &config,
+                Timestamp::now(),
+                &mut scratch,
+            )
+            .await
+            {
+                tracing::warn!(?err, "tiering pass failed");
+            }
+            drop(live);
+            stellarator::sleep(config.check_interval).await;
+        }
+        cancel.cancel();
+        drop(lock);
+        let _ = OpfsStore::remove(&format!("{SESSIONS}/{name}")).await;
     });
 }
 
-/// A name for this page's store, unique among pages that could run at once.
+/// A name for this session's store, unique among sessions that could run at once.
 fn page_id() -> String {
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
-    format!("{now:x}{:08x}", (js_sys::Math::random() * u32::MAX as f64) as u32)
+    format!(
+        "{now:x}{:08x}",
+        (js_sys::Math::random() * u32::MAX as f64) as u32
+    )
 }
 
 fn locks() -> Result<JsValue, JsValue> {
@@ -101,20 +141,45 @@ fn locks() -> Result<JsValue, JsValue> {
     Ok(locks)
 }
 
-/// Hold the Web Lock `name` until the page goes away.
-fn hold_lock(name: &str) -> Result<(), JsValue> {
-    let locks = locks()?;
-    let request: Function = Reflect::get(&locks, &"request".into())?.dyn_into()?;
-    // The lock is held until the promise the callback returns settles,
-    // and this one never does.
-    let forever = Function::new_no_args("return new Promise(() => {})");
-    // The request's own promise settles only with the lock, which never
-    // ends; nothing waits on it.
-    let _: Promise = request.call2(&locks, &name.into(), &forever)?.dyn_into()?;
-    Ok(())
+/// Guard releasing a held Web Lock when dropped.
+struct WebLock(Option<Function>);
+
+impl Drop for WebLock {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release.call0(&JsValue::UNDEFINED);
+        }
+    }
 }
 
-/// Delete the stores whose page no longer holds its lock.
+/// Acquire the Web Lock `name` and wait until it is granted (so subsequent
+/// `locks.query()` sees it in `held`), returning a guard that releases it on
+/// drop. Uses `Closure::once` + `Promise::new` so it works under strict CSP
+/// without `'unsafe-eval'`.
+async fn hold_lock(name: &str) -> Result<WebLock, JsValue> {
+    let locks = locks()?;
+    let request: Function = Reflect::get(&locks, &"request".into())?.dyn_into()?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Function>();
+    let mut tx = Some(tx);
+    let callback = Closure::once(move || -> Promise {
+        Promise::new(&mut |resolve, _reject| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(resolve);
+            }
+        })
+    });
+    let _: Promise = request
+        .call2(&locks, &name.into(), callback.as_ref())?
+        .dyn_into()?;
+    let release = rx
+        .await
+        .map_err(|_| JsValue::from_str("Web Lock request cancelled"))?;
+    // The callback has run; `callback` can now drop cleanly.
+    drop(callback);
+    Ok(WebLock(Some(release)))
+}
+
+/// Delete the stores whose session no longer holds its lock.
 async fn clear_abandoned() -> Result<(), JsValue> {
     let locks = locks()?;
     let query: Function = Reflect::get(&locks, &"query".into())?.dyn_into()?;
@@ -125,7 +190,10 @@ async fn clear_abandoned() -> Result<(), JsValue> {
         .filter_map(|lock| Reflect::get(&lock, &"name".into()).ok()?.as_string())
         .filter_map(|name| name.strip_prefix(LOCK_PREFIX).map(str::to_owned))
         .collect();
-    for name in store_names().await? {
+    let existing = OpfsStore::list_dir(SESSIONS)
+        .await
+        .map_err(|err| JsValue::from_str(&err.to_string()))?;
+    for name in existing {
         if !live.contains(&name)
             && let Err(err) = OpfsStore::remove(&format!("{SESSIONS}/{name}")).await
         {
@@ -133,35 +201,6 @@ async fn clear_abandoned() -> Result<(), JsValue> {
         }
     }
     Ok(())
-}
-
-/// The names of the stores under [`SESSIONS`].
-async fn store_names() -> Result<Vec<String>, JsValue> {
-    let navigator = Reflect::get(&js_sys::global(), &"navigator".into())?;
-    let storage = Reflect::get(&navigator, &"storage".into())?;
-    let get_directory: Function = Reflect::get(&storage, &"getDirectory".into())?.dyn_into()?;
-    let mut dir = JsFuture::from(get_directory.call0(&storage)?.dyn_into::<Promise>()?).await?;
-    for part in SESSIONS.split('/') {
-        let get: Function = Reflect::get(&dir, &"getDirectoryHandle".into())?.dyn_into()?;
-        dir = match JsFuture::from(get.call1(&dir, &part.into())?.dyn_into::<Promise>()?).await {
-            Ok(dir) => dir,
-            // Nothing stored yet.
-            Err(_) => return Ok(Vec::new()),
-        };
-    }
-    let keys: Function = Reflect::get(&dir, &"keys".into())?.dyn_into()?;
-    let iter = keys.call0(&dir)?;
-    let next: Function = Reflect::get(&iter, &"next".into())?.dyn_into()?;
-    let mut names = Vec::new();
-    loop {
-        let step = JsFuture::from(next.call0(&iter)?.dyn_into::<Promise>()?).await?;
-        if Reflect::get(&step, &"done".into())?.is_truthy() {
-            return Ok(names);
-        }
-        if let Some(name) = Reflect::get(&step, &"value".into())?.as_string() {
-            names.push(name);
-        }
-    }
 }
 
 fn describe(err: &JsValue) -> String {

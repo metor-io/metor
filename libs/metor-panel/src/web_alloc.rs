@@ -4,34 +4,38 @@
 //! std's wasm allocator grows memory by exactly what each allocation needs,
 //! a 64 KiB page at a time. Every `memory.grow` detaches the JS view of
 //! memory, and a session that fills hundreds of MB this way spends much of
-//! its load growing. Growing by at least [`STEP`] (or a fraction of what's
-//! there, for big heaps) makes that a few dozen calls.
+//! its load growing. Growing by at least [`STEP_PAGES`] (or a fraction of
+//! what's there, for big heaps) makes that a few dozen calls.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::UnsafeCell;
 use std::ptr;
 
 const PAGE: usize = 64 * 1024;
-/// The least the heap grows by at once.
-const STEP: usize = 16 * 1024 * 1024;
+/// The least the heap grows by at once (16 MiB).
+const STEP_PAGES: usize = (16 * 1024 * 1024) / PAGE;
 
 struct ChunkedGrow;
 
 unsafe impl dlmalloc::Allocator for ChunkedGrow {
     fn alloc(&self, size: usize) -> (*mut u8, usize, u32) {
-        let current = core::arch::wasm32::memory_size(0) * PAGE;
-        let want = size.max(STEP).max(current / 8);
-        // Ask for the step, settling for just `size` when memory is nearly
-        // at the limit.
-        for bytes in [want, size] {
-            let pages = bytes.div_ceil(PAGE);
+        let min_pages = size.div_ceil(PAGE).max(1);
+        let cur_pages = core::arch::wasm32::memory_size(0);
+        let want_pages = min_pages.max(STEP_PAGES).max(cur_pages / 8);
+        // Try the geometric step, then a fixed 16 MiB step, and only fall back
+        // to the bare request when almost at the 4 GiB limit.
+        for pages in [want_pages, STEP_PAGES.max(min_pages), min_pages] {
             let prev = core::arch::wasm32::memory_grow(0, pages);
             if prev != usize::MAX {
-                let base = prev * PAGE;
-                let len = pages * PAGE;
-                // A region ending at the top of the address space would wrap;
-                // keep its last bytes out of dlmalloc's hands.
-                let len = if base.wrapping_add(len) == 0 { len - 16 } else { len };
+                let base = prev.wrapping_mul(PAGE);
+                let len = pages.wrapping_mul(PAGE);
+                // A region ending at 2^32 wraps `base + len` to 0; keep its
+                // last bytes out of dlmalloc's hands.
+                let len = if len == 0 || base.wrapping_add(len) == 0 {
+                    len.wrapping_sub(16)
+                } else {
+                    len
+                };
                 return (base as *mut u8, len, 0);
             }
         }
@@ -67,6 +71,7 @@ struct Global(UnsafeCell<dlmalloc::Dlmalloc<ChunkedGrow>>);
 
 // SAFETY: the browser build has no threads (no `atomics` target feature),
 // so the allocator is never entered from two places at once.
+#[cfg(not(target_feature = "atomics"))]
 unsafe impl Sync for Global {}
 
 #[global_allocator]

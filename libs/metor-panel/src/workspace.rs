@@ -6,12 +6,12 @@
 //! is the one constructor — boot, dock reopen, and tab tear-out all go
 //! through it.
 
-#[cfg(not(target_family = "wasm"))]
-use gpui::{TitlebarOptions, WindowBounds, WindowOptions};
 use gpui::{
     App, AppContext as _, Bounds, Entity, Pixels, Task, WeakEntity, Window, WindowHandle, WindowId,
     point, px, size,
 };
+#[cfg(not(target_family = "wasm"))]
+use gpui::{TitlebarOptions, WindowBounds, WindowOptions};
 
 use crate::app::AppRoot;
 use crate::tiles::{LoadError, TileGroup, TileLayout};
@@ -90,7 +90,8 @@ impl gpui::Global for WindowTiles {}
 
 fn register_window_tiles(id: WindowId, tiles: &Entity<TileGroup>, cx: &mut App) {
     let map = cx.default_global::<WindowTiles>();
-    map.0.retain(|(_, weak)| weak.upgrade().is_some());
+    map.0
+        .retain(|(wid, weak)| *wid != id && weak.upgrade().is_some());
     map.0.push((id, tiles.downgrade()));
     cx.refresh_windows();
 }
