@@ -441,7 +441,7 @@ impl Component {
         let component_path = db_path.join(component_id.to_string());
         crate::fs::create_dir_all(&component_path)?;
         let component_schema_path = component_path.join("schema");
-        if !component_schema_path.exists() {
+        if !crate::fs::path_exists(&component_schema_path) {
             schema.write(component_schema_path)?;
         }
         let time_series = TimeSeries::create(component_path.clone())?;

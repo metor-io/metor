@@ -1,10 +1,9 @@
 use zerocopy::{Immutable, IntoBytes};
 
 use crate::Error;
-use crate::fs::OpenOptions;
 use crate::fs::Storage;
 use std::{
-    io::{self, Seek, SeekFrom, Write as _},
+    io,
     marker::PhantomData,
     mem::offset_of,
     ops::Deref,
@@ -15,42 +14,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-
-/// Mark the file sparse so extending it far past EOF leaves a hole instead of
-/// allocating the full mapped size on disk. Unix filesystems do this
-/// implicitly; NTFS allocates every cluster up to EOF unless the file carries
-/// the sparse attribute, so this must run before the file is extended.
-#[cfg(windows)]
-fn set_sparse(file: &crate::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-
-    let mut bytes_returned = 0u32;
-    // No input buffer: FILE_SET_SPARSE_BUFFER defaults to SetSparse = TRUE.
-    let ok = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as _,
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn set_sparse(_file: &crate::fs::File) -> std::io::Result<()> {
-    Ok(())
-}
 
 /// Read-only view of a memory-mapped append-only data file.
 ///
@@ -114,15 +77,10 @@ struct Header<E> {
     pub extra: E,
 }
 
-fn map_file(file: &crate::fs::File) -> io::Result<Arc<Storage>> {
-    Ok(Arc::new(Storage::map(file)?))
-}
-
 impl<E: IntoBytes + Immutable> AppendLog<E> {
     /// Opens an existing append log for reading and validates its header bounds.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = OpenOptions::new().write(true).read(true).open(path)?;
-        let map = map_file(&file)?;
+        let map = Arc::new(Storage::open(path)?);
         let header_size = size_of::<Header<E>>();
         if map.len() < header_size {
             return Err(io::Error::new(
@@ -232,13 +190,13 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
 
 impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
     /// Creates a new append log with the default capacity: a sparse 8 GiB
-    /// natively, 16 MiB in the browser, where it is real memory up front
-    /// (from a 4 GiB address space).
+    /// natively, 64 KiB in the browser, where every byte is real heap and
+    /// message logs roll into new nodes when full.
     pub fn create(path: impl AsRef<Path>, extra: E) -> Result<Self, Error> {
         #[cfg(not(target_family = "wasm"))]
         const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8;
         #[cfg(target_family = "wasm")]
-        const FILE_SIZE: u64 = 1024 * 1024 * 16;
+        const FILE_SIZE: u64 = 64 * 1024;
         Self::with_size(FILE_SIZE, path, extra)
     }
 
@@ -248,20 +206,7 @@ impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
         if size < header_size {
             return Err(Error::MapOverflow);
         }
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .open(path)?;
-        // Sparseness is an efficiency, not a correctness requirement: on a
-        // filesystem without it (exFAT, SMB) the log still works, it just
-        // pre-allocates its full size, so warn rather than fail.
-        if let Err(e) = set_sparse(&file) {
-            tracing::warn!(%e, "failed to mark append log sparse; file will pre-allocate its full size");
-        }
-        file.seek(SeekFrom::Start(size))?;
-        file.write_all(&[0])?;
-        let map = map_file(&file)?;
+        let map = Arc::new(Storage::create(path, size)?);
         let log = AppendLog {
             map,
             header_extra: PhantomData,

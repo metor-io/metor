@@ -1,33 +1,70 @@
-//! An in-memory filesystem with the slice of `std::fs`'s API the db uses.
+//! Minimal in-memory filesystem for the browser build of `metor-db`.
 //!
-//! One process-wide tree of directories and files keyed by normalized path.
-//! A file's bytes live behind an `Arc`, so an open [`File`] or a
-//! [`Mapping`] keeps them alive after the file is removed or renamed over,
-//! as on a real filesystem. Mapping a file pins its length: an append log's
-//! readers hold raw pointers into the buffer, so it must never reallocate.
+//! One process-wide tree of directories, small files, and fixed-size mapped
+//! regions (`MemBuf`). Removing or renaming over a path leaves any already
+//! opened `Arc<MemBuf>` alive, matching POSIX unlinked-mmap semantics.
 
 use std::{
+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     collections::BTreeMap,
     ffi::OsString,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     path::{Component, Path, PathBuf},
+    ptr::NonNull,
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use web_time::SystemTime;
+const BUF_ALIGN: usize = 16;
 
-struct Data {
-    bytes: Vec<u8>,
-    /// Live [`Mapping`]s; while non-zero the length can't change.
-    maps: usize,
-    modified: SystemTime,
+/// Fixed-size, 16-byte-aligned byte buffer backing an in-memory [`super::Storage`].
+///
+/// Allocated directly via `alloc_zeroed` and held as a raw `NonNull<u8>` rather
+/// than a `Vec<u8>` so concurrent `AppendLog` readers (`&[u8]`) and the single
+/// writer (`*mut u8`) on disjoint ranges do not violate `Vec`/`Unique` aliasing
+/// or `Header<E>` alignment requirements.
+pub(super) struct MemBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
 }
 
-type Shared = Arc<Mutex<Data>>;
+// SAFETY: `MemBuf` owns plain bytes; access is governed by `AppendLog`'s
+// single-writer / committed-prefix protocol, just like an OS mmap.
+unsafe impl Send for MemBuf {}
+unsafe impl Sync for MemBuf {}
+
+impl MemBuf {
+    fn new_zeroed(len: usize) -> io::Result<Self> {
+        let cap = len.max(BUF_ALIGN);
+        let layout = Layout::from_size_align(cap, BUF_ALIGN)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "buffer too large"))?;
+        let raw = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        Ok(Self { ptr, len, cap })
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for MemBuf {
+    fn drop(&mut self) {
+        let layout = unsafe { Layout::from_size_align_unchecked(self.cap, BUF_ALIGN) };
+        unsafe { dealloc(self.ptr.as_ptr(), layout) };
+    }
+}
 
 enum Node {
-    Dir { modified: SystemTime },
-    File(Shared),
+    Dir,
+    File(Arc<Mutex<Vec<u8>>>),
+    Mapped(Arc<MemBuf>),
 }
 
 static TREE: Mutex<BTreeMap<PathBuf, Node>> = Mutex::new(BTreeMap::new());
@@ -36,8 +73,6 @@ fn tree() -> MutexGuard<'static, BTreeMap<PathBuf, Node>> {
     TREE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `path` with `.` and `..` resolved and rooted at `/`, so every spelling of
-/// a path finds the same node.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for component in path.components() {
@@ -52,40 +87,28 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn not_found(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("{}: not found", path.display()),
-    )
-}
-
-fn exists_error(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("{}: already exists", path.display()),
-    )
+fn err(kind: io::ErrorKind, path: &Path, msg: &str) -> io::Error {
+    io::Error::new(kind, format!("{}: {msg}", path.display()))
 }
 
 fn parent_is_dir(tree: &BTreeMap<PathBuf, Node>, path: &Path) -> io::Result<()> {
     match path.parent() {
         None => Ok(()),
-        Some(parent) if parent == Path::new("/") => Ok(()),
-        Some(parent) => match tree.get(parent) {
-            Some(Node::Dir { .. }) => Ok(()),
-            Some(Node::File(_)) => Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{}: not a directory", parent.display()),
-            )),
-            None => Err(not_found(parent)),
+        Some(p) if p == Path::new("/") => Ok(()),
+        Some(p) => match tree.get(p) {
+            Some(Node::Dir) => Ok(()),
+            Some(_) => Err(err(io::ErrorKind::NotADirectory, p, "not a directory")),
+            None => Err(err(io::ErrorKind::NotFound, p, "not found")),
         },
     }
 }
 
-/// Every key at or below `path`.
+/// Every key at or below `path`. `PathBuf`'s `Ord` compares component-by-component,
+/// so descendants of `path` form a contiguous range in `BTreeMap`.
 fn subtree(tree: &BTreeMap<PathBuf, Node>, path: &Path) -> Vec<PathBuf> {
     tree.range(path.to_path_buf()..)
-        .map(|(key, _)| key)
-        .take_while(|key| key.starts_with(path))
+        .map(|(k, _)| k)
+        .take_while(|k| k.starts_with(path))
         .cloned()
         .collect()
 }
@@ -94,15 +117,10 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     let path = normalize(path.as_ref());
     let mut tree = tree();
     if tree.contains_key(&path) {
-        return Err(exists_error(&path));
+        return Err(err(io::ErrorKind::AlreadyExists, &path, "already exists"));
     }
     parent_is_dir(&tree, &path)?;
-    tree.insert(
-        path,
-        Node::Dir {
-            modified: SystemTime::now(),
-        },
-    );
+    tree.insert(path, Node::Dir);
     Ok(())
 }
 
@@ -113,41 +131,13 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     for component in path.components().skip(1) {
         at.push(component);
         match tree.get(&at) {
-            Some(Node::Dir { .. }) => {}
-            Some(Node::File(_)) => return Err(exists_error(&at)),
+            Some(Node::Dir) => {}
+            Some(_) => return Err(err(io::ErrorKind::AlreadyExists, &at, "already exists")),
             None => {
-                tree.insert(
-                    at.clone(),
-                    Node::Dir {
-                        modified: SystemTime::now(),
-                    },
-                );
+                tree.insert(at.clone(), Node::Dir);
             }
         }
     }
-    Ok(())
-}
-
-pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = normalize(path.as_ref());
-    let mut tree = tree();
-    match tree.get(&path) {
-        Some(Node::Dir { .. }) => {}
-        Some(Node::File(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{}: not a directory", path.display()),
-            ));
-        }
-        None => return Err(not_found(&path)),
-    }
-    if subtree(&tree, &path).len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::DirectoryNotEmpty,
-            format!("{}: not empty", path.display()),
-        ));
-    }
-    tree.remove(&path);
     Ok(())
 }
 
@@ -155,14 +145,9 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     let path = normalize(path.as_ref());
     let mut tree = tree();
     match tree.get(&path) {
-        Some(Node::Dir { .. }) => {}
-        Some(Node::File(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{}: not a directory", path.display()),
-            ));
-        }
-        None => return Err(not_found(&path)),
+        Some(Node::Dir) => {}
+        Some(_) => return Err(err(io::ErrorKind::NotADirectory, &path, "not a directory")),
+        None => return Err(err(io::ErrorKind::NotFound, &path, "not found")),
     }
     for key in subtree(&tree, &path) {
         tree.remove(&key);
@@ -174,38 +159,29 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     let path = normalize(path.as_ref());
     let mut tree = tree();
     match tree.get(&path) {
-        Some(Node::File(_)) => {
+        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
+        Some(_) => {
             tree.remove(&path);
             Ok(())
         }
-        Some(Node::Dir { .. }) => Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            format!("{}: is a directory", path.display()),
-        )),
-        None => Err(not_found(&path)),
+        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
     }
 }
 
-/// Moves a file or a whole directory, replacing a file (or an empty
-/// directory) at `to` as POSIX `rename` does.
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let from = normalize(from.as_ref());
     let to = normalize(to.as_ref());
     let mut tree = tree();
     if !tree.contains_key(&from) {
-        return Err(not_found(&from));
+        return Err(err(io::ErrorKind::NotFound, &from, "not found"));
     }
     if from == to {
         return Ok(());
     }
     parent_is_dir(&tree, &to)?;
     if tree.contains_key(&to) {
-        let existing = subtree(&tree, &to);
-        if existing.len() > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::DirectoryNotEmpty,
-                format!("{}: not empty", to.display()),
-            ));
+        if subtree(&tree, &to).len() > 1 {
+            return Err(err(io::ErrorKind::DirectoryNotEmpty, &to, "not empty"));
         }
         tree.remove(&to);
     }
@@ -217,31 +193,56 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     Ok(())
 }
 
-fn file_data(path: &Path) -> io::Result<Shared> {
-    let path = normalize(path);
-    match tree().get(&path) {
-        Some(Node::File(data)) => Ok(data.clone()),
-        Some(Node::Dir { .. }) => Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            format!("{}: is a directory", path.display()),
-        )),
-        None => Err(not_found(&path)),
-    }
-}
-
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    let data = file_data(path.as_ref())?;
-    let bytes = data.lock().unwrap().bytes.clone();
-    Ok(bytes)
-}
-
-pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-    String::from_utf8(read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let path = normalize(path.as_ref());
+    match tree().get(&path) {
+        Some(Node::File(data)) => Ok(data.lock().unwrap().clone()),
+        Some(Node::Mapped(buf)) => {
+            let buf = buf.clone();
+            Ok(unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) }.to_vec())
+        }
+        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
+        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
+    }
 }
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(contents.as_ref())
+}
+
+pub(super) fn create_mapped(path: &Path, size: u64) -> io::Result<Arc<MemBuf>> {
+    let len = usize::try_from(size).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "mapping exceeds address space")
+    })?;
+    let path = normalize(path);
+    let mut tree = tree();
+    if tree.contains_key(&path) {
+        return Err(err(io::ErrorKind::AlreadyExists, &path, "already exists"));
+    }
+    parent_is_dir(&tree, &path)?;
+    let buf = Arc::new(MemBuf::new_zeroed(len)?);
+    tree.insert(path, Node::Mapped(buf.clone()));
+    Ok(buf)
+}
+
+pub(super) fn open_mapped(path: &Path) -> io::Result<Arc<MemBuf>> {
+    let path = normalize(path);
+    let mut tree = tree();
+    match tree.get(&path) {
+        Some(Node::Mapped(buf)) => Ok(buf.clone()),
+        Some(Node::File(data)) => {
+            let bytes = data.lock().unwrap().clone();
+            let buf = Arc::new(MemBuf::new_zeroed(bytes.len())?);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_ptr(), bytes.len());
+            }
+            tree.insert(path, Node::Mapped(buf.clone()));
+            Ok(buf)
+        }
+        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
+        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,24 +258,15 @@ impl FileType {
     pub fn is_file(&self) -> bool {
         !self.dir
     }
-
-    pub fn is_symlink(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Metadata {
     file_type: FileType,
     len: u64,
-    modified: SystemTime,
 }
 
 impl Metadata {
-    pub fn file_type(&self) -> FileType {
-        self.file_type
-    }
-
     pub fn is_dir(&self) -> bool {
         self.file_type.dir
     }
@@ -283,38 +275,25 @@ impl Metadata {
         !self.file_type.dir
     }
 
-    pub fn is_symlink(&self) -> bool {
-        false
-    }
-
     pub fn len(&self) -> u64 {
         self.len
-    }
-
-    pub fn modified(&self) -> io::Result<SystemTime> {
-        Ok(self.modified)
-    }
-
-    pub fn accessed(&self) -> io::Result<SystemTime> {
-        Ok(self.modified)
     }
 }
 
 fn node_metadata(node: &Node) -> Metadata {
     match node {
-        Node::Dir { modified } => Metadata {
+        Node::Dir => Metadata {
             file_type: FileType { dir: true },
             len: 0,
-            modified: *modified,
         },
-        Node::File(data) => {
-            let data = data.lock().unwrap();
-            Metadata {
-                file_type: FileType { dir: false },
-                len: data.bytes.len() as u64,
-                modified: data.modified,
-            }
-        }
+        Node::File(data) => Metadata {
+            file_type: FileType { dir: false },
+            len: data.lock().unwrap().len() as u64,
+        },
+        Node::Mapped(buf) => Metadata {
+            file_type: FileType { dir: false },
+            len: buf.len() as u64,
+        },
     }
 }
 
@@ -324,27 +303,18 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
         return Ok(Metadata {
             file_type: FileType { dir: true },
             len: 0,
-            modified: SystemTime::UNIX_EPOCH,
         });
     }
     tree()
         .get(&path)
         .map(node_metadata)
-        .ok_or_else(|| not_found(&path))
-}
-
-pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    metadata(path)
-}
-
-pub fn exists(path: impl AsRef<Path>) -> io::Result<bool> {
-    Ok(metadata(path).is_ok())
+        .ok_or_else(|| err(io::ErrorKind::NotFound, &path, "not found"))
 }
 
 #[derive(Debug)]
 pub struct DirEntry {
     path: PathBuf,
-    metadata: Metadata,
+    file_type: FileType,
 }
 
 impl DirEntry {
@@ -357,11 +327,7 @@ impl DirEntry {
     }
 
     pub fn file_type(&self) -> io::Result<FileType> {
-        Ok(self.metadata.file_type)
-    }
-
-    pub fn metadata(&self) -> io::Result<Metadata> {
-        Ok(self.metadata.clone())
+        Ok(self.file_type)
     }
 }
 
@@ -375,267 +341,53 @@ impl Iterator for ReadDir {
     }
 }
 
-/// A snapshot of `path`'s children, sorted by name.
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = normalize(path.as_ref());
     let tree = tree();
     if path != Path::new("/") {
         match tree.get(&path) {
-            Some(Node::Dir { .. }) => {}
-            Some(Node::File(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{}: not a directory", path.display()),
-                ));
-            }
-            None => return Err(not_found(&path)),
+            Some(Node::Dir) => {}
+            Some(_) => return Err(err(io::ErrorKind::NotADirectory, &path, "not a directory")),
+            None => return Err(err(io::ErrorKind::NotFound, &path, "not found")),
         }
     }
     let entries = tree
         .range(path.clone()..)
-        .take_while(|(key, _)| key.starts_with(&path))
-        .filter(|(key, _)| key.parent() == Some(path.as_path()))
-        .map(|(key, node)| DirEntry {
-            path: key.clone(),
-            metadata: node_metadata(node),
+        .take_while(|(k, _)| k.starts_with(&path))
+        .filter(|(k, _)| k.parent() == Some(path.as_path()))
+        .map(|(k, node)| DirEntry {
+            path: k.clone(),
+            file_type: FileType {
+                dir: matches!(node, Node::Dir),
+            },
         })
         .collect::<Vec<_>>();
     Ok(ReadDir(entries.into_iter()))
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct OpenOptions {
-    read: bool,
-    write: bool,
-    append: bool,
-    truncate: bool,
-    create: bool,
-    create_new: bool,
-}
-
-impl OpenOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn read(&mut self, read: bool) -> &mut Self {
-        self.read = read;
-        self
-    }
-
-    pub fn write(&mut self, write: bool) -> &mut Self {
-        self.write = write;
-        self
-    }
-
-    pub fn append(&mut self, append: bool) -> &mut Self {
-        self.append = append;
-        self
-    }
-
-    pub fn truncate(&mut self, truncate: bool) -> &mut Self {
-        self.truncate = truncate;
-        self
-    }
-
-    pub fn create(&mut self, create: bool) -> &mut Self {
-        self.create = create;
-        self
-    }
-
-    pub fn create_new(&mut self, create_new: bool) -> &mut Self {
-        self.create_new = create_new;
-        self
-    }
-
-    pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
-        let path = normalize(path.as_ref());
-        let mut tree = tree();
-        let data = match tree.get(&path) {
-            Some(_) if self.create_new => return Err(exists_error(&path)),
-            Some(Node::Dir { .. }) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::IsADirectory,
-                    format!("{}: is a directory", path.display()),
-                ));
-            }
-            Some(Node::File(data)) => {
-                let data = data.clone();
-                if self.truncate {
-                    let mut locked = data.lock().unwrap();
-                    if locked.maps > 0 {
-                        return Err(mapped_error());
-                    }
-                    locked.bytes.clear();
-                    locked.modified = SystemTime::now();
-                }
-                data
-            }
-            None if self.create || self.create_new => {
-                parent_is_dir(&tree, &path)?;
-                let data = Arc::new(Mutex::new(Data {
-                    bytes: Vec::new(),
-                    maps: 0,
-                    modified: SystemTime::now(),
-                }));
-                tree.insert(path.clone(), Node::File(data.clone()));
-                data
-            }
-            None => return Err(not_found(&path)),
-        };
-        Ok(File {
-            data,
-            pos: 0,
-            append: self.append,
-        })
-    }
-}
-
-fn mapped_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ResourceBusy,
-        "an in-memory file can't change length while mapped",
-    )
-}
-
-/// Never returned: the in-memory tree has no other process to contend with.
-#[derive(Debug)]
-pub enum TryLockError {
-    Error(io::Error),
-    WouldBlock,
-}
-
-impl std::fmt::Display for TryLockError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TryLockError::Error(err) => err.fmt(f),
-            TryLockError::WouldBlock => f.write_str("lock would block"),
-        }
-    }
-}
-
-impl std::error::Error for TryLockError {}
-
-pub struct File {
-    data: Shared,
-    pos: u64,
-    append: bool,
-}
+pub struct File(Arc<Mutex<Vec<u8>>>);
 
 impl File {
-    pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
-        OpenOptions::new().read(true).open(path)
-    }
-
-    pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-    }
-
-    pub fn create_new(path: impl AsRef<Path>) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-    }
-
-    pub fn options() -> OpenOptions {
-        OpenOptions::new()
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = normalize(path.as_ref());
+        let mut tree = tree();
+        if matches!(tree.get(&path), Some(Node::Dir)) {
+            return Err(err(io::ErrorKind::IsADirectory, &path, "is a directory"));
+        }
+        parent_is_dir(&tree, &path)?;
+        let data = Arc::new(Mutex::new(Vec::new()));
+        tree.insert(path, Node::File(data.clone()));
+        Ok(Self(data))
     }
 
     pub fn sync_all(&self) -> io::Result<()> {
         Ok(())
     }
-
-    pub fn sync_data(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut data = self.data.lock().unwrap();
-        if data.maps > 0 && len as usize != data.bytes.len() {
-            return Err(mapped_error());
-        }
-        data.bytes.resize(len as usize, 0);
-        data.modified = SystemTime::now();
-        Ok(())
-    }
-
-    pub fn metadata(&self) -> io::Result<Metadata> {
-        Ok(node_metadata(&Node::File(self.data.clone())))
-    }
-
-    pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
-        self.data.lock().unwrap().modified = time;
-        Ok(())
-    }
-
-    pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Ok(())
-    }
-
-    pub fn lock(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn unlock(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// Pins the file's buffer for an append log; see [`super::Storage`].
-    pub(super) fn map(&self) -> io::Result<Mapping> {
-        let mut data = self.data.lock().unwrap();
-        data.maps += 1;
-        let ptr = data.bytes.as_mut_ptr();
-        let len = data.bytes.len();
-        Ok(Mapping {
-            data: self.data.clone(),
-            ptr,
-            len,
-        })
-    }
-}
-
-impl std::fmt::Debug for File {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("File")
-            .field("pos", &self.pos)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Read for File {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let data = self.data.lock().unwrap();
-        let start = (self.pos as usize).min(data.bytes.len());
-        let n = buf.len().min(data.bytes.len() - start);
-        buf[..n].copy_from_slice(&data.bytes[start..start + n]);
-        self.pos += n as u64;
-        Ok(n)
-    }
 }
 
 impl Write for File {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut data = self.data.lock().unwrap();
-        if self.append {
-            self.pos = data.bytes.len() as u64;
-        }
-        let start = self.pos as usize;
-        let end = start + buf.len();
-        if end > data.bytes.len() {
-            if data.maps > 0 {
-                return Err(mapped_error());
-            }
-            data.bytes.resize(end, 0);
-        }
-        data.bytes[start..end].copy_from_slice(buf);
-        data.modified = SystemTime::now();
-        self.pos = end as u64;
+        self.0.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -644,46 +396,142 @@ impl Write for File {
     }
 }
 
-impl Seek for File {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let len = self.data.lock().unwrap().bytes.len() as i64;
-        let next = match pos {
-            SeekFrom::Start(at) => at as i64,
-            SeekFrom::End(delta) => len + delta,
-            SeekFrom::Current(delta) => self.pos as i64 + delta,
+/// In-memory `ScratchDir` for the browser (no process locks or crash sweep).
+pub mod scratch {
+    use crate::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug)]
+    pub struct ScratchDir {
+        path: PathBuf,
+        active: bool,
+    }
+
+    impl ScratchDir {
+        pub fn create(prefix: &str) -> io::Result<Self> {
+            Self::create_in(&fs::temp_dir(), prefix)
+        }
+
+        pub fn create_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+            loop {
+                let path = parent.join(format!("{prefix}{:08x}", fastrand::u32(..)));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path, active: true }),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn keep(mut self) -> io::Result<PathBuf> {
+            self.active = false;
+            Ok(std::mem::take(&mut self.path))
+        }
+
+        pub fn remove(mut self) -> io::Result<()> {
+            if !std::mem::replace(&mut self.active, false) {
+                return Ok(());
+            }
+            match fs::remove_dir_all(&self.path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            if std::mem::replace(&mut self.active, false) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    pub fn sweep(_prefix: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn sweep_in(_parent: &Path, _prefix: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// Browser builds have no persistent disk peer cache (OPFS handles paging).
+pub mod peer_cache {
+    use crate::{DB, Error, fs};
+    use metor_proto_wkt::InstanceId;
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    #[derive(Debug, Clone)]
+    pub struct PeerCache(PathBuf);
+
+    impl PeerCache {
+        pub fn new(root: PathBuf) -> Self {
+            Self(root)
+        }
+
+        pub fn default_root() -> Option<PathBuf> {
+            None
+        }
+
+        pub fn root(&self) -> &Path {
+            &self.0
+        }
+
+        pub fn open(&self, _: InstanceId) -> io::Result<Option<CachedDb>> {
+            Ok(None)
+        }
+
+        pub fn prune(&self, _: u64, _: Duration, _: Option<InstanceId>) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct CachedDb {
+        path: PathBuf,
+        pub fresh: bool,
+    }
+
+    impl CachedDb {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn db_path(&self) -> PathBuf {
+            self.path.join("db")
+        }
+
+        pub fn open_db(&mut self) -> Result<DB, Error> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "peer cache unsupported in browser",
+            )
+            .into())
+        }
+    }
+
+    pub fn disk_usage(path: &Path) -> u64 {
+        let Ok(meta) = fs::metadata(path) else {
+            return 0;
         };
-        if next < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek before the start of the file",
-            ));
+        if !meta.is_dir() {
+            return meta.len();
         }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
-
-/// A file's buffer pinned at a fixed address and length.
-pub struct Mapping {
-    data: Shared,
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl Mapping {
-    pub(super) fn ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        if let Ok(mut data) = self.data.lock() {
-            data.maps -= 1;
-        }
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| disk_usage(&e.path()))
+            .sum()
     }
 }

@@ -380,7 +380,7 @@ fn tag_source(node_dir: &Path, source: SpanSource) -> Result<(), Error> {
 fn tagged_source(node_dir: &Path) -> Option<SpanSource> {
     SOURCE_TAGS
         .iter()
-        .find(|(name, _)| node_dir.join(name).exists())
+        .find(|(name, _)| crate::fs::path_exists(node_dir.join(name)))
         .map(|(_, source)| *source)
 }
 
@@ -477,7 +477,7 @@ pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error>
     let mut dirs: Vec<((i64, u64), PathBuf)> = Vec::new();
     for entry in crate::fs::read_dir(path)? {
         let node_path = entry?.path();
-        if !node_path.is_dir() {
+        if !crate::fs::is_dir(&node_path) {
             continue;
         }
         let Some(name) = node_path.file_name().and_then(|name| name.to_str()) else {
@@ -505,7 +505,7 @@ fn remove_stale_staging_dirs(path: &Path) {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if dir.is_dir()
+        if crate::fs::is_dir(&dir)
             && dir
                 .extension()
                 .is_some_and(|ext| ext == "fetching" || ext == "fragment")
@@ -681,7 +681,7 @@ impl TimeSeries {
         let list = AtomicStack::new();
         let mut head_writer = None;
 
-        if path.exists() {
+        if crate::fs::path_exists(path) {
             remove_stale_staging_dirs(path);
             let dirs = node_dirs_oldest_first(path)?;
             let last_idx = dirs.len().saturating_sub(1);

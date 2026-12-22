@@ -84,7 +84,7 @@ impl NodeStore for LocalDirStore {
             // Promote atomically when `final_dir` does not exist; if an older
             // (different-checksum) directory sits there, swap it aside first so
             // a crash never leaves the slot empty before `tmp` is ready.
-            let old = if final_dir.exists() {
+            let old = if crate::fs::path_exists(&final_dir) {
                 let backup = parent.join(format!(
                     "{}.{}.{:08x}.old",
                     key.start_ts.0,
@@ -143,7 +143,7 @@ impl NodeStore for LocalDirStore {
             for entry in entries {
                 let path = entry?.path();
                 let seal_path = path.join(SEAL_FILE);
-                if !path.is_dir() || !seal_path.exists() {
+                if !crate::fs::is_dir(&path) || !crate::fs::path_exists(&seal_path) {
                     continue;
                 }
                 let buf = fs::read(seal_path)?;

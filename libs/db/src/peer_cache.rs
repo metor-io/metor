@@ -8,12 +8,11 @@
 //! individually before inspecting or deleting it so active sessions are never
 //! disturbed.
 
-use crate::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
-use web_time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use metor_proto_wkt::InstanceId;
 use tracing::{info, warn};
@@ -389,7 +388,7 @@ fn remove(dir: &Path, lock: File) -> bool {
     let target = {
         let staged = dir.with_file_name(format!(
             "{REMOVING_PREFIX}{}-{:08x}",
-            crate::fs::process_id(),
+            std::process::id(),
             fastrand::u32(..)
         ));
         match fs::rename(dir, &staged) {

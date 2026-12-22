@@ -56,11 +56,27 @@ impl Debug for MsgLogNode {
 
 impl MsgLogNode {
     pub fn create(path: impl AsRef<Path>) -> Result<(Self, MsgLogNodeWriter), Error> {
+        Self::create_for(path, 0)
+    }
+
+    pub(crate) fn create_for(
+        path: impl AsRef<Path>,
+        min_data_bytes: usize,
+    ) -> Result<(Self, MsgLogNodeWriter), Error> {
         let path = path.as_ref();
         crate::fs::create_dir_all(path)?;
         let timestamps = AppendLogWriter::create(path.join("timestamps"), ())?;
         let offsets = AppendLogWriter::create(path.join("offsets"), ())?;
-        let data_log = AppendLogWriter::create(path.join("data_log"), ())?;
+        let data_log = if min_data_bytes == 0 {
+            AppendLogWriter::create(path.join("data_log"), ())?
+        } else {
+            #[cfg(not(target_family = "wasm"))]
+            const DEFAULT_DATA_SIZE: u64 = 1024 * 1024 * 1024 * 8;
+            #[cfg(target_family = "wasm")]
+            const DEFAULT_DATA_SIZE: u64 = 64 * 1024;
+            let size = DEFAULT_DATA_SIZE.max((min_data_bytes as u64).saturating_add(64));
+            AppendLogWriter::with_size(size, path.join("data_log"), ())?
+        };
         let node = Self {
             timestamps: timestamps.log(),
             bufs: BufLog {
@@ -311,7 +327,7 @@ impl MsgLog {
         let path = path.as_ref();
         let list = Arc::new(AtomicStack::new());
         let metadata_path = path.join("metadata");
-        let metadata = if metadata_path.exists() {
+        let metadata = if crate::fs::path_exists(&metadata_path) {
             Some(MsgMetadata::read(metadata_path)?)
         } else {
             None
@@ -632,7 +648,7 @@ impl MsgLog {
             }
         }
         let node_path = next_node_dir(&self.path, timestamp);
-        let (node, mut new_writer) = MsgLogNode::create(node_path)?;
+        let (node, mut new_writer) = MsgLogNode::create_for(node_path, msg.len())?;
         new_writer.push(timestamp, msg)?;
         self.list.push(node);
         *writer = Some(new_writer);
@@ -651,13 +667,13 @@ impl MsgLog {
 /// order on reopen without colliding with `create_new`.
 fn next_node_dir(parent: &Path, timestamp: Timestamp) -> PathBuf {
     let base = parent.join(timestamp.0.to_string());
-    if !base.exists() {
+    if !crate::fs::path_exists(&base) {
         return base;
     }
     let mut seq = 1u64;
     loop {
         let candidate = parent.join(format!("{}.{seq}", timestamp.0));
-        if !candidate.exists() {
+        if !crate::fs::path_exists(&candidate) {
             return candidate;
         }
         seq += 1;

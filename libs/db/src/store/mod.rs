@@ -13,17 +13,17 @@
 pub mod conformance;
 mod local_dir;
 mod node_file;
-#[cfg(target_family = "wasm")]
-mod opfs;
 #[cfg(feature = "store-object")]
 mod object;
+#[cfg(target_family = "wasm")]
+mod opfs;
 pub(crate) mod peer;
 
 pub use local_dir::LocalDirStore;
-#[cfg(target_family = "wasm")]
-pub use opfs::OpfsStore;
 #[cfg(feature = "store-object")]
 pub use object::ObjectStoreAdapter;
+#[cfg(target_family = "wasm")]
+pub use opfs::OpfsStore;
 pub use peer::{MAX_BATCH, PeerStore};
 
 use std::{future::Future, path::PathBuf, pin::Pin};
@@ -206,11 +206,10 @@ impl NodeStaging {
         let floor = crate::time_series::NODE_SIZE;
         #[cfg(target_family = "wasm")]
         let floor = 0;
-        let size = floor
-            .max(index_len.saturating_add(64))
-            .max(data_len.saturating_add(64));
-        let index = AppendLogWriter::with_size(size, dir.join("index"), start_ts)?;
-        let data = AppendLogWriter::with_size(size, dir.join("data"), element_size)?;
+        let index_size = floor.max(index_len.saturating_add(64));
+        let data_size = floor.max(data_len.saturating_add(64));
+        let index = AppendLogWriter::with_size(index_size, dir.join("index"), start_ts)?;
+        let data = AppendLogWriter::with_size(data_size, dir.join("data"), element_size)?;
         Ok(Self {
             dir,
             logs: Some(StagingLogs { index, data }),
@@ -353,7 +352,7 @@ impl NodeStaging {
         node.index.flush()?;
         node.data.flush()?;
         seal.write(&self.dir)?;
-        if final_dir.exists() {
+        if crate::fs::path_exists(&final_dir) {
             return Err(StoreError::Other(format!(
                 "node {} was committed by a concurrent fetch",
                 seal.start_ts.0
