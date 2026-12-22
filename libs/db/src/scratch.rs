@@ -6,11 +6,10 @@
 //! process terminates, [`sweep`] distinguishes live owners from stale
 //! remnants without relying on PID reuse.
 
-use crate::fs::{self, File};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use web_time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The lock file a live owner holds inside its directory.
 const LOCK_FILE: &str = ".scratch.lock";
@@ -41,14 +40,14 @@ impl ScratchDir {
     /// Creates a directory named `prefix` followed by the pid and a random
     /// suffix in the system temp dir, and locks it.
     pub fn create(prefix: &str) -> io::Result<Self> {
-        Self::create_in(&crate::fs::temp_dir(), prefix)
+        Self::create_in(&std::env::temp_dir(), prefix)
     }
 
     /// Creates a locked directory named `prefix` followed by the pid and a
     /// random suffix in `parent`.
     pub fn create_in(parent: &Path, prefix: &str) -> io::Result<Self> {
         let path = loop {
-            let name = format!("{prefix}{}-{:08x}", crate::fs::process_id(), fastrand::u32(..));
+            let name = format!("{prefix}{}-{:08x}", std::process::id(), fastrand::u32(..));
             let path = parent.join(name);
             match fs::create_dir(&path) {
                 Ok(()) => break path,
@@ -75,7 +74,7 @@ impl ScratchDir {
         let staged = path.join(format!("{LOCK_FILE}.tmp"));
         let mut file = File::create_new(&staged)?;
         file.try_lock().map_err(io::Error::other)?;
-        writeln!(file, "{}", crate::fs::process_id())?;
+        writeln!(file, "{}", std::process::id())?;
         fs::rename(&staged, path.join(LOCK_FILE))?;
         Ok(file)
     }
@@ -157,7 +156,7 @@ pub(crate) fn remove_lock_last(path: &Path, lock_file: &str, lock: File) -> io::
 /// Removes every directory in the system temp dir whose name starts with
 /// `prefix` and whose owner has exited, returning the removed paths.
 pub fn sweep(prefix: &str) -> Vec<PathBuf> {
-    sweep_in(&crate::fs::temp_dir(), prefix)
+    sweep_in(&std::env::temp_dir(), prefix)
 }
 
 /// Removes every directory directly in `parent` whose name starts with
@@ -237,7 +236,7 @@ mod tests {
         assert!(sweep_in(parent.path(), PREFIX).is_empty());
         assert!(live.path().is_dir());
         let pid = fs::read_to_string(live.path().join(LOCK_FILE)).expect("a lock file");
-        assert_eq!(pid.trim(), crate::fs::process_id().to_string());
+        assert_eq!(pid.trim(), std::process::id().to_string());
     }
 
     #[test]

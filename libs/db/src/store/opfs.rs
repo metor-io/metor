@@ -7,15 +7,6 @@
 //!
 //! Layout: `root/<component_id>/<start_ts>`, one file per sealed node in
 //! the [`node_file`](super::node_file) format.
-//!
-//! One file per node keeps the file count (and the async calls per node)
-//! down, and a node is written in one `createWritable` … `close`, which the
-//! browser commits atomically: a reader sees the old node or the new one.
-//!
-//! This uses OPFS's async API, which works on the main thread; its
-//! synchronous access handles are only for workers. The store holds no JS
-//! handles, only the root's name, so it is `Send` and `Sync` as the trait
-//! requires; every call resolves its directory afresh.
 
 use js_sys::{Promise, Reflect, Uint8Array};
 use metor_proto::types::ComponentId;
@@ -29,9 +20,13 @@ use web_sys::{
 
 use crate::seal::SealRecord;
 
-use super::node_file::{decode, encode};
-
+use super::node_file::{decode, decode_seal, encode_header};
 use super::{BoxFuture, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, StoreError};
+
+/// Bytes read from the start of a node file when only its `SealRecord` header
+/// is needed (a postcard `SealRecord` is at most ~70 bytes plus 10 bytes of
+/// magic/length framing).
+const SEAL_PREFIX_BYTES: i32 = 256;
 
 /// A [`NodeStore`] in a directory of the origin-private file system.
 #[derive(Clone, Debug)]
@@ -50,6 +45,16 @@ impl OpfsStore {
                 .map(str::to_owned)
                 .collect(),
         }
+    }
+
+    /// Names of entries directly under `path` (a `/`-separated path under the
+    /// origin's OPFS root), or empty when the directory does not exist.
+    pub async fn list_dir(path: &str) -> Result<Vec<String>, StoreError> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let Some(dir) = walk(&parts, false).await? else {
+            return Ok(Vec::new());
+        };
+        names(&dir).await
     }
 
     /// Remove everything under `path` (a `/`-separated path under the
@@ -82,18 +87,6 @@ impl OpfsStore {
         path.push(&id);
         walk(&path, create).await
     }
-
-    /// The node file's bytes, or `None` if the store doesn't hold it.
-    async fn read_node(
-        &self,
-        component_id: ComponentId,
-        start_ts: i64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(dir) = self.component_dir(component_id, false).await? else {
-            return Ok(None);
-        };
-        read_file(&dir, &start_ts.to_string()).await
-    }
 }
 
 impl NodeStore for OpfsStore {
@@ -103,14 +96,19 @@ impl NodeStore for OpfsStore {
         node: SealedNode<'a>,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            // Writing replaces the file atomically, so a re-put of the same
-            // node is idempotent without reading what's there first.
-            let file = encode(&node)?;
+            // Stream header, index, and data directly into the writable file
+            // without allocating a combined copy of the whole node in wasm heap.
+            let header = encode_header(&node)?;
             let dir = self
                 .component_dir(key.component_id, true)
                 .await?
                 .expect("created");
-            write_file(&dir, &key.start_ts.0.to_string(), &file).await
+            write_chunks(
+                &dir,
+                &key.start_ts.0.to_string(),
+                &[&header, node.index, node.data],
+            )
+            .await
         })
     }
 
@@ -120,8 +118,10 @@ impl NodeStore for OpfsStore {
         dst: &'a mut NodeStaging,
     ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
         Box::pin(async move {
-            let bytes = self
-                .read_node(key.component_id, key.start_ts.0)
+            let Some(dir) = self.component_dir(key.component_id, false).await? else {
+                return Err(StoreError::NotFound);
+            };
+            let bytes = read_file(&dir, &key.start_ts.0.to_string(), None)
                 .await?
                 .ok_or(StoreError::NotFound)?;
             let (seal, index, data) = decode(&bytes)?;
@@ -145,8 +145,8 @@ impl NodeStore for OpfsStore {
                 if name.parse::<i64>().is_err() {
                     continue;
                 }
-                if let Some(bytes) = read_file(&dir, &name).await? {
-                    seals.push(decode(&bytes)?.0);
+                if let Some(prefix) = read_file(&dir, &name, Some(SEAL_PREFIX_BYTES)).await? {
+                    seals.push(decode_seal(&prefix)?.0);
                 }
             }
             seals.sort_unstable_by_key(|s| s.start_ts.0);
@@ -156,8 +156,11 @@ impl NodeStore for OpfsStore {
 
     fn contains<'a>(&'a self, key: NodeKey<'a>) -> BoxFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move {
-            match self.read_node(key.component_id, key.start_ts.0).await? {
-                Some(bytes) => Ok(decode(&bytes)?.0.checksum == key.checksum),
+            let Some(dir) = self.component_dir(key.component_id, false).await? else {
+                return Ok(false);
+            };
+            match read_file(&dir, &key.start_ts.0.to_string(), Some(SEAL_PREFIX_BYTES)).await? {
+                Some(prefix) => Ok(decode_seal(&prefix)?.0.checksum == key.checksum),
                 None => Ok(false),
             }
         })
@@ -199,6 +202,7 @@ async fn walk(
 async fn read_file(
     dir: &FileSystemDirectoryHandle,
     name: &str,
+    max_bytes: Option<i32>,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let handle: FileSystemFileHandle = match wait(dir.get_file_handle(name)).await {
         Ok(handle) => handle.unchecked_into(),
@@ -209,14 +213,18 @@ async fn read_file(
         .await
         .map_err(js_error)?
         .unchecked_into();
-    let buffer = wait(file.array_buffer()).await.map_err(js_error)?;
+    let blob = match max_bytes {
+        Some(limit) => file.slice_with_i32_and_i32(0, limit).map_err(js_error)?,
+        None => file,
+    };
+    let buffer = wait(blob.array_buffer()).await.map_err(js_error)?;
     Ok(Some(Uint8Array::new(&buffer).to_vec()))
 }
 
-async fn write_file(
+async fn write_chunks(
     dir: &FileSystemDirectoryHandle,
     name: &str,
-    bytes: &[u8],
+    chunks: &[&[u8]],
 ) -> Result<(), StoreError> {
     let options = FileSystemGetFileOptions::new();
     options.set_create(true);
@@ -228,14 +236,18 @@ async fn write_file(
         .await
         .map_err(js_error)?
         .unchecked_into();
-    let written = match stream.write_with_u8_array(bytes) {
-        Ok(promise) => wait(promise).await.map(drop),
-        Err(err) => Err(err),
-    };
-    if let Err(err) = written {
-        // Abandon the swap file so the old node (if any) stays.
-        let _ = wait(stream.abort()).await;
-        return Err(js_error(err));
+    for chunk in chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        let written = match stream.write_with_u8_array(chunk) {
+            Ok(promise) => wait(promise).await.map(drop),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            let _ = wait(stream.abort()).await;
+            return Err(js_error(err));
+        }
     }
     wait(stream.close()).await.map_err(js_error)?;
     Ok(())

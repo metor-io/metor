@@ -66,9 +66,15 @@ pub mod fs;
 pub mod lod;
 pub mod manifest;
 pub mod msg_log;
+#[cfg(not(target_family = "wasm"))]
 pub mod peer_cache;
+#[cfg(target_family = "wasm")]
+pub use fs::peer_cache;
 pub mod remote;
+#[cfg(not(target_family = "wasm"))]
 pub mod scratch;
+#[cfg(target_family = "wasm")]
+pub use fs::scratch;
 pub mod seal;
 mod series;
 mod server;
@@ -309,7 +315,7 @@ impl DB {
         for elem in crate::fs::read_dir(&path)? {
             let Ok(elem) = elem else { continue };
             let path = elem.path();
-            if !path.is_dir() || path.file_name() == Some(OsStr::new("msgs")) {
+            if !crate::fs::is_dir(&path) || path.file_name() == Some(OsStr::new("msgs")) {
                 trace!("Skipping non-component directory: {}", path.display());
                 continue;
             }
