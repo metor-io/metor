@@ -52,12 +52,11 @@ impl GpuContext {
     }
 
     /// Start creating the context in the browser, where adapter and device
-    /// requests are promises nothing can block on. Until it is ready,
-    /// [`Self::get`] returns `None` and GPU views draw nothing; they ask
-    /// again each frame.
+    /// requests are promises nothing can block on. Refreshes all windows once
+    /// the context is ready so idle views repaint without waiting for input.
     #[cfg(target_family = "wasm")]
-    pub fn init() {
-        drop(stellarator::spawn(async {
+    pub fn init(cx: &mut gpui::App) {
+        cx.spawn(async move |cx| {
             let ctx = match Self::create().await {
                 Ok(ctx) => Some(Arc::new(ctx)),
                 Err(e) => {
@@ -66,7 +65,9 @@ impl GpuContext {
                 }
             };
             let _ = WEB_CTX.set(ctx);
-        }));
+            cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
     }
 
     async fn create() -> Result<GpuContext, String> {

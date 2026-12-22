@@ -1874,6 +1874,7 @@ impl PanelApp {
         self
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn start_imported(
         mut self,
         storage: crate::session::SessionStorage,
@@ -2125,6 +2126,8 @@ impl PanelApp {
             }
         });
         app.run(move |cx| {
+            #[cfg(target_family = "wasm")]
+            crate::gpu_context::GpuContext::init(cx);
             let themes = std::mem::take(&mut self.themes);
             initialize_appearance(themes, self.default_theme.as_deref(), cx);
             if self.db.is_some() {

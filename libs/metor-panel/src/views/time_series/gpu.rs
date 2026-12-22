@@ -423,12 +423,24 @@ impl ReadbackHandle {
     }
 
     /// [`Self::finish`] once the device has already been polled to idle.
+    #[cfg(not(target_family = "wasm"))]
     fn complete(self) -> Option<PlotFrame> {
+        self.complete_if(true)
+    }
+
+    /// Like [`Self::complete`], skipping buffer readback when `mapped_ok` is
+    /// `false` (e.g. a failed WebGPU `map_async`) while still clearing
+    /// `in_flight` so the view can recover on a later frame.
+    fn complete_if(self, mapped_ok: bool) -> Option<PlotFrame> {
         let frame = match self.pending {
             Pending::Readback {
                 staging,
                 padded_bytes_per_row,
             } => {
+                if !mapped_ok {
+                    self.in_flight.store(false, Ordering::Release);
+                    return None;
+                }
                 let bytes =
                     read_mapped_bytes(&staging, self.width, self.height, padded_bytes_per_row);
                 staging.unmap();
@@ -831,9 +843,11 @@ impl PlotGpu {
                 #[cfg(target_family = "wasm")]
                 {
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    staging.slice(..).map_async(wgpu::MapMode::Read, move |_| {
-                        let _ = tx.send(());
-                    });
+                    staging
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Read, move |res| {
+                            let _ = tx.send(res.is_ok());
+                        });
                     mapped.push(rx);
                 }
                 #[cfg(not(target_family = "wasm"))]
@@ -847,34 +861,24 @@ impl PlotGpu {
         if waits.is_empty() {
             return;
         }
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = ctx;
-            let (handles, installs): (Vec<_>, Vec<_>) =
-                waits.into_iter().map(|w| (w.handle, w.install)).unzip();
-            cx.spawn(async move |cx| {
-                for map in mapped {
-                    let _ = map.await;
-                }
-                let frames = handles
-                    .into_iter()
-                    .map(ReadbackHandle::complete)
-                    .collect::<Vec<_>>();
-                cx.update(|cx| {
-                    for (install, frame) in installs.into_iter().zip(frames) {
-                        install(frame, cx);
-                    }
-                });
-            })
-            .detach();
-        }
-        // One wait for the whole frame: a blocking task per plot had GCD
-        // spinning threads up and down for every frame.
-        #[cfg(not(target_family = "wasm"))]
         let (handles, installs): (Vec<_>, Vec<_>) =
             waits.into_iter().map(|w| (w.handle, w.install)).unzip();
-        #[cfg(not(target_family = "wasm"))]
         cx.spawn(async move |cx| {
+            #[cfg(target_family = "wasm")]
+            let frames = {
+                let _ = ctx;
+                let mut ok = true;
+                for map in mapped {
+                    ok &= map.await.unwrap_or(false);
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.complete_if(ok))
+                    .collect::<Vec<_>>()
+            };
+            // One wait for the whole frame: a blocking task per plot had GCD
+            // spinning threads up and down for every frame.
+            #[cfg(not(target_family = "wasm"))]
             let frames = cx
                 .background_executor()
                 .spawn(async move {

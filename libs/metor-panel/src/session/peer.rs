@@ -116,10 +116,13 @@ impl SessionStorage {
             && let Some(cache) = config.peer_cache()
         {
             let opened = Self::cached(&cache, CachedPeer { id, addr });
-            let config = config.clone();
-            std::thread::spawn(move || {
-                config.prune_cache(&cache, Some(id));
-            });
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    config.prune_cache(&cache, Some(id));
+                });
+            }
             if let Some((storage, db)) = opened {
                 if let Some(head) = info.and_then(|info| info.last_updated) {
                     db.last_updated.update_max(head);

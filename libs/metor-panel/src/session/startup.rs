@@ -265,6 +265,16 @@ impl SessionStartup {
         .detach();
     }
 
+    #[cfg(target_family = "wasm")]
+    fn open_path(&mut self, _path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !matches!(self.launch, Some(Launch::App(_))) {
+            return;
+        }
+        self.error = Some("Opening local recordings is not supported in the browser".into());
+        cx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !matches!(self.launch, Some(Launch::App(_))) {
             return;
@@ -337,7 +347,7 @@ impl SessionStartup {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(metor_db::fs::temp_dir);
         let receiver = cx.prompt_for_new_path(&parent, Some("recording.metor"));
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;

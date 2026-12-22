@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod archive;
 mod commands;
 mod handle;
@@ -37,6 +38,7 @@ pub(crate) struct SessionStorage {
 /// The temp-dir prefix of a session's own database.
 const SESSION_PREFIX: &str = "metor-panel-";
 /// The temp-dir prefix of an opened recording's working copy.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const IMPORT_PREFIX: &str = "metor-open-";
 
 /// Removes the temporary session directories that crashed or killed panels
@@ -175,6 +177,7 @@ impl SessionStorage {
         )
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn import(
         path: PathBuf,
         cancel: &AtomicBool,

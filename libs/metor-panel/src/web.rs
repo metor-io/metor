@@ -18,7 +18,6 @@ pub fn start() {
         metor_panel::web_storage::set_budget(mb * 1024 * 1024);
     }
     gpui_platform::web_init();
-    metor_panel::gpu_context::GpuContext::init();
     metor_panel::PanelApp::choose_session().run();
 }
 
