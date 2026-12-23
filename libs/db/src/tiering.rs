@@ -5,7 +5,7 @@
 //! purged only after a configured [`NodeStore`] holds a durable, verified copy
 //! (or when the span is already acknowledged).
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use metor_proto::types::{ComponentId, Timestamp};
 use tracing::{debug, warn};
@@ -16,6 +16,14 @@ use crate::{
     remote::offload_span,
     store::NodeStore,
 };
+
+/// Most spans the budget pass offloads at once. An upload is mostly waiting
+/// on the store, so one at a time falls behind a session whose series seal
+/// hundreds of small nodes a second.
+const MAX_EVICTIONS: usize = 32;
+/// No further span joins the ones being offloaded past this many bytes, so
+/// a store that buffers whole nodes doesn't hold many large ones.
+const MAX_EVICTING_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Configuration for the background tiering loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +41,9 @@ pub struct TieringConfig {
     /// Spare spans read within this long, and over budget evict the least
     /// recently read first rather than the oldest. For a DB held in memory
     /// (the browser), where what's on screen must stay resident and
-    /// anything else can be read back from the store.
+    /// anything else can be read back from the store. The live heads and
+    /// other unsealed nodes, which can't be evicted, count toward the budget
+    /// too, since there they take the same memory.
     pub idle_grace: Option<Duration>,
 }
 
@@ -162,6 +172,9 @@ pub async fn tier_once(
         &mut scratch.victims,
         &mut scratch.reads,
     );
+    if config.idle_grace.is_some() {
+        resident_bytes += unsealed_bytes(&scratch.components);
+    }
 
     if tracing::enabled!(tracing::Level::DEBUG) {
         let (mut nodes, mut node_bytes) = (0usize, 0u64);
@@ -204,15 +217,29 @@ pub async fn tier_once(
                 .victims
                 .sort_unstable_by_key(|v| (v.class(), v.end_ts.0));
         }
-        for victim in scratch.victims.iter() {
-            if victim.evicted {
-                continue;
+        let mut victims = scratch.victims.iter().filter(|v| !v.evicted);
+        let mut evicting = Vec::new();
+        let mut evicting_bytes = 0u64;
+        loop {
+            // Start only what the budget needs if everything already under
+            // way succeeds; a failure makes room for the next victim.
+            while evicting.len() < MAX_EVICTIONS
+                && (evicting.is_empty() || evicting_bytes < MAX_EVICTING_BYTES)
+                && resident_bytes.saturating_sub(evicting_bytes) > budget
+                && let Some(victim) = victims.next()
+            {
+                evicting_bytes += victim.bytes;
+                evicting.push(Box::pin(async move {
+                    (victim.bytes, try_evict(db, victim, store).await)
+                }));
             }
-            if resident_bytes <= budget {
+            if evicting.is_empty() {
                 break;
             }
-            if try_evict(db, victim, store).await {
-                resident_bytes = resident_bytes.saturating_sub(victim.bytes);
+            let (bytes, purged) = next_done(&mut evicting).await;
+            evicting_bytes -= bytes;
+            if purged {
+                resident_bytes = resident_bytes.saturating_sub(bytes);
             }
         }
         if resident_bytes > budget {
@@ -223,6 +250,43 @@ pub async fn tier_once(
         }
     }
     Ok(())
+}
+
+/// Wait for one of `futures` to finish and remove it. `futures` must not be
+/// empty.
+async fn next_done<F: Future>(futures: &mut Vec<Pin<Box<F>>>) -> F::Output {
+    std::future::poll_fn(|cx| {
+        for i in 0..futures.len() {
+            if let Poll::Ready(output) = futures[i].as_mut().poll(cx) {
+                drop(futures.swap_remove(i));
+                return Poll::Ready(output);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Memory held by nodes no manifest lists as sealed: live heads, and nodes
+/// waiting to be sealed.
+fn unsealed_bytes(components: &[(ComponentId, Component)]) -> u64 {
+    components
+        .iter()
+        .map(|(_, component)| {
+            let manifest = component.time_series.manifest();
+            component
+                .time_series
+                .list()
+                .iter()
+                .take_while(|node| {
+                    node.timestamps()
+                        .first()
+                        .is_none_or(|first| manifest.span(*first).is_none())
+                })
+                .map(|node| (node.index.storage().len() + node.data.storage().len()) as u64)
+                .sum::<u64>()
+        })
+        .sum()
 }
 
 /// Every resident sealed span older than `min_resident_cutoff`, plus the
@@ -362,12 +426,15 @@ async fn evict(
 mod tests {
     use super::*;
     use crate::{
-        ComponentMetadata, ComponentSchema, MetadataExt, store::LocalDirStore,
+        ComponentMetadata, ComponentSchema, MetadataExt,
+        seal::SealRecord,
+        store::{BoxFuture, LocalDirStore, NodeKey, NodeStaging, SealedNode, StoreError},
         time_series::TimeSeriesNode,
     };
     use metor_proto::types::PrimType;
     use metor_proto_wkt::DbConfig;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     const COMPONENT: ComponentId = ComponentId(9001);
 
@@ -489,6 +556,98 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resident_starts(&db), vec![200]);
+    }
+
+    /// A store whose uploads take a few polls, and fail for one span.
+    #[derive(Default)]
+    struct SlowStore {
+        fails: i64,
+        puts: AtomicUsize,
+        under_way: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl NodeStore for SlowStore {
+        fn put<'a>(
+            &'a self,
+            key: NodeKey<'a>,
+            _: SealedNode<'a>,
+        ) -> BoxFuture<'a, Result<(), StoreError>> {
+            Box::pin(async move {
+                self.puts.fetch_add(1, Relaxed);
+                self.most
+                    .fetch_max(self.under_way.fetch_add(1, Relaxed) + 1, Relaxed);
+                for _ in 0..3 {
+                    futures_lite::future::yield_now().await;
+                }
+                self.under_way.fetch_sub(1, Relaxed);
+                if key.start_ts.0 == self.fails {
+                    return Err(StoreError::Other("down".into()));
+                }
+                Ok(())
+            })
+        }
+
+        fn get<'a>(
+            &'a self,
+            _: NodeKey<'a>,
+            _: &'a mut NodeStaging,
+        ) -> BoxFuture<'a, Result<SealRecord, StoreError>> {
+            Box::pin(async { Err(StoreError::NotFound) })
+        }
+
+        fn list<'a>(
+            &'a self,
+            _: ComponentId,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<SealRecord>, StoreError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn contains<'a>(&'a self, _: NodeKey<'a>) -> BoxFuture<'a, Result<bool, StoreError>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    /// Uploads overlap, no more start than the budget needs, and a failed
+    /// one is made up for by the next victim.
+    #[stellarator::test]
+    async fn budget_policy_offloads_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = build_db(dir.path(), &[100, 200, 300, 400, 500, 600]);
+        let series = db
+            .with_state(|s| s.components.get(&COMPONENT).cloned())
+            .unwrap()
+            .time_series;
+        let sealed = resident_starts(&db).len() as u64;
+        let span_bytes = series.manifest().spans[0].bytes();
+        let store = SlowStore {
+            fails: 200,
+            ..Default::default()
+        };
+        let config = TieringConfig {
+            max_db_bytes: Some(span_bytes * (sealed - 3)),
+            min_resident: Duration::ZERO,
+            ..Default::default()
+        };
+        tier_once(
+            &db,
+            Some(&store),
+            &config,
+            Timestamp(1000),
+            &mut TieringScratch::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resident_starts(&db).len() as u64, sealed - 3);
+        assert!(
+            series
+                .manifest()
+                .span(Timestamp(200))
+                .is_some_and(|s| s.state == SpanState::Resident)
+        );
+        assert_eq!(store.puts.load(Relaxed), 4);
+        assert_eq!(store.most.load(Relaxed), 3);
     }
 
     /// With an idle grace the budget spares what was just read and takes

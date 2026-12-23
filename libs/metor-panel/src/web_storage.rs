@@ -8,7 +8,7 @@
 //!
 //! - **Tiering** offloads sealed spans to an [`OpfsStore`] (the origin's
 //!   private file system) and purges them once the store holds a verified
-//!   copy, whenever resident sealed history passes a byte budget. It takes
+//!   copy, whenever history in memory passes a byte budget. It takes
 //!   the least recently read first and spares what was read just now, so
 //!   what's on screen stays.
 //! - **A hydrator** on the same store brings a purged span back when a
@@ -42,12 +42,12 @@ const SESSIONS: &str = "metor/sessions";
 /// The prefix of the Web Lock a session holds on its store.
 const LOCK_PREFIX: &str = "metor-session-store:";
 
-/// Resident sealed history the session keeps before offloading, unless the
-/// page sets another with [`set_budget`].
+/// History the session keeps in memory before offloading what's sealed,
+/// unless the page sets another with [`set_budget`].
 const DEFAULT_BUDGET: u64 = 768 * 1024 * 1024;
 static BUDGET: AtomicU64 = AtomicU64::new(DEFAULT_BUDGET);
 
-/// Set the byte budget for resident sealed history, for sessions started
+/// Set the byte budget for history held in memory, for sessions started
 /// after this.
 pub fn set_budget(bytes: u64) {
     BUDGET.store(bytes, Ordering::Relaxed);

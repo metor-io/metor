@@ -8,6 +8,9 @@
 //! Layout: `root/<component_id>/<start_ts>`, one file per sealed node in
 //! the [`node_file`](super::node_file) format.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use js_sys::{Promise, Reflect, Uint8Array};
 use metor_proto::types::ComponentId;
 use wasm_bindgen::{JsCast, JsValue};
@@ -27,6 +30,18 @@ use super::{BoxFuture, NodeFile, NodeKey, NodeStaging, NodeStore, SealedNode, St
 /// is needed (a postcard `SealRecord` is at most ~70 bytes plus 10 bytes of
 /// magic/length framing).
 const SEAL_PREFIX_BYTES: i32 = 256;
+
+/// Payloads up to this size are written in one call: each write is a round
+/// trip to the browser process, which costs a small node more than a copy.
+const JOIN_BYTES: usize = 256 * 1024;
+
+thread_local! {
+    /// Component directories already opened, by path. Opening one takes a
+    /// round trip per path segment, which would otherwise be most of the
+    /// time spent storing a small node. Here rather than in [`OpfsStore`]
+    /// because stores are `Send` and JS handles aren't.
+    static DIRS: RefCell<HashMap<String, FileSystemDirectoryHandle>> = RefCell::default();
+}
 
 /// A [`NodeStore`] in a directory of the origin-private file system.
 #[derive(Clone, Debug)]
@@ -68,6 +83,16 @@ impl OpfsStore {
         let Some(parent) = walk(&parts, false).await? else {
             return Ok(());
         };
+        let removed = format!(
+            "{}/",
+            parts
+                .iter()
+                .chain([&last])
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        DIRS.with_borrow_mut(|dirs| dirs.retain(|path, _| !path.starts_with(&removed)));
         let options = FileSystemRemoveOptions::new();
         options.set_recursive(true);
         match wait(parent.remove_entry_with_options(last, &options)).await {
@@ -85,7 +110,15 @@ impl OpfsStore {
         let id = component_id.0.to_string();
         let mut path: Vec<&str> = self.root.iter().map(String::as_str).collect();
         path.push(&id);
-        walk(&path, create).await
+        let key = path.join("/");
+        if let Some(dir) = DIRS.with_borrow(|dirs| dirs.get(&key).cloned()) {
+            return Ok(Some(dir));
+        }
+        let dir = walk(&path, create).await?;
+        if let Some(dir) = &dir {
+            DIRS.with_borrow_mut(|dirs| dirs.insert(key, dir.clone()));
+        }
+        Ok(dir)
     }
 }
 
@@ -96,19 +129,20 @@ impl NodeStore for OpfsStore {
         node: SealedNode<'a>,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            // Stream header, index, and data directly into the writable file
-            // without allocating a combined copy of the whole node in wasm heap.
+            // A large node streams into the file without a combined copy of
+            // it in wasm heap.
             let header = encode_header(&node)?;
             let dir = self
                 .component_dir(key.component_id, true)
                 .await?
                 .expect("created");
-            write_chunks(
-                &dir,
-                &key.start_ts.0.to_string(),
-                &[&header, node.index, node.data],
-            )
-            .await
+            let name = key.start_ts.0.to_string();
+            let chunks: [&[u8]; 3] = [&header, node.index, node.data];
+            if chunks.iter().map(|c| c.len()).sum::<usize>() <= JOIN_BYTES {
+                write_chunks(&dir, &name, &[&chunks.concat()]).await
+            } else {
+                write_chunks(&dir, &name, &chunks).await
+            }
         })
     }
 
