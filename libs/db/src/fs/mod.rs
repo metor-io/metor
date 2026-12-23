@@ -12,7 +12,9 @@ use std::path::Path;
 #[cfg(not(target_family = "wasm"))]
 pub use std::fs::*;
 
-#[cfg(target_family = "wasm")]
+// Also built for tests, which run natively.
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 mod mem;
 #[cfg(target_family = "wasm")]
 pub use mem::*;
