@@ -90,6 +90,10 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// fsync the directory. Readers see either the old contents or the new,
 /// never a torn write.
 pub(crate) fn atomic_write(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), Error> {
+    // A write in memory is one step already, and nothing outlives the page.
+    if cfg!(target_family = "wasm") {
+        return Ok(fs::write(dir.join(file_name), bytes)?);
+    }
     let tmp = dir.join(format!(
         "{file_name}.{}.{:08x}.tmp",
         crate::fs::process_id(),

@@ -7,12 +7,14 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     path::{Component, Path, PathBuf},
     ptr::NonNull,
     sync::{Arc, Mutex, MutexGuard},
 };
+
+use smallvec::SmallVec;
 
 const BUF_ALIGN: usize = 16;
 
@@ -61,20 +63,27 @@ impl Drop for MemBuf {
     }
 }
 
+/// A directory's entries by name. Paths are walked a name at a time, so an
+/// entry holds its own name rather than its whole path: a db is a directory
+/// per component, and tens of thousands of them.
+type Dir = BTreeMap<Box<OsStr>, Node>;
+
 enum Node {
-    Dir,
+    Dir(Dir),
     File(Arc<Mutex<Vec<u8>>>),
     Mapped(Arc<MemBuf>),
 }
 
-static TREE: Mutex<BTreeMap<PathBuf, Node>> = Mutex::new(BTreeMap::new());
+/// The root directory.
+static TREE: Mutex<Dir> = Mutex::new(BTreeMap::new());
 
-fn tree() -> MutexGuard<'static, BTreeMap<PathBuf, Node>> {
+fn tree() -> MutexGuard<'static, Dir> {
     TREE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
+/// The names from the root to `path`, with `.` and `..` resolved.
+fn names(path: &Path) -> SmallVec<[&OsStr; 8]> {
+    let mut out = SmallVec::new();
     for component in path.components() {
         match component {
             Component::Normal(name) => out.push(name),
@@ -91,158 +100,201 @@ fn err(kind: io::ErrorKind, path: &Path, msg: &str) -> io::Error {
     io::Error::new(kind, format!("{}: {msg}", path.display()))
 }
 
-fn parent_is_dir(tree: &BTreeMap<PathBuf, Node>, path: &Path) -> io::Result<()> {
-    match path.parent() {
-        None => Ok(()),
-        Some(p) if p == Path::new("/") => Ok(()),
-        Some(p) => match tree.get(p) {
-            Some(Node::Dir) => Ok(()),
-            Some(_) => Err(err(io::ErrorKind::NotADirectory, p, "not a directory")),
-            None => Err(err(io::ErrorKind::NotFound, p, "not found")),
-        },
-    }
+fn not_found(path: &Path) -> io::Error {
+    err(io::ErrorKind::NotFound, path, "not found")
 }
 
-/// Every key at or below `path`. `PathBuf`'s `Ord` compares component-by-component,
-/// so descendants of `path` form a contiguous range in `BTreeMap`.
-fn subtree(tree: &BTreeMap<PathBuf, Node>, path: &Path) -> Vec<PathBuf> {
-    tree.range(path.to_path_buf()..)
-        .map(|(k, _)| k)
-        .take_while(|k| k.starts_with(path))
-        .cloned()
-        .collect()
+fn is_a_dir(path: &Path) -> io::Error {
+    err(io::ErrorKind::IsADirectory, path, "is a directory")
+}
+
+fn exists(path: &Path) -> io::Error {
+    err(io::ErrorKind::AlreadyExists, path, "already exists")
+}
+
+/// The directory at `names`, for an operation on `path`.
+fn dir<'a>(root: &'a Dir, names: &[&OsStr], path: &Path) -> io::Result<&'a Dir> {
+    names
+        .iter()
+        .try_fold(root, |dir, name| match dir.get(*name) {
+            Some(Node::Dir(dir)) => Ok(dir),
+            Some(_) => Err(err(io::ErrorKind::NotADirectory, path, "not a directory")),
+            None => Err(not_found(path)),
+        })
+}
+
+/// [`dir`], to change its entries.
+fn dir_mut<'a>(root: &'a mut Dir, names: &[&OsStr], path: &Path) -> io::Result<&'a mut Dir> {
+    names
+        .iter()
+        .try_fold(root, |dir, name| match dir.get_mut(*name) {
+            Some(Node::Dir(dir)) => Ok(dir),
+            Some(_) => Err(err(io::ErrorKind::NotADirectory, path, "not a directory")),
+            None => Err(not_found(path)),
+        })
+}
+
+/// Runs `f` on the node at `path`, which isn't the root.
+fn with_node<T>(path: &Path, f: impl FnOnce(&Node) -> io::Result<T>) -> io::Result<T> {
+    let names = names(path);
+    let (name, parent) = names.split_last().ok_or_else(|| is_a_dir(path))?;
+    let tree = tree();
+    f(dir(&tree, parent, path)?
+        .get(*name)
+        .ok_or_else(|| not_found(path))?)
+}
+
+/// Runs `f` on the directory holding `path` and `path`'s name in it.
+fn with_parent<T>(path: &Path, f: impl FnOnce(&mut Dir, &OsStr) -> io::Result<T>) -> io::Result<T> {
+    let names = names(path);
+    let (name, parent) = names.split_last().ok_or_else(|| is_a_dir(path))?;
+    f(dir_mut(&mut tree(), parent, path)?, name)
 }
 
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = normalize(path.as_ref());
-    let mut tree = tree();
-    if tree.contains_key(&path) {
-        return Err(err(io::ErrorKind::AlreadyExists, &path, "already exists"));
-    }
-    parent_is_dir(&tree, &path)?;
-    tree.insert(path, Node::Dir);
-    Ok(())
+    let path = path.as_ref();
+    with_parent(path, |parent, name| {
+        if parent.contains_key(name) {
+            return Err(exists(path));
+        }
+        parent.insert(name.into(), Node::Dir(Dir::new()));
+        Ok(())
+    })
 }
 
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = normalize(path.as_ref());
+    let path = path.as_ref();
     let mut tree = tree();
-    let mut at = PathBuf::from("/");
-    for component in path.components().skip(1) {
-        at.push(component);
-        match tree.get(&at) {
-            Some(Node::Dir) => {}
-            Some(_) => return Err(err(io::ErrorKind::AlreadyExists, &at, "already exists")),
-            None => {
-                tree.insert(at.clone(), Node::Dir);
-            }
+    let mut at: &mut Dir = &mut tree;
+    for name in names(path) {
+        if !at.contains_key(name) {
+            at.insert(name.into(), Node::Dir(Dir::new()));
         }
+        at = match at.get_mut(name) {
+            Some(Node::Dir(dir)) => dir,
+            _ => return Err(exists(path)),
+        };
     }
     Ok(())
 }
 
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = normalize(path.as_ref());
-    let mut tree = tree();
-    match tree.get(&path) {
-        Some(Node::Dir) => {}
-        Some(_) => return Err(err(io::ErrorKind::NotADirectory, &path, "not a directory")),
-        None => return Err(err(io::ErrorKind::NotFound, &path, "not found")),
-    }
-    for key in subtree(&tree, &path) {
-        tree.remove(&key);
-    }
+    let path = path.as_ref();
+    let removed = with_parent(path, |parent, name| match parent.get(name) {
+        Some(Node::Dir(_)) => Ok(parent.remove(name)),
+        Some(_) => Err(err(io::ErrorKind::NotADirectory, path, "not a directory")),
+        None => Err(not_found(path)),
+    })?;
+    // Freed outside the lock.
+    drop(removed);
     Ok(())
 }
 
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = normalize(path.as_ref());
-    let mut tree = tree();
-    match tree.get(&path) {
-        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
+    let path = path.as_ref();
+    with_parent(path, |parent, name| match parent.get(name) {
+        Some(Node::Dir(_)) => Err(is_a_dir(path)),
         Some(_) => {
-            tree.remove(&path);
+            parent.remove(name);
             Ok(())
         }
-        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
-    }
+        None => Err(not_found(path)),
+    })
 }
 
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-    let from = normalize(from.as_ref());
-    let to = normalize(to.as_ref());
+    let (from, to) = (from.as_ref(), to.as_ref());
+    let (from_names, to_names) = (names(from), names(to));
+    let (from_name, from_parent) = from_names.split_last().ok_or_else(|| is_a_dir(from))?;
+    let (to_name, to_parent) = to_names.split_last().ok_or_else(|| is_a_dir(to))?;
     let mut tree = tree();
-    if !tree.contains_key(&from) {
-        return Err(err(io::ErrorKind::NotFound, &from, "not found"));
+    if !dir(&tree, from_parent, from)?.contains_key(*from_name) {
+        return Err(not_found(from));
     }
-    if from == to {
+    if from_names == to_names {
         return Ok(());
     }
-    parent_is_dir(&tree, &to)?;
-    if tree.contains_key(&to) {
-        if subtree(&tree, &to).len() > 1 {
-            return Err(err(io::ErrorKind::DirectoryNotEmpty, &to, "not empty"));
-        }
-        tree.remove(&to);
+    if to_names.starts_with(&from_names) {
+        return Err(err(
+            io::ErrorKind::InvalidInput,
+            to,
+            "is inside what it would replace",
+        ));
     }
-    for key in subtree(&tree, &from) {
-        let node = tree.remove(&key).expect("listed");
-        let moved = to.join(key.strip_prefix(&from).expect("under from"));
-        tree.insert(moved, node);
+    // Everything that can fail is checked before the node moves.
+    if let Some(Node::Dir(target)) = dir(&tree, to_parent, to)?.get(*to_name)
+        && !target.is_empty()
+    {
+        return Err(err(io::ErrorKind::DirectoryNotEmpty, to, "not empty"));
     }
+    let node = dir_mut(&mut tree, from_parent, from)?
+        .remove(*from_name)
+        .ok_or_else(|| not_found(from))?;
+    dir_mut(&mut tree, to_parent, to)?.insert((*to_name).into(), node);
     Ok(())
 }
 
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    let path = normalize(path.as_ref());
-    match tree().get(&path) {
-        Some(Node::File(data)) => Ok(data.lock().unwrap().clone()),
-        Some(Node::Mapped(buf)) => {
-            let buf = buf.clone();
+    let path = path.as_ref();
+    with_node(path, |node| match node {
+        Node::File(data) => Ok(data.lock().unwrap().clone()),
+        // SAFETY: the buffer holds `len` initialized bytes.
+        Node::Mapped(buf) => {
             Ok(unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) }.to_vec())
         }
-        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
-        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
-    }
+        Node::Dir(_) => Err(is_a_dir(path)),
+    })
+}
+
+/// Puts a file of exactly `contents` at `path`, replacing any there.
+fn put(path: &Path, contents: Vec<u8>) -> io::Result<Arc<Mutex<Vec<u8>>>> {
+    with_parent(path, |parent, name| {
+        if matches!(parent.get(name), Some(Node::Dir(_))) {
+            return Err(is_a_dir(path));
+        }
+        let data = Arc::new(Mutex::new(contents));
+        parent.insert(name.into(), Node::File(data.clone()));
+        Ok(data)
+    })
 }
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(contents.as_ref())
+    put(path.as_ref(), contents.as_ref().to_vec()).map(drop)
 }
 
 pub(super) fn create_mapped(path: &Path, size: u64) -> io::Result<Arc<MemBuf>> {
     let len = usize::try_from(size).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "mapping exceeds address space")
     })?;
-    let path = normalize(path);
-    let mut tree = tree();
-    if tree.contains_key(&path) {
-        return Err(err(io::ErrorKind::AlreadyExists, &path, "already exists"));
-    }
-    parent_is_dir(&tree, &path)?;
-    let buf = Arc::new(MemBuf::new_zeroed(len)?);
-    tree.insert(path, Node::Mapped(buf.clone()));
-    Ok(buf)
+    with_parent(path, |parent, name| {
+        if parent.contains_key(name) {
+            return Err(exists(path));
+        }
+        let buf = Arc::new(MemBuf::new_zeroed(len)?);
+        parent.insert(name.into(), Node::Mapped(buf.clone()));
+        Ok(buf)
+    })
 }
 
 pub(super) fn open_mapped(path: &Path) -> io::Result<Arc<MemBuf>> {
-    let path = normalize(path);
-    let mut tree = tree();
-    match tree.get(&path) {
-        Some(Node::Mapped(buf)) => Ok(buf.clone()),
-        Some(Node::File(data)) => {
-            let bytes = data.lock().unwrap().clone();
-            let buf = Arc::new(MemBuf::new_zeroed(bytes.len())?);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_ptr(), bytes.len());
+    with_parent(path, |parent, name| {
+        let buf = match parent.get(name) {
+            Some(Node::Mapped(buf)) => return Ok(buf.clone()),
+            Some(Node::File(data)) => {
+                let bytes = data.lock().unwrap();
+                let buf = MemBuf::new_zeroed(bytes.len())?;
+                // SAFETY: a fresh buffer of `bytes.len()` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_ptr(), bytes.len());
+                }
+                Arc::new(buf)
             }
-            tree.insert(path, Node::Mapped(buf.clone()));
-            Ok(buf)
-        }
-        Some(Node::Dir) => Err(err(io::ErrorKind::IsADirectory, &path, "is a directory")),
-        None => Err(err(io::ErrorKind::NotFound, &path, "not found")),
-    }
+            Some(Node::Dir(_)) => return Err(is_a_dir(path)),
+            None => return Err(not_found(path)),
+        };
+        parent.insert(name.into(), Node::Mapped(buf.clone()));
+        Ok(buf)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,34 +333,26 @@ impl Metadata {
 }
 
 fn node_metadata(node: &Node) -> Metadata {
-    match node {
-        Node::Dir => Metadata {
-            file_type: FileType { dir: true },
-            len: 0,
-        },
-        Node::File(data) => Metadata {
-            file_type: FileType { dir: false },
-            len: data.lock().unwrap().len() as u64,
-        },
-        Node::Mapped(buf) => Metadata {
-            file_type: FileType { dir: false },
-            len: buf.len() as u64,
-        },
+    let (dir, len) = match node {
+        Node::Dir(_) => (true, 0),
+        Node::File(data) => (false, data.lock().unwrap().len() as u64),
+        Node::Mapped(buf) => (false, buf.len() as u64),
+    };
+    Metadata {
+        file_type: FileType { dir },
+        len,
     }
 }
 
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    let path = normalize(path.as_ref());
-    if path == Path::new("/") {
+    let path = path.as_ref();
+    if names(path).is_empty() {
         return Ok(Metadata {
             file_type: FileType { dir: true },
             len: 0,
         });
     }
-    tree()
-        .get(&path)
-        .map(node_metadata)
-        .ok_or_else(|| err(io::ErrorKind::NotFound, &path, "not found"))
+    with_node(path, |node| Ok(node_metadata(node)))
 }
 
 #[derive(Debug)]
@@ -342,26 +386,19 @@ impl Iterator for ReadDir {
 }
 
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
-    let path = normalize(path.as_ref());
-    let tree = tree();
-    if path != Path::new("/") {
-        match tree.get(&path) {
-            Some(Node::Dir) => {}
-            Some(_) => return Err(err(io::ErrorKind::NotADirectory, &path, "not a directory")),
-            None => return Err(err(io::ErrorKind::NotFound, &path, "not found")),
-        }
-    }
-    let entries = tree
-        .range(path.clone()..)
-        .take_while(|(k, _)| k.starts_with(&path))
-        .filter(|(k, _)| k.parent() == Some(path.as_path()))
-        .map(|(k, node)| DirEntry {
-            path: k.clone(),
+    let path = path.as_ref();
+    let names = names(path);
+    let mut at = PathBuf::from("/");
+    at.extend(&names);
+    let entries: Vec<_> = dir(&tree(), &names, path)?
+        .iter()
+        .map(|(name, node)| DirEntry {
+            path: at.join(&**name),
             file_type: FileType {
-                dir: matches!(node, Node::Dir),
+                dir: matches!(node, Node::Dir(_)),
             },
         })
-        .collect::<Vec<_>>();
+        .collect();
     Ok(ReadDir(entries.into_iter()))
 }
 
@@ -369,15 +406,7 @@ pub struct File(Arc<Mutex<Vec<u8>>>);
 
 impl File {
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = normalize(path.as_ref());
-        let mut tree = tree();
-        if matches!(tree.get(&path), Some(Node::Dir)) {
-            return Err(err(io::ErrorKind::IsADirectory, &path, "is a directory"));
-        }
-        parent_is_dir(&tree, &path)?;
-        let data = Arc::new(Mutex::new(Vec::new()));
-        tree.insert(path, Node::File(data.clone()));
-        Ok(Self(data))
+        put(path.as_ref(), Vec::new()).map(Self)
     }
 
     pub fn sync_all(&self) -> io::Result<()> {
@@ -533,5 +562,72 @@ pub mod peer_cache {
             .filter_map(Result::ok)
             .map(|e| disk_usage(&e.path()))
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io::ErrorKind;
+
+    fn kind<T>(result: io::Result<T>) -> Option<ErrorKind> {
+        result.err().map(|e| e.kind())
+    }
+
+    #[test]
+    fn a_tree_keeps_files_and_directories_apart() {
+        create_dir_all("/tree/a/b").unwrap();
+        create_dir_all("/tree/a/b").unwrap();
+        assert_eq!(kind(create_dir("/tree/a")), Some(ErrorKind::AlreadyExists));
+        assert_eq!(kind(create_dir("/tree/x/y")), Some(ErrorKind::NotFound));
+        write("/tree/a/f", b"one").unwrap();
+        write("/tree/a/f", b"two").unwrap();
+        assert_eq!(read("/tree/a/../a/./f").unwrap(), b"two");
+        assert_eq!(kind(read("/tree/a")), Some(ErrorKind::IsADirectory));
+        assert_eq!(kind(write("/tree/a", b"")), Some(ErrorKind::IsADirectory));
+        assert_eq!(
+            kind(create_dir_all("/tree/a/f/g")),
+            Some(ErrorKind::AlreadyExists)
+        );
+        assert_eq!(kind(read("/tree/a/f/g")), Some(ErrorKind::NotADirectory));
+        let listed: Vec<_> = read_dir("/tree/a")
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.path(), e.file_type().unwrap().is_dir()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("/tree/a/b".into(), true), ("/tree/a/f".into(), false)]
+        );
+        assert!(metadata("/").unwrap().is_dir());
+        assert_eq!(metadata("/tree/a/f").unwrap().len(), 3);
+        remove_dir_all("/tree/a").unwrap();
+        assert_eq!(kind(metadata("/tree/a/f")), Some(ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn rename_moves_a_subtree_and_keeps_open_buffers() {
+        create_dir_all("/mv/from/sub").unwrap();
+        create_dir_all("/mv/full/sub").unwrap();
+        let buf = create_mapped(Path::new("/mv/from/sub/data"), 8).unwrap();
+        // SAFETY: eight bytes long, and nothing else reads it yet.
+        unsafe { buf.as_ptr().write(7) };
+        assert_eq!(
+            kind(rename("/mv/from", "/mv/full")),
+            Some(ErrorKind::DirectoryNotEmpty)
+        );
+        assert_eq!(
+            kind(rename("/mv/from", "/mv/from/sub/deeper")),
+            Some(ErrorKind::InvalidInput)
+        );
+        rename("/mv/from", "/mv/to").unwrap();
+        assert_eq!(kind(metadata("/mv/from")), Some(ErrorKind::NotFound));
+        let moved = open_mapped(Path::new("/mv/to/sub/data")).unwrap();
+        assert!(Arc::ptr_eq(&buf, &moved));
+        write("/mv/new", b"new").unwrap();
+        write("/mv/old", b"old").unwrap();
+        rename("/mv/new", "/mv/old").unwrap();
+        assert_eq!(read("/mv/old").unwrap(), b"new");
+        assert_eq!(read("/mv/to/sub/data").unwrap()[0], 7);
     }
 }
