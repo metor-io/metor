@@ -9,7 +9,7 @@ mod tests;
 use crate::Session;
 pub use display::TimeDisplay;
 use gpui::{App, AppContext, Context, Entity};
-use metor_db::{Component, DB};
+use metor_db::{Component, DB, time_series::SeriesWatch};
 use metor_proto::types::{ComponentId, Timestamp};
 pub use model::{Anchor, DEFAULT_SESSION_LOOKBACK, T0, TimeContext, TimeExpr, TimeRangeSpec};
 use serde::{Deserialize, Serialize};
@@ -81,12 +81,13 @@ pub struct TemporalController {
     published: Option<TemporalSnapshot>,
     playback: Option<Playback>,
     resume_live: bool,
-    components: Vec<Component>,
-    /// Newest sample across `components` at the last tick.
+    followed: Arc<Followed>,
+    /// Newest sample across the followed components at the last tick.
     data_head: Option<Timestamp>,
     /// When readers were last notified; see the end of [`Self::tick`].
     last_notify: Instant,
-    last_bounds: Instant,
+    /// When history was last scanned, or `None` to scan at the next tick.
+    last_bounds: Option<Instant>,
     bounds_busy: bool,
     /// Counts published snapshots, so a reader can tell whether one moved.
     pub(crate) published_revision: u64,
@@ -116,25 +117,78 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// every frame before it goes back to sleeping on commits.
 const STREAM_GRACE: Duration = Duration::from_secs(1);
 
-/// Resolves when any of `series` commits new data.
-async fn any_commit(series: Vec<metor_db::time_series::TimeSeries>) {
-    use std::future::Future;
-    use std::pin::Pin;
-    let mut waits: Vec<Pin<Box<dyn Future<Output = ()>>>> = series
-        .into_iter()
-        .map(|ts| Box::pin(async move { ts.wait().await }) as Pin<Box<dyn Future<Output = ()>>>)
-        .collect();
-    if waits.is_empty() {
-        return std::future::pending().await;
-    }
-    std::future::poll_fn(|cx| {
-        if waits.iter_mut().any(|w| w.as_mut().poll(cx).is_ready()) {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
+/// The components a clock follows, and what they report to it.
+///
+/// Finding them reads every component's metadata, which for a peer with tens
+/// of thousands takes milliseconds, so a scan reuses the last one's until the
+/// db's components or metadata change.
+#[derive(Default)]
+struct Followed {
+    components: Vec<Component>,
+    watch: Arc<SeriesWatch>,
+    /// The scope these were found under, and the db's component and metadata
+    /// generations then.
+    found_at: Option<(String, u64, u64)>,
+    extent: Option<Range<Timestamp>>,
+}
+
+impl Followed {
+    /// These components, or the ones `db` holds under `scope` by now, with
+    /// their extent. Touches every component when something other than live
+    /// samples changed, so it runs off the UI thread.
+    fn refresh(self: Arc<Self>, db: &DB, scope: &str) -> Arc<Self> {
+        // Read before the components, so a change that lands in between is
+        // found by the next scan.
+        let now_at = Some((
+            scope.to_owned(),
+            db.vtable_gen.latest(),
+            db.metadata_gen.latest(),
+        ));
+        if self.found_at == now_at {
+            if !self.watch.take_reshaped() {
+                return self;
+            }
+            return Arc::new(Self {
+                components: self.components.clone(),
+                watch: self.watch.clone(),
+                found_at: now_at,
+                extent: extent_of(&self.components),
+            });
         }
-    })
-    .await
+        let components: Vec<_> = db.with_state(|state| {
+            state
+                .component_metadata_iter()
+                .filter(|(_, m)| {
+                    m.name.starts_with(scope)
+                        && !m.metadata.contains_key("lod_source_id")
+                        && !m.metadata.contains_key("expression")
+                        && !m.name.starts_with("__")
+                })
+                .filter_map(|(id, _)| state.get_component(*id).cloned())
+                .collect()
+        });
+        let watch = Arc::<SeriesWatch>::default();
+        for component in &components {
+            component.time_series.watch(&watch);
+        }
+        watch.take_reshaped();
+        let extent = extent_of(&components);
+        Arc::new(Self {
+            components,
+            watch,
+            found_at: now_at,
+            extent,
+        })
+    }
+}
+
+/// From the first sample any of `components` has to the last, both included.
+fn extent_of(components: &[Component]) -> Option<Range<Timestamp>> {
+    components
+        .iter()
+        .filter_map(crate::data_binding::component_extent)
+        .map(|r| r.start..Timestamp(r.end.0.saturating_sub(1)))
+        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
 }
 
 /// One frame of the fastest attached display, so time advances at the
@@ -161,13 +215,8 @@ impl TemporalController {
                     if since < frame {
                         cx.background_executor().timer(frame - since).await;
                     }
-                    let Ok((continuous, series)) = this.update(cx, |this, _| {
-                        let series: Vec<_> = this
-                            .components
-                            .iter()
-                            .map(|c| c.time_series.clone())
-                            .collect();
-                        (this.advances_without_data(), series)
+                    let Ok((continuous, watch)) = this.update(cx, |this, _| {
+                        (this.advances_without_data(), this.followed.watch.clone())
                     }) else {
                         break;
                     };
@@ -175,7 +224,7 @@ impl TemporalController {
                     // can land a moment after the db first hears of it. Once it
                     // has been quiet a while, sleep until a series commits.
                     if !continuous && last_activity.elapsed() >= STREAM_GRACE {
-                        futures_lite::future::race(any_commit(series), async {
+                        futures_lite::future::race(watch.commit(), async {
                             cx.background_executor().timer(IDLE_TICK).await;
                         })
                         .await;
@@ -212,10 +261,10 @@ impl TemporalController {
                 playback: None,
                 published: None,
                 resume_live: false,
-                components: vec![],
+                followed: Default::default(),
                 data_head: None,
                 last_notify: Instant::now(),
-                last_bounds: Instant::now() - Duration::from_secs(1),
+                last_bounds: None,
                 bounds_busy: false,
                 published_revision: 0,
                 _bounds: gpui::Task::ready(()),
@@ -234,62 +283,35 @@ impl TemporalController {
 
     fn tick(&mut self, now: Instant, cx: &mut Context<Self>) {
         if !self.bounds_busy
-            && now.saturating_duration_since(self.last_bounds) >= Duration::from_millis(250)
+            && self
+                .last_bounds
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(250))
         {
-            self.last_bounds = now;
+            self.last_bounds = Some(now);
             self.bounds_busy = true;
             let db = self.db.clone();
             let prefix = self.config.scope_prefix.clone();
+            let followed = self.followed.clone();
             self._bounds = cx.spawn(async move |this, cx| {
                 let scope = prefix.clone();
-                let (components, extent) = cx
+                let followed = cx
                     .background_executor()
-                    .spawn(async move {
-                        let components: Vec<_> = db.with_state(|state| {
-                            state
-                                .component_metadata_iter()
-                                .filter(|(_, m)| {
-                                    m.name.starts_with(&scope)
-                                        && !m.metadata.contains_key("lod_source_id")
-                                        && !m.metadata.contains_key("expression")
-                                        && !m.name.starts_with("__")
-                                })
-                                .filter_map(|(id, _)| state.get_component(*id).cloned())
-                                .collect()
-                        });
-                        let mut extent: Option<Range<Timestamp>> = None;
-                        for c in &components {
-                            if let Some(mut r) = crate::data_binding::component_extent(c) {
-                                r.end = Timestamp(r.end.0.saturating_sub(1));
-                                if let Some(e) = &mut extent {
-                                    e.start = e.start.min(r.start);
-                                    e.end = e.end.max(r.end);
-                                } else {
-                                    extent = Some(r);
-                                }
-                            }
-                        }
-                        (components, extent)
-                    })
+                    .spawn(async move { followed.refresh(&db, &scope) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.bounds_busy = false;
                     if this.config.scope_prefix == prefix {
-                        this.components = components;
-                        this.capture_session(extent.as_ref());
-                        this.snapshot.context.extent = extent;
+                        this.capture_session(followed.extent.as_ref());
+                        this.snapshot.context.extent = followed.extent.clone();
+                        this.followed = followed;
                     } else {
-                        this.last_bounds = Instant::now() - Duration::from_secs(1);
+                        this.last_bounds = None;
                     }
                     this.tick(Instant::now(), cx);
                 });
             });
         }
-        let data_head = self
-            .components
-            .iter()
-            .filter_map(|c| c.time_series.latest().map(|s| s.timestamp()))
-            .max();
+        let data_head = self.followed.watch.head();
         self.data_head = data_head;
         // Historical discovery is throttled; the data-end anchor follows the
         // resident head on every tick, including when a scan returns older bounds.
@@ -468,7 +490,7 @@ impl TemporalController {
                 self.snapshot.context.extent = None;
                 self.snapshot.context.session = None;
                 self.pause_if_playing();
-                self.last_bounds = Instant::now() - Duration::from_secs(1);
+                self.last_bounds = None;
             }
             TimeAction::SyncPlots => cx.emit(TemporalEvent::SyncPlots),
             TimeAction::WallClock => {
@@ -578,7 +600,7 @@ impl TemporalController {
             self.config.timezone = "UTC".into();
         }
         self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
-        self.last_bounds = Instant::now() - Duration::from_secs(1);
+        self.last_bounds = None;
         self.tick(Instant::now(), cx);
     }
 }
@@ -789,7 +811,13 @@ mod live_head_tests {
             controller.update(cx, |controller, cx| {
                 // Model bounds discovered from the archive before any data is resident.
                 controller.bounds_busy = true;
-                controller.components = vec![component.clone()];
+                let watch = Arc::<SeriesWatch>::default();
+                component.time_series.watch(&watch);
+                controller.followed = Arc::new(Followed {
+                    components: vec![component.clone()],
+                    watch,
+                    ..Followed::default()
+                });
                 controller.snapshot.context.extent = Some(Timestamp(10)..Timestamp(100));
                 controller.config.range = TimeRangeSpec {
                     start: TimeExpr {
