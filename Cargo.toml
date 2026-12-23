@@ -66,12 +66,34 @@ version = "0.14.2"
 edition = "2024"
 repository = "https://github.com/metor-io/metor"
 
+# Dependencies are built for size, since most of the bundle is Bevy that a
+# session may never open, except the ones that ingest and draw every frame
+# goes through. Workspace crates are built for speed.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.wasm-release.package]
+"*".opt-level = "z"
+gpui.opt-level = 3
+gpui_platform_web.opt-level = 3
+gpui_renderer_wgpu.opt-level = 3
+gpui_scheduler.opt-level = 3
+async-task.opt-level = 3
+dlmalloc.opt-level = 3
+etagere.opt-level = 3
+hashbrown.opt-level = 3
+js-sys.opt-level = 3
+maitake.opt-level = 3
+maitake-sync.opt-level = 3
+smallvec.opt-level = 3
+taffy.opt-level = 3
+wasm-bindgen.opt-level = 3
+wasmi.opt-level = 3
+wgpu.opt-level = 3
+zerocopy.opt-level = 3
 
 [profile.macos-release]
 inherits = "release"

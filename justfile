@@ -19,9 +19,10 @@ check-panel-wasm:
   cargo check -p metor-panel --target wasm32-unknown-unknown
 
 # Build the panel for the browser into target/panel_web.
-# Needs wasm-bindgen-cli at the version in Cargo.lock.
+# Needs wasm-bindgen-cli at the version in Cargo.lock. Every browser with
+# WebGPU has SIMD.
 panel-web:
-  cargo build -p metor-panel --bin metor-panel --target wasm32-unknown-unknown --profile wasm-release
+  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" cargo build -p metor-panel --bin metor-panel --target wasm32-unknown-unknown --profile wasm-release
   wasm-bindgen --target web --out-dir target/panel_web target/wasm32-unknown-unknown/wasm-release/metor-panel.wasm
   cp libs/metor-panel/web/index.html target/panel_web/
 
