@@ -7,11 +7,9 @@
 //! through it.
 
 use gpui::{
-    App, AppContext as _, Bounds, Entity, Pixels, Task, WeakEntity, Window, WindowHandle, WindowId,
-    point, px, size,
+    App, AppContext as _, Bounds, Entity, Pixels, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowHandle, WindowId, WindowOptions, point, px, size,
 };
-#[cfg(not(target_family = "wasm"))]
-use gpui::{TitlebarOptions, WindowBounds, WindowOptions};
 
 use crate::app::AppRoot;
 use crate::tiles::{LoadError, TileGroup, TileLayout};
@@ -149,7 +147,6 @@ pub(crate) fn any_window_has_items(cx: &App) -> bool {
 ///
 /// gpui opens windows asynchronously: the task ends once it is open, or with `None` if it
 /// couldn't be, and dropping the task cancels it.
-#[cfg_attr(target_family = "wasm", allow(unused_variables))]
 pub(crate) fn open_panel_window(
     session: crate::Session,
     bounds: Option<Bounds<Pixels>>,
@@ -157,14 +154,15 @@ pub(crate) fn open_panel_window(
     show_picker_if_disconnected: bool,
     cx: &mut App,
 ) -> Task<Option<WindowHandle<AppRoot>>> {
+    // The browser has one window for good, so all but the first take it over.
     #[cfg(target_family = "wasm")]
-    return take_over_window(session, tiles, show_picker_if_disconnected, cx);
-    #[cfg(not(target_family = "wasm"))]
-    open_native_window(session, bounds, tiles, show_picker_if_disconnected, cx)
+    if let Some(window) = cx.windows().into_iter().next() {
+        return take_over_window(window, session, tiles, show_picker_if_disconnected, cx);
+    }
+    open_new_window(session, bounds, tiles, show_picker_if_disconnected, cx)
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn open_native_window(
+fn open_new_window(
     session: crate::Session,
     bounds: Option<Bounds<Pixels>>,
     tiles: Option<Entity<TileGroup>>,
@@ -234,19 +232,15 @@ fn open_native_window(
     })
 }
 
-/// The browser has one window for good: the startup screen's. A panel
-/// window takes it over by swapping its root.
+/// Makes `window` a panel window by swapping its root.
 #[cfg(target_family = "wasm")]
 fn take_over_window(
+    window: gpui::AnyWindowHandle,
     session: crate::Session,
     tiles: Option<Entity<TileGroup>>,
     show_picker_if_disconnected: bool,
     cx: &mut App,
 ) -> Task<Option<WindowHandle<AppRoot>>> {
-    let Some(window) = cx.windows().into_iter().next() else {
-        tracing::error!("open panel window failed: the page has no window");
-        return Task::ready(None);
-    };
     // Callers are often inside that window's own update (the startup
     // screen starting a session), which leases it: swap once that ends.
     cx.spawn(async move |cx| {
@@ -457,7 +451,6 @@ fn bounds_tuple(bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
     )
 }
 
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn display_bounds(cx: &App) -> Vec<Bounds<Pixels>> {
     cx.displays().iter().map(|d| d.bounds()).collect()
 }
@@ -465,7 +458,6 @@ fn display_bounds(cx: &App) -> Vec<Bounds<Pixels>> {
 /// Whether any display shows at least part of `bounds` — the test that
 /// keeps a window saved on a since-unplugged monitor from restoring
 /// off-screen.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn bounds_visible(bounds: &Bounds<Pixels>, displays: &[Bounds<Pixels>]) -> bool {
     displays.iter().any(|d| d.intersects(bounds))
 }
