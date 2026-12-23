@@ -66,7 +66,8 @@ async fn main() {
         let period = Duration::from_micros(1_000_000 / RATE_HZ as u64);
         let mut next = Instant::now();
         let mut buf = vec![0; 8 + 8 * FIELDS];
-        for cycle in 0usize.. {
+        let mut cycle = 0usize;
+        loop {
             let now = Timestamp::now();
             let cold = (hot..tables).skip(cycle % RATE_HZ).step_by(RATE_HZ);
             for table in (0..hot).chain(cold) {
@@ -78,6 +79,7 @@ async fn main() {
                 db.ingest_table(table_id(table), &buf)
                     .expect("a known table");
             }
+            cycle += 1;
             next += period;
             stellarator::sleep(next.saturating_duration_since(Instant::now())).await;
         }
