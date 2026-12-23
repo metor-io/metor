@@ -326,6 +326,7 @@ async fn seed_manifests(
                 if let Some((min, max)) = bounds {
                     db.earliest_timestamp.update_min(Timestamp(min));
                     db.last_updated.update_max(Timestamp(max));
+                    db.last_sample.update_max(Timestamp(max));
                 }
                 if added > 0 {
                     components += 1;

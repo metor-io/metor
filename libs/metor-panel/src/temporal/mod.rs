@@ -9,7 +9,7 @@ mod tests;
 use crate::Session;
 pub use display::TimeDisplay;
 use gpui::{App, AppContext, Context, Entity};
-use metor_db::{Component, DB, time_series::SeriesWatch};
+use metor_db::{Component, DB};
 use metor_proto::types::{ComponentId, Timestamp};
 pub use model::{Anchor, DEFAULT_SESSION_LOOKBACK, T0, TimeContext, TimeExpr, TimeRangeSpec};
 use serde::{Deserialize, Serialize};
@@ -117,68 +117,94 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// every frame before it goes back to sleeping on commits.
 const STREAM_GRACE: Duration = Duration::from_secs(1);
 
-/// The components a clock follows, and what they report to it.
+/// How often history is scanned again when nothing says it changed: old data
+/// can also go away, or a series can start before the rest in data time.
+const RESCAN: Duration = Duration::from_secs(2);
+
+/// The components a clock follows, and their extent at the last scan.
 ///
-/// Finding them reads every component's metadata, which for a peer with tens
-/// of thousands takes milliseconds, so a scan reuses the last one's until the
-/// db's components or metadata change.
+/// A scan reads every component, which for a peer with tens of thousands
+/// takes milliseconds, so it only repeats when the db has [`Changes`], or
+/// every [`RESCAN`].
 #[derive(Default)]
 struct Followed {
     components: Vec<Component>,
-    watch: Arc<SeriesWatch>,
-    /// The scope these were found under, and the db's component and metadata
-    /// generations then.
-    found_at: Option<(String, u64, u64)>,
+    found_at: Option<(String, Changes)>,
+    scanned: Option<Instant>,
     extent: Option<Range<Timestamp>>,
+}
+
+/// What a scan's result depends on besides live samples.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Changes {
+    components: u64,
+    metadata: u64,
+    earliest: Timestamp,
+    has_samples: bool,
+}
+
+impl Changes {
+    fn of(db: &DB) -> Self {
+        Self {
+            components: db.vtable_gen.latest(),
+            metadata: db.metadata_gen.latest(),
+            earliest: db.earliest_timestamp.latest(),
+            has_samples: newest_sample(db).is_some(),
+        }
+    }
+}
+
+fn newest_sample(db: &DB) -> Option<Timestamp> {
+    Some(db.last_sample.latest()).filter(|t| t.0 != i64::MIN)
 }
 
 impl Followed {
     /// These components, or the ones `db` holds under `scope` by now, with
-    /// their extent. Touches every component when something other than live
-    /// samples changed, so it runs off the UI thread.
-    fn refresh(self: Arc<Self>, db: &DB, scope: &str) -> Arc<Self> {
+    /// their extent. Can touch every component, so it runs off the UI thread.
+    fn refresh(self: Arc<Self>, db: &DB, scope: &str, now: Instant) -> Arc<Self> {
         // Read before the components, so a change that lands in between is
         // found by the next scan.
-        let now_at = Some((
-            scope.to_owned(),
-            db.vtable_gen.latest(),
-            db.metadata_gen.latest(),
-        ));
-        if self.found_at == now_at {
-            if !self.watch.take_reshaped() {
-                return self;
-            }
-            return Arc::new(Self {
-                components: self.components.clone(),
-                watch: self.watch.clone(),
-                found_at: now_at,
-                extent: extent_of(&self.components),
-            });
+        let changes = Changes::of(db);
+        let fresh = self
+            .scanned
+            .is_some_and(|at| now.saturating_duration_since(at) < RESCAN);
+        let found = self.found_at.as_ref().filter(|(at, _)| at == scope);
+        if fresh && found.is_some_and(|(_, at)| *at == changes) {
+            return self;
         }
-        let components: Vec<_> = db.with_state(|state| {
-            state
-                .component_metadata_iter()
-                .filter(|(_, m)| {
-                    m.name.starts_with(scope)
-                        && !m.metadata.contains_key("lod_source_id")
-                        && !m.metadata.contains_key("expression")
-                        && !m.name.starts_with("__")
-                })
-                .filter_map(|(id, _)| state.get_component(*id).cloned())
-                .collect()
+        let same_components = found.is_some_and(|(_, at)| {
+            (at.components, at.metadata) == (changes.components, changes.metadata)
         });
-        let watch = Arc::<SeriesWatch>::default();
-        for component in &components {
-            component.time_series.watch(&watch);
-        }
-        watch.take_reshaped();
-        let extent = extent_of(&components);
+        let components = if same_components {
+            self.components.clone()
+        } else {
+            db.with_state(|state| {
+                state
+                    .component_metadata_iter()
+                    .filter(|(_, m)| m.name.starts_with(scope) && metor_db::is_recorded(m))
+                    .filter_map(|(id, _)| state.get_component(*id).cloned())
+                    .collect()
+            })
+        };
         Arc::new(Self {
+            extent: extent_of(&components),
             components,
-            watch,
-            found_at: now_at,
-            extent,
+            found_at: Some((scope.to_owned(), changes)),
+            scanned: Some(now),
         })
+    }
+
+    /// The newest sample of what's followed. The db keeps the one across all
+    /// recorded components; a scope has to look at its own.
+    fn head(&self, db: &DB, scope: &str) -> Option<Timestamp> {
+        if scope.is_empty() {
+            return newest_sample(db);
+        }
+        self.components
+            .iter()
+            .filter_map(|c| c.time_series.latest())
+            .map(|latest| latest.timestamp())
+            .max()
     }
 }
 
@@ -215,16 +241,19 @@ impl TemporalController {
                     if since < frame {
                         cx.background_executor().timer(frame - since).await;
                     }
-                    let Ok((continuous, watch)) = this.update(cx, |this, _| {
-                        (this.advances_without_data(), this.followed.watch.clone())
+                    let Ok((continuous, db)) = this.update(cx, |this, _| {
+                        (this.advances_without_data(), this.db.clone())
                     }) else {
                         break;
                     };
                     // While data streams, look every frame: a committed sample
                     // can land a moment after the db first hears of it. Once it
-                    // has been quiet a while, sleep until a series commits.
+                    // has been quiet a while, sleep until one arrives.
                     if !continuous && last_activity.elapsed() >= STREAM_GRACE {
-                        futures_lite::future::race(watch.commit(), async {
+                        let sample = async {
+                            let _ = db.last_sample.wait_queue.wait().await;
+                        };
+                        futures_lite::future::race(sample, async {
                             cx.background_executor().timer(IDLE_TICK).await;
                         })
                         .await;
@@ -296,7 +325,7 @@ impl TemporalController {
                 let scope = prefix.clone();
                 let followed = cx
                     .background_executor()
-                    .spawn(async move { followed.refresh(&db, &scope) })
+                    .spawn(async move { followed.refresh(&db, &scope, now) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.bounds_busy = false;
@@ -311,7 +340,7 @@ impl TemporalController {
                 });
             });
         }
-        let data_head = self.followed.watch.head();
+        let data_head = self.followed.head(&self.db, &self.config.scope_prefix);
         self.data_head = data_head;
         // Historical discovery is throttled; the data-end anchor follows the
         // resident head on every tick, including when a scan returns older bounds.
@@ -811,11 +840,8 @@ mod live_head_tests {
             controller.update(cx, |controller, cx| {
                 // Model bounds discovered from the archive before any data is resident.
                 controller.bounds_busy = true;
-                let watch = Arc::<SeriesWatch>::default();
-                component.time_series.watch(&watch);
                 controller.followed = Arc::new(Followed {
                     components: vec![component.clone()],
-                    watch,
                     ..Followed::default()
                 });
                 controller.snapshot.context.extent = Some(Timestamp(10)..Timestamp(100));

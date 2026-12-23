@@ -103,6 +103,11 @@ pub struct DB {
     pub path: PathBuf,
     pub default_stream_time_step: AtomicU64,
     pub last_updated: AtomicCell<Timestamp>,
+    /// Newest sample any component holds, or `i64::MIN` before the first.
+    /// Unlike [`Self::last_updated`], messages and a peer's announced head
+    /// don't move it, nor does data derived here (LoD levels, expressions).
+    /// It moves when a sample is accepted, a moment before it can be read.
+    pub last_sample: AtomicCell<Timestamp>,
     /// Earliest timestamp known to this instance. Moves backwards when
     /// older history is hydrated from a store.
     pub earliest_timestamp: AtomicCell<Timestamp>,
@@ -228,6 +233,7 @@ impl DB {
             metadata_gen: AtomicCell::new(0),
             default_stream_time_step,
             last_updated: AtomicCell::new(Timestamp(i64::MIN)),
+            last_sample: AtomicCell::new(Timestamp(i64::MIN)),
             earliest_timestamp: AtomicCell::new(Timestamp::now()),
             instance_id,
             ephemeral: AtomicBool::new(false),
@@ -308,6 +314,7 @@ impl DB {
         let mut components = HashMap::new();
         let mut msg_logs = HashMap::new();
         let mut last_updated = i64::MIN;
+        let mut last_sample = i64::MIN;
         let mut start_timestamp = i64::MAX;
 
         info!("Opening database: {}", path.display());
@@ -349,10 +356,14 @@ impl DB {
                     .time_series
                     .set_max_node_age(lod::lod_node_max_age());
             }
+            let recorded = is_recorded(&metadata);
             component_metadata.insert(component_id, metadata);
             if let Some(latest) = component.time_series.latest() {
                 let timestamp = latest.timestamp();
                 last_updated = timestamp.0.max(last_updated);
+                if recorded {
+                    last_sample = timestamp.0.max(last_sample);
+                }
             };
             if let Some(first_timestamp) = component.time_series.start_timestamp() {
                 start_timestamp = start_timestamp.min(first_timestamp.0);
@@ -407,6 +418,7 @@ impl DB {
                 db_state.default_stream_time_step.as_nanos() as u64
             ),
             last_updated: AtomicCell::new(Timestamp(last_updated)),
+            last_sample: AtomicCell::new(Timestamp(last_sample)),
             earliest_timestamp: AtomicCell::new(earliest_timestamp),
             instance_id,
             ephemeral: AtomicBool::new(false),
@@ -625,6 +637,7 @@ impl DB {
         }
         if let Some(max_ts) = pushed.max_ts {
             self.last_updated.update_max(max_ts);
+            self.last_sample.update_max(max_ts);
         }
         Ok(())
     }
@@ -1242,6 +1255,14 @@ impl State {
 pub trait AtomicTimestampExt {
     fn update_max(&self, val: Timestamp);
     fn update_min(&self, val: Timestamp);
+}
+
+/// Whether a component holds recorded data, rather than data derived from
+/// other components (LoD levels, expressions) or internal to the db.
+pub fn is_recorded(metadata: &ComponentMetadata) -> bool {
+    !metadata.metadata.contains_key("lod_source_id")
+        && !metadata.metadata.contains_key("expression")
+        && !metadata.name.starts_with("__")
 }
 
 impl AtomicTimestampExt for AtomicCell<Timestamp> {
