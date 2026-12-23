@@ -117,6 +117,10 @@ impl From<ComponentSchema> for Schema<Vec<u64>> {
 /// (often under the state/structural lock); rename still guarantees readers
 /// never see a truncated file.
 fn atomic_write_path(path: &Path, data: &[u8]) -> Result<(), Error> {
+    // A write in memory is one step already.
+    if cfg!(target_family = "wasm") {
+        return Ok(crate::fs::write(path, data)?);
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -271,6 +275,20 @@ pub(crate) fn wal_capacity(size: usize, entries: usize) -> usize {
     entry * (WAL_BUDGET / entry).max(WAL_MIN_ENTRIES).min(entries)
 }
 
+/// Bytes a component's WAL starts at, unless `WAL_MIN_ENTRIES` needs more.
+const WAL_START_BYTES: usize = 256;
+
+/// A component's WAL, holding up to `entries` samples of `size` bytes. It
+/// starts with room for a few, since the persist thread empties it within
+/// milliseconds: allocated in full, the WALs of a peer with tens of thousands
+/// of components take hundreds of MB.
+fn component_wal(size: usize, entries: usize) -> Disruptor {
+    let entry = size + size_of::<Timestamp>();
+    let capacity = wal_capacity(size, entries);
+    let initial = entry * (WAL_START_BYTES / entry).max(WAL_MIN_ENTRIES);
+    Disruptor::growable(initial.min(capacity), capacity, entry)
+}
+
 /// A static vtable resolved once at registration: each field's bytes, shape
 /// and timestamp, and the component it lands in. A table ingests through it
 /// without walking the vtable's ops or looking up each component, reading and
@@ -418,7 +436,7 @@ impl Component {
         Self {
             component_id,
             time_series,
-            wal: Disruptor::new(wal_capacity(schema.size(), WAL_CREATE_ENTRIES)),
+            wal: component_wal(schema.size(), WAL_CREATE_ENTRIES),
             schema,
             last_timestamp: Arc::new(AtomicCell::new(last_timestamp)),
             persistence: Default::default(),
@@ -449,7 +467,7 @@ impl Component {
             time_series.set_max_node_age(age);
         }
         Ok(Self::with_background(
-            Disruptor::new(wal_capacity(schema.size(), WAL_CREATE_ENTRIES)),
+            component_wal(schema.size(), WAL_CREATE_ENTRIES),
             component_id,
             time_series,
             schema,
@@ -476,7 +494,7 @@ impl Component {
             .map(|t| t.timestamp())
             .unwrap_or(Timestamp(i64::MIN));
         Ok(Self::with_background(
-            Disruptor::new(wal_capacity(schema.size(), WAL_OPEN_ENTRIES)),
+            component_wal(schema.size(), WAL_OPEN_ENTRIES),
             component_id,
             time_series,
             schema,
