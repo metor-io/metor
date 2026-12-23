@@ -817,6 +817,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             } else {
                 db.earliest_timestamp.update_min(incoming.seal.start_ts);
                 db.last_updated.update_max(incoming.seal.end_ts);
+                db.last_sample.update_max(incoming.seal.end_ts);
             }
             tx.send_msg(&NodeAck {
                 component_id: done.component_id,
