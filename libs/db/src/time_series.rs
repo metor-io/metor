@@ -9,7 +9,7 @@ use std::{
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
@@ -111,6 +111,63 @@ struct TimeSeriesInner {
     run_start: AtomicI64,
     /// Incremented whenever readable data changes (writes, installs, or purges).
     generation: AtomicU64,
+    /// What follows this series; see [`TimeSeries::watch`].
+    watches: RwLock<SmallVec<[Weak<SeriesWatch>; 1]>>,
+    /// Set once anything watches, so commits to a series nothing follows
+    /// don't take the lock.
+    watched: AtomicBool,
+}
+
+/// The newest sample across a set of series, kept by the series themselves.
+///
+/// Every series a watch is attached to ([`TimeSeries::watch`]) reports its
+/// commits here, so a clock that follows tens of thousands of series reads
+/// one atomic per frame rather than looking at each series.
+#[derive(Debug)]
+pub struct SeriesWatch {
+    head: AtomicI64,
+    /// Whether some series' extent may have changed other than by its head
+    /// moving forward.
+    reshaped: AtomicBool,
+    commits: WaitQueue,
+}
+
+impl Default for SeriesWatch {
+    fn default() -> Self {
+        Self {
+            head: AtomicI64::new(i64::MIN),
+            reshaped: AtomicBool::new(true),
+            commits: WaitQueue::new(),
+        }
+    }
+}
+
+impl SeriesWatch {
+    /// The newest sample any of the series holds.
+    pub fn head(&self) -> Option<Timestamp> {
+        match self.head.load(Ordering::Acquire) {
+            i64::MIN => None,
+            head => Some(Timestamp(head)),
+        }
+    }
+
+    /// Whether any series' start, or the history a peer holds for it, may
+    /// have changed since this was last asked. True the first time.
+    pub fn take_reshaped(&self) -> bool {
+        self.reshaped.swap(false, Ordering::AcqRel)
+    }
+
+    /// Resolves when any of the series next commits data.
+    pub async fn commit(&self) {
+        let _ = self.commits.wait().await;
+    }
+
+    fn committed(&self, head: Option<Timestamp>) {
+        if let Some(head) = head {
+            self.head.fetch_max(head.0, Ordering::AcqRel);
+        }
+        self.commits.wake_all();
+    }
 }
 
 impl Debug for TimeSeries {
@@ -160,18 +217,18 @@ impl Debug for TimeSeriesNode {
 
 /// Capacity of each node's index and data files. Sealed nodes are sparse
 /// up to this size; only the committed prefix ever travels over a store.
-/// In the browser a node's files are allocated in full, so nodes are smaller
-/// there and a series rolls into more of them.
 #[cfg(not(target_family = "wasm"))]
 pub const NODE_SIZE: u64 = 1024 * 1024 * 32;
-///
-/// In the browser every byte of a node is heap, and the live head of every
-/// series stays resident: small nodes keep a peer with thousands of series
-/// affordable, and seal often enough that tiering can move them out.
+/// The largest a node's index and data files get in the browser, where they
+/// are heap, allocated in full. See [`next_node_size`].
 #[cfg(target_family = "wasm")]
 pub const NODE_SIZE: u64 = 16 * 1024;
 /// Samples a node's data file holds at least, whatever the element size.
+#[cfg(not(target_family = "wasm"))]
 const NODE_MIN_ELEMENTS: u64 = 64;
+/// In the browser, fewer: 64 images would be hundreds of MB of heap.
+#[cfg(target_family = "wasm")]
+const NODE_MIN_ELEMENTS: u64 = 8;
 /// Room for the append log's header.
 const NODE_HEADER_SLACK: u64 = 64;
 
@@ -189,22 +246,33 @@ fn node_data_size_for(capacity: u64, element_size: u64) -> u64 {
     )
 }
 
-/// Smallest node a series starts with in the browser. Each node it rolls
-/// into is twice the size of the last, up to `NODE_SIZE`, so the many
-/// series that see few samples stay cheap.
-#[cfg(target_family = "wasm")]
-const NODE_START_SIZE: u64 = 4 * 1024;
+/// Capacity of the node a series rolls into, given the capacity of the node
+/// it filled and the data time that took (`None` for its first node).
+fn next_node_size(filled: Option<(u64, Duration)>) -> u64 {
+    if cfg!(target_family = "wasm") {
+        heap_node_size(filled)
+    } else {
+        NODE_SIZE
+    }
+}
 
-/// Capacity of the node a series rolls into after a node of `prev` bytes
-/// (`None` for its first node).
-#[cfg_attr(not(target_family = "wasm"), allow(unused_variables))]
-fn next_node_size(prev: Option<u64>) -> u64 {
-    #[cfg(target_family = "wasm")]
-    return prev
-        .map_or(NODE_START_SIZE, |prev| prev.saturating_mul(2))
-        .clamp(NODE_START_SIZE, NODE_SIZE);
-    #[cfg(not(target_family = "wasm"))]
-    NODE_SIZE
+/// [`next_node_size`] for nodes held in heap.
+///
+/// Every series keeps its live head resident, full or not, so with one size
+/// for all, tens of thousands of slow series hold hundreds of MB that is
+/// mostly empty and that no eviction can touch. Instead a node starts with
+/// room for a minute of samples at 1 Hz, and grows only while the series
+/// fills it within [`NODE_FILL`]: a head's size follows its series' rate,
+/// and a series seals every few minutes rather than constantly.
+fn heap_node_size(filled: Option<(u64, Duration)>) -> u64 {
+    const START: u64 = 512;
+    const MAX: u64 = 16 * 1024;
+    const NODE_FILL: Duration = Duration::from_secs(240);
+    match filled {
+        None => START,
+        Some((size, took)) if took < NODE_FILL => size.saturating_mul(4).clamp(START, MAX),
+        Some((size, _)) => size.clamp(START, MAX),
+    }
 }
 
 /// Exclusive writer handle for a [`TimeSeriesNode`].
@@ -672,6 +740,8 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 generation: AtomicU64::new(0),
+                watches: RwLock::default(),
+                watched: AtomicBool::new(false),
             }),
         })
     }
@@ -728,6 +798,8 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 generation: AtomicU64::new(0),
+                watches: RwLock::default(),
+                watched: AtomicBool::new(false),
             }),
         })
     }
@@ -1366,7 +1438,15 @@ impl TimeSeries {
         if persist {
             next.write_to(&self.inner.path)?;
         }
+        let ends = |m: &ComponentManifest| {
+            let (first, last) = (m.spans.first()?, m.spans.last()?);
+            Some((first.cover_start, last.cover_end))
+        };
+        let reshaped = ends(&next) != ends(&self.inner.manifest.load());
         self.inner.manifest.store(next);
+        if reshaped {
+            self.note_reshaped();
+        }
         Ok(())
     }
 
@@ -1541,6 +1621,7 @@ impl TimeSeries {
             .replace(replaced, nodes, |a, b| key(a) > key(b))
         {
             self.bump_generation();
+            self.note_reshaped();
             Ok(())
         } else {
             Err(
@@ -2235,6 +2316,49 @@ impl TimeSeries {
         let _ = self.inner.data_waker.wait().await;
     }
 
+    /// Report this series' commits to `watch` for as long as it lives.
+    pub fn watch(&self, watch: &Arc<SeriesWatch>) {
+        {
+            let mut watches = self
+                .inner
+                .watches
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            watches.retain(|w| w.strong_count() > 0);
+            watches.push(Arc::downgrade(watch));
+        }
+        // After attaching, so a sample committed meanwhile isn't missed. A
+        // commit bumps `generation` and then loads `watched`, all `SeqCst`:
+        // either it sees the flag, or its bump, and so its sample, is seen
+        // here.
+        self.inner.watched.store(true, Ordering::SeqCst);
+        self.inner.generation.load(Ordering::SeqCst);
+        watch.reshaped.store(true, Ordering::Release);
+        watch.committed(self.latest().map(|latest| latest.timestamp()));
+    }
+
+    fn for_each_watch(&self, f: impl FnMut(Arc<SeriesWatch>)) {
+        if !self.inner.watched.load(Ordering::SeqCst) {
+            return;
+        }
+        self.inner
+            .watches
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .for_each(f);
+    }
+
+    /// Tell watches that this series' extent may have changed at either end.
+    fn note_reshaped(&self) {
+        let head = self.latest().map(|latest| latest.timestamp());
+        self.for_each_watch(|watch| {
+            watch.reshaped.store(true, Ordering::Release);
+            watch.committed(head);
+        });
+    }
+
     /// A counter that changes whenever the readable data does. Equal values
     /// mean nothing was written, linked in or unlinked in between.
     pub fn generation(&self) -> u64 {
@@ -2242,7 +2366,7 @@ impl TimeSeries {
     }
 
     fn bump_generation(&self) {
-        self.inner.generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn waiter(&self) -> Arc<WaitQueue> {
@@ -2309,10 +2433,13 @@ impl TimeSeriesWriter {
         let mut pushed = false;
         let mut rolled = false;
         let mut started = false;
+        let mut head = None;
+        let was_empty = self.current.is_none() && self.time_series.is_empty();
         let result = samples.into_iter().try_for_each(|(timestamp, buf)| {
             rolled |= self.append(timestamp, buf)?;
             started |= self.note_run(timestamp);
             pushed = true;
+            head = Some(timestamp);
             Ok(())
         });
         if rolled || started {
@@ -2324,6 +2451,12 @@ impl TimeSeriesWriter {
         if pushed {
             self.time_series.bump_generation();
             self.time_series.inner.data_waker.wake_all();
+            self.time_series.for_each_watch(|watch| {
+                if was_empty {
+                    watch.reshaped.store(true, Ordering::Release);
+                }
+                watch.committed(head);
+            });
         }
         result
     }
@@ -2339,17 +2472,19 @@ impl TimeSeriesWriter {
             .roll_pending
             .store(false, Ordering::Release);
         let node_dir = self.time_series.inner.path.join(timestamp.0.to_string());
-        let prev = self
-            .time_series
-            .inner
-            .list
-            .head()
-            .map(|head| head.index.storage().len() as u64);
+        let filled = self.time_series.inner.list.head().map(|head| {
+            let took = head
+                .timestamps()
+                .first()
+                .map_or(0, |first| timestamp.0.saturating_sub(first.0));
+            let took = Duration::from_micros(took.max(0) as u64);
+            (head.index.storage().len() as u64, took)
+        });
         let (node, mut writer) = TimeSeriesNode::create_with_capacity(
             &node_dir,
             timestamp,
             buf.len() as u64,
-            next_node_size(prev),
+            next_node_size(filled),
         )?;
         if self.time_series.inner.mirror_run.load(Ordering::Acquire) != 0 {
             tag_source(&node_dir, SpanSource::Mirrored)?;
@@ -3392,6 +3527,21 @@ mod tests {
         crate::fs::metadata(dir.join(start.to_string()).join("data"))
             .unwrap()
             .len()
+    }
+
+    #[test]
+    fn heap_nodes_grow_with_the_series_rate() {
+        let settle = |hz: u64| {
+            let mut filled = None;
+            for _ in 0..8 {
+                let size = heap_node_size(filled);
+                filled = Some((size, Duration::from_micros(size / 8 * 1_000_000 / hz)));
+            }
+            heap_node_size(filled)
+        };
+        assert_eq!(settle(1), 2 * 1024);
+        assert_eq!(settle(10), 16 * 1024);
+        assert_eq!(settle(1000), 16 * 1024);
     }
 
     #[test]
