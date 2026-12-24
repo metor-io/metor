@@ -12,6 +12,9 @@ alloc = []
 hifitime = ["dep:hifitime"]
 nox = ["dep:nox"]
 facet = ["dep:facet"]
+# Reads the browser's clock on wasm. Off by default: it links wasm-bindgen, whose
+# imports a module run outside a browser, such as an fsw sequence, can't resolve.
+web-time = ["dep:web-time"]
 
 [dependencies]
 # ser-des
@@ -53,4 +56,4 @@ facet = { version = "0.44.3", optional = true, default-features = false }
 workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-web-time = "1"
+web-time = { version = "1", optional = true }
