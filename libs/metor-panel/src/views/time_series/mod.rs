@@ -46,6 +46,8 @@ pub use bounds::*;
 mod gpu;
 #[cfg(target_os = "macos")]
 mod surface;
+#[cfg(any(target_family = "wasm", test))]
+mod texture_pool;
 pub(crate) use gpu::{AxisSource, LineDraw, PlotFrame, PlotRenderState, ReadbackHandle};
 
 mod heatmap;
