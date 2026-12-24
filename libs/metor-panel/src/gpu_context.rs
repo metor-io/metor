@@ -1,9 +1,11 @@
 //! Shared wgpu resources reused by every GPU-backed view.
 //!
-//! The time-series renderer and the 3D viewer both target the same device and
-//! queue so they can be composited by gpui without cross-device copies. Bevy's
-//! `RenderCreation::Manual` additionally needs the `instance` and `adapter`,
-//! which is why those are exposed here.
+//! On the desktop the plots and the 3D viewer share one device. In the browser
+//! the plots use the one gpui draws windows with, so gpui can sample their
+//! frames in place ([`GpuContext::for_plots`]); the viewer keeps its own,
+//! because Bevy replaces a device's error callbacks and gpui relies on them to
+//! notice a lost device. Bevy's `RenderCreation::Manual` needs the `instance`
+//! and `adapter`, which is why those are exposed here.
 //!
 //! Initialization is deliberately chatty at `info!`: the panel renders
 //! off-screen and reads back to the CPU, so a GPU failure shows up as blank
@@ -24,6 +26,10 @@ pub struct GpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Whether gpui draws its windows on this device too, and so can sample
+    /// textures made on it.
+    #[cfg(target_family = "wasm")]
+    pub draws_windows: bool,
 }
 
 impl GpuContext {
@@ -68,6 +74,28 @@ impl GpuContext {
             cx.update(|cx| cx.refresh_windows());
         })
         .detach();
+    }
+
+    /// The context plots draw on: gpui's own where it shares one, else the
+    /// panel's.
+    pub fn for_plots(cx: &gpui::App) -> Option<Arc<GpuContext>> {
+        #[cfg(target_family = "wasm")]
+        if let Some(gpui) = cx
+            .gpu_context()
+            .and_then(|ctx| ctx.downcast::<gpui_platform::WgpuContext>().ok())
+            // Plots read their samples from storage buffers, which WebGL lacks.
+            && !gpui.uses_texture_instance_data()
+        {
+            return Some(Arc::new(GpuContext {
+                instance: gpui.instance.clone(),
+                adapter: gpui.adapter.clone(),
+                device: (*gpui.device).clone(),
+                queue: (*gpui.queue).clone(),
+                draws_windows: true,
+            }));
+        }
+        let _ = cx;
+        Self::get()
     }
 
     async fn create() -> Result<GpuContext, String> {
@@ -118,6 +146,8 @@ impl GpuContext {
             adapter,
             device,
             queue,
+            #[cfg(target_family = "wasm")]
+            draws_windows: false,
         })
     }
 

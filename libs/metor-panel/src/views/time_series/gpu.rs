@@ -301,16 +301,23 @@ struct SurfaceTarget {
     pool: super::surface::SurfacePool,
 }
 
-/// One caller's target: resolved into IOSurfaces where gpui can composite
-/// them, else read back to the CPU.
+/// One caller's target: resolved into IOSurfaces or textures where gpui can
+/// composite them, else read back to the CPU.
 enum Target {
     Readback(RenderTarget),
     #[cfg(target_os = "macos")]
     Surface(SurfaceTarget),
+    #[cfg(target_family = "wasm")]
+    Texture(super::texture_pool::TexturePool),
 }
 
 impl Target {
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    fn new(ctx: &GpuContext, width: u32, height: u32) -> Self {
+        let device = &ctx.device;
+        #[cfg(target_family = "wasm")]
+        if ctx.draws_windows {
+            return Target::Texture(super::texture_pool::TexturePool::new(width, height));
+        }
         #[cfg(target_os = "macos")]
         if surfaces_enabled()
             && let Some(pool) = super::surface::SurfacePool::new(device, width, height)
@@ -329,6 +336,8 @@ impl Target {
             Target::Readback(t) => (t.width, t.height),
             #[cfg(target_os = "macos")]
             Target::Surface(t) => (t.width, t.height),
+            #[cfg(target_family = "wasm")]
+            Target::Texture(pool) => (pool.width, pool.height),
         }
     }
 }
@@ -352,6 +361,9 @@ pub(crate) enum PlotFrame {
     /// An IOSurface gpui samples in place.
     #[cfg(target_os = "macos")]
     Surface(super::surface::SurfaceFrame),
+    /// A texture on gpui's own device, sampled in place.
+    #[cfg(target_family = "wasm")]
+    Texture(std::rc::Rc<wgpu::TextureView>),
 }
 
 impl PlotFrame {
@@ -379,6 +391,12 @@ impl PlotFrame {
                     window.paint_surface(rect, surface.0.clone());
                 });
             }
+            #[cfg(target_family = "wasm")]
+            PlotFrame::Texture(texture) => {
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    window.paint_texture(rect, texture.clone());
+                });
+            }
         }
     }
 }
@@ -391,6 +409,8 @@ enum Pending {
     },
     #[cfg(target_os = "macos")]
     Surface(super::surface::SurfaceFrame),
+    #[cfg(target_family = "wasm")]
+    Texture(std::rc::Rc<wgpu::TextureView>),
 }
 
 /// Cookie representing an in-flight staging buffer readback.
@@ -455,6 +475,8 @@ impl ReadbackHandle {
             }
             #[cfg(target_os = "macos")]
             Pending::Surface(surface) => Some(PlotFrame::Surface(surface)),
+            #[cfg(target_family = "wasm")]
+            Pending::Texture(texture) => Some(PlotFrame::Texture(texture)),
         };
         self.in_flight.store(false, Ordering::Release);
         frame
@@ -575,13 +597,12 @@ impl PlotGpu {
         let cell = cx.global::<PlotGpuCell>();
         let mut gpu = cell.0.borrow_mut();
         if gpu.is_none() {
-            *gpu = PlotGpu::try_new();
+            *gpu = GpuContext::for_plots(cx).map(PlotGpu::new);
         }
         gpu.as_mut().map(f)
     }
 
-    fn try_new() -> Option<Self> {
-        let ctx = GpuContext::get()?;
+    fn new(ctx: Arc<GpuContext>) -> Self {
         let device = &ctx.device;
 
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -756,7 +777,7 @@ impl PlotGpu {
         });
 
         let belt = wgpu::util::StagingBelt::new(ctx.device.clone(), BELT_CHUNK);
-        Some(Self {
+        Self {
             ctx,
             line_pipeline,
             scatter_pipeline,
@@ -778,7 +799,7 @@ impl PlotGpu {
             pending_maps: Vec::new(),
             pending_waits: Vec::new(),
             msaa: std::collections::HashMap::default(),
-        })
+        }
     }
 
     /// Encode and submit one plot's frame into `target`.
@@ -1288,8 +1309,9 @@ pub(crate) struct PlotRenderState {
     /// skipped. This is what keeps a frame landing — which notifies its
     /// plot so the new image paints — from starting another render.
     drawn: Option<u64>,
-    /// A render was wanted but couldn't start (every surface still on
-    /// screen); the canvas asks for another frame to try again.
+    /// The canvas should ask for another frame: a render was wanted but
+    /// couldn't start (every surface still on screen), or it changed
+    /// `degraded` after the view was laid out.
     retry: bool,
     /// Intensity-field texture and colormap, allocated on the first frame
     /// that draws one. Per caller, like `target`, since the field is sized to
@@ -1324,7 +1346,8 @@ impl Default for PlotRenderState {
 impl PlotRenderState {
     /// Submit a frame for this plot.
     ///
-    /// Returns `None` when a prior readback is still in flight, the GPU
+    /// Returns `None` when the frame is already installed (it resolves into a
+    /// texture gpui samples), a prior readback is still in flight, the GPU
     /// context is unavailable, the bounds are degenerate, or every trace
     /// decimated to nothing. [`PlotGpu`] is lazy-initialized on the first
     /// call that reaches wgpu.
@@ -1399,7 +1422,7 @@ impl PlotRenderState {
                 .as_ref()
                 .is_none_or(|t| t.size() != (width, height))
             {
-                self.target = Some(Target::new(&gpu.ctx.device, width, height));
+                self.target = Some(Target::new(&gpu.ctx, width, height));
             }
             let device = gpu.ctx.device.clone();
             if gpu.msaa.len() >= MSAA_SIZES && !gpu.msaa.contains_key(&(width, height)) {
@@ -1410,6 +1433,8 @@ impl PlotRenderState {
                 .entry((width, height))
                 .or_insert_with(|| msaa_view(&device, width, height))
                 .clone();
+            #[cfg(target_family = "wasm")]
+            let texture;
             let (dest, pending) = match self.target.as_mut()? {
                 Target::Readback(target) => (
                     Dest {
@@ -1443,6 +1468,24 @@ impl PlotRenderState {
                         Pending::Surface(surface),
                     )
                 }
+                #[cfg(target_family = "wasm")]
+                Target::Texture(pool) => {
+                    let Some(free) = pool.acquire(&device) else {
+                        self.retry = true;
+                        return None;
+                    };
+                    texture = free;
+                    (
+                        Dest {
+                            width,
+                            height,
+                            msaa_view: &msaa,
+                            resolve_view: &texture,
+                            readback: None,
+                        },
+                        Pending::Texture(texture.clone()),
+                    )
+                }
             };
             let mut heatmap = self.heatmap.take();
             let drew = gpu.submit_into(
@@ -1465,8 +1508,10 @@ impl PlotRenderState {
                 Pending::Readback { staging, .. } => gpu.pending_maps.push(staging.clone()),
                 #[cfg(target_os = "macos")]
                 Pending::Surface(_) => {}
+                #[cfg(target_family = "wasm")]
+                Pending::Texture(_) => {}
             }
-            Some(ReadbackHandle {
+            let handle = ReadbackHandle {
                 pending,
                 width,
                 height,
@@ -1474,7 +1519,20 @@ impl PlotRenderState {
                 truncated: gpu.cache.truncated,
                 generation: self.generation,
                 view: placement,
-            })
+            };
+            // Submitted ahead of the window that paints it, so it can be
+            // shown now rather than a frame later.
+            #[cfg(target_family = "wasm")]
+            if matches!(handle.pending, Pending::Texture(_)) {
+                let (view, truncated) = (handle.view.clone(), handle.truncated);
+                // The badge was laid out before this frame was drawn.
+                self.retry = truncated != self.degraded;
+                if let Some(frame) = handle.complete_if(true) {
+                    self.set_frame(frame, view, truncated);
+                }
+                return None;
+            }
+            Some(handle)
         })
         .flatten()
     }
@@ -1496,7 +1554,7 @@ impl PlotRenderState {
         }
     }
 
-    /// A render couldn't start this frame and should be retried next one.
+    /// Another frame is needed; see the `retry` field.
     pub(crate) fn wants_retry(&self) -> bool {
         self.retry
     }
@@ -2777,7 +2835,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn surface_frames_match_readback() {
-        let Some(mut gpu) = PlotGpu::try_new() else {
+        let Some(mut gpu) = GpuContext::get().map(PlotGpu::new) else {
             eprintln!("skipping: no GPU available");
             return;
         };
@@ -2850,7 +2908,7 @@ mod tests {
     /// views, widths and colors, submitted once, each match a solo render.
     #[test]
     fn batched_plots_match_solo_renders() {
-        let Some(mut gpu) = PlotGpu::try_new() else {
+        let Some(mut gpu) = GpuContext::get().map(PlotGpu::new) else {
             eprintln!("skipping: no GPU available");
             return;
         };
@@ -2946,7 +3004,7 @@ mod tests {
     /// through, and the ramp must actually vary across the value range.
     #[test]
     fn tonemap_colors_covered_cells_and_skips_empty_ones() {
-        let Some(mut gpu) = PlotGpu::try_new() else {
+        let Some(mut gpu) = GpuContext::get().map(PlotGpu::new) else {
             eprintln!("skipping: no GPU available");
             return;
         };
@@ -3015,7 +3073,7 @@ mod tests {
     /// epoch rebase keeps materialized x values small and ordered.
     #[test]
     fn long_range_renders_at_every_zoom() {
-        let Some(mut gpu) = PlotGpu::try_new() else {
+        let Some(mut gpu) = GpuContext::get().map(PlotGpu::new) else {
             eprintln!("skipping: no GPU available");
             return;
         };
@@ -3215,7 +3273,7 @@ mod tests {
     #[test]
     #[ignore = "timing, needs a GPU"]
     fn pan_frame_cost() {
-        let Some(mut gpu) = PlotGpu::try_new() else {
+        let Some(mut gpu) = GpuContext::get().map(PlotGpu::new) else {
             eprintln!("skipping: no GPU available");
             return;
         };
