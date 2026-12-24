@@ -9,7 +9,7 @@ use std::{
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError, RwLock, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
@@ -111,63 +111,6 @@ struct TimeSeriesInner {
     run_start: AtomicI64,
     /// Incremented whenever readable data changes (writes, installs, or purges).
     generation: AtomicU64,
-    /// What follows this series; see [`TimeSeries::watch`].
-    watches: RwLock<SmallVec<[Weak<SeriesWatch>; 1]>>,
-    /// Set once anything watches, so commits to a series nothing follows
-    /// don't take the lock.
-    watched: AtomicBool,
-}
-
-/// The newest sample across a set of series, kept by the series themselves.
-///
-/// Every series a watch is attached to ([`TimeSeries::watch`]) reports its
-/// commits here, so a clock that follows tens of thousands of series reads
-/// one atomic per frame rather than looking at each series.
-#[derive(Debug)]
-pub struct SeriesWatch {
-    head: AtomicI64,
-    /// Whether some series' extent may have changed other than by its head
-    /// moving forward.
-    reshaped: AtomicBool,
-    commits: WaitQueue,
-}
-
-impl Default for SeriesWatch {
-    fn default() -> Self {
-        Self {
-            head: AtomicI64::new(i64::MIN),
-            reshaped: AtomicBool::new(true),
-            commits: WaitQueue::new(),
-        }
-    }
-}
-
-impl SeriesWatch {
-    /// The newest sample any of the series holds.
-    pub fn head(&self) -> Option<Timestamp> {
-        match self.head.load(Ordering::Acquire) {
-            i64::MIN => None,
-            head => Some(Timestamp(head)),
-        }
-    }
-
-    /// Whether any series' start, or the history a peer holds for it, may
-    /// have changed since this was last asked. True the first time.
-    pub fn take_reshaped(&self) -> bool {
-        self.reshaped.swap(false, Ordering::AcqRel)
-    }
-
-    /// Resolves when any of the series next commits data.
-    pub async fn commit(&self) {
-        let _ = self.commits.wait().await;
-    }
-
-    fn committed(&self, head: Option<Timestamp>) {
-        if let Some(head) = head {
-            self.head.fetch_max(head.0, Ordering::AcqRel);
-        }
-        self.commits.wake_all();
-    }
 }
 
 impl Debug for TimeSeries {
@@ -740,8 +683,6 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 generation: AtomicU64::new(0),
-                watches: RwLock::default(),
-                watched: AtomicBool::new(false),
             }),
         })
     }
@@ -798,8 +739,6 @@ impl TimeSeries {
                 roll_pending: AtomicBool::new(false),
                 run_start: AtomicI64::new(i64::MIN),
                 generation: AtomicU64::new(0),
-                watches: RwLock::default(),
-                watched: AtomicBool::new(false),
             }),
         })
     }
@@ -1438,15 +1377,7 @@ impl TimeSeries {
         if persist {
             next.write_to(&self.inner.path)?;
         }
-        let ends = |m: &ComponentManifest| {
-            let (first, last) = (m.spans.first()?, m.spans.last()?);
-            Some((first.cover_start, last.cover_end))
-        };
-        let reshaped = ends(&next) != ends(&self.inner.manifest.load());
         self.inner.manifest.store(next);
-        if reshaped {
-            self.note_reshaped();
-        }
         Ok(())
     }
 
@@ -1621,7 +1552,6 @@ impl TimeSeries {
             .replace(replaced, nodes, |a, b| key(a) > key(b))
         {
             self.bump_generation();
-            self.note_reshaped();
             Ok(())
         } else {
             Err(
@@ -2316,49 +2246,6 @@ impl TimeSeries {
         let _ = self.inner.data_waker.wait().await;
     }
 
-    /// Report this series' commits to `watch` for as long as it lives.
-    pub fn watch(&self, watch: &Arc<SeriesWatch>) {
-        {
-            let mut watches = self
-                .inner
-                .watches
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            watches.retain(|w| w.strong_count() > 0);
-            watches.push(Arc::downgrade(watch));
-        }
-        // After attaching, so a sample committed meanwhile isn't missed. A
-        // commit bumps `generation` and then loads `watched`, all `SeqCst`:
-        // either it sees the flag, or its bump, and so its sample, is seen
-        // here.
-        self.inner.watched.store(true, Ordering::SeqCst);
-        self.inner.generation.load(Ordering::SeqCst);
-        watch.reshaped.store(true, Ordering::Release);
-        watch.committed(self.latest().map(|latest| latest.timestamp()));
-    }
-
-    fn for_each_watch(&self, f: impl FnMut(Arc<SeriesWatch>)) {
-        if !self.inner.watched.load(Ordering::SeqCst) {
-            return;
-        }
-        self.inner
-            .watches
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .for_each(f);
-    }
-
-    /// Tell watches that this series' extent may have changed at either end.
-    fn note_reshaped(&self) {
-        let head = self.latest().map(|latest| latest.timestamp());
-        self.for_each_watch(|watch| {
-            watch.reshaped.store(true, Ordering::Release);
-            watch.committed(head);
-        });
-    }
-
     /// A counter that changes whenever the readable data does. Equal values
     /// mean nothing was written, linked in or unlinked in between.
     pub fn generation(&self) -> u64 {
@@ -2366,7 +2253,7 @@ impl TimeSeries {
     }
 
     fn bump_generation(&self) {
-        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn waiter(&self) -> Arc<WaitQueue> {
@@ -2433,13 +2320,10 @@ impl TimeSeriesWriter {
         let mut pushed = false;
         let mut rolled = false;
         let mut started = false;
-        let mut head = None;
-        let was_empty = self.current.is_none() && self.time_series.is_empty();
         let result = samples.into_iter().try_for_each(|(timestamp, buf)| {
             rolled |= self.append(timestamp, buf)?;
             started |= self.note_run(timestamp);
             pushed = true;
-            head = Some(timestamp);
             Ok(())
         });
         if rolled || started {
@@ -2451,12 +2335,6 @@ impl TimeSeriesWriter {
         if pushed {
             self.time_series.bump_generation();
             self.time_series.inner.data_waker.wake_all();
-            self.time_series.for_each_watch(|watch| {
-                if was_empty {
-                    watch.reshaped.store(true, Ordering::Release);
-                }
-                watch.committed(head);
-            });
         }
         result
     }
