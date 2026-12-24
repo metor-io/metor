@@ -398,15 +398,26 @@ pub struct Component {
     pub wal: Disruptor,
     pub schema: ComponentSchema,
     pub last_timestamp: Arc<AtomicCell<Timestamp>>,
-    persistence: Arc<std::sync::Mutex<Option<ComponentPersistence>>>,
+    /// `None` for a component nothing persists ([`Self::from_time_series`]).
+    persistence: Option<Arc<ComponentPersistence>>,
     /// Samples dropped because the WAL was full, to rate-limit the warning.
     pub(crate) wal_dropped: Arc<AtomicU64>,
-    /// Whether the WAL is queued for the persist thread.
-    pub(crate) queued: Arc<AtomicBool>,
-    persister: Option<Persister>,
 }
 
-struct ComponentPersistence {
+/// What it takes to move a component's WAL into its series. Nearly every push
+/// queues one for the persist thread, so it is shared behind one pointer
+/// rather than queued as a clone of the whole [`Component`].
+pub(crate) struct ComponentPersistence {
+    /// Whether the WAL is queued for the persist thread.
+    queued: AtomicBool,
+    persister: Persister,
+    time_series: TimeSeries,
+    /// Bytes of one timestamped sample in the WAL.
+    entry_size: usize,
+    drain: std::sync::Mutex<WalDrain>,
+}
+
+struct WalDrain {
     reader: disruptor::Reader,
     writer: Option<time_series::TimeSeriesWriter>,
     engine_owned: bool,
@@ -418,6 +429,44 @@ impl std::fmt::Debug for Component {
             .field("component_id", &self.component_id)
             .field("schema", &self.schema)
             .finish_non_exhaustive()
+    }
+}
+
+impl ComponentPersistence {
+    /// Persists what a queued WAL holds. The flag clears before draining, so
+    /// a push that lands after the drain queues the WAL again.
+    pub(crate) fn persist(&self) -> Result<(), Error> {
+        self.queued.swap(false, atomic::Ordering::AcqRel);
+        self.flush()
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        let mut drain = self.drain.lock().unwrap();
+        let WalDrain {
+            reader,
+            writer,
+            engine_owned,
+        } = &mut *drain;
+        while let Some(buf) = reader.try_next() {
+            // LoD writes directly to its time series; its WAL is drain-only.
+            if *engine_owned {
+                warn!("wal traffic for engine-owned component; dropping samples");
+                continue;
+            }
+            if writer.is_none() {
+                *writer = self.time_series.writer();
+            }
+            let writer = writer.as_mut().ok_or_else(|| {
+                Error::Io(std::io::Error::other("component writer owned elsewhere"))
+            })?;
+            writer.push_bufs(buf.chunks_exact(self.entry_size).map(|msg| {
+                let (timestamp, value) = msg.split_at(size_of::<Timestamp>());
+                // PANIC Safety: `split_at` leaves exactly a timestamp's bytes.
+                let timestamp = Timestamp(i64::from_le_bytes(timestamp.try_into().unwrap()));
+                (timestamp, value)
+            }))?;
+        }
+        Ok(())
     }
 }
 
@@ -439,10 +488,8 @@ impl Component {
             wal: component_wal(schema.size(), WAL_CREATE_ENTRIES),
             schema,
             last_timestamp: Arc::new(AtomicCell::new(last_timestamp)),
-            persistence: Default::default(),
+            persistence: None,
             wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: None,
         }
     }
 
@@ -517,9 +564,15 @@ impl Component {
         background: &Background,
     ) -> Self {
         let persistence = ComponentPersistence {
-            reader: wal.reader(),
-            writer: None,
-            engine_owned,
+            queued: AtomicBool::new(false),
+            persister: background.persister.clone(),
+            time_series: time_series.clone(),
+            entry_size: schema.size() + size_of::<Timestamp>(),
+            drain: std::sync::Mutex::new(WalDrain {
+                reader: wal.reader(),
+                writer: None,
+                engine_owned,
+            }),
         };
         let lifecycle = time_series.clone();
         background.sealer.spawn(move || lifecycle.lifecycle());
@@ -529,44 +582,13 @@ impl Component {
             time_series,
             schema,
             last_timestamp: Arc::new(AtomicCell::new(last_timestamp)),
-            persistence: Arc::new(std::sync::Mutex::new(Some(persistence))),
+            persistence: Some(Arc::new(persistence)),
             wal_dropped: Default::default(),
-            queued: Default::default(),
-            persister: Some(background.persister.clone()),
         }
     }
 
     pub(crate) fn flush_pending(&self) -> Result<(), Error> {
-        let mut persistence = self.persistence.lock().unwrap();
-        let Some(ComponentPersistence {
-            reader,
-            writer,
-            engine_owned,
-        }) = persistence.as_mut()
-        else {
-            return Ok(());
-        };
-        let msg_size = self.schema.size() + size_of::<Timestamp>();
-        while let Some(buf) = reader.try_next() {
-            // LoD writes directly to its time series; its WAL is drain-only.
-            if *engine_owned {
-                warn!("wal traffic for engine-owned component; dropping samples");
-                continue;
-            }
-            if writer.is_none() {
-                *writer = self.time_series.writer();
-            }
-            let writer = writer.as_mut().ok_or_else(|| {
-                Error::Io(std::io::Error::other("component writer owned elsewhere"))
-            })?;
-            writer.push_bufs(buf.chunks_exact(msg_size).map(|msg| {
-                let (timestamp, value) = msg.split_at(size_of::<Timestamp>());
-                // PANIC Safety: `split_at` leaves exactly a timestamp's bytes.
-                let timestamp = Timestamp(i64::from_le_bytes(timestamp.try_into().unwrap()));
-                (timestamp, value)
-            }))?;
-        }
-        Ok(())
+        self.persistence.as_ref().map_or(Ok(()), |p| p.flush())
     }
 
     pub(crate) fn as_vtable_op(&self) -> Arc<OpBuilder> {
@@ -589,9 +611,9 @@ impl Component {
     /// Pushes a sample at `timestamp`, refusing one older than the series.
     pub fn push_buf(&self, timestamp: Timestamp, value_buf: &[u8]) -> Result<(), Error> {
         if self.push_unwoken(timestamp, value_buf)?
-            && let Some(persister) = &self.persister
+            && let Some(persistence) = &self.persistence
         {
-            persister.wake();
+            persistence.persister.wake();
         }
         Ok(())
     }
@@ -616,8 +638,8 @@ impl Component {
     /// clock stays monotonic per component.
     pub fn push_buf_received(&self, received: Timestamp, value_buf: &[u8]) -> Timestamp {
         let (timestamp, wake) = self.push_received_unwoken(received, value_buf);
-        if wake && let Some(persister) = &self.persister {
-            persister.wake();
+        if wake && let Some(persistence) = &self.persistence {
+            persistence.persister.wake();
         }
         timestamp
     }
@@ -659,8 +681,9 @@ impl Component {
         // stamp sees this one.
         self.last_timestamp.update_max(timestamp);
         drop(grant);
-        let wake = self.persister.as_ref().is_some_and(|persister| {
-            persister.queue(&self.queued, || Pending::Component(self.clone()))
+        let wake = self.persistence.as_ref().is_some_and(|p| {
+            p.persister
+                .queue(&p.queued, || Pending::Component(p.clone()))
         });
         Ok((timestamp, wake))
     }

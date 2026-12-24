@@ -18,24 +18,21 @@ use web_time::Instant;
 use stellarator::sync::WaitQueue;
 use tracing::error;
 
-use crate::{Component, Error, msg_log::MsgLog};
+use crate::{Error, component::ComponentPersistence, msg_log::MsgLog};
 
 /// A component or message log with WAL data to persist.
 pub(crate) enum Pending {
-    Component(Component),
+    Component(Arc<ComponentPersistence>),
     MsgLog(MsgLog),
 }
 
 impl Pending {
     fn persist(self) {
-        // Cleared before draining, so a push that lands after the drain
-        // queues the WAL again.
         let result = match self {
-            Pending::Component(component) => {
-                component.queued.swap(false, Ordering::AcqRel);
-                component.flush_pending()
-            }
+            Pending::Component(persistence) => persistence.persist(),
             Pending::MsgLog(log) => {
+                // Cleared before draining, so a push that lands after the
+                // drain queues the WAL again.
                 log.queued.swap(false, Ordering::AcqRel);
                 log.flush_pending()
             }
