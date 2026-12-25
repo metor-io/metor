@@ -61,10 +61,10 @@ pub struct Run {
     /// Leave out target NS, or every target in group NS. Repeatable.
     #[arg(long = "except", value_name = "NS", add = super::completions::names(&[super::completions::TARGET], false))]
     pub except: Vec<String>,
-    /// Stop after this many cycles instead of on SIGINT.
+    /// Stop after this many cycles instead of on a signal.
     #[arg(long)]
     pub cycles: Option<NonZeroU64>,
-    /// Stop after this much clock time, such as `30s`, instead of on SIGINT.
+    /// Stop after this much clock time, such as `30s`, instead of on a signal.
     #[arg(long = "for", value_name = "TIME", conflicts_with = "cycles", value_parser = units::nonzero_duration)]
     pub run_for: Option<Duration>,
     /// Pace the loop at this wall rate, such as `100hz`, overriding the
@@ -204,12 +204,12 @@ pub(super) fn print(
 /// Runs `metor run`.
 ///
 /// Rebuilds every dev pack, evaluates the target file, and cycles the target
-/// until it is stopped. A child of a multi-target run catches SIGINT from
+/// until it is stopped. A child of a multi-target run catches signals from
 /// the start, so a stop during its build still reports.
 pub fn run(args: Run, ui: &Ui) -> Result<(), RunError> {
     INTERRUPTED.store(false, Ordering::Relaxed);
     if super::children::is_child() {
-        watch_sigint();
+        watch_signals();
     }
     let route = Arc::new(Mutex::new(Route::default()));
     install_logging(ConsoleLayer {
@@ -302,7 +302,7 @@ fn cycle(
     let printer = console::spawn_printer(rx, origin, ui.clone());
     lock(route).tx = Some(tx);
 
-    watch_sigint();
+    watch_signals();
     let coordinator = if interrupted() {
         coordinator
     } else {
@@ -397,7 +397,7 @@ fn run_children(
     let bytes = serde_json::to_vec(config).map_err(ConfigError::Decode)?;
     file.write_all(&bytes).map_err(io(&temp.0))?;
     drop(file);
-    watch_sigint();
+    watch_signals();
     let started = Instant::now();
     let relay = Relay::new(ui.clone(), namespaces);
     ui.emit(Event::SourceWidth(source_width(config, namespaces)));
@@ -745,26 +745,31 @@ fn table_for<S, R>(config: &TargetConfig<S, R>) -> Result<SystemTable, RunError>
     Ok(table)
 }
 
-/// Set when SIGINT arrives. The run's stop future checks it every cycle.
+/// Set when SIGINT or SIGTERM arrives. The run's stop future checks it every
+/// cycle.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn interrupt(_signal: core::ffi::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-/// Returns true once SIGINT has arrived.
+/// Returns true once SIGINT or SIGTERM has arrived.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
-/// Makes SIGINT flip [`INTERRUPTED`] instead of killing the process.
-pub(super) fn watch_sigint() {
+/// Makes SIGINT and SIGTERM set [`INTERRUPTED`] instead of killing the
+/// process.
+pub(super) fn watch_signals() {
     // SAFETY: the handler only stores to an `AtomicBool`, which is
-    // async-signal-safe, and no other code installs a SIGINT handler.
-    unsafe { libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t) };
+    // async-signal-safe, and no other code handles either signal.
+    unsafe {
+        libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, interrupt as *const () as libc::sighandler_t);
+    }
 }
 
-/// Returns a future that completes on SIGINT, or after `cycles` cycles.
+/// Returns a future that completes on a signal, or after `cycles` cycles.
 ///
 /// `Coordinator::run` polls it once per cycle, so each poll counts one cycle.
 fn stop(cycles: Option<u64>) -> impl Future<Output = ()> {

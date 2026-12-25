@@ -194,7 +194,7 @@ pub fn each_line(reader: impl Read, mut f: impl FnMut(&str)) {
 
 /// Waits for every child to exit.
 ///
-/// When one fails, or this process gets SIGINT, the rest are asked to stop
+/// When one fails, or this process is signalled, the rest are asked to stop
 /// with SIGINT, and killed after the grace period, so each still reports its
 /// summary. Returns the namespace of every child that failed on its own; a
 /// child stopped this way has not failed.
