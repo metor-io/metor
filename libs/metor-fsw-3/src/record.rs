@@ -81,13 +81,7 @@ pub trait Record: Payload {
     /// The fingerprint hashes [`Record::schema`], so it is the same for every
     /// port root.
     fn layout() -> Option<u64> {
-        match Self::schema() {
-            RecordSchema::Frame { vtable, .. } => Some(const_fnv1a_hash::fnv1a_hash_64(
-                &vtable_bytes(&vtable),
-                None,
-            )),
-            RecordSchema::Msg { .. } => None,
-        }
+        Self::schema().layout()
     }
 }
 
@@ -155,6 +149,17 @@ impl RecordSchema {
             id: msg_id(name),
             name: name.to_string(),
             codec,
+        }
+    }
+
+    /// Returns the hash behind [`Record::layout`] for a schema rooted at its
+    /// record's name.
+    pub(crate) fn layout(&self) -> Option<u64> {
+        match self {
+            Self::Frame { vtable, .. } => {
+                Some(const_fnv1a_hash::fnv1a_hash_64(&vtable_bytes(vtable), None))
+            }
+            Self::Msg { .. } => None,
         }
     }
 

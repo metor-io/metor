@@ -52,7 +52,7 @@ fn open() -> Arc<Pack> {
 fn library(pack: &Pack) -> &Arc<libloading::Library> {
     match pack {
         Pack::Dl(pack) => pack.library(),
-        Pack::Wasm(_) => panic!("a module has no library"),
+        Pack::Wasm(_) | Pack::Lang(_) => panic!("a module has no library"),
     }
 }
 

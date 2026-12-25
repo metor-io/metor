@@ -16,6 +16,7 @@ PACK = Pack(
     lib={{ lib | python_string }},
     libs=str(Path(__file__).resolve().parent / "_libs"),
 {% if wasm %}    wasm=True,
+{% endif %}{% if not native %}    native=False,
 {% endif %})
 {% for record in records %}{% include "record" %}{% endfor %}
 {%- for class in dataclasses %}

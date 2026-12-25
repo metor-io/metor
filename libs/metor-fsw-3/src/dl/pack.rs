@@ -70,7 +70,7 @@ pub(crate) fn mark_verified(path: &Path, hash: blake3::Hash) {
     }
 }
 
-unsafe fn resident_library(path: &Path) -> Result<Arc<Library>, PackError> {
+pub(super) unsafe fn resident_library(path: &Path) -> Result<Arc<Library>, PackError> {
     let mut libraries = lock_libraries();
     match libraries.entry(library_key(path)) {
         Entry::Occupied(entry) => Ok(entry.get().lib.clone()),
@@ -145,6 +145,15 @@ impl DlPack {
     pub unsafe fn open(path: &Path) -> Result<DlPack, PackError> {
         // SAFETY: the caller's contract.
         let lib = unsafe { resident_library(path) }?;
+        // SAFETY: `lib` is loaded and stays loaded.
+        unsafe { Self::from_library(lib) }
+    }
+
+    /// Resolves the exports of a loaded library.
+    ///
+    /// # Safety
+    /// As for [`DlPack::open`].
+    pub(super) unsafe fn from_library(lib: Arc<Library>) -> Result<DlPack, PackError> {
         // SAFETY: the version export takes no arguments and returns a `u32` in
         // every ABI version. That is why it is resolved and called first.
         let found = unsafe { symbol::<VersionFn>(&lib, "metor_fsw_abi_version")?() };

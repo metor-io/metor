@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use super::cargo::{CargoError, PackConfig, Watch, cargo_build, wasm_build};
 use super::doctor::Status;
-use super::module::render;
+use super::module::{render, render_compiled};
 use super::ui::Ui;
 use super::ui::caps::Depth;
 use super::ui::event::{Event, Phase, PhaseState, Verb};
@@ -84,12 +84,61 @@ pub enum PackDevError {
     #[error("the pack builds as wasm, and the wasm32 target is not installed")]
     #[diagnostic(code(M0413), help("rustup target add {}", crate::dl::WASM_TRIPLE))]
     NoWasmTarget,
+    #[error("the pack's Python did not compile")]
+    #[diagnostic(code(M0414), help("the compiler's errors are above"))]
+    Python {
+        /// The compiler's errors, for the caller to show.
+        output: Vec<u8>,
+    },
+    #[error("{0} holds no `@system`")]
+    #[diagnostic(
+        code(M0415),
+        help("`source` names the directory of the pack's .py files")
+    )]
+    NoSystems(PathBuf),
+    #[error("the library {} cannot be linked: {reason}", .path.display())]
+    #[diagnostic(
+        code(M0417),
+        help(
+            "`[tool.metor.pack.libraries]` names a module built for wasm32-unknown-unknown, or a crate"
+        )
+    )]
+    Library { path: PathBuf, reason: String },
+    #[error("this metor was built without the Python compiler")]
+    #[diagnostic(code(M0416), help("build metor-fsw-3 with its `lang` feature"))]
+    NoCompiler,
+    #[error("this metor was built without LLVM, which `native = true` needs")]
+    #[diagnostic(
+        code(M0418),
+        help("build metor-fsw-3 with its `lang-native` feature, or drop `native`")
+    )]
+    NoNativeCompiler,
+    #[error("LLVM did not compile the pack: {0}")]
+    #[diagnostic(code(M0418))]
+    Llvm(String),
+    #[error("running the linker: {0}")]
+    #[diagnostic(code(M0419), help("install a C compiler, or name one in `CC`"))]
+    NoLinker(#[source] std::io::Error),
+    #[error("the pack's machine code did not link")]
+    #[diagnostic(code(M0419), help("the linker's errors are above"))]
+    Link {
+        /// The linker's errors, for the caller to show.
+        output: Vec<u8>,
+    },
 }
 
 impl PackDevError {
+    #[cfg(feature = "lang")]
+    pub(super) fn read(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
+        |source| Self::Read {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
     /// Returns a closure that turns an IO error into a `Write` error for
     /// `path`.
-    fn write(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
+    pub(super) fn write(path: &Path) -> impl FnOnce(std::io::Error) -> Self + '_ {
         |source| Self::Write {
             path: path.to_path_buf(),
             source,
@@ -137,7 +186,10 @@ pub fn pack_dev(root: &Path, ui: &Ui) -> Result<(), PackDevError> {
         }
         Err(error) => {
             phase(PhaseState::Failed);
-            if let PackDevError::Cargo(CargoError::Cargo { output, .. }) = &error {
+            if let PackDevError::Cargo(CargoError::Cargo { output, .. })
+            | PackDevError::Python { output }
+            | PackDevError::Link { output } = &error
+            {
                 ui.emit(Event::Output(output));
             }
             Err(error)
@@ -162,6 +214,16 @@ fn build(
 ) -> Result<Vec<PathBuf>, PackDevError> {
     let module = root.join(".metor").join(&config.module);
     let mut reference = PackRef::dylib(config.id.clone(), config.lib.clone(), module.join("_libs"));
+    if let Some(source) = &config.source {
+        reference.kind = PackKind::Wasm(Default::default());
+        let (pack, staged) = super::pack_lang::stage(config, source, &reference, watch)?;
+        let text = if config.native {
+            render(&reference, pack.descriptor())?
+        } else {
+            render_compiled(&reference, pack.descriptor())?
+        };
+        return write_module(&module, &text, staged);
+    }
     let libs = reference.libs.join(triple());
     let dylib = libs.join(cdylib_name(&config.lib));
     if crate::dl::is_loaded(&dylib) {
@@ -185,11 +247,27 @@ fn build(
         )?);
     }
     let text = render(&reference, pack.descriptor())?;
+    write_module(&module, &text, staged)
+}
+
+fn write_module(
+    module: &Path,
+    text: &str,
+    staged: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, PackDevError> {
     let init = module.join("__init__.py");
     write_atomic(&init, text.as_bytes()).map_err(PackDevError::write(&init))?;
     let typed = module.join("py.typed");
     write_atomic(&typed, b"").map_err(PackDevError::write(&typed))?;
     Ok([init, typed].into_iter().chain(staged).collect())
+}
+
+/// Checks that cargo can build for wasm in `dir`.
+pub(super) fn check_wasm32(dir: &Path) -> Result<(), PackDevError> {
+    match super::doctor::wasm32(dir).status {
+        Status::Ok => Ok(()),
+        _ => Err(PackDevError::NoWasmTarget),
+    }
 }
 
 /// Builds the pack as a wasm module and copies it to where `reference`
@@ -204,9 +282,7 @@ fn stage_module(
     library: &PackDef,
     watch: &mut Watch<'_>,
 ) -> Result<PathBuf, PackDevError> {
-    if super::doctor::wasm32(root).status != Status::Ok {
-        return Err(PackDevError::NoWasmTarget);
-    }
+    check_wasm32(root)?;
     let built = wasm_build(&config.krate, root, watch)?;
     let staged = reference.artifact();
     if let Some(dir) = staged.parent() {

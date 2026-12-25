@@ -1,0 +1,311 @@
+//! [`Step`] implementation running one system of a [`LangPack`](super::LangPack).
+
+use core::sync::atomic::AtomicU32;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use metor_fsw_3_ring::NoWake;
+use metor_lang::manifest::{RAN, System, WAITING};
+use metor_proto::types::Timestamp;
+use metor_proto_wkt::LogEvent;
+
+use crate::coordinator::{EndReason, MakeError, Params, Step, StepCx};
+use crate::dl::{InstanceRings, PackError};
+use crate::log::LogPort;
+use crate::pack::def::Instance;
+use crate::port::{Input, Output};
+use crate::record::Bytes;
+use crate::wasm::guest::{Trap, WasmError};
+
+use super::Machine;
+use super::frame::Stamped;
+use super::logs::Logs;
+use super::value::{Check, encode_params};
+
+/// Addresses passed to `step`: `(state, now, params, inputs, outputs, written)`.
+pub(super) type StepArgs = (u32, i64, u32, u32, u32, u32);
+
+/// Bytes of the count of frames that a guest returned.
+const COUNT: u32 = 4;
+
+/// Schedule step running a single system.
+///
+/// Each cycle copies the newest valid sample of every input into the guest,
+/// calls the system, and publishes the frame it returns.
+pub(super) struct LangStep<M: Machine> {
+    inputs: Vec<Latch>,
+    output: Option<Publish>,
+    dropped: Arc<AtomicU32>,
+    log: LogPort,
+    /// Absent if the pack never logs.
+    logs: Option<Logs>,
+    guest: M,
+    step: M::Step,
+    state: u32,
+    params: u32,
+    /// The address of each input's sample, or zero before its first.
+    input_table: u32,
+    output_table: u32,
+    /// Where the guest counts the frames it returned.
+    written: u32,
+    end: Option<EndReason>,
+}
+
+/// An input and the guest's copy of its newest valid sample.
+struct Latch {
+    input: Input<Stamped>,
+    checks: Vec<Check>,
+    size: usize,
+    /// The guest's copy.
+    at: u32,
+    /// The input's entry in the input table.
+    entry: u32,
+}
+
+/// The output and the frame the guest leaves for it.
+struct Publish {
+    output: Output<Bytes>,
+    at: u32,
+    size: usize,
+}
+
+impl<M: Machine> core::fmt::Debug for LangStep<M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LangStep")
+            .field("inputs", &self.inputs.len())
+            .field("ended", &self.end)
+            .finish()
+    }
+}
+
+impl<M: Machine> LangStep<M> {
+    pub(super) fn new(
+        system: &System,
+        given: &serde_json::Value,
+        instance: &Instance,
+        rings: InstanceRings<'_>,
+        mut guest: M,
+        logs: Option<Logs>,
+    ) -> Result<Self, MakeError> {
+        let step = guest.step(system).map_err(PackError::from)?;
+        let state = match system.state_size {
+            0 => 0,
+            size => guest.filled(system, "init", size)?,
+        };
+        let params = guest.filled(system, "params", system.params_size)?;
+        set_params(&mut guest, system, given, params)?;
+        let addresses = M::ADDRESS * system.inputs.len() as u32;
+        let input_table = guest.alloc(addresses).map_err(PackError::from)?;
+        let mut inputs = Vec::with_capacity(system.inputs.len());
+        for (port, rings) in system.inputs.iter().zip(rings.inputs) {
+            inputs.push(Latch {
+                // PANIC Safety: the build pass counts one reader slot per edge.
+                input: Input::new(
+                    rings
+                        .iter()
+                        .map(|ring| ring.view(NoWake).expect("a counted reader slot"))
+                        .collect(),
+                ),
+                checks: Check::all(&port.frame.fields),
+                size: port.frame.size as usize,
+                at: guest.alloc(port.frame.size).map_err(PackError::from)?,
+                entry: input_table + M::ADDRESS * inputs.len() as u32,
+            });
+        }
+        let dropped = Arc::<AtomicU32>::default();
+        let output_table = guest.alloc(M::ADDRESS).map_err(PackError::from)?;
+        let output = match (&system.output, rings.outputs) {
+            (Some(frame), [ring, ..]) => {
+                let at = guest.alloc(frame.size).map_err(PackError::from)?;
+                guest.point(output_table, at).map_err(PackError::from)?;
+                let size = frame.size as usize;
+                // PANIC Safety: build allocates one ring per output.
+                let writer = ring.writer(NoWake).expect("one writer per output ring");
+                Some(Publish {
+                    output: Output::with_dropped_counter(writer, size, dropped.clone()),
+                    at,
+                    size,
+                })
+            }
+            _ => None,
+        };
+        let log = instance.def.log.and_then(|log| rings.outputs.get(log));
+        let log = log.ok_or_else(|| MakeError::Pack("the system has no `log` port".into()))?;
+        // PANIC Safety: build allocates one ring per output.
+        let log = log.writer(NoWake).expect("one writer per output ring");
+        Ok(Self {
+            inputs,
+            output,
+            dropped,
+            log: LogPort::new(Output::<LogEvent>::new(log)),
+            logs,
+            step,
+            state,
+            params,
+            input_table,
+            output_table,
+            written: guest.alloc(COUNT).map_err(PackError::from)?,
+            guest,
+            end: None,
+        })
+    }
+
+    /// Runs the system, returning whether it left a frame to publish.
+    fn run(&mut self, now: Timestamp) -> Result<bool, Failure> {
+        for latch in &mut self.inputs {
+            latch.refresh(&mut self.guest, &mut self.log, now)?;
+        }
+        let args = (
+            self.state,
+            now.0,
+            self.params,
+            self.input_table,
+            self.output_table,
+            self.written,
+        );
+        match self.guest.run(self.step, args)? {
+            RAN => {
+                let written = self.guest.bytes(self.written, COUNT as usize)?;
+                Ok(written != [0; COUNT as usize])
+            }
+            WAITING => Ok(false),
+            _ => Err(Failure::Status),
+        }
+    }
+
+    /// Forwards what the guest logged, however its run went.
+    fn drain_logs(&mut self, now: Timestamp) -> Result<(), Failure> {
+        match &self.logs {
+            Some(logs) => Ok(logs.drain(&mut self.guest, &mut self.log, now)?),
+            None => Ok(()),
+        }
+    }
+
+    fn publish(&mut self) -> Result<(), Failure> {
+        if let Some(Publish { output, at, size }) = &mut self.output {
+            // `dropped` counts a frame that does not fit.
+            let _ = output.write(self.guest.bytes(*at, *size)?);
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, now: Timestamp, failure: Failure) {
+        let (kind, message, reason) = failure.describe();
+        self.log.fault(now, kind, message);
+        self.end = Some(reason);
+        // Frees the reader slots, so that producers do not wait for them.
+        self.inputs.clear();
+    }
+}
+
+fn set_params(
+    guest: &mut impl Machine,
+    system: &System,
+    given: &serde_json::Value,
+    at: u32,
+) -> Result<(), MakeError> {
+    let len = system.params_size as usize;
+    let mut bytes = guest.bytes(at, len).map_err(PackError::from)?.to_vec();
+    encode_params(&system.params, Params(given), &mut bytes)?;
+    Ok(guest.write(at, &bytes).map_err(PackError::from)?)
+}
+
+impl Latch {
+    /// Copies in the newest sample. A sample that cannot be read leaves the
+    /// one before it, as [`Sample`](crate::Sample) does.
+    fn refresh(
+        &mut self,
+        guest: &mut impl Machine,
+        log: &mut LogPort,
+        now: Timestamp,
+    ) -> Result<(), WasmError> {
+        let sample = match self.input.latest() {
+            Ok(Some(sample)) => zerocopy::IntoBytes::as_bytes(sample),
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                log.fault(now, "sample", error.to_string());
+                return Ok(());
+            }
+        };
+        if sample.len() != self.size || !self.checks.iter().all(|check| check.accepts(sample)) {
+            log.fault(
+                now,
+                "sample",
+                "a field holds a value its type does not have",
+            );
+            return Ok(());
+        }
+        guest.write(self.at, sample)?;
+        guest.point(self.entry, self.at)
+    }
+}
+
+/// Why a guest cannot go on.
+pub(super) enum Failure {
+    Trap(Trap),
+    /// Machine code stopped itself, and said why.
+    Stopped(&'static str),
+    /// The module left its memory in a state its manifest does not allow.
+    Memory(WasmError),
+    Status,
+}
+
+impl From<Trap> for Failure {
+    fn from(trap: Trap) -> Self {
+        Self::Trap(trap)
+    }
+}
+
+impl From<WasmError> for Failure {
+    fn from(error: WasmError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+impl Failure {
+    /// Returns the kind and message to log, and why the step ended.
+    fn describe(self) -> (&'static str, Cow<'static, str>, EndReason) {
+        match self {
+            Self::Trap(Trap::OutOfFuel) => (
+                "fuel",
+                "the guest ran out of fuel".into(),
+                EndReason::Failed("out of fuel".into()),
+            ),
+            Self::Trap(trap) => ("trap", trap.as_str().into(), EndReason::Panicked),
+            Self::Stopped(reason) => ("trap", reason.into(), EndReason::Panicked),
+            Self::Memory(error) => ("trap", error.to_string().into(), EndReason::Panicked),
+            Self::Status => (
+                "bad_status",
+                "guest returned an unknown status".into(),
+                EndReason::Panicked,
+            ),
+        }
+    }
+}
+
+impl<M: Machine> Step for LangStep<M> {
+    fn execute(&mut self, now: Timestamp, _cx: &mut StepCx<'_>) {
+        if self.end.is_some() {
+            return;
+        }
+        let ran = self.run(now);
+        let drained = self.drain_logs(now);
+        let done = ran.and_then(|wrote| {
+            drained?;
+            if wrote { self.publish() } else { Ok(()) }
+        });
+        if let Err(failure) = done {
+            self.fail(now, failure);
+        }
+        self.log.report_failed_writes(&self.dropped, now);
+        self.log.flush(now);
+    }
+
+    fn fault(&mut self, now: Timestamp, message: &str) {
+        self.log.fault(now, "panic", message.to_string());
+    }
+
+    fn ended(&self) -> Option<&EndReason> {
+        self.end.as_ref()
+    }
+}

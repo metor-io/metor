@@ -75,6 +75,8 @@ struct Module {
     lib: String,
     /// Whether the pack also ships as a wasm module.
     wasm: bool,
+    /// Whether the pack has a native library.
+    native: bool,
     /// One class per record the pack uses, sorted by class name.
     records: Vec<RecordClass>,
     /// One dataclass per nested params object, sorted by name.
@@ -326,10 +328,16 @@ fn builtin_view(def: &PackDef) -> BuiltinModule {
 
 /// Renders `<module>/__init__.py` for `def`.
 pub fn render(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
-    render_template("module", TEMPLATE, view(pack, def)?)
+    render_template("module", TEMPLATE, view(pack, def, true)?)
 }
 
-fn view(pack: &PackRef, def: &PackDef) -> Result<Module, PackDevError> {
+/// Renders `<module>/__init__.py` for a pack compiled from Python, which has
+/// no native library.
+pub(super) fn render_compiled(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
+    render_template("module", TEMPLATE, view(pack, def, false)?)
+}
+
+fn view(pack: &PackRef, def: &PackDef, native: bool) -> Result<Module, PackDevError> {
     let schemas: Vec<Value> = def
         .systems
         .iter()
@@ -358,6 +366,7 @@ fn view(pack: &PackRef, def: &PackDef) -> Result<Module, PackDevError> {
         pack_id: pack.id.clone(),
         lib: pack.lib.clone(),
         wasm: matches!(pack.kind, PackKind::Wasm(_)),
+        native,
         records: records(def),
         dataclasses: defs
             .iter()

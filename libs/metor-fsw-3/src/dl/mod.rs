@@ -3,7 +3,8 @@
 //! A pack is a separately built library of system types. It lets a target use
 //! systems that are not compiled into the host binary. A pack is either a
 //! shared library loaded into this process ([`DlPack`]) or a WebAssembly
-//! module ([`WasmPack`]). Both export a descriptor listing their systems.
+//! module ([`WasmPack`]). Both export a descriptor listing their systems. One
+//! compiled from Python is a [`LangPack`] either way.
 
 pub(crate) mod codec;
 mod pack;
@@ -21,7 +22,7 @@ use crate::io::IoState;
 use crate::pack::ABI_VERSION;
 use crate::pack::def::{Instance, PackDef, PackSystemDef};
 use crate::system::SystemDef;
-use crate::wasm::{Trap, WasmError, WasmPack};
+use crate::wasm::{LangPack, Trap, WasmError, WasmPack};
 
 pub use pack::{DlPack, DlStep};
 pub(crate) use pack::{is_loaded, is_verified, mark_verified};
@@ -57,6 +58,9 @@ pub enum PackError {
     #[error("the module trapped: {0}")]
     #[diagnostic(code(M0428))]
     Trap(#[from] Trap),
+    #[error("pack was compiled for module version {found}, host expects version {expected}")]
+    #[diagnostic(code(M0429), help("run `metor pack dev` with this metor"))]
+    ManifestMismatch { found: u32, expected: u32 },
 }
 
 impl PackError {
@@ -80,6 +84,7 @@ pub const SLOT_TYPE: &str = "fsw.dl_slot";
 pub enum Pack {
     Dl(DlPack),
     Wasm(WasmPack),
+    Lang(LangPack),
 }
 
 impl Pack {
@@ -91,11 +96,26 @@ impl Pack {
     pub(crate) unsafe fn open(path: &std::path::Path, kind: PackKind) -> Result<Self, PackError> {
         match kind {
             // SAFETY: caller's contract.
-            PackKind::Dylib => unsafe { DlPack::open(path) }.map(Pack::Dl),
+            PackKind::Dylib => unsafe {
+                pack::resident_library(path).and_then(|library| Self::from_library(library))
+            },
             PackKind::Wasm(limits) => {
                 let bytes = std::fs::read(path).map_err(PackError::Read)?;
-                WasmPack::open(&bytes, &limits).map(Pack::Wasm)
+                Self::open_module(&bytes, &limits)
             }
+        }
+    }
+
+    /// Opens a loaded library, of whichever kind it is.
+    ///
+    /// # Safety
+    ///
+    /// As for [`DlPack::open`].
+    unsafe fn from_library(library: Arc<libloading::Library>) -> Result<Self, PackError> {
+        match LangPack::from_library(&library) {
+            Some(pack) => pack.map(Pack::Lang),
+            // SAFETY: caller's contract.
+            None => unsafe { DlPack::from_library(library) }.map(Pack::Dl),
         }
     }
 
@@ -104,6 +124,7 @@ impl Pack {
         match self {
             Pack::Dl(pack) => pack.descriptor(),
             Pack::Wasm(pack) => pack.descriptor(),
+            Pack::Lang(pack) => pack.descriptor(),
         }
     }
 
@@ -112,6 +133,7 @@ impl Pack {
         match self {
             Pack::Dl(pack) => pack.def(ty, cx),
             Pack::Wasm(pack) => pack.def(ty, cx),
+            Pack::Lang(pack) => pack.def(ty, cx),
         }
     }
 
@@ -131,6 +153,7 @@ impl Pack {
         match self {
             Pack::Dl(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
             Pack::Wasm(pack) => Ok(Box::new(pack.create(ty, params, instance, rings, io)?)),
+            Pack::Lang(pack) => pack.create(ty, params, instance, rings),
         }
     }
 }
