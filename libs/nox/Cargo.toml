@@ -6,6 +6,9 @@ edition = "2024"
 description = "Array and tensor math with fixed and dynamic dimensions."
 repository = "https://github.com/metor-sys/metor"
 
+[lints]
+workspace = true
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
@@ -33,6 +36,9 @@ approx = "0.5.1"
 serde.version = "1.0.229"
 serde.optional = true
 serde.features = ["derive"]
+
+[dev-dependencies]
+nalgebra = "0.35.0"
 
 [lints]
 workspace = true

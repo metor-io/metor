@@ -85,19 +85,26 @@ impl_tuple_dims!(5; T1, T2, T3, T4, T5);
 impl_tuple_dims!(6; T1, T2, T3, T4, T5, T6);
 
 /// Shape container (fixed `[usize; N]` on stack or `SmallVec` for dynamic dims).
-pub trait ArrayShape: AsRef<[usize]> + AsMut<[usize]> + Clone {
-    fn from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Self;
+pub trait ArrayShape: AsRef<[usize]> + AsMut<[usize]> + Clone + Sized {
+    fn try_from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Option<Self>;
+
+    fn from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Self {
+        Self::try_from_len_elem(len, axis, elem)
+            .expect("invalid shape or axis for from_len_elem")
+    }
 }
 
 impl<const N: usize> ArrayShape for [usize; N] {
-    fn from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Self {
+    fn try_from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Option<Self> {
         let elem = elem.as_ref();
-        assert!(axis < N, "the length axis must be within the shape bounds");
+        if axis >= N {
+            return None;
+        }
         if elem.len() == N {
             let mut out = [0; N];
             out.copy_from_slice(elem);
-            out[axis] *= len;
-            out
+            out[axis] = out[axis].checked_mul(len)?;
+            Some(out)
         } else if elem.len() + 1 == N {
             let mut out = [0; N];
             let mut i = 0;
@@ -109,19 +116,22 @@ impl<const N: usize> ArrayShape for [usize; N] {
                     i += 1;
                 }
             }
-            out
+            Some(out)
         } else {
-            panic!("the output rank must be equal or 1 higher than the element rank")
+            None
         }
     }
 }
 
 impl ArrayShape for SmallVec<[usize; 4]> {
-    fn from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Self {
+    fn try_from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Option<Self> {
         let elem = elem.as_ref();
+        if axis > elem.len() {
+            return None;
+        }
         let mut out: Self = elem.iter().copied().collect();
         out.insert(axis, len);
-        out
+        Some(out)
     }
 }
 
@@ -607,6 +617,11 @@ where
 
     #[inline]
     fn linear_index([a, b]: [usize; 2], shape: &[usize]) -> usize {
+        assert!(
+            a < shape[0] && b < shape[1],
+            "index [{a}, {b}] out of bounds for shape {:?}",
+            shape
+        );
         a * shape[1] + b
     }
 }
@@ -623,6 +638,11 @@ where
 
     #[inline]
     fn linear_index([a, b, c]: [usize; 3], shape: &[usize]) -> usize {
+        assert!(
+            a < shape[0] && b < shape[1] && c < shape[2],
+            "index [{a}, {b}, {c}] out of bounds for shape {:?}",
+            shape
+        );
         (a * shape[1] + b) * shape[2] + c
     }
 }

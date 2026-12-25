@@ -37,6 +37,14 @@ impl<T: Elem> ArrayViewExt<T> for ArrayView<'_, T> {
             index.len(),
             self.shape.len()
         );
+        for (&idx, &dim) in index.iter().zip(self.shape.iter()) {
+            assert!(
+                idx < dim,
+                "index {:?} out of bounds for shape {:?}",
+                index,
+                self.shape
+            );
+        }
         let i: usize = calculate_strides(self.shape)
             .iter()
             .zip(index.iter())
@@ -56,7 +64,11 @@ impl<T: Elem> ArrayViewExt<T> for ArrayView<'_, T> {
             return None;
         }
         let mut buf = D::Owned::<T>::zeroed(D::DIM);
-        crate::StorageMut::as_mut_slice(&mut buf).copy_from_slice(self.buf);
+        let dst = crate::StorageMut::as_mut_slice(&mut buf);
+        if self.buf.len() != dst.len() {
+            return None;
+        }
+        dst.copy_from_slice(self.buf);
         Some(Array::from_buf(buf))
     }
 

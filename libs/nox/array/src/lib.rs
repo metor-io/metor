@@ -13,7 +13,9 @@ impl<'a, T> ArrayView<'a, T> {
     where
         [T]: TryFromBytes + Immutable,
     {
-        let count = shape.iter().product();
+        let count = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
         let buf = <[T]>::try_ref_from_bytes_with_elems(buf, count).ok()?;
         Some(ArrayView { buf, shape })
     }
@@ -41,7 +43,10 @@ impl<'a, T> ArrayView<'a, T> {
     }
 
     pub fn len(&self) -> usize {
-        self.shape.iter().product()
+        self.shape
+            .iter()
+            .copied()
+            .fold(1usize, usize::saturating_mul)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -60,7 +65,9 @@ impl<'a, T> ArrayViewMut<'a, T> {
     where
         [T]: TryFromBytes + IntoBytes,
     {
-        let count = shape.iter().product();
+        let count = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
         let buf = <[T]>::try_mut_from_bytes_with_elems(buf, count).ok()?;
         Some(ArrayViewMut { buf, shape })
     }
@@ -106,7 +113,10 @@ impl<'a, T> ArrayViewMut<'a, T> {
     }
 
     pub fn len(&self) -> usize {
-        self.shape.iter().product()
+        self.shape
+            .iter()
+            .copied()
+            .fold(1usize, usize::saturating_mul)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -185,7 +195,7 @@ impl<T: fmt::Display> fmt::Display for ArrayView<'_, T> {
             Ok(())
         }
 
-        if self.is_empty() {
+        if self.is_empty() || self.buf.is_empty() {
             write!(
                 f,
                 "{}{}",
@@ -227,7 +237,14 @@ impl<T: fmt::Display> fmt::Display for ArrayView<'_, T> {
             }
 
             let len = view.shape[0];
-            let sub_len: usize = view.shape[1..].iter().product();
+            let sub_len: usize = view.shape[1..]
+                .iter()
+                .copied()
+                .fold(1usize, usize::saturating_mul);
+            if sub_len == 0 {
+                write!(f, "[]")?;
+                return Ok(());
+            }
 
             write!(f, "[")?;
 
@@ -309,5 +326,97 @@ mod tests {
         let view = ArrayView::from_buf_shape_unchecked(&data, &shape);
         let s = std::format!("{view}");
         assert_eq!(s, "[0, 1, 2, 3, 4, ..., 595, 596, 597, 598, 599]");
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn from_bytes_shape_unchecked_no_panic() {
+        let mut raw: [u8; 32] = kani::any();
+        let byte_len: usize = kani::any();
+        kani::assume(byte_len <= raw.len());
+
+        // Symbolic 0D, 1D, and 2D shapes (bounded for fast SAT + explicit overflow cases below)
+        let d0: usize = kani::any();
+        let d1: usize = kani::any();
+        kani::assume(d0 <= 16 && d1 <= 16);
+        let dims = [d0, d1];
+        let rank: usize = kani::any();
+        kani::assume(rank <= 2);
+        let shape = &dims[..rank];
+
+        if let Some(view) = ArrayView::<f64>::from_bytes_shape_unchecked(&raw[..byte_len], shape) {
+            let expected = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .expect("accepted shape must not overflow");
+            assert_eq!(view.buf().len(), expected);
+            assert_eq!(view.len(), expected);
+            assert_eq!(view.is_empty(), expected == 0);
+            assert_eq!(view.shape().len(), rank);
+            assert_eq!(view.as_bytes().len(), expected * core::mem::size_of::<f64>());
+        }
+
+        if let Some(mut view_mut) =
+            ArrayViewMut::<f64>::from_bytes_shape_unchecked(&mut raw[..byte_len], shape)
+        {
+            let expected = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .expect("accepted shape must not overflow");
+            assert_eq!(view_mut.buf().len(), expected);
+            assert_eq!(view_mut.len(), expected);
+            assert_eq!(view_mut.is_empty(), expected == 0);
+            assert_eq!(view_mut.shape().len(), rank);
+            assert_eq!(
+                view_mut.as_bytes().len(),
+                expected * core::mem::size_of::<f64>()
+            );
+            assert_eq!(
+                view_mut.as_bytes_mut().len(),
+                expected * core::mem::size_of::<f64>()
+            );
+        }
+
+        // Explicit overflowing 2D and 3D shapes must return None, never panic
+        assert!(ArrayView::<f64>::from_bytes_shape_unchecked(&raw, &[usize::MAX, 2]).is_none());
+        assert!(ArrayView::<f64>::from_bytes_shape_unchecked(&raw, &[1 << 40, 1 << 40, 0]).is_none());
+        assert!(
+            ArrayViewMut::<f64>::from_bytes_shape_unchecked(&mut raw, &[usize::MAX, 2]).is_none()
+        );
+        assert!(
+            ArrayViewMut::<f64>::from_bytes_shape_unchecked(&mut raw, &[1 << 40, 1 << 40, 0])
+                .is_none()
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn array_view_len_no_panic() {
+        let buf: [u32; 4] = kani::any();
+        let d0: usize = kani::any();
+        let d1: usize = kani::any();
+        let dims = [d0, d1];
+        let rank: usize = kani::any();
+        kani::assume(rank <= 2);
+        let shape = &dims[..rank];
+
+        let view = ArrayView::from_buf_shape_unchecked(&buf, shape);
+        let len = view.len();
+        assert_eq!(view.is_empty(), len == 0);
+
+        let mut buf_mut = buf;
+        let view_mut = ArrayViewMut::from_buf_shape_unchecked(&mut buf_mut, shape);
+        assert_eq!(view_mut.len(), len);
+        assert_eq!(view_mut.is_empty(), len == 0);
+
+        // Explicit 3D overflow check
+        let ov = ArrayView::from_buf_shape_unchecked(&buf, &[usize::MAX, 2, 3]);
+        assert_eq!(ov.len(), usize::MAX);
+        assert!(!ov.is_empty());
     }
 }
