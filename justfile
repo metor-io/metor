@@ -10,6 +10,17 @@ install:
 star-demo:
   examples/adcs-fsw3/run-star-demo.sh
 
+# Build the two images of examples/k8s-fsw3 with nix, into target/k8s-example.
+k8s-example-images:
+  mkdir -p target/k8s-example
+  nix build .#k8s-example-telemetry -o target/k8s-example/telemetry.tar.gz
+  nix build .#k8s-example-panel -o target/k8s-example/panel.tar.gz
+
+# Load those images into k3s on this machine. Needs root.
+k8s-example-load:
+  sudo k3s ctr images import target/k8s-example/telemetry.tar.gz
+  sudo k3s ctr images import target/k8s-example/panel.tar.gz
+
 # Check that metor-gpui builds for the browser: single-threaded, on stable.
 check-gpui-wasm:
   cargo check -p metor-gpui --target wasm32-unknown-unknown

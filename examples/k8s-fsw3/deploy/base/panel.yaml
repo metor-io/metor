@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-panel
+  labels: &labels
+    app.kubernetes.io/name: k8s-panel
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *labels
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: panel
+          image: metor-k8s-panel
+          # The page asks for 127.0.0.1:2250, and the tunnel dials the db's
+          # Service instead.
+          args:
+            - --map=127.0.0.1:2250=k8s-telemetry:2250
+            - --open=connect=127.0.0.1:2250&preset=/presets/k8s.json
+          ports:
+            - name: http
+              containerPort: 2280
+          readinessProbe:
+            tcpSocket:
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8s-panel
+spec:
+  selector:
+    app.kubernetes.io/name: k8s-panel
+  ports:
+    - name: http
+      port: 2280
+      targetPort: http
