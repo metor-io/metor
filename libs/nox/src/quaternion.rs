@@ -120,7 +120,9 @@ impl<T: RealField> Quaternion<T> {
     /// Computes the angular distance (radians) between two quaternions: `2 * acos(|<q1, q2>|)`.
     #[inline]
     pub fn angular_distance(&self, other: &Self) -> T {
-        T::TWO * self.0.dot(&other.0).abs().acos()
+        let dot = self.0.dot(&other.0).abs();
+        let clamped = if dot > T::ONE { T::ONE } else { dot };
+        T::TWO * clamped.acos()
     }
 
     pub fn from_rot_mat<S: Storage<T, (Const<3>, Const<3>)>>(mat: Matrix3<T, S>) -> Self {

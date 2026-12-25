@@ -29,10 +29,12 @@ pub trait Field:
 
 /// Floating-point numeric types supporting transcendental math and `faer` decompositions.
 pub trait RealField:
-    Field + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
+    Field + PartialOrd + Neg<Output = Self> + faer::traits::ComplexField<Real = Self>
 {
     const NEG_ONE: Self;
+    const EPSILON: Self;
 
+    fn from_usize(n: usize) -> Self;
     fn sqrt(self) -> Self;
     fn cos(self) -> Self;
     fn sin(self) -> Self;
@@ -42,6 +44,7 @@ pub trait RealField:
     fn copysign(self, sign: Self) -> Self;
     fn acos(self) -> Self;
     fn asin(self) -> Self;
+    fn is_finite(self) -> bool;
 }
 
 #[cfg(feature = "std")]
@@ -49,6 +52,11 @@ macro_rules! impl_real_field {
     ($t:ty) => {
         impl RealField for $t {
             const NEG_ONE: Self = -1.0;
+            const EPSILON: Self = <$t>::EPSILON;
+
+            fn from_usize(n: usize) -> Self {
+                n as $t
+            }
 
             fn sqrt(self) -> Self {
                 self.sqrt()
@@ -85,6 +93,10 @@ macro_rules! impl_real_field {
             fn asin(self) -> Self {
                 self.asin()
             }
+
+            fn is_finite(self) -> bool {
+                self.is_finite()
+            }
         }
     };
 }
@@ -94,6 +106,11 @@ macro_rules! impl_real_field {
     ($t:ty) => {
         impl RealField for $t {
             const NEG_ONE: Self = -1.0;
+            const EPSILON: Self = <$t>::EPSILON;
+
+            fn from_usize(n: usize) -> Self {
+                n as $t
+            }
 
             fn sqrt(self) -> Self {
                 libm::Libm::<$t>::sqrt(self)
@@ -129,6 +146,10 @@ macro_rules! impl_real_field {
 
             fn asin(self) -> Self {
                 libm::Libm::<$t>::asin(self)
+            }
+
+            fn is_finite(self) -> bool {
+                <$t>::is_finite(self)
             }
         }
     };

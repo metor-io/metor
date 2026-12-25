@@ -3,7 +3,10 @@ use core::marker::PhantomData;
 
 use smallvec::SmallVec;
 
-use crate::{Elem, utils::calculate_strides};
+use crate::{
+    Elem,
+    utils::{calculate_strides, checked_calculate_strides},
+};
 
 /// Heap-allocated buffer with runtime shape and strides for dynamic arrays.
 #[derive(Clone, Debug)]
@@ -36,11 +39,13 @@ impl<T: Elem, S> DynBuf<T, S> {
 
 impl<T: Elem> DynBuf<T, Vec<T>> {
     pub fn from_shape_vec(shape: SmallVec<[usize; 4]>, storage: Vec<T>) -> Option<Self> {
-        let expected_len: usize = shape.iter().copied().product();
+        let expected_len = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
         if expected_len != storage.len() {
             return None;
         }
-        let strides = calculate_strides(&shape);
+        let strides = checked_calculate_strides(&shape)?;
         Some(DynBuf {
             storage,
             shape,
@@ -50,7 +55,10 @@ impl<T: Elem> DynBuf<T, Vec<T>> {
     }
 
     pub fn zeroed(dims: &[usize]) -> Self {
-        let len: usize = dims.iter().copied().product();
+        let len = dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .expect("array shape element count overflow");
         let strides = calculate_strides(dims);
         let shape = SmallVec::from_slice(dims);
         let storage = vec![T::default(); len];

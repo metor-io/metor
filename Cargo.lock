@@ -8272,6 +8272,7 @@ dependencies = [
  "faer",
  "inplace_it",
  "libm",
+ "nalgebra",
  "nox-array",
  "seq-macro",
  "serde",

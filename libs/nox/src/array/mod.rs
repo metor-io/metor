@@ -347,6 +347,14 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             index.len(),
             shape.len()
         );
+        for (&idx, &dim) in index.iter().zip(shape.iter()) {
+            assert!(
+                idx < dim,
+                "index {:?} out of bounds for shape {:?}",
+                index,
+                shape
+            );
+        }
         let strides = calculate_strides(shape);
         let flat: usize = strides
             .iter()
@@ -391,13 +399,22 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             D2::DIM.len(),
             "source array rank is different than slice array"
         );
+        assert_eq!(
+            offsets.len(),
+            in_dim.len(),
+            "offsets rank {} does not match array rank {}",
+            offsets.len(),
+            in_dim.len()
+        );
         for ((&out_dim, &in_dim), &offset) in D2::DIM
             .iter()
             .zip(in_dim.iter())
             .zip(offsets.iter())
         {
             assert!(
-                offset + out_dim <= in_dim,
+                offset
+                    .checked_add(out_dim)
+                    .is_some_and(|end| end <= in_dim),
                 "slice out of bounds {:?}",
                 offsets
             );
@@ -411,6 +428,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             dims: D2::DIM,
             phantom: PhantomData,
             bump_index: false,
+            done: D2::DIM.contains(&0),
         };
         for (a, out) in iter.zip(out.as_mut_slice().iter_mut()) {
             *out = *a;
@@ -479,6 +497,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
     ) -> Array<T, DOut> {
         let d1 = self.shape();
         let d2 = right.shape();
+        assert!(!d1.is_empty(), "cannot concat 0-dimensional arrays");
         assert_eq!(d1.len(), d2.len(), "concat requires matching ranks");
         assert!(
             d1[1..] == d2[1..],
@@ -487,8 +506,17 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             d2
         );
         let mut out_dims: SmallVec<[usize; 4]> = SmallVec::from_slice(d1);
-        out_dims[0] += d2[0];
+        out_dims[0] = out_dims[0]
+            .checked_add(d2[0])
+            .expect("concat output dimension overflow");
         let mut out = Array::<T, DOut>::zeroed(&out_dims);
+        assert_eq!(
+            out.shape(),
+            out_dims.as_slice(),
+            "concat output dimension mismatch: expected {:?}, got {:?}",
+            out_dims,
+            out.shape()
+        );
         let left_len = self.as_slice().len();
         out.as_mut_slice()[..left_len].copy_from_slice(self.as_slice());
         out.as_mut_slice()[left_len..].copy_from_slice(right.as_slice());
@@ -511,6 +539,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
     pub fn transpose_iter(&self) -> impl Iterator<Item = &'_ T> {
         let mut dims = self.buf.dim_shape();
         dims.as_mut().reverse();
+        let done = dims.as_ref().contains(&0);
         let stride = RevStridesIter(self.buf.strides());
         let mut indexes = dims.clone();
         for index in indexes.as_mut().iter_mut() {
@@ -524,6 +553,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             dims,
             phantom: PhantomData,
             bump_index: false,
+            done,
         }
     }
 
@@ -539,6 +569,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
         &'o [usize],
     > {
         let dims = self.buf.dim_shape();
+        let done = dims.as_ref().contains(&0);
         let stride = self.buf.strides();
         let mut indexes = dims.clone();
         for (offset, index) in offsets
@@ -557,6 +588,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             dims,
             phantom: PhantomData,
             bump_index: false,
+            done,
         }
     }
 
@@ -570,6 +602,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
         for s in new_strides.as_mut().iter_mut() {
             *s = 0;
         }
+        let done = new_dims.as_ref().contains(&0);
         let out_dims = new_dims.clone();
         let mut indexes = new_dims.clone();
         for i in indexes.as_mut().iter_mut() {
@@ -598,6 +631,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             dims: out_dims,
             phantom: PhantomData,
             bump_index: false,
+            done,
         })
     }
 
@@ -739,6 +773,14 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
             index.len(),
             shape.len()
         );
+        for (&idx, &dim) in index.iter().zip(shape.iter()) {
+            assert!(
+                idx < dim,
+                "index {:?} out of bounds for shape {:?}",
+                index,
+                shape
+            );
+        }
         let strides = calculate_strides(shape);
         let flat: usize = strides
             .iter()
@@ -760,6 +802,7 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
         &'o [usize],
     > {
         let dims = self.buf.dim_shape();
+        let done = dims.as_ref().contains(&0);
         let stride = self.buf.strides();
         let mut indexes = dims.clone();
         for (offset, index) in offsets
@@ -778,6 +821,7 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
             dims,
             phantom: PhantomData,
             bump_index: false,
+            done,
         }
     }
 
@@ -808,42 +852,37 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
         T: RealField,
         D: SquareDim,
     {
-        let n = D::order(self.shape());
-        let req = inverse_scratch::<u32, T>(n, Par::Seq).or(lu_in_place_scratch::<u32, T>(
-            n,
-            n,
-            Par::Seq,
-            Default::default(),
-        ));
-        req.layout().map_err(|_| Error::SizeOverflow)?;
-        let mut perm = D::ipiv(self.shape());
-        let mut perm_inv = D::ipiv(self.shape());
+        let shape = self.shape();
+        if shape.len() != 2 || shape[0] != shape[1] {
+            return Err(Error::NonSquareMatrix);
+        }
+        let n = D::order(shape);
+        let expected = n.checked_mul(n).ok_or(Error::SizeOverflow)?;
+        if self.as_slice().len() != expected {
+            return Err(Error::NonSquareMatrix);
+        }
+        if !self.as_slice().iter().all(|x| x.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        if n == 0 {
+            return Ok(());
+        }
         let mut lu = self.to_owned();
-        inplace_it::inplace_or_alloc_array(
-            req.unaligned_bytes_required(),
-            |work: inplace_it::UninitializedSliceMemoryGuard<MaybeUninit<u8>>| {
-                let mut work = work.init(|_| MaybeUninit::uninit());
-                let stack = faer::dyn_stack::MemStack::new(&mut work);
-                let mut mat = MatMut::from_row_major_slice_mut(lu.as_mut_slice(), n, n);
-                let (_info, row_perm) = faer::linalg::lu::partial_pivoting::factor::lu_in_place(
-                    mat.rb_mut(),
-                    perm.as_mut(),
-                    perm_inv.as_mut(),
-                    Par::Seq,
-                    stack,
-                    Default::default(),
-                );
-                faer::linalg::lu::partial_pivoting::inverse::inverse(
-                    MatMut::from_row_major_slice_mut(self.as_mut_slice(), n, n),
-                    mat.as_ref(),
-                    mat.as_ref(),
-                    row_perm,
-                    Par::Seq,
-                    stack,
-                );
-                Ok(())
-            },
-        )
+        let mut inv = self.to_owned();
+        let mut perm = D::ipiv(shape);
+        let mut perm_inv = D::ipiv(shape);
+        lu_inverse_faer(
+            lu.as_mut_slice(),
+            inv.as_mut_slice(),
+            perm.as_mut(),
+            perm_inv.as_mut(),
+            n,
+        )?;
+        if !inv.as_slice().iter().all(|x| x.is_finite()) {
+            return Err(Error::SingularMatrix);
+        }
+        self.as_mut_slice().copy_from_slice(inv.as_slice());
+        Ok(())
     }
 
     pub fn try_cholesky_mut(&mut self) -> Result<(), Error>
@@ -851,28 +890,22 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
         T: RealField,
         D: SquareDim,
     {
-        let n = D::order(self.shape());
-        let req = cholesky_in_place_scratch::<T>(n, Par::Seq, Default::default());
-        req.layout().map_err(|_| Error::SizeOverflow)?;
-        let mat = MatMut::from_row_major_slice_mut(self.as_mut_slice(), n, n);
-        inplace_it::inplace_or_alloc_array(
-            req.unaligned_bytes_required(),
-            |work: inplace_it::UninitializedSliceMemoryGuard<MaybeUninit<u8>>| {
-                let mut work = work.init(|_| MaybeUninit::uninit());
-                let stack = faer::dyn_stack::MemStack::new(&mut work);
-                cholesky_in_place(
-                    mat,
-                    LltRegularization {
-                        dynamic_regularization_delta: T::ZERO,
-                        dynamic_regularization_epsilon: T::ZERO,
-                    },
-                    Par::Seq,
-                    stack,
-                    Default::default(),
-                )
-            },
-        )?;
-
+        let shape = self.shape();
+        if shape.len() != 2 || shape[0] != shape[1] {
+            return Err(Error::NonSquareMatrix);
+        }
+        let n = D::order(shape);
+        let expected = n.checked_mul(n).ok_or(Error::SizeOverflow)?;
+        if self.as_slice().len() != expected {
+            return Err(Error::NonSquareMatrix);
+        }
+        if !self.as_slice().iter().all(|x| x.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        cholesky_faer(self.as_mut_slice(), n)?;
         let buf = self.as_mut_slice();
         for i in 0..n {
             for j in i + 1..n {
@@ -915,11 +948,15 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
         I::IntoIter: ExactSizeIterator,
     {
         let args = args.into_iter();
+        let len = args.len();
         if D1::is_scalar() {
             if dim != 0 {
                 return Err(Error::InvalidConcatDims);
             }
-            let mut out = Array::<T, D2>::zeroed(&[args.len()]);
+            let mut out = Array::<T, D2>::zeroed(&[len]);
+            if out.shape() != [len] || out.as_slice().len() != len {
+                return Err(Error::InvalidConcatDims);
+            }
             let mut out_iter = out.as_mut_slice().iter_mut();
             for arg in args {
                 for (a, b) in arg.as_slice().iter().zip(&mut out_iter) {
@@ -928,17 +965,39 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
             }
             Ok(out)
         } else {
+            if len == 0 {
+                return Err(Error::InvalidConcatDims);
+            }
+            let mut first_shape: Option<SmallVec<[usize; 4]>> = None;
             let mut out: Option<Array<T, D2>> = None;
-            let len = args.len();
-            let mut offset = 0;
+            let mut offset = 0usize;
             for arg in args {
                 let arg_shape = arg.shape();
-                let out = out.get_or_insert_with(|| {
-                    let out_shape = D2::Shape::from_len_elem(len, dim, arg_shape);
-                    Array::<T, D2>::zeroed(out_shape.as_ref())
-                });
+                if let Some(ref expected) = first_shape {
+                    if arg_shape != expected.as_slice() {
+                        return Err(Error::InvalidConcatDims);
+                    }
+                } else {
+                    let out_shape = D2::Shape::try_from_len_elem(len, dim, arg_shape)
+                        .ok_or(Error::InvalidConcatDims)?;
+                    out_shape
+                        .as_ref()
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or(Error::InvalidConcatDims)?;
+                    let arr = Array::<T, D2>::zeroed(out_shape.as_ref());
+                    if arr.shape() != out_shape.as_ref() {
+                        return Err(Error::InvalidConcatDims);
+                    }
+                    first_shape = Some(SmallVec::from_slice(arg_shape));
+                    out = Some(arr);
+                }
+                let out = out.as_mut().unwrap();
                 let mut current_offsets = out.buf.dim_shape();
                 let mut elem_shape = out.buf.dim_shape();
+                if dim >= elem_shape.as_ref().len() {
+                    return Err(Error::InvalidConcatDims);
+                }
                 for x in elem_shape.as_mut() {
                     *x = 1;
                 }
@@ -957,6 +1016,7 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
                 for (i, a) in current_offsets.as_mut().iter_mut().enumerate() {
                     *a = if i == dim { offset } else { 0 };
                 }
+                let done = elem_shape.as_ref().contains(&0);
                 let iter = out.offset_iter_mut(current_offsets.as_ref());
                 let iter = StrideIteratorMut {
                     buf: iter.buf,
@@ -966,11 +1026,14 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
                     dims: elem_shape,
                     phantom: PhantomData,
                     bump_index: false,
+                    done,
                 };
                 for (dst, &src) in iter.zip(arg.as_slice().iter()) {
                     *dst = src;
                 }
-                offset += offset_delta;
+                offset = offset
+                    .checked_add(offset_delta)
+                    .ok_or(Error::InvalidConcatDims)?;
             }
             out.ok_or(Error::InvalidConcatDims)
         }
@@ -1575,6 +1638,7 @@ pub struct StrideIterator<
     phantom: PhantomData<&'a T>,
     offsets: O,
     bump_index: bool,
+    done: bool,
 }
 
 impl<'a, T, S, I, D, O> Iterator for StrideIterator<'a, T, S, I, D, O>
@@ -1587,6 +1651,9 @@ where
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let indexes = self.indexes.as_mut();
         let dims = self.dims.as_ref();
         if self.bump_index {
@@ -1598,20 +1665,24 @@ where
                 .rev()
             {
                 if carry {
-                    *index += 1;
+                    *index = index.saturating_add(1);
                 }
-                carry = *index >= dim + offset;
+                carry = *index >= dim.saturating_add(*offset);
                 if carry {
                     *index = *offset;
                 }
+            }
+            if carry {
+                self.done = true;
+                return None;
             }
         }
         self.bump_index = true;
         let i: usize = indexes
             .iter()
             .zip(self.stride.stride_iter())
-            .map(|(&i, s)| i * s)
-            .sum();
+            .map(|(&i, s)| i.saturating_mul(s))
+            .fold(0usize, usize::saturating_add);
         self.buf.get(i)
     }
 }
@@ -1631,6 +1702,7 @@ pub struct StrideIteratorMut<
     phantom: PhantomData<&'a T>,
     offsets: O,
     bump_index: bool,
+    done: bool,
 }
 
 impl<'a, T, S, I, D, O> Iterator for StrideIteratorMut<'a, T, S, I, D, O>
@@ -1643,6 +1715,9 @@ where
     type Item = &'a mut T;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let indexes = self.indexes.as_mut();
         let dims = self.dims.as_ref();
         if self.bump_index {
@@ -1654,23 +1729,114 @@ where
                 .rev()
             {
                 if carry {
-                    *index += 1;
+                    *index = index.saturating_add(1);
                 }
-                carry = *index >= dim + offset;
+                carry = *index >= dim.saturating_add(*offset);
                 if carry {
                     *index = *offset;
                 }
+            }
+            if carry {
+                self.done = true;
+                return None;
             }
         }
         self.bump_index = true;
         let i: usize = indexes
             .iter()
             .zip(self.stride.stride_iter())
-            .map(|(&i, s)| i * s)
-            .sum();
-        // SAFETY: `StrideIteratorMut` visits each offset at most once in its callers.
+            .map(|(&i, s)| i.saturating_mul(s))
+            .fold(0usize, usize::saturating_add);
+        // SAFETY: `StrideIteratorMut` terminates when indices wrap past axis 0, so each
+        // distinct index tuple is visited at most once and never yields aliasing `&mut T`.
         unsafe { self.buf.get_mut(i).map(|p| &mut *(p as *mut T)) }
     }
+}
+
+pub(crate) fn lu_inverse_faer<T: RealField>(
+    lu_buf: &mut [T],
+    inv_buf: &mut [T],
+    perm: &mut [u32],
+    perm_inv: &mut [u32],
+    n: usize,
+) -> Result<(), Error> {
+    let req = inverse_scratch::<u32, T>(n, Par::Seq).or(lu_in_place_scratch::<u32, T>(
+        n,
+        n,
+        Par::Seq,
+        Default::default(),
+    ));
+    req.layout().map_err(|_| Error::SizeOverflow)?;
+    inplace_it::inplace_or_alloc_array(
+        req.unaligned_bytes_required(),
+        |work: inplace_it::UninitializedSliceMemoryGuard<MaybeUninit<u8>>| {
+            let mut work = work.init(|_| MaybeUninit::uninit());
+            let stack = faer::dyn_stack::MemStack::new(&mut work);
+            let mut mat = MatMut::from_row_major_slice_mut(lu_buf, n, n);
+            let (_info, row_perm) = faer::linalg::lu::partial_pivoting::factor::lu_in_place(
+                mat.rb_mut(),
+                perm,
+                perm_inv,
+                Par::Seq,
+                stack,
+                Default::default(),
+            );
+            let lu_ref = mat.as_ref();
+            let mut max_pivot = T::ZERO;
+            for i in 0..n {
+                let pivot = lu_ref[(i, i)].abs();
+                if !pivot.is_finite() {
+                    return Err(Error::SingularMatrix);
+                }
+                if pivot > max_pivot {
+                    max_pivot = pivot;
+                }
+            }
+            if max_pivot == T::ZERO {
+                return Err(Error::SingularMatrix);
+            }
+            let tol = T::from_usize(n) * max_pivot * T::EPSILON;
+            for i in 0..n {
+                let pivot = lu_ref[(i, i)].abs();
+                if pivot == T::ZERO || pivot <= tol {
+                    return Err(Error::SingularMatrix);
+                }
+            }
+            faer::linalg::lu::partial_pivoting::inverse::inverse(
+                MatMut::from_row_major_slice_mut(inv_buf, n, n),
+                lu_ref,
+                lu_ref,
+                row_perm,
+                Par::Seq,
+                stack,
+            );
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn cholesky_faer<T: RealField>(buf: &mut [T], n: usize) -> Result<(), Error> {
+    let req = cholesky_in_place_scratch::<T>(n, Par::Seq, Default::default());
+    req.layout().map_err(|_| Error::SizeOverflow)?;
+    let mat = MatMut::from_row_major_slice_mut(buf, n, n);
+    inplace_it::inplace_or_alloc_array(
+        req.unaligned_bytes_required(),
+        |work: inplace_it::UninitializedSliceMemoryGuard<MaybeUninit<u8>>| {
+            let mut work = work.init(|_| MaybeUninit::uninit());
+            let stack = faer::dyn_stack::MemStack::new(&mut work);
+            cholesky_in_place(
+                mat,
+                LltRegularization {
+                    dynamic_regularization_delta: T::ZERO,
+                    dynamic_regularization_epsilon: T::ZERO,
+                },
+                Par::Seq,
+                stack,
+                Default::default(),
+            )
+        },
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

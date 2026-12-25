@@ -32,14 +32,35 @@ where
 {
     pub fn try_inverse(&self) -> Result<Array<T, (D, D)>, Error> {
         let shape = self.shape();
-        match shape.first() {
-            Some(2) => {
+        if shape.len() != 2 || shape[0] != shape[1] {
+            return Err(Error::NonSquareMatrix);
+        }
+        if !self.as_slice().iter().all(|x| x.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        match shape[0] {
+            0 => Ok(Array::zeroed(&[0, 0])),
+            1 => {
+                let a = self.get([0, 0]);
+                if a == T::ZERO {
+                    return Err(Error::SingularMatrix);
+                }
+                let inv = T::ONE / a;
+                if !inv.is_finite() {
+                    return Err(Error::SingularMatrix);
+                }
+                Ok(Array::from_scalars_with_shape([inv], &[1, 1]))
+            }
+            2 => {
                 let m11 = self.get([0, 0]);
                 let m12 = self.get([0, 1]);
                 let m21 = self.get([1, 0]);
                 let m22 = self.get([1, 1]);
 
                 let determinant = m11 * m22 - m21 * m12;
+                if determinant == T::ZERO || !determinant.is_finite() {
+                    return Err(Error::SingularMatrix);
+                }
 
                 let parts = [
                     m22 / determinant,
@@ -47,9 +68,12 @@ where
                     -m21 / determinant,
                     m11 / determinant,
                 ];
+                if !parts.iter().all(|x| x.is_finite()) {
+                    return Err(Error::SingularMatrix);
+                }
                 Ok(Array::from_scalars_with_shape(parts, &[2, 2]))
             }
-            Some(3) => {
+            3 => {
                 let m11 = self.get([0, 0]);
                 let m12 = self.get([0, 1]);
                 let m13 = self.get([0, 2]);
@@ -68,6 +92,9 @@ where
 
                 let determinant =
                     m11 * minor_m12_m23 - m12 * minor_m11_m23 + m13 * minor_m11_m22;
+                if determinant == T::ZERO || !determinant.is_finite() {
+                    return Err(Error::SingularMatrix);
+                }
 
                 let parts = [
                     minor_m12_m23 / determinant,
@@ -80,6 +107,9 @@ where
                     (m12 * m31 - m32 * m11) / determinant,
                     (m11 * m22 - m21 * m12) / determinant,
                 ];
+                if !parts.iter().all(|x| x.is_finite()) {
+                    return Err(Error::SingularMatrix);
+                }
                 Ok(Array::from_scalars_with_shape(parts, &[3, 3]))
             }
             _ => self.try_lu_inverse(),
@@ -93,8 +123,15 @@ impl<T: RealField> Matrix3<T> {
         up: Vector<T, 3, S2>,
     ) -> Self {
         let f = dir.normalize();
-        let up = if up.dot(&dir).abs() == T::ONE {
-            Vector::y_axis()
+        let up_unit = up.normalize();
+        let up = if !up_unit.as_slice().iter().all(|x| x.is_finite())
+            || up_unit.dot(&f).abs() >= T::ONE - T::EPSILON * T::SIX
+        {
+            if f.y().abs() < T::ONE / T::TWO {
+                Vector::y_axis()
+            } else {
+                Vector::x_axis()
+            }
         } else {
             up.to_owned()
         };
