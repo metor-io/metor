@@ -1,0 +1,651 @@
+//! Lowers slices, `FixedList`, indexing, and `for`.
+
+use super::calls::conversion;
+use super::{
+    Access, Aside, Kind, Loc, Lower, M, USIZE, Value, View, bool_, expr, is_const, payload,
+};
+use crate::borrow::{Event, Label, Path, RootKind};
+use crate::mir::{self, Index, Local, Op, Place, Scalar, Stmt};
+use crate::syntax::{self, CompareOp, ExprKind, Span};
+use crate::types::{Int, Ty, list_items};
+
+pub(super) const USIZE_TY: Ty<'static> = Ty::Int(Int::Usize);
+
+pub(super) fn usize_(value: u32) -> mir::Expr {
+    expr(USIZE, M::Int(value.into()))
+}
+
+fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
+    if let (M::Int(a), M::Int(b)) = (&*a.kind, &*b.kind) {
+        return bool_(match op {
+            CompareOp::Eq => a == b,
+            CompareOp::Ne => a != b,
+            CompareOp::Lt => a < b,
+            CompareOp::Le => a <= b,
+            CompareOp::Gt => a > b,
+            CompareOp::Ge => a >= b,
+        });
+    }
+    expr(Scalar::Bool, M::Compare(op, a.clone(), b.clone()))
+}
+
+fn arithmetic(op: Op, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
+    match (op, &*a.kind, &*b.kind) {
+        // Only ever given a result that is in range.
+        (Op::Sub, M::Int(a), M::Int(b)) if a >= b => expr(USIZE, M::Int(a - b)),
+        (Op::Add | Op::Sub, _, M::Int(0)) => a.clone(),
+        _ => expr(USIZE, M::Binary(op, a.clone(), b.clone())),
+    }
+}
+
+/// `at` moved on by `index` elements, without a check.
+pub(super) fn advance(at: &Place, index: &mir::Expr, stride: u32) -> Place {
+    if let M::Int(index) = *index.kind {
+        return at.at(index as u32 * stride);
+    }
+    let mut at = at.clone();
+    at.indices.push(Index {
+        index: index.clone(),
+        stride,
+        len: None,
+    });
+    at
+}
+
+/// Views.
+impl<'db> Lower<'db> {
+    /// The element type, first element, and length of a sequence.
+    fn sequence(&self, value: &Value<'db>) -> Option<(Ty<'db>, Place, mir::Expr)> {
+        Some(match (&value.ty, &value.kind) {
+            (Ty::Tensor(float, len), Kind::Memory { place, .. }) => {
+                (Ty::Float(*float), place.clone(), usize_(*len))
+            }
+            (Ty::Array(element, len), Kind::Memory { place, .. }) => {
+                ((**element).clone(), place.clone(), usize_(*len))
+            }
+            (Ty::FixedList(element, _), Kind::Memory { place, .. }) => {
+                let items = place.at(list_items(self.size(element)));
+                let len = expr(USIZE, M::Load(place.clone()));
+                ((**element).clone(), items, len)
+            }
+            (Ty::Slice(element), Kind::View(view)) => {
+                ((**element).clone(), view.at.clone(), view.len.clone())
+            }
+            _ => return None,
+        })
+    }
+
+    /// Makes the locals of a view that is not set yet.
+    pub(super) fn new_view(&mut self, label: Label, ty: &Ty<'db>) -> View {
+        let local = self.local(Local::Pointer);
+        self.local(Local::Scalar(USIZE));
+        View {
+            at: Place::local(local),
+            len: expr(USIZE, M::Load(Place::local(local + 1))),
+            root: self.root(label, ty, RootKind::View),
+        }
+    }
+
+    /// Sets the view at `local` and `local + 1`.
+    pub(super) fn set_view(&mut self, local: u32, root: u32, view: View) {
+        if view.root != root {
+            self.events.push(Event::View(root));
+            self.events.push(Event::Join {
+                holder: root,
+                from: view.root,
+            });
+        }
+        // The new address and length may both come from the old ones.
+        let len = if view.at.local == local {
+            self.once(view.len)
+        } else {
+            view.len
+        };
+        self.out.push(Stmt::Point {
+            to: local,
+            address: expr(Scalar::Address, M::Address(view.at)),
+        });
+        self.out.push(Stmt::Assign(Place::local(local + 1), len));
+    }
+
+    /// Views all of `value`, if it is something a `Slice` can view.
+    fn view_all(&mut self, value: Value<'db>, span: Span) -> Option<(Ty<'db>, View)> {
+        let (element, at, len) = self.sequence(&value)?;
+        let ty = Ty::Slice(Box::new(element));
+        if let Kind::View(view) = value.kind {
+            return Some((ty, view));
+        }
+        if let Ty::Tensor(..) = value.ty {
+            return None;
+        }
+        let root = self.root(Label::Temp, &ty, RootKind::View);
+        self.events.push(Event::View(root));
+        let path = value.path.unwrap_or_else(|| {
+            // In a loop, this replaces the one built last time.
+            let temp = self.root(Label::Temp, &value.ty, RootKind::Owned);
+            self.events.push(Event::Write(temp, span));
+            Path::root(temp)
+        });
+        self.events.push(Event::Lend {
+            holder: root,
+            path,
+            mutable: false,
+            span,
+        });
+        Some((ty, View { at, len, root }))
+    }
+
+    /// Turns `value` into a view of type `ty`.
+    pub(super) fn coerce(&mut self, value: Value<'db>, ty: &Ty<'db>, span: Span) -> Option<View> {
+        let found = value.ty.clone();
+        match self.view_all(value, span) {
+            Some((view_ty, view)) if view_ty == *ty => Some(view),
+            _ => {
+                self.mismatch(span, ty, &found);
+                None
+            }
+        }
+    }
+
+    /// Lowers `e` to a view of type `ty`.
+    pub(super) fn view(&mut self, e: &syntax::Expr, ty: &Ty<'db>) -> Option<View> {
+        let value = self.value(e, Some(ty), None);
+        self.coerce(value, ty, e.span)
+    }
+
+    /// Lowers `then if test else orelse` to a view of type `ty`. Each arm may
+    /// be something else that a slice can view.
+    pub(super) fn view_either(
+        &mut self,
+        test: &syntax::Expr,
+        then: &syntax::Expr,
+        orelse: &syntax::Expr,
+        ty: &Ty<'db>,
+    ) -> Value<'db> {
+        let view = self.new_view(Label::Temp, ty);
+        let (local, root) = (view.at.local, view.root);
+        let arm = |e| {
+            move |l: &mut Self| {
+                if let Some(arm) = l.view(e, ty) {
+                    l.set_view(local, root, arm);
+                }
+            }
+        };
+        self.branch(test, arm(then), arm(orelse));
+        Value {
+            ty: ty.clone(),
+            kind: Kind::View(view),
+            path: None,
+        }
+    }
+
+    /// Lowers `base[from:to]`.
+    pub(super) fn slice(
+        &mut self,
+        base: &syntax::Expr,
+        from: Option<&syntax::Expr>,
+        to: Option<&syntax::Expr>,
+        span: Span,
+    ) -> Value<'db> {
+        let base_value = self.loc(base).value;
+        if base_value.ty == Ty::Error {
+            return base_value;
+        }
+        let name = base_value.ty.display(self.db);
+        let Some((ty, mut view)) = self.view_all(base_value, base.span) else {
+            return self.error(base.span, format!("a `{name}` cannot be sliced"));
+        };
+        let Ty::Slice(element) = &ty else {
+            return Value::error();
+        };
+        let stride = self.size(element).size;
+        let mark = self.mark();
+        let mut bound = |bound: Option<&syntax::Expr>| {
+            bound.map(|bound| {
+                let bound = self.scalar(bound, &USIZE_TY);
+                self.once(bound)
+            })
+        };
+        let (from, to) = (bound(from), bound(to));
+        for index in &mut view.at.indices {
+            self.settle_expr(mark, &mut index.index);
+        }
+        let from = from.unwrap_or_else(|| usize_(0));
+        let len = self.once(view.len.clone());
+        let end = to.clone().unwrap_or_else(|| len.clone());
+        let ordered = compare(CompareOp::Le, &from, &end);
+        let inside = to.map(|to| compare(CompareOp::Le, &to, &len));
+        for check in [Some(ordered), inside].into_iter().flatten() {
+            match *check.kind {
+                M::Bool(true) => {}
+                M::Bool(false) => {
+                    return self.error(span, "this range is out of order or past the end");
+                }
+                _ => self.out.push(Stmt::Assert(check)),
+            }
+        }
+        // Its own root, so that `rest = rest[1:]` can replace `rest`'s loans.
+        let root = self.root(Label::Temp, &ty, RootKind::View);
+        self.events.push(Event::View(root));
+        self.events.push(Event::Join {
+            holder: root,
+            from: view.root,
+        });
+        let view = View {
+            at: advance(&view.at, &from, stride),
+            len: arithmetic(Op::Sub, &end, &from),
+            root,
+        };
+        Value {
+            ty,
+            kind: Kind::View(view),
+            path: None,
+        }
+    }
+
+    /// Lowers `base[index]` to a place.
+    pub(super) fn element(
+        &mut self,
+        base: &syntax::Expr,
+        index: &syntax::Expr,
+        span: Span,
+    ) -> Loc<'db> {
+        let mut base = self.loc(base);
+        if base.value.ty == Ty::Error {
+            return base;
+        }
+        if let Ty::Matrix(..) = base.value.ty {
+            return self.matrix_element(base, index, span);
+        }
+        if let (Ty::Tuple(parts), Kind::Memory { place, .. }) = (&base.value.ty, &base.value.kind) {
+            let at = match index.kind {
+                ExprKind::Int(at) => usize::try_from(at).ok().filter(|at| *at < parts.len()),
+                _ => None,
+            };
+            let value = match at {
+                Some(at) => {
+                    let offset = crate::types::struct_layout(self.db, parts.iter()).offsets[at];
+                    let path = base.value.path.clone();
+                    Value::memory(parts[at].clone(), place.at(offset), path)
+                }
+                None => {
+                    let message = format!("a tuple's index is a literal below {}", parts.len());
+                    self.error(index.span, message)
+                }
+            };
+            return Loc { value, ..base };
+        }
+        let Some((element, mut place, len)) = self.sequence(&base.value) else {
+            let message = format!("a `{}` cannot be indexed", base.value.ty.display(self.db));
+            let value = self.error(span, message);
+            return Loc { value, ..base };
+        };
+        let stride = self.size(&element).size;
+        self.index_place(&mut place, index, len, stride);
+        let mut path = base.value.path.take();
+        if let Kind::View(view) = &base.value.kind {
+            base.access = Access::View;
+            path = Some(Path::root(view.root));
+        }
+        Loc {
+            value: Value::memory(element, place, path),
+            access: base.access,
+        }
+    }
+
+    /// Moves `place` to the element `index` of `len`, each `stride` bytes long.
+    pub(super) fn index_place(
+        &mut self,
+        place: &mut Place,
+        index: &syntax::Expr,
+        len: mir::Expr,
+        stride: u32,
+    ) {
+        let mark = self.mark();
+        let at = self.scalar(index, &USIZE_TY);
+        for index in &mut place.indices {
+            self.settle_expr(mark, &mut index.index);
+        }
+        match (&*at.kind, &*len.kind) {
+            (M::Int(at), M::Int(len)) if at < len => {
+                place.offset += (*at as u32).saturating_mul(stride)
+            }
+            (M::Int(at), M::Int(len)) => {
+                let message = format!("index {at} is past the end, which is {len}");
+                self.error(index.span, message);
+            }
+            _ => place.indices.push(Index {
+                index: at,
+                stride,
+                len: Some(len),
+            }),
+        }
+    }
+}
+
+/// Library functions on sequences.
+impl<'db> Lower<'db> {
+    /// The one unnamed argument of `name`.
+    fn only<'a>(
+        &mut self,
+        name: &str,
+        args: &'a [syntax::Arg],
+        span: Span,
+    ) -> Option<&'a syntax::Expr> {
+        match args {
+            [arg] if arg.name.is_none() => Some(&arg.value),
+            _ => {
+                self.error(span, format!("`{name}` takes one unnamed argument"));
+                None
+            }
+        }
+    }
+
+    pub(super) fn length(&mut self, args: &[syntax::Arg], span: Span) -> Value<'db> {
+        let Some(arg) = self.only("len", args, span) else {
+            return Value::error();
+        };
+        let value = self.loc(arg).value;
+        if let Some(path) = &value.path {
+            self.events.push(Event::Read(path.clone(), arg.span));
+        }
+        match self.sequence(&value) {
+            Some((_, _, len)) => Value::scalar(USIZE_TY, len),
+            None => self.no_operator("len", &value.ty, arg.span),
+        }
+    }
+
+    pub(super) fn copy_of(
+        &mut self,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+    ) -> Value<'db> {
+        let Some(arg) = self.only("copy", args, span) else {
+            return Value::error();
+        };
+        let mut value = self.value(arg, want, None);
+        if let Kind::View(_) = value.kind {
+            return self.error(arg.span, "a view cannot be copied; it is only borrowed");
+        }
+        let Some(path) = value.path.take() else {
+            return value;
+        };
+        self.events.push(Event::Read(path, arg.span));
+        // Nothing owns memory elsewhere, so a copy of the bytes is a copy.
+        let ty = value.ty.clone();
+        let to = self.temp(&ty);
+        self.store(&to, &ty, value, arg.span);
+        Value::owned(ty, to)
+    }
+
+    pub(super) fn empty_list(
+        &mut self,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        if let Some(arg) = args.first() {
+            return self.error(arg.value.span, "a `FixedList` starts empty");
+        }
+        let Some(ty @ Ty::FixedList(..)) = want else {
+            let message = "this needs a type, as in `xs: FixedList[u8, Literal[8]] = FixedList()`";
+            return self.error(span, message);
+        };
+        let to = self.target(ty, to);
+        self.out.push(Stmt::Assign(to.clone(), usize_(0)));
+        Value::owned(ty.clone(), to)
+    }
+
+    /// Lowers a call to one of `FixedList`'s own methods.
+    pub(super) fn list_method(
+        &mut self,
+        list: Loc<'db>,
+        list_span: Span,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+    ) -> Value<'db> {
+        let refusal = self.refusal(&list);
+        let value = list.value;
+        let Some((element, items, len)) = self.sequence(&value) else {
+            return Value::error();
+        };
+        let (Ty::FixedList(_, room), Kind::Memory { place, .. }) = (&value.ty, &value.kind) else {
+            return Value::error();
+        };
+        let (room, place) = (usize_(*room), place.clone());
+        let stride = self.size(&element).size;
+        if !matches!(name, "append" | "extend" | "remove_prefix" | "clear") {
+            return self.no_attribute(&value.ty, name, span);
+        }
+        if let Some(reason) = refusal {
+            return self.error(list_span, reason);
+        }
+        // The argument is lowered first, and any loan it holds must be over
+        // when the list changes.
+        let arg = if name == "clear" {
+            if let Some(arg) = args.first() {
+                return self.error(arg.value.span, "`clear` takes no arguments");
+            }
+            None
+        } else {
+            match self.only(name, args, span) {
+                Some(arg) => Some(arg),
+                None => return Value::error(),
+            }
+        };
+        let changed = |l: &mut Self| {
+            l.effects += 1;
+            if let Some(path) = &value.path {
+                l.events.push(Event::Change(path.clone(), list_span));
+            }
+        };
+        let result = Place::local(self.local(Local::Scalar(Scalar::Bool)));
+        match (name, arg) {
+            ("append", Some(arg)) => {
+                let mark = self.mark();
+                let mut new = self.value(arg, Some(payload(&element)), None);
+                self.settle(mark, &mut new);
+                changed(self);
+                let fits = compare(CompareOp::Lt, &len, &room);
+                self.out.push(Stmt::Assign(result.clone(), fits));
+                let ((), add) = self.aside(|l| {
+                    l.store(&advance(&items, &len, stride), &element, new, arg.span);
+                    let len = arithmetic(Op::Add, &len, &usize_(1));
+                    l.out.push(Stmt::Assign(place, len));
+                });
+                let fits = expr(Scalar::Bool, M::Load(result.clone()));
+                self.push_if(fits, add, Aside::default());
+            }
+            ("extend", Some(arg)) => {
+                let ty = Ty::Slice(Box::new(element.clone()));
+                if !element.is_copy(self.db) {
+                    return self.no_operator("extend", &value.ty, span);
+                }
+                let Some(more) = self.view(arg, &ty) else {
+                    return Value::error();
+                };
+                changed(self);
+                self.events
+                    .push(Event::Read(Path::root(more.root), arg.span));
+                let count = self.once(more.len);
+                // Subtracted, because adding could wrap.
+                let left = expr(USIZE, M::Binary(Op::Sub, room, len.clone()));
+                let fits = compare(CompareOp::Le, &count, &left);
+                self.out.push(Stmt::Assign(result.clone(), fits));
+                let ((), add) = self.aside(|l| {
+                    l.out.push(Stmt::Move {
+                        to: advance(&items, &len, stride),
+                        from: more.at,
+                        size: bytes(&count, stride),
+                    });
+                    let len = arithmetic(Op::Add, &len, &count);
+                    l.out.push(Stmt::Assign(place, len));
+                });
+                let fits = expr(Scalar::Bool, M::Load(result.clone()));
+                self.push_if(fits, add, Aside::default());
+            }
+            ("remove_prefix", Some(arg)) => {
+                let count = self.scalar(arg, &USIZE_TY);
+                let count = self.once(count);
+                changed(self);
+                self.out
+                    .push(Stmt::Assert(compare(CompareOp::Le, &count, &len)));
+                let left = expr(USIZE, M::Binary(Op::Sub, len, count.clone()));
+                self.out.push(Stmt::Assign(place.clone(), left));
+                let len = expr(USIZE, M::Load(place));
+                self.out.push(Stmt::Move {
+                    from: advance(&items, &count, stride),
+                    to: items,
+                    size: bytes(&len, stride),
+                });
+                return Value::none();
+            }
+            _ => {
+                changed(self);
+                self.out.push(Stmt::Assign(place, usize_(0)));
+                return Value::none();
+            }
+        }
+        Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Load(result)))
+    }
+
+    /// Lowers `u16.from_le_bytes(x)`, which traps unless `x` is the right size.
+    pub(super) fn int_from_bytes(
+        &mut self,
+        ty: &str,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+    ) -> Value<'db> {
+        let Some(int @ Ty::Int(_)) = conversion(ty).filter(|_| name == "from_le_bytes") else {
+            return self.error(span, format!("`{ty}` has no `{name}`"));
+        };
+        let Some(arg) = self.only(name, args, span) else {
+            return Value::error();
+        };
+        let byte_slice = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+        let Some(view) = self.view(arg, &byte_slice) else {
+            return Value::error();
+        };
+        self.events
+            .push(Event::Read(Path::root(view.root), arg.span));
+        let size = self.size(&int).size;
+        let right = compare(CompareOp::Eq, &view.len, &usize_(size));
+        match *right.kind {
+            M::Bool(true) => {}
+            M::Bool(false) => {
+                return self.error(arg.span, format!("a `{ty}` is {size} bytes"));
+            }
+            _ => self.out.push(Stmt::Assert(right)),
+        }
+        // Copied, because the bytes may not be aligned.
+        let to = Place::local(self.local(Local::Memory { size, align: size }));
+        self.out.push(Stmt::Copy {
+            to: to.clone(),
+            from: view.at,
+            size,
+        });
+        self.read(int, to, None)
+    }
+}
+
+fn bytes(count: &mir::Expr, stride: u32) -> mir::Expr {
+    match (stride, &*count.kind) {
+        (1, _) => count.clone(),
+        (_, M::Int(count)) => usize_(*count as u32 * stride),
+        _ => expr(USIZE, M::Binary(Op::Mul, count.clone(), usize_(stride))),
+    }
+}
+
+/// `for`.
+impl<'db> Lower<'db> {
+    pub(super) fn stmt_for(
+        &mut self,
+        target: &syntax::Expr,
+        iter: &syntax::Expr,
+        body: &[syntax::Stmt],
+    ) {
+        let ExprKind::Name(name) = &target.kind else {
+            self.error(target.span, "a loop assigns to one name");
+            return;
+        };
+        let range = match &iter.kind {
+            ExprKind::Call(func, args) => match &func.kind {
+                ExprKind::Name(name) if name == "range" => Some(args),
+                _ => None,
+            },
+            _ => None,
+        };
+        // The length, and each element's place if this is not a range.
+        let (len, items) = if let Some(args) = range {
+            let Some(end) = self.only("range", args, iter.span) else {
+                return;
+            };
+            let end = self.scalar(end, &USIZE_TY);
+            (self.constant_or_local(end), None)
+        } else {
+            let value = self.loc(iter).value;
+            if value.ty == Ty::Error {
+                return;
+            }
+            let ty = value.ty.display(self.db);
+            let Some((view_ty, view)) = self.view_all(value, iter.span) else {
+                self.error(iter.span, format!("a `{ty}` cannot be looped over"));
+                return;
+            };
+            let Ty::Slice(element) = &view_ty else { return };
+            if !element.is_copy(self.db) {
+                let message = format!(
+                    "`{}` is not Copy; loop over `range(len(..))` instead",
+                    element.display(self.db)
+                );
+                self.error(iter.span, message);
+                return;
+            }
+            let all = self.new_view(Label::Loop, &view_ty);
+            self.set_view(all.at.local, all.root, view);
+            (all.len, Some((all.at, all.root, (**element).clone())))
+        };
+        let next = Place::local(self.local(Local::Scalar(USIZE)));
+        self.out.push(Stmt::Assign(next.clone(), usize_(0)));
+        let at = expr(USIZE, M::Load(next.clone()));
+        self.stmt_loop(|l| {
+            let end = l.flow.clone();
+            let broken = l.loops.pop().expect("`stmt_loop` pushed it");
+            l.loops.push(broken.join(end));
+            if let Some((_, root, _)) = &items {
+                let path = Path::root(*root);
+                l.events.push(Event::Read(path, iter.span));
+            }
+            l.break_unless(compare(CompareOp::Lt, &at, &len));
+            let value = match items {
+                None => {
+                    // The body may change its variable, but not the count.
+                    Value::scalar(USIZE_TY, at.clone())
+                }
+                Some((items, _, element)) => {
+                    let stride = l.size(&element).size;
+                    l.read(element, advance(&items, &at, stride), None)
+                }
+            };
+            l.set(name, target.span, None, value, iter.span);
+            let after = arithmetic(Op::Add, &at, &usize_(1));
+            l.out.push(Stmt::Assign(next, after));
+            l.block(body);
+        });
+    }
+
+    /// Reads `value` now, into a local nothing else changes.
+    fn constant_or_local(&mut self, value: mir::Expr) -> mir::Expr {
+        if is_const(&value) {
+            return value;
+        }
+        let place = Place::local(self.local(Local::Scalar(value.ty)));
+        let load = expr(value.ty, M::Load(place.clone()));
+        self.out.push(Stmt::Assign(place, value));
+        load
+    }
+}

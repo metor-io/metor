@@ -1,0 +1,425 @@
+# A compiled Python dialect for metor
+
+Status: milestones 1 to 3, matrices, logging, generic functions, and `@extern` are built, 2026-12-25. Packs run as WASM or as machine code. The rest is a proposal. `metor-lang` is a placeholder name.
+
+A small, statically typed language that parses as Python and compiles to WASM and machine code. It has no garbage collector, no GIL, and no CPython semantics to preserve. It starts as a way to write metor systems, and later becomes the language that wires them together.
+
+Everything in [`samples/`](samples) uses the syntax below. The samples pass stock ty with our stubs, and their logic passes ported Rust tests (see [Checks](#checks)).
+
+## Decided
+
+| Area | Decision |
+|---|---|
+| Syntax | Valid Python 3.14, parsed by `ruff_python_parser`. Files need not run under CPython |
+| Types | Our own checker. ty runs in editors and CI through our stubs, never in the compiler |
+| Incrementality | Salsa from the start |
+| WASM | Emitted directly with `wasm-encoder`. This is the path that must be fast |
+| Machine code | LLVM, linked in behind an optional Cargo feature |
+| Ownership | Types move by default. Scalars and `@derive(Copy)` types copy |
+| Borrows | Read-only by default, `Mut[T]` exclusive, `Own[T]` owning. Methods mark `self` with `@mut` or `@own`. Never stored |
+| Stored references | `Pool[T]` and `Handle[T]` |
+| Integers | Explicit widths. `int` exists only at compile time. Overflow wraps |
+| Failures | Returned as unions. No exceptions and no shorthand |
+| Systems | Calling one builds a node. `run` steps one in a test |
+| Config | `target.py` is an ordinary program, run as WASM. No comptime |
+| Build output | A bundle per target. Static linking is a later decision |
+| Files | `.py`, with a project file marking the dialect |
+| Native loops | Trusted, as Rust packs are. No iteration limit |
+| Units | Telemetry metadata, not checked |
+| Library | Small and our own. Everything else is Rust over FFI |
+| First milestone | One metor system, compiled to WASM and called from Rust |
+
+## Goals and non-goals
+
+- Interactive WASM compiles. metor-expr is the bar: about 0.2 ms for a two-line function and 13 ms for 10,000 synthetic lines.
+- C-layout structs shared with Rust.
+- Memory safety without a collector or lifetime annotations.
+- A compiler small enough for a few people to hold in their heads.
+
+Not goals: running existing Python, the standard library, or CPython's threads. Refinement types come later, but nothing here should block them.
+
+## The language
+
+### Values
+
+```python
+@derive(Copy)
+@dataclass
+class MessageId:
+    cls: u8
+    id: u8
+```
+
+- A class is a struct with C layout, fields in declaration order. There is no inherited data and no dynamic attribute.
+- `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are. `Tensor` and `Matrix` always are.
+- Scalars: `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`, `bool`. Nothing converts implicitly except a literal that fits: `u8 + u16` is an error, and `u16(x)` converts as Rust's `as` does. An integer keeps its low bits; a float clamps to the limits, with NaN becoming 0. A constant literal that does not fit is a compile error.
+- `+ - *`, negation and `//` wrap on overflow, as Rust's release builds do. A constant that overflows is a compile error. `/` is for floats only; `//` floors, and traps on zero.
+- `Enum` is stored as the smallest unsigned integer that fits.
+- A union of structs is a tagged union, taken apart with `match`. `T | None` is the optional type.
+- A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
+- `Slice[T]` views any number of elements, `FixedList[T, Literal[N]]` holds up to `N` inline, and `xs[a:b]` is a slice. A range that is out of order or past the end traps, where Python would clamp it.
+- `type Name = ...` names a type or a size.
+- `==` compares dataclasses, tuples, and tensors part by part, up to 16 elements.
+- A plain class has an `__init__`, which must set every field before it reads one or uses `self`.
+- Locals may be reassigned but not change type.
+
+### Matrices
+
+`Matrix[f64, Literal[2], Literal[6]]` has two rows and six columns, stored row by row as nox does. The prelude names `Mat3` and `Mat6`. Shapes are checked when compiling.
+
+```python
+def update(p: Mat6, h: Observation, r: Mat2) -> Mat6 | None:
+    s_inv = inverse(h @ p @ transpose(h) + r)
+    if s_inv is None:
+        return None
+    ...
+```
+
+- `@` multiplies by a matrix or a tensor. `+`, `-`, negation, and scaling with `* k` and `/ k` work on tensors too. `*` between two matrices is an error.
+- `m[0, 1]` reads or writes an element, and traps outside the matrix.
+- `transpose`, `inverse`, `cholesky`, `diag`, `outer`, `skew`, `from_rows`, and `norm`. `inverse` and `cholesky` give `None` when there is no answer.
+- `m.rows`, `m.cols`, and `len(v)` are constants.
+- `eye()` and `zeros()` take their size from where they are used, as in `eye() - k @ h`.
+- There are no slices of a matrix yet, such as `p[0:3, 3:6]`.
+
+See [`samples/kalman.py`](samples/kalman.py).
+
+### Generic functions
+
+```python
+def update[M: int](p: Mat6, h: Matrix[f64, M, Literal[6]], r: Matrix[f64, M, M]) -> Mat6 | None: ...
+def norm[T: (f32, f64), N: int](v: Tensor[T, N], /) -> T: ...
+def last[T](xs: Slice[T], otherwise: T) -> T: ...
+```
+
+- `N: int` is a size, such as `Literal[3]`. `T: (f32, f64)` is one of the types listed. A bare `T` is any type, so a body can only borrow, move, and `copy` it.
+- Each set of types and sizes compiles to its own version, and only the versions used are compiled.
+- A call never names them. They come from the arguments, then from the type the result is used as, then from literals.
+- A body is checked where it is written, even if nothing calls it: once for each listed type, with stand-ins for sizes and for a bare `T`. What only one version gets wrong, such as `v[2]` when `N` is 2, is reported with that version's name.
+- `N` is a type, not a value, because ty treats it so. Read a size with `len(v)`, `m.rows`, or `m.cols`.
+- Functions and methods can be generic. Classes, `type` aliases, and systems cannot yet.
+
+### The prelude
+
+[`src/prelude.py`](../src/prelude.py) holds what every module sees without importing it: `Mat3`, `norm`, `cross`, `inverse`, and others, in the dialect itself. A module's own names come first. A few things stay in the compiler because no signature describes them, or because they emit one instruction: `dot`, `vec3`, `quat`, `from_rows`, `eye`, `zeros`, `len`, `copy`, `range`, `sqrt`, `clamp`, conversions, and `log`.
+
+### Logging
+
+```python
+log.info("mode changed", to=mode.mode)
+```
+
+`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, a tensor or matrix of up to 16 elements, or literal text. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
+
+### Ownership
+
+| Written | Means |
+|---|---|
+| `x: T` | Read-only borrow. A copy if `T` is `Copy` |
+| `x: Mut[T]` | Exclusive borrow |
+| `x: Own[T]` | The callee takes `x` |
+| `-> T` | The caller owns the result |
+| `-> Slice[T]` | A view into some borrowed argument. `-> Ref[T]` will be the same for one value |
+
+Methods mark `self` with a decorator instead of an annotation:
+
+```python
+def payload(self) -> Slice[u8]: ...             # read-only borrow
+
+@mut
+def push(self, data: Slice[u8]) -> bool: ...    # exclusive borrow
+
+@own
+def finish(self) -> Report: ...                 # takes `self`
+```
+
+The decorator covers `self` only; other parameters still use `Mut[T]` and `Own[T]`. Annotating `self` is an error, so there is one spelling. `__init__` needs no decorator: it always writes to `self`.
+
+`b = a` moves unless the type is `Copy`; using `a` afterwards is an error. Only whole values move: `b = a.part` is an error that suggests `copy(..)`. `copy(a)` copies explicitly. Values are dropped at the end of their scope.
+
+A borrow lives in a local or a parameter, or is returned. It cannot go into a field, a container, or a closure that outlives the call. A returned view counts as borrowing *every* borrowed argument, so no annotation is needed to say which.
+
+A loan lasts until the last use of the view that holds it, so there are no lifetimes to write. Two rules keep call order out of the way:
+
+- `Mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
+- Operands and arguments are read left to right. In `p.x + bump(p)`, `p.x` is the value from before the call.
+
+[`samples/rejected.py`](samples/rejected.py) lists thirteen errors the compiler must report, and the tests check each message. [`samples/rejected_config.py`](samples/rejected_config.py) holds one more, which waits for config.
+
+### Failure
+
+- Expected failures are values: `def decode_pvt(p: Slice[u8]) -> Pvt | BadLength`.
+- Bugs trap: a bad index, an integer division by zero, a stack overflow. Arithmetic and conversions never do, except that division, so check untrusted numbers before computing with them, not after. A trap ends that system, not the process.
+- There is no `raise`, `try`, or shorthand for passing an error up. Either could be added later as sugar for the union form.
+- An infinite loop runs out of fuel in WASM. In native code nothing stops it.
+
+### Systems
+
+```python
+@system
+def detumble(
+    ctx: Mut[Ctx[DetumbleState]],
+    *,
+    estimate: AttitudeEstimate,
+    mode: ModeCmd | None,
+    sensors: Sensors | None,
+    k_detumble: f64 = 0.00005,
+) -> MtqCmd | None: ...
+```
+
+- **Inputs** are the arguments whose type is a `Frame`. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
+- **Parameters** are the other arguments. Their defaults are written once, here.
+- **State** is `ctx.state`, statically sized. `ctx.now` is the cycle's time.
+- **Outputs** are the returned frames; `None` publishes nothing. Several outputs are a dataclass of frames.
+- A `Frame` starts with a `timestamp`, which defaults to `ctx.now`. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
+
+### Wiring
+
+Config is the same language. **Calling a system makes a node, and its result stands for the frames the node will publish:**
+
+```python
+estimate = s.add("nav", nav(sensors=sensors, gps=gps))
+out = s.add("ctrl", ctrl(estimate=estimate, gps=gps, mode=cmd, ...))
+```
+
+This is close to today's `target.py`, and it makes wiring ordinary typed calls. In ty's language server, passing `gps` as `sensors` is an error, and `estimate.` completes to the frame's fields. Neither needs generated stubs for systems written in the dialect. Rust packs appear as a stub derived from their manifest ([`samples/adcs_pack.pyi`](samples/adcs_pack.pyi)).
+
+`target.py` is an ordinary program. It compiles to WASM like any other module, and `metor` runs it under wasmi on the build machine. `Target`, `add`, and `publish` are library calls into Rust that fill in the coordinator's own config structs. There is no compile-time interpreter and no second set of evaluation rules.
+
+- **Ports are typed handles.** `nav(...)` returns a `Port[AttitudeEstimate]`, whose fields are ports too. Branching on one or doing arithmetic with it is therefore an ordinary type error. Our stubs show ty the plain frame type, so only our compiler reports it. Ports are `Copy` ids, so holding one does not borrow the `Target`.
+- **Config reads what the library offers.** The language has no I/O of its own. `env()` is an ordinary function in `metor.config`.
+- **Errors keep their line.** Wiring mistakes that types cannot catch appear when the program runs, so each config call passes its source location to Rust.
+- **Constants fold, and nothing more.** `HEADER_LEN + 2` is computed by the compiler. Lookup tables are not. If they are wanted later, a pure function can run through the same WASM path.
+
+Calling a system inside a system body is an error, because there is nothing to wire there.
+
+### Bundles
+
+`metor build` runs `target.py`, resolves the deployment, and writes one bundle per target:
+
+- the target's resolved config;
+- every pack it uses, native or WASM, dialect systems included;
+- a manifest with the triple, the pack ABI version, and a hash of each file.
+
+`metor run` accepts a bundle and needs no source, Python, or compiler. The vehicle flies the config that was checked, because `target.py` does not run again there. Resolution happens before bundling because it needs every target's packs, and a bundle carries only its own.
+
+This replaces the JSON that `metor build` writes today, which refers to packs by directory instead of carrying them. JSON remains as the config's saved form in a bundle, the handoff to child processes in `metor run`, and the parameters of Rust packs.
+
+**Deferred: linking a bundle into one static binary.** Pack crates already build as Rust libraries with a plain `pack()` function, and the coordinator builds from the same structs either way, so nothing here rules it out. It would make a target one file, and cost slower builds and live loading of code unknown at build time.
+
+### Testing systems
+
+`run` makes one instance of a system. Each call is one step, and state persists between steps:
+
+```python
+from metor.testing import run
+
+step = run(detumble)
+assert step(estimate=estimate, mode=None, sensors=None) is None
+assert step(estimate=estimate, mode=ModeCmd(mode=Mode.DETUMBLE), sensors=None) is not None
+assert step.state.mode == Mode.DETUMBLE
+```
+
+ty checks the arguments against the system's own signature. `step.now` sets the cycle's time. See [`samples/test_systems.py`](samples/test_systems.py).
+
+## What the samples showed
+
+1. **The no-stored-borrows rule survives the UBX parser.** The Rust `next_message` returns a struct that borrows the buffer. The port is a cursor instead: `advance()` steps, and `payload()` lends the bytes. While the caller holds that view, `push` is a compile error, so it is as safe as the Rust. The compiled port gives the same messages as the Rust on fuzzed streams.
+2. **It is not free.** Rust's `NavSat<'a>` iterator holds a payload, so it would have to become an indexed function. If this comes up often, add `@view` structs that may hold borrows but not be stored themselves. That only accepts more programs, so it can wait.
+3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
+4. **`self: Mut[Self]` was the noisiest part.** Three of the deframer's five methods needed it, so methods now use `@mut`.
+5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
+6. **Optional outputs inside a dataclass of frames do not type well in ty.** Our stubs drop the `None` from a single `Frame | None` output, so its port has the frame's type, but cannot do that per field. No sample needs it yet.
+7. **ty misses some things our checker must catch**: everything in `rejected.py`, and connecting a feedback loop to the wrong frame type.
+
+## The compiler
+
+```
+source → items → lower and check ─┬→ borrow check
+                                  └→ MIR ─┬─ wasm-encoder ─→ systems, target.py
+                                          └─ LLVM (feature) ─→ systems
+```
+
+One crate, one module per stage. Split it when something outside needs a part.
+
+### Salsa queries
+
+| Query | Key | Reruns when |
+|---|---|---|
+| `items` | file | the text changes |
+| `signature`, `class`, `layout` | definition | its own head, or a type it names, changes |
+| `lower` | function | its body, or a head it uses, changes. Includes the borrow check |
+| `code` | function | its MIR changes |
+| `link` | file | any `code` it holds changes |
+
+`items` parses with ruff and rebuilds the tree in our own types, with positions relative to each definition. `lower` checks a body and emits MIR in one pass; split it when an editor needs typed expressions without MIR. A constant is lowered again wherever it is used, so its readers rerun when it changes. A method is a definition of its own, named `Class.method`, so editing one recompiles only it. A generic function is keyed by its types and sizes too, so each version is a query of its own.
+
+Two rules keep this effective:
+
+- **Bodies depend on signatures, never on other bodies.** Signatures are therefore always written in full. Inlining is the exception: it reads callee MIR, and `code` then depends on it.
+- **No absolute positions outside `items`.** Later stages name syntax by an id relative to its definition, so adding a line at the top of a file does not invalidate everything below. Diagnostics turn ids into spans at the end.
+
+Salsa's fixed cost turned out to be small. Median times from `examples/compile_time.rs`, on x86-64:
+
+| Source | Cold | After an edit |
+|---|---|---|
+| Two lines | 0.063 ms | 0.004 ms |
+| `detumble.py` and its contracts | 0.19 ms | 0.049 ms |
+| `ubx.py`, 193 lines | 0.34 ms | 0.14 ms |
+| 1,000 functions, 10,000 lines | 9.2 ms | 5.2 ms |
+
+A new compiler parses the prelude first, which is about 0.05 ms of each cold time. About half of the last edit is ruff reparsing the whole file.
+
+### MIR
+
+- Machine scalars, addresses, and copies, all explicit. Types are gone by then.
+- Structured: `if`, `loop`, `break`, `continue`, `return`, and no `goto`. Python cannot write anything else, and WASM emission becomes a walk.
+- Not SSA. LLVM builds its own, and WASM has locals.
+- We own layout, bounds checks, inlining, and constant folding, because the WASM path has no optimizer behind it.
+
+### The borrow checker
+
+Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 440 lines, against an estimate of 1,500–3,000, because views are the only thing that can hold a loan and there are no regions to infer.
+
+It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A function with no loans or moves skips it.
+
+### Backends
+
+**WASM.** No linker and no toolchain. Output stays within what wasmi is configured to accept: 32-bit memory, and one table. Only libraries use SIMD; the compiler emits none itself.
+
+**nox does the matrix work.** Products, transposes, inverses, and Cholesky factors are nox functions, which the prelude names with `@extern`. They are compiled once into `src/kernels.wasm` by `scripts/regen-kernels.sh`. The linker copies in only what a program reaches. The kernels make the same calls to faer as nox does, at sizes known when they run. faer always uses SIMD on WASM, so wasmi is built with its `simd` feature. A program that multiplies matrices grows by about 45 KB, and reserves 1 MiB of memory that faer needs for products larger than 16×16. Work on each element is emitted directly.
+
+**LLVM.** Behind a `native` feature, so the panel never builds it. It needs LLVM 21, which `nix develop .#native` has. `Compiler::compile_native` gives an object file for x86-64 or aarch64, and `Compiler::jit` loads the code into the process. It builds a whole module each time, with no Salsa queries of its own. An optimized build of `detumble.py` takes 9 ms and an unoptimized one 1.3 ms, against 0.2 ms for WASM.
+
+**Both take the same MIR.** `usize` is 32 bits on every machine, and an address in memory takes 8 bytes, so layouts and results do not depend on the target. `step` and the log's record function are MIR too, in `entry.rs`.
+
+**They agree.** With the `native` feature, every call in the tests runs in wasmi, unoptimized, and optimized, and the results, memory, logs, and traps must match to the bit. Four things may differ: which NaN it is, padding, how deep a recursion can go, and the last bits of what faer computes, because it picks its instructions for each machine. Code the compiler emits has no fast-math and no fused multiply-add.
+
+**A trap is a status.** In WASM a trap is `unreachable`. A machine's trap would stop the whole flight process, so each native function returns a status that its callers pass on: an index or length out of range, a division by zero, or a full stack. Neither backend says where yet, because MIR does not record it.
+
+**Nothing is global.** Each native call takes a `Context`, from `native.rs`, which holds the stack limit and the log's address. Two instances of a system can so run on two threads. A call may use 256 KiB of its thread's stack.
+
+### Rust FFI
+
+- Pass pointers, never structs by value. By-value conventions differ per target, and the compiler would have to reimplement each one.
+- Return a status and never unwind. Whoever allocates frees. A native `f` is exported as `f.call(context, out, args...) -> status`.
+- A `Slice` argument is two values, an address and a length. In memory it is an address in 8 bytes, then a `u32`. A result that is not a scalar, a slice included, goes to an address passed first.
+- A union is its largest class, then a byte with the index of the one that is there. An optional is its value, then a byte that is 1 if it is there. A `FixedList` is a `u32` length, then its elements.
+- Both sides assert size and field offsets from one manifest. Start by reading types from Rust derives, and later generate Rust from the dialect.
+- `@extern` calls Rust that way today. See below.
+- The rings stay in Rust, where Kani, Loom, and Miri cover them. A Rust adapter calls:
+
+```c
+/* 0: ran. 1: a required input has no sample. */
+uint32_t NAME.step(void *state, int64_t now_us, const void *params,
+                   const void *const *inputs,   /* null: no sample */
+                   void *const *outputs, uint32_t *written_mask);
+void NAME.init(void *state);       /* writes the default state */
+void NAME.params(void *params);    /* writes the default parameters */
+```
+
+The adapter also checks enum and `bool` bytes, on inputs and parameters, so a body never sees an invalid `Mode`.
+
+### Calling Rust
+
+```python
+@extern("filters.median")
+def median(xs: Slice[f64]) -> f64 | None: ...
+```
+
+```rust
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn median(out: *mut f64, xs: *const f64, len: usize) -> bool { ... }
+```
+
+The name is a library and one of its functions. The linker copies that function, and what it calls, into the module. Checking the declaration compares its WASM types with the library's. It cannot see that a pointer points to the right type; that is the declaration's promise.
+
+| Written | Rust |
+|---|---|
+| A scalar | The same scalar. An enum is its integer |
+| Anything else, `Mut[T]` included | A pointer |
+| `usize` | `usize`, though a field in a struct is a `u32` |
+| `Slice[T]` | A pointer and a `usize` length |
+| `-> T`, not a scalar | An `out` pointer, passed first |
+| `-> T \| None` | An `out` pointer, passed first, and a `bool` that says whether it was written |
+| `N: int` | A `usize` after the other arguments, in order |
+| `T: (f32, f64)` | A function for each, named `inverse_f32` and `inverse_f64` |
+
+A library is a crate, listed in the pack's `pyproject.toml`. `metor pack dev` builds it, for WASM and, if the pack is native, as machine code:
+
+```toml
+[tool.metor.pack.libraries]
+filters = { crate = "../filters" }
+```
+
+A string there names a WASM module that is already built, which needs no Rust toolchain. Build that as a `cdylib` for `wasm32-unknown-unknown` with `RUSTFLAGS="-C link-arg=--emit-relocs"`. That makes `wasm-ld` list every place that holds an index or an address, so our linker can put functions, constants, and function pointers anywhere. Do not strip it with `strip = true`, or run `wasm-opt` on it. An ordinary `std` crate works, with these limits:
+
+- **No heap.** A function that can reach the allocator is refused where `@extern` names it. The rest of the library still works.
+- **A panic only traps, in WASM.** Its message is not formatted, which is what would need the heap. In a native pack a panic stops the whole process, because Rust aborts where a panic would leave an `extern "C"` function. A library for flight must not panic, or must catch it.
+- **It holds no state that matters.** Statics work, but live slots and replay do not know about them.
+
+### Packs
+
+A project of dialect files becomes a metor pack without a crate:
+
+```toml
+[tool.metor.pack]
+id = "fsw"
+source = "src"      # a directory of .py files; its subdirectories are not read
+```
+
+`metor pack dev` compiles every `@system` there into one WASM module and writes the same typed stubs as for a Rust pack. `metor run` and `metor watch` rebuild it when its source changes. In `target.py` it needs no `fsw.wasm(PACK)`, unless it is also native.
+
+The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `metor.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
+
+- **Ports.** An input is named after its parameter, and an output after its frame's class in snake case. Every system also has a `log` output.
+- **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: a tensor is one component, an array is one per element, and a `bool` is a `u8`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
+- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frame. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
+- **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
+- **A trap or running out of fuel** logs a fault and ends that system only.
+- **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
+
+**Native packs.** `native = true` in that table also compiles the pack to machine code. `target.py` then runs it natively, and `fsw.wasm(PACK)` picks the module instead, as for a Rust pack.
+
+- **What it takes.** Building needs a `metor` with the `lang-native` feature, which links LLVM, and a C linker. It builds for the machine that `metor` runs on. Running needs none of these.
+- **nox stays in the host.** The pack calls it through a table in `Context`, so matrices need no Rust toolchain. The manifest lists the functions a pack uses, and a host that lacks one refuses the pack.
+- **The host does the same work.** The library exports its manifest as `metor.manifest`. One `LangStep` runs both forms, so inputs, parameters, logs, live slots, and stored artifacts do not differ. `metor pack dev` checks that both describe the same systems.
+- **There is no sandbox.** Machine code has no fuel or memory limit: an endless loop hangs the target, and a wrong `@extern` can corrupt the process. An index out of range, a division by zero, and a full stack still end only their system.
+
+### ty
+
+Our checker may reject more than ty. ty must never reject what we accept. CI should run every accepted sample and test through a pinned ty with [`typeshed/`](typeshed), so a ty release cannot break a user's build.
+
+## Milestones
+
+1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: several outputs from one system, trap locations, and shifts.
+2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, looping over elements that are not `Copy`, methods on enums, and names inside a `|` pattern.
+3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
+   **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.
+   **Generic functions, `@extern`, and the prelude. Done.** Matrix functions are ordinary declarations now, with the same bits as before. Not included: generic classes, and inlining small functions such as `cross`.
+4. **LLVM. Started.** The backend and native packs are done, on x86-64 and aarch64. The aarch64 code has run only under qemu, where `detumble.py` and random arithmetic give the same bytes as on x86-64. Native packs have run only on x86-64 Linux. Not done: building for another machine, Cortex-M, and trap locations.
+5. **Shared definitions.** Contracts written once, with Rust generated from them.
+6. **Config.** Strings, lists, a heap, and `metor.config` in Rust. Done when `target.py` gives the same resolved config as today's.
+7. **Bundles.** `metor build` writes them and `metor run` accepts them. This does not depend on the dialect, so it can come at any time.
+
+`Pool`, `Handle`, `list`, and a heap wait until something needs them; milestones 1 to 4 do not. metor-expr stays as it is, and could later become a profile of this compiler without allocation or imports.
+
+## Checks
+
+Run from this directory. `uv` provides ty, ruff, and Python.
+
+| Command | Checks |
+|---|---|
+| `cargo test -p metor-fsw-3 --test lang` | Dialect packs in the real host: frames against Rust ones, parameters, faults, limits, slots, and `metor pack dev` |
+| `cargo test -p metor-lang` | The compiler: samples against Rust, integers against exact arithmetic, evaluation order, refused programs, and what an edit reruns |
+| `cargo test -p metor-lang --features native`, in `nix develop .#native` | The same, with every call also compared with machine code |
+| `uvx ty@1.5.0 check` | The samples type-check against our stubs |
+| `uv run --no-project -p 3.14 python -B check/test_samples.py` | The ported UBX, NAV-PVT, and dipole tests pass, with wrapping integers |
+| `uv run --no-project -p 3.14 python check/lsp.py` | What an editor shows |
+| `uvx ruff check samples check && uvx ruff format --check samples check` | Lint and format |
+
+`test_samples.py` runs under CPython with a shim, so it tests logic only. It cannot check ownership; the compiler's own tests do. Nothing yet checks `target.py`'s output.
+
+## Research
+
+[Backends](research/backend.md), [memory models](research/memory.md), [ruff and ty](research/ty.md), [metor's needs](research/metor.md), [prior art](research/prior-art.md), [Imre](research/imre.md). They record the evidence as gathered on 2026-12-24. Where they disagree with this document, this document wins: `backend.md` recommends Cranelift, and `ty.md` advises against starting with Salsa.

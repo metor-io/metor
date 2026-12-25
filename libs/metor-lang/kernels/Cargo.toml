@@ -1,0 +1,25 @@
+[package]
+name = "metor-lang-kernels"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The nox kernels that metor-lang links into the modules it compiles"
+
+# It builds for wasm32-unknown-unknown and nothing else, so it is outside the
+# root workspace. `scripts/regen-kernels.sh` builds it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["linalg"] }
+nox = { path = "../../nox", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

@@ -1,0 +1,11 @@
+[environment]
+python-version = "3.14"
+typeshed = "typeshed"
+root = ["samples"]
+
+[src]
+include = ["samples"]
+
+[rules]
+# An extern function has no body. The compiler refuses `...` in any other.
+invalid-implicit-return-in-function-with-stub-body = "ignore"

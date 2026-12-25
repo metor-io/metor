@@ -1,0 +1,681 @@
+//! Lowers calls, and what they build.
+
+use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, is_literal, payload};
+use crate::borrow::{Event, Label, Moved, Path, RootKind};
+use crate::db::{Def, Instance, resolve};
+use crate::mir::{Arg, Callee, Local, Op, Place, Scalar, Stmt};
+use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
+use crate::types::{F64, Float, Int, Mode, Param, Ty, class, layout, signature};
+
+/// What a call binds arguments to: a parameter or a field.
+struct Slot<'a> {
+    name: &'a str,
+    default: Option<&'a syntax::Expr>,
+    keyword_only: bool,
+}
+
+/// A call being lowered.
+struct Call<'db> {
+    name: &'db str,
+    /// Returns a view.
+    lends: bool,
+    /// Has a `Mut` parameter.
+    changes: bool,
+    /// Each argument, where it was lowered, and its type if it is a place that
+    /// the callee must see as a copy.
+    passed: Vec<(Arg, Mark, Option<Ty<'db>>)>,
+    /// What to lend to `Mut` parameters, and to which views.
+    mutable: Vec<(u32, Path, Span)>,
+    /// Views that the call uses, or that its result may look into.
+    holders: Vec<u32>,
+}
+
+impl<'db> Lower<'db> {
+    pub(super) fn call(
+        &mut self,
+        func: &syntax::Expr,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+    ) -> Value<'db> {
+        let name = match &func.kind {
+            ExprKind::Name(name) => name,
+            ExprKind::Attr(base, name) => {
+                return self.method_call(base, name, args, span, want, to.zip(want));
+            }
+            ExprKind::Error => return Value::error(),
+            _ => return self.error(func.span, "only a function or a method can be called"),
+        };
+        if self.vars.iter().any(|var| var.name == *name) {
+            return self.error(func.span, format!("`{name}` is a variable, not a function"));
+        }
+        let to = to.zip(want);
+        let Some(def) = resolve(self.db, self.file, name.clone()) else {
+            return self.builtin(name, args, span, want, to);
+        };
+        match def.head(self.db) {
+            Head::Function(head) if head.system => self.error(
+                span,
+                "calling a system builds a node, which only a config can do",
+            ),
+            Head::Function(_) => self.invoke(def, None, args, span, want, to),
+            Head::Class(head) if head.kind == ClassKind::Enum => {
+                self.error(span, format!("use a member of `{name}`"))
+            }
+            Head::Class(_) => {
+                let ty = Ty::Struct(def);
+                let to = self.target(&ty, to);
+                // Temporaries aside, whatever moves here moves to where it goes.
+                self.construct(def, args, span, &to);
+                Value::owned(ty, to)
+            }
+            Head::Alias(_) => self.error(func.span, format!("call the class `{name}` stands for")),
+            Head::Const { .. } => {
+                self.error(func.span, format!("`{name}` is a constant, not a function"))
+            }
+        }
+    }
+
+    /// Matches arguments to slots, reporting what does not match.
+    fn bind<'a>(
+        &mut self,
+        slots: &[Slot<'_>],
+        args: &'a [syntax::Arg],
+        span: Span,
+    ) -> Vec<Option<&'a syntax::Expr>> {
+        let mut bound = vec![None; slots.len()];
+        for (i, arg) in args.iter().enumerate() {
+            let slot = match &arg.name {
+                Some(name) => slots.iter().position(|slot| slot.name == name),
+                None => (slots.get(i).is_some_and(|slot| !slot.keyword_only)).then_some(i),
+            };
+            match (slot, &arg.name) {
+                (Some(slot), _) if bound[slot].is_none() => bound[slot] = Some(&arg.value),
+                (Some(slot), _) => {
+                    let message = format!("`{}` is given twice", slots[slot].name);
+                    self.error(arg.value.span, message);
+                }
+                (None, Some(name)) => {
+                    self.error(arg.value.span, format!("there is no `{name}`"));
+                }
+                (None, None) if i < slots.len() => {
+                    let message = format!("write `{}=`", slots[i].name);
+                    self.error(arg.value.span, message);
+                }
+                (None, None) => {
+                    self.error(arg.value.span, "too many arguments");
+                }
+            }
+        }
+        for (slot, bound) in slots.iter().zip(&bound) {
+            if bound.is_none() && slot.default.is_none() {
+                self.error(span, format!("`{}` is missing", slot.name));
+            }
+        }
+        bound
+    }
+
+    /// Matches arguments to a function's parameters.
+    pub(super) fn bind_params<'a>(
+        &mut self,
+        params: &[syntax::Param],
+        args: &'a [syntax::Arg],
+        span: Span,
+    ) -> Vec<Option<&'a syntax::Expr>> {
+        let slots: Vec<_> = params
+            .iter()
+            .map(|param| Slot {
+                name: &param.name,
+                default: param.default.as_ref(),
+                keyword_only: param.keyword_only,
+            })
+            .collect();
+        self.bind(&slots, args, span)
+    }
+
+    /// Lowers `base.name(..)`.
+    fn method_call(
+        &mut self,
+        base: &syntax::Expr,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        if let ExprKind::Name(ty) = &base.kind
+            && self.vars.iter().all(|var| var.name != *ty)
+            && self.ctx.as_ref().is_none_or(|ctx| ctx.name != *ty)
+        {
+            match resolve(self.db, self.file, ty.clone()) {
+                None if conversion(ty).is_some() => {
+                    return self.int_from_bytes(ty, name, args, span);
+                }
+                None if ty == "log" => return self.log_call(name, args, span),
+                Some(def) if matches!(def.head(self.db), Head::Class(_) | Head::Alias(_)) => {
+                    return self.error(span, "call a method on a value, not on its class");
+                }
+                _ => {}
+            }
+        }
+        let receiver = self.loc(base);
+        match &receiver.value.ty {
+            Ty::Struct(class) => {
+                let method = format!("{}.{name}", class.name(self.db));
+                match resolve(self.db, class.file(self.db), method) {
+                    Some(_) if name == "__init__" => {
+                        self.error(span, "only making a value calls `__init__`")
+                    }
+                    Some(def) => {
+                        self.invoke(def, Some((receiver, base.span)), args, span, want, to)
+                    }
+                    None => self.no_attribute(&receiver.value.ty.clone(), name, span),
+                }
+            }
+            Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
+            ty => self.no_attribute(&ty.clone(), name, span),
+        }
+    }
+
+    /// Calls `def`, on `receiver` if it is a method.
+    fn invoke(
+        &mut self,
+        def: Def<'db>,
+        receiver: Option<(Loc<'db>, Span)>,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        let skip = usize::from(receiver.is_some());
+        let Some(instance) = self.specialize(def, skip, args, span, want) else {
+            return Value::error();
+        };
+        let sig = signature(self.db, instance);
+        let name = def.name(self.db);
+        let name = name.split_once('.').map_or(name, |(_, method)| method);
+        let mut call = Call {
+            name,
+            // Only a call that returns a view can borrow for longer than it runs.
+            lends: matches!(sig.returns, Ty::Slice(_)),
+            changes: sig.params.iter().any(|param| param.mode == Mode::Mut),
+            passed: Vec::new(),
+            mutable: Vec::new(),
+            holders: Vec::new(),
+        };
+        let mut params = &sig.params[..];
+        if let Some((receiver, at)) = receiver
+            && let Some((this, rest)) = params.split_first()
+        {
+            params = rest;
+            self.pass_place(&mut call, receiver, this, at);
+        }
+        self.pass_all(&mut call, def, params, args, span);
+        self.finish_args(&mut call, span);
+        let ty = sig.returns.clone();
+        let result = match ty {
+            Ty::None | Ty::Error => None,
+            // A scalar comes back in a register, not through an address.
+            _ if ty.is_scalar() => Some(self.temp(&ty)),
+            _ => Some(self.target(&ty, to)),
+        };
+        let args = call.passed.into_iter().map(|(arg, ..)| arg).collect();
+        if matches!(def.head(self.db), Head::Function(head) if head.external.is_some()) {
+            self.call_external(instance, result.clone(), args);
+        } else {
+            self.out.push(Stmt::Call {
+                to: result.clone(),
+                callee: Callee::Def(instance),
+                args,
+            });
+        }
+        let Some(place) = result else {
+            return Value {
+                ty,
+                ..Value::none()
+            };
+        };
+        if let Ty::Slice(_) = ty {
+            let view = self.new_view(Label::Temp, &ty);
+            let load = |ty, place| expr(ty, M::Load(place));
+            self.out.push(Stmt::Point {
+                to: view.at.local,
+                address: load(Scalar::Address, place.clone()),
+            });
+            let len = Place::local(view.at.local + 1);
+            self.out
+                .push(Stmt::Assign(len, load(USIZE, place.at(VIEW_LEN))));
+            self.events.push(Event::View(view.root));
+            for from in call.holders {
+                let holder = view.root;
+                self.events.push(Event::Join { holder, from });
+            }
+            return Value {
+                ty,
+                kind: Kind::View(view),
+                path: None,
+            };
+        }
+        if ty.is_scalar() {
+            return self.read(ty, place, None);
+        }
+        Value::owned(ty, place)
+    }
+
+    /// Lowers a call's arguments after `self`.
+    fn pass_all(
+        &mut self,
+        call: &mut Call<'db>,
+        def: Def<'db>,
+        params: &[Param<'db>],
+        args: &[syntax::Arg],
+        span: Span,
+    ) {
+        let slots: Vec<_> = params
+            .iter()
+            .map(|param| Slot {
+                name: &param.name,
+                default: param.default.as_ref(),
+                keyword_only: param.keyword_only,
+            })
+            .collect();
+        let bound = self.bind(&slots, args, span);
+        for (param, bound) in params.iter().zip(bound) {
+            match (bound, &param.default) {
+                (Some(arg), _) => self.pass(call, arg, param),
+                (None, Some(default)) => {
+                    self.elsewhere(def.file(self.db), |l| l.pass(call, default, param));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    /// Settles arguments against each other, then lends out the `Mut` ones.
+    ///
+    /// These are lent last so that `d.skip(d.consumed)` can read `d` first.
+    fn finish_args(&mut self, call: &mut Call<'db>, span: Span) {
+        if call.changes {
+            // The callee could change a `Copy` argument through a `Mut` one,
+            // and it was promised a copy.
+            self.effects += 1;
+        }
+        let mut passed = std::mem::take(&mut call.passed);
+        for (arg, mark, copied) in passed.iter_mut().rev() {
+            match arg {
+                Arg::Value(value) => self.settle_expr(*mark, value),
+                Arg::Address(place) | Arg::Optional { place, .. } => {
+                    if let Some(ty) = copied
+                        && self.effects != mark.effects
+                    {
+                        *place = self.snapshot(*mark, place.clone(), ty);
+                    }
+                    for index in &mut place.indices {
+                        self.settle_expr(*mark, &mut index.index);
+                    }
+                }
+                Arg::Pointer(_) | Arg::Null | Arg::Site(_) => {}
+            }
+        }
+        call.passed = passed;
+        for (holder, path, at) in std::mem::take(&mut call.mutable) {
+            self.events.push(Event::Lend {
+                holder,
+                path,
+                mutable: true,
+                span: at,
+            });
+        }
+        // Every loan lasts until the call.
+        for holder in &call.holders {
+            let path = Path::root(*holder);
+            self.events.push(Event::Read(path, span));
+        }
+    }
+
+    /// Lowers an argument as `param` takes it.
+    fn pass(&mut self, call: &mut Call<'db>, arg: &syntax::Expr, param: &Param<'db>) {
+        let ty = &param.ty;
+        if *ty == Ty::Error {
+            self.value(arg, None, None);
+            return;
+        }
+        if ty.is_scalar() {
+            let value = self.scalar(arg, ty);
+            call.passed.push((Arg::Value(value), self.mark(), None));
+            return;
+        }
+        if let Ty::Slice(_) = ty {
+            if let Some(View { at, len, root }) = self.view(arg, ty) {
+                let at = Arg::Value(expr(Scalar::Address, M::Address(at)));
+                call.passed.push((at, self.mark(), None));
+                call.passed.push((Arg::Value(len), self.mark(), None));
+                call.holders.push(root);
+            }
+            return;
+        }
+        if param.mode == Mode::Mut {
+            let loc = self.loc(arg);
+            return self.pass_place(call, loc, param, arg.span);
+        }
+        let took = Moved::Call(call.name.into());
+        let outer = std::mem::replace(&mut self.destination, took);
+        let value = self.value(arg, Some(payload(ty)), None);
+        if param.mode == Mode::Own {
+            self.pass_owned(call, value, ty, arg.span);
+        } else {
+            self.pass_borrowed(call, value, ty, arg.span);
+        }
+        self.destination = outer;
+    }
+
+    /// Passes a place to a `Mut` parameter, or to any `self`.
+    fn pass_place(&mut self, call: &mut Call<'db>, loc: Loc<'db>, param: &Param<'db>, span: Span) {
+        let ty = &param.ty;
+        if loc.value.ty != *ty {
+            self.mismatch(span, ty, &loc.value.ty);
+            return;
+        }
+        let Kind::Memory { place, owned } = &loc.value.kind else {
+            return;
+        };
+        match param.mode {
+            Mode::Own => {
+                let took = Moved::Call(call.name.into());
+                let outer = std::mem::replace(&mut self.destination, took);
+                self.touch(&loc.value, span);
+                self.pass_owned(call, loc.value, ty, span);
+                self.destination = outer;
+                return;
+            }
+            Mode::Mut if !owned => {
+                if let Some(reason) = self.refusal(&loc) {
+                    let (name, ty) = (call.name, ty.display(self.db));
+                    let reason = reason.split(';').next().unwrap_or_default();
+                    let message = format!("`{name}` needs `Mut[{ty}]`, but {reason}");
+                    self.error(span, message);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        call.passed
+            .push((Arg::Address(place.clone()), self.mark(), None));
+        self.lend(call, &loc.value, param.mode == Mode::Mut, span);
+    }
+
+    /// Records that `value` is lent until the call, or for as long as the view
+    /// it returns is used.
+    fn lend(&mut self, call: &mut Call<'db>, value: &Value<'db>, mutable: bool, span: Span) {
+        let path = match &value.path {
+            Some(path) => path.clone(),
+            None if call.lends => {
+                let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
+                self.events.push(Event::Write(root, span));
+                Path::root(root)
+            }
+            None => return,
+        };
+        let holder = self.root(Label::Argument, &value.ty, RootKind::View);
+        self.events.push(Event::View(holder));
+        call.holders.push(holder);
+        if mutable {
+            call.mutable.push((holder, path, span));
+        } else {
+            self.events.push(Event::Lend {
+                holder,
+                path,
+                mutable,
+                span,
+            });
+        }
+    }
+
+    /// Hands `value` over. The callee may change it, so a `Copy` one is copied.
+    fn pass_owned(&mut self, call: &mut Call<'db>, value: Value<'db>, ty: &Ty<'db>, span: Span) {
+        let place = match &value.kind {
+            Kind::Memory { place, owned }
+                if value.ty == *ty && (*owned || !ty.is_copy(self.db)) =>
+            {
+                self.take(&value, span);
+                place.clone()
+            }
+            _ => {
+                let place = self.temp(ty);
+                self.store(&place, ty, value, span);
+                place
+            }
+        };
+        call.passed.push((Arg::Address(place), self.mark(), None));
+    }
+
+    /// Lends `value` to a read-only parameter.
+    fn pass_borrowed(&mut self, call: &mut Call<'db>, value: Value<'db>, ty: &Ty<'db>, span: Span) {
+        let inner = payload(ty);
+        let copied = match value.kind {
+            Kind::Memory { owned: false, .. } if ty.is_copy(self.db) => Some(value.ty.clone()),
+            _ => None,
+        };
+        let arg = match &value.kind {
+            Kind::Nothing if value.ty == Ty::Error => return,
+            Kind::Nothing if value.ty == Ty::None && ty != inner => Arg::Null,
+            Kind::Nullable(pointer) if value.ty == *ty => Arg::Pointer(*pointer),
+            Kind::Memory { place, .. } if value.ty == *inner => Arg::Address(place.clone()),
+            Kind::Memory { place, .. } if value.ty == *ty => Arg::Optional {
+                tag: self.size(inner).size,
+                place: place.clone(),
+            },
+            // Anything else that converts is built first. That includes an
+            // optional scalar, which is passed by address too.
+            _ => {
+                let place = self.memory_temp(inner);
+                self.store(&place, inner, value, span);
+                call.passed.push((Arg::Address(place), self.mark(), None));
+                return;
+            }
+        };
+        if !ty.is_copy(self.db) {
+            self.lend(call, &value, false, span);
+        }
+        call.passed.push((arg, self.mark(), copied));
+    }
+
+    /// Makes room for a `ty` in memory, even for a scalar.
+    fn memory_temp(&mut self, ty: &Ty<'db>) -> Place {
+        let size = self.size(ty);
+        Place::local(self.local(Local::Memory {
+            size: size.size,
+            align: size.align,
+        }))
+    }
+
+    /// Builds a class in `to`.
+    pub(super) fn construct(
+        &mut self,
+        def: Def<'db>,
+        args: &[syntax::Arg],
+        span: Span,
+        to: &Place,
+    ) {
+        let (class, layout) = (class(self.db, def), layout(self.db, def));
+        if layout.recursive {
+            return;
+        }
+        if class.kind == ClassKind::Plain {
+            return self.construct_plain(def, args, span, to);
+        }
+        let keyword_only = class.kind != ClassKind::Dataclass;
+        // `Ctx.now` is a default no expression in the class can name.
+        let now = ExprKind::Error;
+        let now = syntax::Expr { span, kind: now };
+        let slots: Vec<_> = class
+            .fields
+            .iter()
+            .map(|field| Slot {
+                name: &field.name,
+                default: match &field.default {
+                    None if field.ty == Ty::Timestamp && self.ctx.is_some() => Some(&now),
+                    default => default.as_ref(),
+                },
+                keyword_only,
+            })
+            .collect();
+        let bound = self.bind(&slots, args, span);
+        let slots = slots.iter().zip(&class.fields);
+        for (((slot, field), bound), offset) in slots.zip(bound).zip(&layout.offsets) {
+            let to = to.at(*offset);
+            match (bound, slot.default) {
+                (Some(arg), _) => self.lower_into(arg, &field.ty, &to),
+                (None, Some(default)) if *default == now => {
+                    if let Some(ctx) = &self.ctx {
+                        let now = expr(Scalar::I64, M::Load(Place::local(ctx.now)));
+                        self.out.push(Stmt::Assign(to, now));
+                    }
+                }
+                (None, Some(default)) => {
+                    self.elsewhere(def.file(self.db), |l| l.lower_into(default, &field.ty, &to));
+                }
+                (None, None) => {}
+            }
+        }
+        for &(offset, size) in &layout.padding {
+            self.out.push(Stmt::Zero {
+                at: to.at(offset),
+                size,
+            });
+        }
+    }
+
+    /// Builds a class by calling its `__init__`.
+    fn construct_plain(&mut self, class: Def<'db>, args: &[syntax::Arg], span: Span, to: &Place) {
+        let init = format!("{}.__init__", class.name(self.db));
+        let Some(init) = resolve(self.db, class.file(self.db), init) else {
+            return;
+        };
+        let sig = signature(self.db, Instance::plain(self.db, init));
+        let mut call = Call {
+            name: class.name(self.db),
+            lends: false,
+            changes: sig.params.iter().any(|param| param.mode == Mode::Mut),
+            passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
+            mutable: Vec::new(),
+            holders: Vec::new(),
+        };
+        let params = sig.params.get(1..).unwrap_or_default();
+        self.pass_all(&mut call, init, params, args, span);
+        self.finish_args(&mut call, span);
+        self.out.push(Stmt::Call {
+            to: None,
+            callee: Callee::Def(Instance::plain(self.db, init)),
+            args: call.passed.into_iter().map(|(arg, ..)| arg).collect(),
+        });
+    }
+
+    fn builtin(
+        &mut self,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        if let Some(ty) = conversion(name) {
+            return match args {
+                [arg] if arg.name.is_none() => self.convert(&arg.value, ty, span),
+                _ => self.error(span, format!("`{name}` takes one value")),
+            };
+        }
+        if let Some(value) = self.tensor_call(name, args, span, want, to) {
+            return value;
+        }
+        let ty = self.float_type(args, want);
+        let params: &[Ty<'db>] = match name {
+            "vec3" => &[F64, F64, F64],
+            "quat" => &[F64, F64, F64, F64],
+            "sqrt" => std::slice::from_ref(&ty),
+            "clamp" => &[ty.clone(), ty.clone(), ty.clone()],
+            "len" => return self.length(args, span),
+            "copy" => return self.copy_of(args, span, want),
+            "FixedList" => return self.empty_list(args, span, want, to),
+            "range" => return self.error(span, "`range` only works in a `for`"),
+            _ => return self.error(span, format!("no function is named `{name}`")),
+        };
+        if args.len() != params.len() || args.iter().any(|arg| arg.name.is_some()) {
+            let message = format!("`{name}` takes {} unnamed arguments", params.len());
+            return self.error(span, message);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(params) {
+            values.push((self.scalar(&arg.value, ty), self.mark()));
+        }
+        for (value, mark) in values.iter_mut().rev() {
+            self.settle_expr(*mark, value);
+        }
+        let values: Vec<_> = values.into_iter().map(|(value, _)| value).collect();
+        match (name, &values[..]) {
+            ("sqrt", [x]) => Value::scalar(ty, expr(x.ty, M::Sqrt(x.clone()))),
+            ("clamp", [x, lo, hi]) => {
+                let above = expr(x.ty, M::Binary(Op::Max, x.clone(), lo.clone()));
+                Value::scalar(ty, expr(x.ty, M::Binary(Op::Min, above, hi.clone())))
+            }
+            _ => {
+                let ty = Ty::Tensor(Float::F64, values.len() as u32);
+                let to = self.target(&ty, to);
+                for (i, value) in values.into_iter().enumerate() {
+                    self.out.push(Stmt::Assign(to.at(i as u32 * 8), value));
+                }
+                Value::owned(ty, to)
+            }
+        }
+    }
+
+    /// Which float `sqrt` or `clamp` works on: that of its first argument to
+    /// have a type, or else the one wanted.
+    fn float_type(&mut self, args: &[syntax::Arg], want: Option<&Ty<'db>>) -> Ty<'db> {
+        let args = args.iter().filter(|arg| !is_literal(&arg.value));
+        let mut types = args.map(|arg| self.probe(&arg.value));
+        let found = types.find(|ty| matches!(ty, Ty::Float(_)));
+        let wanted = want.filter(|ty| matches!(ty, Ty::Float(_)));
+        found.or(wanted.cloned()).unwrap_or(F64)
+    }
+
+    /// Lowers `u16(x)`.
+    fn convert(&mut self, arg: &syntax::Expr, ty: Ty<'db>, span: Span) -> Value<'db> {
+        if is_literal(arg) {
+            return Value::scalar(ty.clone(), self.scalar(arg, &ty));
+        }
+        let value = self.value(arg, None, None);
+        let (Kind::Scalar(inner), Ty::Int(_) | Ty::Float(_)) = (value.kind, &value.ty) else {
+            if value.ty == Ty::Error {
+                return Value::error();
+            }
+            let (from, to) = (value.ty.display(self.db), ty.display(self.db));
+            return self.error(span, format!("a `{from}` does not convert to `{to}`"));
+        };
+        let Some(scalar) = self.scalar_of(&ty) else {
+            return Value::error();
+        };
+        if scalar == inner.ty {
+            return Value::scalar(ty, inner);
+        }
+        Value::scalar(ty, expr(scalar, M::Convert(inner)))
+    }
+}
+
+pub(super) fn conversion(name: &str) -> Option<Ty<'static>> {
+    Some(match name {
+        "i8" => Ty::Int(Int::I8),
+        "i16" => Ty::Int(Int::I16),
+        "i32" => Ty::Int(Int::I32),
+        "i64" => Ty::Int(Int::I64),
+        "u8" => Ty::Int(Int::U8),
+        "u16" => Ty::Int(Int::U16),
+        "u32" => Ty::Int(Int::U32),
+        "u64" => Ty::Int(Int::U64),
+        "usize" => Ty::Int(Int::Usize),
+        "f32" => Ty::Float(Float::F32),
+        "f64" => F64,
+        _ => return None,
+    })
+}

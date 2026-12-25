@@ -1,0 +1,982 @@
+//! Our own syntax tree, with positions relative to the enclosing definition.
+//!
+//! Ruff's tree holds absolute positions, so a line added at the top of a file
+//! changes every node below it. This tree does not change, so Salsa can keep
+//! everything computed from it. Building it also refuses syntax the language
+//! does not have, so later stages never see that syntax.
+
+use ruff_python_ast as ast;
+use ruff_text_size::{Ranged, TextRange};
+use salsa::SalsaValue;
+
+/// A byte range, relative to the start of a definition unless noted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One reason a definition was refused. An empty span means the whole of it.
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub struct Error {
+    pub span: Span,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Expr {
+    pub span: Span,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum ExprKind {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    /// Text, which can only be logged.
+    Str(String),
+    None,
+    Name(String),
+    Attr(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    /// `a:b` between brackets.
+    Slice(Option<Box<Expr>>, Option<Box<Expr>>),
+    /// `a, b`, or the arguments of a type.
+    Tuple(Vec<Expr>),
+    Call(Box<Expr>, Vec<Arg>),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Compare(CompareOp, Box<Expr>, Box<Expr>),
+    /// `x is None`, or `x is not None` when `negated`.
+    IsNone {
+        value: Box<Expr>,
+        negated: bool,
+    },
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    If {
+        test: Box<Expr>,
+        then: Box<Expr>,
+        orelse: Box<Expr>,
+    },
+    /// Already reported.
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Arg {
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    MatMul,
+    Div,
+    FloorDiv,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::MatMul => "@",
+            BinaryOp::Div => "/",
+            BinaryOp::FloorDiv => "//",
+            BinaryOp::Mod => "%",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Stmt {
+    pub span: Span,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum StmtKind {
+    /// `target = value`, or `target: ty = value`.
+    Assign {
+        target: Expr,
+        ty: Option<Expr>,
+        value: Expr,
+    },
+    Expr(Expr),
+    Return(Option<Expr>),
+    If {
+        test: Expr,
+        then: Vec<Stmt>,
+        orelse: Vec<Stmt>,
+    },
+    While {
+        test: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        target: Expr,
+        iter: Expr,
+        body: Vec<Stmt>,
+    },
+    Match {
+        subject: Expr,
+        cases: Vec<Case>,
+    },
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Case {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Pattern {
+    pub span: Span,
+    pub kind: PatternKind,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum PatternKind {
+    Wildcard,
+    Capture(String),
+    None,
+    /// A literal, or an enum's member.
+    Value(Expr),
+    /// `Name(a, b=c)`.
+    Class(String, Vec<(Option<String>, Pattern)>),
+    Or(Vec<Pattern>),
+    As(Box<Pattern>, String),
+    /// Already reported.
+    Error,
+}
+
+/// What other definitions can see of a definition.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum Head {
+    Function(FunctionHead),
+    Class(ClassHead),
+    Const {
+        ty: Option<Expr>,
+        value: Expr,
+    },
+    /// `type Name = ..`.
+    Alias(Expr),
+}
+
+/// How a method takes `self`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub enum Receiver {
+    Borrow,
+    Mut,
+    Own,
+    /// `__init__`, which is handed memory to fill.
+    Init,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct FunctionHead {
+    pub system: bool,
+    /// Set for a method, whose name is `Class.method` and whose first
+    /// parameter is `self`.
+    pub receiver: Option<Receiver>,
+    pub generics: Vec<TypeParam>,
+    /// `library.function`, from `@extern`.
+    pub external: Option<String>,
+    pub params: Vec<Param>,
+    pub returns: Option<Expr>,
+}
+
+/// What a generic function is generic over.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct TypeParam {
+    pub name: String,
+    pub bound: Bound,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum Bound {
+    /// `T`: any type.
+    Any,
+    /// `T: (f32, f64)`.
+    OneOf(Vec<Expr>),
+    /// `N: int`: a size, such as `Literal[3]`.
+    Size,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Param {
+    pub name: String,
+    pub span: Span,
+    pub ty: Option<Expr>,
+    pub default: Option<Expr>,
+    pub keyword_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub enum ClassKind {
+    Dataclass,
+    /// A class with its own `__init__`.
+    Plain,
+    Frame,
+    State,
+    Enum,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct ClassHead {
+    pub kind: ClassKind,
+    /// The span of `@derive(Copy)`.
+    pub copy: Option<Span>,
+    /// Fields, or an enum's members.
+    pub fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub struct Field {
+    pub name: String,
+    pub span: Span,
+    pub ty: Option<Expr>,
+    pub default: Option<Expr>,
+}
+
+/// A top-level definition, before Salsa tracks it.
+pub struct Definition {
+    pub name: String,
+    /// Where the definition starts in its file.
+    pub start: u32,
+    pub name_span: Span,
+    /// A function's docstring, or empty.
+    pub doc: String,
+    pub head: Head,
+    pub body: Vec<Stmt>,
+    pub errors: Vec<Error>,
+}
+
+/// A name bound by `from module import name as local`.
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub struct Import {
+    pub local: String,
+    pub module: String,
+    pub name: String,
+    /// Absolute.
+    pub span: Span,
+}
+
+/// Everything at the top level of a file. Its own errors are absolute.
+#[derive(Default)]
+pub struct File {
+    pub definitions: Vec<Definition>,
+    pub imports: Vec<Import>,
+    pub errors: Vec<Error>,
+}
+
+/// Parses `text`, refusing what the language does not have.
+pub fn parse(text: &str) -> File {
+    let parsed = ruff_python_parser::parse_unchecked_source(text, ast::PySourceType::Python);
+    let mut file = File::default();
+    for error in parsed.errors() {
+        file.errors.push(Error {
+            span: relative(error.location, 0),
+            message: error.error.to_string(),
+        });
+    }
+    // A broken tree would only repeat the parser's errors in other words.
+    if !file.errors.is_empty() {
+        return file;
+    }
+    for (i, stmt) in parsed.syntax().body.iter().enumerate() {
+        file.top_level(stmt, i == 0);
+    }
+    file
+}
+
+fn relative(range: TextRange, base: u32) -> Span {
+    Span {
+        start: u32::from(range.start()).saturating_sub(base),
+        end: u32::from(range.end()).saturating_sub(base),
+    }
+}
+
+/// The docstring that starts `body`, without the indentation of its lines.
+fn docstring(body: &[ast::Stmt]) -> String {
+    let Some(ast::Stmt::Expr(e)) = body.first() else {
+        return String::new();
+    };
+    let Some(text) = e.value.as_string_literal_expr() else {
+        return String::new();
+    };
+    let lines = text.value.to_str().trim().lines().map(str::trim);
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn is_string(stmt: &ast::Stmt) -> bool {
+    matches!(stmt, ast::Stmt::Expr(e) if e.value.is_string_literal_expr())
+}
+
+impl File {
+    fn top_level(&mut self, stmt: &ast::Stmt, first: bool) {
+        let start = u32::from(stmt.range().start());
+        if let ast::Stmt::ClassDef(c) = stmt {
+            for method in c.body.iter().filter_map(ast::Stmt::as_function_def_stmt) {
+                self.method(&c.name, method);
+            }
+        }
+        let mut lower = Lower {
+            base: start,
+            errors: Vec::new(),
+        };
+        let name_span = match stmt {
+            ast::Stmt::FunctionDef(f) => lower.span(&f.name),
+            ast::Stmt::ClassDef(c) => lower.span(&c.name),
+            _ => lower.span(stmt),
+        };
+        let (name, head, body) = match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                let head = Head::Function(lower.function_head(f, false));
+                (f.name.to_string(), head, lower.body(&f.body))
+            }
+            ast::Stmt::ClassDef(c) => (c.name.to_string(), Head::Class(lower.class(c)), Vec::new()),
+            ast::Stmt::AnnAssign(a) if a.target.is_name_expr() && a.value.is_some() => {
+                let ty = Some(lower.expr(&a.annotation));
+                let value = lower.expr(a.value.as_deref().expect("checked by the guard"));
+                (name_of(&a.target), Head::Const { ty, value }, Vec::new())
+            }
+            ast::Stmt::Assign(a) if matches!(&a.targets[..], [t] if t.is_name_expr()) => {
+                let value = lower.expr(&a.value);
+                (
+                    name_of(&a.targets[0]),
+                    Head::Const { ty: None, value },
+                    Vec::new(),
+                )
+            }
+            ast::Stmt::TypeAlias(alias) => {
+                if let Some(params) = &alias.type_params {
+                    lower.error(&**params, "generic types are not supported yet");
+                }
+                let ty = lower.expr(&alias.value);
+                (name_of(&alias.name), Head::Alias(ty), Vec::new())
+            }
+            ast::Stmt::ImportFrom(import) => return self.import(import),
+            _ if first && is_string(stmt) => return,
+            _ => {
+                return self.errors.push(Error {
+                    span: relative(stmt.range(), 0),
+                    message:
+                        "only imports, constants, types, classes, and functions can be at the \
+                              top level"
+                            .into(),
+                });
+            }
+        };
+        self.definitions.push(Definition {
+            name,
+            start,
+            name_span,
+            doc: match stmt {
+                ast::Stmt::FunctionDef(f) => docstring(&f.body),
+                _ => String::new(),
+            },
+            head,
+            body,
+            errors: lower.errors,
+        });
+    }
+
+    fn method(&mut self, class: &str, f: &ast::StmtFunctionDef) {
+        let start = u32::from(f.range().start());
+        let mut lower = Lower {
+            base: start,
+            errors: Vec::new(),
+        };
+        self.definitions.push(Definition {
+            name: format!("{class}.{}", f.name),
+            start,
+            name_span: lower.span(&f.name),
+            doc: docstring(&f.body),
+            head: Head::Function(lower.function_head(f, true)),
+            body: lower.body(&f.body),
+            errors: lower.errors,
+        });
+    }
+
+    fn import(&mut self, import: &ast::StmtImportFrom) {
+        let module = match &import.module {
+            Some(module) if import.level == 0 => module.to_string(),
+            _ => {
+                return self.errors.push(Error {
+                    span: relative(import.range, 0),
+                    message: "relative imports are not supported".into(),
+                });
+            }
+        };
+        for alias in &import.names {
+            self.imports.push(Import {
+                local: alias.asname.as_ref().unwrap_or(&alias.name).to_string(),
+                module: module.clone(),
+                name: alias.name.to_string(),
+                span: relative(alias.range, 0),
+            });
+        }
+    }
+}
+
+fn name_of(expr: &ast::Expr) -> String {
+    expr.as_name_expr()
+        .map(|n| n.id.to_string())
+        .unwrap_or_default()
+}
+
+struct Lower {
+    base: u32,
+    errors: Vec<Error>,
+}
+
+impl Lower {
+    fn span(&self, node: &impl Ranged) -> Span {
+        relative(node.range(), self.base)
+    }
+
+    fn error(&mut self, node: &impl Ranged, message: impl Into<String>) {
+        let span = self.span(node);
+        self.errors.push(Error {
+            span,
+            message: message.into(),
+        });
+    }
+
+    fn function_head(&mut self, f: &ast::StmtFunctionDef, method: bool) -> FunctionHead {
+        let mut system = false;
+        let mut external = None;
+        let mut receiver = method.then_some(Receiver::Borrow);
+        for decorator in &f.decorator_list {
+            if let ast::Expr::Call(call) = &decorator.expression
+                && name_of(&call.func) == "extern"
+                && !method
+            {
+                external = self.external(call, f);
+                continue;
+            }
+            match (name_of(&decorator.expression).as_str(), method) {
+                ("system", false) => system = true,
+                ("mut", true) => receiver = Some(Receiver::Mut),
+                ("own", true) => receiver = Some(Receiver::Own),
+                ("mut" | "own", false) => {
+                    self.error(decorator, "only a method has a `self` to mark");
+                }
+                _ => self.error(decorator, "unknown decorator"),
+            }
+        }
+        if method && f.name.as_str() == "__init__" {
+            if let Some(decorator) = f.decorator_list.first() {
+                self.error(decorator, "`__init__` always writes to `self`");
+            }
+            receiver = Some(Receiver::Init);
+        }
+        if f.is_async {
+            self.error(&f.name, "`async` is not supported");
+        }
+        let generics = match &f.type_params {
+            Some(params) if system || receiver == Some(Receiver::Init) => {
+                self.error(&**params, "a system or an `__init__` cannot be generic");
+                Vec::new()
+            }
+            Some(params) => params.iter().filter_map(|p| self.type_param(p)).collect(),
+            None => Vec::new(),
+        };
+        if system && external.is_some() {
+            self.error(&f.name, "a system cannot be extern");
+        }
+        let p = &f.parameters;
+        for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
+            self.error(&**extra, "`*args` and `**kwargs` are not supported");
+        }
+        let positional = p.posonlyargs.iter().chain(&p.args).map(|p| (p, false));
+        let params = positional
+            .chain(p.kwonlyargs.iter().map(|p| (p, true)))
+            .map(|(p, keyword_only)| Param {
+                name: p.parameter.name.to_string(),
+                span: self.span(&p.parameter),
+                ty: p.parameter.annotation.as_deref().map(|e| self.expr(e)),
+                default: p.default.as_deref().map(|e| self.expr(e)),
+                keyword_only,
+            })
+            .collect();
+        FunctionHead {
+            system,
+            receiver,
+            generics,
+            external,
+            params,
+            returns: f.returns.as_deref().map(|e| self.expr(e)),
+        }
+    }
+
+    /// Reads `@extern("library.function")`.
+    fn external(&mut self, call: &ast::ExprCall, f: &ast::StmtFunctionDef) -> Option<String> {
+        let is_empty = |stmt| is_string(stmt) || is_ellipsis(stmt);
+        if !f.body.iter().all(is_empty) {
+            self.error(&f.name, "an extern function's body is `...`");
+        }
+        let name = match &call.arguments.args[..] {
+            [ast::Expr::StringLiteral(name)] if call.arguments.keywords.is_empty() => {
+                Some(name.value.to_str())
+            }
+            _ => None,
+        };
+        let name = name.filter(|name| name.split_once('.').is_some());
+        if name.is_none() {
+            let message = "name a library and a function, as in `@extern(\"nox.inverse\")`";
+            self.error(call, message);
+        }
+        name.map(Into::into)
+    }
+
+    fn type_param(&mut self, param: &ast::TypeParam) -> Option<TypeParam> {
+        let ast::TypeParam::TypeVar(var) = param else {
+            self.error(param, "only types and sizes can be generic");
+            return None;
+        };
+        if var.default.is_some() {
+            self.error(param, "a type parameter cannot have a default");
+        }
+        let bound = match var.bound.as_deref() {
+            None => Bound::Any,
+            Some(ast::Expr::Tuple(all)) => {
+                Bound::OneOf(all.elts.iter().map(|ty| self.expr(ty)).collect())
+            }
+            Some(bound) if name_of(bound) == "int" => Bound::Size,
+            Some(bound) => {
+                let message = "a type parameter is `N: int` for a size, or lists its types, as \
+                               in `T: (f32, f64)`";
+                self.error(bound, message);
+                return None;
+            }
+        };
+        Some(TypeParam {
+            name: var.name.to_string(),
+            bound,
+        })
+    }
+
+    fn class(&mut self, c: &ast::StmtClassDef) -> ClassHead {
+        let mut dataclass = false;
+        let mut copy = None;
+        for decorator in &c.decorator_list {
+            match &decorator.expression {
+                ast::Expr::Name(n) if n.id == "dataclass" => dataclass = true,
+                ast::Expr::Call(call)
+                    if name_of(&call.func) == "derive"
+                        && call.arguments.keywords.is_empty()
+                        && matches!(&call.arguments.args[..], [a] if name_of(a) == "Copy") =>
+                {
+                    copy = Some(self.span(decorator));
+                }
+                _ => self.error(decorator, "unknown decorator"),
+            }
+        }
+        if let Some(params) = &c.type_params {
+            self.error(&**params, "generic classes are not supported yet");
+        }
+        let bases = c.arguments.as_deref().map_or(&[][..], |a| &a.args);
+        let kind = match bases {
+            [] => {
+                if dataclass {
+                    ClassKind::Dataclass
+                } else {
+                    ClassKind::Plain
+                }
+            }
+            [base] => match name_of(base).as_str() {
+                "Frame" => ClassKind::Frame,
+                "State" => ClassKind::State,
+                "Enum" => ClassKind::Enum,
+                _ => {
+                    self.error(base, "a class can only extend `Frame`, `State`, or `Enum`");
+                    ClassKind::Dataclass
+                }
+            },
+            [_, second, ..] => {
+                self.error(second, "a class has at most one base");
+                ClassKind::Dataclass
+            }
+        };
+        let mut fields = Vec::new();
+        let mut init = None;
+        for stmt in &c.body {
+            match stmt {
+                ast::Stmt::AnnAssign(a) if a.target.is_name_expr() && kind != ClassKind::Enum => {
+                    fields.push(Field {
+                        name: name_of(&a.target),
+                        span: self.span(stmt),
+                        ty: Some(self.expr(&a.annotation)),
+                        default: a.value.as_deref().map(|e| self.expr(e)),
+                    });
+                }
+                ast::Stmt::Assign(a)
+                    if kind == ClassKind::Enum
+                        && matches!(&a.targets[..], [t] if t.is_name_expr()) =>
+                {
+                    fields.push(Field {
+                        name: name_of(&a.targets[0]),
+                        span: self.span(stmt),
+                        ty: None,
+                        default: Some(self.expr(&a.value)),
+                    });
+                }
+                ast::Stmt::Pass(_) => {}
+                ast::Stmt::FunctionDef(f) => {
+                    if f.name.as_str() == "__init__" {
+                        init = Some(&f.name);
+                    }
+                    if kind == ClassKind::Enum {
+                        self.error(&f.name, "an enum's methods are not supported yet");
+                    }
+                }
+                _ if is_string(stmt) || is_ellipsis(stmt) => {}
+                _ => self.error(stmt, "a class body holds only fields"),
+            }
+        }
+        match (kind, init) {
+            (ClassKind::Plain, None) => self.error(
+                &c.name,
+                "a class needs `@dataclass`, an `__init__`, or a base of `Frame`, `State`, or \
+                 `Enum`",
+            ),
+            (ClassKind::Plain, Some(_)) | (_, None) => {}
+            (_, Some(init)) => self.error(init, "this class already has an `__init__`"),
+        }
+        ClassHead { kind, copy, fields }
+    }
+
+    fn body(&mut self, body: &[ast::Stmt]) -> Vec<Stmt> {
+        body.iter().filter_map(|s| self.stmt(s)).collect()
+    }
+
+    fn stmt(&mut self, stmt: &ast::Stmt) -> Option<Stmt> {
+        let kind = match stmt {
+            ast::Stmt::Pass(_) => return None,
+            _ if is_string(stmt) || is_ellipsis(stmt) => return None,
+            ast::Stmt::Assign(a) => match &a.targets[..] {
+                [target] => StmtKind::Assign {
+                    target: self.expr(target),
+                    ty: None,
+                    value: self.expr(&a.value),
+                },
+                _ => return self.refuse(stmt, "assign to one target at a time"),
+            },
+            ast::Stmt::AnnAssign(a) => match &a.value {
+                Some(value) => StmtKind::Assign {
+                    target: self.expr(&a.target),
+                    ty: Some(self.expr(&a.annotation)),
+                    value: self.expr(value),
+                },
+                None => return self.refuse(stmt, "a local needs a value"),
+            },
+            ast::Stmt::AugAssign(a) => {
+                let target = self.expr(&a.target);
+                let op = self.operator(a.op, stmt)?;
+                let right = self.expr(&a.value);
+                let sum = ExprKind::Binary(op, Box::new(target.clone()), Box::new(right));
+                StmtKind::Assign {
+                    target,
+                    ty: None,
+                    value: Expr {
+                        span: self.span(stmt),
+                        kind: sum,
+                    },
+                }
+            }
+            ast::Stmt::Expr(e) => StmtKind::Expr(self.expr(&e.value)),
+            ast::Stmt::Return(r) => StmtKind::Return(r.value.as_deref().map(|e| self.expr(e))),
+            ast::Stmt::If(i) => {
+                let test = self.expr(&i.test);
+                let then = self.body(&i.body);
+                let orelse = self.elifs(&i.elif_else_clauses);
+                StmtKind::If { test, then, orelse }
+            }
+            ast::Stmt::While(w) if w.orelse.is_empty() => StmtKind::While {
+                test: self.expr(&w.test),
+                body: self.body(&w.body),
+            },
+            ast::Stmt::Break(_) => StmtKind::Break,
+            ast::Stmt::Continue(_) => StmtKind::Continue,
+            ast::Stmt::For(f) if f.orelse.is_empty() && !f.is_async => StmtKind::For {
+                target: self.expr(&f.target),
+                iter: self.expr(&f.iter),
+                body: self.body(&f.body),
+            },
+            ast::Stmt::Match(m) => StmtKind::Match {
+                subject: self.expr(&m.subject),
+                cases: m.cases.iter().map(|case| self.case(case)).collect(),
+            },
+            ast::Stmt::Raise(_) | ast::Stmt::Try(_) => {
+                return self.refuse(stmt, "there are no exceptions; return a union instead");
+            }
+            _ => return self.refuse(stmt, "this statement is not part of the language"),
+        };
+        Some(Stmt {
+            span: self.span(stmt),
+            kind,
+        })
+    }
+
+    fn refuse(&mut self, stmt: &ast::Stmt, message: &str) -> Option<Stmt> {
+        self.error(stmt, message);
+        None
+    }
+
+    fn elifs(&mut self, clauses: &[ast::ElifElseClause]) -> Vec<Stmt> {
+        let [clause, rest @ ..] = clauses else {
+            return Vec::new();
+        };
+        match &clause.test {
+            None => self.body(&clause.body),
+            Some(test) => {
+                let test = self.expr(test);
+                let then = self.body(&clause.body);
+                let orelse = self.elifs(rest);
+                vec![Stmt {
+                    span: self.span(clause),
+                    kind: StmtKind::If { test, then, orelse },
+                }]
+            }
+        }
+    }
+
+    fn case(&mut self, case: &ast::MatchCase) -> Case {
+        Case {
+            pattern: self.pattern(&case.pattern),
+            guard: case.guard.as_deref().map(|e| self.expr(e)),
+            body: self.body(&case.body),
+        }
+    }
+
+    fn pattern(&mut self, pattern: &ast::Pattern) -> Pattern {
+        let kind = match pattern {
+            ast::Pattern::MatchAs(m) => match (&m.pattern, &m.name) {
+                (None, None) => PatternKind::Wildcard,
+                (None, Some(name)) => PatternKind::Capture(name.to_string()),
+                (Some(inner), Some(name)) => {
+                    PatternKind::As(Box::new(self.pattern(inner)), name.to_string())
+                }
+                (Some(inner), None) => return self.pattern(inner),
+            },
+            ast::Pattern::MatchSingleton(m) => match m.value {
+                ast::Singleton::None => PatternKind::None,
+                ast::Singleton::True | ast::Singleton::False => PatternKind::Value(Expr {
+                    span: self.span(pattern),
+                    kind: ExprKind::Bool(m.value == ast::Singleton::True),
+                }),
+            },
+            ast::Pattern::MatchValue(m) => PatternKind::Value(self.expr(&m.value)),
+            ast::Pattern::MatchOr(m) => {
+                PatternKind::Or(m.patterns.iter().map(|p| self.pattern(p)).collect())
+            }
+            ast::Pattern::MatchClass(m) if m.cls.is_name_expr() => {
+                let positional = m.arguments.patterns.iter().map(|p| (None, p));
+                let named = m.arguments.keywords.iter();
+                let named = named.map(|k| (Some(k.attr.to_string()), &k.pattern));
+                let args = positional.chain(named);
+                let args = args.map(|(name, p)| (name, self.pattern(p))).collect();
+                PatternKind::Class(name_of(&m.cls), args)
+            }
+            _ => {
+                self.error(pattern, "this pattern is not supported yet");
+                PatternKind::Error
+            }
+        };
+        Pattern {
+            span: self.span(pattern),
+            kind,
+        }
+    }
+
+    fn operator(&mut self, op: ast::Operator, at: &impl Ranged) -> Option<BinaryOp> {
+        Some(match op {
+            ast::Operator::Add => BinaryOp::Add,
+            ast::Operator::Sub => BinaryOp::Sub,
+            ast::Operator::Mult => BinaryOp::Mul,
+            ast::Operator::MatMult => BinaryOp::MatMul,
+            ast::Operator::Div => BinaryOp::Div,
+            ast::Operator::FloorDiv => BinaryOp::FloorDiv,
+            ast::Operator::Mod => BinaryOp::Mod,
+            ast::Operator::BitAnd => BinaryOp::BitAnd,
+            ast::Operator::BitOr => BinaryOp::BitOr,
+            ast::Operator::BitXor => BinaryOp::BitXor,
+            _ => {
+                self.error(at, format!("`{}` is not supported yet", op.as_str()));
+                return None;
+            }
+        })
+    }
+
+    fn boxed(&mut self, expr: &ast::Expr) -> Box<Expr> {
+        Box::new(self.expr(expr))
+    }
+
+    fn expr(&mut self, expr: &ast::Expr) -> Expr {
+        let span = self.span(expr);
+        let kind = self.expr_kind(expr).unwrap_or(ExprKind::Error);
+        Expr { span, kind }
+    }
+
+    fn expr_kind(&mut self, expr: &ast::Expr) -> Option<ExprKind> {
+        Some(match expr {
+            ast::Expr::NumberLiteral(n) => match &n.value {
+                ast::Number::Int(int) => match int.to_string().parse() {
+                    Ok(value) => ExprKind::Int(value),
+                    Err(_) => return self.refuse_expr(expr, "this integer fits no type"),
+                },
+                ast::Number::Float(value) => ExprKind::Float(*value),
+                ast::Number::Complex { .. } => {
+                    return self.refuse_expr(expr, "complex numbers are not supported");
+                }
+            },
+            ast::Expr::BooleanLiteral(b) => ExprKind::Bool(b.value),
+            ast::Expr::StringLiteral(s) => ExprKind::Str(s.value.to_str().into()),
+            ast::Expr::FString(_) => {
+                let message = "text is not formatted here; log values by name, as in \
+                               `log.info(\"spinning\", rate=rate)`";
+                return self.refuse_expr(expr, message);
+            }
+            ast::Expr::NoneLiteral(_) => ExprKind::None,
+            ast::Expr::Name(n) => ExprKind::Name(n.id.to_string()),
+            ast::Expr::Attribute(a) => ExprKind::Attr(self.boxed(&a.value), a.attr.to_string()),
+            ast::Expr::Subscript(s) => ExprKind::Index(self.boxed(&s.value), self.boxed(&s.slice)),
+            ast::Expr::Slice(s) if s.step.is_none() => {
+                let lower = s.lower.as_deref().map(|e| self.boxed(e));
+                ExprKind::Slice(lower, s.upper.as_deref().map(|e| self.boxed(e)))
+            }
+            ast::Expr::Tuple(t) => ExprKind::Tuple(t.elts.iter().map(|e| self.expr(e)).collect()),
+            ast::Expr::Call(call) => self.call(call),
+            ast::Expr::UnaryOp(u) => match u.op {
+                ast::UnaryOp::USub => ExprKind::Neg(self.boxed(&u.operand)),
+                ast::UnaryOp::Not => ExprKind::Not(self.boxed(&u.operand)),
+                _ => return self.refuse_expr(expr, "this operator is not supported yet"),
+            },
+            ast::Expr::BinOp(b) => {
+                let op = self.operator(b.op, expr)?;
+                ExprKind::Binary(op, self.boxed(&b.left), self.boxed(&b.right))
+            }
+            ast::Expr::BoolOp(b) => {
+                let join = match b.op {
+                    ast::BoolOp::And => ExprKind::And,
+                    ast::BoolOp::Or => ExprKind::Or,
+                };
+                let mut values = b.values.iter();
+                let mut all = self.expr(values.next()?);
+                for value in values {
+                    let right = self.expr(value);
+                    all = Expr {
+                        span: Span {
+                            start: all.span.start,
+                            end: right.span.end,
+                        },
+                        kind: join(Box::new(all), Box::new(right)),
+                    };
+                }
+                all.kind
+            }
+            ast::Expr::Compare(c) => return self.compare(c),
+            ast::Expr::If(i) => ExprKind::If {
+                test: self.boxed(&i.test),
+                then: self.boxed(&i.body),
+                orelse: self.boxed(&i.orelse),
+            },
+            _ => return self.refuse_expr(expr, "this expression is not supported yet"),
+        })
+    }
+
+    fn refuse_expr(&mut self, expr: &ast::Expr, message: &str) -> Option<ExprKind> {
+        self.error(expr, message);
+        None
+    }
+
+    fn call(&mut self, call: &ast::ExprCall) -> ExprKind {
+        let func = self.boxed(&call.func);
+        let mut args = Vec::new();
+        for arg in &call.arguments.args {
+            args.push(Arg {
+                name: None,
+                value: self.expr(arg),
+            });
+        }
+        for keyword in &call.arguments.keywords {
+            if keyword.arg.is_none() {
+                self.error(keyword, "`**` arguments are not supported");
+                continue;
+            }
+            args.push(Arg {
+                name: keyword.arg.as_ref().map(|a| a.to_string()),
+                value: self.expr(&keyword.value),
+            });
+        }
+        ExprKind::Call(func, args)
+    }
+
+    fn compare(&mut self, c: &ast::ExprCompare) -> Option<ExprKind> {
+        let ([op], [right]) = (&c.ops[..], &c.comparators[..]) else {
+            self.error(c, "write a chained comparison as two joined by `and`");
+            return None;
+        };
+        if let ast::CmpOp::Is | ast::CmpOp::IsNot = op {
+            if !right.is_none_literal_expr() {
+                self.error(c, "`is` only compares with `None`; use `==`");
+                return None;
+            }
+            return Some(ExprKind::IsNone {
+                value: self.boxed(&c.left),
+                negated: *op == ast::CmpOp::IsNot,
+            });
+        }
+        let op = match op {
+            ast::CmpOp::Eq => CompareOp::Eq,
+            ast::CmpOp::NotEq => CompareOp::Ne,
+            ast::CmpOp::Lt => CompareOp::Lt,
+            ast::CmpOp::LtE => CompareOp::Le,
+            ast::CmpOp::Gt => CompareOp::Gt,
+            ast::CmpOp::GtE => CompareOp::Ge,
+            _ => {
+                self.error(c, "`in` is not supported yet");
+                return None;
+            }
+        };
+        Some(ExprKind::Compare(
+            op,
+            self.boxed(&c.left),
+            self.boxed(right),
+        ))
+    }
+}
+
+fn is_ellipsis(stmt: &ast::Stmt) -> bool {
+    matches!(stmt, ast::Stmt::Expr(e) if e.value.is_ellipsis_literal_expr())
+}

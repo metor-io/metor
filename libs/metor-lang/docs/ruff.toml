@@ -1,0 +1,8 @@
+extend = "../../../ruff.toml"
+
+builtins = [
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64",
+    "Mut", "Own", "Ref", "mut", "own", "Copy", "derive", "copy",
+    "Slice", "Array", "FixedList", "Tensor", "Vec3", "Quat", "vec3", "quat", "dot", "cross", "norm", "Matrix", "Mat3", "Mat6", "eye", "zeros", "from_rows", "diag", "outer", "skew", "transpose", "inverse", "cholesky", "log",
+    "sqrt", "clamp", "Frame", "State", "Ctx", "system", "Timestamp", "extern",
+]

@@ -1,0 +1,1103 @@
+//! Checks a function body and lowers it to MIR.
+//!
+//! One pass does both: it knows the type of every expression as it lowers it,
+//! and nothing else needs a typed tree yet. Statements land in `out` as they
+//! are lowered. An expression that needs statements of its own, such as a
+//! call, puts them there first and refers to the result.
+//!
+//! It also records what happens to each variable in `events`, which the borrow
+//! checker reads once the body is lowered.
+
+mod calls;
+mod expressions;
+mod generics;
+mod logs;
+mod patterns;
+mod sequences;
+mod statements;
+mod tensors;
+
+use std::collections::{BTreeSet, HashMap};
+
+use salsa::{Database, SalsaValue};
+
+use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
+use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
+use crate::mir::{ExprKind as M, Function, Local, Op, Place, Scalar, Stmt};
+use crate::syntax::{self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Span, StmtKind};
+use crate::types::{
+    F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
+    size, struct_layout, union_tag,
+};
+use crate::{mir, types};
+
+/// The most elements a tensor or matrix can have and be compared.
+const MAX_COMPARED: u32 = 16;
+
+#[derive(Debug, PartialEq, SalsaValue)]
+pub struct Lowered<'db> {
+    /// Meaningless if the project has errors.
+    pub function: Function<'db>,
+    pub errors: Vec<Error>,
+    /// The generic functions it calls.
+    pub instances: Vec<Instance<'db>>,
+}
+
+/// Lowers a function's body.
+#[salsa::tracked]
+pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db> {
+    let def = instance.def(db);
+    let sig = signature(db, instance);
+    let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
+    lower.generics = instance.names(db);
+    if let Some(ctx) = &sig.ctx {
+        let state = ctx.state.map(|state| (lower.local(Local::Pointer), state));
+        let now = lower.local(Local::Scalar(Scalar::I64));
+        lower.ctx = Some(Ctx {
+            name: ctx.name.clone(),
+            state,
+            now,
+            mutable: ctx.mutable,
+            root: ctx.state.map_or(0, |state| {
+                let label = Label::Var(format!("{}.state", ctx.name));
+                lower.root(label, &Ty::Struct(state), RootKind::Borrowed)
+            }),
+        });
+    }
+    for param in &sig.params {
+        let kind = match lower.scalar_of(&param.ty) {
+            Some(scalar) => Local::Scalar(scalar),
+            None => Local::Pointer,
+        };
+        let local = lower.local(kind);
+        let kind = match &param.ty {
+            Ty::Slice(_) => {
+                lower.local(Local::Scalar(USIZE));
+                RootKind::View
+            }
+            _ if param.is_borrow(db) || param.mode == Mode::Init => RootKind::Borrowed,
+            _ => RootKind::Owned,
+        };
+        let root = lower.root(Label::Var(param.name.clone()), &param.ty, kind);
+        lower.flow.assigned.insert(lower.vars.len());
+        lower.vars.push(Var {
+            name: param.name.clone(),
+            ty: param.ty.clone(),
+            local,
+            root,
+            param: Some(param.mode),
+        });
+    }
+    lower.method = def.name(db).split_once('.').map(|(_, name)| name.into());
+    let params = lower.locals.len();
+    if matches!(def.head(db), Head::Function(head) if head.external.is_some()) {
+        lower.check_external(instance, params);
+        return lower.finish(params);
+    }
+    lower.block(def.body(db));
+    let ends = lower.flow.reachable;
+    if ends {
+        lower.check_init(Span::default());
+    }
+    match &sig.returns {
+        Ty::None | Ty::Error => {}
+        ty @ Ty::Option(_) if ends => {
+            let to = Place::local(0);
+            lower.store(&to, ty, Value::none(), Span::default());
+        }
+        ty if ends => {
+            let message = format!("not every path returns a `{}`", ty.display(db));
+            lower.error(Span::default(), message);
+        }
+        _ => {}
+    }
+    let checker = Checker {
+        db,
+        roots: &lower.roots,
+    };
+    let borrows = checker.check(&lower.events);
+    lower.errors.extend(borrows);
+    lower.finish(params)
+}
+
+/// Lowers a function that writes a `State`'s defaults to its one argument.
+#[salsa::tracked]
+pub fn initial_state<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
+    let mut lower = Lower::new(db, def.file(db), Ty::Struct(def));
+    lower.construct(def, &[], Span::default(), &Place::local(0));
+    lower.finish(1).function
+}
+
+/// The parameters of a system that are not inputs, laid out as a C struct.
+#[salsa::tracked]
+pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'db>>, Layout) {
+    let params = signature(db, Instance::plain(db, def)).params.iter();
+    let params: Vec<_> = params
+        .filter(|param| !types::is_frame(db, &param.ty))
+        .cloned()
+        .collect();
+    let layout = struct_layout(db, params.iter().map(|param| &param.ty));
+    (params, layout)
+}
+
+/// Lowers a function that writes a system's default parameters to its one
+/// argument.
+#[salsa::tracked]
+pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
+    let (params, layout) = system_params(db, def);
+    // Any type that lives in memory makes local 0 the address to write to.
+    let mut lower = Lower::new(db, def.file(db), Ty::Tensor(Float::F64, 1));
+    for (param, offset) in params.iter().zip(&layout.offsets) {
+        if let Some(default) = &param.default {
+            lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
+        }
+    }
+    lower.finish(1).function
+}
+
+/// Checks a constant, or the defaults in a definition's head. Its function is
+/// meaningless.
+///
+/// Each use lowers them again, but reports nothing.
+#[salsa::tracked]
+pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
+    let mut lower = Lower::new(db, def.file(db), Ty::None);
+    let defaults: Vec<_> = match def.head(db) {
+        Head::Const { .. } => {
+            lower.constant(def, None, true);
+            if lower.circular {
+                let message = format!("`{}` needs its own value", def.name(db));
+                lower.error(Span::default(), message);
+            }
+            return lower.finish(0);
+        }
+        Head::Function(_) => {
+            let Some(instance) = checked_as(db, def).first() else {
+                return lower.finish(0);
+            };
+            let params = signature(db, *instance).params.iter();
+            params.map(|param| (&param.default, &param.ty)).collect()
+        }
+        Head::Alias(_) => return lower.finish(0),
+        Head::Class(_) => {
+            let fields = class(db, def).fields.iter();
+            fields.map(|field| (&field.default, &field.ty)).collect()
+        }
+    };
+    for (default, ty) in defaults {
+        if let Some(default) = default {
+            let to = lower.temp(ty);
+            lower.lower_into(default, ty, &to);
+        }
+    }
+    lower.finish(0)
+}
+
+struct Ctx<'db> {
+    name: String,
+    state: Option<(u32, Def<'db>)>,
+    now: u32,
+    mutable: bool,
+    /// Stands for the state.
+    root: u32,
+}
+
+struct Var<'db> {
+    name: String,
+    ty: Ty<'db>,
+    /// A view's length is in the next local.
+    local: u32,
+    root: u32,
+    /// How it was passed, if it was.
+    param: Option<Mode>,
+}
+
+/// What is known at a point in the function, by index into `vars`.
+#[derive(Clone, Default)]
+struct Flow {
+    reachable: bool,
+    assigned: BTreeSet<usize>,
+    /// Optional variables known not to be `None`.
+    present: BTreeSet<usize>,
+    /// Fields `__init__` has set.
+    fields: BTreeSet<usize>,
+}
+
+impl Flow {
+    fn join(self, other: Flow) -> Flow {
+        match (self.reachable, other.reachable) {
+            (_, false) => self,
+            (false, _) => other,
+            _ => Flow {
+                reachable: true,
+                assigned: &self.assigned & &other.assigned,
+                present: &self.present & &other.present,
+                fields: &self.fields & &other.fields,
+            },
+        }
+    }
+}
+
+/// A checked expression.
+#[derive(Clone)]
+struct Value<'db> {
+    ty: Ty<'db>,
+    kind: Kind,
+    /// Which variable it is in, if that matters to the borrow checker.
+    path: Option<Path>,
+}
+
+#[derive(Clone)]
+enum Kind {
+    /// `None`, or an error's stand-in.
+    Nothing,
+    Scalar(mir::Expr),
+    Memory {
+        place: Place,
+        /// A temporary nothing else refers to.
+        owned: bool,
+    },
+    /// An optional parameter: a pointer that is null when absent.
+    Nullable(u32),
+    /// A `Slice`.
+    View(View),
+}
+
+#[derive(Clone)]
+struct View {
+    /// Its first element.
+    at: Place,
+    len: mir::Expr,
+    /// What holds its loans.
+    root: u32,
+}
+
+impl<'db> Value<'db> {
+    fn none() -> Self {
+        Value {
+            ty: Ty::None,
+            kind: Kind::Nothing,
+            path: None,
+        }
+    }
+
+    fn error() -> Self {
+        Value {
+            ty: Ty::Error,
+            kind: Kind::Nothing,
+            path: None,
+        }
+    }
+
+    fn scalar(ty: Ty<'db>, expr: mir::Expr) -> Self {
+        Value {
+            ty,
+            kind: Kind::Scalar(expr),
+            path: None,
+        }
+    }
+
+    fn owned(ty: Ty<'db>, place: Place) -> Self {
+        Value {
+            ty,
+            kind: Kind::Memory { place, owned: true },
+            path: None,
+        }
+    }
+
+    /// Something in memory that is not a temporary, whatever its type.
+    fn memory(ty: Ty<'db>, place: Place, path: Option<Path>) -> Self {
+        Value {
+            ty,
+            kind: Kind::Memory {
+                place,
+                owned: false,
+            },
+            path,
+        }
+    }
+}
+
+/// Something that can be read, and perhaps assigned.
+struct Loc<'db> {
+    value: Value<'db>,
+    access: Access,
+}
+
+/// Whether a place can be changed, or why not.
+#[derive(Clone)]
+enum Access {
+    Write,
+    /// It is in this parameter, which is read-only.
+    Param(usize),
+    /// It is in the state of a read-only `Ctx`.
+    Ctx,
+    /// It is seen through a `Slice`.
+    View,
+    /// It is `ctx.now` or an enum's member.
+    Attribute(String),
+    /// It is a value that nothing names.
+    Temp,
+}
+
+/// A point in the code being lowered, and how many calls before it could have
+/// changed something.
+#[derive(Clone, Copy)]
+struct Mark {
+    at: usize,
+    effects: u32,
+}
+
+/// Code lowered apart from the code around it.
+#[derive(Default)]
+struct Aside<'db> {
+    stmts: Vec<Stmt<'db>>,
+    events: Vec<Event>,
+}
+
+impl Aside<'_> {
+    fn append(&mut self, mut other: Self) {
+        self.stmts.append(&mut other.stmts);
+        self.events.append(&mut other.events);
+    }
+}
+
+const USIZE: Scalar = Scalar::Int(Int::Usize);
+/// Where a view in memory has its length. Its address comes first.
+const VIEW_LEN: u32 = 8;
+
+struct Lower<'db> {
+    db: &'db dyn Database,
+    /// Whose names are in scope.
+    file: SourceFile,
+    locals: Vec<Local>,
+    vars: Vec<Var<'db>>,
+    ctx: Option<Ctx<'db>>,
+    returns: Ty<'db>,
+    out: Vec<Stmt<'db>>,
+    roots: Vec<Root<'db>>,
+    events: Vec<Event>,
+    /// Counts calls that could change a variable.
+    effects: u32,
+    /// Where the value being lowered goes, for errors about using it later.
+    destination: Moved,
+    /// This method's name.
+    method: Option<String>,
+    flow: Flow,
+    /// Per enclosing loop, what is known where it ends.
+    loops: Vec<Flow>,
+    /// Constants being expanded, to catch one that needs itself.
+    expanding: Vec<Def<'db>>,
+    /// Whether one did, which `elsewhere` would otherwise hide.
+    circular: bool,
+    errors: Vec<Error>,
+    /// The type parameters in scope.
+    generics: Vec<(String, GenericArg<'db>)>,
+    instances: Vec<Instance<'db>>,
+    /// What `probe` found, by where the expression is in memory.
+    probed: HashMap<(usize, Span), Ty<'db>>,
+}
+
+impl<'db> Lower<'db> {
+    fn new(db: &'db dyn Database, file: SourceFile, returns: Ty<'db>) -> Self {
+        let mut lower = Lower {
+            db,
+            file,
+            locals: Vec::new(),
+            vars: Vec::new(),
+            ctx: None,
+            returns: returns.clone(),
+            out: Vec::new(),
+            roots: Vec::new(),
+            events: Vec::new(),
+            effects: 0,
+            destination: Moved::Other,
+            method: None,
+            flow: Flow {
+                reachable: true,
+                ..Flow::default()
+            },
+            loops: Vec::new(),
+            expanding: Vec::new(),
+            circular: false,
+            errors: Vec::new(),
+            generics: Vec::new(),
+            instances: Vec::new(),
+            probed: HashMap::new(),
+        };
+        if !matches!(returns, Ty::None | Ty::Error) && lower.scalar_of(&returns).is_none() {
+            lower.local(Local::Pointer);
+        }
+        lower
+    }
+
+    fn finish(self, params: usize) -> Lowered<'db> {
+        Lowered {
+            function: Function {
+                result: self.scalar_of(&self.returns),
+                locals: self.locals,
+                params,
+                body: self.out,
+            },
+            errors: self.errors,
+            instances: self.instances,
+        }
+    }
+
+    fn error(&mut self, span: Span, message: impl Into<String>) -> Value<'db> {
+        self.errors.push(Error {
+            span,
+            message: message.into(),
+        });
+        Value::error()
+    }
+
+    fn mismatch(&mut self, span: Span, expected: &Ty<'db>, found: &Ty<'db>) -> Value<'db> {
+        if *expected == Ty::Error || *found == Ty::Error {
+            return Value::error();
+        }
+        let expected = expected.display(self.db);
+        let found = found.display(self.db);
+        self.error(span, format!("expected `{expected}`, found `{found}`"))
+    }
+
+    fn local(&mut self, local: Local) -> u32 {
+        self.locals.push(local);
+        self.locals.len() as u32 - 1
+    }
+
+    /// Makes a local that holds a `ty`.
+    fn temp(&mut self, ty: &Ty<'db>) -> Place {
+        let local = match self.scalar_of(ty) {
+            Some(scalar) => Local::Scalar(scalar),
+            None => {
+                let size = self.size(ty);
+                Local::Memory {
+                    size: size.size,
+                    align: size.align,
+                }
+            }
+        };
+        Place::local(self.local(local))
+    }
+
+    /// A type that contains itself has no size; its class reports that.
+    fn size(&self, ty: &Ty<'db>) -> types::Size {
+        size(self.db, ty).unwrap_or(types::Size { size: 0, align: 1 })
+    }
+
+    fn scalar_of(&self, ty: &Ty<'db>) -> Option<Scalar> {
+        ty.scalar(self.db)
+    }
+
+    fn root(&mut self, label: Label, ty: &Ty<'db>, kind: RootKind) -> u32 {
+        self.roots.push(Root {
+            label,
+            ty: ty.clone(),
+            kind,
+        });
+        self.roots.len() as u32 - 1
+    }
+
+    /// Runs `f`, returning the code it lowers instead of keeping it.
+    fn aside<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, Aside<'db>) {
+        let outer = Aside {
+            stmts: std::mem::take(&mut self.out),
+            events: std::mem::take(&mut self.events),
+        };
+        let result = f(self);
+        let stmts = std::mem::replace(&mut self.out, outer.stmts);
+        let events = std::mem::replace(&mut self.events, outer.events);
+        (result, Aside { stmts, events })
+    }
+
+    fn append(&mut self, mut code: Aside<'db>) {
+        self.out.append(&mut code.stmts);
+        self.events.append(&mut code.events);
+    }
+
+    fn push_if(&mut self, test: mir::Expr, then: Aside<'db>, orelse: Aside<'db>) {
+        self.events.push(Event::If(then.events, orelse.events));
+        self.out.push(Stmt::If {
+            test,
+            then: then.stmts,
+            orelse: orelse.stmts,
+        });
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            at: self.out.len(),
+            effects: self.effects,
+        }
+    }
+
+    /// Makes `value`, lowered before `mark`, safe from what came after it.
+    ///
+    /// Reads happen where a value is used, so in `x.n + bump(x)` the left side
+    /// has to be read into a temporary before the call.
+    fn settle(&mut self, mark: Mark, value: &mut Value<'db>) {
+        if self.effects == mark.effects {
+            return;
+        }
+        match &mut value.kind {
+            Kind::Scalar(expr) => self.settle_expr(mark, expr),
+            Kind::Memory { place, owned } if !*owned => {
+                *place = self.snapshot(mark, place.clone(), &value.ty);
+                *owned = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn settle_expr(&mut self, mark: Mark, expr: &mut mir::Expr) {
+        if self.effects == mark.effects || is_const(expr) {
+            return;
+        }
+        let place = Place::local(self.local(Local::Scalar(expr.ty)));
+        let load = self::expr(expr.ty, M::Load(place.clone()));
+        let value = std::mem::replace(expr, load);
+        self.out.insert(mark.at, Stmt::Assign(place, value));
+    }
+
+    /// Copies what is in memory at `from` to a temporary, back at `mark`.
+    fn snapshot(&mut self, mark: Mark, from: Place, ty: &Ty<'db>) -> Place {
+        let to = self.temp(ty);
+        let ((), copy) = self.aside(|l| l.copy(&to, from, ty));
+        self.out.splice(mark.at..mark.at, copy.stmts);
+        to
+    }
+
+    /// Evaluates `value` once, for something that uses it more often.
+    fn once(&mut self, value: mir::Expr) -> mir::Expr {
+        if is_const(&value) || matches!(*value.kind, M::Load(_)) && !self.reads_memory(&value) {
+            return value;
+        }
+        let place = Place::local(self.local(Local::Scalar(value.ty)));
+        let ty = value.ty;
+        self.out.push(Stmt::Assign(place.clone(), value));
+        expr(ty, M::Load(place))
+    }
+
+    /// Whether a call could change what `value` is.
+    fn reads_memory(&self, value: &mir::Expr) -> bool {
+        match &*value.kind {
+            M::Int(_) | M::Float(_) | M::Bool(_) | M::NotNull(_) => false,
+            M::Load(place) | M::Address(place) => {
+                !matches!(self.locals[place.local as usize], Local::Scalar(_))
+            }
+            M::Neg(a) | M::Not(a) | M::Convert(a) | M::Sqrt(a) => self.reads_memory(a),
+            M::Binary(_, a, b) | M::Compare(_, a, b) | M::And(a, b) | M::Or(a, b) => {
+                self.reads_memory(a) || self.reads_memory(b)
+            }
+            M::If(a, b, c) => [a, b, c].into_iter().any(|e| self.reads_memory(e)),
+        }
+    }
+
+    /// Records that a `Copy` value is read, or a view used.
+    fn touch(&mut self, value: &Value<'db>, span: Span) {
+        if let Kind::View(view) = &value.kind {
+            let path = Path::root(view.root);
+            self.events.push(Event::Read(path, span));
+        } else if let Some(path) = &value.path
+            && value.ty.is_copy(self.db)
+        {
+            self.events.push(Event::Read(path.clone(), span));
+        }
+    }
+
+    /// Runs `f` with only `file`'s names in scope, and reports nothing: the
+    /// definition being expanded reports its own errors.
+    fn elsewhere<T>(&mut self, file: SourceFile, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.file, file);
+        let vars = std::mem::take(&mut self.vars);
+        let generics = std::mem::take(&mut self.generics);
+        let ctx = self.ctx.take();
+        let flow = self.flow.clone();
+        let errors = self.errors.len();
+        let result = f(self);
+        self.errors.truncate(errors);
+        self.flow = flow;
+        self.ctx = ctx;
+        self.vars = vars;
+        self.generics = generics;
+        self.file = outer;
+        result
+    }
+}
+
+/// The type to lower a value as when a `ty` is wanted: `T` for `T | None`.
+fn payload<'a, 'db>(ty: &'a Ty<'db>) -> &'a Ty<'db> {
+    match ty {
+        Ty::Option(inner) => inner,
+        ty => ty,
+    }
+}
+
+/// Storing and reading.
+impl<'db> Lower<'db> {
+    /// Lowers `expr` as a `ty` into `to`, which nothing in `expr` reads.
+    fn lower_into(&mut self, expr: &syntax::Expr, ty: &Ty<'db>, to: &Place) {
+        // Each arm may be a `T` or `None`, so each converts on its own.
+        if let ExprKind::If { test, then, orelse } = &expr.kind {
+            return self.branch(
+                test,
+                |l| l.lower_into(then, ty, to),
+                |l| l.lower_into(orelse, ty, to),
+            );
+        }
+        let value = self.value(expr, Some(payload(ty)), Some(to));
+        self.store(to, ty, value, expr.span);
+    }
+
+    /// Lowers an `if` whose arms change nothing that is known.
+    fn branch(
+        &mut self,
+        test: &syntax::Expr,
+        then: impl FnOnce(&mut Self),
+        orelse: impl FnOnce(&mut Self),
+    ) {
+        let cond = self.condition(test);
+        let before = self.flow.clone();
+        self.assume(test, true);
+        let ((), then) = self.aside(then);
+        self.flow = before.clone();
+        self.assume(test, false);
+        let ((), orelse) = self.aside(orelse);
+        self.flow = before;
+        self.push_if(cond, then, orelse);
+    }
+
+    fn set_tag(&mut self, to: &Place, inner: &Ty<'db>, present: bool) {
+        let tag = to.at(self.size(inner).size);
+        self.out.push(Stmt::Assign(tag, bool_(present)));
+    }
+
+    fn store(&mut self, to: &Place, ty: &Ty<'db>, value: Value<'db>, span: Span) {
+        if *ty == Ty::Error || value.ty == Ty::Error {
+            return;
+        }
+        if let Ty::Option(inner) = ty {
+            if value.ty == Ty::None {
+                return self.set_tag(to, inner, false);
+            }
+            if value.ty != *ty {
+                self.store(to, inner, value, span);
+                return self.set_tag(to, inner, true);
+            }
+        } else if let Ty::Union(all) = ty
+            && let Some(index) = all.iter().position(|one| *one == value.ty)
+        {
+            let one = value.ty.clone();
+            self.store(to, &one, value, span);
+            let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
+            let tag = Stmt::Assign(to.at(union_tag(self.db, all)), tag);
+            return self.out.push(tag);
+        } else if value.ty != *ty {
+            self.mismatch(span, ty, &value.ty);
+            return;
+        }
+        self.take(&value, span);
+        match value.kind {
+            Kind::Nothing | Kind::View(_) => {}
+            Kind::Scalar(expr) => self.out.push(Stmt::Assign(to.clone(), expr)),
+            Kind::Memory { place, .. } => {
+                if place != *to {
+                    self.copy(to, place, ty);
+                }
+            }
+            Kind::Nullable(pointer) => {
+                let inner = payload(ty).clone();
+                let ((), then) = self.aside(|l| {
+                    l.copy(to, Place::local(pointer), &inner);
+                    l.set_tag(to, &inner, true);
+                });
+                let ((), orelse) = self.aside(|l| l.set_tag(to, &inner, false));
+                self.push_if(expr(Scalar::Bool, M::NotNull(pointer)), then, orelse);
+            }
+        }
+    }
+
+    fn copy(&mut self, to: &Place, from: Place, ty: &Ty<'db>) {
+        // An optional's payload can be a scalar even though it is in memory.
+        if let Some(scalar) = self.scalar_of(ty) {
+            let value = expr(scalar, M::Load(from));
+            return self.out.push(Stmt::Assign(to.clone(), value));
+        }
+        self.out.push(Stmt::Copy {
+            to: to.clone(),
+            from,
+            size: self.size(ty).size,
+        });
+    }
+
+    /// Moves `value` out of its variable, unless it is `Copy` or a temporary.
+    fn take(&mut self, value: &Value<'db>, span: Span) {
+        let Some(path) = &value.path else { return };
+        if value.ty.is_copy(self.db) {
+            return;
+        }
+        if self.roots[path.root as usize].kind != RootKind::Owned {
+            self.error(span, "cannot move out of a borrow");
+        } else if path.fields.is_empty() {
+            let to = self.destination.clone();
+            self.events.push(Event::Move(path.root, to, span));
+        } else {
+            let message = "cannot move a part out; move the whole value, or write `copy(..)`";
+            self.error(span, message);
+        }
+    }
+
+    /// Reads what is in memory at `place`.
+    fn read(&self, ty: Ty<'db>, place: Place, path: Option<Path>) -> Value<'db> {
+        match self.scalar_of(&ty) {
+            Some(scalar) => Value::scalar(ty, expr(scalar, M::Load(place))),
+            None => Value::memory(ty, place, path),
+        }
+    }
+
+    /// Why `loc` cannot be changed.
+    fn refusal(&self, loc: &Loc<'db>) -> Option<String> {
+        if loc.value.ty == Ty::Error {
+            return None;
+        }
+        Some(match &loc.access {
+            Access::Write => return None,
+            Access::Param(var) => {
+                let Var { name, ty, .. } = &self.vars[*var];
+                match &self.method {
+                    _ if ty.is_scalar() => format!("`{name}` is a parameter"),
+                    Some(method) if name == "self" => {
+                        format!("`self` is a read-only borrow; mark `{method}` with `@mut`")
+                    }
+                    _ => {
+                        let ty = ty.display(self.db);
+                        format!("`{name}` is a read-only borrow; declare it `Mut[{ty}]`")
+                    }
+                }
+            }
+            Access::Ctx => {
+                let name = self.ctx.as_ref().map_or("ctx", |ctx| &ctx.name);
+                format!("`{name}` is a read-only borrow; declare it `Mut[Ctx[..]]`")
+            }
+            Access::View => "a `Slice` is read-only".into(),
+            Access::Attribute(name) => format!("`{name}` cannot be assigned"),
+            Access::Temp => "this cannot be assigned".into(),
+        })
+    }
+
+    /// Lowers an expression to the place it names, or to a temporary. The
+    /// value's kind is always `Memory` or `View`, except for an optional
+    /// parameter or an error. Whoever uses the place records how.
+    fn loc(&mut self, e: &syntax::Expr) -> Loc<'db> {
+        match &e.kind {
+            ExprKind::Name(name) => {
+                if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
+                    return self.variable(var, e.span);
+                }
+            }
+            ExprKind::Attr(base, name) => {
+                if let Some(value) = self.attribute(base, name, e.span) {
+                    let access = Access::Attribute(name.clone());
+                    return Loc { value, access };
+                }
+                if let ExprKind::Name(ctx) = &base.kind
+                    && let Some(ctx) = self.ctx.as_ref().filter(|c| c.name == *ctx)
+                    && let Some((state, def)) = ctx.state
+                    && name == "state"
+                {
+                    let path = Some(Path::root(ctx.root));
+                    let place = Place::local(state);
+                    return Loc {
+                        value: Value::memory(Ty::Struct(def), place, path),
+                        access: if ctx.mutable {
+                            Access::Write
+                        } else {
+                            Access::Ctx
+                        },
+                    };
+                }
+                let base = match self.init_field(e) {
+                    Some(field) if self.flow.reachable && !self.flow.fields.contains(&field) => {
+                        let message = format!("`self.{name}` is not set yet");
+                        Loc {
+                            value: self.error(e.span, message),
+                            access: Access::Write,
+                        }
+                    }
+                    Some(_) => self.init_self(),
+                    None => self.loc(base),
+                };
+                return self.field(base, name, e.span);
+            }
+            ExprKind::Index(base, index) => {
+                if let ExprKind::Slice(from, to) = &index.kind {
+                    let value = self.slice(base, from.as_deref(), to.as_deref(), index.span);
+                    let access = Access::View;
+                    return Loc { value, access };
+                }
+                return self.element(base, index, e.span);
+            }
+            _ => {}
+        }
+        // A temporary, or a constant's.
+        let value = self.value(e, None, None);
+        let value = match value.kind {
+            Kind::Scalar(_) => {
+                let place = self.temp(&value.ty);
+                self.store(&place, &value.ty.clone(), value.clone(), e.span);
+                Value::memory(value.ty, place, None)
+            }
+            _ => value,
+        };
+        let access = Access::Temp;
+        Loc { value, access }
+    }
+
+    /// `self` in `__init__`, for reaching one of its fields.
+    fn init_self(&self) -> Loc<'db> {
+        let mut vars = self.vars.iter();
+        let var = vars.find(|var| var.param == Some(Mode::Init));
+        let var = var.expect("only `__init__` has such a field");
+        let path = Some(Path::root(var.root));
+        Loc {
+            value: Value::memory(var.ty.clone(), Place::local(var.local), path),
+            access: Access::Write,
+        }
+    }
+
+    fn field(&mut self, base: Loc<'db>, name: &str, span: Span) -> Loc<'db> {
+        let Ty::Struct(def) = base.value.ty else {
+            let value = self.no_attribute(&base.value.ty, name, span);
+            return Loc { value, ..base };
+        };
+        let Kind::Memory { place, .. } = &base.value.kind else {
+            return base;
+        };
+        let class = class(self.db, def);
+        let Some(field) = class.field(name) else {
+            let value = self.no_attribute(&Ty::Struct(def), name, span);
+            return Loc { value, ..base };
+        };
+        let value = match layout(self.db, def).offsets.get(field) {
+            Some(offset) => {
+                let path = base.value.path.clone().map(|path| path.field(field));
+                Value::memory(class.fields[field].ty.clone(), place.at(*offset), path)
+            }
+            None => Value::error(),
+        };
+        Loc { value, ..base }
+    }
+
+    fn variable(&mut self, var: usize, span: Span) -> Loc<'db> {
+        let Var {
+            name,
+            ty,
+            local,
+            root,
+            param,
+        } = &self.vars[var];
+        let access = match param {
+            None | Some(Mode::Mut | Mode::Own | Mode::Init) => Access::Write,
+            Some(Mode::Read | Mode::Borrow) => Access::Param(var),
+        };
+        if self.flow.reachable && !self.flow.assigned.contains(&var) {
+            let message = format!("`{name}` may not have a value here");
+            let value = self.error(span, message);
+            return Loc { value, access };
+        }
+        let present = self.flow.present.contains(&var);
+        let ty = if present { payload(ty) } else { ty };
+        let place = Place::local(*local);
+        let path = (!ty.is_scalar()).then(|| Path::root(*root));
+        let mut value = Value::memory(ty.clone(), place, path);
+        match ty {
+            Ty::Error => {
+                return Loc {
+                    value: Value::error(),
+                    access,
+                };
+            }
+            Ty::Option(_) if param.is_some() => value.kind = Kind::Nullable(*local),
+            Ty::Slice(_) => {
+                value.kind = Kind::View(View {
+                    at: Place::local(*local),
+                    len: expr(USIZE, M::Load(Place::local(local + 1))),
+                    root: *root,
+                });
+            }
+            _ => {}
+        }
+        if *param == Some(Mode::Init) {
+            self.check_init(span);
+        }
+        Loc { value, access }
+    }
+
+    /// Lowers an attribute that is not a field: `ctx.now`, or an enum member.
+    fn attribute(&mut self, base: &syntax::Expr, name: &str, span: Span) -> Option<Value<'db>> {
+        let ExprKind::Name(base) = &base.kind else {
+            return None;
+        };
+        if let Some(ctx) = &self.ctx
+            && ctx.name == *base
+        {
+            return match name {
+                "now" => {
+                    let now = expr(Scalar::I64, M::Load(Place::local(ctx.now)));
+                    Some(Value::scalar(Ty::Timestamp, now))
+                }
+                "state" if ctx.state.is_some() => None,
+                "state" => Some(self.error(span, "this system declares no state")),
+                _ => Some(self.error(span, format!("a `Ctx` has no `{name}`"))),
+            };
+        }
+        if self.vars.iter().any(|var| var.name == *base) {
+            return None;
+        }
+        let def = resolve(self.db, self.file, base.clone())?;
+        if !matches!(def.head(self.db), Head::Class(head) if head.kind == ClassKind::Enum) {
+            return None;
+        }
+        let ty = Ty::Enum(def);
+        let class = class(self.db, def);
+        let Some((_, value)) = class.members.iter().find(|(member, _)| member == name) else {
+            return Some(self.no_attribute(&ty, name, span));
+        };
+        let value = expr(Scalar::Int(class.repr()), M::Int(*value));
+        Some(Value::scalar(ty, value))
+    }
+
+    fn no_attribute(&mut self, ty: &Ty<'db>, name: &str, span: Span) -> Value<'db> {
+        match ty {
+            Ty::Error => Value::error(),
+            Ty::Option(_) => {
+                let ty = ty.display(self.db);
+                self.error(
+                    span,
+                    format!("this is a `{ty}`; check that it is not `None` first"),
+                )
+            }
+            _ => {
+                let message = format!("`{}` has no `{name}`", ty.display(self.db));
+                self.error(span, message)
+            }
+        }
+    }
+}
+
+/// Conditions.
+impl<'db> Lower<'db> {
+    fn condition(&mut self, test: &syntax::Expr) -> mir::Expr {
+        self.scalar(test, &Ty::Bool)
+    }
+
+    /// Records what is known when `test` is `truth`.
+    fn assume(&mut self, test: &syntax::Expr, truth: bool) {
+        match &test.kind {
+            ExprKind::IsNone { value, negated } if *negated == truth => {
+                if let ExprKind::Name(name) = &value.kind
+                    && let Some(var) = self.vars.iter().position(|var| var.name == *name)
+                {
+                    self.flow.present.insert(var);
+                }
+            }
+            ExprKind::Not(inner) => self.assume(inner, !truth),
+            ExprKind::And(a, b) if truth => {
+                self.assume(a, true);
+                self.assume(b, true);
+            }
+            ExprKind::Or(a, b) if !truth => {
+                self.assume(a, false);
+                self.assume(b, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Lowers `a and b`, or `a or b`. The right side runs only if needed.
+    fn logical(&mut self, a: &syntax::Expr, b: &syntax::Expr, and: bool) -> Value<'db> {
+        let left = self.condition(a);
+        let before = self.flow.clone();
+        self.assume(a, and);
+        let (right, stmts) = self.aside(|l| l.condition(b));
+        self.flow = before;
+        let value = if stmts.stmts.is_empty() {
+            self.events.push(Event::If(stmts.events, Vec::new()));
+            let join = if and { M::And } else { M::Or };
+            expr(Scalar::Bool, join(left, right))
+        } else {
+            let result = self.temp(&Ty::Bool);
+            self.out.push(Stmt::Assign(result.clone(), left));
+            let mut run = stmts;
+            run.stmts.push(Stmt::Assign(result.clone(), right));
+            let value = expr(Scalar::Bool, M::Load(result));
+            let mut arms = [run, Aside::default()];
+            if !and {
+                arms.reverse();
+            }
+            let [then, orelse] = arms;
+            self.push_if(value.clone(), then, orelse);
+            value
+        };
+        Value::scalar(Ty::Bool, value)
+    }
+
+    fn is_none(&mut self, value: &syntax::Expr, negated: bool, span: Span) -> Value<'db> {
+        // Checking again what is already known is fine, so ask the variable
+        // for its declared type.
+        let present = std::mem::take(&mut self.flow.present);
+        let loc = self.loc(value).value;
+        self.flow.present = present;
+        if let Some(path) = &loc.path {
+            self.events.push(Event::Read(path.clone(), value.span));
+        }
+        let value = loc;
+        let is_some = match (&value.ty, value.kind) {
+            (Ty::Error, _) => return Value::error(),
+            (Ty::Option(_), Kind::Nullable(pointer)) => expr(Scalar::Bool, M::NotNull(pointer)),
+            (Ty::Option(inner), Kind::Memory { place, .. }) => {
+                let tag = place.at(self.size(inner).size);
+                expr(Scalar::Bool, M::Load(tag))
+            }
+            (ty, _) => {
+                let message = format!("a `{}` is never `None`", ty.display(self.db));
+                return self.error(span, message);
+            }
+        };
+        Value::scalar(Ty::Bool, if negated { is_some } else { not(is_some) })
+    }
+}
+
+fn expr(ty: Scalar, kind: M) -> mir::Expr {
+    mir::Expr {
+        ty,
+        kind: Box::new(kind),
+    }
+}
+
+fn bool_(value: bool) -> mir::Expr {
+    expr(Scalar::Bool, M::Bool(value))
+}
+
+fn not(value: mir::Expr) -> mir::Expr {
+    match *value.kind {
+        M::Not(inner) => inner,
+        M::Bool(value) => bool_(!value),
+        _ => expr(Scalar::Bool, M::Not(value)),
+    }
+}
+
+fn is_const(value: &mir::Expr) -> bool {
+    matches!(*value.kind, M::Int(_) | M::Float(_) | M::Bool(_))
+}
+
+/// Whether an expression's type comes only from where it is used.
+fn is_literal(e: &syntax::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Neg(inner) => is_literal(inner),
+        ExprKind::Binary(_, a, b) => is_literal(a) && is_literal(b),
+        _ => false,
+    }
+}
