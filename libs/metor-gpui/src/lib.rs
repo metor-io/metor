@@ -80,7 +80,7 @@ pub use page_header::{PageHeader, TITLE_ROW_HEIGHT};
 pub use pill::{Pill, PillKind};
 pub use plan::{Plan, PlanDelegate, PlanEvent};
 pub use progress::ProgressBar;
-pub use scrollbar::{OnScrollbar, Scrollbar, ScrollbarEvent};
+pub use scrollbar::{FollowingScrollbar, OnScrollbar, Scrollbar, ScrollbarEvent};
 pub use inspector::scrubber::{self, Scrubber};
 pub use selection::SelectableText;
 pub use side_tabs::{

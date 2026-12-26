@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
 use smallvec::SmallVec;
 
 use super::{
@@ -207,9 +207,7 @@ impl CommandRow {
     ) -> AnyElement {
         let theme = theme(cx);
         // The summary takes up to its cap from the label, as a NavRow's does.
-        let summary_w = self.summary.as_ref().map_or(px(0.0), |summary| {
-            measure(summary, px(12.0), window).min(px(SUMMARY_WIDTH)) + px(8.0)
-        });
+        let summary_w = self.trailing_width(window);
         let budget = label_budget(cx).map(|budget| budget - px(48.0) - summary_w);
         let label = path_label(&self.label, theme.text_primary, budget, window, cx);
         let lead = div()
@@ -256,6 +254,12 @@ impl InspectorRow for CommandRow {
 
     fn consumes_search(&self) -> bool {
         self.consumes_search
+    }
+
+    fn trailing_width(&self, window: &Window) -> Pixels {
+        self.summary.as_ref().map_or(px(0.0), |summary| {
+            measure(summary, px(12.0), window).min(px(SUMMARY_WIDTH)) + px(8.0)
+        })
     }
 
     fn render_row(

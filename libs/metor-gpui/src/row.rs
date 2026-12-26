@@ -125,7 +125,7 @@ pub fn row_base(row_ix: usize, selected: bool, cx: &App) -> gpui::Stateful<gpui:
                 .right(px(4.0))
                 .rounded(px(CONTROL_RADIUS))
                 .bg(pill_bg)
-                .when(interactive, |pill| {
+                .when(interactive && !pointer_selects(cx), |pill| {
                     pill.group_hover("inspector-row", |s| s.bg(theme.selection_bg))
                 }),
         )
@@ -135,6 +135,32 @@ pub fn row_base(row_ix: usize, selected: bool, cx: &App) -> gpui::Stateful<gpui:
 struct PassiveRows(bool);
 
 impl Global for PassiveRows {}
+
+#[derive(Default)]
+struct PointerSelection(bool);
+
+impl Global for PointerSelection {}
+
+/// Whether the host moves its selection to the row under the pointer, so rows show no hover of
+/// their own beside it.
+fn pointer_selects(cx: &App) -> bool {
+    cx.try_global::<PointerSelection>()
+        .is_some_and(|mode| mode.0)
+}
+
+/// Build rows for a host whose selection follows the pointer, when `follows`. Such rows draw one
+/// highlight, the selection's.
+pub fn with_pointer_selection<R>(
+    follows: bool,
+    cx: &mut App,
+    build: impl FnOnce(&mut App) -> R,
+) -> R {
+    let previous = pointer_selects(cx);
+    cx.set_global(PointerSelection(follows));
+    let result = build(cx);
+    cx.set_global(PointerSelection(previous));
+    result
+}
 
 /// Whether rows are being built only as the visual of a dismissed overlay, so they show no
 /// hover or pointer.

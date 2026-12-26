@@ -23,7 +23,7 @@ pub mod text;
 
 pub use crate::row::{
     LABEL_SIZE, ROW_HEIGHT, measure, passive, row_base, row_label, row_value, tag_pill,
-    with_passive,
+    with_passive, with_pointer_selection,
 };
 pub use crate::{TextAlign, TextField};
 pub use bool::BoolRow;
@@ -82,6 +82,12 @@ pub trait InspectorRow: 'static {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement;
+
+    /// The room the row's end needs beside its label, such as a summary, which an anchored
+    /// inspector widens for. The icon, check or chevron most rows carry is allowed for already.
+    fn trailing_width(&self, _window: &Window) -> Pixels {
+        px(0.0)
+    }
 
     /// The box the row shows its value in, for a row drawn with
     /// [`boxed_row`]. The edit field takes the value's place in it.

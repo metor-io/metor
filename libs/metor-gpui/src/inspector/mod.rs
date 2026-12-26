@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use gpui::{
-    Anchor, AnimationExt, AnyElement, AnyView, App, Bounds, Context, FocusHandle, Focusable,
+    Anchor, AnimationExt, AnyElement, AnyView, App, Axis, Bounds, Context, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Size,
     UniformListScrollHandle, Window, anchored, canvas, deferred, div, prelude::*, px, uniform_list,
 };
@@ -28,7 +28,7 @@ pub mod value_box;
 
 use crate::theme;
 use crate::{Fade, motion};
-use crate::{TextAlign, TextFieldHost};
+use crate::{Scrollbar, TextAlign, TextFieldHost};
 use rows::{InspectorRow, PreviewSpec, ROW_HEIGHT, RowAction, TextField, tag_pill};
 
 /// Horizontal padding inside a row, both sides together.
@@ -126,7 +126,17 @@ pub struct Inspector {
     query_revision: u64,
     selected_index: usize,
     editing: Option<EditState>,
+    /// Where the panel was last painted, border included. A closing panel stays there.
     panel_bounds: Option<Bounds<Pixels>>,
+    /// The highest an anchored panel has sat. The window's edge pushes a tall panel up, and it
+    /// stays up as its results narrow rather than dropping back from under the search field.
+    pinned_top: Option<Pixels>,
+    /// The widest an anchored page has needed, with the page turn it belongs to, so the panel
+    /// keeps its width as results narrow.
+    page_width: (usize, Pixels),
+    /// Where the pointer last moved to. A row scrolling under a resting pointer is not the user
+    /// choosing it.
+    pointer: Option<Point<Pixels>>,
     accessory: Option<rows::AccessorySpec>,
     accessory_expanded: bool,
     scroll_handle: UniformListScrollHandle,
@@ -157,7 +167,7 @@ impl TextFieldHost for Inspector {
     fn text_field_changed(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_none() {
             self.query_edited(cx);
-            self.selected_index = self.first_selectable_index();
+            self.select_first();
         }
     }
 }
@@ -231,6 +241,9 @@ impl Inspector {
             selected_index: 0,
             editing: None,
             panel_bounds: None,
+            pinned_top: None,
+            page_width: (0, px(0.0)),
+            pointer: None,
             accessory: None,
             accessory_expanded: matches!(mode, InspectorMode::Centered),
             scroll_handle: UniformListScrollHandle::new(),
@@ -389,7 +402,7 @@ impl Inspector {
         self.search.cursor = self.search.text.len();
         self.search.mark = self.search.cursor;
         self.query_edited(cx);
-        self.selected_index = self.first_selectable_index();
+        self.select_first();
     }
 
     /// The companion view the current page shows, if it has one.
@@ -464,7 +477,7 @@ impl Inspector {
         self.search.clear();
         self.query_rows = None;
         self.seed_query(cx);
-        self.selected_index = self.first_selectable_index();
+        self.select_first();
         cx.notify();
     }
 
@@ -485,20 +498,20 @@ impl Inspector {
             self.search.clear();
             self.query_rows = None;
             self.seed_query(cx);
-            self.selected_index = self.first_selectable_index();
-            if let Some((query, selected)) = resume
-                && !query.is_empty()
-            {
-                self.search.set_text(query);
-                self.search.cursor = self.search.text.len();
-                self.search.mark = self.search.cursor;
-                self.refresh_query_rows(cx);
-                let visible = self.filtered_indices().len();
-                self.selected_index = if selected < visible {
-                    selected
-                } else {
-                    self.first_selectable_index()
-                };
+            self.select_first();
+            if let Some((query, selected)) = resume {
+                if !query.is_empty() {
+                    self.search.set_text(query);
+                    self.search.cursor = self.search.text.len();
+                    self.search.mark = self.search.cursor;
+                    self.refresh_query_rows(cx);
+                }
+                let visible = self.filtered_indices();
+                if selected < visible.len() && !self.is_header_at(&visible, selected) {
+                    self.selected_index = selected;
+                    self.scroll_handle
+                        .scroll_to_item(selected, ScrollStrategy::Bottom);
+                }
             }
             cx.notify();
             true
@@ -631,10 +644,35 @@ impl Inspector {
                 } else {
                     ScrollStrategy::Top
                 };
-                self.scroll_handle.scroll_to_item(i, strategy);
+                // The first row brings the header over it back into view.
+                let shown = match i == self.first_selectable_index() {
+                    true => 0,
+                    false => i,
+                };
+                self.scroll_handle.scroll_to_item(shown, strategy);
                 return;
             }
         }
+    }
+
+    /// The pointer moved to `position` over the row at visible position `vis_ix`: the selection
+    /// goes with it, unless a row is being edited.
+    fn point_at(&mut self, vis_ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let moved = self.pointer.replace(position) != Some(position);
+        if moved && self.selected_index != vis_ix && self.editing.is_none() && !self.dismissed {
+            self.selected_index = vis_ix;
+            cx.notify();
+        }
+    }
+
+    /// Where an anchored panel opens from: `position`, or higher once the window's edge has
+    /// pushed it up.
+    fn anchor(&self, position: Point<Pixels>) -> Point<Pixels> {
+        gpui::point(
+            position.x,
+            self.pinned_top
+                .map_or(position.y, |top| top.min(position.y)),
+        )
     }
 
     fn is_header_at(&self, filtered: &[usize], vis_ix: usize) -> bool {
@@ -655,6 +693,14 @@ impl Inspector {
         (0..filtered.len())
             .find(|&vis_ix| !self.is_header_at(&filtered, vis_ix))
             .unwrap_or(0)
+    }
+
+    /// Start a changed list over: the selection on its first row, scrolled to its top.
+    fn select_first(&mut self) {
+        self.selected_index = self.first_selectable_index();
+        let mut scroll = self.scroll_handle.0.borrow_mut();
+        scroll.deferred_scroll_to_item = None;
+        scroll.base_handle.set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
     fn current_rows_mut(&mut self) -> Option<&mut [Box<dyn InspectorRow>]> {
@@ -721,7 +767,7 @@ impl Inspector {
                 self.push_page(outgoing, None, InspectorPageKind::Rows(rows), cx);
                 self.search.set_text(query);
                 self.refresh_query_rows(cx);
-                self.selected_index = self.first_selectable_index();
+                self.select_first();
                 cx.notify();
             }
             RowAction::CascadeView(spec) => {
@@ -750,7 +796,7 @@ impl Inspector {
                 self.search.cursor = cursor.min(self.search.text.len());
                 self.search.mark = self.search.cursor;
                 self.query_edited(cx);
-                self.selected_index = self.first_selectable_index();
+                self.select_first();
                 cx.notify();
             }
             RowAction::StartEdit {
@@ -923,10 +969,12 @@ impl Inspector {
             cx.stop_propagation();
             if self.search.text != previous {
                 self.query_edited(cx);
-            } else {
+                self.select_first();
+            } else if self.query_rows.is_some() {
+                // A provider's rows may depend on where the cursor is.
                 self.refresh_query_rows(cx);
+                self.select_first();
             }
-            self.selected_index = self.first_selectable_index();
         }
     }
 
@@ -939,7 +987,8 @@ impl Inspector {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(8.0))
+            // The rows' own padding, so the query lines up with their labels.
+            .px(ROW_PADDING / 2.0)
             .py(px(4.0))
             .border_b_1()
             .border_color(theme.border_primary)
@@ -1045,15 +1094,29 @@ impl Inspector {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = theme(cx);
 
+        // It fills the panel inside its border, so the border is added back. A closing panel is
+        // drawn at the bounds it had, and measuring it again would walk it inward each frame.
         let view = cx.entity().clone();
+        let border = match self.mode {
+            InspectorMode::Inline => px(0.0),
+            _ => px(1.0),
+        };
         let bounds_tracker = canvas(
             move |bounds, _window, cx| {
                 view.update(cx, |this, _| {
+                    if this.dismissed {
+                        return;
+                    }
+                    let bounds = bounds.dilate(border);
                     this.panel_bounds = Some(bounds);
+                    let top = bounds.origin.y;
+                    this.pinned_top = Some(this.pinned_top.map_or(top, |pinned| pinned.min(top)));
                 });
             },
             |_, _, _, _| {},
         )
+        .top_0()
+        .left_0()
         .size_full()
         .absolute();
 
@@ -1167,8 +1230,17 @@ impl Inspector {
                 let widest = indices
                     .iter()
                     .take(200)
-                    .map(|&i| rows::measure(rows[i].label(), rows::LABEL_SIZE, window))
+                    .map(|&i| {
+                        rows::measure(rows[i].label(), rows::LABEL_SIZE, window)
+                            + rows[i].trailing_width(window)
+                    })
                     .fold(px(0.0), Pixels::max);
+                let (turn, page) = self.page_width;
+                let widest = match turn == self.page_turns {
+                    true => widest.max(page),
+                    false => widest,
+                };
+                self.page_width = (self.page_turns, widest);
                 Some(if self.accessory.is_some() {
                     ANCHORED_MAX_WIDTH
                 } else {
@@ -1242,7 +1314,10 @@ impl Inspector {
                     .children(passive_rows)
                     .into_any_element()
             } else {
-                uniform_list(
+                // In a floating panel the one highlight follows whichever moved last, the pointer
+                // or the arrow keys. A docked one keeps its selection as the pointer passes.
+                let follows = !matches!(self.mode, InspectorMode::Inline);
+                let list = uniform_list(
                     "inspector-items",
                     count,
                     cx.processor(
@@ -1284,7 +1359,10 @@ impl Inspector {
                                     rows[row_idx].render_row(vis_ix, selected, window, cx)
                                 } else {
                                     let row_element =
-                                        rows[row_idx].render_row(vis_ix, selected, window, cx);
+                                        rows::with_pointer_selection(follows, cx, |cx| {
+                                            this.current_rows().unwrap()[row_idx]
+                                                .render_row(vis_ix, selected, window, cx)
+                                        });
                                     let row_idx_click = row_idx;
                                     // Select the row and take focus in the
                                     // capture phase, because a value box
@@ -1302,6 +1380,13 @@ impl Inspector {
                                     );
                                     div()
                                         .capture_any_mouse_down(select)
+                                        .when(follows, |row| {
+                                            row.on_mouse_move(cx.listener(
+                                                move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                                                    this.point_at(vis_ix, e.position, cx);
+                                                },
+                                            ))
+                                        })
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             cx.listener(move |this, _, window, cx| {
@@ -1325,8 +1410,18 @@ impl Inspector {
                     } else {
                         list.h(px(items_h))
                     }
-                })
-                .into_any_element()
+                });
+                let bar = Scrollbar::following(
+                    "inspector-scrollbar",
+                    Axis::Vertical,
+                    &self.scroll_handle.0.borrow().base_handle,
+                );
+                div()
+                    .relative()
+                    .when(persistent, |items| items.size_full())
+                    .child(list)
+                    .child(bar)
+                    .into_any_element()
             }
         };
 
@@ -1392,7 +1487,7 @@ impl Inspector {
             .flex()
             .flex_row()
             .items_center()
-            .px(px(8.0))
+            .px(ROW_PADDING / 2.0)
             .py(px(4.0))
             .border_b_1()
             .border_color(theme.border_primary)
@@ -1428,6 +1523,9 @@ impl Focusable for Inspector {
 
 impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel_bounds.is_none() && self.dismiss_on_outside_click {
+            crate::tooltip::cover(window, cx);
+        }
         let opacity = self.fade.opacity(window, cx);
         if self.dismissed && opacity == 0.0 {
             if !self.exit_complete {
@@ -1488,6 +1586,7 @@ impl Render for Inspector {
 
         match self.mode {
             InspectorMode::Anchored(position) => {
+                let position = self.anchor(position);
                 let element = if dismiss_on_outside {
                     let panel = panel.on_mouse_down_out(cx.listener(
                         |this, _: &gpui::MouseDownEvent, window, _cx| {
