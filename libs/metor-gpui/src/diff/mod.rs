@@ -30,7 +30,7 @@ use gpui::{
     AnyElement, App, Axis, Context, Div, ElementId, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollEvent, SharedString, Stateful,
-    StyledText, Window, div, list, point, prelude::*, px,
+    StyledText, Window, canvas, div, list, point, prelude::*, px,
 };
 use smallvec::SmallVec;
 
@@ -359,6 +359,8 @@ pub struct DiffView<D: DiffDelegate> {
     /// Each file's sideways scroll, by path and side.
     scroll_x: HashMap<(SharedString, Side), f32>,
     top_file: Option<usize>,
+    /// The space kept clear under the last row.
+    bottom_inset: Pixels,
 }
 
 impl<D: DiffDelegate> Focusable for DiffView<D> {
@@ -370,6 +372,15 @@ impl<D: DiffDelegate> Focusable for DiffView<D> {
 impl<D: DiffDelegate> EventEmitter<DiffEvent> for DiffView<D> {}
 
 impl<D: DiffDelegate> DiffView<D> {
+    /// Keeps `inset` clear under the last row, so what floats over the diff's bottom edge
+    /// covers nothing once it is scrolled to the end.
+    pub fn set_bottom_inset(&mut self, inset: Pixels, cx: &mut Context<Self>) {
+        if self.bottom_inset != inset {
+            self.bottom_inset = inset;
+            cx.notify();
+        }
+    }
+
     pub fn new(delegate: D, cx: &mut Context<Self>) -> Self {
         let mode = DiffMode::default();
         let layout = Self::lay_out(&delegate, mode);
@@ -390,6 +401,7 @@ impl<D: DiffDelegate> DiffView<D> {
             current_find: None,
             scroll_x: HashMap::new(),
             top_file: None,
+            bottom_inset: px(0.0),
         }
     }
 
@@ -1419,7 +1431,24 @@ impl<D: DiffDelegate> Render for DiffView<D> {
             self.list.clone(),
             cx.processor(move |this, ix, window, cx| this.render_slot(ix, &frame, window, cx)),
         )
-        .size_full();
+        .size_full()
+        .pb(self.bottom_inset);
+        // Laying the rows out holds the scroll to their end, when they have become shorter: the
+        // stuck header and the scrollbar were placed before that, so they need another frame.
+        let settled = {
+            let list = self.list.clone();
+            canvas(
+                move |_, window, _| {
+                    let now = list.logical_scroll_top();
+                    if (now.item_ix, now.offset_in_item) != (top.item_ix, top.offset_in_item) {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
         div()
             .id("diff")
             .key_context("DiffView")
@@ -1436,6 +1465,7 @@ impl<D: DiffDelegate> Render for DiffView<D> {
             .text_size(ui_px(TEXT))
             .text_color(theme.text_primary)
             .child(rows)
+            .child(settled)
             .children(sticky)
             .child(scrollbar)
     }
