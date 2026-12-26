@@ -32,6 +32,9 @@ pub const HEADER_CONTROL_HEIGHT: f32 = 24.0;
 pub const ROW_HEIGHT: f32 = 30.0;
 /// Horizontal padding inside a table cell.
 pub const CELL_PAD_X: f32 = 12.0;
+/// The hover group of each row, for a cell's `group_hover`, such as a check box that shows while
+/// the pointer is on its row.
+pub const ROW_GROUP: &str = "table-row";
 /// Font size of table cell text.
 pub const CELL_FONT_SIZE: f32 = 12.0;
 const RESIZE_HANDLE_WIDTH: f32 = 6.0;
@@ -669,6 +672,7 @@ impl<D: TableDelegate> Render for Table<D> {
                         // The id is what redraws the row as the pointer enters and leaves it.
                         let mut row = div()
                             .id(("table-row", row_ix))
+                            .group(ROW_GROUP)
                             .flex()
                             .flex_row()
                             .items_center()
