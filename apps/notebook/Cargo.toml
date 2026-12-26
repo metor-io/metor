@@ -1,0 +1,33 @@
+[package]
+name = "metor-notebook"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Notebooks over metor-db: SQL, metor-lang and panel graphics in one document"
+publish = false
+
+[dependencies]
+arrow = { version = "54", features = ["ipc", "prettyprint"] }
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+futures-lite = "2"
+gpui.workspace = true
+metor-db = { path = "../../libs/db", features = ["sql"] }
+metor-gpui = { path = "../../libs/metor-gpui", features = ["syntax", "mermaid"] }
+metor-lang = { path = "../../libs/metor-lang" }
+metor-panel = { path = "../../libs/metor-panel" }
+metor-proto = { path = "../../libs/metor-proto" }
+metor-proto-stellar = { path = "../../libs/metor-proto/stellar" }
+metor-proto-wkt = { path = "../../libs/metor-proto/wkt" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlparser = { version = "0.54", features = ["visitor"] }
+stellarator = { path = "../../libs/stellarator", features = ["tokio"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true
