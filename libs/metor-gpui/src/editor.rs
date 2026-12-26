@@ -28,8 +28,9 @@ use gpui::{
     App, AvailableSpace, Bounds, Corners, CursorStyle, DispatchPhase, Element, ElementId,
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels,
-    Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, TextSystem,
-    UnderlineStyle, WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative, size,
+    Point, ScrollHandle, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun,
+    TextSystem, UnderlineStyle, WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px,
+    relative, size,
 };
 use web_time::{Duration, Instant};
 
@@ -78,6 +79,8 @@ impl Scale {
 const FLAG_HEIGHT: f32 = 14.0;
 const FLAG_TEXT: f32 = 10.0;
 
+/// How strongly the text's color tints the background of code.
+const CODE_TINT: f32 = 0.05;
 /// How far a code block's text sits inside its background.
 const CODE_INSET: f32 = 8.0;
 
@@ -142,6 +145,52 @@ pub struct Editor {
     diagrams: Rc<RefCell<Diagrams>>,
     /// Takes right-clicks on misspelled words; see [`Self::on_misspelling`].
     spelling: Option<SpellHandler>,
+    /// What to scroll to keep the caret in view; see [`Self::follow_caret`].
+    follow: Option<Follow>,
+}
+
+/// The container an editor scrolls to keep its caret in view.
+#[derive(Clone)]
+struct Follow {
+    scroll: ScrollHandle,
+    /// The caret as last painted, which only a move from scrolls.
+    seen: Rc<Cell<Option<Caret>>>,
+}
+
+/// The caret, and what tells how it moved.
+#[derive(Clone, Copy, PartialEq)]
+struct Caret {
+    cursor: usize,
+    len: usize,
+    applied: usize,
+}
+
+impl Follow {
+    /// Scrolls the caret, `height` tall with its top at `top` in the window, into view with a
+    /// line to spare, once it has been typed or moved there. Someone else's edit moves the text
+    /// without scrolling, and so does opening the editor.
+    fn caret(&self, caret: Caret, top: Pixels, height: Pixels, window: &mut Window) {
+        let seen = self.seen.replace(Some(caret));
+        if seen.is_none_or(|seen| seen == caret || seen.applied != caret.applied) {
+            return;
+        }
+        let view = self.scroll.bounds();
+        let by = if top < view.top() {
+            view.top() - (top - height)
+        } else if top + height > view.bottom() {
+            view.bottom() - (top + height * 2.0)
+        } else {
+            return;
+        };
+        // A refresh while the window draws is dropped, so the next frame scrolls.
+        let scroll = self.scroll.clone();
+        window.on_next_frame(move |window, _| {
+            let offset = scroll.offset();
+            let least = -scroll.max_offset().y;
+            scroll.set_offset(point(offset.x, (offset.y + by).clamp(least, px(0.0))));
+            window.refresh();
+        });
+    }
 }
 
 /// A host's handler for a clicked link's URL. Returns whether it handled the link; when it
@@ -162,7 +211,17 @@ impl Editor {
             links: None,
             diagrams: Rc::default(),
             spelling: None,
+            follow: None,
         }
+    }
+
+    /// Scrolls `scroll`, the container the editor is in, to keep the caret in view as it is
+    /// typed or moved.
+    pub fn follow_caret(&mut self, scroll: &ScrollHandle) {
+        self.follow = Some(Follow {
+            scroll: scroll.clone(),
+            seen: Rc::default(),
+        });
     }
 
     /// Hands right-clicks on misspelled words to `handler`, while [`Spelling`] is on.
@@ -521,6 +580,8 @@ impl Editor {
                 marked: field.marked.clone(),
                 blink: field.blink.clone(),
                 caret_px: field.caret_px.clone(),
+                follow: self.follow.clone(),
+                applied: field.applied,
             })),
         }
     }
@@ -609,7 +670,8 @@ impl Colors {
             marker: theme.text_tertiary,
             quote: theme.text_secondary,
             link: theme.state_color(crate::StateTone::Active),
-            code: theme.bg_secondary,
+            // A tint of the text, so code stands off whichever surface the page is.
+            code: theme.text_primary.opacity(CODE_TINT),
             rule: theme.border_primary,
             syntax: theme.syntax_colors(),
             spell: Spelling::current(cx),
@@ -1852,6 +1914,8 @@ struct Live {
     marked: Option<Range<usize>>,
     blink: std::sync::Arc<std::sync::Mutex<crate::text_field::Blink>>,
     caret_px: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    follow: Option<Follow>,
+    applied: usize,
 }
 
 struct EditorElement {
@@ -2047,6 +2111,9 @@ impl Element for EditorElement {
                             window,
                             cx,
                         );
+                        // The host may have focused its editor, which a focusable ancestor
+                        // would take back as the press reaches it.
+                        window.prevent_default();
                     });
                 }
                 Mode::Input(live) => {
@@ -2383,6 +2450,14 @@ impl Element for EditorElement {
         let packed = ((f32::from(caret.x).to_bits() as u64) << 32)
             | f32::from(caret.y + line_height).to_bits() as u64;
         live.caret_px.store(packed, Ordering::Relaxed);
+        if focused && let Some(follow) = &live.follow {
+            let at = Caret {
+                cursor: live.cursor,
+                len: self.inputs.text.len(),
+                applied: live.applied,
+            };
+            follow.caret(at, caret.y, line_height, window);
+        }
         if show {
             window.paint_quad(fill(
                 Bounds::new(
