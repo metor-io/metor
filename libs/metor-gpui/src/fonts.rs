@@ -10,15 +10,16 @@ use crate::MotionPreference;
 /// resolves, including on the web, where no system fonts are listed.
 pub const BUNDLED_FAMILY: &str = "IoskeleyMono Nerd Font";
 
+/// The bundled font's regular face.
+pub(crate) const REGULAR: &[u8] = include_bytes!("../assets/fonts/IoskeleyMonoNerdFont-Regular.ttf");
+
 /// Load the bundled font into gpui's text system.
 ///
 /// [`crate::init`] calls this; call it directly only when not using `init`.
 pub fn register_fonts(cx: &App) {
     cx.text_system()
         .add_fonts(vec![
-            Cow::Borrowed(include_bytes!(
-                "../assets/fonts/IoskeleyMonoNerdFont-Regular.ttf"
-            )),
+            Cow::Borrowed(REGULAR),
             Cow::Borrowed(include_bytes!(
                 "../assets/fonts/IoskeleyMonoNerdFont-Bold.ttf"
             )),

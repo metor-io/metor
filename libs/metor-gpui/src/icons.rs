@@ -13,8 +13,16 @@ use crate::ui_px;
 /// with assets of its own serves these from its source through [`IconAssets::load`].
 pub struct IconAssets;
 
+/// One of the paths gpui's SVG renderer loads a font from. It finds the font by the family in the
+/// file, not by this name.
+const SVG_FONT_PATH: &str = "fonts/lilex/Lilex-Regular.ttf";
+
 impl AssetSource for IconAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // gpui loads the fonts for SVG text from fixed paths, and the web has no system fonts.
+        if path == SVG_FONT_PATH {
+            return Ok(Some(Cow::Borrowed(crate::fonts::REGULAR)));
+        }
         Ok(Icon::ALL
             .iter()
             .find(|icon| icon.asset_path() == path)

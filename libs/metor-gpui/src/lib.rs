@@ -55,6 +55,7 @@ mod tree;
 pub mod viewport;
 
 use gpui::{App, Modifiers};
+mod vertical_text;
 
 pub use avatar::Avatar;
 pub use banner::Banner;
@@ -68,6 +69,7 @@ pub use clamped_text::ClampedText;
 pub use date_picker::{DateChange, DateEnd, DatePicker, DatePickerEvent, DatePreset, DateReading, DateSpan};
 pub use editor::{Editor, LinkHandler, Remote};
 pub use spell::{Misspelling, SpellHandler, Spelling};
+pub use vertical_text::VerticalText;
 pub use fonts::{BUNDLED_FAMILY, UiSettings, font_family, register_fonts};
 pub use icons::{Icon, IconAssets};
 pub use inspector::rows::{CommandRow, Leading};
