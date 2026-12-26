@@ -22,12 +22,31 @@ pub enum Leading {
     Badge(Option<Icon>, Hsla),
     /// A user's avatar, drawn 16 pixels across.
     Avatar(Avatar),
+    /// Three rising bars, the first so many of them lit, such as a priority.
+    Level(u8, Hsla),
 }
 
 impl Leading {
     fn element(self, theme: &Theme) -> AnyElement {
         match self {
             Self::Icon(icon, color) => icon.svg(14.0, color).into_any_element(),
+            Self::Level(level, color) => div()
+                .flex()
+                .items_end()
+                .justify_center()
+                .gap(px(1.5))
+                .size(px(14.0))
+                .children((1..=3u8).map(|n| {
+                    div()
+                        .w(px(3.0))
+                        .h(px(3.0 + 3.0 * f32::from(n)))
+                        .rounded(px(1.0))
+                        .bg(match n <= level {
+                            true => color,
+                            false => Theme::dim(theme.text_tertiary, 0.35),
+                        })
+                }))
+                .into_any_element(),
             Self::Swatch(color) => div()
                 .size(px(10.0))
                 .rounded(px(2.0))
@@ -224,6 +243,8 @@ impl CommandRow {
             .flex_none()
             .items_center()
             .gap(px(8.0))
+            // Clear of a label that fills the row.
+            .pl(px(8.0))
             .children(self.summary.clone().map(|summary| {
                 div()
                     .max_w(px(SUMMARY_WIDTH))
@@ -258,7 +279,7 @@ impl InspectorRow for CommandRow {
 
     fn trailing_width(&self, window: &Window) -> Pixels {
         self.summary.as_ref().map_or(px(0.0), |summary| {
-            measure(summary, px(12.0), window).min(px(SUMMARY_WIDTH)) + px(8.0)
+            measure(summary, px(12.0), window).min(px(SUMMARY_WIDTH)) + px(16.0)
         })
     }
 
