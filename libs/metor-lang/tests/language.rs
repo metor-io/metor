@@ -9,6 +9,14 @@ fn run(source: &str) -> Host {
     compile(&[("test", source)], "test")
 }
 
+/// Runs only WASM, for what happens before the backends part.
+fn run_wasm(source: &str) -> Host {
+    let mut compiler = metor_lang::Compiler::default();
+    compiler.set_file("test", source);
+    let module = compiler.compile("test").expect("no errors");
+    Host::new(module.wasm, module.manifest.clone())
+}
+
 fn trap(result: Result<Option<Val>, String>) -> bool {
     result.is_err()
 }
@@ -385,6 +393,8 @@ fn an_optional_is_used_only_where_it_is_there() {
         "    if not (x is None and c):\n        return x\n    return 0",
         "    if not (x is not None or c):\n        return x\n    return 0",
         "    if not (x is not None):\n        return x\n    return 0",
+        "    if x is not None and c:\n        return 0\n    return x",
+        "    if x is None or c:\n        return x\n    return 0",
         "    return x if x is None else 0",
         "    if x is not None:\n        pass\n    return x",
         "    y: i32 | None = 1 if c else None\n    return y",
@@ -977,5 +987,198 @@ def removed() -> i32:
     for (name, want) in [("appended", 12), ("indexed", 7), ("removed", 0)] {
         let found = host.call(name, &[]).expect("no trap");
         assert_eq!(found.and_then(|value| value.i32()), Some(want), "{name}");
+    }
+}
+
+/// Arithmetic on constants is done while compiling, before the backends part,
+/// so comparing them would not find a mistake in it.
+#[test]
+fn constants_are_worked_out_as_values_are() {
+    let floor = |a: i128, b: i128| a.div_euclid(b) - i128::from(b < 0 && a.rem_euclid(b) != 0);
+    let mut checks = 0;
+    for (ty, low, high) in [
+        ("i8", i128::from(i8::MIN), i128::from(i8::MAX)),
+        ("u8", 0, i128::from(u8::MAX)),
+        ("i32", i128::from(i32::MIN), i128::from(i32::MAX)),
+        ("i64", i128::from(i64::MIN), i128::from(i64::MAX)),
+        ("u64", 0, i128::from(u64::MAX)),
+    ] {
+        let edges = [
+            low,
+            low + 1,
+            -8,
+            -7,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            8,
+            100,
+            high - 1,
+            high,
+        ];
+        let edges: Vec<_> = edges
+            .into_iter()
+            .filter(|x| (low..=high).contains(x))
+            .collect();
+        let mut source = String::new();
+        let mut wanted = Vec::new();
+        for (op, name) in ["+", "-", "*", "//", "%", "&", "|", "^"].iter().zip(0..) {
+            source += &format!("def r{name}(a: {ty}, b: {ty}) -> {ty}:\n    return a {op} b\n");
+            for (i, a) in edges.iter().enumerate() {
+                for (j, b) in edges.iter().enumerate() {
+                    let want = match *op {
+                        "+" => a + b,
+                        "-" => a - b,
+                        "*" => a.checked_mul(*b).unwrap_or(i128::MAX),
+                        "//" | "%" if *b == 0 => continue,
+                        "//" => floor(*a, *b),
+                        "%" => a - b * floor(*a, *b),
+                        "&" => a & b,
+                        "|" => a | b,
+                        _ => a ^ b,
+                    };
+                    // One that does not fit is refused.
+                    if !(low..=high).contains(&want) {
+                        continue;
+                    }
+                    let folded = format!("k{name}_{i}_{j}");
+                    source += &format!(
+                        "A{folded}: {ty} = {a}\nB{folded}: {ty} = {b}\n\
+                         def {folded}() -> {ty}:\n    return A{folded} {op} B{folded}\n"
+                    );
+                    wanted.push((folded, name, *a, *b, want));
+                }
+            }
+        }
+        let mut host = run_wasm(&source);
+        let wide = ty.ends_with("64");
+        let val = |x: i128| {
+            if wide {
+                Val::I64(x as i64)
+            } else {
+                Val::I32(x as i32)
+            }
+        };
+        let number = |v: Option<Val>| match v.expect("a result") {
+            Val::I32(x) if ty == "i8" => i128::from(x as i8),
+            Val::I32(x) if ty == "u8" => i128::from(x as u8),
+            Val::I32(x) => x.into(),
+            Val::I64(x) if ty == "u64" => i128::from(x as u64),
+            Val::I64(x) => x.into(),
+            other => panic!("{other:?}"),
+        };
+        for (folded, name, a, b, want) in wanted {
+            let constant = number(host.call(&folded, &[]).expect("no trap"));
+            let value = host.call(&format!("r{name}"), &[val(a), val(b)]);
+            let value = number(value.expect("no trap"));
+            assert_eq!(
+                (constant, value),
+                (want, want),
+                "{ty}: {a}, {b} in {folded}"
+            );
+            checks += 1;
+        }
+    }
+    assert!(checks > 3_000, "{checks}");
+}
+
+#[test]
+fn float_constants_are_worked_out_as_values_are() {
+    let edges = [0.0, -0.0, 1.0, -1.5, 0.1, 3.0, 1e-30, 1e30, 16_777_217.0];
+    let mut source = String::new();
+    for ty in ["f32", "f64"] {
+        for (op, name) in ["+", "-", "*", "/"].iter().zip(0..) {
+            source += &format!("def r{name}{ty}(a: {ty}, b: {ty}) -> {ty}:\n    return a {op} b\n");
+            for (i, a) in edges.iter().enumerate() {
+                for (j, b) in edges.iter().enumerate() {
+                    let id = format!("{name}{ty}_{i}_{j}");
+                    source += &format!(
+                        "A{id}: {ty} = {a:?}\nB{id}: {ty} = {b:?}\n\
+                         def k{id}() -> {ty}:\n    return A{id} {op} B{id}\n"
+                    );
+                }
+            }
+        }
+    }
+    let mut host = run_wasm(&source);
+    for (name, _) in ["+", "-", "*", "/"].iter().enumerate() {
+        for (i, a) in edges.iter().enumerate() {
+            for (j, b) in edges.iter().enumerate() {
+                let want = [a + b, a - b, a * b, a / b][name];
+                let mut call = |f: String, args: &[Val]| {
+                    let result = host.call(&f, args).expect("no trap");
+                    result.expect("a result")
+                };
+                let folded = call(format!("k{name}f64_{i}_{j}"), &[]).f64().expect("f64");
+                let args = [Val::F64((*a).into()), Val::F64((*b).into())];
+                let value = call(format!("r{name}f64"), &args).f64().expect("f64");
+                for found in [f64::from(folded), f64::from(value)] {
+                    let same = found.to_bits() == want.to_bits() || found.is_nan() && want.is_nan();
+                    assert!(same, "{a} and {b} by {name}: {found}, not {want}");
+                }
+                let (a, b) = (*a as f32, *b as f32);
+                let want = [a + b, a - b, a * b, a / b][name];
+                let folded = call(format!("k{name}f32_{i}_{j}"), &[]).f32().expect("f32");
+                let args = [Val::F32(a.into()), Val::F32(b.into())];
+                let value = call(format!("r{name}f32"), &args).f32().expect("f32");
+                for found in [f32::from(folded), f32::from(value)] {
+                    let same = found.to_bits() == want.to_bits() || found.is_nan() && want.is_nan();
+                    assert!(same, "f32 {a} and {b} by {name}: {found}, not {want}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn values_are_equal_if_every_part_is() {
+    let mut host = run("
+from dataclasses import dataclass
+
+@dataclass
+class Inner:
+    a: f64
+    n: i32
+
+@dataclass
+class Outer:
+    c: bool
+    inner: Inner
+
+def structs(a: f64, b: f64) -> bool:
+    return Outer(True, Inner(a, 1)) == Outer(True, Inner(b, 1))
+def other(a: f64, b: f64) -> bool:
+    return Outer(True, Inner(a, 1)) != Outer(True, Inner(b, 1))
+def tuples(a: f64, b: f64) -> bool:
+    return (1.0, a, True) == (1.0, b, True)
+def vectors(a: f64, b: f64) -> bool:
+    return vec3(1.0, a, 2.0) == vec3(1.0, b, 2.0)
+def last(a: f64, b: f64) -> bool:
+    return vec3(1.0, 2.0, a) != vec3(1.0, 2.0, b)
+def matrices(a: f64, b: f64) -> bool:
+    m = diag(vec3(1.0, 1.0, a))
+    return m == diag(vec3(1.0, 1.0, b))
+");
+    for (a, b) in [(1.0, 1.0), (1.0, 2.0), (0.0, -0.0), (f64::NAN, f64::NAN)] {
+        for (name, want) in [
+            ("vectors", a == b),
+            ("last", a != b),
+            ("matrices", a == b),
+            ("structs", a == b),
+            ("other", a != b),
+            ("tuples", a == b),
+        ] {
+            let args = [Val::F64(f64::into(a)), Val::F64(f64::into(b))];
+            let found = host.call(name, &args).expect("no trap");
+            assert_eq!(
+                found.and_then(|v| v.i32()),
+                Some(want.into()),
+                "{name} {a} {b}"
+            );
+        }
     }
 }
