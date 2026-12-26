@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnyElement, App, IntoElement, Pixels, Window, canvas, div, prelude::*};
+use gpui::{AnyElement, App, IntoElement, Pixels, SharedString, Window, canvas, div, prelude::*};
 use web_time::Instant;
 
 use crate::UiSettings;
@@ -489,6 +489,81 @@ impl<K: Hash + Eq + Clone> Glide<K> {
             from.1 + (target.1 - from.1) * eased,
         )
     }
+}
+
+/// A line of text sliding out for the next.
+pub const TEXT_SWAP: Duration = Duration::from_millis(260);
+
+/// One line of text that changes in place: the old text slides up out of the line as the new
+/// slides in below it, so a value that changes while the user types reads as one value.
+///
+/// The owner calls [`set`](Self::set) with each new text and draws [`render`](Self::render).
+#[derive(Default)]
+pub struct TextSwap {
+    text: SharedString,
+    leaving: Option<(SharedString, Instant)>,
+}
+
+impl TextSwap {
+    /// Shows `text`, sliding out what was shown. The first text, and one that replaces nothing,
+    /// shows at once.
+    pub fn set(&mut self, text: impl Into<SharedString>) {
+        let text = text.into();
+        if text == self.text {
+            return;
+        }
+        let old = std::mem::replace(&mut self.text, text);
+        self.leaving = (!old.is_empty() && !self.text.is_empty()).then(|| (old, Instant::now()));
+    }
+
+    /// The text shown, or sliding in.
+    pub fn text(&self) -> &SharedString {
+        &self.text
+    }
+
+    /// The line, `height` tall and as wide as the new text. Asks for frames while it slides.
+    pub fn render(&mut self, height: Pixels, window: &Window, cx: &App) -> AnyElement {
+        let progress = self
+            .leaving
+            .as_ref()
+            .filter(|_| enabled(cx))
+            .map(|(_, since)| since.elapsed().as_secs_f32() / TEXT_SWAP.as_secs_f32())
+            .filter(|t| *t < 1.0);
+        let line = div()
+            .relative()
+            .overflow_hidden()
+            .h(height)
+            .line_height(height)
+            .whitespace_nowrap();
+        let Some(t) = progress else {
+            self.leaving = None;
+            return line.child(self.text.clone()).into_any_element();
+        };
+        window.request_animation_frame();
+        let t = ease_out(t);
+        let old = self.leaving.as_ref().map(|(old, _)| old.clone());
+        line.child(
+            div()
+                .relative()
+                .top(height * (1.0 - t))
+                .opacity(t)
+                .child(self.text.clone()),
+        )
+        .children(old.map(|old| {
+            div()
+                .absolute()
+                .left_0()
+                .top(height * -t)
+                .opacity(1.0 - t)
+                .child(old)
+        }))
+        .into_any_element()
+    }
+}
+
+/// Cubic ease out: moves at once and settles gently, for motion that answers a click or a key.
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
 }
 
 #[cfg(test)]

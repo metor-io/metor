@@ -1342,7 +1342,9 @@ impl Inspector {
         } else {
             frame.max_h(px(540.0))
         }
-        .when(!self.completion, |frame| frame.child(self.render_input_bar(cx)));
+        .when(!self.completion, |frame| {
+            frame.child(self.render_input_bar(cx))
+        });
         if !matches!(self.mode, InspectorMode::Anchored(_)) && self.accessory.is_some() {
             frame = frame.child(self.render_accessory(cx));
         }

@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, DispatchPhase, ParentElement, FocusHandle, HitboxBehavior, Hsla, InputHandler,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas,
-    fill, point, px, size,
+    App, Bounds, ClipboardItem, DispatchPhase, FocusHandle, HitboxBehavior, Hsla, InputHandler,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection,
+    WeakEntity, Window, canvas, fill, point, px, size,
 };
 use web_time::Instant;
 
@@ -153,6 +153,9 @@ pub struct TextField {
     multiline: bool,
     /// Byte ranges to underline and their colors, such as compiler diagnostics.
     pub marks: Vec<(std::ops::Range<usize>, Hsla)>,
+    /// Byte ranges to tint and their colors, such as a phrase the host recognized. Only a
+    /// single-line field draws them, behind its text.
+    pub tints: Vec<(std::ops::Range<usize>, Hsla)>,
     /// First visible line, kept following the cursor.
     scroll_line: usize,
     /// Lines that fit, as the last paint measured them. Written from the
@@ -191,6 +194,7 @@ impl TextField {
             align: TextAlign::Left,
             multiline: false,
             marks: Vec::new(),
+            tints: Vec::new(),
             scroll_line: 0,
             rows: Arc::new(AtomicUsize::new(1)),
             caret_px: Arc::new(AtomicU64::new(0)),
@@ -1097,25 +1101,36 @@ impl TextField {
                 // Where an offset into a paragraph sits, relative to the paragraph's origin.
                 let position = |line: &gpui::WrappedLine, index: usize| {
                     line.position_for_index(index, line_height)
-                        .unwrap_or_else(|| point(line.width(), line.size(line_height).height - line_height))
+                        .unwrap_or_else(|| {
+                            point(line.width(), line.size(line_height).height - line_height)
+                        })
                 };
                 let selection = mark.min(cursor)..mark.max(cursor);
                 for (start, top, line) in laid.iter() {
                     let origin = point(bounds.origin.x, *top);
                     let end = start + line.len();
-                    if !showing_placeholder && !selection.is_empty()
-                        && selection.start <= end && selection.end >= *start
+                    if !showing_placeholder
+                        && !selection.is_empty()
+                        && selection.start <= end
+                        && selection.end >= *start
                     {
                         // The selection, one visual row at a time.
                         let from = position(line, selection.start.max(*start) - start);
                         let to = match selection.end > end {
-                            true => point(line.width() + px(4.0), line.size(line_height).height - line_height),
+                            true => point(
+                                line.width() + px(4.0),
+                                line.size(line_height).height - line_height,
+                            ),
                             false => position(line, selection.end - start),
                         };
                         let mut row_y = from.y;
                         while row_y <= to.y {
                             let left = if row_y == from.y { from.x } else { px(0.0) };
-                            let right = if row_y == to.y { to.x } else { bounds.size.width };
+                            let right = if row_y == to.y {
+                                to.x
+                            } else {
+                                bounds.size.width
+                            };
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(origin.x + left, origin.y + row_y),
@@ -1126,7 +1141,8 @@ impl TextField {
                             row_y += line_height;
                         }
                     }
-                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                    let _ =
+                        line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
 
                     let holds_caret = match showing_placeholder {
                         true => *start == 0,
@@ -1165,11 +1181,19 @@ impl TextField {
                     .text_color(gpui::transparent_black())
                     .child(sizer),
             )
-            .child(gpui::div().absolute().top_0().left_0().size_full().child(canvas))
+            .child(
+                gpui::div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(canvas),
+            )
     }
 
     fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {
         let text = self.text.clone();
+        let tints = self.tints.clone();
         let marked = self.marked.clone();
         let placeholder = self.placeholder.clone();
         let cursor = self.cursor;
@@ -1272,6 +1296,16 @@ impl TextField {
                 }
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for (range, color) in tints.iter().filter(|_| !is_placeholder) {
+                        let from = shaped.x_for_index(range.start);
+                        let to = shaped.x_for_index(range.end);
+                        let tint = gpui::Bounds::new(
+                            point(text_origin.x + from - px(2.0), base_y + px(1.0)),
+                            size(to - from + px(4.0), line_height - px(2.0)),
+                        );
+                        window.paint_quad(fill(tint, *color).corner_radii(px(3.0)));
+                    }
+
                     if !is_placeholder && mark != cursor {
                         let sel_start = mark.min(cursor);
                         let sel_end = mark.max(cursor);

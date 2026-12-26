@@ -216,10 +216,22 @@ impl Highlight {
                 }
                 Event::End(end) => {
                     if matches!(end, TagEnd::CodeBlock)
-                        && let Some(Code { start, language: Some(language), text: block, contiguous: true }) = code.take()
+                        && let Some(Code {
+                            start,
+                            language: Some(language),
+                            text: block,
+                            contiguous: true,
+                        }) = code.take()
                     {
                         let block = block.unwrap_or(range.end..range.end);
-                        Self::fence(text, start..range.end, language, block, &mut fences, &mut tokens);
+                        Self::fence(
+                            text,
+                            start..range.end,
+                            language,
+                            block,
+                            &mut fences,
+                            &mut tokens,
+                        );
                     }
                     let Some(open) = stack.pop() else { continue };
                     let span = open.start..range.end.max(open.start);
@@ -517,11 +529,12 @@ impl Highlight {
             code: moved(&f.code, a, 0),
             ..f
         }));
-        out.fences.extend(self.fences[after..].iter().map(|f| Fence {
-            range: moved(&f.range, grow, shrink),
-            code: moved(&f.code, grow, shrink),
-            ..f.clone()
-        }));
+        out.fences
+            .extend(self.fences[after..].iter().map(|f| Fence {
+                range: moved(&f.range, grow, shrink),
+                code: moved(&f.code, grow, shrink),
+                ..f.clone()
+            }));
         out
     }
 
@@ -752,7 +765,10 @@ fn runs(bits: &[u8], tokens: &[Option<Token>]) -> Vec<Run> {
     let mut start = 0;
     while start < bits.len() {
         let value = (bits[start], token(start));
-        let end = start + (start..bits.len()).take_while(|&i| (bits[i], token(i)) == value).count();
+        let end = start
+            + (start..bits.len())
+                .take_while(|&i| (bits[i], token(i)) == value)
+                .count();
         if value != (0, None) {
             runs.push(Run {
                 range: start..end,
@@ -917,7 +933,13 @@ mod tests {
         let fences: Vec<(&str, &str, &str)> = h
             .fences
             .iter()
-            .map(|f| (f.language.as_str(), &text[f.code.clone()], &text[f.range.clone()]))
+            .map(|f| {
+                (
+                    f.language.as_str(),
+                    &text[f.code.clone()],
+                    &text[f.range.clone()],
+                )
+            })
             .collect();
         assert_eq!(
             fences,
@@ -930,7 +952,10 @@ mod tests {
         let tokens = h.runs.iter().filter(|r| r.style.token.is_some()).count();
         assert_eq!(tokens > 0, cfg!(feature = "syntax"), "{:?}", h.runs);
         if cfg!(feature = "syntax") {
-            let keyword = h.runs.iter().find(|r| r.style.token == Some(Token::Keyword));
+            let keyword = h
+                .runs
+                .iter()
+                .find(|r| r.style.token == Some(Token::Keyword));
             assert_eq!(keyword.map(|r| &text[r.range.clone()]), Some("fn"));
         }
     }

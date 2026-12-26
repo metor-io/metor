@@ -18,9 +18,9 @@ use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 
 use crate::{BUNDLED_FAMILY, CONTROL_RADIUS, SelectableText, theme};
 
+pub mod diagram;
 /// How deep block quotes and lists nest before deeper ones are flattened.
 pub mod highlight;
-pub mod diagram;
 pub mod syntax;
 
 pub use highlight::Highlight;
@@ -483,7 +483,10 @@ impl Render {
                     .bg(theme.bg_primary)
                     .font_family(BUNDLED_FAMILY)
                     .text_size(px(12.0))
-                    .child(SelectableText::new(self.next_id(), code.clone()).with_highlights(highlights))
+                    .child(
+                        SelectableText::new(self.next_id(), code.clone())
+                            .with_highlights(highlights),
+                    )
             }
             Block::Quote(blocks) => div()
                 .pl(px(10.0))

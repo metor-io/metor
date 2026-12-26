@@ -20,9 +20,9 @@ use metor_gpui::gantt::{Gantt, GanttBar, GanttLane, GanttModel};
 use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode, GraphView};
 use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use metor_gpui::{
-    Avatar, Banner, Column, ColumnSort, CommandRow, DatePicker, Icon, IconAssets, Inspector,
-    InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table,
-    TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
+    Avatar, Banner, Column, ColumnSort, CommandRow, DateEnd, DatePicker, DatePreset, DateSpan,
+    Icon, IconAssets, Inspector, InspectorMode, Leading, List, ListDelegate, ListRow, Modal,
+    StateTone, Tab, Table, TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
 use smallvec::smallvec;
 use std::sync::Arc;
@@ -314,7 +314,23 @@ impl Gallery {
             plan: cx.new(plan::PlanPage::new),
             review: cx.new(review::ReviewPage::new),
             labels: cx.new(|cx| Inspector::new(label_rows(), InspectorMode::Inline, cx)),
-            due: cx.new(|cx| DatePicker::new(None, cx)),
+            due: cx.new(|cx| {
+                let day = |d| jiff::civil::date(2026, 12, d);
+                let span = DateSpan {
+                    start: Some(day(21)),
+                    end: Some(day(30)),
+                };
+                DatePicker::with_today(span, DateEnd::End, day(21), cx).with_presets(vec![
+                    DatePreset {
+                        label: "Tomorrow".into(),
+                        date: day(22),
+                    },
+                    DatePreset {
+                        label: "End of week".into(),
+                        date: day(25),
+                    },
+                ])
+            }),
             palette: None,
             tab: 0,
             confirming: false,

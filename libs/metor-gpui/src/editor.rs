@@ -29,7 +29,8 @@ use gpui::{
     FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels,
     Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, TextSystem,
-    UnderlineStyle, WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative, size,
+    UnderlineStyle, WeakEntity, Window, WindowTextSystem, WrappedLine, fill, point, px, relative,
+    size,
 };
 use web_time::{Duration, Instant};
 
@@ -381,7 +382,8 @@ impl Editor {
             return true;
         }
         let cells = table_cells(source).len().max(1);
-        self.field.replace(line.end..line.end, &format!("\n|{}", "  |".repeat(cells)));
+        self.field
+            .replace(line.end..line.end, &format!("\n|{}", "  |".repeat(cells)));
         self.field.move_cursor(line.end + 3, false);
         true
     }
@@ -1014,7 +1016,12 @@ impl Row {
     fn offset_at(&self, local: Point<Pixels>) -> usize {
         let shape = &self.shape;
         if let Some(cells) = &shape.cells {
-            let Some(cell) = cells.iter().rev().find(|c| c.x <= local.x).or(cells.first()) else {
+            let Some(cell) = cells
+                .iter()
+                .rev()
+                .find(|c| c.x <= local.x)
+                .or(cells.first())
+            else {
                 return self.range.start;
             };
             let index = cell.index_at(point(local.x - cell.x, local.y), shape.line_height);
@@ -1343,12 +1350,19 @@ impl Layout {
             let columns = match line.kind {
                 LineKind::Table => {
                     if !table.as_ref().is_some_and(|(r, _)| r.contains(&ix)) {
-                        let end = ix + lines[ix..]
-                            .iter()
-                            .take_while(|l| l.kind == LineKind::Table)
-                            .count();
-                        let columns =
-                            Columns::measure(inputs, &lines[ix..end], &base, colors, width, text_system);
+                        let end = ix
+                            + lines[ix..]
+                                .iter()
+                                .take_while(|l| l.kind == LineKind::Table)
+                                .count();
+                        let columns = Columns::measure(
+                            inputs,
+                            &lines[ix..end],
+                            &base,
+                            colors,
+                            width,
+                            text_system,
+                        );
                         table = Some((ix..end, columns.map(Rc::new)));
                     }
                     table.as_ref().and_then(|(rows, columns)| {
@@ -1447,7 +1461,11 @@ impl Layout {
         let mut state = env.diagrams.borrow_mut();
         let mut animating = false;
         let mut out = Vec::new();
-        let fences = inputs.highlight.fences.iter().filter(|f| f.language == "mermaid");
+        let fences = inputs
+            .highlight
+            .fences
+            .iter()
+            .filter(|f| f.language == "mermaid");
         for (ordinal, fence) in fences.enumerate() {
             let source = &inputs.text[fence.code.clone()];
             let view = state.view(ordinal, source, env, base, now);
@@ -1456,12 +1474,16 @@ impl Layout {
                 continue;
             }
             let first = lines.partition_point(|l| l.range.end < fence.range.start);
-            let end = lines.partition_point(|l| l.range.start < fence.range.end.max(fence.range.start + 1));
+            let end = lines
+                .partition_point(|l| l.range.start < fence.range.end.max(fence.range.start + 1));
             let caret_in = inputs
                 .caret
                 .is_some_and(|c| fence.range.start <= c && c <= fence.range.end);
             let open = caret_in || view.diagram.is_none();
-            out.push((first..end.max(first + 1), Block::new(fence.range.clone(), open, view, width)));
+            out.push((
+                first..end.max(first + 1),
+                Block::new(fence.range.clone(), open, view, width),
+            ));
         }
         (out, animating)
     }
@@ -1619,10 +1641,9 @@ impl Shape {
     ) -> Self {
         let size = inputs.scale.size(line.kind);
         let line_height = Scale::line_height(size);
-        let misspelled = colors
-            .spell
-            .as_ref()
-            .map_or_else(Vec::new, |check| Self::misspelled(inputs, line, &check.speller.borrow()));
+        let misspelled = colors.spell.as_ref().map_or_else(Vec::new, |check| {
+            Self::misspelled(inputs, line, &check.speller.borrow())
+        });
         if let Some((columns, delimiter)) = columns {
             let source = &inputs.text[line.range.clone()];
             let cells: Vec<TableCell> = table_segments(source)
@@ -1636,10 +1657,24 @@ impl Shape {
                     // The leading whitespace pads every visual line of the cell, and a wrapping
                     // cell keeps as much clear before the next pipe.
                     let text = &inputs.text[at.clone()];
-                    let lead = if pipe { 0 } else { text.len() - text.trim_start().len() };
+                    let lead = if pipe {
+                        0
+                    } else {
+                        text.len() - text.trim_start().len()
+                    };
                     let pad = match lead {
                         0 => px(0.0),
-                        _ => shape_cell(inputs, at.start..at.start + lead, size, base, colors, text_system).width,
+                        _ => {
+                            shape_cell(
+                                inputs,
+                                at.start..at.start + lead,
+                                size,
+                                base,
+                                colors,
+                                text_system,
+                            )
+                            .width
+                        }
                     };
                     let wrap = match !pipe && width < columns.natural[column] {
                         true => (width - pad * 2.0).max(px(1.0)),
@@ -1708,7 +1743,14 @@ impl Shape {
             size,
             &runs(split..line.range.end),
             // Code wraps short of the right edge by its left inset.
-            (width - body_x - if line.kind == LineKind::Code { inset } else { px(0.0) }).max(px(1.0)),
+            (width
+                - body_x
+                - if line.kind == LineKind::Code {
+                    inset
+                } else {
+                    px(0.0)
+                })
+            .max(px(1.0)),
         );
         let height = body.size(line_height).height.max(line_height);
         Self {
@@ -1737,7 +1779,10 @@ impl Shape {
         prose[..line.gutter.min(range.len())].fill(false);
         let runs = &inputs.highlight.runs;
         let first = runs.partition_point(|r| r.range.end <= range.start);
-        for run in runs[first..].iter().take_while(|r| r.range.start < range.end) {
+        for run in runs[first..]
+            .iter()
+            .take_while(|r| r.range.start < range.end)
+        {
             let style = run.style;
             if style.marker || style.code || style.link || style.token.is_some() {
                 let from = run.range.start.max(range.start) - range.start;
@@ -2026,7 +2071,14 @@ impl Element for EditorElement {
             if let (Some(handler), Some(check)) = (self.spelling.clone(), colors.spell.clone())
                 && !matches!(mode, Mode::Static)
             {
-                listen_for_misspellings(laid.clone(), origin, hitbox.clone(), check, handler, window);
+                listen_for_misspellings(
+                    laid.clone(),
+                    origin,
+                    hitbox.clone(),
+                    check,
+                    handler,
+                    window,
+                );
             }
             match &mode {
                 Mode::Idle(on_press) => {
@@ -2125,7 +2177,10 @@ impl Element for EditorElement {
         {
             window.paint_quad(
                 fill(
-                    Bounds::new(at(point(px(0.0), block.top)), size(laid.width, block.height)),
+                    Bounds::new(
+                        at(point(px(0.0), block.top)),
+                        size(laid.width, block.height),
+                    ),
                     colors.code,
                 )
                 .corner_radii(Corners::all(px(CONTROL_RADIUS))),
@@ -2246,7 +2301,10 @@ impl Element for EditorElement {
                     let copies = if cell.pipe { lines.max(1) } else { 1 };
                     for copy in 0..copies {
                         let _ = cell.line.paint(
-                            at(point(cell.x + cell.pad, row.top + line_height * copy as f32)),
+                            at(point(
+                                cell.x + cell.pad,
+                                row.top + line_height * copy as f32,
+                            )),
                             line_height,
                             gpui::TextAlign::Left,
                             None,
@@ -2302,7 +2360,10 @@ impl Element for EditorElement {
                 }
                 for rect in laid.rects(word, false) {
                     window.paint_underline(
-                        at(point(rect.origin.x, rect.origin.y + rect.size.height - px(4.0))),
+                        at(point(
+                            rect.origin.x,
+                            rect.origin.y + rect.size.height - px(4.0),
+                        )),
                         rect.size.width,
                         &UnderlineStyle {
                             thickness: px(1.0),
@@ -2574,13 +2635,17 @@ mod tests {
                 Box::new(|| {
                     let ts = gpui::WindowTextSystem::new(text_system.clone());
                     let cell = RefCell::new(None);
-                    drop(Layout::cached(&cell, &first, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(
+                        &cell, &first, &base, &colors, width, &ts, None,
+                    ));
                 }),
             );
             // Warm: the same text in new inputs, as the next frame renders it.
             let ts = gpui::WindowTextSystem::new(text_system.clone());
             let cell = RefCell::new(None);
-            drop(Layout::cached(&cell, &first, &base, &colors, width, &ts, None));
+            drop(Layout::cached(
+                &cell, &first, &base, &colors, width, &ts, None,
+            ));
             let warm = time(
                 5,
                 Box::new(|| {
@@ -2592,7 +2657,9 @@ mod tests {
                         remote: Vec::new(),
                         caret: None,
                     });
-                    drop(Layout::cached(&cell, &again, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(
+                        &cell, &again, &base, &colors, width, &ts, None,
+                    ));
                 }),
             );
             // A keystroke in the middle: parse, then lay out twice (measure and prepaint),
@@ -2620,8 +2687,12 @@ mod tests {
                         remote: Vec::new(),
                         caret: None,
                     });
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(
+                        &cell, &next, &base, &colors, width, &ts, None,
+                    ));
+                    drop(Layout::cached(
+                        &cell, &next, &base, &colors, width, &ts, None,
+                    ));
                     prev = next;
                 }),
             );
@@ -2641,8 +2712,12 @@ mod tests {
                         remote: Vec::new(),
                         caret: None,
                     });
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
-                    drop(Layout::cached(&cell, &next, &base, &colors, width, &ts, None));
+                    drop(Layout::cached(
+                        &cell, &next, &base, &colors, width, &ts, None,
+                    ));
+                    drop(Layout::cached(
+                        &cell, &next, &base, &colors, width, &ts, None,
+                    ));
                     prev = next;
                 }),
             );
@@ -2789,17 +2864,35 @@ mod tests {
             text_system: shared,
             diagrams,
         });
-        Layout::new(&inputs, env, &colors, None, &text_system, diagram_env.as_ref())
+        Layout::new(
+            &inputs,
+            env,
+            &colors,
+            None,
+            &text_system,
+            diagram_env.as_ref(),
+        )
     }
 
     #[test]
     fn table_segments_skip_escaped_and_code_pipes() {
         let line = r"| a \| b | `x|y` | c |";
         let parts: Vec<&str> = table_segments(line).into_iter().map(|r| &line[r]).collect();
-        assert_eq!(parts, ["", "|", r" a \| b ", "|", " `x|y` ", "|", " c ", "|", ""]);
+        assert_eq!(
+            parts,
+            ["", "|", r" a \| b ", "|", " `x|y` ", "|", " c ", "|", ""]
+        );
         let cells: Vec<&str> = table_cells(line).into_iter().map(|r| &line[r]).collect();
-        assert_eq!(cells, [r" a \| b ", " `x|y` ", " c "], "edge cells outside the pipes drop");
-        assert_eq!(table_cells("a | b").len(), 2, "pipes at the edges are optional");
+        assert_eq!(
+            cells,
+            [r" a \| b ", " `x|y` ", " c "],
+            "edge cells outside the pipes drop"
+        );
+        assert_eq!(
+            table_cells("a | b").len(),
+            2,
+            "pipes at the edges are optional"
+        );
     }
 
     #[test]
@@ -2807,20 +2900,39 @@ mod tests {
         let text = "| a | bbbbbbbb |\n| - | --: |\n| cccccccc | d |\n\nafter";
         let laid = lay_out(text, None, None);
         let pipes = |row: &Row| -> Vec<Pixels> {
-            let cells = row.shape.cells.as_ref().expect("a table row is laid out in columns");
-            cells.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, c)| c.x).collect()
+            let cells = row
+                .shape
+                .cells
+                .as_ref()
+                .expect("a table row is laid out in columns");
+            cells
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| k % 2 == 1)
+                .map(|(_, c)| c.x)
+                .collect()
         };
         let first = pipes(&laid.rows[0]);
         assert_eq!(first.len(), 3);
         for row in &laid.rows[1..3] {
-            assert_eq!(pipes(row), first, "every row's pipes sit at the same columns");
+            assert_eq!(
+                pipes(row),
+                first,
+                "every row's pipes sit at the same columns"
+            );
         }
-        assert!(laid.rows.last().unwrap().shape.cells.is_none(), "a paragraph isn't a table");
+        assert!(
+            laid.rows.last().unwrap().shape.cells.is_none(),
+            "a paragraph isn't a table"
+        );
         // The right-aligned column puts `d` against the pipe after it.
         let d = text.find('d').unwrap();
         let at = laid.position(d).0;
         let pipe_after = first[2];
-        assert!(pipe_after - at.x < px(20.0) && at.x < pipe_after, "{at:?} {pipe_after:?}");
+        assert!(
+            pipe_after - at.x < px(20.0) && at.x < pipe_after,
+            "{at:?} {pipe_after:?}"
+        );
         // A click where an offset is drawn puts the caret there again.
         for offset in 0..text.find("after").unwrap() {
             if !text.is_char_boundary(offset) || text.as_bytes().get(offset) == Some(&b'\n') {
@@ -2828,7 +2940,11 @@ mod tests {
             }
             let (p, line_height) = laid.position(offset);
             let back = laid.offset_at(point(p.x + px(0.5), p.y + line_height / 2.0));
-            assert_eq!(laid.position(back).0, p, "offset {offset} came back as {back}");
+            assert_eq!(
+                laid.position(back).0,
+                p,
+                "offset {offset} came back as {back}"
+            );
         }
     }
 
@@ -2844,9 +2960,18 @@ mod tests {
         let found: Vec<&str> = laid
             .rows
             .iter()
-            .flat_map(|row| row.shape.misspelled.iter().map(|r| &text[row.range.start + r.start..row.range.start + r.end]))
+            .flat_map(|row| {
+                row.shape
+                    .misspelled
+                    .iter()
+                    .map(|r| &text[row.range.start + r.start..row.range.start + r.end])
+            })
             .collect();
-        assert_eq!(found, ["Teh", "mispeled", "mispeled"], "the heading, the prose and the list item");
+        assert_eq!(
+            found,
+            ["Teh", "mispeled", "mispeled"],
+            "the heading, the prose and the list item"
+        );
         let at = text.find("mispeled").unwrap();
         assert_eq!(laid.misspelling_at(at + 3), Some(at..at + 8));
         assert_eq!(laid.misspelling_at(text.find("word").unwrap()), None);
@@ -2857,7 +2982,11 @@ mod tests {
         let w = |v: &[f32]| v.iter().map(|x| px(*x)).collect::<Vec<_>>();
         let shared = Columns::share(&w(&[10.0, 300.0, 40.0, 500.0]), px(400.0), px(48.0));
         assert_eq!(shared, Some(w(&[10.0, 175.0, 40.0, 175.0])));
-        assert_eq!(Columns::share(&w(&[300.0, 300.0]), px(80.0), px(48.0)), None, "too narrow to wrap");
+        assert_eq!(
+            Columns::share(&w(&[300.0, 300.0]), px(80.0), px(48.0)),
+            None,
+            "too narrow to wrap"
+        );
     }
 
     #[test]
@@ -2868,16 +2997,32 @@ mod tests {
         let rows = &laid.rows;
         let line_height = rows[0].shape.line_height;
         let pipes = |row: &Row| -> Vec<Pixels> {
-            let cells = row.shape.cells.as_ref().expect("a wide table still lays out in columns");
+            let cells = row
+                .shape
+                .cells
+                .as_ref()
+                .expect("a wide table still lays out in columns");
             cells.iter().filter(|c| c.pipe).map(|c| c.x).collect()
         };
         for row in &rows[1..] {
-            assert_eq!(pipes(row), pipes(&rows[0]), "every row's pipes sit at the same columns");
+            assert_eq!(
+                pipes(row),
+                pipes(&rows[0]),
+                "every row's pipes sit at the same columns"
+            );
         }
         let cells = rows[2].shape.cells.as_ref().unwrap();
-        assert!(cells.iter().all(|c| c.x + c.pad + c.line.width() <= width + px(1.0)), "nothing runs past the edge");
+        assert!(
+            cells
+                .iter()
+                .all(|c| c.x + c.pad + c.line.width() <= width + px(1.0)),
+            "nothing runs past the edge"
+        );
         let wrapped = cells.iter().find(|c| c.lines() > 1).expect("a cell wraps");
-        assert!(wrapped.pad > px(0.0), "a wrapped cell's lines start past the pipe");
+        assert!(
+            wrapped.pad > px(0.0),
+            "a wrapped cell's lines start past the pipe"
+        );
         let second = wrapped.position(wrapped.lead + wrapped.line.len(), line_height);
         assert!(second.x > wrapped.pad && second.y > px(0.0));
         assert!(rows[2].height > line_height, "the long row wraps");
@@ -2889,7 +3034,11 @@ mod tests {
             }
             let (p, line_height) = laid.position(offset);
             let back = laid.offset_at(point(p.x + px(0.5), p.y + line_height / 2.0));
-            assert_eq!(laid.position(back).0, p, "offset {offset} came back as {back}");
+            assert_eq!(
+                laid.position(back).0,
+                p,
+                "offset {offset} came back as {back}"
+            );
         }
     }
 
@@ -2903,16 +3052,29 @@ mod tests {
             assert!(editor.next_cell(true));
             assert_eq!(editor.field.cursor, 6, "to b");
             assert!(editor.next_cell(true));
-            assert_eq!(&editor.field.text[editor.field.cursor..][..1], "c", "past the delimiter row");
+            assert_eq!(
+                &editor.field.text[editor.field.cursor..][..1],
+                "c",
+                "past the delimiter row"
+            );
             assert!(editor.next_cell(false));
             assert_eq!(editor.field.cursor, 6, "back to b");
             let end = editor.field.text.len();
             editor.field.move_cursor(end, false);
-            assert!(!editor.next_cell(true), "past the last cell, Tab is the host's");
+            assert!(
+                !editor.next_cell(true),
+                "past the last cell, Tab is the host's"
+            );
             assert!(editor.add_table_row());
-            assert_eq!(editor.field.text, "| a | b |\n| - | - |\n| c | d |\n|  |  |");
+            assert_eq!(
+                editor.field.text,
+                "| a | b |\n| - | - |\n| c | d |\n|  |  |"
+            );
             assert_eq!(editor.field.cursor, end + 3, "in the new row's first cell");
-            assert!(editor.add_table_row(), "Enter in an empty last row ends the table");
+            assert!(
+                editor.add_table_row(),
+                "Enter in an empty last row ends the table"
+            );
             assert_eq!(editor.field.text, "| a | b |\n| - | - |\n| c | d |\n");
             editor.field.move_cursor(2, false);
             assert!(!editor.add_table_row(), "only the last row grows the table");
@@ -2929,17 +3091,38 @@ mod tests {
         let closed = lay_out(text, None, Some(&diagrams));
         assert_eq!(closed.blocks.len(), 1);
         let block = &closed.blocks[0];
-        assert!(!block.open && block.view.diagram.is_some(), "{:?}", block.view.error);
-        let hidden: Vec<usize> = closed.rows.iter().enumerate().filter(|(_, r)| r.height == px(0.0)).map(|(i, _)| i).collect();
+        assert!(
+            !block.open && block.view.diagram.is_some(),
+            "{:?}",
+            block.view.error
+        );
+        let hidden: Vec<usize> = closed
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.height == px(0.0))
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(hidden, [2, 3, 4, 5], "the fence's lines take no room");
         assert_eq!(closed.rows[2].top, block.top);
-        assert_eq!(closed.rows[6].top, block.top + block.height, "the next line follows the diagram");
-        assert_eq!(closed.offset_at(point(px(40.0), block.top + px(5.0))), fence, "a click opens the source");
+        assert_eq!(
+            closed.rows[6].top,
+            block.top + block.height,
+            "the next line follows the diagram"
+        );
+        assert_eq!(
+            closed.offset_at(point(px(40.0), block.top + px(5.0))),
+            fence,
+            "a click opens the source"
+        );
 
         let open = lay_out(text, Some(fence + 4), Some(&diagrams));
         let block = &open.blocks[0];
         assert!(block.open);
-        assert!(open.rows.iter().all(|r| r.height > px(0.0)), "the source shows");
+        assert!(
+            open.rows.iter().all(|r| r.height > px(0.0)),
+            "the source shows"
+        );
         assert_eq!(
             block.top,
             open.rows[5].top + open.rows[5].height,
@@ -2950,11 +3133,18 @@ mod tests {
         // has rested.
         let broken = text.replace("-->", "--> -->");
         let laid = lay_out(&broken, None, Some(&diagrams));
-        assert!(laid.animating && laid.blocks[0].view.stale, "waits for the source to rest");
+        assert!(
+            laid.animating && laid.blocks[0].view.stale,
+            "waits for the source to rest"
+        );
         std::thread::sleep(DIAGRAM_REST);
         let laid = lay_out(&broken, None, Some(&diagrams));
         let view = &laid.blocks[0].view;
-        assert!(view.diagram.is_some() && view.error.is_some() && view.stale, "{:?}", view.error);
+        assert!(
+            view.diagram.is_some() && view.error.is_some() && view.stale,
+            "{:?}",
+            view.error
+        );
         assert!(!laid.animating);
     }
 

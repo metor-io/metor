@@ -33,7 +33,9 @@ impl Token {
         let end_of = |line: usize| starts.get(line + 1).map_or(text.len(), |next| next - 1);
         let mut lines: Vec<Vec<(Range<usize>, Token)>> = vec![Vec::new(); starts.len()];
         for (range, token) in Self::spans(language, text).iter() {
-            let mut line = starts.partition_point(|&s| s <= range.start).saturating_sub(1);
+            let mut line = starts
+                .partition_point(|&s| s <= range.start)
+                .saturating_sub(1);
             while line < starts.len() && starts[line] < range.end {
                 let (start, end) = (starts[line], end_of(line));
                 let (s, e) = (range.start.max(start), range.end.min(end));
@@ -115,7 +117,12 @@ mod imp {
         // Captures nest, as an interpolation inside a string. Wider spans are painted first so
         // narrower ones win, and among equal spans the later pattern wins, as tree-sitter's
         // own highlighter decides.
-        raw.sort_by_key(|s| (std::cmp::Reverse(s.end.saturating_sub(s.start)), s.pattern_index));
+        raw.sort_by_key(|s| {
+            (
+                std::cmp::Reverse(s.end.saturating_sub(s.start)),
+                s.pattern_index,
+            )
+        });
         let mut bytes: Vec<Option<Token>> = vec![None; code.len()];
         for span in &raw {
             let (start, end) = (span.start as usize, (span.end as usize).min(code.len()));
@@ -154,7 +161,6 @@ mod imp {
             _ => return None,
         })
     }
-
 }
 
 #[cfg(not(feature = "syntax"))]
@@ -177,12 +183,25 @@ mod tests {
         let code = "fn main() { let x = \"hi\"; // done\n}";
         let spans = Token::spans("rust", code);
         let of = |token: Token| -> Vec<&str> {
-            spans.iter().filter(|(_, t)| *t == token).map(|(r, _)| &code[r.clone()]).collect()
+            spans
+                .iter()
+                .filter(|(_, t)| *t == token)
+                .map(|(r, _)| &code[r.clone()])
+                .collect()
         };
         assert!(of(Token::Keyword).contains(&"fn"), "{spans:?}");
-        assert!(of(Token::String).iter().any(|s| s.contains("hi")), "{spans:?}");
-        assert!(of(Token::Comment).iter().any(|s| s.contains("done")), "{spans:?}");
-        assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start), "sorted and disjoint");
+        assert!(
+            of(Token::String).iter().any(|s| s.contains("hi")),
+            "{spans:?}"
+        );
+        assert!(
+            of(Token::Comment).iter().any(|s| s.contains("done")),
+            "{spans:?}"
+        );
+        assert!(
+            spans.windows(2).all(|w| w[0].0.end <= w[1].0.start),
+            "sorted and disjoint"
+        );
         assert!(Token::spans("no-such-language", code).is_empty());
         // Aliases resolve, and the cache answers the second time.
         assert!(!Token::spans("rs", code).is_empty());
@@ -201,10 +220,21 @@ mod line_tests {
         assert_eq!(lines.len(), 4);
         let text: Vec<&str> = code.split('\n').collect();
         for (line, spans) in text.iter().zip(&lines) {
-            assert!(spans.iter().all(|(r, _)| r.end <= line.len()), "{line}: {spans:?}");
+            assert!(
+                spans.iter().all(|(r, _)| r.end <= line.len()),
+                "{line}: {spans:?}"
+            );
         }
-        assert!(lines[1].iter().any(|(r, t)| *t == Token::Comment && &text[1][r.clone()] == "/* one"));
-        assert!(lines[2].iter().any(|(r, t)| *t == Token::Comment && &text[2][r.clone()] == "two */"));
+        assert!(
+            lines[1]
+                .iter()
+                .any(|(r, t)| *t == Token::Comment && &text[1][r.clone()] == "/* one")
+        );
+        assert!(
+            lines[2]
+                .iter()
+                .any(|(r, t)| *t == Token::Comment && &text[2][r.clone()] == "two */")
+        );
         assert!(lines[3].iter().any(|(_, t)| *t == Token::Keyword));
     }
 }
@@ -215,7 +245,10 @@ mod path_tests {
 
     #[test]
     fn languages_come_from_extensions() {
-        assert_eq!(Token::language_for_path("crates/ui/src/lib.rs"), Some("rust"));
+        assert_eq!(
+            Token::language_for_path("crates/ui/src/lib.rs"),
+            Some("rust")
+        );
         assert_eq!(Token::language_for_path("web/app.TSX"), Some("typescript"));
         assert_eq!(Token::language_for_path("Cargo.toml"), Some("toml"));
         assert_eq!(Token::language_for_path("Cargo.lock"), None);
