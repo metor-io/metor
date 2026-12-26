@@ -454,3 +454,29 @@ fn a_row_dropped_where_it_was_lifted_from_stays(cx: &mut gpui::TestAppContext) {
             .any(|e| matches!(e, PlanEvent::Reordered { .. }))
     );
 }
+
+#[test]
+fn a_zoom_holds_its_day_in_place_throughout() {
+    let from = View {
+        left: 100.0,
+        top: 0.0,
+        day_width: 16.0,
+    };
+    // Zoomed out around the day at x 320, day 120.
+    let to = View {
+        left: 120.0 - 320.0 / 2.0,
+        top: 0.0,
+        day_width: 2.0,
+    };
+    let travel = Travel {
+        from,
+        to,
+        started: Instant::now(),
+    };
+    assert_eq!(travel.at(0.0), from);
+    for t in [0.25, 0.5, 0.75, 1.0] {
+        let view = travel.at(t);
+        let day = view.left + 320.0 / view.day_width;
+        assert!((day - 120.0).abs() < 0.01, "{t}: {day}");
+    }
+}

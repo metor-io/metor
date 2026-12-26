@@ -47,6 +47,8 @@ const LINK_HIT: f32 = 4.0;
 const EDGE_GRAB: f32 = 3.0;
 /// Wheel travel, in pixels, that steps the scale once while ⌘ or Ctrl is held.
 const ZOOM_STEP: f32 = 40.0;
+/// How strongly a row under the pointer shows the selection's color.
+const ROW_HOVER: f32 = 0.5;
 
 /// One row of a plan, in display order.
 #[derive(Clone, Debug, PartialEq)]
@@ -306,9 +308,50 @@ enum Gesture<R> {
     },
 }
 
+/// The part of the plan in view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    /// The day number at the plot's left edge, fractional.
+    left: f32,
+    /// How far the rows are scrolled down, in pixels.
+    top: f32,
+    /// A day's width at UI scale 1.
+    day_width: f32,
+}
+
+/// The view easing to where a jump took it.
+#[derive(Clone, Copy, Debug)]
+struct Travel {
+    from: View,
+    to: View,
+    started: Instant,
+}
+
+impl Travel {
+    /// The view at `t` of the way, from 0 to 1. The day width changes by ratio, and the left
+    /// edge with it, so the day the zoom holds in place stays put throughout.
+    fn at(&self, t: f32) -> View {
+        let (a, b) = (self.from, self.to);
+        let day_width = a.day_width * (b.day_width / a.day_width).powf(t);
+        let across = if a.day_width == b.day_width {
+            t
+        } else {
+            (day_width.recip() - a.day_width.recip()) / (b.day_width.recip() - a.day_width.recip())
+        };
+        View {
+            left: a.left + (b.left - a.left) * across,
+            top: a.top + (b.top - a.top) * t,
+            day_width,
+        }
+    }
+}
+
 /// What the pointer is over, when nothing is dragged.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Hover {
+    /// The row lit under the pointer, over its label or the plot.
+    lit: Option<usize>,
+    /// The row under the pointer in the plot.
     row: Option<usize>,
     handle: Option<End>,
     part: Option<Part>,
@@ -334,6 +377,9 @@ pub struct Plan<D: PlanDelegate> {
     left: f32,
     /// How far the rows are scrolled down, in pixels.
     top: f32,
+    /// A day's width at UI scale 1: the scale's, or on its way there.
+    day_width: f32,
+    travel: Option<Travel>,
     /// The label column's width at UI scale 1.
     label_width: f32,
     selected: Option<D::Row>,
@@ -378,6 +424,8 @@ impl<D: PlanDelegate> Plan<D> {
             today,
             left: day(today) as f32,
             top: 0.0,
+            day_width: Scale::default().day_width(),
+            travel: None,
             label_width: LABEL_WIDTH,
             selected: None,
             ghosts: Vec::new(),
@@ -426,14 +474,82 @@ impl<D: PlanDelegate> Plan<D> {
     /// Changes the scale, keeping the day at the plot's middle in place.
     pub fn set_scale(&mut self, scale: Scale, cx: &mut Context<Self>) {
         let middle = self.plot_width() / 2.0;
-        self.rescale(scale, middle);
+        self.travel(cx, |plan| plan.rescale(scale, middle));
+    }
+
+    /// The label column's width, at UI scale 1. The user drags it, and the plan notifies as
+    /// they do, so an owner that keeps it reads it once [`dragging`](Self::dragging) is over.
+    pub fn label_width(&self) -> f32 {
+        self.label_width
+    }
+
+    /// Sets the label column's width at UI scale 1, held to what a drag could reach.
+    pub fn set_label_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.label_width = width.clamp(geometry::LABEL_MIN, geometry::LABEL_MAX);
         cx.notify();
+    }
+
+    fn view(&self) -> View {
+        View {
+            left: self.left,
+            top: self.top,
+            day_width: self.day_width,
+        }
+    }
+
+    fn set_view(&mut self, view: View) {
+        self.left = view.left;
+        self.top = view.top;
+        self.day_width = view.day_width;
+    }
+
+    /// Puts the view where it is headed at once, before something else moves it.
+    fn arrive(&mut self) {
+        if let Some(travel) = self.travel.take() {
+            self.set_view(travel.to);
+        }
+    }
+
+    /// Eases the view to where `jump` moves it, or goes there at once before the plan has been
+    /// painted and under reduced motion.
+    fn travel(&mut self, cx: &mut Context<Self>, jump: impl FnOnce(&mut Self)) {
+        let from = self.view();
+        self.arrive();
+        jump(self);
+        if self.placed && self.plot.is_some() {
+            self.clamp();
+        }
+        let to = self.view();
+        if from != to && self.placed && self.plot.is_some() && crate::motion::enabled(cx) {
+            self.travel = Some(Travel {
+                from,
+                to,
+                started: Instant::now(),
+            });
+            self.set_view(from);
+        }
+        cx.notify();
+    }
+
+    /// Moves a view that is travelling to its place for this frame.
+    fn step_travel(&mut self, window: &Window) {
+        let Some(travel) = self.travel else {
+            return;
+        };
+        let t = travel.started.elapsed().as_secs_f32() / crate::motion::SECTION_SLIDE.as_secs_f32();
+        if t >= 1.0 {
+            self.arrive();
+        } else {
+            self.set_view(travel.at(crate::motion::ease_out(t)));
+            window.request_animation_frame();
+        }
     }
 
     /// Changes the scale, keeping the day at plot x `anchor` in place.
     fn rescale(&mut self, scale: Scale, anchor: f32) {
         let at = self.left + anchor / self.day_width();
         self.scale = scale;
+        self.day_width = scale.day_width();
         self.left = at - anchor / self.day_width();
     }
 
@@ -487,28 +603,30 @@ impl<D: PlanDelegate> Plan<D> {
             return;
         };
         let days = rows[ix].span.days();
-        let h = self.row_height();
-        let (y0, y1) = (ix as f32 * h, (ix + 1) as f32 * h);
-        let view = self.plot_height();
-        if y0 < self.top {
-            self.top = y0;
-        } else if y1 > self.top + view {
-            self.top = y1 - view;
-        }
-        if let Some((start, end)) = days {
-            let view_days = self.plot_width() / self.day_width();
-            let (start, end) = (start as f32, end as f32 + 1.0);
-            if start < self.left || end > self.left + view_days {
-                self.left = start - view_days / 4.0;
+        self.travel(cx, |plan| {
+            let h = plan.row_height();
+            let (y0, y1) = (ix as f32 * h, (ix + 1) as f32 * h);
+            let view = plan.plot_height();
+            if y0 < plan.top {
+                plan.top = y0;
+            } else if y1 > plan.top + view {
+                plan.top = y1 - view;
             }
-        }
-        cx.notify();
+            if let Some((start, end)) = days {
+                let view_days = plan.plot_width() / plan.day_width();
+                let (start, end) = (start as f32, end as f32 + 1.0);
+                if start < plan.left || end > plan.left + view_days {
+                    plan.left = start - view_days / 4.0;
+                }
+            }
+        });
     }
 
     /// Scrolls so `date` sits a quarter of the way across the plot.
     pub fn scroll_to(&mut self, date: Date, cx: &mut Context<Self>) {
-        self.left = day(date) as f32 - self.plot_width() / self.day_width() / 4.0;
-        cx.notify();
+        self.travel(cx, |plan| {
+            plan.left = day(date) as f32 - plan.plot_width() / plan.day_width() / 4.0;
+        });
     }
 
     /// Scrolls to today.
@@ -557,7 +675,7 @@ impl<D: PlanDelegate> Plan<D> {
     }
 
     fn day_width(&self) -> f32 {
-        self.scale.day_width() * self.ui
+        self.day_width * self.ui
     }
 
     fn plot_width(&self) -> f32 {
@@ -777,6 +895,7 @@ impl<D: PlanDelegate> Plan<D> {
 
     fn on_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.arrive();
         self.gesture = Some(Gesture::Pending {
             press: self.press_at(event.position),
             at: event.position,
@@ -851,6 +970,10 @@ impl<D: PlanDelegate> Plan<D> {
                 hover.link = self.link_at(x, y);
             }
         }
+        if y >= 0.0 {
+            hover.lit = geometry::row_at(y + self.top, h, rows.len())
+                .filter(|&ix| !matches!(rows[ix].span, Span::Section(_)));
+        }
         if hover != self.hover {
             self.hover = hover;
             cx.notify();
@@ -860,14 +983,18 @@ impl<D: PlanDelegate> Plan<D> {
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        if !event.modifiers.secondary(cx) {
+            self.arrive();
+        }
         if event.modifiers.secondary(cx) {
             self.zoom += dy;
             if self.zoom.abs() >= ZOOM_STEP {
                 let (x, _) = self.local(event.position);
                 let scale = self.scale.step(self.zoom < 0.0);
-                self.rescale(scale, x.max(0.0));
+                self.travel(cx, |plan| plan.rescale(scale, x.max(0.0)));
                 self.zoom = 0.0;
             }
+            return;
         } else if event.modifiers.shift || dx.abs() > dy.abs() {
             let dx = if dx.abs() > dy.abs() { dx } else { dy };
             self.left -= dx / self.day_width();
@@ -1309,6 +1436,13 @@ impl<D: PlanDelegate> Plan<D> {
             .overflow_hidden()
             .text_size(size)
             .text_color(theme.text_tertiary);
+        // Today is a small tag among the upper labels, centred on its day above the plot's faint
+        // line. A label it would cover moves right of it, or is left out.
+        let today = self.x_of(day(self.today));
+        let tag_width = 40.0 * self.ui;
+        let tag = (0.0..width)
+            .contains(&today)
+            .then(|| today + self.day_width() / 2.0 - tag_width / 2.0);
         let starts = upper.starts(from, to);
         for (i, &d) in starts.iter().enumerate() {
             // A unit that began off the left keeps its label at the edge until the next unit's
@@ -1316,24 +1450,36 @@ impl<D: PlanDelegate> Plan<D> {
             let label = upper.label(date_of(d), false);
             let w = f32::from(measure(&label, px(11.0 * self.ui), window));
             let next = starts.get(i + 1).map_or(f32::MAX, |&n| self.x_of(n));
-            let x = self.x_of(d).max(0.0).min(next - w - 2.0 * gap);
+            let mut x = self.x_of(d).max(0.0).min(next - w - 2.0 * gap);
+            if let Some(tag) = tag
+                && x + gap < tag + tag_width + gap
+                && x + gap + w > tag - gap
+            {
+                x = tag + tag_width;
+                if x + w + 2.0 * gap > next {
+                    continue;
+                }
+            }
             ruler = ruler.child(
                 div()
                     .absolute()
                     .left(px(x + gap))
-                    .top(ui_px(4.0))
-                    .h(ui_px(half - 4.0))
+                    .top_0()
+                    .h(ui_px(half))
+                    .flex()
+                    .items_center()
                     .whitespace_nowrap()
                     .text_color(theme.text_secondary)
                     .child(label),
             );
         }
-        // A lower label that would run into the one before it is left out.
+        // A lower label that would run into the one before it, or that the plot's edge would cut,
+        // is left out.
         let mut clear = f32::MIN;
         for d in lower.starts(from, to) {
             let label = lower.label(date_of(d), true);
             let x = self.x_of(d) + 4.0 * self.ui;
-            if x < clear {
+            if x < clear || x < 0.0 {
                 continue;
             }
             clear = x + f32::from(measure(&label, px(11.0 * self.ui), window)) + gap;
@@ -1341,22 +1487,21 @@ impl<D: PlanDelegate> Plan<D> {
                 div()
                     .absolute()
                     .left(px(x))
-                    .top(ui_px(half + 4.0))
+                    .top(ui_px(half))
+                    .h(ui_px(half))
+                    .flex()
+                    .items_center()
                     .whitespace_nowrap()
                     .child(label),
             );
         }
-        // Today is a small tag on the upper row, clear of the day labels, centred on its day
-        // above the plot's faint line.
-        let today = self.x_of(day(self.today));
-        if (0.0..width).contains(&today) {
-            let tag = 40.0 * self.ui;
+        if let Some(tag) = tag {
             ruler = ruler.child(
                 div()
                     .absolute()
-                    .left(px(today + self.day_width() / 2.0 - tag / 2.0))
+                    .left(px(tag))
                     .top(ui_px(3.0))
-                    .w(px(tag))
+                    .w(px(tag_width))
                     .h(ui_px(half - 6.0))
                     .flex()
                     .items_center()
@@ -1416,6 +1561,12 @@ impl<D: PlanDelegate> Plan<D> {
                     .pl(ui_px(8.0 + f32::from(row.depth) * INDENT))
                     .pr(ui_px(8.0))
                     .opacity(self.slide.opacity(&row.id))
+                    .when(!matches!(row.span, Span::Section(_)), |d| {
+                        d.cursor_pointer()
+                    })
+                    .when(self.lit(ix) && !selected, |d| {
+                        d.bg(theme.selection_bg.opacity(ROW_HOVER))
+                    })
                     .when(selected, |d| d.bg(theme.selection_bg))
                     // A lifted row is raised, as a dragged card is.
                     .when(raised, |d| {
@@ -1448,6 +1599,11 @@ impl<D: PlanDelegate> Plan<D> {
             );
         }
         out
+    }
+
+    /// Whether row `ix` is lit under the pointer.
+    fn lit(&self, ix: usize) -> bool {
+        self.hover.lit == Some(ix) && !self.dragging()
     }
 
     /// What the plot paints this frame, in plot coordinates.
@@ -1488,6 +1644,8 @@ impl<D: PlanDelegate> Plan<D> {
             let selected = self.selected.as_ref() == Some(&row.id);
             if selected {
                 scene.select = Some((y, h));
+            } else if self.lit(ix) {
+                scene.lit = Some((y, h));
             }
             if let Span::Section(_) = row.span {
                 scene.rules.push(y + h - 1.0);
@@ -1620,6 +1778,8 @@ struct Scene {
     today: Option<f32>,
     /// The selected row's top and height.
     select: Option<(f32, f32)>,
+    /// The top and height of the row under the pointer.
+    lit: Option<(f32, f32)>,
     /// Section rules' y.
     rules: Vec<f32>,
     bars: Vec<BarShape>,
@@ -1644,6 +1804,10 @@ impl Scene {
         let rect = |x: f32, y: f32, w: f32, h: f32| Bounds::new(at(x, y), size(px(w), px(h)));
         let height = f32::from(plot.size.height);
         let width = f32::from(plot.size.width);
+        if let Some((y, h)) = self.lit {
+            let tint = theme.selection_bg.opacity(ROW_HOVER);
+            window.paint_quad(fill(rect(0.0, y, width, h), tint));
+        }
         if let Some((y, h)) = self.select {
             window.paint_quad(fill(rect(0.0, y, width, h), theme.selection_bg));
         }
@@ -1779,6 +1943,7 @@ impl<D: PlanDelegate> Render for Plan<D> {
             let width = f32::from(window.viewport_size().width) - self.label_width * self.ui;
             self.left = day(self.today) as f32 - width.max(0.0) / self.day_width() / 4.0;
         }
+        self.step_travel(window);
         self.clamp();
         self.edge_scroll(window, cx);
         let theme = theme(cx);
@@ -1890,6 +2055,12 @@ impl<D: PlanDelegate> Render for Plan<D> {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_move(cx.listener(Self::on_hover))
+            .on_hover(cx.listener(|plan, over: &bool, _, cx| {
+                if !over && plan.hover != Hover::default() {
+                    plan.hover = Hover::default();
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(
                 div()
@@ -1949,6 +2120,18 @@ impl<D: PlanDelegate> Render for Plan<D> {
                                     .text_color(theme.text_secondary)
                                     .child(note)
                             })),
+                    )
+                    // Over the split: what a press there drags, so the pointer says it can.
+                    .child(
+                        div()
+                            .id("plan-split")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(label_width - ui_px(EDGE_GRAB))
+                            .w(ui_px(2.0 * EDGE_GRAB))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .hover(|s| s.bg(theme.selection_bg)),
                     ),
             )
     }
