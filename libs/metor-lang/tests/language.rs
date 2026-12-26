@@ -354,6 +354,57 @@ def guarded(x: i32) -> bool:
     );
 }
 
+/// An optional can be used as a value only where it cannot be `None`. A
+/// mistake here would read memory that nothing set.
+#[test]
+fn an_optional_is_used_only_where_it_is_there() {
+    let body = |lines: &str| format!("def f(x: i32 | None, c: bool) -> i32:\n{lines}\n");
+    let present = [
+        "    if x is not None:\n        return x\n    return 0",
+        "    if x is None:\n        return 0\n    return x",
+        "    if x is None or c:\n        return 0\n    return x",
+        "    if x is not None and c:\n        return x\n    return 0",
+        "    if not (x is None or c):\n        return x\n    return 0",
+        "    if not (x is None):\n        return x\n    return 0",
+        "    return 0 if x is None else x",
+        "    y: i32 | None = 1 if c else 2\n    return y",
+        "    y: i32 | None = None\n    y = 1\n    return y",
+        "    y: i32 | None = None\n    if c:\n        y = 1\n    else:\n        y = 2\n    return y",
+    ];
+    for lines in present {
+        assert_eq!(common::errors(&body(lines)), [""; 0], "{lines}");
+    }
+    let absent = [
+        "    return x",
+        "    if x is None:\n        return x\n    return 0",
+        "    if x is not None:\n        return 0\n    return x",
+        "    if x is not None or c:\n        return x\n    return 0",
+        "    if c or x is not None:\n        return x\n    return 0",
+        "    if x is None and c:\n        return 0\n    return x",
+        "    if c and x is None:\n        return 0\n    return x",
+        "    if not (x is None and c):\n        return x\n    return 0",
+        "    if not (x is not None or c):\n        return x\n    return 0",
+        "    if not (x is not None):\n        return x\n    return 0",
+        "    return x if x is None else 0",
+        "    if x is not None:\n        pass\n    return x",
+        "    y: i32 | None = 1 if c else None\n    return y",
+        "    y: i32 | None = None if c else 1\n    return y",
+        "    y: i32 | None = (1 if c else 2) if c else None\n    return y",
+        "    y: i32 | None = (None if c else 2) if c else 1\n    return y",
+        "    y: i32 | None = x if c else 1\n    return y",
+        "    y: i32 | None = 1\n    if c:\n        y = None\n    return y",
+        "    y: i32 | None = 1\n    while c:\n        y = None\n    return y",
+        "    y: i32 | None = 1\n    for i in range(3):\n        k = y + 1\n        y = None\n    return 0",
+    ];
+    for lines in absent {
+        let errors = common::errors(&body(lines));
+        assert!(
+            errors.iter().any(|e| e.contains("None")),
+            "{lines}: {errors:?}"
+        );
+    }
+}
+
 /// Work on the right of `and` happens only if the left is true.
 #[test]
 fn logic_short_circuits() {

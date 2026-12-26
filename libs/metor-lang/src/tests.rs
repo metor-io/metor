@@ -189,3 +189,44 @@ fn the_stubs_repeat_the_prelude() {
         assert!(stubs.contains(&head), "{head}");
     }
 }
+
+/// What the interpreter and the prover may take for granted about parameters.
+#[test]
+fn parameters_say_what_is_lent() {
+    use crate::mir::Borrow;
+    let source = "
+from dataclasses import dataclass
+
+@dataclass
+class Box:
+    n: i32
+    m: f64
+
+def f(a: i32, b: Box, c: Mut[Box], d: Own[Box], e: Slice[i32], g: i32 | None) -> Box:
+    return Box(a, 1.0)
+";
+    let mut compiler = Compiler::default();
+    compiler.set_file("test", source);
+    let errors = compiler.check();
+    assert!(errors.is_empty(), "{errors:?}");
+    let db = &compiler.db;
+    let file = crate::db::Project::get(db).files(db)[0];
+    let def = crate::db::defs(db, file)
+        .iter()
+        .find(|def| def.name(db) == "f")
+        .expect("it is there");
+    let lowered = crate::lower::lower(db, crate::db::Instance::plain(db, *def));
+    assert_eq!(
+        lowered.function.borrows,
+        [
+            Borrow::Out(16),
+            Borrow::None,
+            Borrow::Shared(16),
+            Borrow::Exclusive(16),
+            Borrow::Owned(16),
+            Borrow::View(4),
+            Borrow::None,
+            Borrow::Shared(4),
+        ]
+    );
+}
