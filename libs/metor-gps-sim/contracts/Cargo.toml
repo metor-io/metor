@@ -1,0 +1,17 @@
+[package]
+name = "metor-gps-sim-contracts"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The frames the GPS simulator shares with other targets"
+
+[lints]
+workspace = true
+
+[dependencies]
+metor-component = { workspace = true }
+metor-fsw-3 = { path = "../../metor-fsw-3", default-features = false }
+nox = { workspace = true }
+zerocopy = { version = "0.8", features = ["derive"] }
