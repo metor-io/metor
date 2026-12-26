@@ -2,6 +2,10 @@
 
 #![allow(dead_code)]
 
+#[cfg(any(feature = "verify", feature = "native"))]
+pub mod expected;
+#[cfg(feature = "verify")]
+pub mod interpreted;
 #[cfg(feature = "native")]
 pub mod native;
 
@@ -20,7 +24,9 @@ pub struct Host {
     heap: u32,
     /// Tables of addresses, which are wider in machine code.
     tables: Vec<std::ops::Range<usize>>,
-    /// The same module, compiled in other ways to compare.
+    /// The same module, run or compiled in other ways to compare.
+    #[cfg(feature = "verify")]
+    interpreted: Option<interpreted::Interpreted>,
     #[cfg(feature = "native")]
     natives: Vec<native::Native>,
 }
@@ -33,10 +39,18 @@ pub fn compile(files: &[(&str, &str)], name: &str) -> Host {
     }
     match compiler.compile(name) {
         Ok(module) => {
-            #[cfg_attr(not(feature = "native"), expect(unused_mut))]
+            #[cfg_attr(not(any(feature = "verify", feature = "native")), expect(unused_mut))]
             let mut host = Host::new(module.wasm, module.manifest.clone());
+            #[cfg(feature = "verify")]
+            {
+                let size = host.memory.data_size(&host.store);
+                let other = interpreted::Interpreted::new(&compiler, name, module.manifest, size);
+                host.interpreted = Some(other);
+            }
             #[cfg(feature = "native")]
             {
+                #[cfg(feature = "verify")]
+                native::prove(&compiler, name);
                 let size = host.memory.data_size(&host.store);
                 host.natives = native::Native::both(&compiler, name, module.manifest, size);
             }
@@ -90,6 +104,8 @@ impl Host {
             next,
             heap: next,
             tables: Vec::new(),
+            #[cfg(feature = "verify")]
+            interpreted: None,
             #[cfg(feature = "native")]
             natives: Vec::new(),
         }
@@ -97,6 +113,10 @@ impl Host {
 
     /// Calls an export, returning its result or the trap's message.
     pub fn call(&mut self, name: &str, args: &[Val]) -> Result<Option<Val>, String> {
+        #[cfg(feature = "verify")]
+        if self.interpreted.is_some() {
+            return self.compare(name, args);
+        }
         #[cfg(feature = "native")]
         if !self.natives.is_empty() {
             return self.compare(name, args);
@@ -113,8 +133,8 @@ impl Host {
         Ok(results.pop())
     }
 
-    /// Calls an export, and checks that machine code does the same.
-    #[cfg(feature = "native")]
+    /// Calls an export, and checks that the others do the same.
+    #[cfg(any(feature = "verify", feature = "native"))]
     fn compare(&mut self, name: &str, args: &[Val]) -> Result<Option<Val>, String> {
         const STACK: usize = 64 * 1024;
         let end = self.next as usize;
@@ -142,16 +162,21 @@ impl Host {
             used.push(at..at + 8 + u32::from_le_bytes(records) as usize);
         }
         let memory = self.memory.data(&self.store);
-        let used = used.into_iter().map(|range| native::Part {
+        let used = used.into_iter().map(|range| expected::Part {
             at: range.start,
             first: &first[range.start - STACK..range.end - STACK],
             second: &memory[range],
         });
-        let expected = native::Expected {
+        let expected = expected::Expected {
             args,
             result: result.clone(),
             memory: used.collect(),
         };
+        // It gives up on what it cannot run, and its memory is then no use.
+        #[cfg(feature = "verify")]
+        self.interpreted
+            .take_if(|other| !other.check(name, &expected));
+        #[cfg(feature = "native")]
         for native in &mut self.natives {
             native.check(name, &expected);
         }
@@ -160,14 +185,22 @@ impl Host {
 
     /// Lets machine code round floats in memory differently, as faer does.
     pub fn rounds(&mut self) {
+        #[cfg(feature = "verify")]
+        if let Some(other) = &mut self.interpreted {
+            other.rounds = true;
+        }
         #[cfg(feature = "native")]
         for native in &mut self.natives {
             native.rounds = true;
         }
     }
 
-    /// Stops comparing with machine code.
+    /// Stops comparing with the others.
     pub fn only_wasm(&mut self) {
+        #[cfg(feature = "verify")]
+        {
+            self.interpreted = None;
+        }
         #[cfg(feature = "native")]
         self.natives.clear();
     }
@@ -186,6 +219,10 @@ impl Host {
         self.memory
             .write(&mut self.store, at, &bytes)
             .expect("in bounds");
+        #[cfg(feature = "verify")]
+        if let Some(other) = &mut self.interpreted {
+            other.write_pointer(table, slot, to);
+        }
         #[cfg(feature = "native")]
         for native in &mut self.natives {
             native.write_pointer(table, slot, to);
@@ -216,6 +253,10 @@ impl Host {
         self.memory
             .write(&mut self.store, at as usize, bytes)
             .expect("in bounds");
+        #[cfg(feature = "verify")]
+        if let Some(other) = &mut self.interpreted {
+            other.write(at, bytes);
+        }
         #[cfg(feature = "native")]
         for native in &mut self.natives {
             native.write(at, bytes);

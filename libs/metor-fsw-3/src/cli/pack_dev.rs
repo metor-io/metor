@@ -14,10 +14,11 @@ use super::doctor::Status;
 use super::module::{render, render_compiled};
 use super::ui::Ui;
 use super::ui::caps::Depth;
-use super::ui::event::{Event, Phase, PhaseState, Verb};
+use super::ui::event::{Event, LogLine, Phase, PhaseState, Source, Verb};
 use crate::dl::store::{copy_atomic, write_atomic};
 use crate::dl::{DlPack, Pack, PackError, PackKind, PackRef, cdylib_name, triple};
 use crate::pack::def::PackDef;
+use metor_proto_wkt::LogLevel;
 
 /// Serializes `pack_dev` calls, which would race on the same `.metor` output
 /// and on the libraries this process has loaded.
@@ -175,10 +176,14 @@ pub fn pack_dev(root: &Path, ui: &Ui) -> Result<(), PackDevError> {
                 current: name,
             });
         }),
+        warnings: Vec::new(),
     };
     match build(root, &config, &mut watch) {
         Ok(written) => {
             phase(PhaseState::Done(started.elapsed()));
+            for warning in &watch.warnings {
+                warn(ui, warning);
+            }
             if ui.verbose {
                 list(&written, ui);
             }
@@ -195,6 +200,19 @@ pub fn pack_dev(root: &Path, ui: &Ui) -> Result<(), PackDevError> {
             Err(error)
         }
     }
+}
+
+fn warn(ui: &Ui, message: &str) {
+    ui.emit(Event::Log(&LogLine {
+        elapsed: None,
+        level: LogLevel::Warn,
+        source: Source {
+            target: None,
+            system: "pack",
+        },
+        message,
+        fields: &[],
+    }));
 }
 
 /// Shows each path in `written`, one per line.

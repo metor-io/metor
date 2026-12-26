@@ -43,6 +43,8 @@ pub struct Watch<'a> {
     pub color: bool,
     /// Called with each crate cargo finishes.
     pub artifact: Box<dyn FnMut(&str) + 'a>,
+    /// What went less well than it could, to show once the build is done.
+    pub warnings: Vec<String>,
 }
 
 impl core::fmt::Debug for Watch<'_> {
@@ -61,6 +63,7 @@ impl Watch<'_> {
             verbose: false,
             color: false,
             artifact: Box::new(|_| {}),
+            warnings: Vec::new(),
         }
     }
 }

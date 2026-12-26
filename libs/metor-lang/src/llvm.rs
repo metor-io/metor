@@ -34,7 +34,7 @@ use crate::entry::{LOG_SIZE, record, step};
 use crate::library::NOX;
 use crate::link::{is_system, log_site, system};
 use crate::lower::{default_params, initial_state, lower};
-use crate::manifest::{Log, LogSite, Manifest, RAN, VERSION};
+use crate::manifest::{Log, LogSite, Manifest, RAN, System, VERSION};
 use crate::mir::{Arg, Callee, Expr, ExprKind, Function, Local, Op, Place, Scalar, Stmt};
 use crate::native::{DIVIDED_BY_ZERO, MANIFEST, OUT_OF_RANGE, STACK_OVERFLOW};
 use crate::syntax::{CompareOp, Head};
@@ -59,7 +59,7 @@ impl Machine {
         }
     }
 
-    fn target(&self) -> Result<TargetMachine, String> {
+    pub(crate) fn target(&self) -> Result<TargetMachine, String> {
         Target::initialize_x86(&InitializationConfig::default());
         Target::initialize_aarch64(&InitializationConfig::default());
         let triple = TargetTriple::create(&self.triple);
@@ -126,14 +126,19 @@ impl Drop for Jit {
 
 /// Compiles `file`'s functions and systems, or, without one, the project's
 /// systems. The project must have no errors.
-pub fn object(
-    db: &dyn Database,
+///
+/// `check` sees the module before LLVM optimizes it, and can refuse it.
+pub fn object<'db>(
+    db: &'db dyn Database,
     file: Option<SourceFile>,
     machine: &Machine,
+    check: impl FnOnce(&Built<'_, 'db>) -> Result<(), String>,
 ) -> Result<Object, String> {
     let context = Context::create();
     let target = machine.target()?;
     let built = build(db, &context, file, machine, &target)?;
+    check(&built)?;
+    built.optimize(machine, &target)?;
     let bytes = target
         .write_to_memory_buffer(&built.module, FileType::Object)
         .map_err(|e| e.to_string())?;
@@ -151,13 +156,41 @@ pub fn jit(
     optimize: bool,
     externs: &dyn Fn(&str) -> Option<usize>,
 ) -> Result<Jit, String> {
+    load(optimize, externs, |context, machine, target| {
+        build(db, context, file, machine, target)
+    })
+}
+
+/// As [`jit`], for a body that is not from any source. It is called `raw`.
+#[cfg(all(test, feature = "verify"))]
+pub fn jit_body<'db>(
+    db: &'db dyn Database,
+    body: Function<'db>,
+    def: Def<'db>,
+    optimize: bool,
+) -> Result<Jit, String> {
+    load(optimize, &|_| None, |context, machine, target| {
+        build_body(db, context, body, def, machine, target)
+    })
+}
+
+fn load<'db>(
+    optimize: bool,
+    externs: &dyn Fn(&str) -> Option<usize>,
+    build: impl FnOnce(
+        &'static Context,
+        &Machine,
+        &TargetMachine,
+    ) -> Result<Built<'static, 'db>, String>,
+) -> Result<Jit, String> {
     let machine = Machine::host(optimize);
     let target = machine.target()?;
     let context = Box::into_raw(Box::new(Context::create()));
     let load = || {
         // SAFETY: `Jit` frees it after everything that uses it, and the error
         // path below after `built` is gone.
-        let built = build(db, unsafe { &*context }, file, &machine, &target)?;
+        let built = build(unsafe { &*context }, &machine, &target)?;
+        built.optimize(&machine, &target)?;
         let level = if optimize {
             OptimizationLevel::Default
         } else {
@@ -188,37 +221,49 @@ pub fn jit(
     }
 }
 
-struct Built<'ctx> {
-    module: Module<'ctx>,
-    manifest: Manifest,
+/// How the names of the blocks that begin loops start. LLVM adds a number to
+/// all but the first.
+pub const LOOP: &str = "loop";
+
+/// A module that LLVM has not optimized yet.
+pub struct Built<'ctx, 'db> {
+    pub module: Module<'ctx>,
+    pub manifest: Manifest,
     externs: BTreeMap<String, String>,
+    #[allow(dead_code, reason = "only what checks the module reads it")]
+    pub origin: Origin<'ctx, 'db>,
 }
 
-fn build<'ctx>(
-    db: &dyn Database,
+/// Which MIR a module came from.
+#[allow(dead_code, reason = "only what checks the module reads it")]
+pub struct Origin<'ctx, 'db> {
+    /// Every function that has a body.
+    pub units: Vec<Unit<'ctx, 'db>>,
+    /// The function of each that is called.
+    pub functions: HashMap<Callee<'db>, FunctionValue<'ctx>>,
+    /// Whether calls extend narrow integers.
+    pub extends: bool,
+}
+
+impl Built<'_, '_> {
+    fn optimize(&self, machine: &Machine, target: &TargetMachine) -> Result<(), String> {
+        if !machine.optimize {
+            return Ok(());
+        }
+        let options = PassBuilderOptions::create();
+        let done = self.module.run_passes("default<O2>", target, options);
+        done.map_err(|e| e.to_string())
+    }
+}
+
+fn build<'ctx, 'db>(
+    db: &'db dyn Database,
     context: &'ctx Context,
     file: Option<SourceFile>,
     machine: &Machine,
     target: &TargetMachine,
-) -> Result<Built<'ctx>, String> {
-    let layout = target.get_target_data();
-    let module = context.create_module("metor");
-    module.set_triple(&target.get_triple());
-    module.set_data_layout(&layout.get_data_layout());
-    let mut backend = Backend {
-        db,
-        context,
-        module,
-        size: context.ptr_sized_int_type(&layout, None),
-        // Every other target extends narrow integers when it passes them.
-        extends: !machine.triple.starts_with("aarch64") || machine.triple.contains("apple"),
-        functions: HashMap::new(),
-        waiting: VecDeque::new(),
-        externs: BTreeMap::new(),
-        kernels: Vec::new(),
-        clash: None,
-        sites: Vec::new(),
-    };
+) -> Result<Built<'ctx, 'db>, String> {
+    let mut backend = Backend::new(db, context, machine, target);
     let mut systems = Vec::new();
     let files = match file {
         Some(file) => vec![file],
@@ -238,48 +283,23 @@ fn build<'ctx>(
             function.set_linkage(Linkage::External);
         }
     }
-    // Emitting a call can add another function. This is the linker's order, so
-    // that both backends number log sites alike.
-    while let Some(waiting) = backend.waiting.pop_front() {
-        backend
-            .emit(&waiting)
-            .map_err(|e| format!("in `{}`: {e}", waiting.def.name(db)))?;
-    }
-    let Backend {
-        module,
-        externs,
-        kernels,
-        clash,
-        sites,
-        ..
-    } = backend;
-    if let Some(name) = clash {
-        return Err(format!("two libraries export `{name}`; rename one"));
-    }
-    let log = (!sites.is_empty()).then_some(Log {
-        at: 0,
-        size: LOG_SIZE,
-        sites,
-    });
-    let manifest = Manifest {
-        version: VERSION,
-        systems,
-        log,
-        kernels,
-    };
-    embed(context, &module, &manifest);
-    module.verify().map_err(|e| e.to_string())?;
-    if machine.optimize {
-        let options = PassBuilderOptions::create();
-        module
-            .run_passes("default<O2>", target, options)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(Built {
-        module,
-        manifest,
-        externs,
-    })
+    backend.finish(systems)
+}
+
+/// Builds a body that is not from any source, called `raw`.
+#[cfg(all(test, feature = "verify"))]
+pub fn build_body<'ctx, 'db>(
+    db: &'db dyn Database,
+    context: &'ctx Context,
+    body: Function<'db>,
+    def: Def<'db>,
+    machine: &Machine,
+    target: &TargetMachine,
+) -> Result<Built<'ctx, 'db>, String> {
+    let mut backend = Backend::new(db, context, machine, target);
+    let function = backend.declare("raw", Cow::Owned(body), def, false);
+    function.set_linkage(Linkage::External);
+    backend.finish(Vec::new())
 }
 
 /// Exports the manifest as [`MANIFEST`] describes.
@@ -293,14 +313,16 @@ fn embed<'ctx>(context: &'ctx Context, module: &Module<'ctx>, manifest: &Manifes
     global.set_alignment(8);
 }
 
-/// A function that is declared but has no body yet.
-struct Waiting<'ctx, 'db> {
-    value: FunctionValue<'ctx>,
-    body: Cow<'db, Function<'db>>,
+/// A function and the MIR for its body.
+pub struct Unit<'ctx, 'db> {
+    pub value: FunctionValue<'ctx>,
+    pub body: Cow<'db, Function<'db>>,
     /// Whose text its log sites are in.
-    def: Def<'db>,
+    pub def: Def<'db>,
     /// Its result is its status.
-    is_step: bool,
+    pub is_step: bool,
+    /// The number of its first log site, once it has a body.
+    pub first_site: usize,
 }
 
 struct Backend<'ctx, 'db> {
@@ -312,7 +334,7 @@ struct Backend<'ctx, 'db> {
     /// Whether callers extend narrow integers to 32 bits.
     extends: bool,
     functions: HashMap<Callee<'db>, FunctionValue<'ctx>>,
-    waiting: VecDeque<Waiting<'ctx, 'db>>,
+    waiting: VecDeque<Unit<'ctx, 'db>>,
     externs: BTreeMap<String, String>,
     /// nox's functions, in the order of the host's table.
     kernels: Vec<String>,
@@ -322,6 +344,71 @@ struct Backend<'ctx, 'db> {
 }
 
 impl<'ctx, 'db> Backend<'ctx, 'db> {
+    fn new(
+        db: &'db dyn Database,
+        context: &'ctx Context,
+        machine: &Machine,
+        target: &TargetMachine,
+    ) -> Self {
+        let layout = target.get_target_data();
+        let module = context.create_module("metor");
+        module.set_triple(&target.get_triple());
+        module.set_data_layout(&layout.get_data_layout());
+        Backend {
+            db,
+            context,
+            module,
+            size: context.ptr_sized_int_type(&layout, None),
+            // Every other target extends narrow integers when it passes them.
+            extends: !machine.triple.starts_with("aarch64") || machine.triple.contains("apple"),
+            functions: HashMap::new(),
+            waiting: VecDeque::new(),
+            externs: BTreeMap::new(),
+            kernels: Vec::new(),
+            clash: None,
+            sites: Vec::new(),
+        }
+    }
+
+    /// Emits all that is declared, and all that calls.
+    fn finish(mut self, systems: Vec<System>) -> Result<Built<'ctx, 'db>, String> {
+        let mut units = Vec::new();
+        // Emitting a call can add another function. This is the linker's order,
+        // so that both backends number log sites alike.
+        while let Some(mut unit) = self.waiting.pop_front() {
+            unit.first_site = self.sites.len();
+            self.emit(&unit)
+                .map_err(|e| format!("in `{}`: {e}", unit.def.name(self.db)))?;
+            units.push(unit);
+        }
+        if let Some(name) = self.clash {
+            return Err(format!("two libraries export `{name}`; rename one"));
+        }
+        let log = (!self.sites.is_empty()).then_some(Log {
+            at: 0,
+            size: LOG_SIZE,
+            sites: self.sites,
+        });
+        let manifest = Manifest {
+            version: VERSION,
+            systems,
+            log,
+            kernels: self.kernels,
+        };
+        embed(self.context, &self.module, &manifest);
+        self.module.verify().map_err(|e| e.to_string())?;
+        Ok(Built {
+            module: self.module,
+            manifest,
+            externs: self.externs,
+            origin: Origin {
+                units,
+                functions: self.functions,
+                extends: self.extends,
+            },
+        })
+    }
+
     /// A scalar's type in a register.
     fn scalar(&self, scalar: Scalar) -> BasicTypeEnum<'ctx> {
         match scalar {
@@ -399,11 +486,12 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
                 value.add_attribute(AttributeLoc::Param((first + i) as u32), attribute);
             }
         }
-        self.waiting.push_back(Waiting {
+        self.waiting.push_back(Unit {
             value,
             body,
             def,
             is_step,
+            first_site: 0,
         });
         value
     }
@@ -447,7 +535,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         export("step", Cow::Owned(step(db, def, pointer)), true);
     }
 
-    fn emit(&mut self, waiting: &Waiting<'ctx, 'db>) -> Result<(), BuilderError> {
+    fn emit(&mut self, waiting: &Unit<'ctx, 'db>) -> Result<(), BuilderError> {
         let builder = self.context.create_builder();
         let value = waiting.value;
         builder.position_at_end(self.context.append_basic_block(value, "entry"));
@@ -637,7 +725,9 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
                 self.at(after);
             }
             Stmt::Loop(body) => {
-                let (head, after) = (self.new_block(), self.new_block());
+                let context = self.backend.context;
+                let head = context.append_basic_block(self.value, LOOP);
+                let after = self.new_block();
                 self.builder.build_unconditional_branch(head)?;
                 self.at(head);
                 self.loops.push((head, after));
@@ -646,6 +736,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
                 self.builder.build_unconditional_branch(head)?;
                 self.at(after);
             }
+            Stmt::Note(_) => {}
             Stmt::Break | Stmt::Continue => {
                 let (head, after) = self.loops.last().expect("lowering refuses one outside");
                 let to = if *stmt == Stmt::Break { after } else { head };
@@ -690,7 +781,8 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         }
         if callee == Callee::Record {
             let size = self.backend.size;
-            let log = self.offset(self.host, size.size_of())?;
+            let width = u64::from(size.get_bit_width() / 8);
+            let log = self.offset(self.host, size.const_int(width, false))?;
             let pointer = self.backend.pointer();
             values.push(self.builder.build_load(pointer, log, "")?.into());
         }

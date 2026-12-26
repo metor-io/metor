@@ -202,6 +202,37 @@ pub enum Stmt<'db> {
     Break,
     Continue,
     Return(Option<Expr>),
+    /// Only for [`verify`](crate::verify). It compiles to nothing.
+    Note(Note),
+}
+
+/// What the borrow checker promises, for checking that it is so.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub enum Note {
+    /// The pointer local `view` now borrows as many elements, each `stride`
+    /// bytes long, as the local after it says.
+    View { view: u32, stride: u32 },
+    /// All of these bytes count as changed, even those that are not.
+    Changed { at: Place, size: u32 },
+    /// These bytes moved away, so nothing reads them again.
+    Moved { at: Place, size: u32 },
+}
+
+/// What a function may do through a parameter while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub enum Borrow {
+    /// It is a scalar, or an address that a host vouches for.
+    None,
+    /// Read this many bytes, which nothing changes meanwhile.
+    Shared(u32),
+    /// Read and write them, which nothing else does meanwhile.
+    Exclusive(u32),
+    /// The same, but they hold nothing yet.
+    Out(u32),
+    /// The same as `Exclusive`, and nothing reads them afterwards.
+    Owned(u32),
+    /// Read elements of this size. The next parameter says how many.
+    View(u32),
 }
 
 /// A checked function.
@@ -211,6 +242,8 @@ pub struct Function<'db> {
     /// memory takes the address to write it to as its first.
     pub locals: Vec<Local>,
     pub params: usize,
+    /// One for each parameter.
+    pub borrows: Vec<Borrow>,
     pub result: Option<Scalar>,
     pub body: Vec<Stmt<'db>>,
 }

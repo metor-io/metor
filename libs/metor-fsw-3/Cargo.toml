@@ -100,7 +100,7 @@ db = ["host", "dep:metor-db"]
 lang = ["host", "metor-lang/compiler"]
 # It also compiles them to machine code. It needs LLVM 21; `nix develop .#native`
 # has it. Running those needs only `host`.
-lang-native = ["lang", "metor-lang/native"]
+lang-native = ["lang", "metor-lang/native", "metor-lang/verify"]
 
 [dev-dependencies]
 insta = "1"

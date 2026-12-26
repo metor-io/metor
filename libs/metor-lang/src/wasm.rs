@@ -138,7 +138,7 @@ pub fn local_type(local: &Local) -> Type {
     }
 }
 
-fn emit<'db>(function: &Function<'db>) -> Code<'db> {
+pub fn emit<'db>(function: &Function<'db>) -> Code<'db> {
     let ty = local_type;
     let params: Vec<Type> = function.locals[..function.params].iter().map(ty).collect();
     let mut locals = Vec::new();
@@ -276,11 +276,13 @@ impl<'db> Emitter<'_, 'db> {
             Stmt::Copy { to, from, size } => self.copy(to, from, *size),
             Stmt::Zero { at: place, size } => {
                 // Padding is under 8 bytes, or within a few of it.
+                let start = self.pin(place);
                 for i in 0..*size {
-                    let offset = self.address(place);
+                    let offset = self.pinned(start, place);
                     self.op(I::I32Const(0));
                     self.op(I::I32Store8(at(offset + i, 1)));
                 }
+                self.unpin(start);
             }
             Stmt::Move { to, from, size } => {
                 self.push_address(to);
@@ -320,15 +322,14 @@ impl<'db> Emitter<'_, 'db> {
                 }
             }
             Stmt::If { test, then, orelse } => {
-                // A lone `else` reads better as an `if not`.
+                self.expr(test);
                 if then.is_empty() {
                     if orelse.is_empty() {
-                        return;
+                        // The test can still trap.
+                        return self.op(I::Drop);
                     }
-                    self.expr(test);
+                    // A lone `else` reads better as an `if not`.
                     self.op(I::I32Eqz);
-                } else {
-                    self.expr(test);
                 }
                 self.op(I::If(BlockType::Empty));
                 self.depth += 1;
@@ -356,6 +357,7 @@ impl<'db> Emitter<'_, 'db> {
                 self.op(I::End);
                 self.op(I::End);
             }
+            Stmt::Note(_) => {}
             Stmt::Break => self.branch(1),
             Stmt::Continue => self.branch(0),
             Stmt::Return(value) => {
@@ -416,6 +418,32 @@ impl<'db> Emitter<'_, 'db> {
         offset
     }
 
+    /// Works out where a place is for good, if an index could change while
+    /// bytes are written. [`pinned`](Self::pinned) then pushes the address.
+    fn pin(&mut self, place: &Place) -> Option<(u32, u32)> {
+        if place.indices.is_empty() {
+            return None;
+        }
+        let offset = self.address(place);
+        let local = self.scratch(Type::I32);
+        self.op(I::LocalSet(local));
+        Some((local, offset))
+    }
+
+    fn pinned(&mut self, start: Option<(u32, u32)>, place: &Place) -> u32 {
+        let Some((local, offset)) = start else {
+            return self.address(place);
+        };
+        self.op(I::LocalGet(local));
+        offset
+    }
+
+    fn unpin(&mut self, start: Option<(u32, u32)>) {
+        if let Some((local, _)) = start {
+            self.release(Type::I32, local);
+        }
+    }
+
     fn push_address(&mut self, place: &Place) {
         let offset = self.address(place);
         if offset > 0 {
@@ -462,13 +490,14 @@ impl<'db> Emitter<'_, 'db> {
             });
             return;
         }
+        let starts = [self.pin(to), self.pin(from)];
         let mut done = 0;
         while done < size {
             let left = size - done;
             let step = [8, 4, 2, 1].into_iter().find(|step| *step <= left);
             let step = step.expect("something is left to copy");
-            let to_offset = self.address(to) + done;
-            let from_offset = self.address(from) + done;
+            let to_offset = self.pinned(starts[0], to) + done;
+            let from_offset = self.pinned(starts[1], from) + done;
             // Claim no alignment: only the whole value has a known one.
             let (to, from) = (at(to_offset, 1), at(from_offset, 1));
             let (load, store) = match step {
@@ -480,6 +509,9 @@ impl<'db> Emitter<'_, 'db> {
             self.op(load);
             self.op(store);
             done += step;
+        }
+        for start in starts {
+            self.unpin(start);
         }
     }
 
@@ -736,6 +768,7 @@ impl<'db> Emitter<'_, 'db> {
         self.expr(value);
         match (value.ty, to) {
             (Scalar::Int(from), Scalar::Int(to)) => self.convert_int(from, to),
+            (Scalar::Bool, Scalar::Int(to)) if to.bits() == 64 => self.op(I::I64ExtendI32U),
             (Scalar::Int(from), Scalar::Float(to)) => {
                 if from.bits() < 64 {
                     self.widen(from);

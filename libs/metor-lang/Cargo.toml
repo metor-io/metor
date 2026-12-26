@@ -23,6 +23,9 @@ compiler = [
 native = ["compiler", "run", "dep:inkwell"]
 # Calls machine code that the above compiled, which needs no LLVM.
 run = ["dep:faer", "dep:nox"]
+# Looks for the compiler's own mistakes: runs programs in an interpreter and,
+# with `native`, proves machine code.
+verify = ["compiler", "run"]
 
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["linalg"], optional = true }

@@ -45,6 +45,8 @@ mod syntax;
 mod tests;
 #[cfg(feature = "compiler")]
 mod types;
+#[cfg(feature = "verify")]
+pub mod verify;
 #[cfg(feature = "compiler")]
 mod wasm;
 

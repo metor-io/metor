@@ -1,0 +1,666 @@
+//! Random programs, which must do the same everywhere and break no rule.
+//!
+//! The generator knows types but nothing of borrows. What the borrow checker
+//! refuses is dropped a statement at a time, which leaves programs at the edge
+//! of what it accepts. `METOR_PROGRAMS` sets how many there are, and
+//! `METOR_SEED` where they start.
+
+#![cfg(feature = "verify")]
+
+mod common;
+
+use std::fmt::Write;
+
+use common::compile;
+use metor_lang::Compiler;
+use metor_lang::verify::{Program, Stop};
+use wasmi::Val;
+
+const PRELUDE: &str = "
+from dataclasses import dataclass
+from typing import Literal
+
+type Items = FixedList[i32, Literal[6]]
+
+@derive(Copy)
+@dataclass
+class Point:
+    x: i32
+    y: f64
+
+@derive(Copy)
+@dataclass
+class Tick:
+    n: u8
+
+type Event = Point | Tick
+
+@dataclass
+class Box:
+    n: i32
+    items: Items
+    at: Point | None
+
+    def view(self) -> Slice[i32]:
+        return self.items
+
+    def rest(self, n: usize) -> Slice[i32]:
+        return self.items[n:]
+
+    @mut
+    def bump(self) -> i32:
+        self.n += 1
+        self.items.append(self.n)
+        return self.n
+
+    @mut
+    def drop_first(self) -> bool:
+        if len(self.items) == 0:
+            return False
+        self.items.remove_prefix(1)
+        return True
+
+    @own
+    def finish(self) -> i32:
+        self.n *= 3
+        return self.n + total(self.items)
+
+type Boxes = FixedList[Box, Literal[3]]
+
+def box(n: i32) -> Box:
+    b = Box(n, FixedList(), None)
+    b.items.append(n)
+    b.items.append(n + 1)
+    return b
+
+def total(xs: Slice[i32]) -> i32:
+    n: i32 = 0
+    for x in xs:
+        n = n * 3 + x
+    return n
+
+def pick(c: bool, a: Slice[i32], b: Slice[i32]) -> Slice[i32]:
+    if c:
+        return a
+    return b[0:]
+
+def longest(a: Box, b: Box) -> Slice[i32]:
+    return a.items if len(a.items) > len(b.items) else b.view()
+
+def both(a: Mut[Box], b: Box) -> i32:
+    a.n -= b.n
+    a.items.extend(b.items)
+    return a.n + b.n
+
+def merge(a: Mut[Box], b: Own[Box]) -> i32:
+    b.n += 1
+    a.at = b.at
+    a.n = b.n
+    return b.finish()
+
+def swap(a: Mut[Box], b: Mut[Box]) -> None:
+    n = a.n
+    a.n = b.n
+    b.n = n
+
+def watch(p: Point, b: Mut[Box]) -> i32:
+    b.at = Point(p.x + 1, p.y)
+    return p.x
+
+def move_on(p: Mut[Point], q: Point) -> f64:
+    p.x += q.x
+    p.y = q.y - p.y
+    return p.y + q.y
+
+def size(e: Event) -> i32:
+    match e:
+        case Point(x=3):
+            return 0
+        case Point(x, y):
+            return x + i32(y)
+        case Tick(n):
+            return i32(n)
+
+def look(p: Point | None) -> i32:
+    if p is None:
+        return -1
+    return p.x
+";
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 20) % n as u64) as usize
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn of<'a>(&mut self, all: &[&'a str]) -> &'a str {
+        all[self.below(all.len())]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Type {
+    Int,
+    Byte,
+    Float,
+    Bool,
+    Point,
+    Maybe,
+    Event,
+    Box,
+    Boxes,
+    View,
+}
+
+use Type::{Bool, Boxes, Byte, Event, Float, Int, Maybe, Point, View};
+
+impl Type {
+    /// How a declaration writes it, if it has to.
+    fn name(self) -> &'static str {
+        match self {
+            Int => "i32",
+            Byte => "u8",
+            Float => "f64",
+            Bool => "bool",
+            Point => "Point",
+            Maybe => "Point | None",
+            Event => "Event",
+            Type::Box => "Box",
+            Boxes => "Boxes",
+            View => "Slice[i32]",
+        }
+    }
+}
+
+struct Generator {
+    random: Random,
+    vars: Vec<(String, Type)>,
+    names: usize,
+    text: String,
+    /// The result of `test`, which every loop variable is folded into.
+    loops: usize,
+}
+
+impl Generator {
+    fn var(&mut self, ty: Type) -> Option<String> {
+        let all: Vec<_> = self.vars.iter().filter(|(_, other)| *other == ty).collect();
+        // Recent ones, so that what happens to one variable adds up.
+        let newest = all.len().checked_sub(1)?;
+        let back = self
+            .random
+            .below(all.len())
+            .min(self.random.below(all.len()));
+        Some(all[newest - back].0.clone())
+    }
+
+    fn known(&mut self, ty: Type, percent: usize) -> Option<String> {
+        self.random.chance(percent).then(|| self.var(ty)).flatten()
+    }
+
+    /// A box that has a name, or one in a list.
+    fn place(&mut self) -> Option<String> {
+        if self.random.chance(20)
+            && let Some(boxes) = self.var(Boxes)
+        {
+            let at = self.random.below(2);
+            return Some(format!("{boxes}[{at}]"));
+        }
+        self.var(Type::Box)
+    }
+
+    fn expr(&mut self, ty: Type, depth: usize) -> String {
+        if let Some(var) = self.known(ty, if depth == 0 { 90 } else { 35 }) {
+            return var;
+        }
+        let n = self.random.below(9);
+        if depth == 0 {
+            return match ty {
+                Int => format!("i32({})", n as i32 - 3),
+                Byte => format!("u8({n})"),
+                Float => format!("{n}.5"),
+                Bool => self.random.of(&["True", "False"]).into(),
+                Point => format!("Point({n}, 1.5)"),
+                Maybe => format!("Point({n}, 2.5)"),
+                Event => format!("Tick({n})"),
+                Type::Box => format!("box({n})"),
+                View => format!("box({n}).view()"),
+                Boxes => "FixedList()".into(),
+            };
+        }
+        let d = depth - 1;
+        macro_rules! e {
+            ($ty:expr) => {
+                self.expr($ty, d)
+            };
+        }
+        let place = self.place();
+        match (ty, n, place) {
+            (Int, 0, _) => {
+                let op = self.random.of(&["+", "-", "*", "^", "|", "&"]);
+                format!("({} {op} {})", e!(Int), e!(Int))
+            }
+            (Int, 1, _) => {
+                let op = self.random.of(&["//", "%"]);
+                format!("({} {op} ({} | 1))", e!(Int), e!(Int))
+            }
+            (Int, 2, Some(place)) => format!("{place}.{}", self.random.of(&["n", "bump()"])),
+            (Int, 3, Some(place)) => format!("both({place}, {})", e!(Type::Box)),
+            (Int, 4, _) => format!("total({})", e!(View)),
+            (Int, 5, Some(place)) => match self.random.below(4) {
+                0 => format!("{place}.finish()"),
+                1 => format!("merge({place}, {})", e!(Type::Box)),
+                2 => format!("watch({}, {place})", e!(Point)),
+                _ => format!("look({place}.at)"),
+            },
+            (Int, 6, _) => format!("size({})", e!(Event)),
+            (Int, 7, _) => match self.random.below(4) {
+                0 => format!("{}.x", e!(Point)),
+                1 => {
+                    // A literal has to fit.
+                    let value = e!(Float);
+                    let literal = value.starts_with(|c: char| c.is_ascii_digit());
+                    format!("i32({})", if literal { "b" } else { &value })
+                }
+                2 => format!("i32(len({}))", e!(View)),
+                _ => format!("look({})", e!(Maybe)),
+            },
+            (Int, _, _) => match self.random.below(3) {
+                0 => format!("({} if {} else {})", e!(Int), e!(Bool), e!(Int)),
+                1 => format!("{}[{}]", e!(View), self.random.below(2)),
+                _ => format!("i32({})", e!(Byte)),
+            },
+            (Byte, 0..5, _) => format!("u8({})", e!(Int)),
+            (Byte, _, _) => format!("({} {} {})", e!(Byte), ["+", "*", "-"][n % 3], e!(Byte)),
+            (Float, 0..3, _) => {
+                let op = self.random.of(&["+", "-", "*", "/"]);
+                format!("({} {op} {})", e!(Float), e!(Float))
+            }
+            (Float, 3, _) => format!("{}.y", e!(Point)),
+            (Float, 4, _) => match self.var(Point) {
+                Some(p) => format!("move_on({p}, {})", e!(Point)),
+                None => format!("sqrt({})", e!(Float)),
+            },
+            (Float, _, _) => format!("f64({})", e!(Int)),
+            (Bool, 0..3, _) => {
+                let op = self.random.of(&["<", "<=", ">", ">=", "==", "!="]);
+                let ty = [Int, Byte, Float][self.random.below(3)];
+                format!("({} {op} {})", e!(ty), e!(ty))
+            }
+            (Bool, 3, Some(place)) => format!("{place}.items.append({})", e!(Int)),
+            (Bool, 4, Some(place)) => format!("{place}.items.extend({})", e!(View)),
+            (Bool, 5, Some(place)) => format!("{place}.drop_first()"),
+            (Bool, 6, _) => match self.var(Maybe) {
+                Some(maybe) => format!("({maybe} is not None)"),
+                None => format!("(not {})", e!(Bool)),
+            },
+            (Bool, _, _) => {
+                let op = self.random.of(&["and", "or"]);
+                format!("({} {op} {})", e!(Bool), e!(Bool))
+            }
+            (Point, 0..6, _) => format!("Point({}, {})", e!(Int), e!(Float)),
+            (Point, _, _) => format!("({} if {} else {})", e!(Point), e!(Bool), e!(Point)),
+            (Maybe, 0..2, _) => "None".into(),
+            (Maybe, 2..5, Some(place)) => format!("{place}.at"),
+            (Maybe, _, _) => e!(Point),
+            (Event, 0..4, _) => format!("Tick({})", e!(Byte)),
+            (Event, _, _) => e!(Point),
+            (Type::Box, 0..3, Some(place)) => format!("copy({place})"),
+            (Type::Box, 3..5, Some(place)) => {
+                format!("Box({}, copy({place}.items), {})", e!(Int), e!(Maybe))
+            }
+            (Type::Box, _, _) => format!("box({})", e!(Int)),
+            (Boxes, _, _) => "FixedList()".into(),
+            (View, 0, Some(place)) => format!("{place}.view()"),
+            (View, 1, Some(place)) => format!("{place}.items"),
+            (View, 2, Some(place)) => format!("{place}.rest({})", self.random.below(3)),
+            (View, 3, Some(place)) => format!("{place}.items[{}:]", self.random.below(2)),
+            (View, 4, Some(place)) => format!("longest({place}, {})", e!(Type::Box)),
+            (View, 5, _) => format!("pick({}, {}, {})", e!(Bool), e!(View), e!(View)),
+            (View, 6, _) => format!("{}[{}:]", e!(View), self.random.below(2)),
+            (View, _, _) => match self.var(View) {
+                Some(view) => view,
+                None => format!("{}.view()", e!(Type::Box)),
+            },
+        }
+    }
+
+    fn line(&mut self, indent: usize, line: &str) {
+        writeln!(self.text, "{}{line}", "    ".repeat(indent)).expect("to a string");
+    }
+
+    fn block(&mut self, indent: usize, depth: usize, most: usize) {
+        let vars = self.vars.len();
+        for _ in 0..=self.random.below(most) {
+            self.stmt(indent, depth);
+        }
+        self.vars.truncate(vars);
+    }
+
+    fn stmt(&mut self, indent: usize, depth: usize) {
+        let types = [
+            Int,
+            Byte,
+            Float,
+            Bool,
+            Point,
+            Maybe,
+            Event,
+            Type::Box,
+            Type::Box,
+            Boxes,
+            View,
+            View,
+        ];
+        let ty = types[self.random.below(types.len())];
+        match self.random.below(if depth == 0 { 12 } else { 17 }) {
+            0..4 => {
+                let value = self.expr(ty, 2);
+                let name = format!("v{}", self.names);
+                self.names += 1;
+                self.line(indent, &format!("{name}: {} = {value}", ty.name()));
+                self.vars.push((name, ty));
+            }
+            4..6 => {
+                if let Some(var) = self.var(ty) {
+                    let value = self.expr(ty, 2);
+                    self.line(indent, &format!("{var} = {value}"));
+                }
+            }
+            6 | 7 => {
+                let value = self.expr(Int, 3);
+                self.line(indent, &format!("h = h * 31 + {value}"));
+            }
+            8 => {
+                if let Some(place) = self.place() {
+                    let line = match self.random.below(6) {
+                        0 => format!("{place}.n = {}", self.expr(Int, 2)),
+                        1 => format!("{place}.at = {}", self.expr(Maybe, 2)),
+                        2 => format!("{place}.items = copy({}.items)", self.expr(Type::Box, 0)),
+                        3 => format!("{place}.items.clear()"),
+                        4 => format!("{place}.items[0] += {}", self.expr(Int, 1)),
+                        _ => format!("swap({place}, {})", self.expr(Type::Box, 0)),
+                    };
+                    self.line(indent, &line);
+                }
+            }
+            9 => {
+                if let Some(boxes) = self.var(Boxes) {
+                    let line = match self.random.below(4) {
+                        0 => format!("{boxes}.clear()"),
+                        1 => format!("{boxes}[0] = {}", self.expr(Type::Box, 1)),
+                        _ => format!("{boxes}.append({})", self.expr(Type::Box, 1)),
+                    };
+                    self.line(indent, &line);
+                }
+            }
+            10 => {
+                if let Some(view) = self.var(View) {
+                    self.line(indent, &format!("h += total({view})"));
+                }
+            }
+            11 => {
+                let value = self.expr(Bool, 2);
+                self.line(indent, &format!("h += 1 if {value} else 2"));
+            }
+            12 => {
+                let test = self.expr(Bool, 2);
+                self.line(indent, &format!("if {test}:"));
+                self.block(indent + 1, depth - 1, 4);
+                self.line(indent + 1, "pass");
+                if self.random.chance(50) {
+                    self.line(indent, "else:");
+                    self.block(indent + 1, depth - 1, 4);
+                    self.line(indent + 1, "pass");
+                }
+            }
+            13 => {
+                let name = format!("v{}", self.names);
+                self.names += 1;
+                let (over, ty) = if self.random.chance(60) {
+                    (self.expr(View, 1), Int)
+                } else {
+                    (format!("range({})", self.random.below(4)), Type::Boxes)
+                };
+                self.line(indent, &format!("for {name} in {over}:"));
+                if ty == Int {
+                    self.vars.push((name.clone(), ty));
+                }
+                self.looped(indent, depth);
+                if ty == Int {
+                    self.vars.retain(|(var, _)| *var != name);
+                }
+            }
+            14 => {
+                let name = format!("v{}", self.names);
+                self.names += 1;
+                self.line(indent, &format!("{name}: i32 = 0"));
+                let test = self.expr(Bool, 1);
+                self.line(indent, &format!("while {name} < 4 and {test}:"));
+                self.line(indent + 1, &format!("{name} += 1"));
+                self.looped(indent, depth);
+            }
+            15 => {
+                if let Some(event) = self.var(Event) {
+                    self.line(indent, &format!("match {event}:"));
+                    self.line(indent + 1, "case Point(x, y) if y > 1.0:");
+                    self.line(indent + 2, "h += x");
+                    self.block(indent + 2, depth - 1, 2);
+                    self.line(indent + 1, "case Point() as p:");
+                    self.line(indent + 2, "h -= p.x");
+                    self.line(indent + 1, "case Tick(n):");
+                    self.line(indent + 2, "h += i32(n)");
+                    self.block(indent + 2, depth - 1, 2);
+                }
+            }
+            _ => {
+                let value = self.expr(Int, 1);
+                if self.random.chance(30) {
+                    let test = self.expr(Bool, 1);
+                    self.line(indent, &format!("if {test}:"));
+                    self.line(indent + 1, &format!("return h + {value}"));
+                }
+            }
+        }
+    }
+
+    fn looped(&mut self, indent: usize, depth: usize) {
+        self.loops += 1;
+        self.block(indent + 1, depth - 1, 4);
+        if self.random.chance(30) {
+            let test = self.expr(Bool, 1);
+            self.line(indent + 1, &format!("if {test}:"));
+            let how = self.random.of(&["break", "continue"]);
+            self.line(indent + 2, how);
+        }
+        self.line(indent + 1, "h += 1");
+        self.loops -= 1;
+    }
+}
+
+/// Makes a function `test(a: i32, b: f64, c: bool) -> i32`.
+fn generate(seed: u64) -> String {
+    let mut generator = Generator {
+        random: Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+        vars: vec![("a".into(), Int), ("b".into(), Float), ("c".into(), Bool)],
+        names: 0,
+        text: "def test(a: i32, b: f64, c: bool) -> i32:\n    h: i32 = 1\n".into(),
+        loops: 0,
+    };
+    for _ in 0..50 {
+        generator.random.below(2);
+    }
+    for _ in 0..12 {
+        generator.stmt(1, 2);
+    }
+    for (name, ty) in generator.vars.clone() {
+        let value = match ty {
+            Int => name,
+            Type::Box => format!("{name}.n + total({name}.items) + look({name}.at)"),
+            View => format!("total({name})"),
+            Point => format!("{name}.x + i32({name}.y)"),
+            Event => format!("size({name})"),
+            Maybe => format!("look({name})"),
+            Boxes => format!("i32(len({name}))"),
+            Bool => format!("(1 if {name} else 2)"),
+            _ => format!("i32({name})"),
+        };
+        // Whatever cannot be used any more is dropped, a variable at a time.
+        generator.line(1, &format!("h = h * 31 + {value}"));
+    }
+    generator.line(1, "return h");
+    generator.text
+}
+
+/// What the borrow checker says, rather than the type checker.
+fn is_about_borrows(message: &str) -> bool {
+    let parts = [
+        "borrow",
+        "was moved to",
+        "took ownership of",
+        "was already moved",
+        "cannot move",
+        "does not outlive",
+        "`Slice` is read-only",
+        "is a parameter",
+        "call this first",
+        "work out this index first",
+        "this cannot be assigned",
+        // The compiler works out what it can, and refuses these.
+        "does not fit",
+        "divides by zero",
+        // Dropping a declaration leaves a variable to be declared by what is
+        // next assigned to it.
+        "needs a type, as in",
+        "an earlier case takes everything",
+    ];
+    parts.iter().any(|part| message.contains(part))
+}
+
+/// Drops the statements that the borrow checker refuses, until it takes the
+/// rest. Panics if anything else is wrong.
+fn repair(source: &str) -> String {
+    let above = PRELUDE.lines().count();
+    let mut lines: Vec<String> = source.lines().map(Into::into).collect();
+    loop {
+        let mut compiler = Compiler::default();
+        let source = lines.join("\n");
+        compiler.set_file("test", format!("{PRELUDE}{source}\n"));
+        let errors = compiler.check();
+        if errors.is_empty() {
+            return source;
+        }
+        let mut dropped = None;
+        for error in &errors {
+            let line = error.line as usize - 1 - above;
+            // What used a variable goes with its declaration.
+            let about_name = error.message.contains("nothing is named `v")
+                || error.message.contains("is not defined")
+                || error.message.contains("may not have a value");
+            assert!(
+                is_about_borrows(&error.message) || about_name,
+                "{error}\n{source}"
+            );
+            // From the last, so that one mistake does not hide another.
+            dropped = dropped.max(Some(line));
+        }
+        let line = dropped.expect("there is an error");
+        let text = &lines[line];
+        let indent = text.len() - text.trim_start().len();
+        assert!(line > 0, "the function itself is refused\n{source}");
+        // A block goes with what starts it.
+        let inside = |text: &String| text.len() - text.trim_start().len() > indent;
+        let block = lines[line + 1..].iter().take_while(|text| inside(text));
+        let mut end = line + 1 + block.count();
+        let starts_if = text.trim_start().starts_with("if ");
+        if starts_if && lines.get(end).is_some_and(|text| text.trim() == "else:") {
+            let block = lines[end + 1..].iter().take_while(|text| inside(text));
+            end += 1 + block.count();
+        }
+        // Only cases can be in a `match`.
+        let pass = format!("{}pass", " ".repeat(indent));
+        let is_case = text.trim_start().starts_with("case ");
+        lines.splice(line..end, (!is_case).then_some(pass));
+    }
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    let value = std::env::var(name).ok();
+    value.map_or(default, |value| value.parse().expect("a number"))
+}
+
+const ARGS: [(i32, f64, i32); 3] = [(0, 0.5, 0), (3, -2.25, 1), (-7, 1e300, 1)];
+
+/// Runs `check` for each seed, on as many threads as there are.
+fn each(count: u64, check: impl Fn(u64) + Sync) {
+    let first = number("METOR_SEED", 1);
+    let count = number("METOR_PROGRAMS", count);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u64);
+    let next = std::sync::atomic::AtomicU64::new(first);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= first + count {
+                        break;
+                    }
+                    check(seed);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn accepted_programs_break_no_rule_and_agree() {
+    each(400, |seed| {
+        let source = repair(&generate(seed));
+        let run = || {
+            let mut host = compile(&[("test", &format!("{PRELUDE}{source}\n"))], "test");
+            for (a, b, c) in ARGS {
+                let args = [Val::I32(a), Val::F64(b.into()), Val::I32(c)];
+                // The host compares them all.
+                let _ = host.call("test", &args);
+            }
+        };
+        if let Err(panic) = std::panic::catch_unwind(run) {
+            eprintln!("seed {seed}:\n{source}");
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+/// Without the borrow checker, the same programs often break a rule. So if it
+/// had a hole, these would find it.
+#[test]
+fn refused_programs_often_break_one() {
+    let counts = std::sync::Mutex::new((0_u32, 0_u32));
+    each(400, |seed| {
+        let source = generate(seed);
+        let mut compiler = Compiler::default();
+        compiler.set_file("test", format!("{PRELUDE}{source}\n"));
+        if compiler.check().is_empty() {
+            return;
+        }
+        let mut faults = false;
+        for (a, b, c) in ARGS {
+            let mut program = Program::new(&compiler, "test", 0).expect("it is there");
+            let args = [u64::from(a.cast_unsigned()), b.to_bits(), c as u64];
+            faults |= matches!(program.call("test", &args), Err(Stop::Fault(_)));
+        }
+        let mut counts = counts.lock().expect("no panic");
+        counts.0 += 1;
+        counts.1 += u32::from(faults);
+    });
+    let (refused, faults) = *counts.lock().expect("no panic");
+    eprintln!("{refused} refused, of which {faults} break a rule");
+    assert!(refused > 0 && faults * 10 > refused);
+}

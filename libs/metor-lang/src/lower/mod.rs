@@ -23,7 +23,7 @@ use salsa::{Database, SalsaValue};
 
 use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
 use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
-use crate::mir::{ExprKind as M, Function, Local, Op, Place, Scalar, Stmt};
+use crate::mir::{Borrow, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Span, StmtKind};
 use crate::types::{
     F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
@@ -52,6 +52,15 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     lower.generics = instance.names(db);
     if let Some(ctx) = &sig.ctx {
         let state = ctx.state.map(|state| (lower.local(Local::Pointer), state));
+        if let Some((_, state)) = state {
+            let size = lower.size(&Ty::Struct(state)).size;
+            lower.borrows.push(if ctx.mutable {
+                Borrow::Exclusive(size)
+            } else {
+                Borrow::Shared(size)
+            });
+        }
+        lower.borrows.push(Borrow::None);
         let now = lower.local(Local::Scalar(Scalar::I64));
         lower.ctx = Some(Ctx {
             name: ctx.name.clone(),
@@ -70,9 +79,20 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             None => Local::Pointer,
         };
         let local = lower.local(kind);
+        let size = lower.size(payload(&param.ty)).size;
+        lower.borrows.push(match param.mode {
+            _ if param.ty.is_scalar() => Borrow::None,
+            Mode::Read | Mode::Borrow => Borrow::Shared(size),
+            Mode::Mut => Borrow::Exclusive(size),
+            Mode::Own => Borrow::Owned(size),
+            Mode::Init => Borrow::Out(size),
+        });
         let kind = match &param.ty {
-            Ty::Slice(_) => {
+            Ty::Slice(element) => {
                 lower.local(Local::Scalar(USIZE));
+                let stride = lower.size(element).size;
+                lower.borrows.pop();
+                lower.borrows.extend([Borrow::View(stride), Borrow::None]);
                 RootKind::View
             }
             _ if param.is_borrow(db) || param.mode == Mode::Init => RootKind::Borrowed,
@@ -147,6 +167,7 @@ pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db
     let (params, layout) = system_params(db, def);
     // Any type that lives in memory makes local 0 the address to write to.
     let mut lower = Lower::new(db, def.file(db), Ty::Tensor(Float::F64, 1));
+    lower.borrows = vec![Borrow::Out(layout.size.size)];
     for (param, offset) in params.iter().zip(&layout.offsets) {
         if let Some(default) = &param.default {
             lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
@@ -371,6 +392,7 @@ struct Lower<'db> {
     /// Whose names are in scope.
     file: SourceFile,
     locals: Vec<Local>,
+    borrows: Vec<Borrow>,
     vars: Vec<Var<'db>>,
     ctx: Option<Ctx<'db>>,
     returns: Ty<'db>,
@@ -404,6 +426,7 @@ impl<'db> Lower<'db> {
             db,
             file,
             locals: Vec::new(),
+            borrows: Vec::new(),
             vars: Vec::new(),
             ctx: None,
             returns: returns.clone(),
@@ -427,6 +450,8 @@ impl<'db> Lower<'db> {
         };
         if !matches!(returns, Ty::None | Ty::Error) && lower.scalar_of(&returns).is_none() {
             lower.local(Local::Pointer);
+            let size = lower.size(&returns).size;
+            lower.borrows.push(Borrow::Out(size));
         }
         lower
     }
@@ -436,6 +461,7 @@ impl<'db> Lower<'db> {
             function: Function {
                 result: self.scalar_of(&self.returns),
                 locals: self.locals,
+                borrows: self.borrows,
                 params,
                 body: self.out,
             },
@@ -703,7 +729,8 @@ impl<'db> Lower<'db> {
             Kind::Scalar(expr) => self.out.push(Stmt::Assign(to.clone(), expr)),
             Kind::Memory { place, .. } => {
                 if place != *to {
-                    self.copy(to, place, ty);
+                    self.copy(to, place.clone(), ty);
+                    self.moved(value.path.as_ref(), place, ty);
                 }
             }
             Kind::Nullable(pointer) => {
@@ -729,6 +756,14 @@ impl<'db> Lower<'db> {
             from,
             size: self.size(ty).size,
         });
+    }
+
+    /// Notes that what was at `place` moved, if `path` names it.
+    fn moved(&mut self, path: Option<&Path>, at: Place, ty: &Ty<'db>) {
+        if path.is_some() && !ty.is_copy(self.db) {
+            let size = self.size(ty).size;
+            self.out.push(Stmt::Note(Note::Moved { at, size }));
+        }
     }
 
     /// Moves `value` out of its variable, unless it is `Copy` or a temporary.

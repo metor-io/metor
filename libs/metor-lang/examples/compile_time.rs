@@ -71,18 +71,26 @@ fn report(label: &str, runs: usize, files: &[(&str, &str)], from: &str, to: &str
 /// Reports how much longer machine code takes, once the project is checked.
 #[cfg(feature = "native")]
 fn native(files: &[(&str, &str)], name: &str, runs: usize) {
-    for optimize in [false, true] {
-        let machine = metor_lang::Machine::host(optimize);
+    for level in ["unoptimized", "proven", "optimized"] {
+        let machine = metor_lang::Machine::host(level == "optimized");
+        if level == "proven" && !cfg!(feature = "verify") {
+            continue;
+        }
         let checked = || {
             let compiler = load(files);
             compile(&compiler, name);
             compiler
         };
         let time = median(runs, checked, |compiler| {
+            #[cfg(feature = "verify")]
+            if level == "proven" {
+                let proven = compiler.compile_proven(name, &machine);
+                proven.expect("LLVM compiles it");
+                return;
+            }
             let object = compiler.compile_native(name, &machine);
             object.expect("LLVM compiles it");
         });
-        let level = if optimize { "optimized" } else { "unoptimized" };
         println!(
             "    native, {level:<12} {:>9.3} ms",
             time.as_secs_f64() * 1e3

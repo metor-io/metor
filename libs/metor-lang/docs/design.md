@@ -299,6 +299,30 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 **Nothing is global.** Each native call takes a `Context`, from `native.rs`, which holds the stack limit and the log's address. Two instances of a system can so run on two threads. A call may use 256 KiB of its thread's stack.
 
+### Checking the compiler
+
+The compiler emits memory accesses that nothing checks at run time, so three things check the compiler. They are in `src/verify/`, behind the `verify` feature, which neither backend needs. The proof also needs `native`.
+
+**MIR has one definition.** `semantics.rs` says what each statement and operation does, once, for real values and for symbols. Its arithmetic is tested against exact arithmetic: every pair of 8-bit values, and near the limits of the wider types.
+
+**An interpreter finds unsound programs.** It runs MIR as Miri runs Rust's. Each address knows the value it points into and the borrow it came through. Lowering notes in the MIR what the borrow checker promised, which compiles to nothing, and the interpreter stops if that is not so: an access outside a value, a read of bytes that nothing wrote, a use after a move or after a call ended, or a borrow that conflicts with another. The rules are a small part of Tree Borrows. Every call in the tests runs in it beside WASM.
+
+**Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. `src/verify/tests.rs` writes MIR directly, for what lowering never makes.
+
+**A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same, leave the same in memory, and read the same addresses. A loop is covered by one iteration that starts with any values, and a call by the proof of what it calls. z3 decides whether two results are equal if that is not plain from how they are written. The parser refuses any word of IR that it does not know, such as `nsw`.
+
+`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. IR that does something else fails the build. If z3 is missing or gives up, the build warns that a function is unproven. No program in the tests needs z3.
+
+The prover is tested by spoiling IR in small ways. It must refuse each change, or the changed code must still do the same when it runs.
+
+This does not prove everything:
+
+- WASM is tested, not proven.
+- LLVM's own optimizer and code generation are trusted, as are z3, nox, and Rust libraries.
+- The borrow checker and lowering are tested by running programs, so a mistake that no program shows is not found.
+- The proof takes an address to be a number.
+- A call can fail because the stack is full. The proof shows that a function checks for this first, but counts only its values in memory, not the registers that LLVM saves.
+
 ### Rust FFI
 
 - Pass pointers, never structs by value. By-value conventions differ per target, and the compiler would have to reimplement each one.
@@ -412,11 +436,14 @@ Run from this directory. `uv` provides ty, ruff, and Python.
 |---|---|
 | `cargo test -p metor-fsw-3 --test lang` | Dialect packs in the real host: frames against Rust ones, parameters, faults, limits, slots, and `metor pack dev` |
 | `cargo test -p metor-lang` | The compiler: samples against Rust, integers against exact arithmetic, evaluation order, refused programs, and what an edit reruns |
-| `cargo test -p metor-lang --features native`, in `nix develop .#native` | The same, with every call also compared with machine code |
+| `cargo test -p metor-lang --features verify` | The same, with every call also run by the interpreter, and random programs |
+| `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code, and every function proven |
 | `uvx ty@1.5.0 check` | The samples type-check against our stubs |
 | `uv run --no-project -p 3.14 python -B check/test_samples.py` | The ported UBX, NAV-PVT, and dipole tests pass, with wrapping integers |
 | `uv run --no-project -p 3.14 python check/lsp.py` | What an editor shows |
 | `uvx ruff check samples check && uvx ruff format --check samples check` | Lint and format |
+
+`METOR_PROGRAMS` sets how many random programs the tests make, and `METOR_SEED` where they start.
 
 `test_samples.py` runs under CPython with a shim, so it tests logic only. It cannot check ownership; the compiler's own tests do. Nothing yet checks `target.py`'s output.
 

@@ -66,6 +66,15 @@ pub fn link_systems(db: &dyn Database, project: Project) -> Linked {
     linker.finish(db)
 }
 
+/// Links a body that is not from any source, exported as `raw`.
+#[cfg(all(test, feature = "native", feature = "verify"))]
+pub fn link_body<'db>(db: &'db dyn Database, code: &'db Code<'db>, def: Def<'db>) -> Linked {
+    let mut linker = Linker::default();
+    let body = linker.code(code, def);
+    linker.exports.export("raw", ExportKind::Func, body);
+    linker.finish(db)
+}
+
 pub fn is_system<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
     matches!(def.head(db), Head::Function(head) if head.system)
 }

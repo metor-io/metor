@@ -11,6 +11,8 @@ use crate::link::{self, Linked};
 use crate::llvm::{self, Jit, Machine, Object};
 use crate::manifest::Manifest;
 use crate::syntax::{Bound, Error, Head, Span};
+#[cfg(all(feature = "native", feature = "verify"))]
+use crate::verify::prove::{Origin, Proof, prove, text};
 use crate::{lower, types};
 
 /// A compiler that keeps its work between calls, and redoes only what a
@@ -161,6 +163,11 @@ impl Compiler {
         Project::get(&self.db).set_files(&mut self.db).to(files);
     }
 
+    #[cfg(feature = "verify")]
+    pub(crate) fn file(&self, name: &str) -> Option<SourceFile> {
+        self.files.get(name).copied()
+    }
+
     /// Checks every module, returning what is wrong in source order.
     pub fn check(&self) -> Vec<Diagnostic> {
         let files = self.files.values();
@@ -283,11 +290,8 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_native(&self, name: &str, machine: &Machine) -> Result<Object, NativeError> {
         self.compile(name)?;
-        Ok(llvm::object(
-            &self.db,
-            self.files.get(name).copied(),
-            machine,
-        )?)
+        let file = self.files.get(name).copied();
+        Ok(llvm::object(&self.db, file, machine, |_| Ok(()))?)
     }
 
     /// Compiles every system in the project to machine code.
@@ -299,7 +303,52 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_systems_native(&self, machine: &Machine) -> Result<Object, NativeError> {
         self.compile_systems()?;
-        Ok(llvm::object(&self.db, None, machine)?)
+        Ok(llvm::object(&self.db, None, machine, |_| Ok(()))?)
+    }
+
+    /// As [`compile_native`](Self::compile_native), but also proves that what
+    /// LLVM is given does what the program says. See
+    /// [`prove`](crate::verify::prove).
+    ///
+    /// # Errors
+    ///
+    /// Also returns what LLVM was told to do differently.
+    #[cfg(all(feature = "native", feature = "verify"))]
+    pub fn compile_proven(
+        &self,
+        name: &str,
+        machine: &Machine,
+    ) -> Result<(Object, Proof), NativeError> {
+        self.compile(name)?;
+        self.proven(self.files.get(name).copied(), machine)
+    }
+
+    /// The same for [`compile_systems_native`](Self::compile_systems_native).
+    ///
+    /// # Errors
+    ///
+    /// As for [`compile_proven`](Self::compile_proven).
+    #[cfg(all(feature = "native", feature = "verify"))]
+    pub fn compile_systems_proven(
+        &self,
+        machine: &Machine,
+    ) -> Result<(Object, Proof), NativeError> {
+        self.compile_systems()?;
+        self.proven(None, machine)
+    }
+
+    #[cfg(all(feature = "native", feature = "verify"))]
+    fn proven(
+        &self,
+        file: Option<SourceFile>,
+        machine: &Machine,
+    ) -> Result<(Object, Proof), NativeError> {
+        let mut proof = Proof::default();
+        let object = llvm::object(&self.db, file, machine, |built| {
+            proof = prove(&Origin::new(&self.db, built), &text(built))?;
+            Ok(())
+        })?;
+        Ok((object, proof))
     }
 
     /// Compiles the module `name` into this process. `externs` gives the

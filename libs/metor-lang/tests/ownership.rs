@@ -298,6 +298,22 @@ def tuples() -> i32:
     a, b, c = p.x, tick(p), p.x
     return three(a, b, c)
 
+@dataclass
+class Once:
+    x: i32
+
+def finish(p: Own[Once]) -> i32:
+    p.x += 1
+    return p.x
+
+def read_then_moved() -> i32:
+    p = Once(1)
+    return p.x * 100 + finish(p) * 10
+
+def passed_then_moved() -> i32:
+    p = Once(1)
+    return three(p.x, finish(p), 0)
+
 def whole() -> bool:
     p = Point(1, 0)
     return p == Point(tick(p), 0)
@@ -346,6 +362,8 @@ def own_copies() -> i32:
         ("copies", 1),
         ("copies_before", 12),
         ("tuples", 122),
+        ("read_then_moved", 120),
+        ("passed_then_moved", 120),
         ("whole", 0),
         ("whole_moving", 0),
         ("shorts", 1),

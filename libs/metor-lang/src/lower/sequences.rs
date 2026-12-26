@@ -5,7 +5,7 @@ use super::{
     Access, Aside, Kind, Loc, Lower, M, USIZE, Value, View, bool_, expr, is_const, payload,
 };
 use crate::borrow::{Event, Label, Path, RootKind};
-use crate::mir::{self, Index, Local, Op, Place, Scalar, Stmt};
+use crate::mir::{self, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
 use crate::types::{Int, Ty, list_items};
 
@@ -106,6 +106,19 @@ impl<'db> Lower<'db> {
             address: expr(Scalar::Address, M::Address(view.at)),
         });
         self.out.push(Stmt::Assign(Place::local(local + 1), len));
+        self.note_view(local, root);
+    }
+
+    /// Notes that the view at `local` now borrows what it looks at.
+    pub(super) fn note_view(&mut self, local: u32, root: u32) {
+        if let Ty::Slice(element) = &self.roots[root as usize].ty {
+            let stride = self.size(element).size;
+            let note = Note::View {
+                view: local,
+                stride,
+            };
+            self.out.push(Stmt::Note(note));
+        }
     }
 
     /// Views all of `value`, if it is something a `Slice` can view.
@@ -416,6 +429,7 @@ impl<'db> Lower<'db> {
             return Value::error();
         };
         let (room, place) = (usize_(*room), place.clone());
+        let whole = place.clone();
         let stride = self.size(&element).size;
         if !matches!(name, "append" | "extend" | "remove_prefix" | "clear") {
             return self.no_attribute(&value.ty, name, span);
@@ -438,6 +452,9 @@ impl<'db> Lower<'db> {
         };
         let changed = |l: &mut Self| {
             l.effects += 1;
+            let size = l.size(&value.ty).size;
+            let at = whole.clone();
+            l.out.push(Stmt::Note(Note::Changed { at, size }));
             if let Some(path) = &value.path {
                 l.events.push(Event::Change(path.clone(), list_span));
             }

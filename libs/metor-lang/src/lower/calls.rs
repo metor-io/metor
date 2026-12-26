@@ -30,6 +30,13 @@ struct Call<'db> {
     holders: Vec<u32>,
 }
 
+/// Whether a callee may change something that its caller has. It may change
+/// what it owns where that is.
+fn can_change(params: &[Param<'_>]) -> bool {
+    let mut modes = params.iter().map(|param| param.mode);
+    modes.any(|mode| matches!(mode, Mode::Mut | Mode::Own))
+}
+
 impl<'db> Lower<'db> {
     pub(super) fn call(
         &mut self,
@@ -199,7 +206,7 @@ impl<'db> Lower<'db> {
             name,
             // Only a call that returns a view can borrow for longer than it runs.
             lends: matches!(sig.returns, Ty::Slice(_)),
-            changes: sig.params.iter().any(|param| param.mode == Mode::Mut),
+            changes: can_change(&sig.params),
             passed: Vec::new(),
             mutable: Vec::new(),
             holders: Vec::new(),
@@ -297,8 +304,7 @@ impl<'db> Lower<'db> {
     /// These are lent last so that `d.skip(d.consumed)` can read `d` first.
     fn finish_args(&mut self, call: &mut Call<'db>, span: Span) {
         if call.changes {
-            // The callee could change a `Copy` argument through a `Mut` one,
-            // and it was promised a copy.
+            // The callee could change what was read or is lent as a copy.
             self.effects += 1;
         }
         let mut passed = std::mem::take(&mut call.passed);
@@ -557,7 +563,7 @@ impl<'db> Lower<'db> {
         let mut call = Call {
             name: class.name(self.db),
             lends: false,
-            changes: sig.params.iter().any(|param| param.mode == Mode::Mut),
+            changes: can_change(&sig.params),
             passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
             mutable: Vec::new(),
             holders: Vec::new(),

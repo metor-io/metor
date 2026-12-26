@@ -157,13 +157,17 @@ mod lang {
                 triple: triple(),
                 optimize: true,
             };
-            let object = compiler.compile_systems_native(&machine);
-            let object = object.map_err(|error| match error {
+            let proven = compiler.compile_systems_proven(&machine);
+            let (object, proof) = proven.map_err(|error| match error {
                 NativeError::Source(errors) => {
                     python(config.source.as_deref().unwrap_or(to), &errors)
                 }
                 NativeError::Llvm(reason) => PackDevError::Llvm(reason),
             })?;
+            for (name, why) in &proof.unproven {
+                let warning = format!("the machine code of `{name}` was not proven right: {why}");
+                watch.warnings.push(warning);
+            }
             let used: BTreeSet<_> = object.externs.values().collect();
             let archives = used.into_iter().map(|name| match &config.libraries[name] {
                 ExternLibrary::Crate { dir } => Ok(library_build(dir, true, watch)?),

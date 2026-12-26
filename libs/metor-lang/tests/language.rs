@@ -414,6 +414,48 @@ def pick(i: usize) -> f64:
     assert_eq!([3, -1, i32::MIN].map(|i| pick(i).is_none()), [true; 3]);
 }
 
+/// The index is in what is written, so it changes on the way.
+#[test]
+fn a_place_is_worked_out_once() {
+    let mut host = run("
+from dataclasses import dataclass
+from typing import Literal
+
+@derive(Copy)
+@dataclass
+class P:
+    next: usize
+    a: i32
+    b: i32
+
+def f() -> i32:
+    ps: FixedList[P, Literal[2]] = FixedList()
+    ps.append(P(0, 1, 2))
+    ps.append(P(0, 3, 4))
+    ps[ps[0].next] = P(1, 5, 6)
+    return ps[0].a * 1000 + ps[0].b * 100 + ps[1].a * 10 + ps[1].b
+");
+    let f = host.call("f", &[]).expect("it runs");
+    assert_eq!(f.and_then(|f| f.i32()), Some(5634));
+}
+
+#[test]
+fn an_empty_if_still_checks_its_test() {
+    let mut host = run("
+def f(i: usize, n: i32) -> i32:
+    v = vec3(1.0, 2.0, 3.0)
+    if v[i] > 0.0:
+        pass
+    if 1 // n > 0:
+        pass
+    else:
+        pass
+    return 1
+");
+    let mut f = |i, n| host.call("f", &[Val::I32(i), Val::I32(n)]).is_ok();
+    assert_eq!([f(0, 1), f(3, 1), f(0, 0)], [true, false, false]);
+}
+
 #[test]
 fn constants_and_defaults_cross_files() {
     let settings = "

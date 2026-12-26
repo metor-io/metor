@@ -1,0 +1,608 @@
+//! Runs MIR, and stops at anything a sound program never does.
+//!
+//! The backends trust that lowering and the borrow checker are right. This
+//! does not: it finds an access outside a value, a read of bytes that nothing
+//! wrote, a value used after it moved or ended, and a borrow that conflicts
+//! with another.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use salsa::Database;
+
+use super::memory::{Access, Address, Fault, Memory};
+use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To, float_width, width};
+use crate::db::{Def, Instance, Project};
+use crate::entry::{LOG_HEADER, LOG_SIZE, record};
+use crate::kernels;
+use crate::link::log_site;
+use crate::lower::lower;
+use crate::manifest::Manifest;
+use crate::mir::{Borrow, Callee, Function, Local, Note, Scalar, Site, Stmt};
+use crate::native::STACK_OVERFLOW;
+use crate::types::Float;
+
+/// Why a call did not return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// It stopped itself, with one of [`native`](crate::native)'s reasons.
+    Trap(i32),
+    /// It did what no sound program does. This is a bug in the compiler.
+    Fault(String),
+    /// It ran for too long.
+    Steps,
+    /// It calls something that only runs when compiled.
+    Extern(String),
+}
+
+impl From<Fault> for Stop {
+    fn from(Fault(message): Fault) -> Self {
+        Stop::Fault(message)
+    }
+}
+
+/// Calls can nest this deep, and use this many bytes of locals.
+const MAX_DEPTH: usize = 200;
+const MAX_STACK: u32 = 64 * 1024;
+/// How many borrows there can be before looking for unused ones.
+const MAX_BORROWS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Value {
+    pub bits: u32,
+    /// The value, or the address and where it came from.
+    pub raw: Address,
+}
+
+impl Value {
+    pub fn new(bits: u32, value: u64) -> Value {
+        let at = value & (u64::MAX >> (64 - bits));
+        let raw = Address { at, origin: None };
+        Value { bits, raw }
+    }
+
+    pub fn address(raw: Address) -> Value {
+        Value { bits: ADDRESS, raw }
+    }
+
+    fn signed(self) -> i64 {
+        let up = 64 - self.bits;
+        (self.raw.at << up).cast_signed() >> up
+    }
+}
+
+/// What a function's body is, if not what lowering says.
+pub type Bodies<'a, 'db> = HashMap<Instance<'db>, &'a Function<'db>>;
+
+struct Frame<'db> {
+    locals: Vec<Local>,
+    /// A scalar's value, or a pointer, or the address of a local in memory.
+    values: Vec<Value>,
+    def: Def<'db>,
+    leave: Option<Leave<Value>>,
+}
+
+pub struct Interpreter<'a, 'db> {
+    pub db: &'db dyn Database,
+    pub memory: &'a mut Memory,
+    /// The log, if anything logs.
+    pub log: Address,
+    pub manifest: &'a Manifest,
+    pub bodies: &'a Bodies<'a, 'db>,
+    pub steps: u64,
+    frames: Vec<Frame<'db>>,
+    stack: u32,
+}
+
+impl<'a, 'db> Interpreter<'a, 'db> {
+    pub fn new(
+        db: &'db dyn Database,
+        memory: &'a mut Memory,
+        log: Address,
+        manifest: &'a Manifest,
+        bodies: &'a Bodies<'a, 'db>,
+    ) -> Self {
+        Interpreter {
+            db,
+            memory,
+            log,
+            manifest,
+            bodies,
+            steps: 2_000_000,
+            frames: Vec::new(),
+            stack: 0,
+        }
+    }
+
+    /// Calls a function, returning its scalar result.
+    pub fn run(
+        &mut self,
+        function: &Function<'db>,
+        def: Def<'db>,
+        args: &[Value],
+    ) -> Result<Option<Value>, Stop> {
+        assert_eq!(args.len(), function.params, "the call has other arguments");
+        let mut values = Vec::with_capacity(function.locals.len());
+        let mut held = Vec::new();
+        for (i, borrow) in function.borrows.iter().enumerate() {
+            let len = args.get(i + 1).map_or(0, |len| len.raw.at);
+            values.push(self.enter(*borrow, args[i], len, &mut held)?);
+        }
+        let mut frame = 0_u32;
+        for (i, local) in function.locals.iter().enumerate().skip(function.params) {
+            values.push(match local {
+                Local::Scalar(scalar) => Value::new(width(*scalar), 0),
+                Local::Pointer => Value::new(ADDRESS, 0),
+                Local::Memory { size, .. } => {
+                    frame = frame.saturating_add(*size);
+                    let name = format!("`{}`'s local {i}", def.name(self.db));
+                    if self.stack.saturating_add(frame) > MAX_STACK {
+                        return Err(Stop::Trap(STACK_OVERFLOW));
+                    }
+                    Value::address(self.memory.make(name, *size))
+                }
+            });
+        }
+        if self.frames.len() == MAX_DEPTH {
+            return Err(Stop::Trap(STACK_OVERFLOW));
+        }
+        self.stack += frame;
+        self.frames.push(Frame {
+            locals: function.locals.clone(),
+            values,
+            def,
+            leave: None,
+        });
+        self.block(&function.body)?;
+        let done = self.frames.pop().expect("pushed above");
+        self.stack -= frame;
+        let result = match done.leave {
+            Some(Leave::Return(result)) => result,
+            None if function.result.is_none() => None,
+            _ => return Err(Stop::Fault("a path does not return".into())),
+        };
+        let bits = |value: Option<u32>| value.unwrap_or(0);
+        if bits(result.map(|value| value.bits)) != bits(function.result.map(width)) {
+            return Err(Stop::Fault("the result has another type".into()));
+        }
+        for (i, local) in function.locals.iter().enumerate().skip(function.params) {
+            if let Local::Memory { .. } = local {
+                self.memory.end(done.values[i].raw);
+            }
+        }
+        for (address, gone) in held {
+            if gone > 0 {
+                self.memory.forget(address, gone)?;
+            }
+            self.memory.release(address);
+        }
+        Ok(result)
+    }
+
+    /// Borrows what an argument points to until the call returns.
+    fn enter(
+        &mut self,
+        borrow: Borrow,
+        arg: Value,
+        len: u64,
+        held: &mut Vec<(Address, u64)>,
+    ) -> Result<Value, Stop> {
+        let (size, access) = match borrow {
+            Borrow::None => return Ok(arg),
+            // An optional one that is absent.
+            _ if arg.raw.at == 0 => return Ok(arg),
+            Borrow::Shared(size) => (size.into(), Access::Shared),
+            Borrow::View(stride) => (len * u64::from(stride), Access::Shared),
+            Borrow::Exclusive(size) | Borrow::Out(size) | Borrow::Owned(size) => {
+                (size.into(), Access::Exclusive)
+            }
+        };
+        let address = self.memory.borrow(arg.raw, size, access, true)?;
+        if let Borrow::Out(_) = borrow {
+            self.memory.forget(address, size)?;
+        }
+        let gone = matches!(borrow, Borrow::Owned(_)).then_some(size);
+        held.push((address, gone.unwrap_or(0)));
+        Ok(Value::address(address))
+    }
+
+    fn frame(&mut self) -> &mut Frame<'db> {
+        self.frames.last_mut().expect("a call is running")
+    }
+
+    fn sweep(&mut self) {
+        if self.memory.borrowed() > MAX_BORROWS {
+            let frames = self.frames.iter();
+            let values = frames.flat_map(|frame| frame.values.iter().map(|value| value.raw));
+            self.memory.sweep(values);
+        }
+    }
+
+    /// Calls one of nox's functions on copies of what its arguments point to.
+    fn kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
+        let Some((what, float)) = name.rsplit_once('_') else {
+            return Err(Stop::Extern(name.into()));
+        };
+        let at = |i: usize| args[i].raw;
+        let sizes = |from: usize| args[from..].iter().map(|arg| arg.raw.at as usize);
+        let sizes: Vec<usize> = match what {
+            "matmul" => sizes(3).collect(),
+            _ => sizes(2).collect(),
+        };
+        let (out, inputs) = match (what, &sizes[..]) {
+            ("matmul", [rows, inner, cols]) => (
+                rows * cols,
+                vec![(at(1), rows * inner), (at(2), inner * cols)],
+            ),
+            ("transpose", [rows, cols]) => (rows * cols, vec![(at(1), rows * cols)]),
+            ("inverse" | "cholesky", [n]) => (n * n, vec![(at(1), n * n)]),
+            _ => return Err(Stop::Extern(name.into())),
+        };
+        let stride = if float == "f32" { 4 } else { 8 };
+        // Nothing may overlap what it writes.
+        let bytes = (out * stride as usize) as u64;
+        let to = self.memory.borrow(at(0), bytes, Access::Exclusive, true)?;
+        let mut words = Vec::new();
+        for (from, len) in inputs {
+            let read = |i| {
+                self.memory
+                    .read(from.offset(i as u64 * u64::from(stride)), stride)
+            };
+            let read = (0..len).map(read).map(|word| word.map(|word| word.at));
+            words.push(read.collect::<Result<Vec<u64>, _>>()?);
+        }
+        macro_rules! run {
+            ($float:ty, $bits:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {{
+                let floats = |words: &Vec<u64>| -> Vec<$float> {
+                    let words = words.iter();
+                    words
+                        .map(|word| <$float>::from_bits(*word as $bits))
+                        .collect()
+                };
+                let inputs: Vec<_> = words.iter().map(floats).collect();
+                let mut result = vec![<$float>::NAN; out];
+                let (to, from) = (result.as_mut_ptr(), inputs[0].as_ptr());
+                // SAFETY: each has as many elements as the sizes say.
+                let found = unsafe {
+                    match (what, &sizes[..]) {
+                        ("matmul", [rows, inner, cols]) => {
+                            kernels::$matmul(to, from, inputs[1].as_ptr(), *rows, *inner, *cols);
+                            None
+                        }
+                        ("transpose", [rows, cols]) => {
+                            kernels::$transpose(to, from, *rows, *cols);
+                            None
+                        }
+                        ("inverse", [n]) => Some(kernels::$inverse(to, from, *n)),
+                        (_, sizes) => Some(kernels::$cholesky(to, from, sizes[0])),
+                    }
+                };
+                let result = result.iter().flat_map(|x| x.to_le_bytes());
+                (found, result.collect::<Vec<u8>>())
+            }};
+        }
+        let (found, result) = if float == "f32" {
+            run!(
+                f32,
+                u32,
+                matmul_f32,
+                transpose_f32,
+                inverse_f32,
+                cholesky_f32
+            )
+        } else {
+            run!(
+                f64,
+                u64,
+                matmul_f64,
+                transpose_f64,
+                inverse_f64,
+                cholesky_f64
+            )
+        };
+        self.memory.fill(to, &result)?;
+        self.memory.release(to);
+        Ok(found.map(|found| Value::new(1, found.into())))
+    }
+}
+
+impl<'db> Machine<'db> for Interpreter<'_, 'db> {
+    type Value = Value;
+    type Halt = Stop;
+
+    fn kind(&self, local: u32) -> Local {
+        self.frames.last().expect("a call is running").locals[local as usize]
+    }
+
+    fn constant(&mut self, bits: u32, value: u64) -> Value {
+        Value::new(bits, value)
+    }
+
+    fn prim(&mut self, prim: Prim, args: &[Value]) -> Value {
+        compute(prim, args)
+    }
+
+    fn get(&mut self, local: u32) -> Value {
+        self.frame().values[local as usize]
+    }
+
+    fn set(&mut self, local: u32, value: Value) {
+        let slot = &mut self.frame().values[local as usize];
+        assert_eq!(slot.bits, value.bits, "a local holds one type");
+        *slot = value;
+    }
+
+    fn slot(&mut self, local: u32) -> Value {
+        self.get(local)
+    }
+
+    fn offset(&mut self, address: Value, by: Value) -> Value {
+        Value::address(address.raw.offset(by.raw.at))
+    }
+
+    fn read(&mut self, at: &Value, ty: Scalar) -> Eval<'db, Self> {
+        let bits = width(ty).max(8);
+        let raw = self.memory.read(at.raw, bits / 8)?;
+        if ty == Scalar::Bool && raw.at > 1 {
+            return Err(Stop::Fault(format!("a `bool` holds {}", raw.at)));
+        }
+        Ok(Value { bits, raw })
+    }
+
+    fn write(&mut self, at: &Value, ty: Scalar, value: Value) -> Done<'db, Self> {
+        let bits = width(ty).max(8);
+        assert_eq!(bits, value.bits, "a store writes its type");
+        Ok(self.memory.write(at.raw, bits / 8, value.raw)?)
+    }
+
+    fn copy(&mut self, to: &Value, from: &Value, size: u32) -> Done<'db, Self> {
+        let apart = to.raw.at.abs_diff(from.raw.at);
+        if apart != 0 && apart < size.into() {
+            return Err(Stop::Fault("a copy overlaps itself".into()));
+        }
+        Ok(self.memory.copy(to.raw, from.raw, size.into())?)
+    }
+
+    fn shift(&mut self, to: &Value, from: &Value, size: &Value) -> Done<'db, Self> {
+        Ok(self.memory.copy(to.raw, from.raw, size.raw.at)?)
+    }
+
+    fn zero(&mut self, at: &Value, size: u32) -> Done<'db, Self> {
+        Ok(self.memory.fill(at.raw, &vec![0; size as usize])?)
+    }
+
+    fn require(&mut self, test: &Value, status: i32) -> Done<'db, Self> {
+        if test.raw.at == 0 {
+            return Err(Stop::Trap(status));
+        }
+        Ok(())
+    }
+
+    fn choose(
+        &mut self,
+        test: Value,
+        then: impl FnOnce(&mut Self) -> Eval<'db, Self>,
+        orelse: impl FnOnce(&mut Self) -> Eval<'db, Self>,
+    ) -> Eval<'db, Self> {
+        if test.raw.at != 0 {
+            then(self)
+        } else {
+            orelse(self)
+        }
+    }
+
+    fn site(&mut self, site: &Site) -> Value {
+        let def = self.frame().def;
+        let site = log_site(self.db, def, site);
+        let mut sites = self.manifest.log.iter().flat_map(|log| &log.sites);
+        let index = sites.position(|other| *other == site);
+        Value::new(32, index.expect("the manifest has every site") as u64)
+    }
+
+    fn log(&mut self) -> Value {
+        Value::address(self.log)
+    }
+
+    fn call(
+        &mut self,
+        to: To<Value>,
+        callee: Callee<'db>,
+        args: Vec<(Value, Scalar)>,
+    ) -> Done<'db, Self> {
+        self.sweep();
+        let mut values: Vec<Value> = args.into_iter().map(|(value, _)| value).collect();
+        if let To::Address(to) = to {
+            values.insert(0, to);
+        }
+        let result = match callee {
+            Callee::Def(instance) => {
+                let body = match self.bodies.get(&instance) {
+                    Some(body) => Cow::Borrowed(*body),
+                    None => Cow::Borrowed(&lower(self.db, instance).function),
+                };
+                self.run(&body, instance.def(self.db), &values)?
+            }
+            Callee::Record => {
+                let def = self.frame().def;
+                self.run(&record(), def, &values)?
+            }
+            Callee::External { library, function } => {
+                let library = &Project::get(self.db).libraries(self.db)[library as usize];
+                let mut exports = library.exports.iter();
+                let export = exports.find(|(_, index)| **index == function);
+                let (name, _) = export.expect("`@extern` names an export");
+                if library.name != "nox" {
+                    return Err(Stop::Extern(format!("{}.{name}", library.name)));
+                }
+                self.kernel(name, &values)?
+            }
+        };
+        match (to, result) {
+            (To::Local(to), Some(result)) => self.set(to, result),
+            (To::Local(_), None) => {
+                return Err(Stop::Fault("a call returns nothing".into()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, stmts: &[Stmt<'db>]) -> Done<'db, Self> {
+        for stmt in stmts {
+            self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
+            semantics::stmt(self, stmt)?;
+            if self.frame().leave.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn branch(&mut self, test: Value, then: &[Stmt<'db>], orelse: &[Stmt<'db>]) -> Done<'db, Self> {
+        self.block(if test.raw.at != 0 { then } else { orelse })
+    }
+
+    fn repeat(&mut self, body: &[Stmt<'db>]) -> Done<'db, Self> {
+        loop {
+            self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
+            self.sweep();
+            self.block(body)?;
+            match self.frame().leave {
+                None => {}
+                Some(Leave::Continue) => self.frame().leave = None,
+                Some(Leave::Break) => {
+                    self.frame().leave = None;
+                    return Ok(());
+                }
+                Some(Leave::Return(_)) => return Ok(()),
+            }
+        }
+    }
+
+    fn leave(&mut self, how: Leave<Value>) -> Done<'db, Self> {
+        self.frame().leave = Some(how);
+        Ok(())
+    }
+
+    fn note(&mut self, note: &Note) -> Done<'db, Self> {
+        match note {
+            Note::View { view, stride } => {
+                let len = self.get(view + 1).raw.at;
+                let at = self.get(*view).raw;
+                let size = len * u64::from(*stride);
+                let view_ = self.memory.borrow(at, size, Access::Shared, false)?;
+                self.set(*view, Value::address(view_));
+            }
+            Note::Changed { at, size } => {
+                let at = semantics::address(self, at)?;
+                self.memory.change(at.raw, (*size).into())?;
+            }
+            Note::Moved { at, size } => {
+                let at = semantics::address(self, at)?;
+                self.memory.forget(at.raw, (*size).into())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The log's size in memory.
+pub const LOG_BYTES: u32 = LOG_HEADER + LOG_SIZE;
+
+/// Applies an operation.
+pub fn compute(prim: Prim, args: &[Value]) -> Value {
+    let x = args[0];
+    let a = x.raw.at;
+    let b = args.get(1).map_or(0, |b| b.raw.at);
+    let same = |value| Value::new(x.bits, value);
+    let truth = |value: bool| Value::new(1, value.into());
+    if !matches!(prim, Prim::Select) && args.len() == 2 {
+        assert_eq!(x.bits, args[1].bits, "{prim:?} takes one type");
+    }
+    match prim {
+        Prim::Add => same(a.wrapping_add(b)),
+        Prim::Sub => same(a.wrapping_sub(b)),
+        Prim::Mul => same(a.wrapping_mul(b)),
+        Prim::And => same(a & b),
+        Prim::Or => same(a | b),
+        Prim::Xor => same(a ^ b),
+        Prim::UDiv => same(a / b),
+        Prim::URem => same(a % b),
+        Prim::SDiv => same((x.signed() / args[1].signed()).cast_unsigned()),
+        Prim::SRem => same((x.signed() % args[1].signed()).cast_unsigned()),
+        Prim::Eq => truth(a == b),
+        Prim::ULt => truth(a < b),
+        Prim::SLt => truth(x.signed() < args[1].signed()),
+        Prim::Select => args[if a != 0 { 1 } else { 2 }],
+        Prim::Trunc(bits) | Prim::ZExt(bits) => Value::new(bits, a),
+        Prim::SExt(bits) => Value::new(bits, x.signed().cast_unsigned()),
+        Prim::FNeg(float) => same(a ^ (1 << (float_width(float) - 1))),
+        Prim::FAdd(Float::F64) => of(f(a) + f(b)),
+        Prim::FSub(Float::F64) => of(f(a) - f(b)),
+        Prim::FMul(Float::F64) => of(f(a) * f(b)),
+        Prim::FDiv(Float::F64) => of(f(a) / f(b)),
+        Prim::FMin(Float::F64) => of(least(f(a), f(b))),
+        Prim::FMax(Float::F64) => of(-least(-f(a), -f(b))),
+        Prim::FSqrt(Float::F64) => of(f(a).sqrt()),
+        Prim::FAdd(Float::F32) => of32(f32_(a) + f32_(b)),
+        Prim::FSub(Float::F32) => of32(f32_(a) - f32_(b)),
+        Prim::FMul(Float::F32) => of32(f32_(a) * f32_(b)),
+        Prim::FDiv(Float::F32) => of32(f32_(a) / f32_(b)),
+        // `f64` holds every `f32`.
+        Prim::FMin(Float::F32) => of32(least(f32_(a).into(), f32_(b).into()) as f32),
+        Prim::FMax(Float::F32) => of32(-least((-f32_(a)).into(), (-f32_(b)).into()) as f32),
+        Prim::FSqrt(Float::F32) => of32(f32_(a).sqrt()),
+        Prim::FEq(float) => truth(wide(float, a) == wide(float, b)),
+        Prim::FLt(float) => truth(wide(float, a) < wide(float, b)),
+        Prim::FLe(float) => truth(wide(float, a) <= wide(float, b)),
+        Prim::FToS(float, bits) => {
+            let limit = i64::MAX >> (64 - bits);
+            let value = wide(float, a) as i64;
+            Value::new(bits, value.clamp(-limit - 1, limit).cast_unsigned())
+        }
+        Prim::FToU(float, bits) => {
+            let value = wide(float, a) as u64;
+            Value::new(bits, value.min(u64::MAX >> (64 - bits)))
+        }
+        Prim::SToF(_, Float::F64) => of(x.signed() as f64),
+        Prim::SToF(_, Float::F32) => of32(x.signed() as f32),
+        Prim::UToF(_, Float::F64) => of(a as f64),
+        Prim::UToF(_, Float::F32) => of32(a as f32),
+        Prim::FToF(Float::F32, _) => of(f32_(a).into()),
+        Prim::FToF(Float::F64, _) => of32(f(a) as f32),
+    }
+}
+
+fn f(bits: u64) -> f64 {
+    f64::from_bits(bits)
+}
+
+fn f32_(bits: u64) -> f32 {
+    f32::from_bits(bits as u32)
+}
+
+fn wide(float: Float, bits: u64) -> f64 {
+    match float {
+        Float::F32 => f32_(bits).into(),
+        Float::F64 => f(bits),
+    }
+}
+
+fn of(value: f64) -> Value {
+    Value::new(64, value.to_bits())
+}
+
+fn of32(value: f32) -> Value {
+    Value::new(32, value.to_bits().into())
+}
+
+/// The smaller one, or NaN if either is. -0 is below 0.
+fn least(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || a == b && a.is_sign_negative() {
+        a
+    } else {
+        b
+    }
+}

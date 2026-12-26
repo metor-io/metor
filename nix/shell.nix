@@ -82,6 +82,8 @@ in rec {
       libffi
       libxml2
       zlib
+      # Decides what the proofs of machine code cannot see by themselves.
+      z3
     ];
     LLVM_SYS_211_PREFIX = "${pkgs.llvmPackages_21.llvm.dev}";
     LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs ++ [pkgs.llvmPackages_21.llvm.lib]);

@@ -6,7 +6,9 @@ use salsa::Database;
 use crate::db::{Def, Instance};
 use crate::lower::system_params;
 use crate::manifest::{RAN, WAITING};
-use crate::mir::{Arg, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt};
+use crate::mir::{
+    Arg, Borrow, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt,
+};
 use crate::syntax::CompareOp;
 use crate::types::{Int, Size, Ty, is_frame, signature, size};
 
@@ -127,6 +129,7 @@ pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function
     Function {
         locals,
         params: count,
+        borrows: vec![Borrow::None; count],
         result: Some(Scalar::Int(Int::I32)),
         body,
     }
@@ -159,6 +162,7 @@ pub fn record<'db>() -> Function<'db> {
             Local::Pointer,
         ],
         params: 3,
+        borrows: vec![Borrow::None; 3],
         result: Some(Scalar::Address),
         body: vec![
             Stmt::Assign(Place::local(used), load(Scalar::U32, Place::local(log))),
