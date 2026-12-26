@@ -51,7 +51,7 @@ class MessageId:
 ```
 
 - A class is a struct with C layout, fields in declaration order. There is no inherited data and no dynamic attribute.
-- `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are. `Tensor` and `Matrix` always are.
+- `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are.
 - Scalars: `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`, `bool`. Nothing converts implicitly except a literal that fits: `u8 + u16` is an error, and `u16(x)` converts as Rust's `as` does. An integer keeps its low bits; a float clamps to the limits, with NaN becoming 0. A constant literal that does not fit is a compile error.
 - `+ - *`, negation and `//` wrap on overflow, as Rust's release builds do. A constant that overflows is a compile error. `/` is for floats only; `//` floors, and traps on zero.
 - `Enum` is stored as the smallest unsigned integer that fits.
@@ -59,13 +59,29 @@ class MessageId:
 - A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
 - `Slice[T]` views any number of elements, `FixedList[T, Literal[N]]` holds up to `N` inline, and `xs[a:b]` is a slice. A range that is out of order or past the end traps, where Python would clamp it.
 - `type Name = ...` names a type or a size.
-- `==` compares dataclasses, tuples, and tensors part by part, up to 16 elements.
+- `==` compares dataclasses, tuples, and arrays part by part, up to 16 elements.
 - A plain class has an `__init__`, which must set every field before it reads one or uses `self`.
+- `@staticmethod` makes a function of a class, called as `Quat.identity()`. Calling one on a value is an error.
 - Locals may be reassigned but not change type.
 
-### Matrices
+### Arrays
 
-`Matrix[f64, Literal[2], Literal[6]]` has two rows and six columns, stored row by row as nox does. The prelude names `Mat3` and `Mat6`. Shapes are checked when compiling.
+`Array[f64, Literal[2], Literal[6]]` has two rows and six columns, stored row by row as nox does. There is one array type, with any number of dimensions. The prelude names `Vec3`, `Mat3`, `Mat6`, and `Matrix[T, R, C]`, which are aliases. Shapes are checked when compiling.
+
+```python
+gains: Vec3 = [0.1, 0.1, 0.05]
+m: Mat3 = [gains, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+buffer: Array[u8, Literal[64]] = [0] * 64
+recent: FixedList[i32, Literal[8]] = [1, 2]
+```
+
+- An element can be any type that can be stored. An array of number arrays is an error that names the flat type, such as `Mat3` for three `Vec3`s.
+- A list takes its type from where it is used, and is an error where there is none. It must fill an `Array`. It may leave room in a `FixedList`.
+- `[x] * n` repeats one `Copy` value a constant number of times.
+- `m[0, 1]` is an element and `m[0]` a row. Both can be assigned, and trap outside the array. `for row in m` goes through the rows, and `m[1:]` is a `Slice` of them.
+- `+ - * /` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
+- `@`, `inverse`, and `cholesky` are for floats, and for at most two dimensions.
+- There are no blocks yet, such as `p[0:3, 3:6]`.
 
 ```python
 def update(p: Mat6, h: Observation, r: Mat2) -> Mat6 | None:
@@ -75,20 +91,39 @@ def update(p: Mat6, h: Observation, r: Mat2) -> Mat6 | None:
     ...
 ```
 
-- `@` multiplies by a matrix or a tensor. `+`, `-`, negation, and scaling with `* k` and `/ k` work on tensors too. `*` between two matrices is an error.
-- `m[0, 1]` reads or writes an element, and traps outside the matrix.
-- `transpose`, `inverse`, `cholesky`, `diag`, `outer`, `skew`, `from_rows`, and `norm`. `inverse` and `cholesky` give `None` when there is no answer.
+- `transpose`, `inverse`, `cholesky`, `diag`, `outer`, `skew`, and `norm`. `inverse` and `cholesky` give `None` when there is no answer.
 - `m.rows`, `m.cols`, and `len(v)` are constants.
 - `eye()` and `zeros()` take their size from where they are used, as in `eye() - k @ h`.
-- There are no slices of a matrix yet, such as `p[0:3, 3:6]`.
 
 See [`samples/kalman.py`](samples/kalman.py).
+
+### Quaternions
+
+`Quat` is a type of its own, not an array of four, so adding two is an error. It is stored as `x, y, z, w`, as nox does, and is one telemetry component of four floats. It is built by name only, because libraries disagree on the order: `Quat(x=0.0, y=0.0, z=0.0, w=1.0)`.
+
+- `q * r` composes, turning by `r` first. `q * v` turns a `Vec3`.
+- `Quat.identity()`, `from_axis_angle`, `from_euler`, and `from_rot_mat` make one. `conjugate`, `inverse`, `normalize`, `to_axis_angle`, `to_euler`, and `to_rot_mat` are methods. The formulas are nox's.
+
+### Math
+
+```python
+from math import atan2, pi, sin
+```
+
+- `math` has `sin cos tan asin acos atan atan2 radians degrees exp log log2 log10 pow hypot floor ceil trunc isnan isinf isfinite copysign sqrt`, and `pi tau e inf nan`. A name must be imported by itself; there is no `math.sin`.
+- `abs`, `min`, `max`, `round`, and `clamp` need no import. `abs`, `min`, `max`, and `clamp` also take integers.
+- All of them work on each element of an array, with shapes that stretch.
+- Nothing raises: `sqrt(-1.0)` is NaN. `min` and `max` give NaN if any argument is NaN. `floor`, `ceil`, `trunc`, and `round` give floats, and `round` takes halves to the even side.
+- WASM and native code run the same version of Rust's libm, so they agree to the bit. The sign of a NaN is not specified.
+- The constants act like literals, so `x: f32 = pi` works.
+- `from math import log` hides the logger in that file. `from math import log as ln` keeps both.
+- A project's own `math.py` comes before this one.
 
 ### Generic functions
 
 ```python
 def update[M: int](p: Mat6, h: Matrix[f64, M, Literal[6]], r: Matrix[f64, M, M]) -> Mat6 | None: ...
-def norm[T: (f32, f64), N: int](v: Tensor[T, N], /) -> T: ...
+def norm[T: (f32, f64), N: int](v: Array[T, N], /) -> T: ...
 def last[T](xs: Slice[T], otherwise: T) -> T: ...
 ```
 
@@ -101,7 +136,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 
 ### The prelude
 
-[`src/prelude.py`](../src/prelude.py) holds what every module sees without importing it: `Mat3`, `norm`, `cross`, `inverse`, and others, in the dialect itself. A module's own names come first. A few things stay in the compiler because no signature describes them, or because they emit one instruction: `dot`, `vec3`, `quat`, `from_rows`, `eye`, `zeros`, `len`, `copy`, `range`, `sqrt`, `clamp`, conversions, and `log`.
+[`src/prelude.py`](../src/prelude.py) holds what every module sees without importing it: `Mat3`, `Quat`, `norm`, `cross`, `inverse`, and others, in the dialect itself. A module's own names come first. A few things stay in the compiler because no signature describes them, or because they emit one instruction: `dot`, `vec3`, `eye`, `zeros`, `len`, `copy`, `range`, `abs`, `min`, `max`, `round`, `clamp`, conversions, and `log`.
 
 ### Logging
 
@@ -109,7 +144,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 log.info("mode changed", to=mode.mode)
 ```
 
-`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, a tensor or matrix of up to 16 elements, or literal text. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
+`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, an array of up to 16 numbers, or literal text. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
 
 ### Ownership
 
@@ -402,7 +437,7 @@ source = "src"      # a directory of .py files; its subdirectories are not read
 The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `metor.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
 
 - **Ports.** An input is named after its parameter, and an output after its frame's class in snake case. Every system also has a `log` output.
-- **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: a tensor is one component, an array is one per element, and a `bool` is a `u8`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
+- **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: an array of numbers is one component with a shape, any other array is one per element, and a `bool` is a `u8`. So the Rust side of an array is a nox array or a `FrameArray`, not `[f64; N]`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
 - **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frame. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
