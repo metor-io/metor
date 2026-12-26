@@ -560,8 +560,8 @@ fn first_port() -> Result<u16, RunError> {
 
 /// Returns the dev packs a target depends on.
 ///
-/// A dev pack is a `[tool.uv.sources]` path that is both a cargo crate and a
-/// metor pack.
+/// A dev pack is a `[tool.uv.sources]` path that is a metor pack with a cargo
+/// crate or a Python `source` to build.
 pub fn dev_packs(target_dir: &Path) -> Vec<PathBuf> {
     let Ok(project) = read_toml::<toml::Table>(&target_dir.join("pyproject.toml")) else {
         return Vec::new();
@@ -588,9 +588,10 @@ fn is_dev_pack(root: &Path) -> bool {
         let pack = project
             .get("tool")
             .and_then(|tool| tool.get("metor")?.get("pack"));
-        pack.is_some_and(toml::Value::is_table)
+        pack.and_then(toml::Value::as_table)
+            .is_some_and(|pack| pack.contains_key("source") || root.join("Cargo.toml").is_file())
     };
-    root.join("Cargo.toml").is_file() && read_toml(&root.join("pyproject.toml")).is_ok_and(pack)
+    read_toml(&root.join("pyproject.toml")).is_ok_and(pack)
 }
 
 /// Runs the target file as a script and reads the deployment it emitted.

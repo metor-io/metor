@@ -1,0 +1,152 @@
+//! What a compiled module tells the host that runs it.
+
+use serde::{Deserialize, Serialize};
+
+/// The custom section that holds a module's [`Manifest`] as JSON.
+pub const SECTION: &str = "metor.manifest";
+
+/// Changes when a host must treat a module differently.
+pub const VERSION: u32 = 3;
+
+/// What `step` returns when it ran.
+pub const RAN: i32 = 0;
+/// What `step` returns when a required input has no sample yet.
+pub const WAITING: i32 = 1;
+
+/// What a module holds, for the host that runs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Manifest {
+    /// The [`VERSION`] of what the module exports.
+    pub version: u32,
+    pub systems: Vec<System>,
+    /// Absent if nothing in the module logs.
+    pub log: Option<Log>,
+    /// For machine code, the functions of nox's that it calls through
+    /// [`Context`](crate::native::Context). WASM holds its own.
+    #[serde(default)]
+    pub kernels: Vec<String>,
+}
+
+/// Where a module leaves what it logs, and how to read it.
+///
+/// At `at` are two `u32`s, how many bytes are used and how many records did not
+/// fit, and then `size` bytes for the records. Each starts with the `u32` index
+/// of its [`LogSite`]. The host sets both counts to 0 once it has read them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Log {
+    pub at: u32,
+    pub size: u32,
+    pub sites: Vec<LogSite>,
+}
+
+/// One call that logs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct LogSite {
+    pub level: Level,
+    pub message: String,
+    pub file: String,
+    pub line: u32,
+    /// The size of its records, a multiple of 8.
+    pub size: u32,
+    pub fields: Vec<LogField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct LogField {
+    pub name: String,
+    pub value: LogValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum LogValue {
+    /// The same in every record.
+    Text(String),
+    /// A `ty` this many bytes into the record.
+    At(u32, FieldType),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// A system, whose entry points are exported as `NAME.init`, `NAME.params`,
+/// and `NAME.step`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct System {
+    pub name: String,
+    /// Its docstring, or empty.
+    pub doc: String,
+    /// In the order `step` takes their addresses.
+    pub inputs: Vec<Input>,
+    pub output: Option<Frame>,
+    /// Zero if the system has no state, and then there is no `NAME.init`.
+    pub state_size: u32,
+    pub params_size: u32,
+    pub params: Vec<Field>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Input {
+    pub name: String,
+    /// The system does not run until this has a sample.
+    pub required: bool,
+    pub frame: Frame,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Frame {
+    pub name: String,
+    pub size: u32,
+    pub align: u32,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Field {
+    pub name: String,
+    pub offset: u32,
+    pub ty: FieldType,
+    /// Has no default, so the host must write it.
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum FieldType {
+    /// A number or a `Timestamp`, by name.
+    Scalar(String),
+    Bool,
+    /// Numbers that telemetry shows as one value. `element` names a float.
+    Tensor {
+        element: String,
+        shape: Vec<u32>,
+    },
+    Array {
+        element: Box<FieldType>,
+        len: u32,
+    },
+    /// An unsigned integer of `size` bytes. A host must not pass any value
+    /// but a member's.
+    Enum {
+        size: u32,
+        members: Vec<(String, u64)>,
+    },
+    Struct {
+        size: u32,
+        fields: Vec<Field>,
+    },
+}

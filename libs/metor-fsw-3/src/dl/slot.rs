@@ -27,10 +27,10 @@ use crate::dl::PackKind;
 use crate::io::IoState;
 use crate::pack::def::Instance;
 use crate::system::{PortDef, SystemDef};
-use crate::wasm::{Limits, WasmPack};
+use crate::wasm::Limits;
 use crate::{FrameBytes, FrameStr};
 
-use super::{DlPack, InstanceRings, Pack, is_verified, mark_verified, store};
+use super::{InstanceRings, Pack, is_verified, mark_verified, store};
 
 /// The name in the slot's system definition.
 const SLOT_NAME: &str = "dl_slot";
@@ -161,14 +161,14 @@ impl Resolved {
         };
         // SAFETY: the library is either already mapped and verified against
         // `self.hash`, or was just hashed in the store with matching bytes.
-        let pack = unsafe { DlPack::open(&self.path) }.map_err(|e| open_err(&e))?;
+        let pack = unsafe { Pack::open(&self.path, PackKind::Dylib) }.map_err(|e| open_err(&e))?;
         if let Some(hashed) = hashed {
             if !hashed.still_at(&self.path).map_err(|e| open_err(&e))? {
                 return Err(LoadError::Hash(self.name.clone()));
             }
             mark_verified(&self.path, self.hash);
         }
-        Ok(Pack::Dl(pack))
+        Ok(pack)
     }
 
     /// Reads this candidate's module, checks its hash, and compiles those
@@ -179,9 +179,7 @@ impl Resolved {
         if blake3::hash(&bytes) != self.hash {
             return Err(LoadError::Hash(self.name.clone()));
         }
-        WasmPack::open(&bytes, limits)
-            .map(Pack::Wasm)
-            .map_err(|e| open_err(&e))
+        Pack::open_module(&bytes, limits).map_err(|e| open_err(&e))
     }
 
     fn of(index: usize, candidate: Candidate) -> Result<Self, MakeError> {

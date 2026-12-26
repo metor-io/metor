@@ -2,6 +2,7 @@
 //!
 //! A pack builds as a native cdylib, and optionally as a wasm module too.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -42,6 +43,8 @@ pub struct Watch<'a> {
     pub color: bool,
     /// Called with each crate cargo finishes.
     pub artifact: Box<dyn FnMut(&str) + 'a>,
+    /// What went less well than it could, to show once the build is done.
+    pub warnings: Vec<String>,
 }
 
 impl core::fmt::Debug for Watch<'_> {
@@ -60,6 +63,7 @@ impl Watch<'_> {
             verbose: false,
             color: false,
             artifact: Box::new(|_| {}),
+            warnings: Vec::new(),
         }
     }
 }
@@ -76,7 +80,7 @@ pub fn cargo_build(
     watch: &mut Watch<'_>,
 ) -> Result<PathBuf, CargoError> {
     let args = ["build", "-p", package, message_format(watch)];
-    cargo(manifest_dir, &args, watch, is_cdylib_file)?
+    cargo(manifest_dir, &args, watch, "cdylib", is_cdylib_file)?
         .ok_or_else(|| CargoError::NoArtifact("cdylib", package.to_string()))
 }
 
@@ -102,8 +106,28 @@ pub fn wasm_build(
         "-C",
         "link-arg=--import-memory",
     ];
-    cargo(manifest_dir, &args, watch, is_wasm_file)?
+    cargo(manifest_dir, &args, watch, "cdylib", is_wasm_file)?
         .ok_or_else(|| CargoError::NoArtifact("module", package.to_string()))
+}
+
+/// Builds the crate at `dir` as a library that dialect packs call: a module
+/// whose functions can be copied out, or, if `native`, machine code to link in.
+pub(super) fn library_build(
+    dir: &Path,
+    native: bool,
+    watch: &mut Watch<'_>,
+) -> Result<PathBuf, CargoError> {
+    let mut args = vec!["rustc", "--lib", "--release", message_format(watch)];
+    let (kind, pick): (_, fn(&str) -> bool) = if native {
+        args.extend(["--crate-type", "staticlib"]);
+        ("staticlib", |name| name.ends_with(".a"))
+    } else {
+        args.extend(["--crate-type", "cdylib", "--target", WASM_TRIPLE]);
+        args.extend(["--", "-C", "link-arg=--emit-relocs"]);
+        ("cdylib", is_wasm_file)
+    };
+    cargo(dir, &args, watch, kind, pick)?
+        .ok_or_else(|| CargoError::NoArtifact(kind, dir.display().to_string()))
 }
 
 fn is_cdylib_file(name: &str) -> bool {
@@ -180,10 +204,10 @@ impl CargoMessage {
         }
     }
 
-    fn cdylib_file(&self, pick: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    fn library_file(&self, kind: &str, pick: impl Fn(&str) -> bool) -> Option<PathBuf> {
         match self {
             Self::CompilerArtifact { target, filenames }
-                if target.kind.iter().any(|k| k == "cdylib") =>
+                if target.kind.iter().any(|k| k == kind) =>
             {
                 filenames.iter().find(|n| pick(n)).map(PathBuf::from)
             }
@@ -192,11 +216,13 @@ impl CargoMessage {
     }
 }
 
-/// Runs cargo with `args` in `dir` and returns the last cdylib artifact matching `pick`.
+/// Runs cargo with `args` in `dir` and returns the last library of `kind` that
+/// matches `pick`.
 fn cargo(
     dir: &Path,
     args: &[&str],
     watch: &mut Watch<'_>,
+    kind: &str,
     pick: fn(&str) -> bool,
 ) -> Result<Option<PathBuf>, CargoError> {
     let mut child = Command::new(cargo_bin())
@@ -231,7 +257,7 @@ fn cargo(
             {
                 errors.extend_from_slice(rendered.as_bytes());
             }
-            if let Some(path) = msg.cdylib_file(pick) {
+            if let Some(path) = msg.library_file(kind, pick) {
                 artifact = Some(path);
             }
         }
@@ -259,6 +285,39 @@ pub struct PackConfig {
     /// Whether the pack is also built as a wasm module, from
     /// `[tool.metor.pack] wasm`.
     pub wasm: bool,
+    /// The directory of the pack's Python source, from `[tool.metor.pack]
+    /// source`. Such a pack has no crate, so `krate` is empty.
+    pub source: Option<PathBuf>,
+    /// Whether such a pack is also compiled to machine code, from
+    /// `[tool.metor.pack] native`. Any other pack always is.
+    pub native: bool,
+    /// What `@extern` functions in the Python name, from
+    /// `[tool.metor.pack.libraries]`.
+    pub libraries: BTreeMap<String, ExternLibrary>,
+}
+
+/// A library that a pack's Python calls.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ExternLibrary {
+    /// A compiled WASM module.
+    Module(PathBuf),
+    /// The directory of a Rust crate, which is built with the pack.
+    Crate {
+        #[serde(rename = "crate")]
+        dir: PathBuf,
+    },
+}
+
+impl ExternLibrary {
+    fn within(self, root: &Path) -> Self {
+        match self {
+            Self::Module(path) => Self::Module(root.join(path)),
+            Self::Crate { dir } => Self::Crate {
+                dir: root.join(dir),
+            },
+        }
+    }
 }
 
 impl PackConfig {
@@ -269,12 +328,22 @@ impl PackConfig {
         let pack = tool.metor.pack;
         let module = pack.module.unwrap_or_else(|| identifier(&project.name));
         let (krate, lib) = match (pack.krate, pack.lib) {
+            (_, lib) if pack.source.is_some() => {
+                (String::new(), lib.unwrap_or_else(|| module.clone()))
+            }
             (Some(krate), Some(lib)) => (krate, lib),
             (krate, lib) => cargo_names(root, krate, lib)?,
         };
         Ok(PackConfig {
             id: pack.id.unwrap_or_else(|| module.clone()),
             wasm: pack.wasm,
+            native: pack.native,
+            source: pack.source.map(|source| root.join(source)),
+            libraries: pack
+                .libraries
+                .into_iter()
+                .map(|(name, library)| (name, library.within(root)))
+                .collect(),
             krate,
             lib,
             module,
@@ -317,6 +386,11 @@ struct PackTable {
     lib: Option<String>,
     #[serde(default)]
     wasm: bool,
+    #[serde(default)]
+    native: bool,
+    source: Option<PathBuf>,
+    #[serde(default)]
+    libraries: BTreeMap<String, ExternLibrary>,
 }
 
 /// The parts of a pack's `Cargo.toml` that [`PackConfig`] reads.
@@ -379,7 +453,7 @@ mod tests {
         stdout
             .split(|&b| b == b'\n')
             .filter_map(CargoMessage::parse)
-            .filter_map(|m| m.cdylib_file(pick))
+            .filter_map(|m| m.library_file("cdylib", pick))
             .next_back()
     }
 
@@ -492,6 +566,9 @@ mod tests {
                 lib: "adcs_systems".into(),
                 module: "adcs_pack".into(),
                 wasm: false,
+                native: false,
+                source: None,
+                libraries: BTreeMap::new(),
             }
         );
     }
@@ -512,6 +589,9 @@ mod tests {
                 lib: "adcs_dylib".into(),
                 module: "adcs_mod".into(),
                 wasm: true,
+                native: false,
+                source: None,
+                libraries: BTreeMap::new(),
             }
         );
     }

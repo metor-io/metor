@@ -60,6 +60,8 @@ pub enum WasmError {
     Alloc(u32),
     #[error("{0} bytes do not fit the guest")]
     TooLarge(usize),
+    #[error("the module's manifest is wrong: {0}")]
+    Manifest(String),
 }
 
 /// Why a guest call stopped before returning.
@@ -125,6 +127,12 @@ impl Module {
         Ok(Module(wasmi::Module::new(&engine, bytes)?))
     }
 
+    pub(super) fn custom_section(&self, name: &str) -> Option<&[u8]> {
+        let mut sections = self.0.custom_sections();
+        let section = sections.find(|section| section.name() == name);
+        section.map(|section| section.data())
+    }
+
     /// Returns the type of the memory the module imports as `env.memory`.
     fn memory_import(&self) -> Result<MemoryType, WasmError> {
         let import = self
@@ -178,7 +186,7 @@ pub struct Guest {
 impl Guest {
     /// Instantiates `module` in a new memory of at most `ceiling` bytes,
     /// without resolving exports yet.
-    fn instantiate(
+    pub(super) fn instantiate(
         module: &Module,
         ceiling: usize,
         fuel: u64,
@@ -389,7 +397,7 @@ fn typed<P: WasmParams, R: WasmResults>(
 }
 
 /// Calls `func` with a fresh fuel budget of `fuel`.
-fn call<P: WasmParams, R: WasmResults>(
+pub(super) fn call<P: WasmParams, R: WasmResults>(
     store: &mut Store<StoreLimits>,
     func: TypedFunc<P, R>,
     params: P,
@@ -401,7 +409,7 @@ fn call<P: WasmParams, R: WasmResults>(
 }
 
 /// The page-aligned, zeroed allocation that backs a guest's memory.
-struct GuestMemory {
+pub(super) struct GuestMemory {
     ptr: NonNull<u8>,
     layout: Layout,
 }

@@ -1,0 +1,18 @@
+[package]
+name = "metor-lang-test-library"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A library that metor-lang's tests link"
+
+# Like `kernels`, it builds only for wasm32-unknown-unknown.
+# `scripts/regen-kernels.sh` builds it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"

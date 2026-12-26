@@ -15,6 +15,7 @@ mod graph;
 pub mod module;
 mod new;
 pub mod pack_dev;
+mod pack_lang;
 mod port_class;
 mod port_stub;
 mod port_tree;

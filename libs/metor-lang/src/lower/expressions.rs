@@ -1,0 +1,605 @@
+//! Lowers operators, literals, and names.
+
+use super::*;
+use crate::types::STAND_IN;
+
+/// Expressions.
+impl<'db> Lower<'db> {
+    /// Lowers `e` to a scalar of type `ty`.
+    pub(super) fn scalar(&mut self, e: &syntax::Expr, ty: &Ty<'db>) -> mir::Expr {
+        let value = self.value(e, Some(ty), None);
+        if value.ty == *ty
+            && let Kind::Scalar(expr) = value.kind
+        {
+            return expr;
+        }
+        self.mismatch(e.span, ty, &value.ty);
+        self.stand_in(ty)
+    }
+
+    /// A value to go on with after an error.
+    pub(super) fn stand_in(&self, ty: &Ty<'db>) -> mir::Expr {
+        expr(self.scalar_of(ty).unwrap_or(Scalar::Bool), M::Int(0))
+    }
+
+    /// Lowers `e`.
+    ///
+    /// `want` is a hint that gives literals their type. A value that is built
+    /// in memory is built in `to` if it is a `want`.
+    pub(super) fn value(
+        &mut self,
+        e: &syntax::Expr,
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+    ) -> Value<'db> {
+        match &e.kind {
+            ExprKind::Error => Value::error(),
+            ExprKind::None => Value::none(),
+            ExprKind::Str(_) => self.error(e.span, "text can only be logged"),
+            ExprKind::Bool(value) => Value::scalar(Ty::Bool, bool_(*value)),
+            ExprKind::Int(value) => self.int_literal(*value, want, e.span),
+            ExprKind::Float(value) => match want {
+                Some(Ty::Float(Float::F32)) => {
+                    let value = M::Float(f64::from(*value as f32));
+                    let float = Float::F32;
+                    Value::scalar(Ty::Float(float), expr(Scalar::Float(float), value))
+                }
+                _ => Value::scalar(F64, expr(Scalar::Float(Float::F64), M::Float(*value))),
+            },
+            ExprKind::Name(name) => self.name(name, want, to, e.span),
+            ExprKind::Attr(base, name) => match self.attribute(base, name, e.span) {
+                Some(value) => value,
+                None => match self.dimension(base, name) {
+                    Some(value) => value,
+                    None => self.load(e),
+                },
+            },
+            ExprKind::Index(..) => self.load(e),
+            ExprKind::Tuple(parts) => self.tuple(parts, want, to),
+            ExprKind::Slice(..) => self.error(e.span, "a range goes between brackets"),
+            ExprKind::Call(func, args) => self.call(func, args, e.span, want, to),
+            ExprKind::Neg(inner) => self.negate(inner, want, e.span),
+            ExprKind::Not(inner) => {
+                let inner = self.condition(inner);
+                Value::scalar(Ty::Bool, not(inner))
+            }
+            ExprKind::Binary(op, a, b) => self.binary(*op, a, b, e.span, want, to),
+            ExprKind::Compare(op, a, b) => self.compare(*op, a, b, e.span),
+            ExprKind::IsNone { value, negated } => self.is_none(value, *negated, e.span),
+            ExprKind::And(a, b) => self.logical(a, b, true),
+            ExprKind::Or(a, b) => self.logical(a, b, false),
+            ExprKind::If { test, then, orelse } => self.ternary(test, then, orelse, want),
+        }
+    }
+
+    pub(super) fn int_literal(
+        &mut self,
+        value: i128,
+        want: Option<&Ty<'db>>,
+        span: Span,
+    ) -> Value<'db> {
+        match want {
+            Some(Ty::Float(float)) => {
+                let value = M::Float(match float {
+                    Float::F32 => f64::from(value as f32),
+                    Float::F64 => value as f64,
+                });
+                Value::scalar(Ty::Float(*float), expr(Scalar::Float(*float), value))
+            }
+            Some(ty @ Ty::Int(int)) => {
+                if !int.contains(value) {
+                    let ty = ty.display(self.db);
+                    return self.error(span, format!("{value} does not fit `{ty}`"));
+                }
+                Value::scalar(ty.clone(), expr(Scalar::Int(*int), M::Int(value)))
+            }
+            Some(Ty::Error) => Value::error(),
+            Some(ty) => {
+                let message = format!("expected `{}`, found an integer", ty.display(self.db));
+                self.error(span, message)
+            }
+            None => self.error(
+                span,
+                "an integer needs a type here, as in `x: i32 = 0` or `i32(0)`",
+            ),
+        }
+    }
+
+    pub(super) fn load(&mut self, e: &syntax::Expr) -> Value<'db> {
+        let value = self.loc(e).value;
+        self.touch(&value, e.span);
+        self.load_scalar(value)
+    }
+
+    /// Reads a scalar that is in memory. Leaves anything else there.
+    pub(super) fn load_scalar(&mut self, value: Value<'db>) -> Value<'db> {
+        match value.kind {
+            Kind::Memory { place, .. } if value.ty.is_scalar() => self.read(value.ty, place, None),
+            _ => value,
+        }
+    }
+
+    pub(super) fn name(
+        &mut self,
+        name: &str,
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+        span: Span,
+    ) -> Value<'db> {
+        if let Some(var) = self.vars.iter().position(|var| var.name == name) {
+            let value = self.variable(var, span).value;
+            self.touch(&value, span);
+            return self.load_scalar(value);
+        }
+        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == name) {
+            return self.error(span, "a `Ctx` can only be read through its attributes");
+        }
+        let Some(def) = resolve(self.db, self.file, name.into()) else {
+            return self.error(span, format!("nothing is named `{name}`"));
+        };
+        match def.head(self.db) {
+            Head::Const { .. } => {
+                let to = to.zip(want);
+                self.constant(def, to, false)
+            }
+            Head::Function(_) => self.error(span, "a function can only be called"),
+            Head::Class(_) | Head::Alias(_) => {
+                self.error(span, format!("`{name}` is a type, not a value"))
+            }
+        }
+    }
+
+    /// Lowers a constant's value where it is used.
+    pub(super) fn constant(
+        &mut self,
+        def: Def<'db>,
+        to: Option<(&Place, &Ty<'db>)>,
+        report: bool,
+    ) -> Value<'db> {
+        let Head::Const { ty, value } = def.head(self.db) else {
+            return Value::error();
+        };
+        if self.expanding.contains(&def) {
+            self.circular = true;
+            return Value::error();
+        }
+        let mut errors = Vec::new();
+        let ty = ty
+            .as_ref()
+            .map(|ty| read_type(self.db, def.file(self.db), &[], ty, &mut errors));
+        if report {
+            self.errors.append(&mut errors);
+        }
+        self.expanding.push(def);
+        let expand = |l: &mut Self| {
+            let Some(ty) = ty else {
+                return l.value(value, None, None);
+            };
+            if l.scalar_of(&ty).is_some() {
+                return Value::scalar(ty.clone(), l.scalar(value, &ty));
+            }
+            let place = match to {
+                Some((place, want)) if *want == ty => place.clone(),
+                _ => l.temp(&ty),
+            };
+            l.lower_into(value, &ty, &place);
+            Value::owned(ty, place)
+        };
+        let result = if report {
+            expand(self)
+        } else {
+            self.elsewhere(def.file(self.db), expand)
+        };
+        self.expanding.pop();
+        result
+    }
+
+    pub(super) fn negate(
+        &mut self,
+        inner: &syntax::Expr,
+        want: Option<&Ty<'db>>,
+        span: Span,
+    ) -> Value<'db> {
+        // `-128` fits an `i8`, though `128` does not.
+        if let ExprKind::Int(value) = inner.kind {
+            return self.int_literal(-value, want, span);
+        }
+        let value = self.value(inner, want, None);
+        if value.ty.floats().is_some() {
+            return self.negate_all(value);
+        }
+        let Kind::Scalar(inner) = value.kind else {
+            return self.no_operator("-", &value.ty, span);
+        };
+        match (inner.ty, &*inner.kind) {
+            (Scalar::Float(_), M::Float(x)) => {
+                Value::scalar(value.ty, expr(inner.ty, M::Float(-x)))
+            }
+            (Scalar::Int(int), _) if !int.signed() || !matches!(value.ty, Ty::Int(_)) => {
+                self.no_operator("-", &value.ty, span)
+            }
+            (Scalar::Bool, _) => self.no_operator("-", &value.ty, span),
+            _ => Value::scalar(value.ty, expr(inner.ty, M::Neg(inner))),
+        }
+    }
+
+    pub(super) fn no_operator(&mut self, op: &str, ty: &Ty<'db>, span: Span) -> Value<'db> {
+        if *ty == Ty::Error {
+            return Value::error();
+        }
+        let message = format!("`{op}` does not work on `{}`", ty.display(self.db));
+        self.error(span, message)
+    }
+
+    /// Lowers both sides, letting a literal take the type of the other side's
+    /// elements, and `eye()` its whole type.
+    pub(super) fn sides(
+        &mut self,
+        a: &syntax::Expr,
+        b: &syntax::Expr,
+        want: Option<&Ty<'db>>,
+    ) -> (Value<'db>, Value<'db>) {
+        let element = |ty: &Ty<'db>| match ty.floats() {
+            Some((float, _)) => Ty::Float(float),
+            None => ty.clone(),
+        };
+        let (a_fills, b_fills) = (self.is_filler(a), self.is_filler(b));
+        let hint = |fills: bool, other: Option<&Ty<'db>>| match other {
+            _ if fills => {
+                let shaped = other.filter(|ty| ty.floats().is_some());
+                shaped.or(want).cloned()
+            }
+            Some(other) => Some(element(other)),
+            None if b_fills => want.map(element),
+            // In `k * v`, wanting a tensor says nothing about the scalar.
+            None => want.filter(|ty| ty.is_scalar()).cloned(),
+        };
+        if (is_literal(a) || a_fills) && !is_literal(b) && !b_fills {
+            let b = self.value(b, hint(false, None).as_ref(), None);
+            let a = self.value(a, hint(a_fills, Some(&b.ty)).as_ref(), None);
+            (a, b)
+        } else {
+            let mut a = self.value(a, hint(a_fills, None).as_ref(), None);
+            let mark = self.mark();
+            let b = self.value(b, hint(b_fills, Some(&a.ty)).as_ref(), None);
+            self.settle(mark, &mut a);
+            (a, b)
+        }
+    }
+
+    pub(super) fn binary(
+        &mut self,
+        op: BinaryOp,
+        a: &syntax::Expr,
+        b: &syntax::Expr,
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+    ) -> Value<'db> {
+        let (left, right) = self.sides(a, b, want);
+        if left.ty == Ty::Error || right.ty == Ty::Error {
+            return Value::error();
+        }
+        let to = to.zip(want);
+        match (op, &left.ty, &right.ty) {
+            (BinaryOp::MatMul, ..) => self.matmul(&left, &right, span, to),
+            (BinaryOp::Add | BinaryOp::Sub, ty, _)
+                if ty.floats().is_some() && left.ty == right.ty =>
+            {
+                self.elementwise(op, left, right, span, to)
+            }
+            (BinaryOp::Mul | BinaryOp::Div, ty, Ty::Float(k))
+                if ty.floats().is_some_and(|(float, _)| float == *k) =>
+            {
+                self.elementwise(op, left, right, span, to)
+            }
+            (BinaryOp::Mul, Ty::Float(k), ty)
+                if ty.floats().is_some_and(|(float, _)| float == *k) =>
+            {
+                self.elementwise(op, left, right, span, to)
+            }
+            (BinaryOp::Mul, Ty::Matrix(..), Ty::Matrix(..) | Ty::Tensor(..)) => {
+                self.error(span, "use `@` to multiply by a matrix")
+            }
+            _ if left.ty != right.ty => {
+                let (left, right) = (left.ty.display(self.db), right.ty.display(self.db));
+                let op = op.symbol();
+                let message = format!("`{op}` does not work on `{left}` and `{right}`");
+                self.error(span, message)
+            }
+            (_, Ty::Int(_) | Ty::Float(_), _) => {
+                let (Kind::Scalar(a), Kind::Scalar(b)) = (left.kind, right.kind) else {
+                    return Value::error();
+                };
+                self.arithmetic(op, left.ty, a, b, span)
+            }
+            (_, ty, _) => self.no_operator(op.symbol(), ty, span),
+        }
+    }
+
+    /// Lowers arithmetic on two scalars of type `ty`, folding constants.
+    pub(super) fn arithmetic(
+        &mut self,
+        op: BinaryOp,
+        ty: Ty<'db>,
+        a: mir::Expr,
+        b: mir::Expr,
+        span: Span,
+    ) -> Value<'db> {
+        let float = matches!(ty, Ty::Float(_));
+        let mir_op = match op {
+            BinaryOp::Add => Op::Add,
+            BinaryOp::Sub => Op::Sub,
+            BinaryOp::Mul => Op::Mul,
+            BinaryOp::Div if float => Op::Div,
+            BinaryOp::Div => {
+                return self.error(span, "`/` is for floats; use `//` to divide integers");
+            }
+            _ if float => return self.no_operator(op.symbol(), &ty, span),
+            BinaryOp::FloorDiv => Op::FloorDiv,
+            BinaryOp::Mod => Op::Mod,
+            BinaryOp::BitAnd => Op::And,
+            BinaryOp::BitOr => Op::Or,
+            BinaryOp::BitXor => Op::Xor,
+            BinaryOp::MatMul => return self.no_operator(op.symbol(), &ty, span),
+        };
+        let scalar = a.ty;
+        let folded = match (&*a.kind, &*b.kind, scalar) {
+            (_, M::Int(0), _) if matches!(mir_op, Op::FloorDiv | Op::Mod) => {
+                return self.error(span, "this divides by zero");
+            }
+            (M::Int(a), M::Int(b), Scalar::Int(int)) => {
+                let value = fold_int(mir_op, *a, *b).filter(|value| int.contains(*value));
+                if value.is_none() && self.generics.is_empty() {
+                    let ty = ty.display(self.db);
+                    return self.error(span, format!("the result does not fit `{ty}`"));
+                }
+                // A size need not fit in code that checks it first, so there the
+                // result wraps when it runs.
+                value.map(M::Int)
+            }
+            (M::Float(a), M::Float(b), Scalar::Float(Float::F64)) => match mir_op {
+                Op::Add => Some(M::Float(a + b)),
+                Op::Sub => Some(M::Float(a - b)),
+                Op::Mul => Some(M::Float(a * b)),
+                _ => Some(M::Float(a / b)),
+            },
+            _ => None,
+        };
+        Value::scalar(ty, expr(scalar, folded.unwrap_or(M::Binary(mir_op, a, b))))
+    }
+
+    /// Where to build a `ty`: `to` if it holds one, or else a new temporary.
+    pub(super) fn target(&mut self, ty: &Ty<'db>, to: Option<(&Place, &Ty<'db>)>) -> Place {
+        match to {
+            Some((place, want)) if want == ty => place.clone(),
+            // A union's members start where it does.
+            Some((place, Ty::Union(all))) if all.contains(ty) => place.clone(),
+            _ => self.temp(ty),
+        }
+    }
+
+    pub(super) fn compare(
+        &mut self,
+        op: CompareOp,
+        a: &syntax::Expr,
+        b: &syntax::Expr,
+        span: Span,
+    ) -> Value<'db> {
+        let (left, right) = self.sides(a, b, None);
+        if left.ty == Ty::Error || right.ty == Ty::Error {
+            return Value::error();
+        }
+        if left.ty != right.ty {
+            return self.mismatch(span, &left.ty, &right.ty);
+        }
+        let ordered = !matches!(op, CompareOp::Eq | CompareOp::Ne);
+        let numeric = matches!(left.ty, Ty::Int(_) | Ty::Float(_) | Ty::Timestamp);
+        match (left.kind, right.kind) {
+            (Kind::Scalar(a), Kind::Scalar(b)) if numeric || !ordered => {
+                Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Compare(op, a, b)))
+            }
+            (Kind::Memory { place: x, .. }, Kind::Memory { place: y, .. })
+                if !ordered && self.has_equality(&left.ty) =>
+            {
+                for (path, e) in [(left.path, a), (right.path, b)] {
+                    if let Some(path) = path {
+                        self.events.push(Event::Read(path, e.span));
+                    }
+                }
+                let same = self.equal(&left.ty, &x, &y);
+                let same = if op == CompareOp::Eq { same } else { not(same) };
+                Value::scalar(Ty::Bool, same)
+            }
+            _ => {
+                let message = format!("`{}` values cannot be compared this way", {
+                    left.ty.display(self.db)
+                });
+                self.error(span, message)
+            }
+        }
+    }
+
+    /// Whether `==` works on a `ty` in memory: a dataclass, tuple, or tensor
+    /// whose parts all have it.
+    pub(super) fn has_equality(&self, ty: &Ty<'db>) -> bool {
+        match ty {
+            Ty::Tensor(..) | Ty::Matrix(..) => ty
+                .floats()
+                .is_some_and(|(_, len)| len <= MAX_COMPARED || len >= STAND_IN),
+            Ty::Tuple(parts) => parts.iter().all(|ty| self.has_equality(ty)),
+            Ty::Struct(def) => {
+                let class = class(self.db, *def);
+                let mut fields = class.fields.iter();
+                matches!(class.kind, ClassKind::Dataclass | ClassKind::Frame)
+                    && !layout(self.db, *def).recursive
+                    && fields.all(|field| self.has_equality(&field.ty))
+            }
+            ty => ty.is_scalar(),
+        }
+    }
+
+    /// Compares two values part by part, which skips any padding.
+    pub(super) fn equal(&self, ty: &Ty<'db>, a: &Place, b: &Place) -> mir::Expr {
+        if let Some(scalar) = self.scalar_of(ty) {
+            let load = |place: &Place| expr(scalar, M::Load(place.clone()));
+            let same = M::Compare(CompareOp::Eq, load(a), load(b));
+            return expr(Scalar::Bool, same);
+        }
+        let parts: Vec<(Ty<'db>, u32)> = match ty {
+            Ty::Tensor(..) | Ty::Matrix(..) => {
+                let (float, len) = ty.floats().unwrap_or((Float::F64, 0));
+                // Only checked, never run.
+                let len = if len >= STAND_IN { 1 } else { len };
+                let element = Ty::Float(float);
+                let stride = self.size(&element).size;
+                (0..len).map(|i| (element.clone(), i * stride)).collect()
+            }
+            Ty::Tuple(parts) => {
+                let offsets = struct_layout(self.db, parts.iter()).offsets;
+                parts.iter().cloned().zip(offsets).collect()
+            }
+            Ty::Struct(def) => {
+                let fields = class(self.db, *def).fields.iter();
+                let offsets = &layout(self.db, *def).offsets;
+                let fields = fields.zip(offsets);
+                fields.map(|(f, offset)| (f.ty.clone(), *offset)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let parts = parts.iter();
+        let parts = parts.map(|(ty, offset)| self.equal(ty, &a.at(*offset), &b.at(*offset)));
+        let all = parts.reduce(|all, part| expr(Scalar::Bool, M::And(all, part)));
+        all.unwrap_or_else(|| bool_(true))
+    }
+
+    /// Lowers `a, b`.
+    pub(super) fn tuple(
+        &mut self,
+        parts: &[syntax::Expr],
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+    ) -> Value<'db> {
+        let hints = match want {
+            Some(Ty::Tuple(hints)) if hints.len() == parts.len() => Some(hints),
+            _ => None,
+        };
+        if parts.len() < 2 {
+            let span = parts.first().map(|part| part.span).unwrap_or_default();
+            return self.error(span, "a tuple has at least two parts");
+        }
+        let mut values: Vec<(Value<'db>, Mark, Span)> = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let hint = hints.map(|hints| payload(&hints[i]));
+            let value = self.value(part, hint, None);
+            values.push((value, self.mark(), part.span));
+        }
+        for (value, mark, _) in values.iter_mut().rev() {
+            self.settle(*mark, value);
+        }
+        let types: Vec<_> = match hints {
+            Some(hints) => hints.clone(),
+            None => values.iter().map(|(value, ..)| value.ty.clone()).collect(),
+        };
+        if types.contains(&Ty::Error) {
+            return Value::error();
+        }
+        let bad = types
+            .iter()
+            .position(|ty| matches!(ty, Ty::None | Ty::Slice(_)));
+        if let Some(bad) = bad {
+            let message = format!("a tuple cannot hold a `{}`", types[bad].display(self.db));
+            return self.error(parts[bad].span, message);
+        }
+        let offsets = struct_layout(self.db, types.iter()).offsets;
+        let ty = Ty::Tuple(types.clone());
+        let to = self.target(&ty, to.zip(want));
+        for (((value, _, span), ty), offset) in values.into_iter().zip(&types).zip(offsets) {
+            self.store(&to.at(offset), ty, value, span);
+        }
+        Value::owned(ty, to)
+    }
+
+    pub(super) fn ternary(
+        &mut self,
+        test: &syntax::Expr,
+        then: &syntax::Expr,
+        orelse: &syntax::Expr,
+        want: Option<&Ty<'db>>,
+    ) -> Value<'db> {
+        if let Some(ty @ Ty::Slice(_)) = want {
+            return self.view_either(test, then, orelse, ty);
+        }
+        let cond = self.condition(test);
+        let before = self.flow.clone();
+        self.assume(test, true);
+        let (a, mut a_stmts) = self.aside(|l| l.value(then, want, None));
+        self.flow = before.clone();
+        self.assume(test, false);
+        let hint = want.unwrap_or(&a.ty);
+        let (b, mut b_stmts) = self.aside(|l| l.value(orelse, Some(hint), None));
+        self.flow = before;
+        let ty = a.ty.clone();
+        if ty == Ty::Error || b.ty == Ty::Error {
+            return Value::error();
+        }
+        if ty != b.ty {
+            return self.mismatch(orelse.span, &ty, &b.ty);
+        }
+        if let (Kind::Scalar(a), Kind::Scalar(b)) = (&a.kind, &b.kind)
+            && a_stmts.stmts.is_empty()
+            && b_stmts.stmts.is_empty()
+        {
+            self.events.push(Event::If(a_stmts.events, b_stmts.events));
+            let value = expr(a.ty, M::If(cond, a.clone(), b.clone()));
+            return Value::scalar(ty, value);
+        }
+        if let (Kind::View(a), Kind::View(b)) = (&a.kind, &b.kind) {
+            let view = self.new_view(Label::Temp, &ty);
+            let local = view.at.local;
+            a_stmts.append(self.aside(|l| l.set_view(local, view.root, a.clone())).1);
+            b_stmts.append(self.aside(|l| l.set_view(local, view.root, b.clone())).1);
+            self.push_if(cond, a_stmts, b_stmts);
+            return Value {
+                ty,
+                kind: Kind::View(view),
+                path: None,
+            };
+        }
+        if ty == Ty::None {
+            return Value::none();
+        }
+        let to = self.temp(&ty);
+        a_stmts.append(self.aside(|l| l.store(&to, &ty, a, then.span)).1);
+        b_stmts.append(self.aside(|l| l.store(&to, &ty, b, orelse.span)).1);
+        self.push_if(cond, a_stmts, b_stmts);
+        match self.scalar_of(&ty) {
+            Some(_) => self.read(ty, to, None),
+            None => Value::owned(ty, to),
+        }
+    }
+}
+
+fn fold_int(op: Op, a: i128, b: i128) -> Option<i128> {
+    match op {
+        Op::Add => a.checked_add(b),
+        Op::Sub => a.checked_sub(b),
+        Op::Mul => a.checked_mul(b),
+        Op::FloorDiv => {
+            let quotient = a.checked_div(b)?;
+            Some(quotient - i128::from(a % b != 0 && (a < 0) != (b < 0)))
+        }
+        Op::Mod => {
+            let rest = a.checked_rem(b)?;
+            Some(if rest != 0 && (rest < 0) != (b < 0) {
+                rest + b
+            } else {
+                rest
+            })
+        }
+        Op::And => Some(a & b),
+        Op::Or => Some(a | b),
+        Op::Xor => Some(a ^ b),
+        Op::Div | Op::Min | Op::Max => None,
+    }
+}

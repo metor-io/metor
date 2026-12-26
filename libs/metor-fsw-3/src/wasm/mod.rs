@@ -8,12 +8,14 @@
 mod abi;
 mod guest;
 mod io;
+mod lang;
 mod pack;
 mod step;
 #[cfg(test)]
 mod tests;
 
 pub use guest::{PAGE, Trap, WasmError};
+pub use lang::LangPack;
 pub use pack::{Limits, WasmPack};
 pub use step::WasmStep;
 

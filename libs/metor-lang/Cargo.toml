@@ -1,0 +1,62 @@
+[package]
+name = "metor-lang"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "Compiles a statically typed Python dialect to WebAssembly"
+
+[features]
+default = ["compiler"]
+# Without it, only the manifest that a host reads.
+compiler = [
+    "dep:ruff_python_ast",
+    "dep:ruff_python_parser",
+    "dep:ruff_text_size",
+    "dep:salsa",
+    "dep:serde_json",
+    "dep:wasm-encoder",
+    "dep:wasmparser",
+]
+# Compiles to machine code too. It needs LLVM 21; `nix develop .#native` has it.
+native = ["compiler", "run", "dep:inkwell"]
+# Calls machine code that the above compiled, which needs no LLVM.
+run = ["dep:faer", "dep:nox"]
+# Looks for the compiler's own mistakes: runs programs in an interpreter and,
+# with `native`, proves machine code.
+verify = ["compiler", "run"]
+
+[dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["linalg"], optional = true }
+nox = { workspace = true, optional = true }
+# Pinned exactly, with metor-expr: ruff's parser crates promise no stability.
+inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
+ruff_python_ast = { version = "=0.0.8", optional = true }
+ruff_python_parser = { version = "=0.0.8", optional = true }
+ruff_text_size = { version = "=0.0.8", optional = true }
+salsa = { version = "0.29", default-features = false, features = ["inventory", "macros"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+wasm-encoder = { version = "0.256", optional = true }
+wasmparser = { version = "0.256", optional = true }
+
+[dev-dependencies]
+libloading = "0.8"
+# The Rust the samples port, to compare against.
+adcs-contracts = { package = "adcs-contracts-3", path = "../../examples/adcs-fsw3/contracts", default-features = false }
+metor-fsw-3 = { path = "../metor-fsw-3", default-features = false }
+metor-ublox = { path = "../metor-ublox", default-features = false }
+nox = { workspace = true }
+wasm-encoder = { version = "0.256", features = ["wasmparser"] }
+wasmparser = "0.256"
+wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
+serde_json = "1"
+zerocopy = "0.8"
+
+[[example]]
+name = "object"
+required-features = ["native"]
+
+[lints]
+workspace = true

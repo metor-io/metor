@@ -1,0 +1,411 @@
+//! Lowers `match`.
+
+use super::{Aside, Flow, Kind, Lower, M, Value, bool_, expr, not, payload};
+use crate::borrow::Event;
+use crate::db::{Def, resolve};
+use crate::mir::{self, Local, Place, Scalar, Stmt};
+use crate::syntax::{self, Case, ClassKind, CompareOp, ExprKind, Head, Pattern, PatternKind, Span};
+use crate::types::{Int, Ty, class, layout, union_tag};
+
+/// One of the shapes a value can have, for checking that a `match` covers all
+/// of them.
+#[derive(Clone, Debug, PartialEq)]
+enum Shape<'db> {
+    None,
+    Class(Def<'db>),
+    Member(Def<'db>, i128),
+    Bool(bool),
+    /// Any other value, which only a name or `_` covers.
+    Rest,
+}
+
+/// What a pattern asks of a value, and gives names to.
+#[derive(Default)]
+struct Asked<'db> {
+    /// All of these must hold. Later ones may read what earlier ones check.
+    tests: Vec<mir::Expr>,
+    names: Vec<(String, Value<'db>, Span)>,
+}
+
+impl<'db> Lower<'db> {
+    pub(super) fn stmt_match(&mut self, subject: &syntax::Expr, cases: &[Case], span: Span) {
+        let mut value = self.value(subject, None, None);
+        if value.ty == Ty::Error {
+            return;
+        }
+        if let Ty::None | Ty::Slice(_) = value.ty {
+            let message = format!("a `{}` cannot be matched", value.ty.display(self.db));
+            self.error(subject.span, message);
+            return;
+        }
+        if let Kind::Scalar(scalar) = value.kind {
+            value.kind = Kind::Scalar(self.once(scalar));
+        }
+        if let Some(path) = &value.path {
+            self.events.push(Event::Read(path.clone(), subject.span));
+        }
+        let left = self.shapes(&value.ty);
+        self.cases(&value, cases, left, span);
+    }
+
+    fn shapes(&self, ty: &Ty<'db>) -> Vec<Shape<'db>> {
+        match ty {
+            Ty::Option(inner) => {
+                let mut shapes = vec![Shape::None];
+                shapes.extend(self.shapes(inner));
+                shapes
+            }
+            Ty::Union(all) => all.iter().flat_map(|ty| self.shapes(ty)).collect(),
+            Ty::Struct(def) => vec![Shape::Class(*def)],
+            Ty::Enum(def) => {
+                let members = class(self.db, *def).members.iter();
+                members
+                    .map(|(_, value)| Shape::Member(*def, *value))
+                    .collect()
+            }
+            Ty::Bool => vec![Shape::Bool(true), Shape::Bool(false)],
+            _ => vec![Shape::Rest],
+        }
+    }
+
+    /// Lowers `cases` as a chain of `if`s. `left` is what no earlier case took.
+    fn cases(&mut self, value: &Value<'db>, cases: &[Case], mut left: Vec<Shape<'db>>, span: Span) {
+        let Some((case, rest)) = cases.split_first() else {
+            if let Some(shape) = left.first() {
+                let missing = match shape {
+                    Shape::None => "None".into(),
+                    Shape::Class(def) => format!("{}()", def.name(self.db)),
+                    Shape::Bool(value) => if *value { "True" } else { "False" }.into(),
+                    Shape::Member(def, value) => {
+                        let mut members = class(self.db, *def).members.iter();
+                        let member = members.find(|(_, member)| member == value);
+                        let member = member.map_or("_", |(name, _)| name);
+                        format!("{}.{member}", def.name(self.db))
+                    }
+                    Shape::Rest => "_".into(),
+                };
+                self.error(span, format!("this `match` needs a `case {missing}`"));
+            }
+            self.flow.reachable = false;
+            return;
+        };
+        let mut asked = Asked::default();
+        let errors = self.errors.len();
+        let covered = self.ask(&case.pattern, value, &mut asked);
+        let valid = self.errors.len() == errors;
+        if case.guard.is_none() {
+            left.retain(|shape| !covered.contains(shape));
+        }
+        let tests = asked.tests.into_iter();
+        let test = tests.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
+        let test = match test {
+            // The last case needs no test if the others took everything else.
+            Some(test) if !left.is_empty() || case.guard.is_some() => test,
+            _ => bool_(true),
+        };
+        let before = self.flow.clone();
+        let names = asked.names;
+        let bind = |l: &mut Self| {
+            for (name, value, span) in names {
+                l.set(&name, span, None, value, span);
+            }
+        };
+        let Some(guard) = &case.guard else {
+            let ((), body) = self.aside(|l| {
+                bind(l);
+                l.block(&case.body);
+            });
+            if let M::Bool(true) = *test.kind {
+                // A pattern with an error only seems to take everything.
+                if let Some(next) = rest.first().filter(|_| valid) {
+                    self.error(next.pattern.span, "an earlier case takes everything");
+                }
+                return self.append(body);
+            }
+            return self.otherwise(value, test, body, before, rest, left, span);
+        };
+        // The guard needs the names, so whether it holds is worked out inside
+        // the test and then tested again.
+        let matched = Place::local(self.local(Local::Scalar(Scalar::Bool)));
+        self.out.push(Stmt::Assign(matched.clone(), test));
+        let load = expr(Scalar::Bool, M::Load(matched.clone()));
+        let effects = self.effects;
+        let ((), inside) = self.aside(|l| {
+            bind(l);
+            let guard = l.condition(guard);
+            l.out.push(Stmt::Assign(matched, guard));
+        });
+        if self.effects != effects {
+            // It could change the value that later cases look at.
+            self.error(guard.span, "a guard cannot change anything");
+        }
+        self.push_if(load.clone(), inside, Aside::default());
+        let after_guard = self.flow.clone();
+        self.assume(guard, true);
+        let ((), body) = self.aside(|l| l.block(&case.body));
+        let mut before = before;
+        // Anything the names replaced is gone even if the guard failed.
+        before.present = &before.present & &after_guard.present;
+        self.otherwise(value, load, body, before, rest, left, span);
+    }
+
+    /// Finishes a case whose body is lowered, going on with the others.
+    #[expect(clippy::too_many_arguments, reason = "it is the tail of `cases`")]
+    fn otherwise(
+        &mut self,
+        value: &Value<'db>,
+        test: mir::Expr,
+        body: Aside<'db>,
+        before: Flow,
+        rest: &[Case],
+        left: Vec<Shape<'db>>,
+        span: Span,
+    ) {
+        let after_body = std::mem::replace(&mut self.flow, before);
+        let ((), rest) = self.aside(|l| l.cases(value, rest, left, span));
+        let after_rest = std::mem::take(&mut self.flow);
+        self.flow = after_body.join(after_rest);
+        self.push_if(test, body, rest);
+    }
+
+    /// Adds what `pattern` asks of `value`, returning the shapes it takes all
+    /// of.
+    fn ask(
+        &mut self,
+        pattern: &Pattern,
+        value: &Value<'db>,
+        asked: &mut Asked<'db>,
+    ) -> Vec<Shape<'db>> {
+        match &pattern.kind {
+            // What it might have covered would only be a second error.
+            PatternKind::Error => self.shapes(&value.ty),
+            PatternKind::Wildcard => self.shapes(&value.ty),
+            PatternKind::Capture(name) => {
+                self.capture(name, value.clone(), pattern.span, asked);
+                self.shapes(&value.ty)
+            }
+            PatternKind::As(inner, name) => {
+                let covered = self.ask(inner, value, asked);
+                let narrowed = match &inner.kind {
+                    PatternKind::Class(class, _) => self.part(value, class).map(|(_, part)| part),
+                    _ => None,
+                };
+                let named = narrowed.unwrap_or_else(|| value.clone());
+                self.capture(name, named, pattern.span, asked);
+                covered
+            }
+            PatternKind::Or(all) => {
+                let mut covered = Vec::new();
+                let mut any: Option<mir::Expr> = None;
+                for one in all {
+                    let mut asks = Asked::default();
+                    covered.extend(self.ask(one, value, &mut asks));
+                    if let Some((_, _, span)) = asks.names.first() {
+                        self.error(*span, "a name inside `|` is not supported yet");
+                    }
+                    let tests = asks.tests.into_iter();
+                    let test = tests.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
+                    let test = test.unwrap_or_else(|| bool_(true));
+                    any = Some(match any {
+                        Some(any) => expr(Scalar::Bool, M::Or(any, test)),
+                        None => test,
+                    });
+                }
+                asked.tests.extend(any);
+                covered
+            }
+            PatternKind::None => match self.is_some(value) {
+                Some(present) => {
+                    asked.tests.push(not(present));
+                    vec![Shape::None]
+                }
+                None => {
+                    let ty = value.ty.display(self.db);
+                    self.error(pattern.span, format!("a `{ty}` is never `None`"));
+                    self.shapes(&value.ty)
+                }
+            },
+            PatternKind::Value(literal) => self.ask_value(literal, value, asked),
+            PatternKind::Class(name, args) => {
+                self.ask_class(name, args, value, pattern.span, asked)
+            }
+        }
+    }
+
+    fn capture(&mut self, name: &str, value: Value<'db>, span: Span, asked: &mut Asked<'db>) {
+        // The value stays where it is while other cases may look at it.
+        if !value.ty.is_copy(self.db) && value.path.is_some() {
+            let ty = value.ty.display(self.db);
+            self.error(
+                span,
+                format!("`{ty}` is not Copy, and a case cannot move it yet"),
+            );
+            return;
+        }
+        asked.names.push((name.into(), value, span));
+    }
+
+    /// Whether an optional value is there, or `None` if it is not optional.
+    fn is_some(&self, value: &Value<'db>) -> Option<mir::Expr> {
+        match (&value.ty, &value.kind) {
+            (Ty::Option(_), Kind::Nullable(pointer)) => {
+                Some(expr(Scalar::Bool, M::NotNull(*pointer)))
+            }
+            (Ty::Option(inner), Kind::Memory { place, .. }) => {
+                let tag = place.at(self.size(inner).size);
+                Some(expr(Scalar::Bool, M::Load(tag)))
+            }
+            _ => None,
+        }
+    }
+
+    /// An optional value's payload, or the value itself.
+    fn inside(&self, value: &Value<'db>) -> Value<'db> {
+        let ty = payload(&value.ty).clone();
+        let place = match &value.kind {
+            Kind::Nullable(pointer) => Place::local(*pointer),
+            Kind::Memory { place, .. } if ty != value.ty => place.clone(),
+            _ => return value.clone(),
+        };
+        let mut inner = self.read(ty, place, value.path.clone());
+        if let (Kind::Memory { owned, .. }, Kind::Memory { owned: outer, .. }) =
+            (&mut inner.kind, &value.kind)
+        {
+            *owned = *outer;
+        }
+        inner
+    }
+
+    /// The `name` in a value that may be one, with its tag's test if there are
+    /// other classes it could be.
+    fn part(&mut self, value: &Value<'db>, name: &str) -> Option<(Option<mir::Expr>, Value<'db>)> {
+        let def = resolve(self.db, self.file, name.to_string())?;
+        let mut value = self.inside(value);
+        match &value.ty {
+            Ty::Struct(found) if *found == def => Some((None, value)),
+            Ty::Union(all) => {
+                let index = all.iter().position(|ty| *ty == Ty::Struct(def))?;
+                let Kind::Memory { place, .. } = &value.kind else {
+                    return None;
+                };
+                let u8_ = Scalar::Int(Int::U8);
+                let tag = expr(u8_, M::Load(place.at(union_tag(self.db, all))));
+                let index = expr(u8_, M::Int(index as i128));
+                let test = expr(Scalar::Bool, M::Compare(CompareOp::Eq, tag, index));
+                value.ty = Ty::Struct(def);
+                Some((Some(test), value))
+            }
+            _ => None,
+        }
+    }
+
+    fn ask_class(
+        &mut self,
+        name: &str,
+        args: &[(Option<String>, Pattern)],
+        value: &Value<'db>,
+        span: Span,
+        asked: &mut Asked<'db>,
+    ) -> Vec<Shape<'db>> {
+        let Some((test, part)) = self.part(value, name) else {
+            let ty = value.ty.display(self.db);
+            self.error(span, format!("a `{ty}` is never a `{name}`"));
+            return self.shapes(&value.ty);
+        };
+        let Ty::Struct(def) = part.ty else {
+            return Vec::new();
+        };
+        asked.tests.extend(self.is_some(value));
+        asked.tests.extend(test);
+        let mut covered = vec![Shape::Class(def)];
+        let (class, offsets) = (class(self.db, def), &layout(self.db, def).offsets);
+        let Kind::Memory { place, owned } = &part.kind else {
+            return covered;
+        };
+        for (i, (arg, pattern)) in args.iter().enumerate() {
+            let field = match arg {
+                Some(arg) => class.field(arg),
+                None => (i < class.fields.len()).then_some(i),
+            };
+            let Some(field) = field.filter(|field| *field < offsets.len()) else {
+                let message = match arg {
+                    Some(arg) => format!("`{name}` has no `{arg}`"),
+                    None => format!("`{name}` has {} fields", class.fields.len()),
+                };
+                self.error(pattern.span, message);
+                continue;
+            };
+            let ty = class.fields[field].ty.clone();
+            let path = part.path.clone().map(|path| path.field(field));
+            let mut inner = self.read(ty.clone(), place.at(offsets[field]), path);
+            if let Kind::Memory { owned: inner, .. } = &mut inner.kind {
+                *inner = *owned;
+            }
+            let all = self.ask(pattern, &inner, asked);
+            if self.shapes(&ty).iter().any(|shape| !all.contains(shape)) {
+                covered.clear();
+            }
+        }
+        covered
+    }
+
+    fn ask_value(
+        &mut self,
+        literal: &syntax::Expr,
+        value: &Value<'db>,
+        asked: &mut Asked<'db>,
+    ) -> Vec<Shape<'db>> {
+        let present = self.is_some(value);
+        let value = self.inside(value);
+        let ty = &value.ty;
+        let wanted = self.scalar_literal(literal, ty);
+        // An optional scalar parameter is read through its pointer.
+        let found = match self.load_scalar(value.clone()).kind {
+            Kind::Scalar(found) => found,
+            _ => {
+                let ty = ty.display(self.db);
+                self.error(literal.span, format!("a `{ty}` does not match a value"));
+                return self.shapes(&value.ty);
+            }
+        };
+        asked.tests.extend(present);
+        let Some(wanted) = wanted else {
+            return self.shapes(ty);
+        };
+        let shape = match (&*wanted.kind, ty) {
+            (M::Int(value), Ty::Enum(def)) => vec![Shape::Member(*def, *value)],
+            (M::Bool(value), _) => vec![Shape::Bool(*value)],
+            _ => Vec::new(),
+        };
+        let test = M::Compare(CompareOp::Eq, found, wanted);
+        asked.tests.push(expr(Scalar::Bool, test));
+        shape
+    }
+
+    /// Lowers a pattern's literal, or reports that it is not one.
+    fn scalar_literal(&mut self, literal: &syntax::Expr, ty: &Ty<'db>) -> Option<mir::Expr> {
+        let is_member = |base: &syntax::Expr| {
+            matches!(&base.kind, ExprKind::Name(name) if {
+                let def = resolve(self.db, self.file, name.clone());
+                let head = def.map(|def| def.head(self.db));
+                matches!(head, Some(Head::Class(head)) if head.kind == ClassKind::Enum)
+            })
+        };
+        let ok = match &literal.kind {
+            ExprKind::Attr(base, _) => is_member(base),
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Neg(_) => true,
+            _ => false,
+        };
+        if !ok {
+            self.error(
+                literal.span,
+                "a case takes an integer, a `bool`, or a member",
+            );
+            return None;
+        }
+        if !ty.is_scalar() {
+            return None;
+        }
+        Some(self.scalar(literal, ty))
+    }
+}

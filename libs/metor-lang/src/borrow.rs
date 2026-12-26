@@ -1,0 +1,440 @@
+//! Checks that nothing is used after it moves, or changed while it is lent.
+//!
+//! Lowering records what a function does to each of its variables, in order.
+//! This turns the record into a control-flow graph and runs two analyses: which
+//! views may still be used, going backward, and which loans each one holds and
+//! what has moved, going forward. A loan matters only while a view that holds
+//! it may still be used, so there are no lifetimes to write or infer.
+//!
+//! It tracks fields but not elements: lending `xs[0]` lends `xs`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use salsa::Database;
+
+use crate::syntax::{Error, Span};
+use crate::types::{Ty, class};
+
+/// A variable, or a value that has no name.
+pub struct Root<'db> {
+    pub label: Label,
+    pub ty: Ty<'db>,
+    pub kind: RootKind,
+}
+
+pub enum Label {
+    Var(String),
+    /// What a `for` loop goes over.
+    Loop,
+    /// An argument, until its call.
+    Argument,
+    /// A value built here.
+    Temp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootKind {
+    /// Lives in this function, and ends with it.
+    Owned,
+    /// Belongs to a caller.
+    Borrowed,
+    /// Holds loans. What it looks at belongs to someone else.
+    View,
+}
+
+/// A root, or a field inside one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Path {
+    pub root: u32,
+    pub fields: Vec<u32>,
+}
+
+impl Path {
+    pub fn root(root: u32) -> Self {
+        Path {
+            root,
+            fields: Vec::new(),
+        }
+    }
+
+    pub fn field(mut self, field: usize) -> Self {
+        self.fields.push(field as u32);
+        self
+    }
+
+    fn overlaps(&self, other: &Path) -> bool {
+        let len = self.fields.len().min(other.fields.len());
+        self.root == other.root && self.fields[..len] == other.fields[..len]
+    }
+}
+
+/// Where a value went.
+#[derive(Clone, Debug)]
+pub enum Moved {
+    Var(String),
+    Call(String),
+    Other,
+}
+
+pub enum Event {
+    Read(Path, Span),
+    /// Changes part of something.
+    Change(Path, Span),
+    /// Replaces the whole of a root, even one that moved.
+    Write(u32, Span),
+    Move(u32, Moved, Span),
+    /// Makes `0` a view that holds no loans.
+    View(u32),
+    /// Lends `path` to the view `holder`.
+    Lend {
+        holder: u32,
+        path: Path,
+        mutable: bool,
+        span: Span,
+    },
+    /// Gives `holder` the loans `from` has too.
+    Join {
+        holder: u32,
+        from: u32,
+    },
+    /// Returns a view.
+    Give(u32, Span),
+    If(Vec<Event>, Vec<Event>),
+    Loop(Vec<Event>),
+    Break,
+    Continue,
+    Return,
+}
+
+struct Loan<'a> {
+    path: &'a Path,
+    mutable: bool,
+}
+
+#[derive(Default)]
+struct Block<'a> {
+    /// Each event, and the loan it makes.
+    events: Vec<(&'a Event, Option<usize>)>,
+    next: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Graph<'a> {
+    blocks: Vec<Block<'a>>,
+    loans: Vec<Loan<'a>>,
+}
+
+impl<'a> Graph<'a> {
+    fn block(&mut self) -> usize {
+        self.blocks.push(Block::default());
+        self.blocks.len() - 1
+    }
+
+    fn edge(&mut self, from: Option<usize>, to: usize) {
+        if let Some(from) = from {
+            self.blocks[from].next.push(to);
+        }
+    }
+
+    /// Adds `events` after the block `at`, returning the block they end in.
+    /// Nothing runs after a `return`, `break`, or `continue`.
+    fn add(
+        &mut self,
+        events: &'a [Event],
+        mut at: Option<usize>,
+        around: Option<(usize, usize)>,
+    ) -> Option<usize> {
+        for event in events {
+            let here = at?;
+            match event {
+                Event::If(then, orelse) => {
+                    let (a, b) = (self.block(), self.block());
+                    self.edge(at, a);
+                    self.edge(at, b);
+                    let ends = [
+                        self.add(then, Some(a), around),
+                        self.add(orelse, Some(b), around),
+                    ];
+                    at = ends.iter().any(Option::is_some).then(|| self.block());
+                    if let Some(after) = at {
+                        ends.into_iter().for_each(|end| self.edge(end, after));
+                    }
+                }
+                Event::Loop(body) => {
+                    let (head, exit) = (self.block(), self.block());
+                    self.edge(at, head);
+                    let end = self.add(body, Some(head), Some((head, exit)));
+                    self.edge(end, head);
+                    at = Some(exit);
+                }
+                Event::Break | Event::Continue => {
+                    if let Some((head, exit)) = around {
+                        let to = if let Event::Break = event { exit } else { head };
+                        self.edge(at, to);
+                    }
+                    at = None;
+                }
+                Event::Return => at = None,
+                Event::Lend { path, mutable, .. } => {
+                    self.loans.push(Loan {
+                        path,
+                        mutable: *mutable,
+                    });
+                    let loan = Some(self.loans.len() - 1);
+                    self.blocks[here].events.push((event, loan));
+                }
+                _ => self.blocks[here].events.push((event, None)),
+            }
+        }
+        at
+    }
+}
+
+type Live = BTreeSet<u32>;
+
+/// What holds at a point, on some path to it.
+#[derive(Clone, Default)]
+struct State<'a> {
+    loans: BTreeMap<u32, BTreeSet<usize>>,
+    moved: BTreeMap<u32, &'a Moved>,
+}
+
+impl State<'_> {
+    /// Adds what `other` has, returning whether that was anything new.
+    fn join(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (holder, loans) in &other.loans {
+            let mine = self.loans.entry(*holder).or_default();
+            let before = mine.len();
+            mine.extend(loans);
+            changed |= mine.len() != before;
+        }
+        for (root, moved) in &other.moved {
+            changed |= !self.moved.contains_key(root);
+            self.moved.entry(*root).or_insert(*moved);
+        }
+        changed
+    }
+}
+
+pub struct Checker<'a, 'db> {
+    pub db: &'db dyn Database,
+    pub roots: &'a [Root<'db>],
+}
+
+impl<'db> Checker<'_, 'db> {
+    /// Reports what `events` do wrong.
+    pub fn check(&self, events: &[Event]) -> Vec<Error> {
+        let mut graph = Graph::default();
+        let entry = graph.block();
+        graph.add(events, Some(entry), None);
+        let moves = |(event, _): &(&Event, _)| matches!(event, Event::Move(..) | Event::Give(..));
+        let mut blocks = graph.blocks.iter();
+        if graph.loans.is_empty() && !blocks.any(|block| block.events.iter().any(moves)) {
+            return Vec::new();
+        }
+
+        let mut live_in = vec![Live::new(); graph.blocks.len()];
+        let live_out = |live_in: &[Live], block: usize| {
+            let next = graph.blocks[block].next.iter();
+            next.flat_map(|next| &live_in[*next]).copied().collect()
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in (0..graph.blocks.len()).rev() {
+                let mut live = live_out(&live_in, block);
+                for (event, _) in graph.blocks[block].events.iter().rev() {
+                    self.live_before(event, &mut live);
+                }
+                if live != live_in[block] {
+                    live_in[block] = live;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
+        states[entry] = Some(State::default());
+        let mut work = vec![entry];
+        while let Some(block) = work.pop() {
+            let mut state = states[block].clone().expect("queued with a state");
+            for (event, loan) in &graph.blocks[block].events {
+                step(&mut state, event, *loan);
+            }
+            for &next in &graph.blocks[block].next {
+                let changed = match &mut states[next] {
+                    Some(before) => before.join(&state),
+                    none => {
+                        *none = Some(state.clone());
+                        true
+                    }
+                };
+                if changed {
+                    work.push(next);
+                }
+            }
+        }
+
+        let mut errors = Vec::new();
+        for (block, state) in states.into_iter().enumerate() {
+            // Without a state, nothing reaches the block.
+            let Some(mut state) = state else { continue };
+            let events = &graph.blocks[block].events;
+            let mut live: Live = live_out(&live_in, block);
+            let mut after = Vec::with_capacity(events.len());
+            for (event, _) in events.iter().rev() {
+                after.push(live.clone());
+                self.live_before(event, &mut live);
+            }
+            for ((event, loan), live) in events.iter().zip(after.iter().rev()) {
+                if let Some(error) = self.error(&graph.loans, &state, live, event) {
+                    errors.push(error);
+                }
+                step(&mut state, event, *loan);
+            }
+        }
+        // A block can be reached with one mistake along many paths.
+        errors.sort_by_key(|error: &Error| (error.span.start, error.span.end));
+        errors.dedup();
+        errors
+    }
+
+    /// Turns the views live after `event` into those live before it.
+    fn live_before(&self, event: &Event, live: &mut Live) {
+        let used = match event {
+            Event::View(holder) => {
+                live.remove(holder);
+                return;
+            }
+            Event::Read(path, _) | Event::Change(path, _) | Event::Lend { path, .. } => path.root,
+            // Useful only if the view it goes to is.
+            Event::Join { holder, from } if live.contains(holder) => *from,
+            Event::Give(view, _) => *view,
+            _ => return,
+        };
+        if self.roots[used as usize].kind == RootKind::View {
+            live.insert(used);
+        }
+    }
+
+    fn error(&self, loans: &[Loan], state: &State, live: &Live, event: &Event) -> Option<Error> {
+        let whole;
+        let (path, writes, holder, span) = match event {
+            Event::Read(path, span) => (path, false, None, *span),
+            Event::Change(path, span) => (path, true, None, *span),
+            Event::Write(root, span) | Event::Move(root, _, span) => {
+                whole = Path::root(*root);
+                (&whole, true, None, *span)
+            }
+            Event::Lend {
+                holder,
+                path,
+                mutable,
+                span,
+            } => (path, *mutable, Some(holder), *span),
+            Event::Give(view, span) => {
+                let held = state.loans.get(view)?;
+                let mut roots = held.iter().map(|loan| loans[*loan].path.root);
+                let root = roots.find(|root| self.kind(*root) == RootKind::Owned)?;
+                let message = match &self.roots[root as usize].label {
+                    Label::Var(name) => format!("`{name}` does not outlive this call"),
+                    _ => "this borrows a value that does not outlive the call".into(),
+                };
+                return Some(Error {
+                    span: *span,
+                    message,
+                });
+            }
+            _ => return None,
+        };
+        let error = |message| Some(Error { span, message });
+        if let Some(moved) = state.moved.get(&path.root)
+            && !matches!(event, Event::Write(..))
+        {
+            let Label::Var(name) = &self.roots[path.root as usize].label else {
+                return None;
+            };
+            return error(match moved {
+                Moved::Var(to) => {
+                    format!("`{name}` was moved to `{to}`; use `{to}`, or write `copy({name})`")
+                }
+                Moved::Call(to) => format!("`{to}` took ownership of `{name}`"),
+                Moved::Other => {
+                    format!("`{name}` was already moved; write `copy({name})` where it was")
+                }
+            });
+        }
+        for (view, held) in &state.loans {
+            if !live.contains(view) || holder == Some(view) {
+                continue;
+            }
+            for loan in held.iter().map(|loan| &loans[*loan]) {
+                if (writes || loan.mutable) && loan.path.overlaps(path) {
+                    let lent = self.display(loan.path);
+                    return error(match &self.roots[*view as usize].label {
+                        Label::Var(name) => format!("`{name}` still borrows {lent}"),
+                        Label::Loop => format!("the loop borrows {lent}"),
+                        Label::Argument | Label::Temp => {
+                            format!("this call already borrows {lent}")
+                        }
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn kind(&self, root: u32) -> RootKind {
+        self.roots[root as usize].kind
+    }
+
+    /// Writes `path` as the source would, in backticks.
+    fn display(&self, path: &Path) -> String {
+        let root = &self.roots[path.root as usize];
+        let Label::Var(name) = &root.label else {
+            return "a value built here".into();
+        };
+        let mut text = name.clone();
+        let mut ty = root.ty.clone();
+        for field in &path.fields {
+            if let Ty::Option(inner) = ty {
+                ty = *inner;
+            }
+            let Ty::Struct(def) = ty else { break };
+            let Some(field) = class(self.db, def).fields.get(*field as usize) else {
+                break;
+            };
+            text.push('.');
+            text.push_str(&field.name);
+            ty = field.ty.clone();
+        }
+        format!("`{text}`")
+    }
+}
+
+fn step<'a>(state: &mut State<'a>, event: &'a Event, loan: Option<usize>) {
+    match event {
+        Event::Write(root, _) => {
+            state.moved.remove(root);
+        }
+        Event::Move(root, to, _) => {
+            state.moved.entry(*root).or_insert(to);
+        }
+        Event::View(holder) => {
+            state.loans.remove(holder);
+        }
+        Event::Lend { holder, path, .. } => {
+            // Lending from a view lends what it looks at.
+            let inherited = state.loans.get(&path.root).cloned().unwrap_or_default();
+            let held = state.loans.entry(*holder).or_default();
+            held.extend(inherited);
+            held.extend(loan);
+        }
+        Event::Join { holder, from } => {
+            let more = state.loans.get(from).cloned().unwrap_or_default();
+            state.loans.entry(*holder).or_default().extend(more);
+        }
+        _ => {}
+    }
+}

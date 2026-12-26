@@ -18,9 +18,10 @@ use metor_fsw_3::cli::cargo::{Watch, cargo_build, wasm_build};
 use metor_fsw_3::coordinator::{
     Coordinator, CoordinatorConfig, EndReason, SystemConfig, SystemTable,
 };
+use metor_fsw_3::dl::{PackKind, PackRef};
 use metor_fsw_3::io::{Backing, IO_TYPE, RealKind};
 use metor_fsw_3::wasm::{Limits, WasmPack};
-use metor_fsw_3::{Frame, FrameImage, Mono16, Output, Record, Timestamp, system};
+use metor_fsw_3::{Frame, FrameImage, Mono16, Output, Pack, PackError, Record, Timestamp, system};
 use metor_proto_stellar::{PacketSink, PacketStream, Peer, identify};
 use metor_proto_wkt::LinkInfo;
 use serde::{Deserialize, Serialize};
@@ -213,6 +214,39 @@ pub fn fixture_wasm() -> &'static [u8] {
 /// Opens the fixture's wasm module with the default limits.
 pub fn open_wasm() -> WasmPack {
     WasmPack::open(fixture_wasm(), &Limits::default()).expect("the module opens")
+}
+
+pub fn lang_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lang-pack")
+}
+
+/// Compiles the Python fixture once per test binary and returns its module.
+#[cfg(feature = "lang")]
+pub fn lang_module() -> &'static [u8] {
+    static BUILT: OnceLock<Vec<u8>> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let mut compiler = metor_lang::Compiler::default();
+        for name in ["frames", "systems"] {
+            let path = lang_fixture_dir().join("src").join(name);
+            let text = std::fs::read_to_string(path.with_extension("py")).expect("reads");
+            compiler.set_file(name, text);
+        }
+        let module = compiler.compile_systems();
+        module.expect("the fixture compiles").wasm.to_vec()
+    })
+}
+
+/// Opens `module` as a deployment does.
+pub fn open_module(module: &[u8], limits: Limits) -> Result<Pack, PackError> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let reference = PackRef {
+        kind: PackKind::Wasm(limits),
+        ..PackRef::dylib("lang".into(), "lang_pack".into(), dir.path().into())
+    };
+    let path = reference.artifact();
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("creates");
+    std::fs::write(path, module).expect("writes");
+    reference.open()
 }
 
 pub fn metor() -> Command {

@@ -66,6 +66,11 @@ test:
   cargo test --workspace --exclude adcs-fsw3 --no-fail-fast
   cargo test -p adcs-fsw3 --no-fail-fast
 
+# The Python dialect's machine code and proofs, which CI also checks. Needs `nix develop .#native`.
+test-lang:
+  cargo test -p metor-lang --features native,verify --no-fail-fast
+  cargo test -p metor-fsw-3 --features lang-native --test lang --test pack_dev --no-fail-fast
+
 # Decode the GPS simulator's signal with GNSS-SDR. Takes a few GB of disk while it runs.
 gps-check:
   nix shell {{ gnss_sdr }} -c \

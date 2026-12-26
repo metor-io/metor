@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
 
+use super::cargo::{ExternLibrary, PackConfig};
 use super::run::{Run, RunError, dev_packs, dir_of, interrupted, target_file, watch_signals};
 use super::ui::Ui;
 use super::ui::event::{Event, LogLine, Source};
@@ -74,7 +75,9 @@ fn warn(ui: &Ui, message: &str) {
 pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
     let dir = dir_of(target);
     let packs = dev_packs(dir);
-    let crates = packs.iter().flat_map(|pack| local_crates(pack));
+    let libraries = packs.iter().flat_map(|pack| library_crates(pack));
+    let crates = packs.iter().cloned().chain(libraries);
+    let crates = crates.flat_map(|dir| local_crates(&dir));
     let mut roots: Vec<PathBuf> = core::iter::once(dir.to_path_buf())
         .chain(packs.iter().cloned())
         .chain(crates)
@@ -91,6 +94,20 @@ pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
         .iter()
         .filter(|root| !covered(root))
         .cloned()
+        .collect()
+}
+
+/// Returns the crates that the pack's Python calls.
+fn library_crates(pack: &Path) -> Vec<PathBuf> {
+    let Ok(config) = PackConfig::read(pack) else {
+        return Vec::new();
+    };
+    let libraries = config.libraries.into_values();
+    libraries
+        .filter_map(|library| match library {
+            ExternLibrary::Crate { dir } => Some(dir),
+            ExternLibrary::Module(_) => None,
+        })
         .collect()
 }
 
@@ -142,9 +159,11 @@ pub fn relevant(path: &Path, roots: &[PathBuf]) -> bool {
         }
         _ => false,
     });
-    let source = path
-        .extension()
-        .is_some_and(|ext| ["py", "rs", "toml", "json"].iter().any(|kind| ext == *kind));
+    let source = path.extension().is_some_and(|ext| {
+        ["py", "rs", "toml", "json", "wasm"]
+            .iter()
+            .any(|kind| ext == *kind)
+    });
     !ignored && source
 }
 
@@ -276,6 +295,29 @@ mod tests {
             !roots.iter().any(|r| r != &metor && r.starts_with(&metor)),
             "nested roots are left out"
         );
+    }
+
+    #[test]
+    fn test_watch_roots_cover_library_crates() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("it exists");
+        for sub in ["app", "lib/src"] {
+            std::fs::create_dir_all(root.join(sub)).expect("creates");
+        }
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("writes");
+        write(
+            "app/pyproject.toml",
+            "[project]\nname = \"p\"\n[tool.metor.pack]\nsource = \"src\"\n\
+             [tool.metor.pack.libraries]\nmine = { crate = \"../lib\" }\n\
+             [tool.uv.sources]\np = { path = \".\" }\n",
+        );
+        write(
+            "lib/Cargo.toml",
+            "[package]\nname = \"mine\"\nedition = \"2024\"\n[workspace]\n",
+        );
+        write("lib/src/lib.rs", "");
+        let roots = watch_roots(&root.join("app/target.py"));
+        assert_eq!(roots, [root.join("app"), root.join("lib")]);
     }
 
     #[test]

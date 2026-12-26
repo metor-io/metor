@@ -34,45 +34,58 @@
     packages = [pkgs.typos];
   };
 }
-// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (let
+  # Loaded with dlopen, so the linker doesn't record where they are.
+  runtimeLibs = with pkgs; [vulkan-loader wayland libxkbcommon];
+in rec {
   # Everything the workspace builds and tests with.
-  rust = let
-    # Loaded with dlopen, so the linker doesn't record where they are.
-    runtimeLibs = with pkgs; [vulkan-loader wayland libxkbcommon];
-  in
-    pkgs.mkShell {
-      name = "metor-rust-shell";
-      nativeBuildInputs = with pkgs; [
-        (rustToolchain pkgs)
-        rustPlatform.bindgenHook
-        pkg-config
-        cmake
-        just
-        cargo-nextest
-        git
-        # `metor` builds packs and evaluates targets with these.
-        python3
-        uv
-        # The typing tests run pyright.
-        nodejs
+  rust = pkgs.mkShell {
+    name = "metor-rust-shell";
+    nativeBuildInputs = with pkgs; [
+      (rustToolchain pkgs)
+      rustPlatform.bindgenHook
+      pkg-config
+      cmake
+      just
+      cargo-nextest
+      git
+      # `metor` builds packs and evaluates targets with these.
+      python3
+      uv
+      # The typing tests run pyright.
+      nodejs
+    ];
+    buildInputs = with pkgs;
+      runtimeLibs
+      ++ [
+        openssl
+        alsa-lib
+        udev
+        fontconfig
+        freetype
+        libx11
+        libxcb
+        libxcursor
+        libxi
+        libxrandr
+        ffmpeg_7
+        gst_all_1.gstreamer
+        gst_all_1.gst-plugins-base
       ];
-      buildInputs = with pkgs;
-        runtimeLibs
-        ++ [
-          openssl
-          alsa-lib
-          udev
-          fontconfig
-          freetype
-          libx11
-          libxcb
-          libxcursor
-          libxi
-          libxrandr
-          ffmpeg_7
-          gst_all_1.gstreamer
-          gst_all_1.gst-plugins-base
-        ];
-      LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
-    };
-}
+    LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+  };
+  # For the `native` feature of metor-lang, which links LLVM.
+  native = pkgs.mkShell {
+    name = "metor-native-shell";
+    inputsFrom = [rust];
+    buildInputs = with pkgs; [
+      libffi
+      libxml2
+      zlib
+      # Decides what the proofs of machine code cannot see by themselves.
+      z3
+    ];
+    LLVM_SYS_211_PREFIX = "${pkgs.llvmPackages_21.llvm.dev}";
+    LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs ++ [pkgs.llvmPackages_21.llvm.lib]);
+  };
+})

@@ -1021,6 +1021,89 @@ Install it for that toolchain.
 rustup target add wasm32-unknown-unknown
 ```
 
+## M0414
+
+**The pack's Python did not compile**
+
+`metor pack dev` compiles the `.py` files in the directory that `source`
+names under `[tool.metor.pack]`, and one of them has an error. Each error is
+printed above this diagnostic with its file, line, and column.
+
+These files are written in metor's own dialect of Python, which has static
+types and no garbage collector, so ordinary Python may not compile.
+
+## M0415
+
+**The pack has no systems**
+
+No `.py` file in the pack's `source` directory has a function marked
+`@system`. Directories inside it are not searched.
+
+Check the path, which is relative to `pyproject.toml`.
+
+```toml
+[tool.metor.pack]
+source = "src"
+```
+
+## M0416
+
+**This metor cannot compile Python packs**
+
+The pack sets `source` under `[tool.metor.pack]`, and this `metor` was built
+without the `lang` feature, which holds the compiler. It can still run packs
+that were already compiled.
+
+Build it with the default features.
+
+## M0417
+
+**A library cannot be linked into the pack**
+
+`[tool.metor.pack.libraries]` names a compiled WASM module that the pack's
+`@extern` functions call, and its functions cannot be copied into the pack.
+The message says why. A Rust library has to be a `cdylib` for
+`wasm32-unknown-unknown`, not stripped, and built with
+`RUSTFLAGS="-C link-arg=--emit-relocs"`.
+
+```toml
+[tool.metor.pack.libraries]
+filters = "filters.wasm"
+```
+
+It can name the crate instead, and then `metor pack dev` builds it. A pack
+with `native = true` needs that, to build the crate as machine code too:
+
+```toml
+[tool.metor.pack.libraries]
+filters = { crate = "../filters" }
+```
+
+## M0418
+
+**The pack did not compile to machine code**
+
+The pack sets `native = true` under `[tool.metor.pack]`, which compiles
+its Python with LLVM. Most often this `metor` was built without LLVM. Build
+it with the `lang-native` feature, which `nix develop .#native` has LLVM 21
+for, or remove `native`. Without it the pack still runs as a WASM module.
+
+Running a pack that was already compiled needs neither the feature nor LLVM.
+
+If the message says that LLVM did not compile the pack, the compiler has a
+bug.
+
+## M0419
+
+**The pack's machine code did not link**
+
+A pack with `native = true` is linked into a shared library with `cc`, or
+the C compiler that the `CC` environment variable names. Either it could
+not be run, or it failed, and its errors are above the message.
+
+An undefined symbol is a function that an `@extern` names and its crate does
+not export. Export it with `#[unsafe(no_mangle)]`.
+
 ## M0420
 
 **The pack's library did not load**
@@ -1119,6 +1202,15 @@ descriptor. The message gives the trap. A guest panic traps as
 `unreachable`.
 
 Fix the panic in the pack, then run `metor pack dev`.
+
+## M0429
+
+**The pack was compiled by another metor**
+
+A pack compiled from Python records the version of the interface its module
+uses, and this host uses another one.
+
+Run `metor pack dev` in the pack with the `metor` that runs it.
 
 ## M0501
 
