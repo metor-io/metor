@@ -466,8 +466,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
             use stellarator::struc_con::Joinable;
             let res = stellarator::struc_con::tokio(move |_| async move {
-                let ctx = db.as_session_context()?;
-                let df = ctx.sql(&query).await?;
+                let df = db.sql(&query).await?;
                 let mut stream = df.execute_stream().await?;
 
                 while let Some(batch) = stream.next().await {

@@ -7,7 +7,6 @@ use arrow::{
     buffer::{BooleanBuffer, Buffer, ScalarBuffer},
     datatypes::*,
 };
-use datafusion::{datasource::MemTable, prelude::SessionContext, sql::TableReference};
 use metor_proto::types::{PrimType, Timestamp};
 use metor_proto_wkt::ArchiveFormat;
 use std::{
@@ -18,9 +17,10 @@ use std::{
 };
 use zerocopy::{Immutable, IntoBytes};
 
-use crate::{Component, DB, Error, append_log::AppendLog, time_series::TimeSeriesNode};
+use crate::{DB, Error, append_log::AppendLog, time_series::TimeSeriesNode};
 
 mod fft;
+mod tables;
 use fft::{FftUDF, FrequencyDomainUDF};
 
 impl<T: IntoBytes + Immutable> AppendLog<T> {
@@ -138,36 +138,27 @@ impl TimeSeriesNode {
     }
 }
 
-impl Component {
-    pub fn as_mem_table(&self, name: impl ToString) -> Option<MemTable> {
-        let name = name.to_string();
-        let mut schema = None;
-
-        // `list` is newest-first; reverse so batches are oldest-first, matching
-        // the ascending `time` sort order declared below.
-        let mut nodes: Vec<_> = self.time_series.list().iter().collect();
-        nodes.reverse();
-
-        let record_batches: Vec<_> = nodes
-            .into_iter()
-            .map(|node| {
-                let record_batch = node.as_record_batch(&name, &self.schema);
-                if schema.is_none() {
-                    schema = Some(record_batch.schema());
-                }
-                record_batch
-            })
-            .collect();
-
-        Some(
-            MemTable::try_new(schema?, vec![record_batches])
-                .expect("mem table create failed")
-                .with_sort_order(vec![vec![datafusion::logical_expr::SortExpr::new(
-                    datafusion::prelude::col("time"),
-                    true,
-                    false,
-                )]]),
-        )
+impl crate::ComponentSchema {
+    /// The type of a column of these, whose lists call their items `item`.
+    fn arrow_type(&self, item: &str) -> DataType {
+        let number = match self.prim_type {
+            PrimType::F64 => DataType::Float64,
+            PrimType::F32 => DataType::Float32,
+            PrimType::U64 => DataType::UInt64,
+            PrimType::U32 => DataType::UInt32,
+            PrimType::U16 => DataType::UInt16,
+            PrimType::U8 => DataType::UInt8,
+            PrimType::I64 => DataType::Int64,
+            PrimType::I32 => DataType::Int32,
+            PrimType::I16 => DataType::Int16,
+            PrimType::I8 => DataType::Int8,
+            PrimType::Bool => DataType::Boolean,
+        };
+        if self.dim.is_empty() {
+            return number;
+        }
+        let size = self.dim.iter().product::<usize>() as i32;
+        DataType::FixedSizeList(Arc::new(Field::new(item, number, false)), size)
     }
 }
 
@@ -188,7 +179,16 @@ fn sanitize_archive_name(name: &str) -> String {
 }
 
 impl DB {
-    pub fn as_session_context(&self) -> Result<SessionContext, datafusion::error::DataFusionError> {
+    /// Plans `query` over this database's components.
+    ///
+    /// `adcs.sensors` is a table with a column for each component directly under that name,
+    /// and a component's own table holds its samples in `value`. Names need no quotes. A
+    /// frame's rows line up by timestamp, with null where a component has no sample. Hidden
+    /// components are left out.
+    pub async fn sql(
+        &self,
+        query: &str,
+    ) -> Result<datafusion::prelude::DataFrame, datafusion::error::DataFusionError> {
         use datafusion::prelude::*;
         let config = SessionConfig::new().set_bool("datafusion.catalog.information_schema", true);
         let ctx = SessionContext::new_with_config(config);
@@ -200,23 +200,15 @@ impl DB {
             FrequencyDomainUDF::new(),
         ));
 
-        self.with_state(|state| {
-            for component in state.components.values() {
-                let Some(component_metadata) =
-                    state.component_metadata.get(&component.component_id)
-                else {
-                    continue;
-                };
-                if let Some(mem_table) = component.as_mem_table(&component_metadata.name) {
-                    ctx.register_table(
-                        TableReference::bare(component_metadata.name.clone()),
-                        Arc::new(mem_table),
-                    )?;
-                }
-            }
-            Ok::<_, datafusion::error::DataFusionError>(())
-        })?;
-        Ok(ctx)
+        let tables = tables::tables(self.with_state(|state| {
+            let components = state.components.values().filter_map(|component| {
+                let metadata = state.component_metadata.get(&component.component_id)?;
+                (!metadata.is_hidden()).then(|| (metadata.name.clone(), component.clone()))
+            });
+            components.collect::<Vec<_>>()
+        }));
+        tables::register(&ctx, &tables)?;
+        tables::plan(&ctx, &tables, query).await
     }
 
     pub fn save_archive(&self, path: impl AsRef<Path>, format: ArchiveFormat) -> Result<(), Error> {
@@ -351,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn mem_table_orders_nodes_chronologically() {
+    fn a_table_orders_nodes_chronologically() {
         let dir = tempfile::tempdir().unwrap();
         for (start, stamps) in [(10i64, &[10i64, 20][..]), (30, &[30, 40])] {
             let (_node, mut writer) =
@@ -362,14 +354,14 @@ mod tests {
             }
         }
         let series = TimeSeries::open(dir.path()).unwrap();
-        let comp = Component::from_time_series(
+        let comp = crate::Component::from_time_series(
             metor_proto::types::ComponentId::new("t"),
             ComponentSchema::new(PrimType::I64, &[][..]),
             series,
         );
-        let mem = comp.as_mem_table("t").unwrap();
+        let table = tables::tables([("t".to_string(), comp)])["t"].clone();
         let ctx = datafusion::execution::context::SessionContext::new();
-        ctx.register_table("t", Arc::new(mem)).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
         let batches = futures_lite::future::block_on(async {
             ctx.table("t").await.unwrap().collect().await.unwrap()
         });

@@ -735,7 +735,7 @@ mod tests {
         }
         let batch = &batches[0];
         let arr = batch
-            .column_by_name("cpu_temperature")
+            .column_by_name("value")
             .unwrap()
             .as_fixed_size_list();
         let arr = arr.values();
@@ -1503,7 +1503,7 @@ mod tests {
         })
         .await;
 
-        let sql = "SELECT * FROM `sensor1.temp`, `sensor2.temp` WHERE `sensor1.temp`.`sensor1.temp` > 22.0";
+        let sql = "SELECT * FROM sensor1.temp, sensor2.temp WHERE sensor1.temp.value > 22.0";
         let mut stream = client.stream(&SQLQuery(sql.to_string())).await.unwrap();
 
         let mut batches = vec![];
@@ -1519,7 +1519,7 @@ mod tests {
             }
         }
 
-        let sql_simple = "SELECT * FROM `sensor1.temp` UNION ALL SELECT * FROM `sensor2.temp`";
+        let sql_simple = "SELECT * FROM sensor1.temp UNION ALL SELECT * FROM sensor2.temp";
         let mut stream_simple = client
             .stream(&SQLQuery(sql_simple.to_string()))
             .await
