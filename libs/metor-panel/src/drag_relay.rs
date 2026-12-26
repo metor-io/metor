@@ -12,7 +12,6 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PlatformInput, Point, Window, point, px,
 };
 
-
 /// The drag being relayed: the window it began in, and the window the
 /// pointer is over.
 struct Relay {
