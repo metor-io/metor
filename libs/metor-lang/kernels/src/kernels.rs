@@ -319,3 +319,87 @@ fn scratch<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
         f(MemStack::new(&mut MemBuffer::new(req)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values at an address that no float may have.
+    struct Askew {
+        bytes: Vec<u8>,
+        at: usize,
+    }
+
+    impl Askew {
+        fn new(values: &[f64]) -> Self {
+            let mut bytes = vec![0; values.len() * 8 + 8];
+            let at = (0..8)
+                .find(|at| (bytes.as_ptr().addr() + at) % 4 == 1)
+                .expect("one of them");
+            for (i, value) in values.iter().enumerate() {
+                bytes[at + 8 * i..][..8].copy_from_slice(&value.to_ne_bytes());
+            }
+            Askew { bytes, at }
+        }
+
+        fn pointer(&mut self) -> *mut f64 {
+            self.bytes[self.at..].as_mut_ptr().cast()
+        }
+
+        fn values(&self, len: usize) -> Vec<f64> {
+            let (words, _) = self.bytes[self.at..][..8 * len].as_chunks();
+            words.iter().map(|word| f64::from_ne_bytes(*word)).collect()
+        }
+    }
+
+    fn diagonal(n: usize, value: f64) -> Vec<f64> {
+        let mut all = vec![0.0; n * n];
+        all.iter_mut().step_by(n + 1).for_each(|x| *x = value);
+        all
+    }
+
+    /// The compiler aligns nothing it passes to a library.
+    #[test]
+    fn unaligned_matrices_work() {
+        // The last is too large for the stack.
+        for n in [1, 2, 3, 4, 24] {
+            let mut from = Askew::new(&diagonal(n, 4.0));
+            let mut other = Askew::new(&diagonal(n, 0.5));
+            let mut out = Askew::new(&vec![f64::NAN; n * n]);
+            // SAFETY: each holds `n * n` values, and none overlap.
+            unsafe {
+                matmul_f64(out.pointer(), from.pointer(), other.pointer(), n, n, n);
+                assert_eq!(out.values(n * n), diagonal(n, 2.0));
+                transpose_f64(out.pointer(), from.pointer(), n, n);
+                assert_eq!(out.values(n * n), diagonal(n, 4.0));
+                assert!(inverse_f64(out.pointer(), from.pointer(), n));
+                assert_eq!(out.values(n * n), diagonal(n, 0.25));
+                assert!(cholesky_f64(out.pointer(), from.pointer(), n));
+                assert_eq!(out.values(n * n), diagonal(n, 2.0));
+            }
+        }
+    }
+
+    #[test]
+    fn matrices_without_an_answer_are_refused() {
+        for n in [1, 2, 3, 4, 7] {
+            let zeros = vec![0.0_f32; n * n];
+            let mut out = vec![0.0_f32; n * n];
+            // SAFETY: each holds `n * n` values, and they do not overlap.
+            unsafe {
+                assert!(!inverse_f32(out.as_mut_ptr(), zeros.as_ptr(), n), "{n}");
+                assert!(!cholesky_f32(out.as_mut_ptr(), zeros.as_ptr(), n), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_matrices_touch_nothing() {
+        let (out, from) = (ptr::null_mut::<f64>(), ptr::null::<f64>());
+        // SAFETY: no element is read or written.
+        unsafe {
+            matmul_f64(out, from, from, 0, 3, 0);
+            transpose_f64(out, from, 0, 3);
+        }
+    }
+}

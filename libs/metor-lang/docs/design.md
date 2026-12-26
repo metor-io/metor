@@ -442,6 +442,8 @@ Run from this directory. `uv` provides ty, ruff, and Python.
 | `cargo test -p metor-lang --features verify` | The same, with every call also run by the interpreter, and random programs |
 | `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code, and every function proven |
 | `just lang-check`, from the repository's root | Everything above, lints, each feature set, and whether `src/kernels.wasm` is stale |
+| `scripts/fuzz.sh [SECONDS]` | Any source, library, or manifest is refused or works, and an edit gives what a new compiler would |
+| `scripts/miri.sh` | The unsafe code beside a native pack, and the kernels' allocator, have no undefined behavior |
 | `uvx ty@1.5.0 check` | The samples type-check against our stubs |
 | `uv run --no-project -p 3.14 python -B check/test_samples.py` | The ported UBX, NAV-PVT, and dipole tests pass, with wrapping integers |
 | `uv run --no-project -p 3.14 python check/lsp.py` | What an editor shows |

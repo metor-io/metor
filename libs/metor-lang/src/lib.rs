@@ -24,6 +24,9 @@
     rustdoc::broken_intra_doc_links
 )]
 
+#[cfg(test)]
+#[path = "../kernels/src/arena.rs"]
+mod arena;
 #[cfg(feature = "compiler")]
 mod borrow;
 #[cfg(feature = "compiler")]

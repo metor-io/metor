@@ -168,3 +168,63 @@ fn kernel(name: &str) -> Option<*const ()> {
         _ => return None,
     })
 }
+
+#[cfg(all(test, feature = "run"))]
+mod tests {
+    use super::*;
+
+    /// Does what compiled code does with a context.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be from [`Context::enter`], and its table must have a
+    /// `transpose_f64` first.
+    unsafe fn compiled(context: *mut Context, out: &mut [f64; 6], from: &[f64; 6]) {
+        type Transpose = unsafe extern "C" fn(*mut f64, *const f64, usize, usize);
+        // SAFETY: the caller's contract. The fields are at these offsets, which
+        // is checked above.
+        unsafe {
+            let words = context.cast::<usize>();
+            assert_ne!(words.read(), usize::MAX);
+            let log = words.add(1).cast::<*mut u8>().read();
+            log.write(log.read() + 1);
+            let kernels = words.add(2).cast::<*const *const ()>().read();
+            let transpose: Transpose = std::mem::transmute(kernels.read());
+            transpose(out.as_mut_ptr(), from.as_ptr(), 2, 3);
+        }
+    }
+
+    #[test]
+    fn a_context_can_move_between_calls() {
+        let manifest = Manifest {
+            kernels: vec!["transpose_f64".into(), "inverse_f32".into()],
+            ..Manifest::default()
+        };
+        let mut log = [0_u8; 8];
+        let context = Context::new(&manifest, log.as_mut_ptr()).expect("they are there");
+        let mut contexts = vec![context];
+        let from = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        for _ in 0..3 {
+            let mut out = [0.0; 6];
+            let context = contexts.last_mut().expect("one");
+            // SAFETY: it was just entered, and its first kernel transposes.
+            unsafe { compiled(context.enter(), &mut out, &from) };
+            assert_eq!(out, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+            // Growing moves it.
+            let more = Context::new(&Manifest::default(), std::ptr::null_mut());
+            contexts.insert(0, more.expect("it needs none"));
+        }
+        drop(contexts);
+        assert_eq!(log[0], 3);
+    }
+
+    #[test]
+    fn a_missing_kernel_is_named() {
+        let manifest = Manifest {
+            kernels: vec!["transpose_f64".into(), "absent".into()],
+            ..Manifest::default()
+        };
+        let missing = Context::new(&manifest, std::ptr::null_mut()).expect_err("no such kernel");
+        assert_eq!(missing.name(), "absent");
+    }
+}

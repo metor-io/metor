@@ -496,6 +496,7 @@ mod tests {
     use super::*;
     use crate::Compiler;
     use crate::mir::Index;
+    use crate::syntax::Real;
     use crate::types::Int;
 
     const I32: Scalar = Scalar::Int(Int::I32);
@@ -535,6 +536,8 @@ mod tests {
     const BYTES: u32 = 3;
     const FLAG: u32 = 4;
     const POINTER: u32 = 5;
+    const LEN: u32 = 6;
+    const LAST: u32 = 7;
 
     fn run(body: Vec<Stmt<'_>>) -> Check {
         let compiler = Compiler::default();
@@ -544,6 +547,8 @@ mod tests {
             Local::Scalar(I32),
             Local::Memory { size: 16, align: 8 },
             Local::Scalar(Scalar::Bool),
+            Local::Pointer,
+            Local::Scalar(I32),
             Local::Pointer,
         ];
         let function = Function {
@@ -575,6 +580,57 @@ mod tests {
         place
     }
 
+    fn point(to: u32) -> Stmt<'static> {
+        let address = expr(Scalar::Address, ExprKind::Address(Place::local(BYTES)));
+        Stmt::Point { to, address }
+    }
+
+    fn view(view: u32) -> Stmt<'static> {
+        Stmt::Note(Note::View { view, stride: 4 })
+    }
+
+    fn copy(from: u32) -> Stmt<'static> {
+        Stmt::Copy {
+            to: Place::local(BYTES),
+            from: Place::local(BYTES).at(from),
+            size: 8,
+        }
+    }
+
+    fn call(to: Option<u32>, args: Vec<Arg>) -> Stmt<'static> {
+        Stmt::Call {
+            to: to.map(Place::local),
+            callee: Callee::Record,
+            args,
+        }
+    }
+
+    fn optional(tag: u32) -> Arg {
+        let place = Place::local(BYTES);
+        Arg::Optional { place, tag }
+    }
+
+    fn both(ty: Scalar, a: Expr, b: Expr) -> Expr {
+        expr(ty, ExprKind::Binary(Op::And, a, b))
+    }
+
+    #[test]
+    fn parameters_are_locals_with_a_borrow_each() {
+        let compiler = Compiler::default();
+        let mut function = Function {
+            locals: vec![Local::Scalar(I32)],
+            params: 1,
+            borrows: vec![Borrow::None],
+            result: None,
+            body: Vec::new(),
+        };
+        assert_eq!(check(&compiler.db, &function), Ok(()));
+        function.borrows.push(Borrow::None);
+        assert!(check(&compiler.db, &function).is_err());
+        function.params = 2;
+        assert!(check(&compiler.db, &function).is_err());
+    }
+
     #[test]
     fn sound_bodies_pass() {
         let bodies = [
@@ -594,6 +650,24 @@ mod tests {
                 give(int(0)),
             ],
             vec![give(load(I32, at(LENT, int(1), Some(int(2)))))],
+            // What a flag implies outlives an `if` that is not about it.
+            vec![
+                set(FLAG, test()),
+                when(flag(), vec![set(N, int(1))]),
+                when(test(), Vec::new()),
+                when(flag(), vec![give(n())]),
+                give(int(0)),
+            ],
+            // Side by side, and onto itself.
+            vec![copy(8), copy(0), give(int(0))],
+            vec![
+                point(POINTER),
+                set(LEN, int(1)),
+                view(POINTER),
+                give(int(0)),
+            ],
+            vec![call(Some(N), vec![optional(15)]), give(n())],
+            vec![set(FLAG, both(Scalar::Bool, test(), test())), give(int(0))],
             // Nothing goes on after this traps.
             vec![give(load(I32, at(LENT, int(9), Some(int(2)))))],
         ];
@@ -637,6 +711,29 @@ mod tests {
             (vec![give(test())], "not Int"),
             (vec![give(int(1 << 40))], "cannot be"),
             (vec![when(int(1), Vec::new()), give(int(0))], "not Bool"),
+            (
+                vec![Stmt::Point {
+                    to: POINTER,
+                    address: expr(Scalar::Address, ExprKind::Int(5)),
+                }],
+                "cannot be",
+            ),
+            (
+                vec![set(FLAG, expr(Scalar::Bool, ExprKind::Int(0)))],
+                "cannot be",
+            ),
+            (
+                vec![set(FLAG, expr(Scalar::Bool, ExprKind::Convert(int(1))))],
+                "cannot be",
+            ),
+            (
+                vec![{
+                    let ty = Scalar::Float(Float::F64);
+                    let one = expr(ty, ExprKind::Float(Real(1.0)));
+                    set(N, both(ty, one.clone(), one))
+                }],
+                "cannot be",
+            ),
             // Places.
             (vec![give(load(I32, far.clone()))], "4 bytes at 5"),
             (
@@ -648,16 +745,23 @@ mod tests {
                 "4 bytes at 8",
             ),
             (
-                vec![
-                    Stmt::Copy {
-                        to: Place::local(BYTES),
-                        from: Place::local(BYTES).at(4),
-                        size: 8,
-                    },
-                    give(int(0)),
-                ],
-                "overlaps",
+                vec![give(load(I32, at(LENT, int(5), Some(int(9)))))],
+                "4 bytes at 20",
             ),
+            (
+                vec![set(N, int(1)), give(load(I32, Place::local(N).at(4)))],
+                "part of scalar",
+            ),
+            (vec![copy(4), give(int(0))], "overlaps"),
+            (
+                vec![call(None, vec![optional(16)]), give(int(0))],
+                "17 bytes",
+            ),
+            (
+                vec![point(POINTER), view(POINTER), give(int(0))],
+                "read before",
+            ),
+            (vec![point(LAST), view(LAST), give(int(0))], "no local"),
             (vec![give(load(I32, Place::local(99)))], "no local"),
             // Control.
             (vec![Stmt::Break], "in no loop"),
