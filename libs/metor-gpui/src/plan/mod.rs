@@ -390,6 +390,8 @@ pub struct Plan<D: PlanDelegate> {
     pointer: Point<Pixels>,
     /// The plot's bounds at the last paint, in window coordinates.
     plot: Option<Bounds<Pixels>>,
+    /// The window's size, which the plot's is taken from until it has been painted.
+    window: gpui::Size<Pixels>,
     /// [`ui_scale`] at the last render.
     ui: f32,
     /// Whether the first layout has placed the view around today.
@@ -434,6 +436,7 @@ impl<D: PlanDelegate> Plan<D> {
             hover: Hover::default(),
             pointer: Point::default(),
             plot: None,
+            window: size(px(1080.0), px(640.0)),
             ui: 1.0,
             placed: false,
             zoom: 0.0,
@@ -679,11 +682,17 @@ impl<D: PlanDelegate> Plan<D> {
     }
 
     fn plot_width(&self) -> f32 {
-        self.plot.map_or(800.0, |b| f32::from(b.size.width))
+        self.plot.map_or_else(
+            || (f32::from(self.window.width) - self.label_width * self.ui).max(0.0),
+            |b| f32::from(b.size.width),
+        )
     }
 
     fn plot_height(&self) -> f32 {
-        self.plot.map_or(600.0, |b| f32::from(b.size.height))
+        self.plot.map_or_else(
+            || (f32::from(self.window.height) - RULER_HEIGHT * self.ui).max(0.0),
+            |b| f32::from(b.size.height),
+        )
     }
 
     /// The plot x of the left edge of day `d`.
@@ -1938,10 +1947,10 @@ impl<D: PlanDelegate> Render for Plan<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.before_render(cx);
         self.ui = ui_scale(window);
+        self.window = window.viewport_size();
         if !self.placed {
             self.placed = true;
-            let width = f32::from(window.viewport_size().width) - self.label_width * self.ui;
-            self.left = day(self.today) as f32 - width.max(0.0) / self.day_width() / 4.0;
+            self.left = day(self.today) as f32 - self.plot_width() / self.day_width() / 4.0;
         }
         self.step_travel(window);
         self.clamp();

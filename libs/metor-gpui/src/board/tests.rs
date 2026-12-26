@@ -418,7 +418,10 @@ fn a_dropped_card_starts_from_the_preview(cx: &mut gpui::TestAppContext) {
     let pose = h.read(|b| b.landing_from(&0, (0, 1))).unwrap();
     // Held 10px below its middle, where the drag began, and let go over the middle of place 2.
     let m = Metrics::new(geometry::COLUMN_WIDTH, CARD_HEIGHT, 1.0);
-    assert!((pose.top + 10.0 - m.card_top(0.0, 2)).abs() < 1.0, "{pose:?}");
+    assert!(
+        (pose.top + 10.0 - m.card_top(0.0, 2)).abs() < 1.0,
+        "{pose:?}"
+    );
     assert!((pose.x + 10.0).abs() < 1.0, "{pose:?}");
 }
 
