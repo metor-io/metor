@@ -209,7 +209,8 @@ impl BlockAssembler {
         mut on_full: impl FnMut(HeardBlock),
     ) {
         let origin = *self.origin.get_or_insert(start_time);
-        let elapsed_nanos = (i128::from(start_time.as_nanos()) - i128::from(origin.as_nanos())).max(0);
+        let elapsed_nanos =
+            (i128::from(start_time.as_nanos()) - i128::from(origin.as_nanos())).max(0);
         let sample_nanos = i128::from(SAMPLE_NANOS);
         let mut first_sample =
             u64::try_from((elapsed_nanos + sample_nanos / 2) / sample_nanos).unwrap_or(u64::MAX);

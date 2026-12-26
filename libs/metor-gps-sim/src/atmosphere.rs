@@ -116,8 +116,8 @@ impl Klobuchar {
         if receiver.altitude_m <= ORBIT_START_M {
             return self.ground_delay_s(receiver, look, epoch);
         }
-        let from_orbit =
-            self.overhead_delay_s(receiver, epoch) * slant_fraction(receiver.altitude_m, look.elevation_rad);
+        let from_orbit = self.overhead_delay_s(receiver, epoch)
+            * slant_fraction(receiver.altitude_m, look.elevation_rad);
         if receiver.altitude_m >= ORBIT_START_M + ORBIT_BLEND_M {
             return from_orbit;
         }
@@ -133,8 +133,8 @@ impl Klobuchar {
         // Angles here are in semicircles, matching IS-GPS-200.
         let elevation = look.elevation_rad.max(0.0) / GPS_PI;
         let psi = 0.0137 / (elevation + 0.11) - 0.022;
-        let pierce_lat = (receiver.latitude_rad / GPS_PI + psi * look.azimuth_rad.cos())
-            .clamp(-0.416, 0.416);
+        let pierce_lat =
+            (receiver.latitude_rad / GPS_PI + psi * look.azimuth_rad.cos()).clamp(-0.416, 0.416);
         let pierce_lon = receiver.longitude_rad / GPS_PI
             + psi * look.azimuth_rad.sin() / (pierce_lat * GPS_PI).cos();
         let obliquity = 1.0 + 16.0 * (0.53 - elevation).powi(3);

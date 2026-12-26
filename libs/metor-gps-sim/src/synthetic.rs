@@ -57,7 +57,11 @@ impl Broadcast {
             klobuchar,
             utc: synthetic_utc(start),
             ephemerides: reference_times(start, span.end)
-                .flat_map(|toe| Prn::all().zip(SLOTS).map(move |slot| synthetic_ephemeris(slot, toe)))
+                .flat_map(|toe| {
+                    Prn::all()
+                        .zip(SLOTS)
+                        .map(move |slot| synthetic_ephemeris(slot, toe))
+                })
                 .collect(),
         }
     }
@@ -88,7 +92,10 @@ fn synthetic_utc(epoch: Epoch) -> UtcParams {
     }
 }
 
-fn synthetic_ephemeris((prn, (node_deg, latitude_deg)): (Prn, (f64, f64)), toe: Epoch) -> Ephemeris {
+fn synthetic_ephemeris(
+    (prn, (node_deg, latitude_deg)): (Prn, (f64, f64)),
+    toe: Epoch,
+) -> Ephemeris {
     let elapsed = (toe - Epoch::from_time_of_week(REFERENCE_WEEK, 0, TimeScale::GPST)).to_seconds();
     let (_, nanos) = toe.to_time_of_week();
     let longitude = (node_deg - GREENWICH_RA_DEG).to_radians()
@@ -227,7 +234,11 @@ mod tests {
             let broadcast = synthetic(start);
             assert_eq!(broadcast.utc.leap_seconds, leap_seconds, "week {week}");
             for t in [start, start + 1.days()] {
-                assert!(broadcast.nearest_ephemeris(Prn::new(1).unwrap(), t).is_some());
+                assert!(
+                    broadcast
+                        .nearest_ephemeris(Prn::new(1).unwrap(), t)
+                        .is_some()
+                );
             }
             for eph in &broadcast.ephemerides {
                 assert!(eph.m0.abs() <= PI && eph.omega0.abs() <= PI);

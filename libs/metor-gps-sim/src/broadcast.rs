@@ -92,7 +92,11 @@ mod tests {
     fn test_nearest_refuses_a_stale_ephemeris() {
         let broadcast = two_ephemerides();
         let toe = broadcast.ephemerides[0].toe;
-        assert!(broadcast.nearest_ephemeris(prn(1), toe + 4.hours()).is_some());
+        assert!(
+            broadcast
+                .nearest_ephemeris(prn(1), toe + 4.hours())
+                .is_some()
+        );
         let late = toe + 4.hours() + 1.seconds();
         assert_eq!(broadcast.nearest_ephemeris(prn(1), late), None);
         assert_eq!(broadcast.nearest_ephemeris(prn(2), toe), None);

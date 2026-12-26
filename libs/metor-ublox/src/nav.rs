@@ -98,10 +98,12 @@ impl Pvt {
     /// Returns [`DecodeError::InvalidPvtLength`] if `payload.len() != 92`.
     pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
         let payload: &[u8; NAV_PVT_LEN] =
-            payload.try_into().map_err(|_| DecodeError::InvalidPvtLength {
-                got: payload.len(),
-                expected: NAV_PVT_LEN,
-            })?;
+            payload
+                .try_into()
+                .map_err(|_| DecodeError::InvalidPvtLength {
+                    got: payload.len(),
+                    expected: NAV_PVT_LEN,
+                })?;
         let read_u16 = |at: usize| u16::from_le_bytes([payload[at], payload[at + 1]]);
         let read_u32 = |at: usize| {
             u32::from_le_bytes([
@@ -458,9 +460,6 @@ mod tests {
             NavSat::decode(&[0, 0, 0, 0, 2, 0, 0, 0]).unwrap_err(),
             DecodeError::UnsupportedSatVersion(2)
         );
-        assert_eq!(
-            NavSat::decode(&[0, 0, 0, 0, 1, 0, 0, 0]).unwrap().len(),
-            0
-        );
+        assert_eq!(NavSat::decode(&[0, 0, 0, 0, 1, 0, 0, 0]).unwrap().len(), 0);
     }
 }

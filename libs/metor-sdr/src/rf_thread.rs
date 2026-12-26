@@ -140,7 +140,8 @@ impl RfThread {
         let to_self = inputs.clone();
         let reports = report.clone();
         let worker = Worker::spawn("rf", move |stop| {
-            let (radio, monitor) = open().map_err(|error| RfThreadError::Open(error.to_string()))?;
+            let (radio, monitor) =
+                open().map_err(|error| RfThreadError::Open(error.to_string()))?;
             let sender = Sender::new(radio, plan);
             let _watch = Worker::spawn("rf-watch", move |stop| watch(monitor, &to_self, stop))
                 .map_err(RfThreadError::SpawnWatch)?;
@@ -282,7 +283,8 @@ impl Queue {
 
     /// Pops the block matching `due`, discarding earlier blocks or blocks from other runs.
     fn take(&mut self, due: &NextBlock) -> Option<QueuedBlock> {
-        let stale = |block: &QueuedBlock| block.run != due.run || block.first_sample < due.first_sample;
+        let stale =
+            |block: &QueuedBlock| block.run != due.run || block.first_sample < due.first_sample;
         while self.blocks.front().is_some_and(stale) {
             if let Some(old) = self.blocks.pop_front() {
                 self.release(old);

@@ -160,7 +160,9 @@ impl ClockReading {
 
     /// Estimated wall time halfway through the query, anchored at `after.wall`.
     const fn wall_midpoint(&self) -> WallTime {
-        self.after.wall.saturating_sub_nanos(self.round_trip_nanos() / 2)
+        self.after
+            .wall
+            .saturating_sub_nanos(self.round_trip_nanos() / 2)
     }
 
     /// Signed offset `after.wall - after.steady` in nanoseconds.

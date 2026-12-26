@@ -76,7 +76,8 @@ pub(crate) struct Check {
 
 impl Check {
     pub(crate) fn new(limits: Limits) -> Result<Self, MakeError> {
-        let score = Score::try_new(limits).map_err(|error| ParamError::Decode(error.to_string()))?;
+        let score =
+            Score::try_new(limits).map_err(|error| ParamError::Decode(error.to_string()))?;
         Ok(Self {
             score,
             truth_ecef: None,
@@ -119,7 +120,11 @@ impl Check {
         let (mut matched, mut total_error_db) = (0u32, 0.0);
         self.strangers = sky.others;
         for received in heard {
-            match self.simulated_sky.iter().find(|sim| sim.prn == received.prn) {
+            match self
+                .simulated_sky
+                .iter()
+                .find(|sim| sim.prn == received.prn)
+            {
                 Some(sim) => {
                     matched += 1;
                     total_error_db += received.cn0_db_hz - sim.cn0_db_hz;

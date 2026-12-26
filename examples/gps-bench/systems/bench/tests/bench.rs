@@ -7,10 +7,10 @@ use std::time::Duration;
 use gps_bench_systems::GpsBench;
 use metor_fsw_3::coordinator::{Clock, Coordinator, CoordinatorConfig};
 use metor_fsw_3::{FrameMap, Input, Output, Timestamp, system};
+use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
 use metor_gps_sim::{Geodetic, Vec3};
 use metor_gps_sim_contracts::{GpsSky, GpsTruth, Satellite};
 use metor_sdr_contracts::RadioState;
-use metor_gnss_contracts::{GnssFix, GnssSatellite, GnssSky};
 use serde_json::{Value, json};
 
 /// The cycle period (µs).

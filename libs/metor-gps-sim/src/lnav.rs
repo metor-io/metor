@@ -245,7 +245,10 @@ fn accuracy_index(accuracy_m: f64) -> u8 {
         2.4, 3.4, 4.85, 6.85, 9.65, 13.65, 24.0, 48.0, 96.0, 192.0, 384.0, 768.0, 1536.0, 3072.0,
         6144.0,
     ];
-    LIMITS.iter().take_while(|&&limit| accuracy_m > limit).count() as u8
+    LIMITS
+        .iter()
+        .take_while(|&&limit| accuracy_m > limit)
+        .count() as u8
 }
 
 /// Reference time of week in units of 16 s (exact integer nanosecond division).

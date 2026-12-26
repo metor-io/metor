@@ -104,7 +104,9 @@ impl RadioParams {
             return Err(RadioParamsError::FrequencyOutOfRange(self.frequency_hz));
         }
         if !RECEIVE_GAIN_DB.contains(&self.receive_gain_db) {
-            return Err(RadioParamsError::ReceiveGainOutOfRange(self.receive_gain_db));
+            return Err(RadioParamsError::ReceiveGainOutOfRange(
+                self.receive_gain_db,
+            ));
         }
         Ok(PowerPlan::new(
             Db(self.attenuation_db),

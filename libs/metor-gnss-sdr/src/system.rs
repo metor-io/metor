@@ -160,7 +160,9 @@ impl GnssSdr {
         let ports = sockets.udp_ports().map_err(|error| error.to_string())?;
         let program = Program {
             path: params.program.clone(),
-            config: params.render_config(ports).map_err(|error| error.to_string())?,
+            config: params
+                .render_config(ports)
+                .map_err(|error| error.to_string())?,
         };
         let runner =
             Runner::start(program).map_err(|error| format!("GNSS-SDR could not start: {error}"))?;
@@ -241,9 +243,9 @@ impl GnssSdr {
         out: &mut Output<GnssSdrStatus>,
         sky: &mut Output<GnssSky>,
     ) {
-        let due = self.last_reported.is_none_or(|last| {
-            now.0 < last.0 || now.0.saturating_sub(last.0) >= REPORT_PERIOD_US
-        });
+        let due = self
+            .last_reported
+            .is_none_or(|last| now.0 < last.0 || now.0.saturating_sub(last.0) >= REPORT_PERIOD_US);
         if !due {
             return;
         }

@@ -65,7 +65,9 @@ where
     table
 }
 
-fn open_b200(params: &RadioParams) -> Result<OpenedRadio<B200, B200Monitor, B200Receiver>, UhdError> {
+fn open_b200(
+    params: &RadioParams,
+) -> Result<OpenedRadio<B200, B200Monitor, B200Receiver>, UhdError> {
     let mut options = B200Options::new(params.frequency_hz);
     if let Some(serial) = &params.serial {
         options = options.with_serial(serial.clone());

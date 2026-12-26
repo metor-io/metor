@@ -105,10 +105,7 @@ impl Antenna {
         Self {
             lever_arm: Vec3::from_buf([0.0; 3]),
             boresight: Vec3::from_buf([0.0, 0.0, 1.0]),
-            gain: GainPattern(vec![
-                GainPoint::new(0.0, 0.0),
-                GainPoint::new(PI, 0.0),
-            ]),
+            gain: GainPattern(vec![GainPoint::new(0.0, 0.0), GainPoint::new(PI, 0.0)]),
         }
     }
 
@@ -144,8 +141,7 @@ impl Antenna {
     pub(crate) fn gain_along(&self, pose: &AntennaPose, line_of_sight_ecef: Vec3) -> Option<f64> {
         let length: f64 = line_of_sight_ecef.norm().into_buf();
         let along: f64 = pose.boresight_ecef.dot(&line_of_sight_ecef).into_buf();
-        self.gain
-            .gain_at((along / length).clamp(-1.0, 1.0).acos())
+        self.gain.gain_at((along / length).clamp(-1.0, 1.0).acos())
     }
 }
 
@@ -172,14 +168,10 @@ impl GainPattern {
     /// [`GainPatternError::NonFiniteGain`] if any gain value is non-finite.
     pub fn new(points: impl IntoIterator<Item = GainPoint>) -> Result<Self, GainPatternError> {
         let points: Vec<GainPoint> = points.into_iter().collect();
-        let starts_at_zero = points
-            .first()
-            .is_some_and(|p| p.off_boresight_rad == 0.0);
-        let ends_by_pi = points
-            .last()
-            .is_some_and(|p| p.off_boresight_rad <= PI);
-        let strictly_increasing = points
-            .is_sorted_by(|a, b| a.off_boresight_rad < b.off_boresight_rad);
+        let starts_at_zero = points.first().is_some_and(|p| p.off_boresight_rad == 0.0);
+        let ends_by_pi = points.last().is_some_and(|p| p.off_boresight_rad <= PI);
+        let strictly_increasing =
+            points.is_sorted_by(|a, b| a.off_boresight_rad < b.off_boresight_rad);
         if !(starts_at_zero && ends_by_pi && strictly_increasing) {
             return Err(GainPatternError::InvalidAngles);
         }
@@ -247,7 +239,10 @@ mod tests {
             ([0.0, 0.0, 1.0], [8.0, 21.0, 33.0]),
         ];
         for (axis, expected) in cases {
-            let pos = antenna.pose(&turned(axis, FRAC_PI_2)).position_ecef.into_buf();
+            let pos = antenna
+                .pose(&turned(axis, FRAC_PI_2))
+                .position_ecef
+                .into_buf();
             for (found, expected) in pos.into_iter().zip(expected) {
                 assert_abs_diff_eq!(found, expected, epsilon = 1e-12);
             }
@@ -257,9 +252,8 @@ mod tests {
     #[test]
     fn test_boresight_turns_with_the_vehicle() {
         let antenna = Antenna::new(v3([0.0; 3]), v3([0.0, 0.0, 5.0]), hemisphere()).unwrap();
-        let gain = |axis, angle, line| {
-            antenna.gain_along(&antenna.pose(&turned(axis, angle)), v3(line))
-        };
+        let gain =
+            |axis, angle, line| antenna.gain_along(&antenna.pose(&turned(axis, angle)), v3(line));
         let up = [0.0, 0.0, 2e7];
         assert_abs_diff_eq!(gain([1.0, 0.0, 0.0], 0.0, up).unwrap(), 4.0);
         assert_eq!(gain([1.0, 0.0, 0.0], PI, up), None);

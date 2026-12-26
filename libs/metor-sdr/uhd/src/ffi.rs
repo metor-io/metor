@@ -343,12 +343,15 @@ impl Usrp {
         let guard = self.lock();
         // SAFETY: `guard.handle` is a live USRP handle protected by the mutex.
         let code = unsafe { (guard.api.usrp_set_tx_rate)(guard.handle, rate_hz, FIRST_CHANNEL) };
-        guard.api.check_usrp(guard.handle, "usrp_set_tx_rate", code)?;
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_set_tx_rate", code)?;
         let mut got = 0.0;
         // SAFETY: `guard.handle` is live and `got` is a valid out-pointer.
-        let code =
-            unsafe { (guard.api.usrp_get_tx_rate)(guard.handle, FIRST_CHANNEL, &mut got) };
-        guard.api.check_usrp(guard.handle, "usrp_get_tx_rate", code)?;
+        let code = unsafe { (guard.api.usrp_get_tx_rate)(guard.handle, FIRST_CHANNEL, &mut got) };
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_get_tx_rate", code)?;
         ensure_within_tolerance("sample rate", rate_hz, got, 1e-3)
     }
 
@@ -361,14 +364,22 @@ impl Usrp {
         let code = unsafe {
             (guard.api.usrp_set_tx_freq)(guard.handle, &mut request, FIRST_CHANNEL, &mut result)
         };
-        guard.api.check_usrp(guard.handle, "usrp_set_tx_freq", code)?;
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_set_tx_freq", code)?;
         let mut got = 0.0;
         // SAFETY: `guard.handle` is live and `got` is a valid out-pointer.
-        let code =
-            unsafe { (guard.api.usrp_get_tx_freq)(guard.handle, FIRST_CHANNEL, &mut got) };
-        guard.api.check_usrp(guard.handle, "usrp_get_tx_freq", code)?;
+        let code = unsafe { (guard.api.usrp_get_tx_freq)(guard.handle, FIRST_CHANNEL, &mut got) };
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_get_tx_freq", code)?;
         ensure_within_tolerance("frequency", frequency_hz, got, 1.0)?;
-        ensure_within_tolerance("carrier", frequency_hz + lo_offset_hz, result.actual_rf_freq, 1e3)
+        ensure_within_tolerance(
+            "carrier",
+            frequency_hz + lo_offset_hz,
+            result.actual_rf_freq,
+            1e3,
+        )
     }
 
     pub(crate) fn set_bandwidth(&self, bandwidth_hz: f64) -> Result<(), UhdError> {
@@ -398,7 +409,9 @@ impl Usrp {
         // SAFETY: `guard.handle` is live, `all` is static NUL-terminated, and `got` is writable.
         let code =
             unsafe { (guard.api.usrp_get_tx_gain)(guard.handle, FIRST_CHANNEL, all, &mut got) };
-        guard.api.check_usrp(guard.handle, "usrp_get_tx_gain", code)?;
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_get_tx_gain", code)?;
         Ok(got)
     }
 
@@ -409,7 +422,9 @@ impl Usrp {
         let code = unsafe {
             (guard.api.usrp_get_time_now)(guard.handle, FIRST_CHANNEL, &mut seconds, &mut fraction)
         };
-        guard.api.check_usrp(guard.handle, "usrp_get_time_now", code)?;
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_get_time_now", code)?;
         Ok(Time { seconds, fraction })
     }
 
@@ -440,14 +455,7 @@ impl Usrp {
         let (has_time, start_of_burst, end_of_burst) = (false, false, false);
         // SAFETY: `middle` is a valid out-pointer.
         let code = unsafe {
-            (api.tx_metadata_make)(
-                &mut middle,
-                has_time,
-                0,
-                0.0,
-                start_of_burst,
-                end_of_burst,
-            )
+            (api.tx_metadata_make)(&mut middle, has_time, 0, 0.0, start_of_burst, end_of_burst)
         };
         api.check_global("tx_metadata_make", code)?;
         streamer.middle = middle;
@@ -507,12 +515,15 @@ impl Usrp {
         let code = unsafe {
             (guard.api.usrp_set_rx_freq)(guard.handle, &mut request, FIRST_CHANNEL, &mut result)
         };
-        guard.api.check_usrp(guard.handle, "usrp_set_rx_freq", code)?;
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_set_rx_freq", code)?;
         let mut got = 0.0;
         // SAFETY: `guard.handle` is live and `got` is a valid out-pointer.
-        let code =
-            unsafe { (guard.api.usrp_get_rx_freq)(guard.handle, FIRST_CHANNEL, &mut got) };
-        guard.api.check_usrp(guard.handle, "usrp_get_rx_freq", code)?;
+        let code = unsafe { (guard.api.usrp_get_rx_freq)(guard.handle, FIRST_CHANNEL, &mut got) };
+        guard
+            .api
+            .check_usrp(guard.handle, "usrp_get_rx_freq", code)?;
         ensure_within_tolerance("receive frequency", frequency_hz, got, 1.0)
     }
 
@@ -808,9 +819,8 @@ impl RxStreamer {
         self.api.check_global("rx_metadata_error_code", code)?;
         let (mut seconds, mut fraction) = (0 as libc::time_t, 0.0);
         // SAFETY: `self.metadata` is live; `seconds` and `fraction` are writable out-pointers.
-        let code = unsafe {
-            (self.api.rx_metadata_time_spec)(self.metadata, &mut seconds, &mut fraction)
-        };
+        let code =
+            unsafe { (self.api.rx_metadata_time_spec)(self.metadata, &mut seconds, &mut fraction) };
         self.api.check_global("rx_metadata_time_spec", code)?;
         Ok(RawRxRead {
             samples: read,

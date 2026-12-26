@@ -229,8 +229,12 @@ struct Tone {
 
 impl Tone {
     fn samples_to_wrap(&self) -> usize {
-        usize::try_from(PERIOD_FIXED.saturating_sub(self.code).div_ceil(self.code_step))
-            .unwrap_or(usize::MAX)
+        usize::try_from(
+            PERIOD_FIXED
+                .saturating_sub(self.code)
+                .div_ceil(self.code_step),
+        )
+        .unwrap_or(usize::MAX)
     }
 
     /// Advances by `samples` and returns `true` if the C/A code period wrapped.

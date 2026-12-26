@@ -199,7 +199,11 @@ impl Sky {
     }
 
     /// Decodes an `Observables` UDP datagram and records tracked satellites.
-    pub(crate) fn ingest(&mut self, packet: &[u8], now: Timestamp) -> Result<(), PacketDecodeError> {
+    pub(crate) fn ingest(
+        &mut self,
+        packet: &[u8],
+        now: Timestamp,
+    ) -> Result<(), PacketDecodeError> {
         if packet.is_empty() {
             return Err(PacketDecodeError::Empty);
         }
@@ -232,9 +236,8 @@ impl Sky {
     /// Removes satellites last observed more than [`SATELLITE_TTL_US`] before
     /// `now`, or observed in the future after a host clock rollback.
     pub(crate) fn prune_stale(&mut self, now: Timestamp) {
-        let is_recent = |at: Timestamp| {
-            now.0 >= at.0 && now.0.saturating_sub(at.0) <= SATELLITE_TTL_US
-        };
+        let is_recent =
+            |at: Timestamp| now.0 >= at.0 && now.0.saturating_sub(at.0) <= SATELLITE_TTL_US;
         self.gps.retain(|_, tracked| is_recent(tracked.last_seen));
         self.others.retain(|_, at| is_recent(*at));
     }

@@ -36,7 +36,9 @@ pub enum LimitsError {
 impl fmt::Display for LimitsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonPositive { field, value } => write!(f, "`{field}` must be positive, not {value}"),
+            Self::NonPositive { field, value } => {
+                write!(f, "`{field}` must be positive, not {value}")
+            }
             Self::UsualExceedsMax {
                 usual_error,
                 max_error,

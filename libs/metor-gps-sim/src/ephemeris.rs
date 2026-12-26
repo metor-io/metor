@@ -128,8 +128,7 @@ impl Ephemeris {
         let latitude = phi + self.cus * sin_2phi + self.cuc * cos_2phi;
         let radius = a * (1.0 - e * cos_e) + self.crs * sin_2phi + self.crc * cos_2phi;
         let incl = self.i0 + self.i_dot * tk + self.cis * sin_2phi + self.cic * cos_2phi;
-        let node = self.omega0
-            + (self.omega_dot - EARTH_ROTATION_RATE_RAD_S) * tk
+        let node = self.omega0 + (self.omega_dot - EARTH_ROTATION_RATE_RAD_S) * tk
             - EARTH_ROTATION_RATE_RAD_S * self.toe_seconds_of_week();
 
         let (sin_u, cos_u) = latitude.sin_cos();
@@ -162,7 +161,11 @@ mod tests {
     #[test]
     fn test_orbits_have_the_right_radius() {
         for eph in &reference::broadcast().ephemerides {
-            let radius: f64 = eph.state_before(eph.toe, 0.0).position_ecef.norm().into_buf();
+            let radius: f64 = eph
+                .state_before(eph.toe, 0.0)
+                .position_ecef
+                .norm()
+                .into_buf();
             assert!((2.60e7..2.72e7).contains(&radius), "{}: {radius}", eph.prn);
         }
     }

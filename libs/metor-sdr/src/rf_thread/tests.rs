@@ -92,9 +92,10 @@ impl Rig {
         let mark = report.and_then(|report| report.mark);
         if let Some(mark) = mark.filter(|_| self.feed) {
             while let Some(next) = self.scheduler.next_block(mark, now.wall) {
-                let _ = self
-                    .rf
-                    .queue(queued(next.run.get(), next.first_sample / BLOCK_SAMPLES as u64));
+                let _ = self.rf.queue(queued(
+                    next.run.get(),
+                    next.first_sample / BLOCK_SAMPLES as u64,
+                ));
             }
         }
         thread::sleep(Duration::from_millis(10));

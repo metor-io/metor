@@ -147,7 +147,10 @@ mod tests {
             let error = params
                 .render_config(UdpPorts { fix: 1, sky: 2 })
                 .unwrap_err();
-            assert!(matches!(error, GnssSdrParamsError::DopplerOutOfRange { .. }));
+            assert!(matches!(
+                error,
+                GnssSdrParamsError::DopplerOutOfRange { .. }
+            ));
             assert!(error.to_string().contains("doppler_max_hz"), "{error}");
         }
     }

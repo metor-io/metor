@@ -13,7 +13,9 @@ fn gather(reads: &[(i64, usize)]) -> Vec<HeardBlock> {
     let mut full = Vec::new();
     for (read, &(at, count)) in reads.iter().enumerate() {
         let samples = vec![ScriptedReceiver::sample(read as i16); count];
-        assembler.push(RadioTime::from_nanos(at), &samples, |block| full.push(block));
+        assembler.push(RadioTime::from_nanos(at), &samples, |block| {
+            full.push(block)
+        });
     }
     full
 }

@@ -48,7 +48,8 @@ impl Ublox {
         let settings = Settings::from_params(&params)
             .map_err(|error| ParamError::Decode(error.to_string()))?;
         Ok(Self {
-            quiet_timeout: MIN_QUIET_TIMEOUT.max(3 * Duration::from_millis(params.period_ms.into())),
+            quiet_timeout: MIN_QUIET_TIMEOUT
+                .max(3 * Duration::from_millis(params.period_ms.into())),
             deframer: Deframer::new(),
             rx: Some(io.alloc(MAX_PUSH_LEN)?),
             tx: Some(io.alloc(settings.max_message_len())?),
@@ -216,7 +217,8 @@ impl PortReader<'_, '_, '_> {
                 }
             }
             while let Some(message) = self.deframer.next_message() {
-                self.outputs.handle_message(self.link, &message, self.seq.now());
+                self.outputs
+                    .handle_message(self.link, &message, self.seq.now());
             }
         }
         self.link.mark_lost();

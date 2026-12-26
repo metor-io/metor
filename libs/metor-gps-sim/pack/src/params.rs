@@ -217,8 +217,7 @@ impl GpsSimParams {
         if !(self.cn0.is_finite() && (-100.0..=100.0).contains(&self.cn0)) {
             return Err(GpsSimParamsError::InvalidCn0(self.cn0));
         }
-        if !(self.elevation_mask_deg.is_finite()
-            && (0.0..90.0).contains(&self.elevation_mask_deg))
+        if !(self.elevation_mask_deg.is_finite() && (0.0..90.0).contains(&self.elevation_mask_deg))
         {
             return Err(GpsSimParamsError::InvalidElevationMask(
                 self.elevation_mask_deg,
@@ -282,8 +281,8 @@ impl AntennaParams {
 }
 
 fn parse_start_epoch(text: &str) -> Result<Epoch, GpsSimParamsError> {
-    let start =
-        Epoch::from_str(text).map_err(|error| GpsSimParamsError::InvalidStart(error.to_string()))?;
+    let start = Epoch::from_str(text)
+        .map_err(|error| GpsSimParamsError::InvalidStart(error.to_string()))?;
     let nanos = start.to_gpst_duration().total_nanoseconds();
     if nanos < 0 {
         return Err(GpsSimParamsError::BeforeGpsEpoch(text.into()));

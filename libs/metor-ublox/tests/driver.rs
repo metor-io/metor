@@ -65,10 +65,7 @@ impl Receiver {
         self.listen();
         if Instant::now() >= self.next_fix {
             self.next_fix = Instant::now() + PERIOD;
-            let restarted = self
-                .heard
-                .iter()
-                .any(|(id, _)| *id == MessageId::CFG_RST);
+            let restarted = self.heard.iter().any(|(id, _)| *id == MessageId::CFG_RST);
             let tow = if restarted { FRESH } else { STALE };
             self.say(MessageId::NAV_PVT, &pvt(tow));
             self.say(MessageId::NAV_SAT, &sat());

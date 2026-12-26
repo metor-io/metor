@@ -145,7 +145,11 @@ mod tests {
         let block = signal.next_block(late, &next);
         assert!(!block.valid);
         assert_eq!((block.run.get(), block.first_sample), (2, 8_000));
-        assert!(signal.next_block(WallTime::from_nanos(50 * MS), &next).valid);
+        assert!(
+            signal
+                .next_block(WallTime::from_nanos(50 * MS), &next)
+                .valid
+        );
     }
 
     #[test]

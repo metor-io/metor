@@ -51,7 +51,9 @@ impl TryFrom<u64> for MuteCode {
 }
 
 /// A millisecond of complex baseband samples.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq, Eq,
+)]
 #[repr(C)]
 #[frame(name = "iq_block")]
 #[fsw(depth = 8)]
@@ -130,7 +132,9 @@ impl RadioState {
 }
 
 /// Operator arming heartbeat indicating RF should remain enabled.
-#[derive(Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Frame, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq, Eq,
+)]
 #[repr(C)]
 #[frame(name = "rf_enable")]
 pub struct RfEnable {

@@ -11,7 +11,10 @@ pub const EARTH_MU: f64 = 3.986005e14;
 /// WGS84 Earth rotation rate (rad/s), as specified in IS-GPS-200.
 pub const EARTH_ROTATION_RATE_RAD_S: f64 = 7.292_115_146_7e-5;
 /// Value of π defined by IS-GPS-200 for broadcast navigation computations.
-#[expect(clippy::approx_constant, reason = "IS-GPS-200 specifies this truncated value")]
+#[expect(
+    clippy::approx_constant,
+    reason = "IS-GPS-200 specifies this truncated value"
+)]
 pub const GPS_PI: f64 = 3.141_592_653_589_8;
 /// Relativistic clock correction constant $F = -2\sqrt{\mu}/c^2$ (s/√m).
 pub const RELATIVISTIC_CLOCK_FACTOR: f64 = -4.442807633e-10;

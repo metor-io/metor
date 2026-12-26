@@ -306,7 +306,10 @@ fn check_strengths(heard: &Strengths, sent: &Strengths) {
         assert!(errors.len() >= 10, "{prn}: only {} samples", errors.len());
         let mean = errors.iter().sum::<f64>() / errors.len() as f64;
         let rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
-        println!("{prn}: {mean:+.1} dB mean, {rms:.1} dB rms over {} s", errors.len());
+        println!(
+            "{prn}: {mean:+.1} dB mean, {rms:.1} dB rms over {} s",
+            errors.len()
+        );
         assert!(mean.abs() < CN0_TOLERANCE, "{prn}: {mean:+.1} dB mean");
         assert!(rms < CN0_TOLERANCE * 1.5, "{prn}: {rms:.1} dB rms");
     }

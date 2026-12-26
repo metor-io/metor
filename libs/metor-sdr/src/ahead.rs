@@ -34,7 +34,8 @@ impl Mark {
 
     /// Returns the first block starting at or after `sample` that leaves strictly after `time`.
     fn first_after(&self, sample: u64, time: WallTime) -> u64 {
-        let late = i128::from(time.as_nanos()) - i128::from(self.departure_time_of(sample).as_nanos());
+        let late =
+            i128::from(time.as_nanos()) - i128::from(self.departure_time_of(sample).as_nanos());
         if late < 0 {
             return sample;
         }
@@ -75,7 +76,8 @@ impl BlockScheduler {
         };
         let first_sample = mark.first_after(owed, now);
         let leaves_at = mark.departure_time_of(first_sample);
-        if i128::from(leaves_at.as_nanos()) >= i128::from(now.as_nanos()) + i128::from(self.lead_nanos)
+        if i128::from(leaves_at.as_nanos())
+            >= i128::from(now.as_nanos()) + i128::from(self.lead_nanos)
         {
             return None;
         }
@@ -150,6 +152,9 @@ mod tests {
         assert_eq!(due(&mut scheduler, mark, 103), (4..43).collect::<Vec<_>>());
         let mark = self::mark(1, 100 * BLOCK, 200);
         assert_eq!(due(&mut scheduler, mark, 103), [] as [u64; 0]);
-        assert_eq!(due(&mut scheduler, mark, 210), (111..150).collect::<Vec<_>>());
+        assert_eq!(
+            due(&mut scheduler, mark, 210),
+            (111..150).collect::<Vec<_>>()
+        );
     }
 }

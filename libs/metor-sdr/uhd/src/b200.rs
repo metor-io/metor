@@ -10,7 +10,9 @@ use metor_sdr::radio::{Monitor, RadioError, RadioEvent, Receiver, RxRead, Transm
 use metor_sdr::timebase::RadioTime;
 use metor_sdr::{Iq16, SAMPLE_RATE_HZ};
 
-use crate::ffi::{EventCode, Part, RawRxRead, ReadCode, RxConfig, RxStreamer, Streamer, Time, UhdError, Usrp};
+use crate::ffi::{
+    EventCode, Part, RawRxRead, ReadCode, RxConfig, RxStreamer, Streamer, Time, UhdError, Usrp,
+};
 
 /// Local oscillator offset (Hz) so DC/LO leakage falls outside the baseband signal.
 const CARRIER_OFFSET_HZ: f64 = 5e6;
@@ -347,8 +349,8 @@ impl From<Time> for RadioTime {
 impl From<RadioTime> for Time {
     fn from(radio: RadioTime) -> Self {
         let nanos = radio.as_nanos();
-        let seconds = libc::time_t::try_from(nanos.div_euclid(NANOS_PER_SECOND))
-            .unwrap_or(libc::time_t::MAX);
+        let seconds =
+            libc::time_t::try_from(nanos.div_euclid(NANOS_PER_SECOND)).unwrap_or(libc::time_t::MAX);
         let fraction = nanos.rem_euclid(NANOS_PER_SECOND) as f64 / NANOS_PER_SECOND as f64;
         Self { seconds, fraction }
     }

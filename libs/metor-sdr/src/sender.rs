@@ -6,7 +6,9 @@ use std::num::NonZeroU64;
 use crate::ahead::Mark;
 use crate::power::PowerPlan;
 use crate::radio::{RadioError, RadioEvent, Transmitter};
-use crate::timebase::{ClockReading, ClockStep, HostTime, RadioTime, SteadyTime, Timebase, WallTime};
+use crate::timebase::{
+    ClockReading, ClockStep, HostTime, RadioTime, SteadyTime, Timebase, WallTime,
+};
 use crate::{BLOCK_NANOS, BLOCK_SAMPLES, Iq16};
 
 /// How long (ns) an operator arming heartbeat remains valid.
@@ -258,9 +260,7 @@ impl Arming {
             return RfState::Muted(fault.into());
         }
         match self.session {
-            Some((_, heard))
-                if now.steady.signed_duration_since(heard) <= ARMED_LEASE_NANOS =>
-            {
+            Some((_, heard)) if now.steady.signed_duration_since(heard) <= ARMED_LEASE_NANOS => {
                 RfState::Active
             }
             _ => RfState::Muted(MuteReason::NotArmed),

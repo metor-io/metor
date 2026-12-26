@@ -160,10 +160,7 @@ impl Radio {
             ));
             let opened = open(&params).map_err(|error| error.to_string())?;
             if let Some(receiver) = opened.receiver {
-                let _ = rx_hand_tx.send(PrioritizedReceiver {
-                    receiver,
-                    note_tx,
-                });
+                let _ = rx_hand_tx.send(PrioritizedReceiver { receiver, note_tx });
             }
             Ok::<_, String>((opened.transmitter, opened.monitor))
         };
@@ -416,11 +413,7 @@ fn heard_block_to_iq_block(block: &HeardBlock, now: Timestamp) -> IqBlock {
     frame
 }
 
-fn report_to_radio_state(
-    report: &RfReport,
-    rx: Option<RxCounts>,
-    now: Timestamp,
-) -> RadioState {
+fn report_to_radio_state(report: &RfReport, rx: Option<RxCounts>, now: Timestamp) -> RadioState {
     let rx = rx.unwrap_or_default();
     let radio = &report.radio;
     let (run, mark, leaves_us) = match report.mark {
@@ -445,7 +438,9 @@ fn report_to_radio_state(
         run,
         mark,
         leaves: Timestamp(leaves_us),
-        waiting: report.buffered_nanos.map_or(f64::NAN, |ns| ns as f64 * 1e-6),
+        waiting: report
+            .buffered_nanos
+            .map_or(f64::NAN, |ns| ns as f64 * 1e-6),
         rf_on: u64::from(radio.rf.is_active()),
         muted: u64::from(mute_code),
         gain: radio.gain_db,

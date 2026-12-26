@@ -75,12 +75,7 @@ pub struct Observation {
 impl Ephemeris {
     /// Computes the received [`Observation`] of this satellite at `receiver_ecef` and `epoch`.
     #[must_use]
-    pub fn observe(
-        &self,
-        klobuchar: &Klobuchar,
-        receiver_ecef: Vec3,
-        epoch: Epoch,
-    ) -> Observation {
+    pub fn observe(&self, klobuchar: &Klobuchar, receiver_ecef: Vec3, epoch: Epoch) -> Observation {
         let path = solve_light_path(self, receiver_ecef, epoch);
         let site = Geodetic::from_ecef(receiver_ecef);
         let look_angles = site.look_angles_along(path.line_of_sight_ecef);
@@ -111,7 +106,9 @@ fn solve_light_path(eph: &Ephemeris, receiver_ecef: Vec3, epoch: Epoch) -> Light
             line_of_sight_ecef,
         }
     };
-    (1..TRAVEL_STEPS).fold(evaluate(TYPICAL_TRAVEL_S), |path, _| evaluate(path.travel_s))
+    (1..TRAVEL_STEPS).fold(evaluate(TYPICAL_TRAVEL_S), |path, _| {
+        evaluate(path.travel_s)
+    })
 }
 
 /// Rotates an ECEF vector about the Z axis by Earth's rotation `angle_rad` during light travel
@@ -176,7 +173,9 @@ mod tests {
         let (broadcast, reference) = (reference::broadcast(), reference::load());
         for eph in &broadcast.ephemerides {
             let path = solve_light_path(eph, reference.site, reference.time);
-            let sat = eph.state_before(reference.time, path.travel_s).position_ecef;
+            let sat = eph
+                .state_before(reference.time, path.travel_s)
+                .position_ecef;
             let line =
                 rotate_z_ecef(sat, EARTH_ROTATION_RATE_RAD_S * path.travel_s) - reference.site;
             let range: f64 = line.norm().into_buf();

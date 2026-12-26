@@ -577,7 +577,11 @@ mod tests {
         )
         .unwrap();
         let heard: Vec<SatelliteView> = engine.sky().collect();
-        assert!(heard.iter().any(|view| view.look_angles.elevation_rad < 0.0));
+        assert!(
+            heard
+                .iter()
+                .any(|view| view.look_angles.elevation_rad < 0.0)
+        );
 
         for prn in Prn::all() {
             let Some(eph) = broadcast.nearest_ephemeris(prn, reference.time) else {
@@ -755,7 +759,12 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            Engine::new(bad_mask, reference::broadcast(), reference.time, &state(reference.site)),
+            Engine::new(
+                bad_mask,
+                reference::broadcast(),
+                reference.time,
+                &state(reference.site)
+            ),
             Err(EngineError::InvalidElevationMask(_))
         ));
     }

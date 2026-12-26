@@ -89,12 +89,20 @@ fn test_no_solution_is_not_valid() {
         solution_status: 5,
         ..MonitorPvt::default()
     };
-    assert!(!MonitorPvt::decode_fix(&pvt.encode_to_vec(), NOW).unwrap().is_valid());
+    assert!(
+        !MonitorPvt::decode_fix(&pvt.encode_to_vec(), NOW)
+            .unwrap()
+            .is_valid()
+    );
     let pvt = MonitorPvt {
         valid_sats: 8,
         ..MonitorPvt::default()
     };
-    assert!(!MonitorPvt::decode_fix(&pvt.encode_to_vec(), NOW).unwrap().is_valid());
+    assert!(
+        !MonitorPvt::decode_fix(&pvt.encode_to_vec(), NOW)
+            .unwrap()
+            .is_valid()
+    );
 }
 
 #[test]
