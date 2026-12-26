@@ -1,8 +1,13 @@
 //! Runs machine code beside WASM, and checks that they agree.
 
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use libloading::Library;
 use metor_lang::manifest::Manifest;
 use metor_lang::native::{Context, STACK_OVERFLOW, describe};
-use metor_lang::{Compiler, Jit};
+use metor_lang::{Compiler, Jit, Machine};
 use wasmi::Val;
 
 use super::expected::{Expected, bits, near, same_word};
@@ -10,6 +15,9 @@ use super::expected::{Expected, bits, near, same_word};
 /// The same module as machine code, with memory laid out as the WASM one's.
 pub struct Native {
     jit: Jit,
+    /// What a pack ships, if this runs that. `jit` then only says what types
+    /// functions have.
+    shipped: Option<Library>,
     memory: Vec<u128>,
     context: Context,
     /// Whether floats can differ by rounding.
@@ -17,7 +25,9 @@ pub struct Native {
 }
 
 impl Native {
-    /// Compiles without and with optimization.
+    /// Compiles without and with optimization, and as a pack does: to an object
+    /// that is linked and loaded. That goes through another part of LLVM than
+    /// code that is made in place.
     pub fn both(
         compiler: &Compiler,
         name: &str,
@@ -25,7 +35,7 @@ impl Native {
         size: usize,
         externs: &dyn Fn(&str) -> Option<usize>,
     ) -> Vec<Native> {
-        let one = |optimize| {
+        let one = |optimize, shipped| {
             let jit = compiler.jit(name, optimize, externs);
             let jit = jit.expect("LLVM compiles it");
             assert_eq!(jit.manifest.systems, manifest.systems);
@@ -37,12 +47,30 @@ impl Native {
             let context = Context::new(&jit.manifest, log).expect("nox has them");
             Native {
                 jit,
+                shipped,
                 memory,
                 context,
                 rounds: false,
             }
         };
-        vec![one(false), one(true)]
+        let object = compiler.compile_native(name, &Machine::host(true));
+        let object = object.expect("LLVM compiles it");
+        let mut all = vec![one(false, None), one(true, None)];
+        // Linking another library in is up to the host.
+        if object.externs.is_empty() {
+            all.push(one(true, Some(link(&object.bytes))));
+        }
+        all
+    }
+
+    fn address(&self, name: &str) -> Option<usize> {
+        let Some(shipped) = &self.shipped else {
+            return self.jit.address(name);
+        };
+        // SAFETY: only its address is taken, which `check` calls while the
+        // library is loaded.
+        let symbol = unsafe { shipped.get::<*const ()>(name.as_bytes()) };
+        symbol.ok().map(|symbol| (*symbol).addr())
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -71,14 +99,12 @@ impl Native {
 
     /// Calls `name`, and checks that it does what WASM did.
     pub fn check(&mut self, name: &str, expected: &Expected<'_>) {
-        let (export, plain) = match self.jit.address(name) {
-            Some(address) => (address, name.to_owned()),
-            None => {
-                let name = format!("{name}.call");
-                let address = self.jit.address(&name);
-                (address.expect("the same exports"), name)
-            }
+        // Only `jit` says which it is: a library also finds libc's `div`.
+        let plain = match self.jit.address(name) {
+            Some(_) => name.to_owned(),
+            None => format!("{name}.call"),
         };
+        let export = self.address(&plain).expect("the same exports");
         let signature = self.jit.signature(&plain).expect("a function");
         let params = signature.split_once('(').expect("a list").1;
         let params: Vec<_> = params.trim_end_matches(')').split(", ").collect();
@@ -163,6 +189,27 @@ impl Native {
             }
         }
     }
+}
+
+/// Links and loads an object as `metor pack dev` does.
+fn link(object: &[u8]) -> Library {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shipped-{}-{next}", std::process::id()));
+    let (from, to) = (base.with_extension("o"), base.with_extension("so"));
+    std::fs::write(&from, object).expect("writes");
+    let mut cc = Command::new("cc");
+    cc.args(["-shared", "-Wl,-z,defs", "-o"]);
+    let linked = cc.arg(&to).arg(&from).output().expect("a C compiler");
+    let said = String::from_utf8_lossy(&linked.stderr);
+    assert!(linked.status.success(), "{said}");
+    // SAFETY: it has no code that runs when it is loaded.
+    let library = unsafe { Library::new(&to) }.expect("it loads");
+    // It stays loaded without them.
+    std::fs::remove_file(&from).expect("it is ours");
+    std::fs::remove_file(&to).expect("it is ours");
+    library
 }
 
 type Call = unsafe extern "C" fn(

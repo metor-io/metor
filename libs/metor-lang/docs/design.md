@@ -293,7 +293,7 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 **Both take the same MIR.** `usize` is 32 bits on every machine, and an address in memory takes 8 bytes, so layouts and results do not depend on the target. `step` and the log's record function are MIR too, in `entry.rs`.
 
-**They agree.** With the `native` feature, every call in the tests runs in wasmi, unoptimized, and optimized, and the results, memory, logs, and traps must match to the bit. Four things may differ: which NaN it is, padding, how deep a recursion can go, and the last bits of what faer computes, because it picks its instructions for each machine. Code the compiler emits has no fast-math and no fused multiply-add.
+**They agree.** With the `native` feature, every call in the tests runs in wasmi, unoptimized, optimized, and from the object that a pack ships, linked and loaded. The proof stops before LLVM optimizes, so this is what checks the rest. The results, memory, logs, and traps must match to the bit. Four things may differ: which NaN it is, padding, how deep a recursion can go, and the last bits of what faer computes, because it picks its instructions for each machine. Code the compiler emits has no fast-math and no fused multiply-add.
 
 **A trap is a status.** In WASM a trap is `unreachable`. A machine's trap would stop the whole flight process, so each native function returns a status that its callers pass on: an index or length out of range, a division by zero, or a full stack. Neither backend says where yet, because MIR does not record it.
 
