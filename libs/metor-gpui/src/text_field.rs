@@ -163,6 +163,9 @@ pub struct TextField {
     /// scrolling follows the height the field actually has rather than one
     /// the caller guessed.
     rows: Arc<AtomicUsize>,
+    /// How far a single line's text is scrolled left, kept between paints so the text moves only
+    /// when the caret would leave the field.
+    scroll_x: Rc<Cell<Pixels>>,
     /// Where the caret's baseline landed, in window coordinates, as the last
     /// paint placed it — the anchor a completion popup hangs from. Packed
     /// f32 bits so the paint closure can write it without a lock.
@@ -180,6 +183,9 @@ pub struct TextField {
     painted: Arc<Mutex<Option<Painted>>>,
     /// Edits made since the host last took them, while [`recording`](Self::recording).
     edits: Option<Vec<Edit>>,
+    /// How many times [`apply`](Self::apply) has changed the field, which tells a caret moved by
+    /// someone else's edit from one moved by typing.
+    pub(crate) applied: usize,
 }
 
 impl TextField {
@@ -197,6 +203,7 @@ impl TextField {
             tints: Vec::new(),
             scroll_line: 0,
             rows: Arc::new(AtomicUsize::new(1)),
+            scroll_x: Rc::default(),
             caret_px: Arc::new(AtomicU64::new(0)),
             marked: None,
             platform_input: Cell::new(false),
@@ -204,6 +211,7 @@ impl TextField {
             blink: Arc::default(),
             painted: Arc::default(),
             edits: None,
+            applied: 0,
         }
     }
 
@@ -282,6 +290,7 @@ impl TextField {
     /// Makes edits that came from elsewhere, such as a collaborator, without recording them.
     /// The selection and any composition move with the text around them.
     pub fn apply(&mut self, edits: &[Edit]) {
+        self.applied += 1;
         for edit in edits {
             if edit.range.end > self.text.len()
                 || !self.text.is_char_boundary(edit.range.start)
@@ -526,6 +535,24 @@ impl TextField {
         start..end
     }
 
+    /// The start of the word before the cursor, past any space or punctuation between.
+    fn word_left(&self) -> usize {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let before = &self.text[..self.cursor];
+        let end = before.trim_end_matches(|c| !word(c)).len();
+        before[..end].trim_end_matches(word).len()
+    }
+
+    /// The end of the word after the cursor, past any space or punctuation between.
+    fn word_right(&self) -> usize {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let after = &self.text[self.cursor..];
+        let rest = after
+            .trim_start_matches(|c| !word(c))
+            .trim_start_matches(word);
+        self.text.len() - rest.len()
+    }
+
     /// The range `unit` selects around `offset`.
     fn unit_at(&self, unit: Unit, offset: usize) -> Range<usize> {
         match unit {
@@ -600,6 +627,43 @@ impl TextField {
         let mods = &event.keystroke.modifiers;
 
         let primary = crate::primary_modifier(mods);
+
+        // By word: ⌥ on macOS, Ctrl elsewhere, as each platform's fields move.
+        let by_word = match crate::is_mac() {
+            true => mods.alt && !mods.platform && !mods.control,
+            false => mods.control && !mods.alt && !mods.platform,
+        };
+        match key {
+            "left" if by_word => {
+                self.move_cursor(self.word_left(), mods.shift);
+                return true;
+            }
+            "right" if by_word => {
+                self.move_cursor(self.word_right(), mods.shift);
+                return true;
+            }
+            "backspace" | "delete" if by_word => {
+                if !self.has_selection() {
+                    let to = match key {
+                        "backspace" => self.word_left(),
+                        _ => self.word_right(),
+                    };
+                    self.move_cursor(to, true);
+                }
+                self.delete_selection();
+                return true;
+            }
+            "home" | "end" => {
+                let line = match self.multiline && !primary {
+                    true => self.line_bounds(self.line_of(self.cursor)),
+                    false => 0..self.text.len(),
+                };
+                let at = if key == "home" { line.start } else { line.end };
+                self.move_cursor(at, mods.shift);
+                return true;
+            }
+            _ => {}
+        }
 
         // Line-wise movement replaces document-wise where there are lines to
         // move through; the document ends stay on cmd-up and cmd-down.
@@ -1096,6 +1160,7 @@ impl TextField {
                         .unwrap_or_else(|end| end);
                     start + index.min(line.len())
                 });
+                window.set_cursor_style(gpui::CursorStyle::IBeam, &hitbox);
                 listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
 
                 // Where an offset into a paragraph sits, relative to the paragraph's origin.
@@ -1188,6 +1253,7 @@ impl TextField {
         let align = self.align;
         let blink = self.blink.clone();
         let painted = self.painted.clone();
+        let scroll_x = self.scroll_x.clone();
         let caret_seen = self.caret_px.clone();
         let snapshot = (self.text.len(), cursor, mark);
 
@@ -1242,16 +1308,18 @@ impl TextField {
                     shaped.x_for_index(cursor)
                 };
 
-                // Horizontal scroll follows the cursor so long values stay
-                // legible within the field's visible width.
+                // The text scrolls only as far as the caret needs, and shows its start once
+                // nothing is being edited.
                 let visible_width = bounds.size.width;
-                let scroll_offset = if cursor_x > visible_width - scroll_margin() {
-                    cursor_x - visible_width + scroll_margin()
-                } else {
-                    px(0.0)
+                let editing = match &input {
+                    None => caret,
+                    Some(input) => input.focus.is_focused(window),
                 };
-                let max_scroll = (shaped.width - visible_width).max(px(0.0));
-                let scroll_offset = scroll_offset.min(max_scroll).max(px(0.0));
+                let scroll_offset = match editing && !is_placeholder {
+                    true => scroll_to_caret(scroll_x.get(), cursor_x, shaped.width, visible_width),
+                    false => px(0.0),
+                };
+                scroll_x.set(scroll_offset);
 
                 // When right-aligned and the text fits, anchor it to the
                 // right edge. If it overflows the field, fall back to the
@@ -1273,10 +1341,16 @@ impl TextField {
                     (input.register)(bounds, window, cx);
                     let offset_at: Rc<dyn Fn(Point<Pixels>) -> usize> =
                         Rc::new(move |p| layout.offset_for_x(p.x));
+                    window.set_cursor_style(gpui::CursorStyle::IBeam, &hitbox);
                     listen_for_mouse(input.focus, input.edit, hitbox, offset_at, window);
                 }
 
-                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                // The caret straddles the edge it is on, so the mask leaves it room.
+                let mask = Bounds::new(
+                    bounds.origin - point(cursor_width(), px(0.0)),
+                    size(bounds.size.width + cursor_width() * 2.0, bounds.size.height),
+                );
+                window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
                     for (range, color) in tints.iter().filter(|_| !is_placeholder) {
                         let from = shaped.x_for_index(range.start);
                         let to = shaped.x_for_index(range.end);
@@ -1344,6 +1418,16 @@ impl TextField {
         .w_full()
         .h(line_height)
     }
+}
+
+/// How far to scroll a line `line` wide in a field `visible` wide, now scrolled by `from`, to show
+/// the caret at `caret`: not at all while the caret is in view.
+fn scroll_to_caret(from: Pixels, caret: Pixels, line: Pixels, visible: Pixels) -> Pixels {
+    let max = (line - visible).max(px(0.0));
+    // Scrolled to where the caret sits a little inside the edge it reached.
+    let least = caret - visible + scroll_margin();
+    let most = caret - scroll_margin();
+    from.min(most).max(least).min(max).max(px(0.0))
 }
 
 /// Registers a field's input handler from its paint, with the field's bounds.
@@ -1723,6 +1807,37 @@ mod input_tests {
             assert_eq!(adjusted, Some(1..3));
             field.replace_text_in_range(Some(3..4), "c\nd");
             assert_eq!(field.text, "a😀cd", "a single-line field drops newlines");
+        });
+    }
+
+    #[test]
+    fn a_long_line_scrolls_only_to_keep_the_caret_in_view() {
+        let at = |from: f32, caret: f32| {
+            f32::from(scroll_to_caret(px(from), px(caret), px(500.0), px(100.0)))
+        };
+        assert_eq!(at(0.0, 50.0), 0.0, "in view");
+        assert_eq!(at(200.0, 250.0), 200.0, "in view, scrolled");
+        assert!(at(0.0, 300.0) > 200.0, "past the right edge");
+        assert!(at(200.0, 150.0) < 150.0, "past the left edge");
+        assert_eq!(at(300.0, 0.0), 0.0, "the start shows whole");
+        assert_eq!(
+            f32::from(scroll_to_caret(px(30.0), px(40.0), px(50.0), px(100.0))),
+            0.0,
+            "a line that fits doesn't scroll"
+        );
+    }
+
+    #[gpui::test]
+    fn word_moves_skip_what_is_between_words(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::install_themes(cx, Vec::new(), None);
+            let mut field = field("one, two_2  x", cx);
+            field.cursor = field.text.len();
+            assert_eq!(field.word_left(), 12);
+            field.cursor = 12;
+            assert_eq!(field.word_left(), 5);
+            field.cursor = 3;
+            assert_eq!(field.word_right(), 10);
         });
     }
 
