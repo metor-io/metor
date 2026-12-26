@@ -23,7 +23,7 @@ nucleo-matcher = "0.3"
 # Building them for wasm32 needs a clang that targets it (`CC_wasm32_unknown_unknown`).
 arborium = { version = "2.18", optional = true, default-features = false, features = [
     "lang-rust", "lang-toml", "lang-json", "lang-yaml", "lang-bash", "lang-python",
-    "lang-typescript", "lang-javascript", "lang-c", "lang-cpp", "lang-nix", "lang-diff",
+    "lang-typescript", "lang-javascript", "lang-c", "lang-cpp", "lang-nix", "lang-diff", "lang-sql",
 ] }
 # Maps a grammar's capture names to a fixed set of slots.
 arborium-theme = { version = "2.18", optional = true }

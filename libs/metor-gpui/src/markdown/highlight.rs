@@ -326,6 +326,30 @@ impl Highlight {
         }
     }
 
+    /// Highlights `text` as one block of `language` code with no fences, for an editor that
+    /// holds code rather than a document.
+    pub fn code(language: &str, text: &str) -> Self {
+        let mut lines = Self::split_lines(text);
+        for line in &mut lines {
+            line.kind = LineKind::Code;
+        }
+        let runs = Token::spans(language, text)
+            .iter()
+            .map(|(range, token)| Run {
+                range: range.clone(),
+                style: Style {
+                    token: Some(*token),
+                    ..Style::default()
+                },
+            })
+            .collect();
+        Self {
+            lines,
+            runs,
+            ..Self::default()
+        }
+    }
+
     /// Records a fenced block and its code's tokens, growing `tokens` to the text's length
     /// the first time a block has any.
     fn fence(

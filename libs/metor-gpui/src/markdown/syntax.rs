@@ -70,6 +70,7 @@ impl Token {
             (_, "c" | "h") => "c",
             (_, "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => "cpp",
             (_, "nix") => "nix",
+            (_, "sql") => "sql",
             (_, "diff" | "patch") => "diff",
             _ => return None,
         })

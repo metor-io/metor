@@ -92,6 +92,8 @@ fn code_bottom(last: &str) -> Pixels {
         false => px(CODE_INSET),
     }
 }
+/// How many spaces one step of code indentation is.
+const CODE_INDENT: usize = 4;
 /// How far each quote level indents, with its bar at the left of the step.
 const QUOTE_STEP: f32 = 10.0;
 /// How far a diagram sits inside its card.
@@ -143,6 +145,8 @@ pub struct Editor {
     diagrams: Rc<RefCell<Diagrams>>,
     /// Takes right-clicks on misspelled words; see [`Self::on_misspelling`].
     spelling: Option<SpellHandler>,
+    /// Set when the text is code in this language rather than Markdown; see [`Self::code`].
+    language: Option<SharedString>,
 }
 
 /// A host's handler for a clicked link's URL. Returns whether it handled the link; when it
@@ -163,6 +167,20 @@ impl Editor {
             links: None,
             diagrams: Rc::default(),
             spelling: None,
+            language: None,
+        }
+    }
+
+    /// An empty editor for `language` code, such as `python`: the whole text is one code
+    /// block, Enter keeps the indentation, and Tab indents by four spaces.
+    pub fn code(
+        language: impl Into<SharedString>,
+        placeholder: impl Into<String>,
+        cx: &App,
+    ) -> Self {
+        Self {
+            language: Some(language.into()),
+            ..Self::new(placeholder, cx)
         }
     }
 
@@ -195,10 +213,11 @@ impl Editor {
     /// The highlight of the current text, computed once per change from the last one.
     pub fn highlight(&self) -> Rc<Highlight> {
         let mut cache = self.cache.borrow_mut();
-        let highlight = match cache.as_ref() {
-            Some((text, highlight)) if *text == self.field.text => return highlight.clone(),
-            Some((text, highlight)) => highlight.edited(text, &self.field.text),
-            None => Highlight::new(&self.field.text),
+        let highlight = match (cache.as_ref(), &self.language) {
+            (Some((text, highlight)), _) if *text == self.field.text => return highlight.clone(),
+            (_, Some(language)) => Highlight::code(language, &self.field.text),
+            (Some((text, highlight)), None) => highlight.edited(text, &self.field.text),
+            (None, None) => Highlight::new(&self.field.text),
         };
         let highlight = Rc::new(highlight);
         *cache = Some((self.field.text.clone(), highlight.clone()));
@@ -215,7 +234,17 @@ impl Editor {
         if !vertical {
             self.goal_x = None;
         }
+        let code = self.language.is_some();
         let used = match (primary, ks.key.as_str()) {
+            (false, "enter") if code && !mods.shift && !mods.alt && !mods.control => {
+                self.new_code_line();
+                true
+            }
+            (false, "tab") if code && !mods.alt && !mods.control => {
+                self.indent_code(!mods.shift);
+                true
+            }
+            (true, "b" | "i" | "k") if code => false,
             (true, "b") if !mods.shift => {
                 self.wrap("**");
                 true
@@ -239,6 +268,55 @@ impl Editor {
             _ => false,
         };
         used || self.field.handle_key_down(event, cx)
+    }
+
+    /// Starts a line as indented as the one before the cursor, and one step deeper after a
+    /// line that opens a block.
+    fn new_code_line(&mut self) {
+        let sel = self.field.selection_range();
+        let text = &self.field.text;
+        let start = text[..sel.start].rfind('\n').map_or(0, |i| i + 1);
+        let before = &text[start..sel.start];
+        let indent = before.bytes().take_while(|b| *b == b' ').count();
+        let opens = before.trim_end().ends_with([':', '(', '[', '{']);
+        let depth = indent + if opens { CODE_INDENT } else { 0 };
+        self.field.replace(sel, &format!("\n{}", " ".repeat(depth)));
+    }
+
+    /// Indents or outdents every line the selection touches. With nothing selected, Tab
+    /// inserts spaces up to the next step.
+    fn indent_code(&mut self, deeper: bool) {
+        let sel = self.field.selection_range();
+        let text = &self.field.text;
+        let first = text[..sel.start].rfind('\n').map_or(0, |i| i + 1);
+        if deeper && sel.is_empty() {
+            let column = text[first..sel.start].chars().count();
+            let pad = CODE_INDENT - column % CODE_INDENT;
+            self.field.replace(sel, &" ".repeat(pad));
+            return;
+        }
+        let mut starts = vec![first];
+        starts.extend(
+            text[first..sel.end]
+                .match_indices('\n')
+                .map(|(i, _)| first + i + 1)
+                .filter(|s| *s < sel.end),
+        );
+        for start in starts.into_iter().rev() {
+            let rest = &self.field.text[start..];
+            if deeper {
+                if !rest.starts_with('\n') {
+                    self.field.replace(start..start, &" ".repeat(CODE_INDENT));
+                }
+            } else {
+                let spaces = rest
+                    .bytes()
+                    .take(CODE_INDENT)
+                    .take_while(|b| *b == b' ')
+                    .count();
+                self.field.replace(start..start + spaces, "");
+            }
+        }
     }
 
     /// Wraps the selection in `marker`, or unwraps it when it is already wrapped. With nothing
@@ -2786,6 +2864,44 @@ mod tests {
             assert_eq!(e.field.text, "- a\n- b");
             let mut p = editor("text", 0, cx);
             assert!(!p.indent(true));
+        });
+    }
+
+    #[gpui::test]
+    fn code_keeps_its_indentation(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::set_theme(cx, std::sync::Arc::new(crate::DARK.clone()));
+            let mut e = Editor::code("python", "", cx);
+            e.field.set_text("def f():");
+            e.field.move_cursor(8, false);
+            e.new_code_line();
+            assert_eq!(e.field.text, "def f():\n    ");
+            e.field.replace(13..13, "a = 1");
+            e.field.move_cursor(18, false);
+            e.new_code_line();
+            assert_eq!(e.field.text, "def f():\n    a = 1\n    ");
+            e.indent_code(false);
+            assert_eq!(e.field.text, "def f():\n    a = 1\n");
+
+            e.field.set_text("a\n\nb\nc");
+            (e.field.mark, e.field.cursor) = (0, 5);
+            e.indent_code(true);
+            assert_eq!(
+                e.field.text, "    a\n\n    b\nc",
+                "whole lines, not blank ones"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn code_is_not_read_as_markdown(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::set_theme(cx, std::sync::Arc::new(crate::DARK.clone()));
+            let mut e = Editor::code("python", "", cx);
+            e.field.set_text("# not a heading\n- 1");
+            let highlight = e.highlight();
+            assert!(highlight.lines.iter().all(|l| l.kind == LineKind::Code));
+            assert!(highlight.runs.iter().all(|r| !r.style.marker));
         });
     }
 
