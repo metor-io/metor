@@ -1100,7 +1100,16 @@ impl<D: DiffDelegate> DiffView<D> {
             .when(!self.wrap, |d| d.h(ui_px(LINE_HEIGHT)).items_center())
             .when_some(bg, |d, bg| d.bg(bg))
             .line_height(ui_px(LINE_HEIGHT))
-            .when(selected && self.lit, |d| d.bg(theme.selection_bg))
+            // Over the line's own tint, which says whether it was added or removed.
+            .when(selected && self.lit, |d| {
+                d.bg(match bg {
+                    Some(bg) => theme
+                        .bg_primary
+                        .blend(bg)
+                        .blend(theme.selection_bg.opacity(0.4)),
+                    None => theme.selection_bg,
+                })
+            })
             .children(bar)
             .when(cursor, |d| {
                 d.child(
@@ -1142,6 +1151,7 @@ impl<D: DiffDelegate> DiffView<D> {
         let count =
             |text: String, color: Hsla| div().text_size(ui_px(SMALL)).text_color(color).child(text);
         let selected = self.selected(row) && self.lit;
+        let under_header = row > 0 && matches!(self.delegate.row(row - 1), DiffRow::File(_));
         div()
             .id(match sticky {
                 true => ElementId::from(("diff-sticky", row)),
@@ -1157,7 +1167,8 @@ impl<D: DiffDelegate> DiffView<D> {
             .bg(theme.bg_secondary)
             .border_b_1()
             .border_color(theme.border_primary)
-            .when(row > 0 && !sticky, |d| d.border_t_1())
+            // A header right above already rules this edge.
+            .when(row > 0 && !sticky && !under_header, |d| d.border_t_1())
             .when(selected, |d| d.bg(theme.selection_bg))
             .cursor_pointer()
             .child(chevron.svg(12.0, theme.text_secondary))

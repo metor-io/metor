@@ -533,55 +533,61 @@ impl<D: PathTreeDelegate> PathTree<D> {
                 );
                 let hover = theme.selection_bg;
                 let item = row.item.clone();
+                let row = div()
+                    .id(("path-tree-row", ix))
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(ui_px(6.0))
+                    .pl(ui_px(8.0 + row.depth as f32 * INDENT))
+                    .pr(ui_px(8.0))
+                    .rounded(ui_px(crate::CONTROL_RADIUS))
+                    .when(current, |d| d.bg(theme.selection_bg))
+                    .when(cursor, |d| d.border_1().border_color(theme.focus_ring()))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(ui_px(12.0))
+                            .children(chevron.map(|c| c.svg(10.0, theme.text_secondary))),
+                    )
+                    .children(leading)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .children(trailing)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.lit = false;
+                        this.choose(ix, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.cursor = Some(ix);
+                            cx.stop_propagation();
+                            cx.emit(PathTreeEvent::ContextMenu {
+                                item: item.clone(),
+                                position: event.position,
+                            });
+                            cx.notify();
+                        }),
+                    );
+                // The list sizes an item to its content unless told, and the row's tint and
+                // trailing content belong to the tree's whole width.
                 Some(
                     div()
-                        .id(("path-tree-row", ix))
+                        .w_full()
                         .h(ui_px(ROW_HEIGHT))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(ui_px(6.0))
-                        .pl(ui_px(8.0 + row.depth as f32 * INDENT))
-                        .pr(ui_px(8.0))
-                        .mx(ui_px(4.0))
-                        .rounded(ui_px(crate::CONTROL_RADIUS))
-                        .when(current, |d| d.bg(theme.selection_bg))
-                        .when(cursor, |d| d.border_1().border_color(theme.focus_ring()))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(ui_px(12.0))
-                                .children(chevron.map(|c| c.svg(10.0, theme.text_secondary))),
-                        )
-                        .children(leading)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(color)
-                                .child(label),
-                        )
-                        .children(trailing)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus.focus(window, cx);
-                            this.lit = false;
-                            this.choose(ix, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.cursor = Some(ix);
-                                cx.stop_propagation();
-                                cx.emit(PathTreeEvent::ContextMenu {
-                                    item: item.clone(),
-                                    position: event.position,
-                                });
-                                cx.notify();
-                            }),
-                        )
+                        .px(ui_px(4.0))
+                        .child(row)
                         .into_any_element(),
                 )
             })
@@ -597,6 +603,7 @@ impl<D: PathTreeDelegate> Render for PathTree<D> {
             .key_context("PathTree")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .relative()
             .size_full()
             .text_size(ui_px(12.0))
             .text_color(theme.text_primary)
@@ -609,6 +616,11 @@ impl<D: PathTreeDelegate> Render for PathTree<D> {
                 .track_scroll(&self.scroll)
                 .size_full(),
             )
+            .child(crate::Scrollbar::following(
+                "path-tree-scrollbar",
+                gpui::Axis::Vertical,
+                &self.scroll.0.borrow().base_handle,
+            ))
     }
 }
 
