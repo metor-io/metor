@@ -20,7 +20,10 @@ for target in "${targets[@]}"; do
     mkdir -p "fuzz/corpus/$target" "fuzz/artifacts/$target"
     # The binary itself, because cargo would make them take turns.
     bin="$(find fuzz/target/*/release -maxdepth 1 -name "$target" -type f)"
-    "$bin" "fuzz/corpus/$target" "fuzz/seeds/$target" \
+    # Not every target has seeds.
+    dirs=("fuzz/corpus/$target")
+    [ ! -d "fuzz/seeds/$target" ] || dirs+=("fuzz/seeds/$target")
+    "$bin" "${dirs[@]}" \
         -artifact_prefix="fuzz/artifacts/$target/" -max_total_time="$seconds" \
         -print_funcs=0 -rss_limit_mb=2048 -timeout=20 -max_len=65536 \
         >"fuzz/artifacts/$target.log" 2>&1 &
