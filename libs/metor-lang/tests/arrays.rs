@@ -1,8 +1,9 @@
-//! Matrices, against nox computing the same thing.
+//! Arrays, against nox computing the same thing.
 
 mod common;
 
 use common::{Host, compile, errors, sample};
+use metor_lang::manifest::FieldType;
 use nox::{Matrix, Vector};
 use wasmi::Val;
 
@@ -96,17 +97,17 @@ fn a_covariance_update_matches_nox() {
 }
 
 const KERNELS: &str = "
-type Mat4 = Matrix[f64, Literal[4], Literal[4]]
-type Vec6 = Tensor[f64, Literal[6]]
-type Vec20 = Tensor[f64, Literal[20]]
+type Mat4 = Array[f64, Literal[4], Literal[4]]
+type Vec6 = Array[f64, Literal[6]]
+type Vec20 = Array[f64, Literal[20]]
 
-def mul(m: Matrix[f64, Literal[3], Literal[6]], n: Mat6) -> Matrix[f64, Literal[3], Literal[6]]:
+def mul(m: Array[f64, Literal[3], Literal[6]], n: Mat6) -> Array[f64, Literal[3], Literal[6]]:
     return m @ n
-def apply(m: Matrix[f64, Literal[3], Literal[6]], v: Vec6) -> Vec3:
+def apply(m: Array[f64, Literal[3], Literal[6]], v: Vec6) -> Vec3:
     return m @ v
-def flip(m: Matrix[f64, Literal[3], Literal[6]]) -> Matrix[f64, Literal[6], Literal[3]]:
+def flip(m: Array[f64, Literal[3], Literal[6]]) -> Array[f64, Literal[6], Literal[3]]:
     return transpose(m)
-def inv2(m: Matrix[f64, Literal[2], Literal[2]]) -> Matrix[f64, Literal[2], Literal[2]] | None:
+def inv2(m: Array[f64, Literal[2], Literal[2]]) -> Array[f64, Literal[2], Literal[2]] | None:
     return inverse(m)
 def inv3(m: Mat3) -> Mat3 | None:
     return inverse(m)
@@ -118,10 +119,10 @@ def scale(m: Mat6, v: Vec3) -> Mat6:
     return -m / v[0] - 2.0 * m * v[1]
 def spread(v: Vec3) -> Mat3:
     return outer(v, v) + diag(v) + skew(v) + eye()
-def stack(a: Vec3, b: Vec3) -> Matrix[f64, Literal[2], Literal[3]]:
-    return from_rows(a, b)
-def long_dot(a: Vec20, b: Vec20) -> Tensor[f64, Literal[2]]:
-    r: Tensor[f64, Literal[2]] = zeros()
+def stack(a: Vec3, b: Vec3) -> Array[f64, Literal[2], Literal[3]]:
+    return [a, b]
+def long_dot(a: Vec20, b: Vec20) -> Array[f64, Literal[2]]:
+    r: Array[f64, Literal[2]] = zeros()
     r[0] = dot(a, b)
     r[1] = norm(a)
     return r
@@ -234,7 +235,7 @@ fn a_matrix_without_an_answer_is_none() {
 #[test]
 fn elements_are_read_and_written() {
     let source = "
-type Wide = Matrix[f64, Literal[2], Literal[3]]
+type Wide = Array[f64, Literal[2], Literal[3]]
 
 class S(State):
     p: Mat6 = eye()
@@ -258,7 +259,7 @@ def count() -> f64:
     return m[0, 0] * 1000.0 + m[1, 2] + at(m, 1, 0) + (m[1, 2] - f64(bump(m)) - m[1, 2])
 
 def small() -> f32:
-    m: Matrix[f32, Literal[2], Literal[2]] = eye() * 3.0
+    m: Array[f32, Literal[2], Literal[2]] = eye() * 3.0
     m[0, 1] = 1.0
     found = inverse(m)
     if found is None:
@@ -314,14 +315,16 @@ fn bad_matrices_are_refused() {
         ("x = a @ b", "`@` does not work on `Mat3` and `Mat6`"),
         ("x = v @ a", "`@` does not work on `Vec3` and `Mat3`"),
         ("x = k @ k", "`@` does not work on `f64` and `f64`"),
-        ("x = a * a", "use `@` to multiply by a matrix"),
-        ("x = a * v", "use `@` to multiply by a matrix"),
+        ("x = a * b", "`*` does not work on `Mat3` and `Mat6`"),
+        ("x = a // a", "`//` does not work on `Mat3` and `Mat3`"),
         ("x = a + b", "`+` does not work on `Mat3` and `Mat6`"),
-        ("x = k / a", "`/` does not work on `f64` and `Mat3`"),
+        ("x = a[0, 1, 2]", "a `Mat3` takes at most 2 indexes"),
+        ("x = v[0, 1]", "a `Vec3` takes at most 1 index"),
         (
-            "x = a[0]",
-            "a matrix is indexed by row and column, as in `m[0, 1]`",
+            "x = a[0:2, 1]",
+            "a range of rows and columns is not supported yet",
         ),
+        ("x = a[3]", "index 3 is past the end, which is 3"),
         ("x = a[0, 3]", "index 3 is past the end, which is 3"),
         (
             "a[0, 0] = 1.0",
@@ -340,24 +343,12 @@ fn bad_matrices_are_refused() {
             "`eye` makes a square matrix, not a `Vec3`",
         ),
         ("x = b == b", "`Mat6` values cannot be compared this way"),
-        (
-            "x = inverse(from_rows(v))",
-            "expected `Matrix[f64, Literal[1], Literal[1]]`, found `Matrix[f64, Literal[1], Literal[3]]`",
-        ),
-        ("x = from_rows(v, k)", "expected `Vec3`, found `f64`"),
+        ("x: Mat3 = [v, v, k]", "expected `Vec3`, found `f64`"),
         ("x = dot(a, a)", "`dot` does not work on `Mat3`"),
         ("x = norm(v, v)", "too many arguments"),
         (
-            "for x in a:\n        pass",
-            "a `Mat3` cannot be looped over",
-        ),
-        (
-            "x: Matrix[i32, Literal[2], Literal[2]] = zeros()",
-            "a matrix holds `f32` or `f64`",
-        ),
-        (
-            "x: Matrix[f64, Literal[65536], Literal[65536]] = zeros()",
-            "a matrix holds at most 65536 elements",
+            "x: Array[f64, Literal[65536], Literal[65536]] = zeros()",
+            "an array holds at most 65536 elements",
         ),
         (
             "x = inverse(a) @ a",
@@ -428,7 +419,7 @@ def apart(m: Mat3, v: Vec3) -> Mat3:
 fn singular_2x2_and_3x3_inverses_return_none() {
     let source = "
 def inv2_f64() -> bool:
-    m: Matrix[f64, Literal[2], Literal[2]] = zeros()
+    m: Array[f64, Literal[2], Literal[2]] = zeros()
     m[0, 0] = 1.0
     m[0, 1] = 2.0
     m[1, 0] = 2.0
@@ -436,7 +427,7 @@ def inv2_f64() -> bool:
     return inverse(m) is None
 
 def inv2_f32() -> bool:
-    m: Matrix[f32, Literal[2], Literal[2]] = zeros()
+    m: Array[f32, Literal[2], Literal[2]] = zeros()
     m[0, 0] = f32(1.0)
     m[0, 1] = f32(2.0)
     m[1, 0] = f32(2.0)
@@ -444,11 +435,11 @@ def inv2_f32() -> bool:
     return inverse(m) is None
 
 def inv3_f64() -> bool:
-    m: Mat3 = from_rows(vec3(1.0, 2.0, 3.0), vec3(2.0, 4.0, 6.0), vec3(0.0, 1.0, 0.0))
+    m: Mat3 = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 0.0]]
     return inverse(m) is None
 
 def inv3_f32() -> bool:
-    m: Matrix[f32, Literal[3], Literal[3]] = zeros()
+    m: Array[f32, Literal[3], Literal[3]] = zeros()
     m[0, 0] = f32(1.0)
     m[0, 1] = f32(2.0)
     m[1, 0] = f32(2.0)
@@ -464,4 +455,284 @@ def inv3_f32() -> bool:
             "{name} should return None"
         );
     }
+}
+
+#[test]
+fn shapes_stretch_as_nox_does() {
+    let source = "
+type Two = Array[f64, Literal[2], Literal[1]]
+type Wide = Array[f64, Literal[2], Literal[3]]
+type Cube = Array[f64, Literal[2], Literal[2], Literal[3]]
+
+def rows(a: Wide, v: Vec3) -> Wide:
+    return a * v - v / a
+def cols(a: Wide, k: Two) -> Wide:
+    return k + a * k
+def both(k: Two, v: Vec3) -> Wide:
+    return k * v
+def scalars(a: Wide) -> Wide:
+    return 1.0 / (a + 2.5) - 3.0
+def cube(a: Wide, k: Two) -> Cube:
+    c: Cube = [a, a * 2.0]
+    return c * k + a
+def large(a: Mat6, v: Array[f64, Literal[6]]) -> Mat6:
+    a2 = a
+    a2 *= v
+    a2 += 1.0
+    return a2 / a
+";
+    let mut host = compile(&[("test", source)], "test");
+    let random = &mut Random(3);
+    let (a, v, k) = (
+        random.matrix::<2, 3>(),
+        random.matrix::<1, 3>(),
+        random.matrix::<2, 1>(),
+    );
+    let (a_, v_, k_) = (a.as_flattened(), v.as_flattened(), k.as_flattened());
+    let (na, nk) = (Matrix::<f64, 2, 3>::from(a), Matrix::<f64, 2, 1>::from(k));
+    let nv = Vector::<f64, 3>::from(v[0]);
+    let ours = floats(&call(&mut host, "rows", &[a_, v_], 6, 0));
+    let nox = na * nv - nv / na;
+    assert_same(&ours, nox.into_buf().as_flattened(), "rows");
+    let ours = floats(&call(&mut host, "cols", &[a_, k_], 6, 0));
+    let nox = nk + na * nk;
+    assert_same(&ours, nox.into_buf().as_flattened(), "cols");
+    let ours = floats(&call(&mut host, "both", &[k_, v_], 6, 0));
+    let want: Vec<f64> = k_
+        .iter()
+        .flat_map(|k| v_.iter().map(move |v| k * v))
+        .collect();
+    assert_same(&ours, &want, "both");
+    let ours = floats(&call(&mut host, "scalars", &[a_], 6, 0));
+    let want: Vec<f64> = a_.iter().map(|a| 1.0 / (a + 2.5) - 3.0).collect();
+    assert_same(&ours, &want, "scalars");
+    let ours = floats(&call(&mut host, "cube", &[a_, k_], 12, 0));
+    let want: Vec<f64> = (0..12)
+        .map(|i| {
+            let a = a_[i % 6];
+            let c = if i < 6 { a } else { a * 2.0 };
+            c * k_[i % 6 / 3] + a
+        })
+        .collect();
+    assert_same(&ours, &want, "cube");
+    let (m, w) = (random.matrix::<6, 6>(), random.matrix::<1, 6>());
+    let ours = floats(&call(
+        &mut host,
+        "large",
+        &[m.as_flattened(), w.as_flattened()],
+        36,
+        0,
+    ));
+    let want: Vec<f64> = (0..36)
+        .map(|i| (m[i / 6][i % 6] * w[0][i % 6] + 1.0) / m[i / 6][i % 6])
+        .collect();
+    assert_same(&ours, &want, "large");
+}
+
+fn number(host: &mut Host, name: &str) -> i64 {
+    match host.call(name, &[]).expect("no trap") {
+        Some(Val::I32(x)) => x.into(),
+        Some(Val::I64(x)) => x,
+        other => panic!("`{name}` gives {other:?}"),
+    }
+}
+
+#[test]
+fn arrays_hold_any_number_and_any_element() {
+    let source = "
+from dataclasses import dataclass
+
+type Grid = Array[i32, Literal[2], Literal[3]]
+
+@derive(Copy)
+@dataclass
+class Point:
+    at: Vec3
+    n: i32
+
+@dataclass
+class Box:
+    xs: FixedList[i32, Literal[2]]
+
+def sum(m: Grid) -> i32:
+    n: i32 = 0
+    for row in m:
+        for x in row:
+            n = n * 10 + x
+    return n
+
+def grid() -> i32:
+    m: Grid = [[1, 2, 3], [4, 5, 6]]
+    m[0] = [3, 2, 1]
+    m[1, 0] = m[0][1]
+    return sum(m * 2 - m)
+
+def wraps() -> u8:
+    a: Array[u8, Literal[2]] = [200, 1]
+    b = a + 100
+    return b[0]
+
+def structs() -> f64:
+    a: Array[Point, Literal[2]] = [Point([1.0, 2.0, 3.0], 1), Point(vec3(4.0, 5.0, 6.0), 2)]
+    a[1].at[2] += 0.5
+    return a[1].at[2] + a[0].at[0]
+
+def boxes() -> i32:
+    a: Array[Box, Literal[2]] = [Box([1]), Box([2, 3])]
+    b: Array[Box, Literal[2], Literal[2]] = [[Box([]), Box([4])], [Box([5]), Box([6, 7])]]
+    return a[1].xs[1] * 10 + b[1, 1].xs[1] + i32(len(b[0][0].xs))
+
+def fill() -> usize:
+    big: Array[u8, Literal[64]] = [7] * 64
+    m: Mat3 = [[1.0] * 3] * 3
+    list: FixedList[Vec3, Literal[4]] = [[1.0, 2.0, 3.0]] * 3
+    n: usize = 0
+    for b in big:
+        n += usize(b)
+    return n * 100 + usize(m[2, 2]) * 10 + len(list)
+
+def sized[N: int](v: Array[i32, N]) -> i32:
+    w: Array[i32, N] = [2] * len(v)
+    w = w * v
+    return w[0]
+
+def generic() -> i32:
+    return sized(from_two())
+
+def from_two() -> Array[i32, Literal[2]]:
+    return [21, 1]
+
+def lists() -> usize:
+    xs: FixedList[i32, Literal[4]] = [1, 2]
+    xs.append(3)
+    ys: FixedList[i32, Literal[4]] = []
+    xs = [xs[2], xs[0], 9]
+    return len(xs) * 100 + len(ys) * 10 + usize(xs[0])
+
+def view(xs: Slice[Vec3]) -> f64:
+    return xs[0][0]
+
+def views() -> f64:
+    m: Mat3 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+    return view(m[1:]) + f64(len(m)) + f64(m.cols)
+
+def flags() -> bool:
+    a: Array[bool, Literal[3]] = [True, False, True]
+    b = a
+    b[1] = True
+    return a != b and b[1]
+";
+    let mut host = compile(&[("test", source)], "test");
+    assert_eq!(number(&mut host, "grid"), 321_256);
+    assert_eq!(number(&mut host, "wraps"), 44);
+    assert_eq!(host.f64("structs", &[]), 7.5);
+    assert_eq!(number(&mut host, "boxes"), 37);
+    assert_eq!(number(&mut host, "fill"), 44_813);
+    assert_eq!(number(&mut host, "generic"), 42);
+    assert_eq!(number(&mut host, "lists"), 303);
+    assert_eq!(host.f64("views", &[]), 10.0);
+    assert_eq!(number(&mut host, "flags"), 1);
+}
+
+#[test]
+fn bad_literals_are_refused() {
+    for (line, message) in [
+        (
+            "x = [1.0, 2.0]",
+            "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
+        ),
+        ("x: Vec3 = [1.0, 2.0]", "a `Vec3` holds 3, and this has 2"),
+        ("x: Mat3 = [v, v]", "a `Mat3` holds 3, and this has 2"),
+        (
+            "x: FixedList[u8, Literal[2]] = [1, 2, 3]",
+            "a `FixedList[u8, Literal[2]]` holds at most 2, and this has 3",
+        ),
+        ("x: Vec3 = [0.0] * 4", "a `Vec3` holds 3, and this has 4"),
+        (
+            "x: Vec3 = [0.0, 1.0] * 2",
+            "only a list of one value repeats, as in `[0] * 64`",
+        ),
+        (
+            "x: Vec3 = [0.0] * n",
+            "how many a `Vec3` gets must be known when compiling",
+        ),
+        ("x: f64 = [1.0]", "expected `f64`, found a list"),
+        (
+            "x: Array[FixedList[u8, Literal[2]], Literal[2]] = [FixedList()] * 2",
+            "a `FixedList[u8, Literal[2]]` is not Copy, so it cannot repeat",
+        ),
+        (
+            "x: Array[Array[f64, Literal[2]], Literal[3]] = zeros()",
+            "write this as one array, `Array[f64, Literal[3], Literal[2]]`",
+        ),
+        (
+            "x: Array[Vec3, Literal[3]] = zeros()",
+            "write this as one array, `Mat3`",
+        ),
+        ("x: Vec3 = [1.0, True, 2.0]", "expected `f64`, found `bool`"),
+        (
+            "x = xs / xs",
+            "`/` is for floats, and these are arrays of integers",
+        ),
+        (
+            "x = xs + v",
+            "`+` does not work on `Array[i32, Literal[2]]` and `Vec3`",
+        ),
+        (
+            "x = xs @ xs",
+            "`@` does not work on `Array[i32, Literal[2]]` and `Array[i32, Literal[2]]`",
+        ),
+    ] {
+        let source =
+            format!("def f(v: Vec3, xs: Array[i32, Literal[2]], n: usize) -> None:\n    {line}\n");
+        assert_eq!(errors(&source), [format!("2: {message}")], "{line}");
+    }
+}
+
+/// What a Rust frame with a nox type or a `FrameArray` has as well.
+#[test]
+fn arrays_of_numbers_are_one_component() {
+    let source = "
+from dataclasses import dataclass
+
+@derive(Copy)
+@dataclass
+class Point:
+    x: f64
+
+class Nothing(State):
+    n: i32 = 0
+
+class Out(Frame):
+    v: Vec3
+    m: Matrix[f32, Literal[2], Literal[4]]
+    cube: Array[i32, Literal[2], Literal[3], Literal[4]]
+    raw: Array[u8, Literal[8]]
+    q: Quat
+    points: Array[Point, Literal[2], Literal[3]]
+
+@system
+def f(ctx: Mut[Ctx[Nothing]], *, out: Out) -> Out | None:
+    return copy(out)
+";
+    let host = compile(&[("test", source)], "test");
+    let system = host.system("f");
+    let fields = &system.inputs[0].frame.fields;
+    let tensor = |element: &str, shape: &[u32]| FieldType::Tensor {
+        element: element.into(),
+        shape: shape.to_vec(),
+    };
+    let found = |name: &str| {
+        let field = fields.iter().find(|field| field.name == name);
+        field.expect("a field").ty.clone()
+    };
+    assert_eq!(found("v"), tensor("f64", &[3]));
+    assert_eq!(found("m"), tensor("f32", &[2, 4]));
+    assert_eq!(found("cube"), tensor("i32", &[2, 3, 4]));
+    assert_eq!(found("raw"), tensor("u8", &[8]));
+    assert_eq!(found("q"), tensor("f64", &[4]));
+    let FieldType::Array { element, len: 2 } = found("points") else {
+        panic!("not two rows: {:?}", found("points"));
+    };
+    assert!(matches!(*element, FieldType::Array { len: 3, .. }));
 }

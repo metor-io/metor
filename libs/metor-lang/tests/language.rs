@@ -716,7 +716,7 @@ fn floats_match_rust_at_their_edges() {
         9_223_372_036_854_775_808.0,
     ];
     let ops = ["==", "!=", "<", "<=", ">", ">="];
-    let mut source = String::new();
+    let mut source = String::from("from math import sqrt\n");
     for ty in ["f64", "f32"] {
         for (i, op) in ops.iter().enumerate() {
             source += &format!("def c{i}_{ty}(a: {ty}, b: {ty}) -> bool:\n    return a {op} b\n");
@@ -919,7 +919,7 @@ def test_u8_float_cast() -> i32:
         ),
         ("class Log(Frame):\n    x: i32\n", "reserved Log frame"),
         (
-            "def f() -> None:\n    a: Array[Array[u8, Literal[10000]], Literal[10000]]\n",
+            "def f() -> None:\n    a: Array[FixedList[u8, Literal[10000]], Literal[10000]]\n",
             "MAX_SIZE overflow",
         ),
     ];

@@ -35,7 +35,7 @@ struct Mixed {
     _pad: [u8; 3],
     count: i32,
     rate: FrameArray<f64, 3>,
-    css: [f64; 2],
+    css: FrameArray<f64, 2>,
     point: Point,
 }
 
@@ -56,7 +56,7 @@ fn mixed(count: i32) -> Mixed {
         _pad: [0; 3],
         count,
         rate: FrameArray([1.0, 2.0, 3.0]),
-        css: [4.0, 5.0],
+        css: FrameArray([4.0, 5.0]),
         point: Point {
             x: 6.0,
             on: 1,

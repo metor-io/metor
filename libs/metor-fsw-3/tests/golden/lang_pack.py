@@ -48,9 +48,9 @@ class Mixed(Record):
     _name = "mixed"
     _kind = "frame"
     _pack = PACK
-    _fields = {"phase": "u8", "count": "i32", "rate": "f64[3]", "css.0": "f64", "css.1": "f64", "point.x": "f32", "point.on": "u8"}
+    _fields = {"phase": "u8", "count": "i32", "rate": "f64[3]", "css": "f64[2]", "point.x": "f32", "point.on": "u8"}
 
-    def __init__(self, *, phase: Field[Literal["u8"]] | None = None, count: Field[Literal["i32"]] | None = None, rate: Field[Literal["f64[3]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, css: Field[Literal["{0:f64,1:f64}"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, point: Field[Literal["{on:u8,x:f32}"]] | None = None) -> None:
+    def __init__(self, *, phase: Field[Literal["u8"]] | None = None, count: Field[Literal["i32"]] | None = None, rate: Field[Literal["f64[3]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, css: Field[Literal["f64[2]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, point: Field[Literal["{on:u8,x:f32}"]] | None = None) -> None:
         super().__init__(**{"phase": phase, "count": count, "rate": rate, "css": css, "point": point})
 
 
@@ -68,16 +68,12 @@ class MixedPort(OutPort[Mixed]):
         return ArrayField(self, "rate", "f64[3]")
 
     @property
-    def css(self) -> MixedPort_css:
-        return MixedPort_css(self, "css", "{0:f64,1:f64}")
+    def css(self) -> ArrayField[Literal["f64[2]"], Field[Literal["f64"]]]:
+        return ArrayField(self, "css", "f64[2]")
 
     @property
     def point(self) -> MixedPort_point:
         return MixedPort_point(self, "point", "{on:u8,x:f32}")
-
-
-class MixedPort_css(ArrayField[Literal["{0:f64,1:f64}"], Field[Literal["f64"]]]):
-    pass
 
 
 class MixedPort_point(Field[Literal["{on:u8,x:f32}"]]):

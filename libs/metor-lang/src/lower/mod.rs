@@ -8,14 +8,15 @@
 //! It also records what happens to each variable in `events`, which the borrow
 //! checker reads once the body is lowered.
 
+mod arrays;
 mod calls;
 mod expressions;
 mod generics;
 mod logs;
+mod math;
 mod patterns;
 mod sequences;
 mod statements;
-mod tensors;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -33,7 +34,7 @@ use crate::types::{
 };
 use crate::{mir, types};
 
-/// The most elements a tensor or matrix can have and be compared.
+/// The most elements an array can have and be compared.
 const MAX_COMPARED: u32 = 16;
 
 #[derive(Debug, PartialEq, SalsaValue)]
@@ -170,7 +171,11 @@ pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'d
 pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
     let (params, layout) = system_params(db, def);
     // Any type that lives in memory makes local 0 the address to write to.
-    let mut lower = Lower::new(db, def.file(db), Ty::Tensor(Float::F64, Dim::Known(1)));
+    let mut lower = Lower::new(
+        db,
+        def.file(db),
+        Ty::Array(Box::new(F64), vec![Dim::Known(1)]),
+    );
     lower.borrows = vec![Borrow::Out(layout.size.size)];
     for (param, offset) in params.iter().zip(&layout.offsets) {
         if let Some(default) = &param.default {
@@ -1196,12 +1201,27 @@ fn is_const(value: &mir::Expr) -> bool {
     matches!(*value.kind, M::Int(_) | M::Float(_) | M::Bool(_))
 }
 
-/// Whether an expression's type comes only from where it is used.
-fn is_literal(e: &syntax::Expr) -> bool {
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) => true,
-        ExprKind::Neg(inner) => is_literal(inner),
-        ExprKind::Binary(_, a, b) => is_literal(a) && is_literal(b),
-        _ => false,
+impl<'db> Lower<'db> {
+    /// Whether an expression is a number whose type comes only from where it is
+    /// used. `pi` is one, as if its digits were written out.
+    fn is_literal(&self, e: &syntax::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) => true,
+            ExprKind::Name(name) => self.math_constant(name).is_some(),
+            ExprKind::Neg(inner) => self.is_literal(inner),
+            ExprKind::Binary(_, a, b) => self.is_literal(a) && self.is_literal(b),
+            _ => false,
+        }
+    }
+
+    /// Whether a float is part of such a number.
+    fn has_float(&self, e: &syntax::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Float(_) => true,
+            ExprKind::Name(name) => self.math_constant(name).is_some(),
+            ExprKind::Neg(inner) => self.has_float(inner),
+            ExprKind::Binary(_, a, b) => self.has_float(a) || self.has_float(b),
+            _ => false,
+        }
     }
 }

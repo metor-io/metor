@@ -9185,6 +9185,7 @@ dependencies = [
  "faer",
  "inkwell",
  "libloading",
+ "libm",
  "metor-fsw-3",
  "metor-ublox",
  "nox",

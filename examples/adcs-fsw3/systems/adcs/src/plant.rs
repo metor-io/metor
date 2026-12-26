@@ -360,7 +360,7 @@ impl PlantState {
             sensors: Sensors {
                 timestamp: now,
                 gyro_b,
-                css,
+                css: css.into(),
                 mag_b,
             },
             gps: self.gps_fix(now, dt, epoch, &pos_eci, &vel_eci),

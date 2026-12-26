@@ -2,7 +2,7 @@
 
 use salsa::{Database, SalsaValue};
 
-use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
+use crate::db::{Def, GenericArg, Instance, Project, SourceFile, resolve};
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -97,10 +97,8 @@ pub(crate) enum Ty<'db> {
     Timestamp,
     /// The type of `None`, and of a function that returns nothing.
     None,
-    Tensor(Float, Dim),
-    /// Rows and columns, stored in row-major order.
-    Matrix(Float, Dim, Dim),
-    Array(Box<Ty<'db>>, Dim),
+    /// Elements, and at least one dimension, stored in row-major order.
+    Array(Box<Ty<'db>>, Vec<Dim>),
     Option(Box<Ty<'db>>),
     /// A length followed by storage for up to `Dim` elements.
     FixedList(Box<Ty<'db>>, Dim),
@@ -139,18 +137,24 @@ impl<'db> Ty<'db> {
         })
     }
 
-    /// The element type and concrete element count (`None` if symbolic) of a
-    /// tensor or matrix.
-    pub(crate) fn floats(&self) -> Option<(Float, Option<u32>)> {
+    pub(crate) fn is_number(&self) -> bool {
+        matches!(self, Ty::Int(_) | Ty::Float(_))
+    }
+
+    /// The element type and dimensions of an array of numbers, which is what
+    /// arithmetic works on.
+    pub(crate) fn numbers(&self) -> Option<(&Ty<'db>, &[Dim])> {
         match self {
-            Ty::Tensor(float, len) => Some((*float, len.known())),
-            Ty::Matrix(float, rows, cols) => Some((
-                *float,
-                rows.known()
-                    .zip(cols.known())
-                    .map(|(r, c)| r.saturating_mul(c)),
-            )),
+            Ty::Array(element, dims) if element.is_number() => Some((element, dims)),
             _ => None,
+        }
+    }
+
+    /// What `a[i]` is, for an array of these: an element, or a row.
+    pub(crate) fn row(element: &Ty<'db>, dims: &[Dim]) -> Ty<'db> {
+        match dims {
+            [] | [_] => element.clone(),
+            [_, rest @ ..] => Ty::Array(Box::new(element.clone()), rest.to_vec()),
         }
     }
 
@@ -175,20 +179,15 @@ impl<'db> Ty<'db> {
             Ty::Bool => "bool".into(),
             Ty::Timestamp => "Timestamp".into(),
             Ty::None => "None".into(),
-            Ty::Tensor(Float::F64, Dim::Known(3)) => "Vec3".into(),
-            Ty::Tensor(Float::F64, Dim::Known(4)) => "Quat".into(),
-            Ty::Tensor(f, n) => format!("Tensor[{}, {}]", float(f), n.display()),
-            Ty::Matrix(Float::F64, Dim::Known(3), Dim::Known(3)) => "Mat3".into(),
-            Ty::Matrix(Float::F64, Dim::Known(6), Dim::Known(6)) => "Mat6".into(),
-            Ty::Matrix(f, rows, cols) => {
-                format!(
-                    "Matrix[{}, {}, {}]",
-                    float(f),
-                    rows.display(),
-                    cols.display()
-                )
-            }
-            Ty::Array(element, n) => format!("Array[{}, {}]", element.display(db), n.display()),
+            Ty::Array(element, dims) => match (&**element, &dims[..]) {
+                (Ty::Float(Float::F64), [Dim::Known(3)]) => "Vec3".into(),
+                (Ty::Float(Float::F64), [Dim::Known(3), Dim::Known(3)]) => "Mat3".into(),
+                (Ty::Float(Float::F64), [Dim::Known(6), Dim::Known(6)]) => "Mat6".into(),
+                _ => {
+                    let dims: Vec<_> = dims.iter().map(Dim::display).collect();
+                    format!("Array[{}, {}]", element.display(db), dims.join(", "))
+                }
+            },
             Ty::FixedList(element, n) => {
                 format!("FixedList[{}, {}]", element.display(db), n.display())
             }
@@ -294,8 +293,15 @@ impl<'db> Class<'db> {
     }
 }
 
-/// Maximum element count for a single array, list, tensor, or matrix.
+/// Maximum element count for a single array or list.
 pub(crate) const MAX_LEN: u32 = 1 << 16;
+
+/// How many elements an array with these dimensions has, or `None` if one is
+/// symbolic.
+pub(crate) fn count(dims: &[Dim]) -> Option<u32> {
+    dims.iter()
+        .try_fold(1_u32, |n, dim| Some(n.saturating_mul(dim.known()?)))
+}
 
 /// Reads the types a definition's head names, collecting what is wrong.
 struct Reader<'a, 'db> {
@@ -489,36 +495,17 @@ impl<'db> Reader<'_, 'db> {
             _ => std::slice::from_ref(args),
         };
         match (name.as_str(), args) {
-            ("Array" | "FixedList", [element, len]) => {
+            ("FixedList", [element, len]) => {
                 let element = self.stored(element);
                 match (element, self.len(len)) {
                     (Ty::Error, _) | (_, None) => Ty::Error,
                     (Ty::None, _) => self.error(span, "elements cannot be `None`"),
-                    (element, Some(len)) if name == "Array" => Ty::Array(Box::new(element), len),
                     (element, Some(len)) => Ty::FixedList(Box::new(element), len),
                 }
             }
-            ("Tensor", [element, len]) => {
-                let element = self.ty(element);
-                match (element, self.len(len)) {
-                    (Ty::Error, _) | (_, None) => Ty::Error,
-                    (Ty::Float(float), Some(len)) => Ty::Tensor(float, len),
-                    _ => self.error(span, "a tensor holds `f32` or `f64`"),
-                }
-            }
-            ("Matrix", [element, rows, cols]) => {
-                let element = self.ty(element);
-                match (element, self.len(rows), self.len(cols)) {
-                    (Ty::Error, ..) | (_, None, _) | (_, _, None) => Ty::Error,
-                    (Ty::Float(_), Some(Dim::Known(rows)), Some(Dim::Known(cols)))
-                        if rows.checked_mul(cols).is_none_or(|n| n > MAX_LEN) =>
-                    {
-                        self.error(span, format!("a matrix holds at most {MAX_LEN} elements"))
-                    }
-                    (Ty::Float(float), Some(rows), Some(cols)) => Ty::Matrix(float, rows, cols),
-                    _ => self.error(span, "a matrix holds `f32` or `f64`"),
-                }
-            }
+            ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
+            // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
+            ("Matrix", [element, dims @ ..]) if dims.len() == 2 => self.array(span, element, dims),
             ("Slice", [element]) => match self.stored(element) {
                 Ty::Error => Ty::Error,
                 Ty::None => self.error(span, "elements cannot be `None`"),
@@ -542,6 +529,27 @@ impl<'db> Reader<'_, 'db> {
                 self.error(span, format!("`{name}` is not supported yet"))
             }
             _ => self.error(span, "expected a type"),
+        }
+    }
+
+    fn array(&mut self, span: Span, element: &Expr, dims: &[Expr]) -> Ty<'db> {
+        let element = self.stored(element);
+        let dims: Vec<Option<Dim>> = dims.iter().map(|dim| self.len(dim)).collect();
+        let Some(mut dims) = dims.into_iter().collect::<Option<Vec<Dim>>>() else {
+            return Ty::Error;
+        };
+        match element {
+            Ty::Error => Ty::Error,
+            Ty::None => self.error(span, "elements cannot be `None`"),
+            Ty::Array(inner, rest) if inner.is_number() => {
+                dims.extend(rest);
+                let flat = Ty::Array(inner, dims).display(self.db);
+                self.error(span, format!("write this as one array, `{flat}`"))
+            }
+            _ if count(&dims).is_some_and(|n| n > MAX_LEN) => {
+                self.error(span, format!("an array holds at most {MAX_LEN} elements"))
+            }
+            element => Ty::Array(Box::new(element), dims),
         }
     }
 
@@ -839,6 +847,11 @@ fn receiver_param<'db>(
         positional_only: false,
         keyword_only: false,
     })
+}
+
+/// Whether `def` is the prelude's own `Quat`, rather than a module's.
+pub(crate) fn is_quat<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
+    def.name(db) == "Quat" && def.file(db) == Project::get(db).prelude(db)
 }
 
 /// Whether `ty` is a `Frame` or `Frame | None`.
@@ -1170,28 +1183,9 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         Ty::None | Ty::Error => Size { size: 0, align: 1 },
         Ty::Param(_) => Size::scalar(8),
         Ty::Enum(def) => Size::scalar(class(db, *def).repr().bits() / 8),
-        Ty::Tensor(float, len) => {
-            let element = checked_size(db, &Ty::Float(*float))?;
-            let count = len.known().unwrap_or(1);
-            Size {
-                size: check_mul(element.size, count)?,
-                align: element.align,
-            }
-        }
-        Ty::Matrix(float, rows, cols) => {
-            let element = checked_size(db, &Ty::Float(*float))?;
-            let count = match (rows.known(), cols.known()) {
-                (Some(r), Some(c)) => check_mul(r, c)?,
-                _ => 1,
-            };
-            Size {
-                size: check_mul(element.size, count)?,
-                align: element.align,
-            }
-        }
-        Ty::Array(element, len) => {
+        Ty::Array(element, dims) => {
             let element = checked_size(db, element)?;
-            let count = len.known().unwrap_or(1);
+            let count = count(dims).unwrap_or(1);
             Size {
                 size: check_mul(element.size, count)?,
                 align: element.align,
@@ -1410,22 +1404,23 @@ impl<'db> Matcher<'_, 'db> {
                 };
                 match (base.as_str(), args, ty) {
                     ("Mut" | "Own", [inner], ty) => self.ty(inner, ty),
-                    ("Array", [element, len], Ty::Array(e, n))
-                    | ("FixedList", [element, len], Ty::FixedList(e, n)) => {
+                    ("Array" | "Matrix", [element, dims @ ..], Ty::Array(e, all))
+                        if dims.len() == all.len() =>
+                    {
+                        self.ty(element, e);
+                        for (dim, size) in dims.iter().zip(all) {
+                            self.size(dim, size);
+                        }
+                    }
+                    ("FixedList", [element, len], Ty::FixedList(e, n)) => {
                         self.ty(element, e);
                         self.size(len, n);
                     }
-                    ("Slice", [element], Ty::Array(e, _) | Ty::FixedList(e, _) | Ty::Slice(e)) => {
+                    ("Slice", [element], Ty::Array(e, dims)) => {
+                        self.ty(element, &Ty::row(e, dims));
+                    }
+                    ("Slice", [element], Ty::FixedList(e, _) | Ty::Slice(e)) => {
                         self.ty(element, e);
-                    }
-                    ("Tensor", [element, len], Ty::Tensor(float, n)) => {
-                        self.ty(element, &Ty::Float(*float));
-                        self.size(len, n);
-                    }
-                    ("Matrix", [element, rows, cols], Ty::Matrix(float, r, c)) => {
-                        self.ty(element, &Ty::Float(*float));
-                        self.size(rows, r);
-                        self.size(cols, c);
                     }
                     ("tuple", all, Ty::Tuple(types)) if all.len() == types.len() => {
                         for (expr, ty) in all.iter().zip(types) {

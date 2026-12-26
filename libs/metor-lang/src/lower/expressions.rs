@@ -1,6 +1,10 @@
 //! Lowers operators, literals, and names.
 
+use super::arrays::{element_of, place};
 use super::*;
+use crate::db::{MATH_CONSTANTS, Project, defs};
+use crate::mir::{Arg, Callee};
+use crate::types::{count, is_quat};
 
 /// Expressions.
 impl<'db> Lower<'db> {
@@ -55,6 +59,7 @@ impl<'db> Lower<'db> {
             },
             ExprKind::Index(..) => self.load(e),
             ExprKind::Tuple(parts) => self.tuple(parts, want, to),
+            ExprKind::List(parts) => self.list(parts, want, to, e.span),
             ExprKind::Slice(..) => self.error(e.span, "a range goes between brackets"),
             ExprKind::Call(func, args) => self.call(func, args, e.span, want, to),
             ExprKind::Neg(inner) => self.negate(inner, want, e.span),
@@ -134,6 +139,17 @@ impl<'db> Lower<'db> {
             return self.error(span, "a `Ctx` can only be read through its attributes");
         }
         let Some(def) = resolve(self.db, self.file, name.into()) else {
+            if let Some(value) = self.math_constant(name) {
+                let kind = ExprKind::Float(Real(value));
+                return self.value(&syntax::Expr { span, kind }, want, to);
+            }
+            if self.is_function(name) {
+                return self.error(span, "a function can only be called");
+            }
+            if MATH_CONSTANTS.iter().any(|(constant, _)| *constant == name) {
+                let message = format!("nothing is named `{name}`; write `from math import {name}`");
+                return self.error(span, message);
+            }
             return self.error(span, format!("nothing is named `{name}`"));
         };
         match def.head(self.db) {
@@ -233,8 +249,8 @@ impl<'db> Lower<'db> {
             return self.int_literal(value, want, span);
         }
         let value = self.value(inner, want, None);
-        if value.ty.floats().is_some() {
-            return self.negate_all(value);
+        if value.ty.numbers().is_some() {
+            return self.negate_all(value, span);
         }
         let Kind::Scalar(inner) = value.kind else {
             return self.no_operator("-", &value.ty, span);
@@ -267,22 +283,27 @@ impl<'db> Lower<'db> {
         b: &syntax::Expr,
         want: Option<&Ty<'db>>,
     ) -> (Value<'db>, Value<'db>) {
-        let element = |ty: &Ty<'db>| match ty.floats() {
-            Some((float, _)) => Ty::Float(float),
-            None => ty.clone(),
-        };
+        let element = |ty: &Ty<'db>| element_of(ty).clone();
         let (a_fills, b_fills) = (self.is_filler(a), self.is_filler(b));
+        // Such as `2 * pi`, where neither side says which float it is.
+        let numeral = self.is_literal(a) && self.is_literal(b);
+        let has_float = numeral && (self.has_float(a) || self.has_float(b));
         let hint = |fills: bool, other: Option<&Ty<'db>>| match other {
             _ if fills => {
-                let shaped = other.filter(|ty| ty.floats().is_some());
+                let shaped = other.filter(|ty| matches!(ty, Ty::Array(..) | Ty::FixedList(..)));
                 shaped.or(want).cloned()
             }
             Some(other) => Some(element(other)),
             None if b_fills => want.map(element),
-            // In `k * v`, wanting a tensor says nothing about the scalar.
-            None => want.filter(|ty| ty.is_scalar()).cloned(),
+            // In `k * v`, wanting an array says nothing about the scalar, unless
+            // it is a literal.
+            None => match want {
+                Some(ty) if ty.is_scalar() || numeral => Some(element(ty)),
+                _ if has_float => Some(F64),
+                _ => None,
+            },
         };
-        if (is_literal(a) || a_fills) && !is_literal(b) && !b_fills {
+        if (self.is_literal(a) || a_fills) && !self.is_literal(b) && !b_fills {
             let b = self.value(b, hint(false, None).as_ref(), None);
             let a = self.value(a, hint(a_fills, Some(&b.ty)).as_ref(), None);
             (a, b)
@@ -304,6 +325,9 @@ impl<'db> Lower<'db> {
         want: Option<&Ty<'db>>,
         to: Option<&Place>,
     ) -> Value<'db> {
+        if let (BinaryOp::Mul, ExprKind::List(parts)) = (op, &a.kind) {
+            return self.repeat(parts, b, want, to, span);
+        }
         let (left, right) = self.sides(a, b, want);
         self.binary_values(op, left, right, span, want, to)
     }
@@ -321,26 +345,25 @@ impl<'db> Lower<'db> {
             return Value::error();
         }
         let to = to.zip(want);
+        if op == BinaryOp::MatMul {
+            return self.matmul(&left, &right, span, to);
+        }
+        if let (BinaryOp::Mul, Ty::Struct(def)) = (op, &left.ty)
+            && is_quat(self.db, *def)
+            && let Some(value) = self.turn(&left, &right, to)
+        {
+            return value;
+        }
+        let (a, b) = (left.ty.clone(), right.ty.clone());
+        if a.numbers().is_some() || b.numbers().is_some() {
+            if let Some(value) = self.elementwise(op, left, right, span, to) {
+                return value;
+            }
+            let (a, b) = (a.display(self.db), b.display(self.db));
+            let message = format!("`{}` does not work on `{a}` and `{b}`", op.symbol());
+            return self.error(span, message);
+        }
         match (op, &left.ty, &right.ty) {
-            (BinaryOp::MatMul, ..) => self.matmul(&left, &right, span, to),
-            (BinaryOp::Add | BinaryOp::Sub, ty, _)
-                if ty.floats().is_some() && left.ty == right.ty =>
-            {
-                self.elementwise(op, left, right, span, to)
-            }
-            (BinaryOp::Mul | BinaryOp::Div, ty, Ty::Float(k))
-                if ty.floats().is_some_and(|(float, _)| float == *k) =>
-            {
-                self.elementwise(op, left, right, span, to)
-            }
-            (BinaryOp::Mul, Ty::Float(k), ty)
-                if ty.floats().is_some_and(|(float, _)| float == *k) =>
-            {
-                self.elementwise(op, left, right, span, to)
-            }
-            (BinaryOp::Mul, Ty::Matrix(..), Ty::Matrix(..) | Ty::Tensor(..)) => {
-                self.error(span, "use `@` to multiply by a matrix")
-            }
             _ if left.ty != right.ty => {
                 let (left, right) = (left.ty.display(self.db), right.ty.display(self.db));
                 let op = op.symbol();
@@ -355,6 +378,33 @@ impl<'db> Lower<'db> {
             }
             (_, ty, _) => self.no_operator(op.symbol(), ty, span),
         }
+    }
+
+    /// Lowers `q * r` or `q * v`, where `q` is a `Quat`, with the prelude's own
+    /// functions. Returns `None` if the right side is neither.
+    fn turn(
+        &mut self,
+        left: &Value<'db>,
+        right: &Value<'db>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Option<Value<'db>> {
+        let name = match &right.ty {
+            ty if *ty == left.ty => "_compose",
+            Ty::Array(element, dims) if **element == F64 && dims[..] == [Dim::Known(3)] => {
+                "_rotate"
+            }
+            _ => return None,
+        };
+        let prelude = Project::get(self.db).prelude(self.db);
+        let mut defs = defs(self.db, prelude).iter();
+        let def = *defs.find(|def| def.name(self.db) == name)?;
+        let to = self.target(&right.ty, to);
+        self.out.push(Stmt::Call {
+            to: Some(to.clone()),
+            callee: Callee::Def(Instance::plain(self.db, def)),
+            args: vec![Arg::Address(place(left)), Arg::Address(place(right))],
+        });
+        Some(Value::owned(right.ty.clone(), to))
     }
 
     /// Lowers arithmetic on two scalars of type `ty`, folding constants.
@@ -467,13 +517,13 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Whether `==` works on a `ty` in memory: a dataclass, tuple, or tensor
+    /// Whether `==` works on a `ty` in memory: a dataclass, tuple, or array
     /// whose parts all have it.
     pub(super) fn has_equality(&self, ty: &Ty<'db>) -> bool {
         match ty {
-            Ty::Tensor(..) | Ty::Matrix(..) => ty
-                .floats()
-                .is_some_and(|(_, len)| len.is_none_or(|len| len <= MAX_COMPARED)),
+            Ty::Array(element, dims) => {
+                element.is_scalar() && count(dims).is_none_or(|len| len <= MAX_COMPARED)
+            }
             Ty::Tuple(parts) => parts.iter().all(|ty| self.has_equality(ty)),
             Ty::Struct(def) => {
                 let class = class(self.db, *def);
@@ -494,13 +544,13 @@ impl<'db> Lower<'db> {
             return expr(Scalar::Bool, same);
         }
         let parts: Vec<(Ty<'db>, u32)> = match ty {
-            Ty::Tensor(..) | Ty::Matrix(..) => {
-                let (float, len) = ty.floats().unwrap_or((Float::F64, Some(0)));
+            Ty::Array(element, dims) => {
                 // Symbolic dimensions are only type-checked, never executed.
-                let len = len.unwrap_or(1);
-                let element = Ty::Float(float);
-                let stride = self.size(&element).size;
-                (0..len).map(|i| (element.clone(), i * stride)).collect()
+                let len = count(dims).unwrap_or(1);
+                let stride = self.size(element).size;
+                (0..len)
+                    .map(|i| ((**element).clone(), i * stride))
+                    .collect()
             }
             Ty::Tuple(parts) => {
                 let offsets = struct_layout(self.db, parts.iter()).offsets;

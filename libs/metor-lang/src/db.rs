@@ -173,6 +173,35 @@ fn is_known_module(module: &str) -> bool {
     matches!(module, "dataclasses" | "enum" | "typing")
 }
 
+/// What `math` has, beside its [`MATH_CONSTANTS`]. The compiler knows these
+/// rather than the prelude, because they also work on arrays of any shape.
+pub(crate) const MATH_FUNCTIONS: [&str; 23] = [
+    "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "radians", "degrees", "exp",
+    "log", "log2", "log10", "pow", "hypot", "floor", "ceil", "trunc", "isnan", "isinf", "isfinite",
+    "copysign",
+];
+
+pub(crate) const MATH_CONSTANTS: [(&str, f64); 5] = [
+    ("pi", std::f64::consts::PI),
+    ("tau", std::f64::consts::TAU),
+    ("e", std::f64::consts::E),
+    ("inf", f64::INFINITY),
+    ("nan", f64::NAN),
+];
+
+/// Whether `module` is the compiler's `math`, rather than a file of that name.
+fn is_math(db: &dyn Database, module: &str) -> bool {
+    module == "math" && find_file(db, module).is_none()
+}
+
+/// What `name` was called in `math`, if `file` imports it from there.
+#[salsa::tracked(returns(as_deref))]
+pub fn math_name(db: &dyn Database, file: SourceFile, name: String) -> Option<String> {
+    let all = imports(db, file);
+    let (_, module, found) = all.iter().find(|(local, _, _)| *local == name)?;
+    is_math(db, module).then(|| found.clone())
+}
+
 /// Resolves `name` in `file` through local definitions and imports (not prelude).
 fn resolve_local<'db>(
     db: &'db dyn Database,
@@ -240,6 +269,16 @@ pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
             continue;
         }
         if is_known_module(&import.module) {
+            continue;
+        }
+        if is_math(db, &import.module) {
+            let name = import.name.as_str();
+            if !MATH_FUNCTIONS.contains(&name) && MATH_CONSTANTS.iter().all(|(n, _)| *n != name) {
+                errors.push(Error {
+                    span: import.span,
+                    message: format!("`math` has no `{name}`"),
+                });
+            }
             continue;
         }
         let Some(target) = find_file(db, &import.module) else {

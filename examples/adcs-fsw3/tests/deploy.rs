@@ -134,7 +134,7 @@ async fn test_gateway_records_both_members() {
         "plant.plant.sensors.gyro_b",
         "fsw.gnc.nav.attitude_estimate.omega_b",
         "fsw.gnc.est_body.body.q_b_eci",
-        "fsw.monitor.sensor_split.css.css.0",
+        "fsw.monitor.sensor_split.css.css",
         "fsw.monitor.sensor_split.mag.mag_b",
         "fsw.downlink.hk.hk.omega_b",
         "fsw.downlink.hk.hk.dipole_b",

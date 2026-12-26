@@ -19,7 +19,7 @@ use crate::manifest::{
 };
 use crate::mir::{Callee, Site};
 use crate::syntax::{ClassKind, Error, Head};
-use crate::types::{Class, Ty, class, is_frame, layout, signature};
+use crate::types::{Class, Ty, class, is_frame, is_quat, layout, signature};
 use crate::wasm::{
     CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_params_code, initial_state_code,
     record_code, step_code,
@@ -475,17 +475,25 @@ fn fields<'db>(db: &'db dyn Database, class: &Class<'db>, offsets: &[u32]) -> Ve
 pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType {
     match ty {
         Ty::Bool => FieldType::Bool,
-        Ty::Tensor(float, len) => FieldType::Tensor {
-            element: Ty::Float(*float).display(db),
-            shape: vec![len.known().unwrap_or(1)],
-        },
-        Ty::Matrix(float, rows, cols) => FieldType::Tensor {
-            element: Ty::Float(*float).display(db),
-            shape: vec![rows.known().unwrap_or(1), cols.known().unwrap_or(1)],
-        },
-        Ty::Array(inner, len) => FieldType::Array {
-            element: Box::new(field_type(db, inner)),
-            len: len.known().unwrap_or(1),
+        Ty::Array(element, dims) => {
+            let shape = dims.iter().map(|dim| dim.known().unwrap_or(1));
+            if element.is_number() {
+                return FieldType::Tensor {
+                    element: element.display(db),
+                    shape: shape.collect(),
+                };
+            }
+            shape
+                .rev()
+                .fold(field_type(db, element), |element, len| FieldType::Array {
+                    element: Box::new(element),
+                    len,
+                })
+        }
+        // One component, as nox's `Quaternion` is in a Rust frame.
+        Ty::Struct(def) if is_quat(db, *def) => FieldType::Tensor {
+            element: "f64".into(),
+            shape: vec![4],
         },
         Ty::Enum(def) => {
             let class = class(db, *def);

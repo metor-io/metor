@@ -97,13 +97,9 @@ impl<'db> Lower<'db> {
     /// The element type, first element, and length of a sequence.
     fn sequence(&mut self, value: &Value<'db>) -> Option<(Ty<'db>, Place, mir::Expr)> {
         Some(match (&value.ty, &value.kind) {
-            (Ty::Tensor(float, len), Kind::Memory { place, .. }) => {
-                let len = self.dim_expr(len);
-                (Ty::Float(*float), place.clone(), len)
-            }
-            (Ty::Array(element, len), Kind::Memory { place, .. }) => {
-                let len = self.dim_expr(len);
-                ((**element).clone(), place.clone(), len)
+            (Ty::Array(element, dims), Kind::Memory { place, .. }) => {
+                let len = self.dim_expr(&dims[0]);
+                (Ty::row(element, dims), place.clone(), len)
             }
             (Ty::FixedList(element, _), Kind::Memory { place, .. }) => {
                 let items = place.at(list_items(self.size(element)));
@@ -176,9 +172,6 @@ impl<'db> Lower<'db> {
         let ty = Ty::Slice(Box::new(element));
         if let Kind::View(view) = value.kind {
             return Some((ty, view));
-        }
-        if let Ty::Tensor(..) = value.ty {
-            return None;
         }
         let root = self.root(Label::Temp, &ty, RootKind::View);
         let path = value.path.unwrap_or_else(|| {
@@ -330,8 +323,8 @@ impl<'db> Lower<'db> {
         if base.value.ty == Ty::Error {
             return base;
         }
-        if let Ty::Matrix(..) = base.value.ty {
-            return self.matrix_element(base, index, span);
+        if let Ty::Array(..) = base.value.ty {
+            return self.array_element(base, index, span);
         }
         if let (Ty::Tuple(parts), Kind::Memory { place, .. }) = (&base.value.ty, &base.value.kind) {
             let at = match index.kind {

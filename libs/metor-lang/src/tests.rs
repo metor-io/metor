@@ -147,9 +147,9 @@ fn editing_a_constant_recompiles_its_readers() {
 #[test]
 fn editing_a_generic_body_recompiles_only_its_versions() {
     let source = "
-def total[N: int](v: Tensor[f64, N]) -> f64:
+def total[N: int](v: Array[f64, N]) -> f64:
     return v[0] + 1.0
-def f(v: Vec3, q: Quat) -> f64:
+def f(v: Vec3, q: Array[f64, Literal[4]]) -> f64:
     return total(v) + total(q)
 ";
     let mut watched = Watched::new(&[("test", source)]);

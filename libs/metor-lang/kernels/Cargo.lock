@@ -243,6 +243,7 @@ name = "metor-lang-kernels"
 version = "0.1.0"
 dependencies = [
  "faer",
+ "libm",
  "nox",
 ]
 

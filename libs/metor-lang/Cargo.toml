@@ -23,13 +23,14 @@ compiler = [
 # Compiles to machine code too. It needs LLVM 21; `nix develop .#native` has it.
 native = ["compiler", "run", "dep:inkwell"]
 # Calls machine code that the above compiled, which needs no LLVM.
-run = ["dep:faer", "dep:nox"]
+run = ["dep:faer", "dep:libm", "dep:nox"]
 # Looks for the compiler's own mistakes: runs programs in an interpreter and,
 # with `native`, proves machine code.
 verify = ["compiler", "run"]
 
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["linalg"], optional = true }
+libm = { version = "=0.2.16", optional = true }
 nox = { workspace = true, optional = true }
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
 # Pinned exactly, matching metor-expr: ruff's parser crates do not promise API stability.

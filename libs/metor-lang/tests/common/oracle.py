@@ -12,6 +12,7 @@ and writes `[[{"ok": value} | {"trap": why} | {"error": why}, ..]]`.
 import ast
 import json
 import math
+import operator
 import struct
 import sys
 import traceback
@@ -35,6 +36,8 @@ def _int(name, bits, signed):
 
     def operator(op):
         def method(self, other):
+            if isinstance(other, Array):
+                return NotImplemented
             if type(other) not in (int, Int):
                 raise TypeError(f"{name} {op} {type(other).__name__}")
             return Int(getattr(int, op)(self, other))
@@ -136,6 +139,62 @@ class FixedList(Items):
         del self[:n]
 
 
+class Array(Items):
+    """Its type comes from where it is first put, as a list's does."""
+
+    __class_getitem__ = classmethod(types.GenericAlias)
+    item = None
+    is_copy = True
+
+    def __setitem__(self, at, value):
+        self[at]
+        list.__setitem__(self, at, convert(self.item, value))
+
+
+def listed(*items):
+    """`[a, b]`, which is a list of either kind until it is put somewhere."""
+    return Literal(items)
+
+
+class Literal(list):
+    pass
+
+
+def each(function):
+    """Makes a function on numbers work on arrays as well."""
+
+    def mapped(*args):
+        arrays = [arg for arg in args if isinstance(arg, Array)]
+        if not arrays:
+            return function(*args)
+        rows = [arg if isinstance(arg, Array) else [arg] * len(arrays[0]) for arg in args]
+        result = Array(map(function, *rows))
+        result.item = arrays[0].item
+        return result
+
+    return mapped
+
+
+for _op in ("add", "sub", "mul"):
+    setattr(Array, f"__{_op}__", each(getattr(operator, _op)))
+    setattr(Array, f"__r{_op}__", each(lambda a, b, op=getattr(operator, _op): op(b, a)))
+    setattr(Array, f"__i{_op}__", getattr(Array, f"__{_op}__"))
+Array.__neg__ = each(operator.neg)
+
+
+def pick(least, *args):
+    """`min` or `max`, where a NaN wins, and -0 is below 0."""
+    if any(x != x for x in args):
+        return math.nan
+    order = lambda x: (x, math.copysign(1.0, x) if isinstance(x, float) else 0)
+    return min(args, key=order) if least else max(args, key=order)
+
+
+def whole(function):
+    """A function that rounds, which gives a float."""
+    return lambda x: math.copysign(function(x), x) if math.isfinite(x) else x
+
+
 class Mode:
     def __class_getitem__(cls, item):
         return types.GenericAlias(cls, item)
@@ -154,6 +213,10 @@ def clone(value):
     if isinstance(value, FixedList):
         result = FixedList(clone(item) for item in value)
         result.item, result.room = value.item, value.room
+        return result
+    if isinstance(value, Array):
+        result = Array(value)
+        result.item = value.item
         return result
     if hasattr(value, "fields"):
         result = object.__new__(type(value))
@@ -186,10 +249,16 @@ def convert(ty, value):
         return convert(args[0], value)
     if origin is Slice:
         return value if isinstance(value, Slice) else Slice(value)
+    if isinstance(value, Literal):
+        value, items = origin(), value
+        value.item = args[0]
+        list.extend(value, (convert(args[0], item) for item in items))
     if origin is FixedList:
         if value.room is None:
             value.item, value.room = args[0], typing.get_args(args[1])[0]
         return value
+    if origin is Array:
+        return clone(value)
     if ty in INTS.values():
         if type(value) is int:
             return ty(value)
@@ -251,7 +320,8 @@ class Rewrite(ast.NodeTransformer):
         return ast.Call(ast.Name(name, ast.Load()), list(args), [])
 
     def visit_ImportFrom(self, node):
-        return None if node.module == "dataclasses" else node
+        # `NAMES` has what these do, without CPython's errors.
+        return None if node.module in ("dataclasses", "math") else node
 
     def visit_FunctionDef(self, node):
         outer = self.types, self.returns
@@ -298,7 +368,13 @@ class Rewrite(ast.NodeTransformer):
             node.value = self.call("convert", self.returns, self.visit(node.value))
         return node
 
+    def visit_List(self, node):
+        return self.call("listed", *(self.call("own", self.visit(item)) for item in node.elts))
+
     def visit_BinOp(self, node):
+        if isinstance(node.left, ast.List):
+            [item] = node.left.elts
+            return self.call("repeated", self.visit(item), node.right)
         self.generic_visit(node)
         return self.call("divide", node.left, node.right) if isinstance(node.op, ast.Div) else node
 
@@ -328,6 +404,13 @@ NAMES = INTS | {
     "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "Mut": Mut, "Own": Own,
     "Copy": Copy, "derive": derive, "dataclass": dataclass, "copy": clone, "own": own,
     "convert": convert, "divide": divide, "sqrt": sqrt,
+    "Array": Array, "listed": listed, "repeated": lambda item, times: Literal([item] * times),
+    "abs": each(lambda x: type(x)(math.fabs(x) if isinstance(x, float) else abs(int(x)))),
+    "min": each(lambda *args: pick(True, *args)),
+    "max": each(lambda *args: pick(False, *args)),
+    "clamp": each(lambda x, lo, hi: pick(True, pick(False, x, lo), hi)),
+    "floor": whole(math.floor), "ceil": whole(math.ceil), "round": whole(round),
+    "copysign": math.copysign,
     "len": lambda xs: usize(len(xs)),
     "range": lambda *ends: (usize(i) for i in range(*ends)),
 }

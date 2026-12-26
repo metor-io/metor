@@ -59,12 +59,12 @@ def _le(b, size, signed):
     return int.from_bytes(bytes(b), "little", signed=signed)
 
 
-class Tensor(tuple):
+class Array(tuple):
     def __class_getitem__(cls, _):
         return cls
 
     def __mul__(self, k):
-        return Tensor(x * k for x in self)
+        return Array(x * k for x in self)
 
 
 class FixedList(list):
@@ -112,8 +112,16 @@ class Run(Ctx):
         return self.body(self, **inputs)
 
 
+@dataclass(kw_only=True)
+class Quat:
+    x: float
+    y: float
+    z: float
+    w: float
+
+
 def cross(a, b):
-    return Tensor((a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]))
+    return Array((a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]))
 
 
 type Mut[T] = Annotated[T, "mut"]
@@ -135,20 +143,17 @@ NAMES = {
     "derive": lambda *_: lambda cls: cls,
     "extern": lambda *_: lambda f: f,
     "Slice": list,
-    "Array": Tensor,
+    "Array": Array,
     "FixedList": FixedList,
-    "Tensor": Tensor,
-    "Vec3": Tensor,
-    "Quat": Tensor,
-    "Mat6": Tensor,
+    "Vec3": Array,
+    "Quat": Quat,
+    "Mat6": Array,
     "eye": lambda: None,  # its size is erased, and no test reads a matrix
     "log": types.SimpleNamespace(info=lambda *_, **__: None),
-    "vec3": lambda *v: Tensor(v),
-    "quat": lambda *q: Tensor(q),
+    "vec3": lambda *v: Array(v),
     "dot": lambda a, b: sum(x * y for x, y in zip(a, b)),
     "cross": cross,
     "clamp": lambda x, lo, hi: min(max(x, lo), hi),
-    "sqrt": math.sqrt,
     "Frame": Frame,
     "State": Frame,
     "Ctx": Ctx,

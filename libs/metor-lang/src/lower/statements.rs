@@ -1,5 +1,6 @@
 //! Lowers statements.
 
+use super::arrays::element_of;
 use super::*;
 
 /// Statements.
@@ -201,12 +202,7 @@ impl<'db> Lower<'db> {
         if let ExprKind::Name(name) = &target.kind {
             let mut left = self.value(target, None, None);
             let mark = self.mark();
-            let hint = match left.ty.floats() {
-                Some((float, _)) if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
-                    Some(Ty::Float(float))
-                }
-                _ => Some(left.ty.clone()),
-            };
+            let hint = self.other_side(op, &left.ty, value);
             let right = self.value(value, hint.as_ref(), None);
             self.settle(mark, &mut left);
             let result = self.binary_values(op, left, right, span, None, None);
@@ -218,18 +214,23 @@ impl<'db> Lower<'db> {
             |l, place, target_ty| {
                 let mut left = l.read(target_ty.clone(), place.clone(), None);
                 let mark = l.mark();
-                let hint = match target_ty.floats() {
-                    Some((float, _)) if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
-                        Some(Ty::Float(float))
-                    }
-                    _ => Some(target_ty.clone()),
-                };
+                let hint = l.other_side(op, target_ty, value);
                 let right = l.value(value, hint.as_ref(), None);
                 l.settle(mark, &mut left);
                 l.binary_values(op, left, right, span, None, None)
             },
             span,
         );
+    }
+
+    /// The type to want of `value` in `x += value`, where `x` is a `ty`.
+    fn other_side(&self, op: BinaryOp, ty: &Ty<'db>, value: &syntax::Expr) -> Option<Ty<'db>> {
+        let scales = matches!(op, BinaryOp::Mul | BinaryOp::Div) && !self.is_filler(value);
+        Some(if scales || self.is_literal(value) {
+            element_of(ty).clone()
+        } else {
+            ty.clone()
+        })
     }
 
     /// Assigns each part of the tuple `all` to a target.

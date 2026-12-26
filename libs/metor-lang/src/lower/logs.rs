@@ -8,8 +8,9 @@ use super::*;
 use crate::link::field_type;
 use crate::manifest::{Level, LogField, LogValue};
 use crate::mir::{Arg, Callee, Site};
+use crate::types::is_quat;
 
-/// The most elements a tensor or matrix can have and be logged.
+/// The most elements an array can have and be logged.
 const MAX_LOGGED: u32 = 16;
 /// Records start at a multiple of this, so that every field is aligned.
 const RECORD_ALIGN: u32 = 8;
@@ -50,12 +51,14 @@ impl<'db> Lower<'db> {
                 continue;
             }
             // An integer literal has no type of its own.
-            let want = is_literal(&arg.value).then_some(Ty::Int(Int::I64));
+            let want = self.is_literal(&arg.value).then_some(Ty::Int(Int::I64));
             let mut value = self.value(&arg.value, want.as_ref(), None);
-            let short = value
-                .ty
-                .floats()
-                .is_some_and(|(_, len)| len.is_none_or(|len| len <= MAX_LOGGED));
+            let short = match &value.ty {
+                Ty::Struct(def) => is_quat(self.db, *def),
+                ty => ty.numbers().is_some_and(|(_, dims)| {
+                    crate::types::count(dims).is_none_or(|len| len <= MAX_LOGGED)
+                }),
+            };
             if !value.ty.is_scalar() && !short {
                 if value.ty != Ty::Error {
                     let ty = value.ty.display(self.db);

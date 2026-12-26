@@ -50,7 +50,7 @@ pub fn health(
     let css = css.drain().flatten().last().copied();
     let dark = css.and_then(|c| {
         let gps = gps.as_ref()?;
-        Some(s.sunlit(c.timestamp, gps) && sun_from_css(&c.css).is_none())
+        Some(s.sunlit(c.timestamp, gps) && sun_from_css(&c.css.into_buf()).is_none())
     });
     alarms.check_with(&mut s.css_dark, &CSS_DARK, dark, |m| {
         write!(m, "all sun sensors dark in sunlight")

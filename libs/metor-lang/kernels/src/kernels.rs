@@ -252,6 +252,79 @@ macro_rules! kernels {
 kernels!(f64, matmul_f64, transpose_f64, inverse_f64, cholesky_f64);
 kernels!(f32, matmul_f32, transpose_f32, inverse_f32, cholesky_f32);
 
+/// Exports functions of `libm`, so that WASM and native code give the same
+/// bits. Whatever they return for a NaN is a NaN, though not always the same.
+macro_rules! math {
+    ($($float:ty, $from:ident, $name:ident($($arg:ident),+);)*) => {$(
+        #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+        pub extern "C" fn $name($($arg: $float),+) -> $float {
+            libm::$from($($arg),+)
+        }
+    )*
+
+    /// Where one of these is, by name.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn math(name: &str) -> Option<*const ()> {
+        $(if name == stringify!($name) {
+            return Some($name as *const ());
+        })*
+        None
+    }
+
+    /// Calls one of these by name. Everything is bits.
+    #[cfg(all(not(target_family = "wasm"), feature = "verify"))]
+    pub fn call_math(name: &str, args: &[u64]) -> Option<u64> {
+        let mut args = args.iter();
+        $(if name == stringify!($name) {
+            $(let $arg = <$float>::from_bits(*args.next()? as _);)+
+            return Some($name($($arg),+).to_bits().into());
+        })*
+        None
+    }
+    };
+}
+
+math! {
+    f64, sin, sin_f64(x);
+    f64, cos, cos_f64(x);
+    f64, tan, tan_f64(x);
+    f64, asin, asin_f64(x);
+    f64, acos, acos_f64(x);
+    f64, atan, atan_f64(x);
+    f64, atan2, atan2_f64(y, x);
+    f64, exp, exp_f64(x);
+    f64, log, log_f64(x);
+    f64, log2, log2_f64(x);
+    f64, log10, log10_f64(x);
+    f64, pow, pow_f64(x, y);
+    f64, hypot, hypot_f64(x, y);
+    f64, floor, floor_f64(x);
+    f64, ceil, ceil_f64(x);
+    f64, trunc, trunc_f64(x);
+    f64, roundeven, round_f64(x);
+    f64, fabs, abs_f64(x);
+    f64, copysign, copysign_f64(x, sign);
+    f32, sinf, sin_f32(x);
+    f32, cosf, cos_f32(x);
+    f32, tanf, tan_f32(x);
+    f32, asinf, asin_f32(x);
+    f32, acosf, acos_f32(x);
+    f32, atanf, atan_f32(x);
+    f32, atan2f, atan2_f32(y, x);
+    f32, expf, exp_f32(x);
+    f32, logf, log_f32(x);
+    f32, log2f, log2_f32(x);
+    f32, log10f, log10_f32(x);
+    f32, powf, pow_f32(x, y);
+    f32, hypotf, hypot_f32(x, y);
+    f32, floorf, floor_f32(x);
+    f32, ceilf, ceil_f32(x);
+    f32, truncf, trunc_f32(x);
+    f32, roundevenf, round_f32(x);
+    f32, fabsf, abs_f32(x);
+    f32, copysignf, copysign_f32(x, sign);
+}
+
 fn closed<T: RealField, const N: usize>(out: &mut [T], from: &[T]) -> bool {
     let matrix = core::array::from_fn(|i| core::array::from_fn(|j| from[i * N + j]));
     let Ok(inverse) = Matrix::<T, N, N>::from_buf(matrix).try_inverse() else {

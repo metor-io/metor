@@ -206,7 +206,7 @@ def f() -> i32:
 #[test]
 fn values_too_large_for_the_stack_are_refused() {
     let source = |n: usize| {
-        let matrix = format!("Matrix[f64, Literal[{n}], Literal[{n}]]");
+        let matrix = format!("Array[f64, Literal[{n}], Literal[{n}]]");
         format!(
             "from typing import Literal\n\ndef twice(m: {matrix}) -> {matrix}:\n    \
              a: {matrix} = m + m\n    return a @ a\n"

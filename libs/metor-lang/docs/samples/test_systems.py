@@ -12,7 +12,7 @@ def test_mode_publishes_its_parameter() -> None:
 
 def test_the_commanded_mode_outlives_its_sample() -> None:
     estimate = AttitudeEstimate(
-        q_hat_b_eci=quat(0.0, 0.0, 0.0, 1.0),
+        q_hat_b_eci=Quat(x=0.0, y=0.0, z=0.0, w=1.0),
         omega_b=vec3(0.1, 0.0, 0.0),
         b_hat_b=vec3(0.0, 0.0, 0.0),
         p=eye(),

@@ -19,9 +19,11 @@ use wasmi::Val;
 
 const PRELUDE: &str = "
 from dataclasses import dataclass
+from math import ceil, copysign, floor, sqrt
 from typing import Literal
 
 type Items = FixedList[i32, Literal[6]]
+type Trio = Array[i32, Literal[3]]
 
 @derive(Copy)
 @dataclass
@@ -73,6 +75,13 @@ def box(n: i32) -> Box:
     b.items.append(n)
     b.items.append(n + 1)
     return b
+
+def trio(a: i32, b: i32, c: i32) -> Trio:
+    return [a, b, c]
+
+def turn(t: Mut[Trio], by: i32) -> i32:
+    t[0] += by
+    return t[1]
 
 def total(xs: Slice[i32]) -> i32:
     n: i32 = 0
@@ -169,9 +178,10 @@ enum Type {
     Box,
     Boxes,
     View,
+    Trio,
 }
 
-use Type::{Bool, Boxes, Byte, Event, Float, Int, Maybe, Point, View};
+use Type::{Bool, Boxes, Byte, Event, Float, Int, Maybe, Point, Trio, View};
 
 impl Type {
     /// How a declaration writes it, if it has to.
@@ -187,6 +197,7 @@ impl Type {
             Type::Box => "Box",
             Boxes => "Boxes",
             View => "Slice[i32]",
+            Trio => "Trio",
         }
     }
 }
@@ -250,6 +261,7 @@ impl Generator {
                 Type::Box => format!("box({n})"),
                 View => format!("box({n}).view()"),
                 Boxes => "FixedList()".into(),
+                Trio => format!("trio({n}, 1, -2)"),
             };
         }
         let d = depth - 1;
@@ -292,7 +304,18 @@ impl Generator {
             (Int, 8, Some(place)) if self.random.chance(40) => {
                 format!("{place}.items[usize({} & 3)]", e!(Int))
             }
-            (Int, _, _) => match self.random.below(6) {
+            (Int, _, _) => match self.random.below(11) {
+                6 => format!("abs({})", e!(Int)),
+                7 => format!("clamp({}, {}, {})", e!(Int), e!(Int), e!(Int)),
+                8 => match self.random.below(2) {
+                    0 => format!("min({}, {}, {})", e!(Int), e!(Int), e!(Int)),
+                    _ => format!("max({}, {})", e!(Int), e!(Int)),
+                },
+                9 => format!("{}[usize({} & 1)]", e!(Trio), e!(Int)),
+                10 => match self.var(Trio) {
+                    Some(trio) => format!("turn({trio}, {})", e!(Int)),
+                    None => format!("total({})", e!(Trio)),
+                },
                 // The order that they are written in, not of the parameters.
                 3 => format!("apart(b={}, a={})", e!(Int), e!(Int)),
                 4 => format!("scale({})", e!(Int)),
@@ -313,6 +336,18 @@ impl Generator {
                 None => format!("sqrt({})", e!(Float)),
             },
             (Float, 5, _) => format!("scale({})", self.typed_float(d)),
+            (Float, 6, _) => {
+                // The sign of a NaN is up to the machine, so this takes none.
+                if self.random.chance(30) {
+                    return format!("copysign({}, f64({}))", e!(Float), e!(Int));
+                }
+                let name = self.random.of(&["min", "max"]);
+                format!("{name}({}, {})", e!(Float), e!(Float))
+            }
+            (Float, 7, _) => {
+                let name = self.random.of(&["abs", "floor", "ceil", "round"]);
+                format!("{name}({})", e!(Float))
+            }
             (Float, _, _) => format!("f64({})", e!(Int)),
             (Bool, 0..3, _) => {
                 let op = self.random.of(&["<", "<=", ">", ">=", "==", "!="]);
@@ -322,6 +357,7 @@ impl Generator {
             (Bool, 3, Some(place)) => format!("{place}.items.append({})", e!(Int)),
             (Bool, 4, Some(place)) => format!("{place}.items.extend({})", e!(View)),
             (Bool, 5, Some(place)) => format!("{place}.drop_first()"),
+            (Bool, 7, _) => format!("({} == {})", e!(Trio), e!(Trio)),
             (Bool, 6, _) => match self.var(Maybe) {
                 Some(maybe) => format!("({maybe} is not None)"),
                 None => format!("(not {})", e!(Bool)),
@@ -341,6 +377,10 @@ impl Generator {
             (Type::Box, 3..5, Some(place)) => {
                 format!("Box({}, copy({place}.items), {})", e!(Int), e!(Maybe))
             }
+            (Type::Box, 5, _) => {
+                format!("Box({}, [{}, {}], None)", e!(Int), e!(Int), e!(Int))
+            }
+            (Type::Box, 6, _) => format!("Box({}, [{}] * 5, None)", e!(Int), e!(Int)),
             (Type::Box, _, _) => format!("box({})", e!(Int)),
             (Boxes, _, _) => "FixedList()".into(),
             (View, 0, Some(place)) => format!("{place}.view()"),
@@ -354,6 +394,22 @@ impl Generator {
             (View, 4, Some(place)) => format!("longest({place}, {})", e!(Type::Box)),
             (View, 5, _) => format!("pick({}, {}, {})", e!(Bool), e!(View), e!(View)),
             (View, 6, _) => format!("{}[{}:]", e!(View), self.random.below(2)),
+            (Trio, 0..3, _) => {
+                let op = self.random.of(&["+", "-", "*"]);
+                format!("({} {op} {})", e!(Trio), e!(Trio))
+            }
+            (Trio, 3, _) => {
+                let op = self.random.of(&["+", "-", "*"]);
+                format!("({} {op} {})", e!(Trio), e!(Int))
+            }
+            (Trio, 4, _) => format!("({} - {})", e!(Int), e!(Trio)),
+            (Trio, 5, _) => format!("abs(-{})", e!(Trio)),
+            (Trio, 6, _) => format!("min({}, {}, {})", e!(Trio), e!(Int), e!(Trio)),
+            (Trio, _, _) => format!("trio({}, {}, {})", e!(Int), e!(Int), e!(Int)),
+            (View, 7, _) => match self.var(Trio) {
+                Some(trio) => format!("{trio}[{}:]", self.random.below(3)),
+                None => format!("{}.view()", e!(Type::Box)),
+            },
             (View, _, _) => match self.var(View) {
                 Some(view) => view,
                 None => format!("{}.view()", e!(Type::Box)),
@@ -392,6 +448,8 @@ impl Generator {
             Boxes,
             View,
             View,
+            Trio,
+            Trio,
         ];
         let ty = types[self.random.below(types.len())];
         match self.random.below(if depth == 0 { 12 } else { 17 }) {
@@ -449,6 +507,17 @@ impl Generator {
                         0 => format!("{boxes}.clear()"),
                         1 => format!("{boxes}[0] = {}", self.expr(Type::Box, 1)),
                         _ => format!("{boxes}.append({})", self.expr(Type::Box, 1)),
+                    };
+                    self.line(indent, &line);
+                }
+            }
+            10 if self.random.chance(50) => {
+                if let Some(trio) = self.var(Trio) {
+                    let line = match self.random.below(4) {
+                        0 => format!("{trio}[{}] = {}", self.random.below(3), self.expr(Int, 1)),
+                        1 => format!("{trio} += {}", self.expr(Trio, 1)),
+                        2 => format!("{trio} = [{}, 4, {trio}[0]]", self.expr(Int, 1)),
+                        _ => format!("{trio} = [{}] * 3", self.expr(Int, 1)),
                     };
                     self.line(indent, &line);
                 }
@@ -560,7 +629,7 @@ fn generate(seed: u64) -> String {
         let value = match ty {
             Int => name,
             Type::Box => format!("{name}.n + total({name}.items) + look({name}.at)"),
-            View => format!("total({name})"),
+            View | Trio => format!("total({name})"),
             Point => format!("{name}.x + i32({name}.y)"),
             Event => format!("size({name})"),
             Maybe => format!("look({name})"),
@@ -623,7 +692,9 @@ fn repair(source: &str) -> String {
             // What used a variable goes with its declaration.
             let about_name = error.message.contains("nothing is named `v")
                 || error.message.contains("is not defined")
-                || error.message.contains("may not have a value");
+                || error.message.contains("may not have a value")
+                // A constant index into a view of an array.
+                || error.message.contains("is past the end");
             assert!(
                 is_about_borrows(&error.message) || about_name,
                 "{error}\n{source}"
@@ -647,7 +718,18 @@ fn repair(source: &str) -> String {
         // Only cases can be in a `match`.
         let pass = format!("{}pass", " ".repeat(indent));
         let is_case = text.trim_start().starts_with("case ");
+        // Assigning to what is no longer declared would declare it, perhaps
+        // as another type.
+        let declared = text.trim_start().split_once(": ");
+        let assigns = declared.map(|(name, _)| format!("{name} = "));
         lines.splice(line..end, (!is_case).then_some(pass));
+        let Some(assigns) = assigns else { continue };
+        for text in &mut lines[line..] {
+            let indent = text.len() - text.trim_start().len();
+            if text[indent..].starts_with(&assigns) {
+                text.replace_range(indent.., "pass");
+            }
+        }
     }
 }
 

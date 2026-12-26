@@ -108,12 +108,12 @@ def test_newest_fix_reads_through_the_cursor():
     assert ubx.newest_fix(d).satellites == 9
 
 
-B = Tensor((2e-5, -1e-5, 3e-5))
+B = Array((2e-5, -1e-5, 3e-5))
 
 
 def test_dipole_opposes_rate():
     for x in [(0.01, 0.02, -0.005), (-1.0, 0.5, 0.25), (0.0, 3e-2, 0.0)]:
-        x = Tensor(x)
+        x = Array(x)
         assert dot(cross(cross_dipole(0.1, x, B), B), x) < 0.0
     assert cross_dipole(0.1, B, vec3(0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0)
 

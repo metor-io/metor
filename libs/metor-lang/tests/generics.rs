@@ -13,22 +13,22 @@ fn i32_of(source: &str, name: &str) -> i32 {
 }
 
 const SIZES: &str = "
-def total[T: (f32, f64), N: int](v: Tensor[T, N]) -> T:
+def total[T: (f32, f64), N: int](v: Array[T, N]) -> T:
     sum: T = 0.0
     for i in range(len(v)):
         sum += v[i]
     return sum
 
-def trace[N: int](m: Matrix[f64, N, N]) -> f64:
+def trace[N: int](m: Array[f64, N, N]) -> f64:
     sum: f64 = 0.0
     for i in range(m.rows):
         sum += m[i, i]
     return sum
 
-def gram[R: int, C: int](m: Matrix[f64, R, C]) -> Matrix[f64, C, C]:
+def gram[R: int, C: int](m: Array[f64, R, C]) -> Array[f64, C, C]:
     return transpose(m) @ m
 
-def area[R: int, C: int](m: Matrix[f64, R, C]) -> usize:
+def area[R: int, C: int](m: Array[f64, R, C]) -> usize:
     return m.rows * 100 + m.cols
 ";
 
@@ -37,10 +37,10 @@ fn one_function_works_on_every_size() {
     let source = format!(
         "{SIZES}
 def f() -> f64:
-    a: Tensor[f32, Literal[2]] = zeros()
+    a: Array[f32, Literal[2]] = zeros()
     a[0] = 0.5
     a[1] = 0.25
-    m: Matrix[f64, Literal[2], Literal[3]] = zeros()
+    m: Array[f64, Literal[2], Literal[3]] = zeros()
     for i in range(2):
         for j in range(3):
             m[i, j] = f64(i + j)
@@ -107,14 +107,15 @@ class Sum:
     of: f64
 
     @mut
-    def add[N: int](self, v: Tensor[f64, N]) -> None:
+    def add[N: int](self, v: Array[f64, N]) -> None:
         for i in range(len(v)):
             self.of += v[i]
 
 def f() -> f64:
     s = Sum(0.5)
     s.add(vec3(1.0, 2.0, 3.0))
-    s.add(quat(1.0, 1.0, 1.0, 1.0))
+    ones: Array[f64, Literal[4]] = [1.0] * 4
+    s.add(ones)
     return s.of
 ";
     let mut host = compile(&[("test", source)], "test");
@@ -129,8 +130,8 @@ fn types_are_inferred() {
 def same[T: (i32, i64, f64)](a: T, b: T) -> T:
     return a + b
 
-def made[N: int]() -> Tensor[f64, N]:
-    v: Tensor[f64, N] = zeros()
+def made[N: int]() -> Array[f64, N]:
+    v: Array[f64, N] = zeros()
     v[0] = f64(len(v))
     return v
 
@@ -177,7 +178,8 @@ fn only_the_versions_used_are_compiled() {
     };
     let none = size("");
     let one = size("def f(v: Vec3) -> f64:\n    return total(v) + total(v)\n");
-    let two = size("def f(v: Vec3, q: Quat) -> f64:\n    return total(v) + total(q)\n");
+    let two =
+        size("def f(v: Vec3, q: Array[f64, Literal[4]]) -> f64:\n    return total(v) + total(q)\n");
     assert!(none < 300 && none < one && one < two, "{none} {one} {two}");
 }
 
@@ -194,15 +196,15 @@ fn a_generic_body_is_checked_where_it_is() {
             vec!["2: cannot move out of a borrow"],
         ),
         (
-            "def f[N: int, M: int](a: Matrix[f64, N, M]) -> Matrix[f64, N, N]:\n    return a @ a",
-            vec!["2: `@` does not work on `Matrix[f64, N, M]` and `Matrix[f64, N, M]`"],
+            "def f[N: int, M: int](a: Array[f64, N, M]) -> Array[f64, N, N]:\n    return a @ a",
+            vec!["2: `@` does not work on `Array[f64, N, M]` and `Array[f64, N, M]`"],
         ),
         (
-            "def f[N: int](a: Tensor[f64, N]) -> Vec3:\n    return a",
-            vec!["2: expected `Vec3`, found `Tensor[f64, N]`"],
+            "def f[N: int](a: Array[f64, N]) -> Vec3:\n    return a",
+            vec!["2: expected `Vec3`, found `Array[f64, N]`"],
         ),
         (
-            "def f[N: int](a: Tensor[f64, N]) -> f64:\n    return a[len(a)]",
+            "def f[N: int](a: Array[f64, N]) -> f64:\n    return a[len(a)]",
             vec!["2: index N is past the end, which is N"],
         ),
         (
@@ -238,11 +240,11 @@ fn bad_calls_are_refused() {
     for (call, wanted) in [
         (
             "norm(m)",
-            "expected `Tensor[T, N]`, found `Matrix[f64, Literal[2], Literal[3]]`",
+            "expected `Array[T, N]`, found `Array[f64, Literal[2], Literal[3]]`",
         ),
         (
             "inverse(m)",
-            "expected `Matrix[f64, Literal[2], Literal[2]]`, found `Matrix[f64, Literal[2], Literal[3]]`",
+            "expected `Array[f64, Literal[2], Literal[2]]`, found `Array[f64, Literal[2], Literal[3]]`",
         ),
         ("norm()", "`v` is missing"),
         ("norm(v, v)", "too many arguments"),
@@ -265,13 +267,13 @@ fn bad_calls_are_refused() {
         let source = format!(
             "def twice[T: (i32, f64)](x: T) -> T:
     return x + x
-def made[N: int]() -> Tensor[f64, N]:
+def made[N: int]() -> Array[f64, N]:
     return zeros()
-def total[T: (f32, f64), N: int](v: Tensor[T, N], a: T, b: T) -> T:
+def total[T: (f32, f64), N: int](v: Array[T, N], a: T, b: T) -> T:
     return a
 def poke[T](x: Mut[T]) -> None:
     pass
-def f(m: Matrix[f64, Literal[2], Literal[3]], v: Vec3, n: i32) -> None:
+def f(m: Array[f64, Literal[2], Literal[3]], v: Vec3, n: i32) -> None:
     x = {call}
 "
         );
@@ -284,11 +286,11 @@ def f(m: Matrix[f64, Literal[2], Literal[3]], v: Vec3, n: i32) -> None:
 #[test]
 fn a_version_can_be_wrong_on_its_own() {
     let source = "
-def third[N: int](v: Tensor[f64, N]) -> f64:
+def third[N: int](v: Array[f64, N]) -> f64:
     return v[2]
-def through[N: int](v: Tensor[f64, N]) -> f64:
+def through[N: int](v: Array[f64, N]) -> f64:
     return third(v)
-def f(v: Vec3, two: Tensor[f64, Literal[2]]) -> f64:
+def f(v: Vec3, two: Array[f64, Literal[2]]) -> f64:
     return third(v) + through(two)
 ";
     assert_eq!(
@@ -348,10 +350,10 @@ def f() -> i32:
 #[test]
 fn a_size_can_be_logged_and_compared() {
     let source = "
-def same[N: int](a: Matrix[f64, N, N], b: Matrix[f64, N, N]) -> bool:
+def same[N: int](a: Array[f64, N, N], b: Array[f64, N, N]) -> bool:
     log.info(\"same\", a=a, n=len(a[0, 0] * zeros_of(a)))
     return a == b and (a, 1.0) == (b, 1.0)
-def zeros_of[N: int](m: Matrix[f64, N, N]) -> Tensor[f64, N]:
+def zeros_of[N: int](m: Array[f64, N, N]) -> Array[f64, N]:
     return zeros()
 def f(a: Mat3, big: Mat6) -> bool:
     return same(a, a)
@@ -385,7 +387,7 @@ def f() -> i32:
     // `10 // (len(v) - 3)` inside a generic must compile even when instantiated at N=3
     // and trap at run time rather than failing compilation with division by zero.
     let sym_div = "
-def div_len[N: int](v: Tensor[f64, N]) -> i32:
+def div_len[N: int](v: Array[f64, N]) -> i32:
     return 10 // (i32(len(v)) - 3)
 def f(v: Vec3) -> i32:
     return div_len(v)

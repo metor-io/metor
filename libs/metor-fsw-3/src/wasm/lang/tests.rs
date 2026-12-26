@@ -96,6 +96,14 @@ fn test_nested_values_round_trip() {
     assert_eq!(round_trip(matrix.clone(), 48, rows.clone()), Ok(rows));
     let error = round_trip(matrix, 48, json!([[1, 2, 3], [4, 5]])).expect_err("a short row");
     assert!(error.contains("`x.1` takes a list of 3"), "{error}");
+    let grid = FieldType::Tensor {
+        element: "i16".into(),
+        shape: vec![2, 1, 2],
+    };
+    let cells = json!([[[1, -2]], [[300, -32768]]]);
+    assert_eq!(round_trip(grid.clone(), 8, cells.clone()), Ok(cells));
+    let large = json!([[[1, 2]], [[3, 32768]]]);
+    assert!(round_trip(grid, 8, large).is_err(), "too large for an i16");
     let error = round_trip(point(), 8, json!({})).expect_err("a missing field");
     assert!(error.contains("missing field `x.x`"), "{error}");
 }

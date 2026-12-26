@@ -1,11 +1,11 @@
 //! Lowers calls, and what they build.
 
-use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, is_literal, payload};
+use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
-use crate::db::{Def, Instance, resolve};
-use crate::mir::{Arg, Callee, Local, Op, Place, Scalar, Stmt};
+use crate::db::{Def, Instance, math_name, resolve};
+use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
-use crate::types::{Dim, F64, Float, Int, Mode, Param, Ty, class, layout, signature};
+use crate::types::{Dim, F64, Float, Int, Mode, Param, Ty, class, is_quat, layout, signature};
 
 /// What a call binds arguments to: a parameter or a field.
 struct Slot<'a> {
@@ -29,6 +29,11 @@ struct Call<'db> {
     mutable: Vec<(u32, Path, Span)>,
     /// Views that the call uses, or that its result may look into.
     holders: Vec<u32>,
+}
+
+/// Whether a method is one that its class is asked for, rather than a value.
+fn is_static(db: &dyn salsa::Database, def: Def<'_>) -> bool {
+    matches!(def.head(db), Head::Function(head) if head.receiver.is_none())
 }
 
 /// Whether a callee may change something that its caller has. It may change
@@ -191,8 +196,30 @@ impl<'db> Lower<'db> {
                 None if conversion(ty).is_some() => {
                     return self.int_from_bytes(ty, name, args, span);
                 }
+                None if math_name(self.db, self.file, ty.clone()).is_some() => {
+                    let message = match ty.as_str() {
+                        "log" => {
+                            "`log` is the logarithm here; to log too, write `from math import log \
+                             as ln`"
+                                .into()
+                        }
+                        _ => format!("`{ty}` has no `{name}`"),
+                    };
+                    return self.error(span, message);
+                }
                 None if ty == "log" => return self.log_call(name, args, span),
-                Some(def) if matches!(def.head(self.db), Head::Class(_) | Head::Alias(_)) => {
+                Some(def) if matches!(def.head(self.db), Head::Class(_)) => {
+                    let method = format!("{}.{name}", def.name(self.db));
+                    let method = resolve(self.db, def.file(self.db), method);
+                    return match method {
+                        Some(method) if is_static(self.db, method) => {
+                            self.invoke(method, None, args, span, want, to)
+                        }
+                        Some(_) => self.error(span, "call a method on a value, not on its class"),
+                        None => self.no_attribute(&Ty::Struct(def), name, span),
+                    };
+                }
+                Some(def) if matches!(def.head(self.db), Head::Alias(_)) => {
                     return self.error(span, "call a method on a value, not on its class");
                 }
                 _ => {}
@@ -206,6 +233,11 @@ impl<'db> Lower<'db> {
                 match resolve(self.db, class.file(self.db), method) {
                     Some(_) if name == "__init__" => {
                         self.error(span, "only making a value calls `__init__`")
+                    }
+                    Some(def) if is_static(self.db, def) => {
+                        let class = class.name(self.db);
+                        let message = format!("this has no `self`; write `{class}.{name}(..)`");
+                        self.error(span, message)
                     }
                     Some(def) => self.invoke(
                         def,
@@ -622,7 +654,8 @@ impl<'db> Lower<'db> {
         if class.kind == ClassKind::Plain {
             return self.construct_plain(def, args, span, to);
         }
-        let keyword_only = class.kind != ClassKind::Dataclass;
+        // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.
+        let keyword_only = class.kind != ClassKind::Dataclass || is_quat(self.db, def);
         // `Ctx.now` is a default no expression in the class can name.
         let now = ExprKind::Error;
         let now = syntax::Expr { span, kind: now };
@@ -712,74 +745,57 @@ impl<'db> Lower<'db> {
         want: Option<&Ty<'db>>,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
+        if let Some(value) = self.math_call(name, args, span, want, to) {
+            return value;
+        }
         if let Some(ty) = conversion(name) {
             return match args {
                 [arg] if arg.name.is_none() => self.convert(&arg.value, ty, span),
                 _ => self.error(span, format!("`{name}` takes one value")),
             };
         }
-        if let Some(value) = self.tensor_call(name, args, span, want, to) {
+        if let Some(value) = self.array_call(name, args, span, want, to) {
             return value;
         }
-        let ty = match name {
-            "sqrt" | "clamp" => self.float_type(args, want),
-            "len" => return self.length(args, span),
-            "copy" => return self.copy_of(args, span, want),
-            "FixedList" => return self.empty_list(args, span, want, to),
-            "range" => return self.error(span, "`range` only works in a `for`"),
-            "vec3" | "quat" => F64,
-            _ => return self.error(span, format!("no function is named `{name}`")),
-        };
-        let params: &[Ty<'db>] = match name {
-            "vec3" => &[F64, F64, F64],
-            "quat" => &[F64, F64, F64, F64],
-            "sqrt" => std::slice::from_ref(&ty),
-            "clamp" => &[ty.clone(), ty.clone(), ty.clone()],
-            _ => unreachable!(),
-        };
-        if args.len() != params.len() || args.iter().any(|arg| arg.name.is_some()) {
-            let message = format!("`{name}` takes {} unnamed arguments", params.len());
-            return self.error(span, message);
+        match name {
+            "len" => self.length(args, span),
+            "copy" => self.copy_of(args, span, want),
+            "FixedList" => self.empty_list(args, span, want, to),
+            "range" => self.error(span, "`range` only works in a `for`"),
+            "vec3" => self.vec3(args, span, to),
+            _ => self.error(span, format!("no function is named `{name}`")),
+        }
+    }
+
+    /// Lowers `vec3(x, y, z)`, which says that a list is a `Vec3`.
+    fn vec3(
+        &mut self,
+        args: &[syntax::Arg],
+        span: Span,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
+            return self.error(span, "`vec3` takes 3 unnamed arguments");
         }
         let mut values = Vec::with_capacity(args.len());
-        for (arg, ty) in args.iter().zip(params) {
-            values.push((self.scalar(&arg.value, ty), self.mark()));
+        for arg in args {
+            values.push((self.scalar(&arg.value, &F64), self.mark()));
         }
         for (value, mark) in values.iter_mut().rev() {
             self.settle_expr(*mark, value);
         }
-        let values: Vec<_> = values.into_iter().map(|(value, _)| value).collect();
-        match (name, &values[..]) {
-            ("sqrt", [x]) => Value::scalar(ty, expr(x.ty, M::Sqrt(x.clone()))),
-            ("clamp", [x, lo, hi]) => {
-                let above = expr(x.ty, M::Binary(Op::Max, x.clone(), lo.clone()));
-                Value::scalar(ty, expr(x.ty, M::Binary(Op::Min, above, hi.clone())))
-            }
-            _ => {
-                let ty = Ty::Tensor(Float::F64, Dim::Known(values.len() as u32));
-                let to = self.target(&ty, to);
-                for (i, value) in values.into_iter().enumerate() {
-                    self.out.push(Stmt::Assign(to.at(i as u32 * 8), value));
-                }
-                Value::owned(ty, to)
-            }
+        let ty = Ty::Array(Box::new(F64), vec![Dim::Known(3)]);
+        let to = self.target(&ty, to);
+        for (i, (value, _)) in (0..).zip(values) {
+            self.out.push(Stmt::Assign(to.at(i * 8), value));
         }
-    }
-
-    /// Which float `sqrt` or `clamp` works on: that of its first argument to
-    /// have a type, or else the one wanted.
-    fn float_type(&mut self, args: &[syntax::Arg], want: Option<&Ty<'db>>) -> Ty<'db> {
-        let args = args.iter().filter(|arg| !is_literal(&arg.value));
-        let mut types = args.map(|arg| self.probe(&arg.value));
-        let found = types.find(|ty| matches!(ty, Ty::Float(_)));
-        let wanted = want.filter(|ty| matches!(ty, Ty::Float(_)));
-        found.or(wanted.cloned()).unwrap_or(F64)
+        Value::owned(ty, to)
     }
 
     /// Lowers `u16(x)`.
     fn convert(&mut self, arg: &syntax::Expr, ty: Ty<'db>, span: Span) -> Value<'db> {
         let can_type_directly =
-            is_literal(arg) && (matches!(ty, Ty::Float(_)) || !has_float_literal(arg));
+            self.is_literal(arg) && (matches!(ty, Ty::Float(_)) || !self.has_float(arg));
         if can_type_directly {
             return Value::scalar(ty.clone(), self.scalar(arg, &ty));
         }
@@ -798,15 +814,6 @@ impl<'db> Lower<'db> {
             return Value::scalar(ty, inner);
         }
         Value::scalar(ty, expr(scalar, M::Convert(inner)))
-    }
-}
-
-fn has_float_literal(e: &syntax::Expr) -> bool {
-    match &e.kind {
-        ExprKind::Float(_) => true,
-        ExprKind::Neg(inner) => has_float_literal(inner),
-        ExprKind::Binary(_, a, b) => has_float_literal(a) || has_float_literal(b),
-        _ => false,
     }
 }
 

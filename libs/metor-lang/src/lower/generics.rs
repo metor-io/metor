@@ -46,16 +46,16 @@ impl<'db> Lower<'db> {
             pairs.filter_map(|(i, arg)| Some((&arg.value, wanted(i, arg)?.ty.as_ref()?)))
         };
         // A literal takes the type the others settle on.
-        for (arg, ty) in pairs().filter(|(arg, _)| !is_literal(arg)) {
-            if matcher.needs(ty) {
+        for (arg, ty) in pairs() {
+            if !self.is_literal(arg) && matcher.needs(ty) {
                 matcher.ty(ty, &self.probe(arg));
             }
         }
         if let (Some(returns), Some(want)) = (&head.returns, want) {
             matcher.ty(returns, payload(want));
         }
-        for (arg, ty) in pairs().filter(|(arg, _)| is_literal(arg)) {
-            if matcher.needs(ty) {
+        for (arg, ty) in pairs() {
+            if self.is_literal(arg) && matcher.needs(ty) {
                 matcher.ty(ty, &self.probe(arg));
             }
         }

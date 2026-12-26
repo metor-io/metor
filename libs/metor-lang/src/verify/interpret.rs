@@ -268,6 +268,10 @@ impl<'a, 'db> Interpreter<'a, 'db> {
 
     /// Calls one of `nox`'s matrix kernels on copied buffers with checked bounds.
     fn kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
+        let bits: Vec<u64> = args.iter().map(|arg| arg.raw.at).collect();
+        if let Some(result) = kernels::call_math(name, &bits) {
+            return Ok(Some(Value::new(args[0].bits, result)));
+        }
         let Some((what, float)) = name.rsplit_once('_') else {
             return Err(Stop::Extern(name.into()));
         };

@@ -66,6 +66,8 @@ pub(crate) enum ExprKind {
     Slice(Option<Box<Expr>>, Option<Box<Expr>>),
     /// `a, b`, or the arguments of a type.
     Tuple(Vec<Expr>),
+    /// `[a, b]`, which makes an array or a `FixedList`.
+    List(Vec<Expr>),
     Call(Box<Expr>, Vec<Arg>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
@@ -585,6 +587,13 @@ impl Lower {
                     receiver = Some(Receiver::Own);
                     receiver_marked = true;
                 }
+                ("staticmethod", true) => {
+                    if receiver_marked {
+                        self.error(decorator, "conflicting receiver decorator on method");
+                    }
+                    receiver = None;
+                    receiver_marked = true;
+                }
                 ("mut" | "own", false) => {
                     self.error(decorator, "only a method has a `self` to mark");
                 }
@@ -994,6 +1003,7 @@ impl Lower {
                 ExprKind::Slice(lower, s.upper.as_deref().map(|e| self.boxed(e)))
             }
             ast::Expr::Tuple(t) => ExprKind::Tuple(t.elts.iter().map(|e| self.expr(e)).collect()),
+            ast::Expr::List(l) => ExprKind::List(l.elts.iter().map(|e| self.expr(e)).collect()),
             ast::Expr::Call(call) => self.call(call),
             ast::Expr::UnaryOp(u) => match u.op {
                 ast::UnaryOp::USub => ExprKind::Neg(self.boxed(&u.operand)),

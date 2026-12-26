@@ -153,7 +153,7 @@ impl Context {
     }
 }
 
-/// Resolves a built-in `nox` matrix kernel by symbol name.
+/// Resolves a built-in kernel by symbol name.
 #[cfg(feature = "run")]
 fn kernel(name: &str) -> Option<*const ()> {
     Some(match name {
@@ -165,7 +165,7 @@ fn kernel(name: &str) -> Option<*const ()> {
         "inverse_f64" => kernels::inverse_f64 as *const (),
         "cholesky_f32" => kernels::cholesky_f32 as *const (),
         "cholesky_f64" => kernels::cholesky_f64 as *const (),
-        _ => return None,
+        _ => return kernels::math(name),
     })
 }
 

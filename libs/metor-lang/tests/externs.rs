@@ -100,7 +100,7 @@ const SOURCE: &str = "
 def ninth(x: f64) -> f64: ...
 
 @extern(\"mine.first\")
-def first[T: (f64,), N: int](xs: Tensor[T, N]) -> T | None: ...
+def first[T: (f64,), N: int](xs: Array[T, N]) -> T | None: ...
 
 @extern(\"mine.count\")
 def count(xs: Slice[u8], more: i64) -> i64: ...
@@ -333,7 +333,7 @@ fn bad_externs_are_refused() {
             "2: the library's function is `(f64) -> f64`, and this needs `(f32) -> f64`",
         ),
         (
-            "@extern(\"mine.first\")\ndef f[T: (f32, f64), N: int](x: Tensor[T, N]) -> T | None: ...",
+            "@extern(\"mine.first\")\ndef f[T: (f32, f64), N: int](x: Array[T, N]) -> T | None: ...",
             "2: `mine` has no function `first_f32`",
         ),
         (

@@ -154,7 +154,8 @@ pub enum FieldType {
     /// A number or a `Timestamp`, by name.
     Scalar(String),
     Bool,
-    /// Numbers that telemetry shows as one value. `element` names a float.
+    /// Numbers that telemetry shows as one value. `element` names the
+    /// type of number.
     Tensor {
         element: String,
         shape: Vec<u32>,

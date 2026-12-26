@@ -1747,6 +1747,7 @@ name = "metor-lang"
 version = "0.14.2"
 dependencies = [
  "faer",
+ "libm",
  "nox",
  "ruff_python_ast",
  "ruff_python_parser",
@@ -2037,7 +2038,6 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror",
- "typenum",
  "zerocopy",
 ]
 
@@ -2973,6 +2973,7 @@ dependencies = [
  "blocking",
  "futures-lite",
  "io-uring",
+ "js-sys",
  "libc",
  "maitake",
  "pin-project",
@@ -2987,6 +2988,8 @@ dependencies = [
  "stellarator-macros",
  "thiserror",
  "waker-fn",
+ "wasm-bindgen",
+ "web-sys",
  "windows-sys 0.52.0",
 ]
 
@@ -3582,6 +3585,16 @@ dependencies = [
  "indexmap",
  "semver",
  "serde",
+]
+
+[[package]]
+name = "web-sys"
+version = "0.3.108"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

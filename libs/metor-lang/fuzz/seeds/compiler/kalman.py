@@ -2,11 +2,11 @@
 
 from typing import Literal
 
-type Mat2 = Matrix[f64, Literal[2], Literal[2]]
-type Observation = Matrix[f64, Literal[2], Literal[6]]
+type Mat2 = Array[f64, Literal[2], Literal[2]]
+type Observation = Array[f64, Literal[2], Literal[6]]
 
 
-def update[M: int](p: Mat6, h: Matrix[f64, M, Literal[6]], r: Matrix[f64, M, M]) -> Mat6 | None:
+def update[M: int](p: Mat6, h: Array[f64, M, Literal[6]], r: Array[f64, M, M]) -> Mat6 | None:
     """Returns the covariance after `M` measurements, or `None` if the innovation is singular."""
     h_t = transpose(h)
     s_inv = inverse(h @ p @ h_t + r)
