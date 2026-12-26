@@ -358,7 +358,10 @@ mod verify {
             assert_eq!(view.len(), expected);
             assert_eq!(view.is_empty(), expected == 0);
             assert_eq!(view.shape().len(), rank);
-            assert_eq!(view.as_bytes().len(), expected * core::mem::size_of::<f64>());
+            assert_eq!(
+                view.as_bytes().len(),
+                expected * core::mem::size_of::<f64>()
+            );
         }
 
         if let Some(mut view_mut) =
@@ -384,7 +387,9 @@ mod verify {
 
         // Explicit overflowing 2D and 3D shapes must return None, never panic
         assert!(ArrayView::<f64>::from_bytes_shape_unchecked(&raw, &[usize::MAX, 2]).is_none());
-        assert!(ArrayView::<f64>::from_bytes_shape_unchecked(&raw, &[1 << 40, 1 << 40, 0]).is_none());
+        assert!(
+            ArrayView::<f64>::from_bytes_shape_unchecked(&raw, &[1 << 40, 1 << 40, 0]).is_none()
+        );
         assert!(
             ArrayViewMut::<f64>::from_bytes_shape_unchecked(&mut raw, &[usize::MAX, 2]).is_none()
         );

@@ -89,8 +89,7 @@ pub trait ArrayShape: AsRef<[usize]> + AsMut<[usize]> + Clone + Sized {
     fn try_from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Option<Self>;
 
     fn from_len_elem(len: usize, axis: usize, elem: impl AsRef<[usize]>) -> Self {
-        Self::try_from_len_elem(len, axis, elem)
-            .expect("invalid shape or axis for from_len_elem")
+        Self::try_from_len_elem(len, axis, elem).expect("invalid shape or axis for from_len_elem")
     }
 }
 
@@ -278,9 +277,7 @@ impl<const D1: usize, const D2: usize, const D3: usize> Dim for (Const<D1>, Cons
 }
 
 fn check_dyn_parts(buf_len: usize, shape: &[usize]) -> bool {
-    let expected = shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d));
+    let expected = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
     expected == Some(buf_len)
 }
 
@@ -432,8 +429,8 @@ where
     type Output = (BaseBroadcastedDim<A1, B1>, BaseBroadcastedDim<A2, B2>);
 }
 
-impl<A1: Dim, A2: Dim, A3: Dim, B1: Dim, B2: Dim, B3: Dim>
-    BroadcastDim<(A1, A2, A3), (B1, B2, B3)> for ShapeConstraint
+impl<A1: Dim, A2: Dim, A3: Dim, B1: Dim, B2: Dim, B3: Dim> BroadcastDim<(A1, A2, A3), (B1, B2, B3)>
+    for ShapeConstraint
 where
     ShapeConstraint: BaseBroadcastDim<A1, B1>,
     ShapeConstraint: BaseBroadcastDim<A2, B2>,
@@ -495,7 +492,12 @@ where
         left: &Array<T, (D1, D2), S1>,
         right: &Array<T, (D2, D3), S2>,
     ) -> Array<T, (D1, D3)> {
-        matmul_2d(left.as_slice(), left.shape(), right.as_slice(), right.shape())
+        matmul_2d(
+            left.as_slice(),
+            left.shape(),
+            right.as_slice(),
+            right.shape(),
+        )
     }
 }
 
@@ -511,7 +513,12 @@ where
         left: &Array<T, (D1, D2), S1>,
         right: &Array<T, D2, S2>,
     ) -> Array<T, D1> {
-        matmul_2d(left.as_slice(), left.shape(), right.as_slice(), right.shape())
+        matmul_2d(
+            left.as_slice(),
+            left.shape(),
+            right.as_slice(),
+            right.shape(),
+        )
     }
 }
 
@@ -522,7 +529,12 @@ impl DotDim<Dyn, Dyn> for ShapeConstraint {
         left: &Array<T, Dyn, S1>,
         right: &Array<T, Dyn, S2>,
     ) -> Array<T, Dyn> {
-        matmul_dyn(left.as_slice(), left.shape(), right.as_slice(), right.shape())
+        matmul_dyn(
+            left.as_slice(),
+            left.shape(),
+            right.as_slice(),
+            right.shape(),
+        )
     }
 }
 
@@ -608,8 +620,7 @@ impl<D: Dim + NonTupleDim + NonScalarDim> DimGet for D {
     }
 }
 
-impl<D1: Dim + NonTupleDim + NonScalarDim, D2: Dim + NonTupleDim + NonScalarDim> DimGet
-    for (D1, D2)
+impl<D1: Dim + NonTupleDim + NonScalarDim, D2: Dim + NonTupleDim + NonScalarDim> DimGet for (D1, D2)
 where
     (D1, D2): Dim,
 {

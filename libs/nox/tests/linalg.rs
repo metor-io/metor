@@ -8,8 +8,9 @@
 use approx::{assert_abs_diff_eq, assert_relative_eq};
 use nalgebra as na;
 use nox::{
-    Array, ArrayMut, ArrayRef, ArrayView, ArrayViewExt, ArrayViewMut, Const, Dyn, Error, Matrix,
-    Matrix3, MatrixMut, MatrixRef, MRP, Quaternion, Vector, Vector3, VectorMut, VectorRef, array,
+    Array, ArrayMut, ArrayRef, ArrayView, ArrayViewExt, ArrayViewMut, Const, Dyn, Error, MRP,
+    Matrix, Matrix3, MatrixMut, MatrixRef, Quaternion, Vector, Vector3, VectorMut, VectorRef,
+    array,
 };
 use smallvec::smallvec;
 
@@ -190,8 +191,20 @@ macro_rules! test_fixed_vector_suite {
     };
 }
 
-test_fixed_vector_suite!(vector_ops_vs_nalgebra_f64, f64, f64, 1e-12, [1, 2, 3, 4, 5, 7, 16, 32]);
-test_fixed_vector_suite!(vector_ops_vs_nalgebra_f32, f32, f32, 1e-5, [1, 2, 3, 4, 5, 7, 16, 32]);
+test_fixed_vector_suite!(
+    vector_ops_vs_nalgebra_f64,
+    f64,
+    f64,
+    1e-12,
+    [1, 2, 3, 4, 5, 7, 16, 32]
+);
+test_fixed_vector_suite!(
+    vector_ops_vs_nalgebra_f32,
+    f32,
+    f32,
+    1e-5,
+    [1, 2, 3, 4, 5, 7, 16, 32]
+);
 
 #[test]
 fn vector3_cross_and_skew_vs_nalgebra() {
@@ -230,11 +243,16 @@ fn outer_product_fixed_dyn_and_mixed_vs_nalgebra() {
     let b_raw: [f64; 5] = core::array::from_fn(|_| rng.f64());
     let a = Vector::from_buf(a_raw);
     let b = Vector::from_buf(b_raw);
-    let expected = na::DVector::from_column_slice(&a_raw) * na::DVector::from_column_slice(&b_raw).transpose();
+    let expected =
+        na::DVector::from_column_slice(&a_raw) * na::DVector::from_column_slice(&b_raw).transpose();
     let expected_rm = dmat_to_row_major(&expected);
 
     assert_slices_close_f64(a.outer(&b).as_slice(), &expected_rm, 1e-14);
-    assert_slices_close_f64(a.as_ref().outer(&b.as_ref()).as_slice(), &expected_rm, 1e-14);
+    assert_slices_close_f64(
+        a.as_ref().outer(&b.as_ref()).as_slice(),
+        &expected_rm,
+        1e-14,
+    );
 
     // Mixed: Const<3> x Dyn(5) -> (Const<3>, Dyn)
     let b_dyn = dyn_vec_f64(b_raw.to_vec());
@@ -254,7 +272,8 @@ fn outer_product_fixed_dyn_and_mixed_vs_nalgebra() {
     let u_ref = ArrayRef::from(ArrayView::from_buf_shape_unchecked(&u, &[4]));
     let v_ref = ArrayRef::from(ArrayView::from_buf_shape_unchecked(&v, &[6]));
     let dyn_out: Array<f64, (Dyn, Dyn)> = u_ref.outer(&v_ref);
-    let na_outer = na::DVector::from_column_slice(&u) * na::DVector::from_column_slice(&v).transpose();
+    let na_outer =
+        na::DVector::from_column_slice(&u) * na::DVector::from_column_slice(&v).transpose();
     assert_eq!(dyn_out.shape(), &[4, 6]);
     assert_slices_close_f64(dyn_out.as_slice(), &dmat_to_row_major(&na_outer), 1e-14);
 }
@@ -403,16 +422,15 @@ fn matmul_dynamic_and_mixed_dims_vs_nalgebra() {
     // Mixed static/dynamic: (Dyn, Const<3>) * (Const<3>, Dyn) -> (Dyn, Dyn)
     let a_raw = rng.vec_f64(5 * 3);
     let b_raw = rng.vec_f64(3 * 4);
-    let a_mix: Array<f64, (Dyn, Const<3>)> =
-        Array::from_shape_vec(smallvec![5, 3], a_raw.clone())
-            .unwrap()
-            .cast_dyn();
-    let b_mix: Array<f64, (Const<3>, Dyn)> =
-        Array::from_shape_vec(smallvec![3, 4], b_raw.clone())
-            .unwrap()
-            .cast_dyn();
+    let a_mix: Array<f64, (Dyn, Const<3>)> = Array::from_shape_vec(smallvec![5, 3], a_raw.clone())
+        .unwrap()
+        .cast_dyn();
+    let b_mix: Array<f64, (Const<3>, Dyn)> = Array::from_shape_vec(smallvec![3, 4], b_raw.clone())
+        .unwrap()
+        .cast_dyn();
     let c_mix: Array<f64, (Dyn, Dyn)> = a_mix.dot(&b_mix);
-    let na_c = na::DMatrix::from_row_slice(5, 3, &a_raw) * na::DMatrix::from_row_slice(3, 4, &b_raw);
+    let na_c =
+        na::DMatrix::from_row_slice(5, 3, &a_raw) * na::DMatrix::from_row_slice(3, 4, &b_raw);
     assert_eq!(c_mix.shape(), &[5, 4]);
     assert_slices_close_f64(c_mix.as_slice(), &dmat_to_row_major(&na_c), 1e-12);
 
@@ -426,16 +444,15 @@ fn matmul_dynamic_and_mixed_dims_vs_nalgebra() {
     // Mixed: (Const<4>, Dyn) * (Dyn, Const<2>) -> (Const<4>, Const<2>)
     let p_raw = rng.vec_f64(4 * 6);
     let q_raw = rng.vec_f64(6 * 2);
-    let p_mix: Array<f64, (Const<4>, Dyn)> =
-        Array::from_shape_vec(smallvec![4, 6], p_raw.clone())
-            .unwrap()
-            .cast_dyn();
-    let q_mix: Array<f64, (Dyn, Const<2>)> =
-        Array::from_shape_vec(smallvec![6, 2], q_raw.clone())
-            .unwrap()
-            .cast_dyn();
+    let p_mix: Array<f64, (Const<4>, Dyn)> = Array::from_shape_vec(smallvec![4, 6], p_raw.clone())
+        .unwrap()
+        .cast_dyn();
+    let q_mix: Array<f64, (Dyn, Const<2>)> = Array::from_shape_vec(smallvec![6, 2], q_raw.clone())
+        .unwrap()
+        .cast_dyn();
     let pq: Matrix<f64, 4, 2> = p_mix.dot(&q_mix);
-    let na_pq = na::DMatrix::from_row_slice(4, 6, &p_raw) * na::DMatrix::from_row_slice(6, 2, &q_raw);
+    let na_pq =
+        na::DMatrix::from_row_slice(4, 6, &p_raw) * na::DMatrix::from_row_slice(6, 2, &q_raw);
     assert_slices_close_f64(pq.as_slice(), &dmat_to_row_major(&na_pq), 1e-12);
 }
 
@@ -487,7 +504,17 @@ fn matmul_algebraic_identities() {
 #[test]
 fn transpose_battery_vs_nalgebra() {
     let mut rng = Rng(0xabcd);
-    for (r, c) in [(1, 1), (1, 5), (5, 1), (2, 3), (3, 2), (3, 6), (6, 3), (7, 4), (8, 8)] {
+    for (r, c) in [
+        (1, 1),
+        (1, 5),
+        (5, 1),
+        (2, 3),
+        (3, 2),
+        (3, 6),
+        (6, 3),
+        (7, 4),
+        (8, 8),
+    ] {
         let data = rng.vec_f64(r * c);
         let na_m = na::DMatrix::from_row_slice(r, c, &data);
         let expected = dmat_to_row_major(&na_m.transpose());
@@ -988,7 +1015,10 @@ fn error_modes_singular_matrices() {
     assert!(matches!(z1.try_lu_inverse(), Err(Error::SingularMatrix)));
 
     let subnormal_1x1 = array![[f64::from_bits(1)]]; // 1 / 5e-324 -> Inf
-    assert!(matches!(subnormal_1x1.try_inverse(), Err(Error::SingularMatrix)));
+    assert!(matches!(
+        subnormal_1x1.try_inverse(),
+        Err(Error::SingularMatrix)
+    ));
     assert!(matches!(
         subnormal_1x1.try_lu_inverse(),
         Err(Error::SingularMatrix)
@@ -1002,7 +1032,10 @@ fn error_modes_singular_matrices() {
         assert!(matches!(m.try_lu_inverse(), Err(Error::SingularMatrix)));
         // try_lu_inverse_mut leaves matrix unmodified when singular
         let mut copy = m;
-        assert!(matches!(copy.try_lu_inverse_mut(), Err(Error::SingularMatrix)));
+        assert!(matches!(
+            copy.try_lu_inverse_mut(),
+            Err(Error::SingularMatrix)
+        ));
         assert_eq!(copy, m);
     }
 
@@ -1047,8 +1080,14 @@ fn error_modes_singular_matrices() {
 #[test]
 fn error_modes_cholesky_non_positive_definite() {
     // 1x1 zero and negative
-    assert!(matches!(array![[0.0f64]].try_cholesky(), Err(Error::Cholesky(_))));
-    assert!(matches!(array![[-1.0f64]].try_cholesky(), Err(Error::Cholesky(_))));
+    assert!(matches!(
+        array![[0.0f64]].try_cholesky(),
+        Err(Error::Cholesky(_))
+    ));
+    assert!(matches!(
+        array![[-1.0f64]].try_cholesky(),
+        Err(Error::Cholesky(_))
+    ));
 
     // 2x2: zero, negative definite, indefinite, rank-1 positive semi-definite
     let cases_2x2 = [
@@ -1076,10 +1115,7 @@ fn error_modes_cholesky_non_positive_definite() {
         4,
         4,
         vec![
-            4.0, 1.0, 0.0, 0.0,
-            1.0, 4.0, 0.0, 0.0,
-            0.0, 0.0, 4.0, 5.0,
-            0.0, 0.0, 5.0, 4.0,
+            4.0, 1.0, 0.0, 0.0, 1.0, 4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 5.0, 0.0, 0.0, 5.0, 4.0,
         ],
     );
     assert!(matches!(dyn_indef.try_cholesky(), Err(Error::Cholesky(_))));
@@ -1098,8 +1134,14 @@ fn error_modes_non_square_dynamic_matrices() {
         assert!(matches!(m.try_cholesky(), Err(Error::NonSquareMatrix)));
 
         let mut m_mut = m.clone();
-        assert!(matches!(m_mut.try_lu_inverse_mut(), Err(Error::NonSquareMatrix)));
-        assert!(matches!(m_mut.try_cholesky_mut(), Err(Error::NonSquareMatrix)));
+        assert!(matches!(
+            m_mut.try_lu_inverse_mut(),
+            Err(Error::NonSquareMatrix)
+        ));
+        assert!(matches!(
+            m_mut.try_cholesky_mut(),
+            Err(Error::NonSquareMatrix)
+        ));
     }
 
     // 1D and 3D Dyn arrays passed to SquareDim ops
@@ -1156,9 +1198,10 @@ fn error_modes_concat_and_view_construction() {
 #[test]
 fn three_d_strides_and_broadcasting() {
     // Non-cubic 3D shape (2, 3, 4) catches stride bugs like [D3*D2, D2, 1] vs [D2*D3, D3, 1]
-    let a: Array<f64, (Const<2>, Const<3>, Const<4>)> = Array::from_buf(core::array::from_fn(|i| {
-        core::array::from_fn(|j| core::array::from_fn(|k| (i * 100 + j * 10 + k) as f64))
-    }));
+    let a: Array<f64, (Const<2>, Const<3>, Const<4>)> =
+        Array::from_buf(core::array::from_fn(|i| {
+            core::array::from_fn(|j| core::array::from_fn(|k| (i * 100 + j * 10 + k) as f64))
+        }));
     assert_eq!(a[[1, 2, 3]], 123.0);
     assert_eq!(a.get_nd(&[1, 2, 3]), 123.0);
 

@@ -305,9 +305,7 @@ impl ComponentValue {
 
     pub fn iter<'i>(&'i self) -> Box<dyn Iterator<Item = ElementValue> + 'i> {
         match self {
-            ComponentValue::U8(u8) => {
-                Box::new(u8.as_slice().iter().map(|&x| ElementValue::U8(x)))
-            }
+            ComponentValue::U8(u8) => Box::new(u8.as_slice().iter().map(|&x| ElementValue::U8(x))),
             ComponentValue::U16(u16) => {
                 Box::new(u16.as_slice().iter().map(|&x| ElementValue::U16(x)))
             }
@@ -317,9 +315,7 @@ impl ComponentValue {
             ComponentValue::U64(u64) => {
                 Box::new(u64.as_slice().iter().map(|&x| ElementValue::U64(x)))
             }
-            ComponentValue::I8(i8) => {
-                Box::new(i8.as_slice().iter().map(|&x| ElementValue::I8(x)))
-            }
+            ComponentValue::I8(i8) => Box::new(i8.as_slice().iter().map(|&x| ElementValue::I8(x))),
             ComponentValue::I16(i16) => {
                 Box::new(i16.as_slice().iter().map(|&x| ElementValue::I16(x)))
             }

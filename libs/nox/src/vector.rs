@@ -77,11 +77,7 @@ impl<T: RealField, S: Storage<T, Const<3>>> Vector<T, 3, S> {
     #[inline]
     pub fn skew(&self) -> Matrix<T, 3, 3> {
         let [x, y, z] = self.parts();
-        Matrix::from_buf([
-            [T::ZERO, -z, y],
-            [z, T::ZERO, -x],
-            [-y, x, T::ZERO],
-        ])
+        Matrix::from_buf([[T::ZERO, -z, y], [z, T::ZERO, -x], [-y, x, T::ZERO]])
     }
 }
 

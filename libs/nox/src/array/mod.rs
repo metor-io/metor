@@ -91,8 +91,8 @@ impl<T: Elem, D: Dim, S: fmt::Debug> fmt::Debug for Array<T, D, S> {
     }
 }
 
-impl<T: Elem + PartialEq, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>>
-    PartialEq<Array<T, D, S2>> for Array<T, D, S1>
+impl<T: Elem + PartialEq, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>> PartialEq<Array<T, D, S2>>
+    for Array<T, D, S1>
 {
     #[inline]
     fn eq(&self, other: &Array<T, D, S2>) -> bool {
@@ -100,8 +100,8 @@ impl<T: Elem + PartialEq, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>>
     }
 }
 
-impl<T: AbsDiffEq + Elem, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>>
-    AbsDiffEq<Array<T, D, S2>> for Array<T, D, S1>
+impl<T: AbsDiffEq + Elem, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>> AbsDiffEq<Array<T, D, S2>>
+    for Array<T, D, S1>
 where
     T::Epsilon: Elem,
 {
@@ -116,8 +116,8 @@ where
     }
 }
 
-impl<T: RelativeEq + Elem, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>>
-    RelativeEq<Array<T, D, S2>> for Array<T, D, S1>
+impl<T: RelativeEq + Elem, D: Dim, S1: Storage<T, D>, S2: Storage<T, D>> RelativeEq<Array<T, D, S2>>
+    for Array<T, D, S1>
 where
     T::Epsilon: Elem,
 {
@@ -356,11 +356,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             );
         }
         let strides = calculate_strides(shape);
-        let flat: usize = strides
-            .iter()
-            .zip(index.iter())
-            .map(|(s, i)| s * i)
-            .sum();
+        let flat: usize = strides.iter().zip(index.iter()).map(|(s, i)| s * i).sum();
         self.as_slice()[flat]
     }
 
@@ -377,8 +373,7 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
         let start = index * row_len;
         let slice = &self.as_slice()[start..start + row_len];
         Array::from_buf(
-            RowDim::<D>::try_ref_from_parts(slice, row_shape)
-                .expect("row shape matches RowDim"),
+            RowDim::<D>::try_ref_from_parts(slice, row_shape).expect("row shape matches RowDim"),
         )
     }
 
@@ -406,15 +401,10 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
             offsets.len(),
             in_dim.len()
         );
-        for ((&out_dim, &in_dim), &offset) in D2::DIM
-            .iter()
-            .zip(in_dim.iter())
-            .zip(offsets.iter())
+        for ((&out_dim, &in_dim), &offset) in D2::DIM.iter().zip(in_dim.iter()).zip(offsets.iter())
         {
             assert!(
-                offset
-                    .checked_add(out_dim)
-                    .is_some_and(|end| end <= in_dim),
+                offset.checked_add(out_dim).is_some_and(|end| end <= in_dim),
                 "slice out of bounds {:?}",
                 offsets
             );
@@ -651,14 +641,12 @@ impl<T: Elem, D: Dim, S: Storage<T, D>> Array<T, D, S> {
         let mut out: Option<(SmallVec<[usize; 4]>, Array<T2, D::MappedDim<D2>>)> = None;
         for (i, chunk) in self.as_slice().chunks_exact(elem_size).enumerate() {
             let elem = Array::from_buf(
-                D::ElemDim::try_ref_from_parts(chunk, elem_dim)
-                    .expect("chunk matches ElemDim"),
+                D::ElemDim::try_ref_from_parts(chunk, elem_dim).expect("chunk matches ElemDim"),
             );
             let new_elem = func(elem);
             let new_elem_dim = new_elem.shape();
             let (out_elem_dim, arr) = out.get_or_insert_with(|| {
-                let out_dim =
-                    <D::MappedDim<D2> as Dim>::Shape::from_len_elem(len, 0, new_elem_dim);
+                let out_dim = <D::MappedDim<D2> as Dim>::Shape::from_len_elem(len, 0, new_elem_dim);
                 (
                     SmallVec::from_slice(new_elem_dim),
                     Array::<T2, D::MappedDim<D2>>::zeroed(out_dim.as_ref()),
@@ -782,11 +770,7 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
             );
         }
         let strides = calculate_strides(shape);
-        let flat: usize = strides
-            .iter()
-            .zip(index.iter())
-            .map(|(s, i)| s * i)
-            .sum();
+        let flat: usize = strides.iter().zip(index.iter()).map(|(s, i)| s * i).sum();
         &mut self.as_mut_slice()[flat]
     }
 

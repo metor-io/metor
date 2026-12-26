@@ -113,9 +113,7 @@ mod tests {
 
         let mut state = State::default();
         for reading in readings {
-            state = state
-                .update(reading, array![1.0, 0.0, 0.0] * 20.0)
-                .unwrap();
+            state = state.update(reading, array![1.0, 0.0, 0.0] * 20.0).unwrap();
         }
         assert_relative_eq!(state.h_hat(), offset, epsilon = 1e-5);
         assert_relative_eq!(state.d_hat(), Matrix::zeros(), epsilon = 1e-6);

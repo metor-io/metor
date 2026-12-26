@@ -232,7 +232,7 @@ fn fuse(p: &mut M6, dx: &mut V6, q_inv: Quat, o: &VectorObs) {
     let nu = m.residual(o.body) - m.h.dot(dx);
     let k = p.dot(&h_t.dot(&s_inv));
     *p = joseph(*p, k, m.h, m.r);
-    *dx = *dx + k.dot(&nu);
+    *dx += k.dot(&nu);
 }
 
 /// Inverts a 2x2 matrix, or returns `None` if any entry of the result is not finite.

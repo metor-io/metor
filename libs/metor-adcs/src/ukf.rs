@@ -78,7 +78,7 @@ where
 pub fn innovate<S, N, Z>(
     x_points: &Array<f64, (S, N)>,
     z: &Array<f64, Z>,
-    measure_fn: impl for<'a> Fn(Array<f64, N>, Array<f64, Z>) -> Array<f64, Z>,
+    measure_fn: impl Fn(Array<f64, N>, Array<f64, Z>) -> Array<f64, Z>,
     mean_weights: &Array<f64, S>,
     covar_weights: &Array<f64, S>,
     noise_covar: &Array<f64, (Z, Z)>,
@@ -263,8 +263,7 @@ where
         (N, Z): Dim,
         (Z, N): Dim,
     {
-        let sigma_points =
-            config.sigma_points::<N, S>(self.x_hat.clone(), self.covar.clone())?;
+        let sigma_points = config.sigma_points::<N, S>(self.x_hat.clone(), self.covar.clone())?;
         let mean_weights = config.mean_weights::<S>();
         let covar_weights = config.covariance_weights::<S>();
         let (points_x, x_hat, covar) = predict(

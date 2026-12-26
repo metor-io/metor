@@ -135,11 +135,7 @@ fn test_propagate_state_covariance() {
 #[test]
 fn test_propagate_quaternion() {
     let q = propagate_quaternion(Quaternion::identity(), array![1.0, 0.0, 0.0], 1.0 / 60.0);
-    assert_relative_eq!(
-        q.0,
-        array![0.00833324, 0., 0., 0.99996528],
-        epsilon = 1e-5
-    );
+    assert_relative_eq!(q.0, array![0.00833324, 0., 0., 0.99996528], epsilon = 1e-5);
 }
 
 #[test]
@@ -386,7 +382,7 @@ fn invalid_observations_are_gated_not_fused() {
 fn gate_ignores_radial_error() {
     let (mut s, truth, refs) = converged();
     let mut long = obs(truth, refs[0], 1e-3);
-    long.body = long.body * 1.5;
+    long.body *= 1.5;
     assert_eq!(
         s.update_vectors(&[long], 13.8),
         UpdateCounts { used: 1, gated: 0 }

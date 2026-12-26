@@ -316,12 +316,7 @@ def rate(omega_b, rpm) -> f64:
     run.eval(0);
 
     let squared = nox3(omega) * nox3(omega);
-    let want = squared
-        .as_slice()
-        .iter()
-        .fold(0.0, |acc, v| acc + v)
-        .sqrt()
-        + 100.0;
+    let want = squared.as_slice().iter().fold(0.0, |acc, v| acc + v).sqrt() + 100.0;
     assert_eq!(run.scalar("rate").to_bits(), want.to_bits());
     assert_eq!(
         compile_module(source, &imu_table())

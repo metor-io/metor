@@ -370,7 +370,8 @@ impl PlantState {
     /// Returns the true body rate plus the bias and white noise.
     fn gyro(&mut self, omega_b_true: V3) -> V3 {
         let sigma = self.params.meas_sigma;
-        self.bias = self.bias + self.noise(sigma * 1e-2);
+        let walk = self.noise(sigma * 1e-2);
+        self.bias += walk;
         omega_b_true + self.bias + self.noise(sigma)
     }
 
@@ -491,7 +492,7 @@ impl PlantState {
         } = self.held;
         let tau_body = rw_torque_b + disturbance_b + mtq_b;
         let h_w_mid = h_w_b + rw_torque_b * (dt / 2.0);
-        self.body = propagate(dt, self.body.clone(), tau_body, h_w_mid, drag_eci);
+        self.body = propagate(dt, self.body, tau_body, h_w_mid, drag_eci);
         self.t_sim += dt;
     }
 

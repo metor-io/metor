@@ -16,7 +16,7 @@ where
     S4: Storage<f64, Const<3>>,
 {
     let k_diag = (q_pos / &r).sqrt();
-    let d_diag = (q_ang_vel / r + j * &k_diag).sqrt();
+    let d_diag = (q_ang_vel / r + j * k_diag).sqrt();
 
     (d_diag, k_diag)
 }

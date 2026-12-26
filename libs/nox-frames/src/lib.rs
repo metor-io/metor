@@ -5,7 +5,9 @@ pub mod iers;
 
 use core::ops::Mul;
 
-use nox::{Array, Const, Dim, DotDim, DottedOutput, Field, Matrix, RealField, ShapeConstraint, Storage};
+use nox::{
+    Array, Const, Dim, DotDim, DottedOutput, Field, Matrix, RealField, ShapeConstraint, Storage,
+};
 
 pub trait Frame {}
 

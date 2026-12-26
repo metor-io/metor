@@ -187,7 +187,11 @@ fn matrix_products_agree_with_nox() {
     );
     let nm: Array<f64, (Const<2>, Const<3>)> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].into();
     let nv: Array<f64, Const<3>> = v.into();
-    assert_eq!(bits(&got), bits(nm.dot(&nv).as_slice()), "matrix times vector");
+    assert_eq!(
+        bits(&got),
+        bits(nm.dot(&nv).as_slice()),
+        "matrix times vector"
+    );
 
     let a = [1.0f64, 2.0, 3.0, 4.0];
     let b = [5.0f64, 6.0, 7.0, 8.0];

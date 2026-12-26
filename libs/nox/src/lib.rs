@@ -17,7 +17,10 @@ mod vector;
 #[cfg(kani)]
 mod verify;
 
-pub use array::{Array, ArrayMut, ArrayRef, ArrayView, ArrayViewExt, ArrayViewMut, DynBuf, OwnedStorage, Scalar, Storage, StorageMut};
+pub use array::{
+    Array, ArrayMut, ArrayRef, ArrayView, ArrayViewExt, ArrayViewMut, DynBuf, OwnedStorage, Scalar,
+    Storage, StorageMut,
+};
 pub use dim::*;
 pub use error::*;
 pub use fields::*;

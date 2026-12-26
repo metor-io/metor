@@ -137,7 +137,7 @@ impl State {
     /// The bias is subtracted from `omega` in place, so `omega` must be set
     /// from the gyro before each call; calling it twice corrects twice.
     pub fn propagate(&mut self) {
-        self.omega = self.omega - self.b_hat;
+        self.omega -= self.b_hat;
         self.q_hat = propagate_quaternion(self.q_hat, self.omega, self.dt);
         self.p = propagate_state_covariance(self.p, self.omega, self.yqy, self.dt);
     }

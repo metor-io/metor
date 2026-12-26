@@ -6,9 +6,6 @@ edition = "2024"
 description = "Array and tensor math with fixed and dynamic dimensions."
 repository = "https://github.com/metor-sys/metor"
 
-[lints]
-workspace = true
-
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]

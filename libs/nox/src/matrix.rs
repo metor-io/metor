@@ -90,8 +90,7 @@ where
                 let minor_m11_m23 = m21 * m33 - m31 * m23;
                 let minor_m11_m22 = m21 * m32 - m31 * m22;
 
-                let determinant =
-                    m11 * minor_m12_m23 - m12 * minor_m11_m23 + m13 * minor_m11_m22;
+                let determinant = m11 * minor_m12_m23 - m12 * minor_m11_m23 + m13 * minor_m11_m22;
                 if determinant == T::ZERO || !determinant.is_finite() {
                     return Err(Error::SingularMatrix);
                 }

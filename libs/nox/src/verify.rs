@@ -122,11 +122,13 @@ fn dyn_buf_from_shape_vec_no_panic_and_correct() {
     }
 
     // Explicit leading-zero overflowing 3D shape must return None, not panic
-    assert!(DynBuf::<u32>::from_shape_vec(
-        SmallVec::from_slice(&[0, 1usize << 40, 1usize << 40]),
-        vec![],
-    )
-    .is_none());
+    assert!(
+        DynBuf::<u32>::from_shape_vec(
+            SmallVec::from_slice(&[0, 1usize << 40, 1usize << 40]),
+            vec![],
+        )
+        .is_none()
+    );
 }
 
 #[kani::proof]
@@ -229,11 +231,7 @@ fn can_broadcast_and_cobroadcast_consistent() {
     let ba = can_broadcast(sb, sa);
     assert_eq!(ab, ba);
 
-    let (mut out_buf, out_len, other) = if ra >= rb {
-        (a, ra, sb)
-    } else {
-        (b, rb, sa)
-    };
+    let (mut out_buf, out_len, other) = if ra >= rb { (a, ra, sb) } else { (b, rb, sa) };
     let ok = cobroadcast_dims(&mut out_buf[..out_len], other);
     assert_eq!(ok, ab);
 }
@@ -560,9 +558,21 @@ fn matrix_try_inverse_1x1_and_2x2_no_panic() {
 fn matrix_try_inverse_3x3_no_panic() {
     // 3x3 bounded finite f32 (entries <= 1e6 so det <= 6e18 never overflows f32) + non-finite check
     let m3 = Matrix::<f32, 3, 3>::from_buf([
-        [any_bounded_f32(1e6), any_bounded_f32(1e6), any_bounded_f32(1e6)],
-        [any_bounded_f32(1e6), any_bounded_f32(1e6), any_bounded_f32(1e6)],
-        [any_bounded_f32(1e6), any_bounded_f32(1e6), any_bounded_f32(1e6)],
+        [
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+        ],
+        [
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+        ],
+        [
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+            any_bounded_f32(1e6),
+        ],
     ]);
     match m3.try_inverse() {
         Ok(inv) => {

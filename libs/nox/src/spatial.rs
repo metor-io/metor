@@ -31,10 +31,7 @@ pub struct SpatialTransform<T: Elem> {
 
 impl<T: RealField> SpatialTransform<T> {
     #[inline]
-    pub fn new<S: Storage<T, Const<3>>>(
-        angular: Quaternion<T>,
-        linear: Vector<T, 3, S>,
-    ) -> Self {
+    pub fn new<S: Storage<T, Const<3>>>(angular: Quaternion<T>, linear: Vector<T, 3, S>) -> Self {
         let [qx, qy, qz, qw] = angular.parts();
         let [x, y, z] = linear.parts();
         Self {
