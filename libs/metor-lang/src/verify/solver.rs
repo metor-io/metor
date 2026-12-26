@@ -33,6 +33,11 @@ const WALL_GRACE_MS: u64 = 5_000;
 pub(super) struct Solver {
     process: Option<(Child, ChildStdin, Receiver<std::io::Result<String>>)>,
     answers: HashMap<String, Answer>,
+    /// How many questions there were.
+    asked: u64,
+    /// What to run instead of z3.
+    #[cfg(test)]
+    stand_in: Option<String>,
 }
 
 impl Drop for Solver {
@@ -72,14 +77,25 @@ impl Solver {
         }
     }
 
+    fn command(&self) -> Command {
+        #[cfg(test)]
+        if let Some(script) = &self.stand_in {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            return command;
+        }
+        let z3 = std::env::var("METOR_Z3").unwrap_or_else(|_| "z3".into());
+        let mut command = Command::new(z3);
+        command.args(["-in", "-smt2"]);
+        command
+    }
+
     fn ask(&mut self, text: String, time: u32) -> Result<Answer, String> {
         if let Some(answer) = self.answers.get(&text) {
             return Ok(*answer);
         }
         if self.process.is_none() {
-            let z3 = std::env::var("METOR_Z3").unwrap_or_else(|_| "z3".into());
-            let mut command = Command::new(z3);
-            command.args(["-in", "-smt2"]);
+            let mut command = self.command();
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -110,7 +126,13 @@ impl Solver {
             });
             self.process = Some((child, input, rx));
         }
-        let script = format!("(reset)(set-option :timeout {time})\n{text}(check-sat)\n");
+        // An answer counts only with its question's number right after it, so
+        // that one to another question is never taken for it.
+        self.asked += 1;
+        let number = format!("asked {}", self.asked);
+        let script = format!(
+            "(reset)(set-option :timeout {time})\n{text}(check-sat)\n(echo \"{number}\")\n"
+        );
         let deadline = Duration::from_millis(u64::from(time) + WALL_GRACE_MS);
         let reply = {
             let (_, input, rx) = self.process.as_mut().expect("z3 process started");
@@ -118,12 +140,26 @@ impl Solver {
                 .write_all(script.as_bytes())
                 .and_then(|()| input.flush());
             match write_res {
-                Ok(()) => match rx.recv_timeout(deadline) {
-                    Ok(Ok(line)) => Ok(Some(line)),
-                    Ok(Err(why)) => Err(format!("z3 read failed: {why}")),
-                    Err(RecvTimeoutError::Timeout) => Ok(None),
-                    Err(RecvTimeoutError::Disconnected) => Err("z3 exited unexpectedly".into()),
-                },
+                Ok(()) => {
+                    let line = || match rx.recv_timeout(deadline) {
+                        Ok(Ok(line)) => Ok(Some(line)),
+                        Ok(Err(why)) => Err(format!("z3 read failed: {why}")),
+                        Err(RecvTimeoutError::Timeout) => Ok(None),
+                        Err(RecvTimeoutError::Disconnected) => Err("z3 exited unexpectedly".into()),
+                    };
+                    match line() {
+                        Ok(Some(answer)) => match line() {
+                            Ok(Some(end)) if end.trim() == number => Ok(Some(answer)),
+                            Ok(Some(end)) => Err(format!(
+                                "unexpected z3 response: `{}`, then `{}`",
+                                answer.trim(),
+                                end.trim()
+                            )),
+                            other => other,
+                        },
+                        other => other,
+                    }
+                }
                 Err(why) => Err(format!("z3 write failed: {why}")),
             }
         };
@@ -238,7 +274,8 @@ impl Writer<'_> {
         let value = match self.terms.node(term) {
             Node::Constant(bits, value) => format!("(_ bv{value} {bits})"),
             Node::Symbol(symbol, _) => {
-                let sym = smt_quote(symbol);
+                // Apart from our own names, and from those of functions.
+                let sym = smt_quote(&format!("symbol {symbol}"));
                 self.declared.insert(format!("(declare-const {sym} {own})"));
                 sym
             }
@@ -254,7 +291,7 @@ impl Writer<'_> {
                         let sorts = args.iter().map(|arg| sort(self.terms.sort(*arg)));
                         let sorts = sorts.collect::<Vec<_>>().join(" ");
                         // The same operation can take several widths.
-                        let raw_name = format!("{function:?} {own}/{sorts}");
+                        let raw_name = format!("function {function:?} {own}/{sorts}");
                         let function = smt_quote(&raw_name);
                         self.declared
                             .insert(format!("(declare-fun {function} ({sorts}) {own})"));
@@ -326,5 +363,122 @@ impl Writer<'_> {
         let by = &self.names[&args[1]];
         let fact = format!("(assert (=> (= {by} (_ bv1 {bits})) (= {name} {by_one})))\n");
         self.body += &fact;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks a shell script that stands in for z3.
+    fn ask(script: &str) -> (Solver, Result<Answer, String>) {
+        let mut solver = Solver::default();
+        solver.stand_in = Some(script.into());
+        let answer = solver.ask("(assert true)\n".into(), 100);
+        (solver, answer)
+    }
+
+    /// Says `$answer` to each question, and then the question's number.
+    const PROPER: &str = r#"while read -r line; do case "$line" in
+        '(echo "'*) n="${line#*\"}"; echo "$answer"; echo "${n%\"*}";;
+    esac; done"#;
+
+    #[test]
+    fn a_proper_answer_is_kept() {
+        for (says, means) in [
+            ("unsat", Answer::Holds),
+            ("sat", Answer::Fails),
+            ("unknown", Answer::Unknown),
+        ] {
+            let (mut solver, answer) = ask(&format!("answer={says}; {PROPER}"));
+            assert_eq!(answer, Ok(means));
+            assert_eq!(solver.ask("(assert false)\n".into(), 100), Ok(means));
+            assert_eq!((solver.asked, solver.answers.len()), (2, 2));
+            assert_eq!(solver.ask("(assert false)\n".into(), 100), Ok(means));
+            assert_eq!(solver.asked, 2);
+        }
+    }
+
+    /// None of these is a proof, and none is remembered. The next question
+    /// gets a new process.
+    #[test]
+    fn a_broken_z3_proves_nothing() {
+        let proper = format!("answer=unsat; {PROPER}");
+        for script in [
+            "exit 1",
+            "read -r line; exit 0",
+            "read -r line; echo unsat",
+            "read -r line; echo unsat; echo unsat; cat > /dev/null",
+            "read -r line; echo unsat; echo asked 7; cat > /dev/null",
+            r#"read -r line; echo '(error "line 1")'; echo asked 1; cat > /dev/null"#,
+            r#"read -r line; echo '(error "line 1")'; echo unsat; cat > /dev/null"#,
+            r"read -r line; printf 'unsat\377\n'; cat > /dev/null",
+            "read -r line; echo; echo asked 1; cat > /dev/null",
+        ] {
+            let (mut solver, answer) = ask(script);
+            assert!(answer.is_err(), "{script}: {answer:?}");
+            assert!(solver.process.is_none() && solver.answers.is_empty());
+            solver.stand_in = Some(proper.clone());
+            let answer = solver.ask("(assert true)\n".into(), 100);
+            assert_eq!(answer, Ok(Answer::Holds), "after {script}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_z3_is_stopped() {
+        for script in ["exec sleep 600", "echo unsat; exec sleep 600"] {
+            let (solver, answer) = ask(script);
+            assert_eq!(answer, Ok(Answer::Unknown));
+            assert!(solver.process.is_none());
+        }
+    }
+
+    /// Names come from programs and from LLVM, and could say anything.
+    #[test]
+    fn names_stay_apart_and_inside_their_quotes() {
+        let names = [
+            "a",
+            "a|b",
+            "a%7cb",
+            "|",
+            "%",
+            "\\",
+            "\"",
+            "a b",
+            "a\nb",
+            "a;b",
+            "é",
+            "",
+            "t0",
+            "true",
+            "|) (assert false) (declare-const |x",
+            "x| () Bool) (check-sat) (echo \"asked 1\") (declare-const |y",
+        ];
+        let quoted: BTreeSet<_> = names.iter().map(|name| smt_quote(name)).collect();
+        assert_eq!(quoted.len(), names.len());
+        let mut solver = Solver::default();
+        for (i, a) in names.iter().enumerate() {
+            let b = names[(i + 1) % names.len()];
+            let mut terms = Terms::default();
+            let (x, y) = (
+                terms.symbol(*a, Sort::Bits(8)),
+                terms.symbol(b, Sort::Bits(8)),
+            );
+            let claim = terms.equal(x, y);
+            let answer = solver.holds(&terms, claim);
+            assert_eq!(answer, Ok(Answer::Fails), "{a:?} and {b:?}");
+            // (x & y) + (x | y) = x + y, which only z3 knows.
+            let (and, or) = (
+                terms.prim(Prim::And, &[x, y]),
+                terms.prim(Prim::Or, &[x, y]),
+            );
+            let (left, right) = (
+                terms.prim(Prim::Add, &[and, or]),
+                terms.prim(Prim::Add, &[x, y]),
+            );
+            let claim = terms.equal(left, right);
+            let answer = solver.holds(&terms, claim);
+            assert_eq!(answer, Ok(Answer::Holds), "{a:?} and {b:?}");
+        }
     }
 }
