@@ -149,7 +149,7 @@ mod tests {
                     let start = Geodetic::from_radians(latitude_rad, longitude_rad, altitude_m);
                     let ecef = start.to_ecef();
                     let back = Geodetic::from_ecef(ecef);
-                    let error: f64 = (back.to_ecef() - ecef).norm().into_buf();
+                    let error: f64 = (back.to_ecef() - ecef).norm();
                     assert!(error < 1e-6, "{start:?}: {error}");
                     assert_abs_diff_eq!(back.altitude_m, altitude_m, epsilon = 1e-6);
                 }

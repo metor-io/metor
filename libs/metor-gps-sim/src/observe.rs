@@ -99,7 +99,7 @@ fn solve_light_path(eph: &Ephemeris, receiver_ecef: Vec3, epoch: Epoch) -> Light
         let sat = eph.state_before(epoch, travel_s);
         let line_of_sight_ecef =
             rotate_z_ecef(sat.position_ecef, EARTH_ROTATION_RATE_RAD_S * travel_s) - receiver_ecef;
-        let range_m: f64 = line_of_sight_ecef.norm().into_buf();
+        let range_m: f64 = line_of_sight_ecef.norm();
         LightPath {
             travel_s: range_m / SPEED_OF_LIGHT_MPS,
             clock_offset_s: sat.clock_offset_s,
@@ -178,7 +178,7 @@ mod tests {
                 .position_ecef;
             let line =
                 rotate_z_ecef(sat, EARTH_ROTATION_RATE_RAD_S * path.travel_s) - reference.site;
-            let range: f64 = line.norm().into_buf();
+            let range: f64 = line.norm();
             assert_abs_diff_eq!(range, path.travel_s * SPEED_OF_LIGHT_MPS, epsilon = 1e-6);
         }
     }

@@ -270,7 +270,7 @@ fn test_bad_params_fail_the_build() {
 /// The error of a fix (m).
 fn error(fix: &GnssFix) -> f64 {
     let place = Geodetic::from_degrees(fix.latitude, fix.longitude, fix.height);
-    (place.to_ecef() - site().to_ecef()).norm().into_buf()
+    (place.to_ecef() - site().to_ecef()).norm()
 }
 
 /// GNSS-SDR fixes the signal it is fed, live.

@@ -87,7 +87,7 @@ impl Motion {
 
 /// Incremental rotation quaternion for turning at `rate_rad_s` (rad/s) over `seconds`.
 fn rotate_by_rate(rate_rad_s: Vec3, seconds: f64) -> Quaternion {
-    let speed: f64 = rate_rad_s.norm().into_buf();
+    let speed: f64 = rate_rad_s.norm();
     if !speed.is_normal() {
         return Quaternion::identity();
     }

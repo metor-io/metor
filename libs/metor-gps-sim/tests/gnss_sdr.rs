@@ -277,7 +277,7 @@ fn compare(
     let utc_start = (f64::from(SECOND) - leap_seconds).rem_euclid(DAY);
     let error = |(second, fix): (&u32, &Vec3)| -> f64 {
         let elapsed = (f64::from(*second) - utc_start).rem_euclid(DAY);
-        (*fix - truth(elapsed)).norm().into_buf()
+        (*fix - truth(elapsed)).norm()
     };
     let errors: Vec<f64> = fixes.iter().map(error).collect();
     let close = errors.iter().filter(|error| **error <= scenario.tolerance);

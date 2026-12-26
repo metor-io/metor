@@ -88,7 +88,7 @@ impl Antenna {
         if !lever_arm.into_buf().iter().all(|v| v.is_finite()) {
             return Err(AntennaError::NonFiniteLeverArm);
         }
-        let length: f64 = boresight.norm().into_buf();
+        let length: f64 = boresight.norm();
         if !length.is_normal() {
             return Err(AntennaError::InvalidBoresight);
         }
@@ -139,8 +139,8 @@ impl Antenna {
     /// Returns the antenna gain (dBi) along `line_of_sight_ecef`, or `None` if blocked past
     /// the pattern's cutoff angle.
     pub(crate) fn gain_along(&self, pose: &AntennaPose, line_of_sight_ecef: Vec3) -> Option<f64> {
-        let length: f64 = line_of_sight_ecef.norm().into_buf();
-        let along: f64 = pose.boresight_ecef.dot(&line_of_sight_ecef).into_buf();
+        let length: f64 = line_of_sight_ecef.norm();
+        let along: f64 = pose.boresight_ecef.dot(&line_of_sight_ecef);
         self.gain.gain_at((along / length).clamp(-1.0, 1.0).acos())
     }
 }

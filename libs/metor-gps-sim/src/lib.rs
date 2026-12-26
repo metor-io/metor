@@ -54,7 +54,7 @@ pub use signal::Signal;
 pub use vehicle::{Motion, VehicleState};
 
 /// A 3-element `f64` vector.
-pub type Vec3 = nox::Vector<f64, 3, nox::ArrayRepr>;
+pub type Vec3 = nox::Vector<f64, 3>;
 
 /// A unit rotation quaternion of `f64`.
-pub type Quaternion = nox::Quaternion<f64, nox::ArrayRepr>;
+pub type Quaternion = nox::Quaternion<f64>;

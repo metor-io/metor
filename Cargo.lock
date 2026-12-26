@@ -9048,7 +9048,7 @@ dependencies = [
  "metor-sdr",
  "metor-sdr-contracts",
  "prost",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "schemars",
  "serde",
  "tempfile",
@@ -9065,7 +9065,7 @@ dependencies = [
  "nox",
  "rand 0.9.5",
  "rand_distr 0.5.1",
- "thiserror 2.0.20",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9252,7 +9252,7 @@ dependencies = [
  "approx",
  "libc",
  "rand 0.9.5",
- "thiserror 2.0.20",
+ "thiserror 2.0.21",
  "zerocopy",
 ]
 
@@ -9286,7 +9286,7 @@ dependencies = [
  "metor-gps-sim",
  "metor-sdr",
  "serde_json",
- "thiserror 2.0.20",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9317,7 +9317,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.20",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

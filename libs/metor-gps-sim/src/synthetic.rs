@@ -190,7 +190,7 @@ mod tests {
                 for pair in all.windows(2) {
                     let middle = pair[0].toe + 1.hours();
                     let at = |eph: &Ephemeris| eph.state_before(middle, 0.0).position_ecef;
-                    let error: f64 = (at(pair[0]) - at(pair[1])).norm().into_buf();
+                    let error: f64 = (at(pair[0]) - at(pair[1])).norm();
                     assert!(error < 1.0, "{error} m");
                     assert_ne!(pair[0].iode, pair[1].iode);
                 }

@@ -112,7 +112,7 @@ impl Check {
         let delta_ecef = place.to_ecef() - truth_ecef;
         let to_enu = Geodetic::from_ecef(truth_ecef).enu_to_ecef().inverse();
         self.error_enu = to_enu * delta_ecef;
-        self.score.record_fix(self.error_enu.norm().into_buf(), now);
+        self.score.record_fix(self.error_enu.norm(), now);
     }
 
     /// Compares received satellites against the simulated sky.
@@ -147,7 +147,7 @@ impl Check {
             failure,
             fixed_for: self.score.fixed_for_s(),
             error_enu: self.error_enu.into_buf(),
-            error: self.error_enu.norm().into_buf(),
+            error: self.error_enu.norm(),
             worst: self.score.worst_error_m(),
             fixes: self.score.fixes(),
             usual: self.score.usual(),

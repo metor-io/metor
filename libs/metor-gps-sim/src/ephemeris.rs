@@ -161,11 +161,7 @@ mod tests {
     #[test]
     fn test_orbits_have_the_right_radius() {
         for eph in &reference::broadcast().ephemerides {
-            let radius: f64 = eph
-                .state_before(eph.toe, 0.0)
-                .position_ecef
-                .norm()
-                .into_buf();
+            let radius: f64 = eph.state_before(eph.toe, 0.0).position_ecef.norm();
             assert!((2.60e7..2.72e7).contains(&radius), "{}: {radius}", eph.prn);
         }
     }

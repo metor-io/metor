@@ -309,7 +309,7 @@ fn check_levels(before: f64, during: f64, after: f64) {
 fn check_fixes(printed: &str) {
     let fixes = read_fixes(printed);
     let truth = site(PLACE).to_ecef();
-    let error = |fix: &Vec3| -> f64 { (*fix - truth).norm().into_buf() };
+    let error = |fix: &Vec3| -> f64 { (*fix - truth).norm() };
     let errors: Vec<f64> = fixes.values().map(error).collect();
     let close = errors.iter().filter(|error| **error <= TOLERANCE).count();
     let worst = errors.iter().copied().fold(0.0, f64::max);

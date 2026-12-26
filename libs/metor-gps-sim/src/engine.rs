@@ -588,7 +588,7 @@ mod tests {
                 continue;
             };
             let seen = eph.observe(&broadcast.klobuchar, pos, reference.time);
-            let radius: f64 = pos.norm().into_buf();
+            let radius: f64 = pos.norm();
             let nearest = radius * seen.look_angles.elevation_rad.cos();
             let blocked = seen.look_angles.elevation_rad < 0.0 && nearest < 6_371e3;
             let is_heard = heard.iter().any(|view| view.prn == prn);
