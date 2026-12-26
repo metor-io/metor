@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Metor Panel</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #1f1d1b; }
+      canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+    </style>
+  </head>
+  <body>
+    <script>
+      // Once the module traps, every later call into it traps too and the
+      // console fills with echoes: keep the first error where it can be read.
+      window.metorFirstError = null;
+      // Panics unwind through gpui's deep call stacks; keep every frame.
+      Error.stackTraceLimit = 200;
+      const keep = (text) => { if (!window.metorFirstError) window.metorFirstError = text; };
+      addEventListener("error", (e) => keep(String(e.error?.stack ?? e.message)));
+      addEventListener("unhandledrejection", (e) => keep(String(e.reason?.stack ?? e.reason)));
+      const consoleError = console.error;
+      console.error = (...args) => {
+        if (String(args[0]).includes("panicked")) keep(args.join(" "));
+        consoleError(...args);
+      };
+    </script>
+    <script type="module">
+      import init from "./metor-panel.js";
+      // The module's exports, for reading its memory size from the console.
+      window.metorWasm = await init();
+    </script>
+  </body>
+</html>

@@ -132,7 +132,7 @@ fn abort_rederives_against_current_residency() {
 fn live_head_over_a_claim_rederives_and_refuses_above_it() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("c");
-    std::fs::create_dir_all(&cdir).unwrap();
+    crate::fs::create_dir_all(&cdir).unwrap();
     let series = TimeSeries::create(&cdir).unwrap();
     let src = peer_node(&dir.path().join("peer"), &every_10(140));
     let peer = SealRecord::compute(&src).unwrap();
@@ -234,7 +234,7 @@ fn reopen_takes_flags_from_the_resident_entry_under_a_shared_key() {
 fn ties_at_peer_node_boundaries_keep_both_sides() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("c");
-    std::fs::create_dir_all(&cdir).unwrap();
+    crate::fs::create_dir_all(&cdir).unwrap();
     let series = TimeSeries::create(&cdir).unwrap();
     let a = peer_node(&dir.path().join("pa"), &[10, 20]);
     let b = peer_node(&dir.path().join("pb"), &[20, 30]);
@@ -312,12 +312,12 @@ fn crash_mid_mirrored_purge_reopens_fetchable() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("c");
     let (series, _, _) = split(dir.path());
-    let before = std::fs::read(cdir.join(crate::manifest::MANIFEST_FILE)).unwrap();
+    let before = crate::fs::read(cdir.join(crate::manifest::MANIFEST_FILE)).unwrap();
     assert!(series.purge_span(Timestamp(100)).unwrap());
     drop(series);
     // The node is removed before the manifest is published: a crash in
     // between leaves the old manifest over a missing node.
-    std::fs::write(cdir.join(crate::manifest::MANIFEST_FILE), before).unwrap();
+    crate::fs::write(cdir.join(crate::manifest::MANIFEST_FILE), before).unwrap();
     let series = TimeSeries::open(&cdir).unwrap();
     assert!(series.manifest().span(Timestamp(100)).is_none());
     assert_eq!(gaps(&series, 0, 141).1, [(0, 141)]);
@@ -342,12 +342,12 @@ fn crash_mid_acked_purge_reopens_purgeable() {
     };
     install();
     assert!(series.purge_span(Timestamp(0)).unwrap());
-    let purged = std::fs::read(&manifest).unwrap();
+    let purged = crate::fs::read(&manifest).unwrap();
     install();
     drop(series);
-    std::fs::write(&manifest, purged).unwrap();
+    crate::fs::write(&manifest, purged).unwrap();
     // Only the manifest speaks for the node's source here.
-    std::fs::remove_file(cdir.join("0").join("fetched")).unwrap();
+    crate::fs::remove_file(cdir.join("0").join("fetched")).unwrap();
     let series = TimeSeries::open(&cdir).unwrap();
     let span = *series.manifest().span(Timestamp(0)).unwrap();
     assert_eq!(span.state, SpanState::Resident);
@@ -369,7 +369,7 @@ fn a_node_installed_before_a_crash_keeps_its_source() {
         .install_node(stage(&cdir, &src, &seal), &seal, SpanSource::RemoteFetch)
         .unwrap();
     drop(series);
-    std::fs::remove_file(cdir.join(crate::manifest::MANIFEST_FILE)).unwrap();
+    crate::fs::remove_file(cdir.join(crate::manifest::MANIFEST_FILE)).unwrap();
     let series = TimeSeries::open(&cdir).unwrap();
     let span = *series.manifest().span(Timestamp(0)).unwrap();
     assert_eq!(span.source, SpanSource::RemoteFetch);
@@ -442,7 +442,7 @@ fn fetch(series: &TimeSeries, peer: &[i64], covered: std::ops::Range<i64>) -> Ve
 }
 
 fn fragment_dirs(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
+    crate::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "fragment"))
@@ -452,7 +452,7 @@ fn fragment_dirs(dir: &Path) -> usize {
 /// A remote-only peer seal over 0..=140, sampled every 10.
 fn remote(dir: &Path) -> (TimeSeries, TimeSeriesNode, SealRecord) {
     let cdir = dir.join("c");
-    std::fs::create_dir_all(&cdir).unwrap();
+    crate::fs::create_dir_all(&cdir).unwrap();
     let series = TimeSeries::create(&cdir).unwrap();
     let src = peer_node(&dir.join("peer"), &every_10(140));
     let peer = SealRecord::compute(&src).unwrap();
@@ -604,7 +604,7 @@ fn evicting_a_fragment_gives_its_range_back() {
     let (series, _, _) = remote(dir.path());
     fetch(&series, &every_10(140), 15..61);
     fetch(&series, &[], 100..111);
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     let grace = std::time::Duration::from_secs(5);
     // Freshly read: kept.
     let kept = crate::evict::evict(&series, now, grace, |_| true).unwrap();
@@ -719,7 +719,7 @@ fn a_fragment_at_the_head_is_never_written_or_sealed() {
 fn a_fragment_on_a_nodes_edge_goes_with_the_node() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("c");
-    std::fs::create_dir_all(&cdir).unwrap();
+    crate::fs::create_dir_all(&cdir).unwrap();
     let series = TimeSeries::create(&cdir).unwrap();
     let a = peer_node(&dir.path().join("pa"), &[10, 20]);
     let b = peer_node(&dir.path().join("pb"), &[20, 30]);
@@ -762,7 +762,7 @@ fn a_fragment_on_a_nodes_edge_goes_with_the_node() {
 fn a_fragment_before_a_node_keeps_the_older_side_of_a_tie() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("c");
-    std::fs::create_dir_all(&cdir).unwrap();
+    crate::fs::create_dir_all(&cdir).unwrap();
     let series = TimeSeries::create(&cdir).unwrap();
     let a = peer_node(&dir.path().join("pa"), &[10, 20]);
     let b = peer_node(&dir.path().join("pb"), &[20, 30]);

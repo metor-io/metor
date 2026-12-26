@@ -246,7 +246,7 @@ fn choose_save(session: &Session, save_as: bool, window: &mut Window, cx: &mut A
                 .map(PathBuf::from)
         })
         .or_else(dirs::home_dir)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(metor_db::fs::temp_dir);
     files.update(cx, |files, _| files.selecting = true);
     let receiver = previous
         .is_none()
@@ -362,6 +362,22 @@ fn prepare_destination(
     let expected = archive::Destination::inspect(&path)?;
     Ok((path, expected, session.db().snapshot_gaps().len()))
 }
+#[cfg(target_family = "wasm")]
+fn begin_export(
+    session: &Session,
+    _path: PathBuf,
+    _expected: archive::Destination,
+    _window: &mut Window,
+    cx: &mut App,
+) {
+    session.files().update(cx, |files, cx| {
+        files.selecting = false;
+        files.message = "Saving snapshots to disk is not supported in the browser".into();
+        cx.notify();
+    });
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn begin_export(
     session: &Session,
     path: PathBuf,

@@ -4,7 +4,10 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use web_time::Instant;
 
 /// Window draws (the root view renders once per draw).
 pub(crate) static DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -17,6 +20,7 @@ pub(crate) static WIDGET_RENDERS: AtomicU64 = AtomicU64::new(0);
 /// Frames submitted to the GPU (one per flush with work).
 pub(crate) static SUBMITS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(target_family = "wasm"))]
 const PERIOD: Duration = Duration::from_secs(2);
 
 fn enabled() -> bool {
@@ -31,6 +35,11 @@ pub(crate) fn bump(counter: &AtomicU64) {
 }
 
 /// Start the logger once, if enabled.
+#[cfg(target_family = "wasm")]
+pub(crate) fn start() {}
+
+/// Start the logger once, if enabled.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
     if !enabled() {

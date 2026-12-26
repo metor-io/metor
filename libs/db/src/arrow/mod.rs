@@ -1,3 +1,4 @@
+use crate::fs::File;
 use arrow::{
     array::{
         Array, ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeListArray, PrimitiveArray,
@@ -10,7 +11,6 @@ use datafusion::{datasource::MemTable, prelude::SessionContext, sql::TableRefere
 use metor_proto::types::{PrimType, Timestamp};
 use metor_proto_wkt::ArchiveFormat;
 use std::{
-    fs::File,
     ops::{Bound, RangeBounds},
     path::Path,
     ptr::NonNull,
@@ -46,7 +46,7 @@ impl<T: IntoBytes + Immutable> AppendLog<T> {
 
         unsafe {
             let ptr = NonNull::new(data.as_ptr().add(start) as *mut _).expect("mmap null");
-            Buffer::from_custom_allocation(ptr, len, self.raw_mmap().clone())
+            Buffer::from_custom_allocation(ptr, len, self.storage().clone())
         }
     }
 }
@@ -221,7 +221,7 @@ impl DB {
 
     pub fn save_archive(&self, path: impl AsRef<Path>, format: ArchiveFormat) -> Result<(), Error> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path)?;
+        crate::fs::create_dir_all(path)?;
         self.with_state(|state| {
             for component in state.components.values() {
                 let Some(component_metadata) =

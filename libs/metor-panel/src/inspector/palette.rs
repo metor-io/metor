@@ -685,7 +685,7 @@ pub(crate) fn preset_save_rows(tiles: Entity<TileGroup>) -> Vec<Box<dyn Inspecto
     rows.push(Box::new(CommandRow::new(
         SharedString::new_static("Save to file…"),
         Arc::new(move |_window, cx| {
-            let initial_dir = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+            let initial_dir = dirs::home_dir().unwrap_or_else(metor_db::fs::temp_dir);
             let receiver = cx.prompt_for_new_path(&initial_dir, Some("metor-layout.json"));
             let tiles = tiles.clone();
             // Snapshot the layout *after* the user confirms the path,

@@ -7,22 +7,28 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub mod poll;
 #[cfg(target_os = "linux")]
 pub mod uring;
+#[cfg(target_family = "wasm")]
+pub mod web;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 type DefaultReactor = poll::PollingReactor;
 #[cfg(target_os = "linux")]
 type DefaultReactor = uring::UringReactor;
+#[cfg(target_family = "wasm")]
+type DefaultReactor = web::WebReactor;
 
 pub use stellarator_buf as buf;
+#[cfg(not(target_family = "wasm"))]
 pub mod fs;
 pub mod io;
 pub mod net;
+#[cfg(not(target_family = "wasm"))]
 pub mod os;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 pub mod serial;
 pub mod struc_con;
 pub mod time;
@@ -32,7 +38,7 @@ mod noop_waker;
 
 use maitake::{scheduler::ExternalWaker, task::TaskRef, time::Timer};
 use pin_project::pin_project;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub(crate) use poll as reactor;
 #[cfg(target_os = "linux")]
 pub(crate) use uring as reactor;
@@ -130,6 +136,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<rustix::io::Errno> for Error {
     fn from(err: rustix::io::Errno) -> Self {
         Error::Io(std::io::Error::from_raw_os_error(err.raw_os_error()))
@@ -146,20 +153,29 @@ pub struct Executor {
 }
 
 impl Drop for Executor {
-    /// Cancels every task and ticks once, so each task drops its future and any
-    /// `Sleep` on this timer before the timer drops. Then cancels pending IO.
-    /// Skips all of it while the thread exits.
+    /// Cancels every task and ticks until none are left to run, so each task
+    /// drops its future and any `Sleep` on this timer before the timer drops.
+    /// Then cancels pending IO. Skips all of it while the thread exits.
+    ///
+    /// A future must drop in a tick, not when its task is freed: one holding a
+    /// lock wakes the next waiter, and if that wake frees the waiter's task,
+    /// its future drops inside the first one's drop, and so on until a long
+    /// queue overflows the stack.
     fn drop(&mut self) {
         if EXITING.try_with(Cell::get).unwrap_or(true) {
             return;
         }
         let this = &*self;
         let _installed = Installed::new(this);
-        for task in this.tasks.borrow().iter() {
-            task.cancel();
+        loop {
+            // Every round, since a future's drop can spawn.
+            for task in this.tasks.borrow().iter() {
+                task.cancel();
+            }
+            if this.scheduler.tick().polled == 0 {
+                break;
+            }
         }
-        this.scheduler.tick();
-        this.scheduler.cancel_all();
         this.tasks.borrow_mut().clear();
         let io = &mut this.reactor.borrow_mut().drain_io();
         io.cancel();
@@ -217,12 +233,7 @@ impl Executor {
             let tick = self.scheduler.tick();
             if let Poll::Ready(o) = main_task.as_mut().poll(&mut cx) {
                 match o {
-                    Ok(o) => {
-                        if tick.has_remaining {
-                            self.scheduler.cancel_all();
-                        }
-                        break o;
-                    }
+                    Ok(o) => break o,
                     Err(err) if err.is_completed() => {}
                     Err(err) => {
                         panic!("main task join failed {err:?}");
@@ -236,7 +247,9 @@ impl Executor {
                     .wait_for_io(turn.and_then(|turn| turn.time_to_next_deadline()))?;
             }
         };
-        self.scheduler.cancel_all();
+        // Tasks still queued stay queued: one taken off the queue counts as
+        // woken, so nothing could schedule it again, not even `Drop` to
+        // cancel it.
         let io = &mut self.reactor.borrow_mut().drain_io();
         io.cancel();
         Ok(out)
@@ -314,6 +327,8 @@ impl Executor {
         f(unsafe { &*exec })
     }
 
+    // The browser reactor has no IO state for ops to reach.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn with_reactor<R>(f: impl for<'a> FnOnce(&'a mut DefaultReactor) -> R) -> R {
         Self::with(|exec| {
             let mut reactor = exec
@@ -326,6 +341,7 @@ impl Executor {
 
     /// Like [`Self::with_reactor`], but a no-op when the executor is gone or
     /// the reactor is busy — for drop paths that may run during teardown.
+    #[cfg(not(target_family = "wasm"))]
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn try_with_reactor(f: impl for<'a> FnOnce(&'a mut DefaultReactor)) {
         let exec = EXEC.try_with(Cell::get).unwrap_or(std::ptr::null());
@@ -351,15 +367,24 @@ where
     F: Future + 'static,
     F::Output: Send + 'static,
 {
-    JoinHandle(Executor::with(|exec| {
+    let handle = JoinHandle(Executor::with(|exec| {
         let handle = exec.scheduler.spawn(f);
         exec.track(handle.task_ref());
         handle
-    }))
+    }));
+    // A spawn doesn't go through the scheduler's external waker, and in the
+    // browser nothing else would turn the executor to poll the new task.
+    #[cfg(target_family = "wasm")]
+    web::request_turn();
+    handle
 }
 
 pub fn sleep(duration: Duration) -> maitake::time::Sleep<'static> {
     let timer: &'static Timer = unsafe { &*Executor::with(|e| &e.timer as *const _) };
+    // The driver only arms a browser timeout for deadlines it saw at the end
+    // of a turn; one set from outside a turn needs a turn to be noticed.
+    #[cfg(target_family = "wasm")]
+    web::request_turn_if_idle();
     timer.sleep(duration)
 }
 
@@ -468,5 +493,74 @@ mod tests {
 
         println!("waiting wait cell");
         a.wait().await.unwrap();
+    }
+
+    /// Runs an executor whose main future returns with many tasks queued on a
+    /// lock another task holds, as a server connection's streams are on its
+    /// socket, then drops it, and checks that every future was dropped.
+    #[cfg(not(target_family = "wasm"))]
+    fn drop_with_lock_waiters(woken: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const WAITERS: usize = 20_000;
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let counted = drops.clone();
+        std::thread::spawn(move || {
+            crate::run(move || async move {
+                let lock = Arc::new(maitake::sync::Mutex::new(()));
+                let wake = Arc::new(maitake::sync::WaitQueue::new());
+                let guard = lock.clone().lock_owned().await;
+                for _ in 0..WAITERS {
+                    let (lock, wake) = (lock.clone(), wake.clone());
+                    let count = CountDrop(counted.clone());
+                    crate::spawn(async move {
+                        let _count = count;
+                        let locked = std::pin::pin!(async {
+                            let _guard = lock.lock().await;
+                        });
+                        let woken = std::pin::pin!(async {
+                            if woken {
+                                let _ = wake.wait().await;
+                            }
+                            std::future::pending::<()>().await;
+                        });
+                        futures_lite::future::or(locked, woken).await;
+                    });
+                }
+                // Spawned last, so it's also freed last.
+                let held = wake.clone();
+                crate::spawn(async move {
+                    let _guard = guard;
+                    let _ = held.wait().await;
+                    std::future::pending::<()>().await;
+                });
+                crate::sleep(Duration::from_millis(200)).await;
+                if woken {
+                    wake.wake_all();
+                }
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), WAITERS);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn dropping_many_lock_waiters_does_not_recurse() {
+        drop_with_lock_waiters(false);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn dropping_many_woken_lock_waiters_does_not_recurse() {
+        drop_with_lock_waiters(true);
     }
 }

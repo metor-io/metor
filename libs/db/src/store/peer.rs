@@ -82,7 +82,7 @@ pub struct PeerStore {
 struct RangeConn {
     client: Client,
     supported: bool,
-    probed: std::time::Instant,
+    probed: web_time::Instant,
 }
 
 impl std::fmt::Debug for PeerStore {
@@ -260,7 +260,7 @@ impl PeerStore {
     pub(crate) async fn pretend_unsupported(&self, ago: std::time::Duration) {
         if let Some(conn) = self.ranges.lock().await.as_mut() {
             conn.supported = false;
-            conn.probed = std::time::Instant::now() - ago;
+            conn.probed = web_time::Instant::now() - ago;
         }
     }
 }
@@ -491,7 +491,7 @@ impl NodeStore for PeerStore {
                     RangeConn {
                         client,
                         supported,
-                        probed: std::time::Instant::now(),
+                        probed: web_time::Instant::now(),
                     }
                 }
             };

@@ -23,6 +23,7 @@ members = [
     "libs/video-toolbox",
     "libs/postcard-c/codegen",
     "apps/inscriber",
+    "apps/panel-tunnel",
     "fsw/video-streamer",
     "fsw/gstreamer",
     "libs/metor-panel",
@@ -65,12 +66,34 @@ version = "0.14.2"
 edition = "2024"
 repository = "https://github.com/metor-io/metor"
 
+# Dependencies are built for size, since most of the bundle is Bevy that a
+# session may never open, except the ones that ingest and draw every frame
+# goes through. Workspace crates are built for speed.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.wasm-release.package]
+"*".opt-level = "z"
+gpui.opt-level = 3
+gpui_platform_web.opt-level = 3
+gpui_renderer_wgpu.opt-level = 3
+gpui_scheduler.opt-level = 3
+async-task.opt-level = 3
+dlmalloc.opt-level = 3
+etagere.opt-level = 3
+hashbrown.opt-level = 3
+js-sys.opt-level = 3
+maitake.opt-level = 3
+maitake-sync.opt-level = 3
+smallvec.opt-level = 3
+taffy.opt-level = 3
+wasm-bindgen.opt-level = 3
+wasmi.opt-level = 3
+wgpu.opt-level = 3
+zerocopy.opt-level = 3
 
 [profile.macos-release]
 inherits = "release"
@@ -91,14 +114,14 @@ metor-adcs.path = "libs/metor-adcs"
 nox.path = "libs/nox"
 nox.default-features = false
 # gpui comes from our fork of zed-industries/gpui (metor-io/gpui, branch metor/main: upstream
-# plus zero-copy plot surfaces, cached-view fixes, Metal backdrop blur and long press as a
+# plus zero-copy plot surfaces and textures, cached-view fixes, Metal backdrop blur and long press as a
 # secondary click) at a pinned rev. Bump `rev` here and in the gpui `[patch.crates-io]` entry
 # below, and recheck the patches gpui's README lists.
 # `stacker` keeps the deep-layout stack growth that 0.2.1 always had on.
-gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "48090f44b7f0a65290399bb2eaff5fdca1fde1d5", features = ["stacker"] }
+gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "e6060cc63aab5c44d677e02f41838eac3f607732", features = ["stacker"] }
 # No default features: that turns off gpui_platform_web's threads, so wasm builds are single-threaded,
 # on stable, and need no cross-origin isolation. Native builds are unaffected.
-gpui_platform = { git = "https://github.com/metor-io/gpui", rev = "48090f44b7f0a65290399bb2eaff5fdca1fde1d5", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/metor-io/gpui", rev = "e6060cc63aab5c44d677e02f41838eac3f607732", default-features = false, features = ["font-kit", "wayland", "x11"] }
 
 [profile.release-with-debug]
 inherits = "release"
@@ -142,7 +165,7 @@ facet-path = { git = "https://github.com/metor-io/facet.git", branch = "sphw/fac
 facet-solver = { git = "https://github.com/metor-io/facet.git", branch = "sphw/facet-gpui" }
 # The facet fork depends on crates.io `gpui = "*"`; point it at the same
 # rev as the workspace dependency so both resolve to one gpui.
-gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "48090f44b7f0a65290399bb2eaff5fdca1fde1d5" }
+gpui = { version = "0.3.0", git = "https://github.com/metor-io/gpui", rev = "e6060cc63aab5c44d677e02f41838eac3f607732" }
 # Fixes gpui's README recommends, which its own build can't apply for dependents.
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }

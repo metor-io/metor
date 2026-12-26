@@ -13,12 +13,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "accesskit_atspi_common"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023da0e5097f46df7092d5280b02efb9bbf8d93298daeced42652463e357d636"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_consumer",
  "atspi-common",
  "phf 0.13.1",
@@ -32,7 +41,7 @@ version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d10a236f96f87d70732e44520046785431ef01d5bcd6b041317bfadd2f88245"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "hashbrown 0.16.1",
 ]
 
@@ -42,7 +51,7 @@ version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce02dc63b43f0c9296af9ac946312a2dc8814427d7a64d2d600971dac55b6076"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_consumer",
  "hashbrown 0.16.1",
  "objc2 0.5.2",
@@ -56,7 +65,7 @@ version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03e156ed3802e35eefe894ef2671bc6c889303d8a7e110b5e1b48f504b91362f"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_atspi_common",
  "async-channel",
  "async-executor",
@@ -74,7 +83,7 @@ version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "106c2b961215864d1c2e703ee63269c25c4e80a577ffb2c1017b9c17dcdf83a1"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_consumer",
  "hashbrown 0.16.1",
  "static_assertions",
@@ -290,6 +299,17 @@ name = "anes"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
+
+[[package]]
+name = "annotate-snippets"
+version = "0.12.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
+dependencies = [
+ "anstyle",
+ "memchr",
+ "unicode-width 0.2.3",
+]
 
 [[package]]
 name = "ansi-str"
@@ -1248,7 +1268,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b829e4e32b91e643de6eafe82b1d90675f5874230191a4ffbc1b336dec4d6bf"
 dependencies = [
  "async-trait",
- "axum-core",
+ "axum-core 0.3.4",
  "bitflags 1.3.2",
  "bytes",
  "futures-util",
@@ -1256,7 +1276,7 @@ dependencies = [
  "http-body 0.4.6",
  "hyper 0.14.32",
  "itoa",
- "matchit",
+ "matchit 0.7.3",
  "memchr",
  "mime",
  "percent-encoding",
@@ -1267,6 +1287,42 @@ dependencies = [
  "tower 0.4.13",
  "tower-layer",
  "tower-service",
+]
+
+[[package]]
+name = "axum"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
+dependencies = [
+ "axum-core 0.5.6",
+ "base64 0.22.1",
+ "bytes",
+ "form_urlencoded",
+ "futures-util",
+ "http 1.4.2",
+ "http-body 1.1.0",
+ "http-body-util",
+ "hyper 1.11.0",
+ "hyper-util",
+ "itoa",
+ "matchit 0.8.4",
+ "memchr",
+ "mime",
+ "percent-encoding",
+ "pin-project-lite",
+ "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
+ "sha1",
+ "sync_wrapper 1.0.2",
+ "tokio",
+ "tokio-tungstenite",
+ "tower 0.5.3",
+ "tower-layer",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1284,6 +1340,25 @@ dependencies = [
  "rustversion",
  "tower-layer",
  "tower-service",
+]
+
+[[package]]
+name = "axum-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "http 1.4.2",
+ "http-body 1.1.0",
+ "http-body-util",
+ "mime",
+ "pin-project-lite",
+ "sync_wrapper 1.0.2",
+ "tower-layer",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1339,7 +1414,7 @@ dependencies = [
 [[package]]
 name = "bevy"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_internal",
 ]
@@ -1347,9 +1422,9 @@ dependencies = [
 [[package]]
 name = "bevy_a11y"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
- "accesskit",
+ "accesskit 0.25.2",
  "bevy_app",
  "bevy_derive",
  "bevy_ecs",
@@ -1359,7 +1434,7 @@ dependencies = [
 [[package]]
 name = "bevy_android"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "android-activity",
 ]
@@ -1367,12 +1442,13 @@ dependencies = [
 [[package]]
 name = "bevy_animation"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_animation_macros",
  "bevy_app",
  "bevy_asset",
  "bevy_color",
+ "bevy_curve",
  "bevy_derive",
  "bevy_ecs",
  "bevy_math",
@@ -1383,7 +1459,6 @@ dependencies = [
  "bevy_utils",
  "blake3",
  "derive_more",
- "downcast-rs 2.0.2",
  "either",
  "petgraph 0.8.3",
  "ron 0.12.2",
@@ -1398,17 +1473,22 @@ dependencies = [
 [[package]]
 name = "bevy_animation_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
+
+[[package]]
+name = "bevy_annotations"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 
 [[package]]
 name = "bevy_anti_alias"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1417,6 +1497,7 @@ dependencies = [
  "bevy_derive",
  "bevy_diagnostic",
  "bevy_ecs",
+ "bevy_extract",
  "bevy_image",
  "bevy_math",
  "bevy_reflect",
@@ -1429,7 +1510,7 @@ dependencies = [
 [[package]]
 name = "bevy_app"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_derive",
  "bevy_ecs",
@@ -1437,9 +1518,7 @@ dependencies = [
  "bevy_reflect",
  "bevy_tasks",
  "bevy_utils",
- "console_error_panic_hook",
  "ctrlc",
- "downcast-rs 2.0.2",
  "log",
  "thiserror 2.0.21",
  "variadics_please",
@@ -1450,7 +1529,7 @@ dependencies = [
 [[package]]
 name = "bevy_asset"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "async-broadcast",
  "async-channel",
@@ -1472,8 +1551,6 @@ dependencies = [
  "crossbeam-channel",
  "derive_more",
  "disqualified",
- "downcast-rs 2.0.2",
- "either",
  "futures-io",
  "futures-lite",
  "futures-util",
@@ -1492,18 +1569,18 @@ dependencies = [
 [[package]]
 name = "bevy_asset_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_camera"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1514,22 +1591,23 @@ dependencies = [
  "bevy_math",
  "bevy_mesh",
  "bevy_reflect",
+ "bevy_shape",
  "bevy_transform",
  "bevy_utils",
  "bevy_window",
  "derive_more",
- "downcast-rs 2.0.2",
  "serde",
  "smallvec 1.16.0",
  "thiserror 2.0.21",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_color"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
+ "bevy_curve",
  "bevy_math",
  "bevy_reflect",
  "bytemuck",
@@ -1537,13 +1615,13 @@ dependencies = [
  "encase",
  "serde",
  "thiserror 2.0.21",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_core_pipeline"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1552,6 +1630,7 @@ dependencies = [
  "bevy_derive",
  "bevy_diagnostic",
  "bevy_ecs",
+ "bevy_extract",
  "bevy_image",
  "bevy_light",
  "bevy_log",
@@ -1564,24 +1643,39 @@ dependencies = [
  "bevy_utils",
  "bevy_window",
  "bitflags 2.13.2",
+ "bytemuck",
  "indexmap 2.15.0",
  "nonmax",
 ]
 
 [[package]]
+name = "bevy_curve"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
+dependencies = [
+ "approx",
+ "bevy_math",
+ "bevy_reflect",
+ "itertools 0.15.0",
+ "serde",
+ "thiserror 2.0.21",
+ "variadics_please",
+]
+
+[[package]]
 name = "bevy_derive"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_diagnostic"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "atomic-waker",
  "bevy_app",
@@ -1597,7 +1691,7 @@ dependencies = [
 [[package]]
 name = "bevy_ecs"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "arrayvec",
  "bevy_ecs_macros",
@@ -1609,6 +1703,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bumpalo",
  "concurrent-queue",
+ "crossbeam-utils",
  "derive_more",
  "fixedbitset",
  "indexmap 2.15.0",
@@ -1624,44 +1719,78 @@ dependencies = [
 [[package]]
 name = "bevy_ecs_macro_logic"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_ecs_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_ecs_macro_logic",
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_encase_derive"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "encase_derive_impl",
 ]
 
 [[package]]
+name = "bevy_extract"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
+dependencies = [
+ "bevy_app",
+ "bevy_camera",
+ "bevy_derive",
+ "bevy_ecs",
+ "bevy_extract_macros",
+ "bevy_log",
+ "bevy_platform",
+ "bevy_reflect",
+ "bevy_time",
+ "bevy_utils",
+]
+
+[[package]]
+name = "bevy_extract_macros"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
+dependencies = [
+ "bevy_macro_utils",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "bevy_fuzzy"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
+
+[[package]]
 name = "bevy_gizmos"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
  "bevy_camera",
  "bevy_color",
+ "bevy_curve",
  "bevy_ecs",
  "bevy_gizmos_macros",
  "bevy_input",
@@ -1669,6 +1798,7 @@ dependencies = [
  "bevy_math",
  "bevy_mesh",
  "bevy_reflect",
+ "bevy_shape",
  "bevy_time",
  "bevy_transform",
  "bevy_utils",
@@ -1678,17 +1808,17 @@ dependencies = [
 [[package]]
 name = "bevy_gizmos_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_gizmos_render"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1696,6 +1826,7 @@ dependencies = [
  "bevy_color",
  "bevy_core_pipeline",
  "bevy_ecs",
+ "bevy_extract",
  "bevy_gizmos",
  "bevy_image",
  "bevy_log",
@@ -1706,6 +1837,7 @@ dependencies = [
  "bevy_reflect",
  "bevy_render",
  "bevy_shader",
+ "bevy_shape",
  "bevy_transform",
  "bevy_utils",
  "bytemuck",
@@ -1715,14 +1847,15 @@ dependencies = [
 [[package]]
 name = "bevy_gltf"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "async-lock",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bevy_app",
  "bevy_asset",
  "bevy_camera",
  "bevy_color",
+ "bevy_curve",
  "bevy_ecs",
  "bevy_image",
  "bevy_light",
@@ -1734,22 +1867,23 @@ dependencies = [
  "bevy_tasks",
  "bevy_transform",
  "bevy_world_serialization",
+ "derive_more",
  "fixedbitset",
  "gltf",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "percent-encoding",
  "serde",
  "serde_json",
  "smallvec 1.16.0",
  "thiserror 2.0.21",
  "tracing",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_image"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1761,6 +1895,7 @@ dependencies = [
  "bevy_utils",
  "bitflags 2.13.2",
  "bytemuck",
+ "derive_more",
  "futures-lite",
  "guillotiere",
  "half",
@@ -1771,13 +1906,13 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_input"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -1793,7 +1928,7 @@ dependencies = [
 [[package]]
 name = "bevy_input_focus"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_camera",
@@ -1809,20 +1944,24 @@ dependencies = [
 [[package]]
 name = "bevy_internal"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_a11y",
  "bevy_android",
  "bevy_animation",
+ "bevy_annotations",
  "bevy_anti_alias",
  "bevy_app",
  "bevy_asset",
  "bevy_camera",
  "bevy_color",
  "bevy_core_pipeline",
+ "bevy_curve",
  "bevy_derive",
  "bevy_diagnostic",
  "bevy_ecs",
+ "bevy_extract",
+ "bevy_fuzzy",
  "bevy_gizmos",
  "bevy_gizmos_render",
  "bevy_gltf",
@@ -1841,6 +1980,7 @@ dependencies = [
  "bevy_render",
  "bevy_scene",
  "bevy_shader",
+ "bevy_shape",
  "bevy_state",
  "bevy_tasks",
  "bevy_time",
@@ -1853,12 +1993,13 @@ dependencies = [
 [[package]]
 name = "bevy_light"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
  "bevy_camera",
  "bevy_color",
+ "bevy_curve",
  "bevy_ecs",
  "bevy_image",
  "bevy_log",
@@ -1866,18 +2007,19 @@ dependencies = [
  "bevy_mesh",
  "bevy_platform",
  "bevy_reflect",
+ "bevy_shape",
  "bevy_transform",
  "bevy_utils",
  "half",
  "smallvec 1.16.0",
  "tracing",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_log"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "android_log-sys",
  "bevy_app",
@@ -1894,18 +2036,18 @@ dependencies = [
 [[package]]
 name = "bevy_macro_utils"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
  "toml_edit 0.25.13+spec-1.1.0",
 ]
 
 [[package]]
 name = "bevy_material"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_asset",
  "bevy_derive",
@@ -1921,33 +2063,30 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "variadics_please",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_material_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_math"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "approx",
- "arrayvec",
  "bevy_reflect",
  "derive_more",
- "glam 0.33.12",
- "itertools 0.14.0",
+ "glam 0.34.3",
  "libm",
  "rand 0.10.2",
- "rand_distr 0.6.0",
  "serde",
  "thiserror 2.0.21",
  "variadics_please",
@@ -1956,29 +2095,29 @@ dependencies = [
 [[package]]
 name = "bevy_mesh"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
  "bevy_derive",
  "bevy_ecs",
- "bevy_encase_derive",
  "bevy_math",
  "bevy_mikktspace",
  "bevy_platform",
  "bevy_reflect",
+ "bevy_shape",
  "bevy_transform",
  "bitflags 2.13.2",
  "bytemuck",
  "derive_more",
  "encase",
- "glam 0.33.12",
+ "glam 0.34.3",
  "half",
  "hexasphere",
  "serde",
  "thiserror 2.0.21",
  "tracing",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
@@ -1990,7 +2129,7 @@ checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
 [[package]]
 name = "bevy_pbr"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "arrayvec",
  "bevy_app",
@@ -2001,6 +2140,7 @@ dependencies = [
  "bevy_derive",
  "bevy_diagnostic",
  "bevy_ecs",
+ "bevy_extract",
  "bevy_gltf",
  "bevy_image",
  "bevy_light",
@@ -2012,6 +2152,7 @@ dependencies = [
  "bevy_reflect",
  "bevy_render",
  "bevy_shader",
+ "bevy_shape",
  "bevy_tasks",
  "bevy_transform",
  "bevy_utils",
@@ -2026,51 +2167,52 @@ dependencies = [
  "static_assertions",
  "thiserror 2.0.21",
  "tracing",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_platform"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
+ "bytemuck",
  "critical-section",
  "foldhash 0.2.0",
  "futures-channel",
  "futures-lite",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
  "js-sys",
  "portable-atomic",
  "portable-atomic-util",
  "serde",
- "spin 0.10.1",
+ "spin 0.12.3",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "bevy_ptr"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 
 [[package]]
 name = "bevy_reflect"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "assert_type_match",
+ "bevy_annotations",
  "bevy_platform",
  "bevy_ptr",
  "bevy_reflect_derive",
  "bevy_utils",
  "derive_more",
  "disqualified",
- "downcast-rs 2.0.2",
  "erased-serde",
  "foldhash 0.2.0",
- "glam 0.33.12",
+ "glam 0.34.3",
  "indexmap 2.15.0",
  "inventory",
  "petgraph 0.8.3",
@@ -2080,26 +2222,26 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "variadics_please",
- "wgpu-types 30.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_reflect_derive"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "indexmap 2.15.0",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
  "uuid",
 ]
 
 [[package]]
 name = "bevy_render"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "async-channel",
  "bevy_app",
@@ -2110,6 +2252,8 @@ dependencies = [
  "bevy_diagnostic",
  "bevy_ecs",
  "bevy_encase_derive",
+ "bevy_extract",
+ "bevy_extract_macros",
  "bevy_image",
  "bevy_log",
  "bevy_material",
@@ -2120,6 +2264,7 @@ dependencies = [
  "bevy_reflect",
  "bevy_render_macros",
  "bevy_shader",
+ "bevy_shape",
  "bevy_tasks",
  "bevy_time",
  "bevy_transform",
@@ -2128,49 +2273,48 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "derive_more",
- "downcast-rs 2.0.2",
  "encase",
- "glam 0.33.12",
+ "glam 0.34.3",
  "image",
  "indexmap 2.15.0",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "js-sys",
- "naga 30.0.1",
  "nonmax",
  "offset-allocator",
  "send_wrapper",
  "smallvec 1.16.0",
+ "spin_sleep",
+ "static_assertions",
  "thiserror 2.0.21",
  "tracing",
  "variadics_please",
  "wasm-bindgen",
  "weak-table",
  "web-sys",
- "wgpu 30.0.1",
- "wgpu-types 30.0.1",
+ "wgpu 31.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "bevy_render_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_scene"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
  "bevy_derive",
  "bevy_ecs",
- "bevy_log",
  "bevy_platform",
  "bevy_reflect",
  "bevy_scene_macros",
@@ -2184,37 +2328,52 @@ dependencies = [
 [[package]]
 name = "bevy_scene_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_ecs_macro_logic",
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_shader"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_asset",
+ "bevy_ecs",
  "bevy_platform",
  "bevy_reflect",
  "bevy_utils",
- "naga 30.0.1",
- "naga_oil",
+ "derive_more",
  "serde",
  "thiserror 2.0.21",
  "tracing",
- "wgpu-naga-bridge 30.0.1",
- "wgpu-types 30.0.1",
+ "wesl",
+ "wgpu-types 31.0.1",
+]
+
+[[package]]
+name = "bevy_shape"
+version = "0.20.0-dev"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
+dependencies = [
+ "arrayvec",
+ "bevy_math",
+ "bevy_reflect",
+ "derive_more",
+ "rand 0.10.2",
+ "rand_distr 0.6.0",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bevy_state"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -2229,17 +2388,17 @@ dependencies = [
 [[package]]
 name = "bevy_state_macros"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_macro_utils",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "bevy_tasks"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -2250,14 +2409,14 @@ dependencies = [
  "crossbeam-queue",
  "derive_more",
  "futures-lite",
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "web-task",
 ]
 
 [[package]]
 name = "bevy_time"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -2271,7 +2430,7 @@ dependencies = [
 [[package]]
 name = "bevy_transform"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -2287,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "bevy_utils"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "async-channel",
  "bevy_platform",
@@ -2299,9 +2458,10 @@ dependencies = [
 [[package]]
 name = "bevy_window"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
+ "bevy_color",
  "bevy_ecs",
  "bevy_input",
  "bevy_math",
@@ -2315,7 +2475,7 @@ dependencies = [
 [[package]]
 name = "bevy_world_serialization"
 version = "0.20.0-dev"
-source = "git+https://github.com/bevyengine/bevy?rev=5036d978a294a3fbb1c42bf005d6a255e2978a74#5036d978a294a3fbb1c42bf005d6a255e2978a74"
+source = "git+https://github.com/bevyengine/bevy?rev=538d9c128c2d69eeb023065ed78a769e37c6d6be#538d9c128c2d69eeb023065ed78a769e37c6d6be"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -2973,17 +3133,6 @@ dependencies = [
  "core-foundation",
  "core-graphics-types",
  "objc",
-]
-
-[[package]]
-name = "codespan-reporting"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe6d2e5af09e8c8ad56c969f2157a3d4238cebc7c55f0a517728c38f7b200f81"
-dependencies = [
- "serde",
- "termcolor",
- "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -4261,7 +4410,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4310,7 +4459,7 @@ checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
 dependencies = [
  "cfg-if",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4327,12 +4476,6 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
-
-[[package]]
-name = "downcast-rs"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "drop_bomb"
@@ -4460,9 +4603,9 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encase"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e3e0ff2ee0b7aa97428308dd9e1e42369cb22f5fb8dc1c55546637443a60f1e"
+checksum = "fdf6312703f02e0625e1750eadf556054b6da5e44960a3a771e9127cb357dbd8"
 dependencies = [
  "const_panic",
  "encase_derive",
@@ -4471,22 +4614,22 @@ dependencies = [
 
 [[package]]
 name = "encase_derive"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4d90c5d7d527c6cb8a3b114efd26a6304d9ab772656e73d8f4e32b1f3d601a2"
+checksum = "8429e24f02acf09b0fb3c4560c329a1a79fab14bbb9c2d632c073d0a61b0816a"
 dependencies = [
  "encase_derive_impl",
 ]
 
 [[package]]
 name = "encase_derive_impl"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8bad72d8308f7a382de2391ec978ddd736e0103846b965d7e2a63a75768af30"
+checksum = "3ac3bf06563c72a9b64bc4d8da00ebcabd1d776ea4526c3b1461697142fe340f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4652,7 +4795,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5389,7 +5532,7 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
+ "windows-link 0.1.3",
  "windows-result 0.4.1",
 ]
 
@@ -5551,7 +5694,14 @@ name = "glam"
 version = "0.33.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
+
+[[package]]
+name = "glam"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
+ "approx",
  "bytemuck",
  "encase",
  "libm",
@@ -5706,9 +5856,9 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "anyhow",
  "async-channel",
  "async-task",
@@ -5730,7 +5880,7 @@ dependencies = [
  "gpui_sum_tree",
  "gpui_util",
  "hdrhistogram",
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "icu_segmenter",
  "image",
  "inventory",
@@ -5779,7 +5929,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -5790,7 +5940,7 @@ dependencies = [
 [[package]]
 name = "gpui_bench_metrics"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "criterion 0.8.2",
@@ -5801,7 +5951,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5811,7 +5961,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5829,7 +5979,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -5845,7 +5995,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "async-task",
@@ -5885,7 +6035,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5906,9 +6056,9 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_unix",
  "anyhow",
  "as-raw-xcb-connection",
@@ -5949,9 +6099,9 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_macos",
  "anyhow",
  "block2 0.6.2",
@@ -5988,7 +6138,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6017,9 +6167,9 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
- "accesskit",
+ "accesskit 0.24.1",
  "accesskit_windows",
  "anyhow",
  "dunce",
@@ -6045,7 +6195,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -6053,7 +6203,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "etagere",
@@ -6070,7 +6220,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6098,7 +6248,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "async-task",
  "backtrace",
@@ -6112,7 +6262,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "schemars",
  "serde",
@@ -6122,16 +6272,16 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
- "heapless 0.9.3",
+ "heapless 0.9.4",
  "rayon",
 ]
 
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/metor-io/gpui?rev=48090f44b7f0a65290399bb2eaff5fdca1fde1d5#48090f44b7f0a65290399bb2eaff5fdca1fde1d5"
+source = "git+https://github.com/metor-io/gpui?rev=e6060cc63aab5c44d677e02f41838eac3f607732#e6060cc63aab5c44d677e02f41838eac3f607732"
 dependencies = [
  "anyhow",
  "log",
@@ -6371,8 +6521,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -6427,9 +6575,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32 0.3.1",
  "portable-atomic",
@@ -6471,12 +6619,12 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hexasphere"
-version = "19.0.0"
+version = "20.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "163385eff5a0cf606ebe2c10b3a44ab02f4306e83fbd068a64f5e1d72a3049ac"
+checksum = "982158ac107d91d1a45fe1d3be9a1b4414e6724cdb12a183cf06365cc972a0a1"
 dependencies = [
  "constgebra",
- "glam 0.33.12",
+ "glam 0.34.3",
  "tinyvec",
 ]
 
@@ -6604,6 +6752,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6669,6 +6823,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec 1.16.0",
@@ -6721,7 +6876,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -7173,7 +7328,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7198,7 +7353,7 @@ version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7374,9 +7529,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.106"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -7465,6 +7620,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lalrpop-util"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "364b49d1c98c07972e16fe1346463becc08bcd663da04e6e37ab1bea068dce6a"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7487,6 +7651,15 @@ name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+
+[[package]]
+name = "lexical"
+version = "7.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc8a009b2ff1f419ccc62706f04fe0ca6e67b37460513964a3dfdb919bb37d6"
+dependencies = [
+ "lexical-core",
+]
 
 [[package]]
 name = "lexical-core"
@@ -7644,6 +7817,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "logos"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43aa7fd33c3475f72ae40d32be4e4b317123328ccd0d82bc6e5d201255b43a2b"
+dependencies = [
+ "logos-derive",
+]
+
+[[package]]
+name = "logos-codegen"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b90b35c1a21797fd0906d863686fb868f7320207e4181c0806ed35492a8524a"
+dependencies = [
+ "fnv",
+ "proc-macro2",
+ "quote",
+ "regex-automata",
+ "regex-syntax",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "logos-derive"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b915f4c80ef3d8d1108ceb52f698129f02f7d9c1b30b82b2c57b7aa391b4735"
+dependencies = [
+ "logos-codegen",
 ]
 
 [[package]]
@@ -7854,6 +8059,12 @@ name = "matchit"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
+
+[[package]]
+name = "matchit"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "matrixmultiply"
@@ -8353,6 +8564,7 @@ dependencies = [
  "directories",
  "fastrand",
  "futures-lite",
+ "js-sys",
  "memmap2",
  "metor-proto",
  "metor-proto-stellar",
@@ -8375,6 +8587,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twox-hash 2.1.3",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
  "zerocopy",
 ]
@@ -8529,21 +8745,24 @@ dependencies = [
  "bytemuck",
  "cocoa",
  "colorous",
+ "console_error_panic_hook",
  "const-fnv1a-hash",
  "crossbeam-channel",
  "dirs 5.0.1",
+ "dlmalloc",
  "facet",
  "facet-dessert",
  "facet-format",
  "facet-json",
  "fast_image_resize",
  "futures-lite",
- "glam 0.33.12",
+ "glam 0.34.3",
  "gpui",
  "gpui_platform",
  "hifitime",
  "image",
  "jiff",
+ "js-sys",
  "mdns-sd",
  "metor-db",
  "metor-expr",
@@ -8578,8 +8797,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tracing-web",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasmi",
- "wgpu 30.0.1",
+ "web-sys",
+ "web-time",
+ "wgpu 31.0.1",
  "zerocopy",
 ]
 
@@ -8599,6 +8823,7 @@ dependencies = [
  "serde",
  "stellarator-buf",
  "thiserror 2.0.21",
+ "web-time",
  "zerocopy",
 ]
 
@@ -8692,6 +8917,16 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+
+[[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
 
 [[package]]
 name = "minijinja"
@@ -8788,7 +9023,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
- "codespan-reporting 0.13.1",
+ "codespan-reporting",
  "half",
  "hashbrown 0.17.1",
  "indexmap 2.15.0",
@@ -8797,7 +9032,6 @@ dependencies = [
  "naga-types 30.0.1",
  "num-traits",
  "once_cell",
- "pp-rs",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror 2.0.21",
@@ -8815,7 +9049,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
- "codespan-reporting 0.13.1",
+ "codespan-reporting",
  "half",
  "hashbrown 0.17.1",
  "indexmap 2.15.0",
@@ -8839,7 +9073,6 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.15.0",
  "rustc-hash 1.1.0",
- "serde",
  "thiserror 2.0.21",
 ]
 
@@ -8853,23 +9086,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.15.0",
  "rustc-hash 1.1.0",
-]
-
-[[package]]
-name = "naga_oil"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c028f8a00a344c5e80c15c4d4f0056c59767c03bad3ad8422f8816e198d9bce7"
-dependencies = [
- "codespan-reporting 0.12.0",
- "data-encoding",
- "indexmap 2.15.0",
- "naga 30.0.1",
- "regex",
- "rustc-hash 1.1.0",
- "thiserror 2.0.21",
- "tracing",
- "unicode-ident",
+ "serde",
 ]
 
 [[package]]
@@ -9181,7 +9398,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9904,6 +10121,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e6eb142958d64335fb0e345c5b9ead2ecd6fc438c307e9d7d3c4fd428dbaf12"
 
 [[package]]
+name = "panel-tunnel"
+version = "0.14.2"
+dependencies = [
+ "axum 0.8.9",
+ "clap 4.6.3",
+ "futures-util",
+ "serde",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10501,15 +10732,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
-name = "pp-rs"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
-dependencies = [
- "unicode-xid",
-]
-
-[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10830,7 +11052,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -10868,9 +11090,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11580,7 +11802,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11650,9 +11872,9 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash 2.1.3",
 ]
@@ -11917,6 +12139,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -12225,7 +12458,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "spin_sleep"
+version = "1.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8ce9f33623c765f22e1ee07d51ed545acff8cda390b7a5037d2e394f702a3b0"
+dependencies = [
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -12344,6 +12594,7 @@ dependencies = [
  "futures",
  "futures-lite",
  "io-uring",
+ "js-sys",
  "libc",
  "maitake",
  "miette",
@@ -12361,6 +12612,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "waker-fn",
+ "wasm-bindgen",
+ "web-sys",
  "windows-sys 0.52.0",
 ]
 
@@ -12731,7 +12984,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12785,7 +13038,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13049,6 +13302,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13161,7 +13426,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3082666a3a6433f7f511c7192923fa1fe07c69332d3c6a2e6bb040b569199d5a"
 dependencies = [
  "async-trait",
- "axum",
+ "axum 0.6.20",
  "base64 0.21.7",
  "bytes",
  "futures-core",
@@ -13215,6 +13480,7 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -13225,10 +13491,19 @@ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
+ "futures-core",
  "futures-util",
  "http 1.4.2",
  "http-body 1.1.0",
+ "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
@@ -13334,6 +13609,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-web"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9e6a141feebd51f8d91ebfd785af50fca223c570b86852166caa3b141defe7c"
+dependencies = [
+ "js-sys",
+ "tracing-core",
+ "tracing-subscriber",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "transpose"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13377,6 +13665,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http 1.4.2",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -13781,12 +14085,11 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
 dependencies = [
  "cfg-if",
- "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -13794,9 +14097,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.79"
+version = "0.4.80"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbab34de2d982e9b48e18d216d04c4a6f641066ff19ffb699980f591ee3610e"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
 dependencies = [
  "js-sys",
  "tokio",
@@ -13805,9 +14108,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -13815,9 +14118,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -13828,9 +14131,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
@@ -13937,7 +14240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2857dd20b54e916ec7253b3d6b4d5c4d7d4ca2c33c2e11c6c76a99bd8744755d"
 dependencies = [
  "cc",
- "downcast-rs 1.2.1",
+ "downcast-rs",
  "log",
  "rustix 1.1.6",
  "scoped-tls",
@@ -14031,15 +14334,19 @@ dependencies = [
 
 [[package]]
 name = "weak-table"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "323f4da9523e9a669e1eaf9c6e763892769b1d38c623913647bfdc1532fe4549"
+checksum = "5eba2ec791141b0bf4db542f6b038a8f9310cee33e076cb181245780b09a24ff"
+dependencies = [
+ "cfg-if",
+ "hashbrown 0.16.1",
+]
 
 [[package]]
 name = "web-sys"
-version = "0.3.106"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88261b9deccee56594c11a3460c462c41f58d148598fe70ad77070126a68aba4"
+checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -14084,6 +14391,46 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "wesl"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdd8f9619baa4c7bde4df0899d6f626b70ee92d6e9c18c5f74473419b5bb6fa6"
+dependencies = [
+ "annotate-snippets",
+ "anstream",
+ "derive_more",
+ "glob",
+ "half",
+ "itertools 0.15.0",
+ "num-traits",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 1.1.3+spec-1.1.0",
+ "wesl-core",
+ "wesl-macros",
+ "wgsl-parse",
+ "wgsl-types",
+]
+
+[[package]]
+name = "wesl-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84dd3e600497eda0b47afcd21bd84c8953a9dfce7e93ed27a38ba97ac0747e03"
+
+[[package]]
+name = "wesl-macros"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac8767ec26e75262a8e581d5f188b1f63a288baaf885bb33c9f4f73a693e06fc"
+dependencies = [
+ "itertools 0.15.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "wgpu"
@@ -14443,7 +14790,6 @@ dependencies = [
  "log",
  "naga-types 30.0.1",
  "raw-window-handle",
- "serde",
  "static_assertions",
  "web-sys",
 ]
@@ -14461,8 +14807,36 @@ dependencies = [
  "macro_rules_attribute",
  "naga-types 31.0.1",
  "raw-window-handle",
+ "serde",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "wgsl-parse"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37cee524ba5cfabfd65d10a316b646f8a4c50f3663e7e787471f21b783261f47"
+dependencies = [
+ "annotate-snippets",
+ "derive_more",
+ "itertools 0.15.0",
+ "lalrpop-util",
+ "lexical",
+ "logos",
+ "thiserror 2.0.21",
+ "wgsl-types",
+]
+
+[[package]]
+name = "wgsl-types"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e119dd12e57d937397535201959ddddb5dbf26505402db5ef305ebb1ca9a7e5f"
+dependencies = [
+ "half",
+ "itertools 0.15.0",
+ "num-traits",
 ]
 
 [[package]]
@@ -14518,7 +14892,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -14686,6 +15060,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14795,6 +15175,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

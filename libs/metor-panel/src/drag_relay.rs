@@ -12,8 +12,6 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PlatformInput, Point, Window, point, px,
 };
 
-use crate::app::AppRoot;
-
 /// The drag being relayed: the window it began in, and the window the
 /// pointer is over.
 struct Relay {
@@ -175,7 +173,7 @@ fn window_under(
             }
             continue;
         }
-        if handle.downcast::<AppRoot>().is_none() {
+        if crate::workspace::as_panel_window(handle, cx).is_none() {
             continue;
         }
         let Ok(bounds) = cx.update_window(handle, |_, window, _| window.bounds()) else {

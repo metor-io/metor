@@ -14,8 +14,9 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,9 @@ use crate::{
 /// unlinked mapped file readable, but Windows refuses to delete a mapped
 /// file at all, and `purge_span` would leave a half-purged node behind.
 /// Until purges there wait for the last slice to drop, eviction is off.
-pub const SUPPORTED: bool = cfg!(unix);
+/// The browser's in-memory files behave like unix here: a purged node's
+/// buffer lives on while any slice of it does.
+pub const SUPPORTED: bool = cfg!(any(unix, target_family = "wasm"));
 
 /// How long history may go unread before working-set eviction takes it.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
@@ -103,7 +106,7 @@ impl LastAccess {
         }
     }
 
-    fn last(&self) -> u64 {
+    pub(crate) fn last(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -178,7 +181,7 @@ fn evictable_spans(
 }
 
 /// The access stamp below which a node has gone `grace` unread at `now`.
-fn idle_cutoff(now: Instant, grace: Duration) -> u64 {
+pub(crate) fn idle_cutoff(now: Instant, grace: Duration) -> u64 {
     let grace_us = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
     LastAccess::stamp(now).saturating_sub(grace_us)
 }

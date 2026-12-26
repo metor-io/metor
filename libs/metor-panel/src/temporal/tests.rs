@@ -559,23 +559,24 @@ fn full_range_follows_samples_between_history_scans(cx: &mut gpui::TestAppContex
                 SpanSource::RemoteFetch,
             )
             .unwrap();
+        metor_db::AtomicTimestampExt::update_max(&db.last_sample, Timestamp(t));
     };
     append(100);
-    let session = cx.update(|cx| crate::Session::new(db, cx));
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
     let controller = session.temporal().clone();
     cx.run_until_parked();
     cx.update(|cx| {
         controller.update(cx, |c, cx| {
             c.config.range = TimeRangeSpec::FULL;
             let scanned_at = Instant::now();
-            c.last_bounds = scanned_at;
+            c.last_bounds = Some(scanned_at);
             let revision = c.published_revision;
             c.tick(scanned_at + Duration::from_millis(1), cx);
             assert_eq!(c.published_revision, revision);
             for (frame, head) in [(1, 200), (2, 300), (3, 400)] {
                 append(head);
                 c.tick(scanned_at + Duration::from_millis(frame * 33), cx);
-                assert_eq!(c.last_bounds, scanned_at);
+                assert_eq!(c.last_bounds, Some(scanned_at));
                 assert_eq!(c.snapshot.context.view, Some(Timestamp(head)));
                 assert_eq!(c.snapshot.range, Some(Timestamp(100)..Timestamp(head + 1)));
             }
@@ -753,6 +754,7 @@ fn session_start_is_latched_from_the_peer_head_not_its_last_seal(cx: &mut gpui::
                 SpanSource::RemoteFetch,
             )
             .unwrap();
+        metor_db::AtomicTimestampExt::update_max(&db.last_sample, Timestamp(t));
     };
     // The peer's history ends at a seal ten hours ago; its handshake said
     // its head is at twenty.
@@ -860,5 +862,83 @@ fn layout_keeps_a_named_t0_and_reads_legacy_fixed_ones(cx: &mut gpui::TestAppCon
         };
         restore_layout(&session, &legacy, cx);
         assert_eq!(config(&session, cx).t0, T0::Fixed(42));
+    });
+}
+
+#[test]
+fn a_scan_is_reused_until_something_but_the_head_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = DB::create(temp.path().join("db")).unwrap();
+    let add = |name: &str| {
+        let id = ComponentId::new(name);
+        let schema = metor_db::ComponentSchema::new(metor_proto::types::PrimType::F64, &[][..]);
+        db.with_state_mut(|s| {
+            s.insert_component(id, schema, &db.path).unwrap();
+            s.set_component_metadata(
+                metor_proto_wkt::ComponentMetadata {
+                    component_id: id,
+                    name: name.into(),
+                    metadata: Default::default(),
+                },
+                &db.path,
+            )
+            .unwrap();
+            s.get_component(id).cloned().unwrap()
+        })
+    };
+    let (a, other) = (add("a.x"), add("b.x"));
+    let mut a = a.time_series.writer().unwrap();
+    let mut other = other.time_series.writer().unwrap();
+    let value = 1f64.to_le_bytes();
+    let now = Instant::now();
+    a.push_buf(Timestamp(10), &value).unwrap();
+    other.push_buf(Timestamp(99), &value).unwrap();
+
+    let first = Arc::<Followed>::default().refresh(&db, "a.", now);
+    assert_eq!(first.head(&db, "a."), Some(Timestamp(10)), "in scope only");
+    assert_eq!(first.extent, Some(Timestamp(10)..Timestamp(10)));
+
+    a.push_buf(Timestamp(20), &value).unwrap();
+    assert_eq!(first.head(&db, "a."), Some(Timestamp(20)));
+    let again = first.clone().refresh(&db, "a.", now);
+    assert!(Arc::ptr_eq(&first, &again), "live samples need no scan");
+
+    let late = add("a.y");
+    let grown = again.refresh(&db, "a.", now);
+    assert_eq!(grown.components.len(), 2);
+    let mut late = late.time_series.writer().unwrap();
+    late.push_buf(Timestamp(5), &value).unwrap();
+    metor_db::AtomicTimestampExt::update_min(&db.earliest_timestamp, Timestamp(5));
+    let grown = grown.refresh(&db, "a.", now);
+    assert_eq!(grown.extent, Some(Timestamp(5)..Timestamp(20)));
+
+    let rescoped = grown.refresh(&db, "b.", now);
+    assert_eq!(rescoped.head(&db, "b."), Some(Timestamp(99)));
+
+    other.push_buf(Timestamp(120), &value).unwrap();
+    let rescanned = rescoped.refresh(&db, "b.", now + RESCAN);
+    assert_eq!(rescanned.extent, Some(Timestamp(99)..Timestamp(120)));
+}
+
+/// The live edge follows samples only: a message stamped on another clock,
+/// or a peer saying how far its own data goes, doesn't move it.
+#[gpui::test]
+fn messages_do_not_move_the_live_edge(cx: &mut gpui::TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(DB::create(temp.path().join("db")).unwrap());
+    let update = metor_db::AtomicTimestampExt::update_max;
+    update(&db.last_sample, Timestamp(100));
+    db.push_msg(Timestamp(1_000_000), [7; 8], b"log").unwrap();
+    assert_eq!(db.last_updated.latest(), Timestamp(1_000_000));
+    let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
+    let c = session.temporal().clone();
+    cx.update(|cx| {
+        c.update(cx, |c, cx| {
+            c.tick(Instant::now(), cx);
+            assert_eq!(c.snapshot.context.live, Some(Timestamp(100)));
+            update(&db.last_sample, Timestamp(150));
+            c.tick(Instant::now(), cx);
+            assert_eq!(c.snapshot.context.live, Some(Timestamp(150)));
+        });
     });
 }
