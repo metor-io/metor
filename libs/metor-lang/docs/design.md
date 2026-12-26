@@ -301,13 +301,15 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 ### Checking the compiler
 
-The compiler emits memory accesses that nothing checks at run time, so three things check the compiler. They are in `src/verify/`, behind the `verify` feature, which neither backend needs. The proof also needs `native`.
+The compiler emits memory accesses that nothing checks at run time, so several things check the compiler. Most are in `src/verify/`, behind the `verify` feature, which neither backend needs. The proof also needs `native`.
 
 **MIR has one definition.** `semantics.rs` says what each statement and operation does, once, for real values and for symbols. Its arithmetic is tested against exact arithmetic: every pair of 8-bit values, and near the limits of the wider types.
 
+**Every function's MIR is checked before any code is made from it.** `check.rs` runs in every build: each local is set before it is read, types match, places known when compiling are inside their value, and every path returns. A failure is reported as a compiler bug.
+
 **An interpreter finds unsound programs.** It runs MIR as Miri runs Rust's. Each address knows the value it points into and the borrow it came through. Lowering notes in the MIR what the borrow checker promised, which compiles to nothing, and the interpreter stops if that is not so: an access outside a value, a read of bytes that nothing wrote, a use after a move or after a call ended, or a borrow that conflicts with another. The rules are a small part of Tree Borrows. Every call in the tests runs in it beside WASM.
 
-**Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. `src/verify/tests.rs` writes MIR directly, for what lowering never makes.
+**Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. Everything here shares one lowering, so CPython also runs each of them and must agree: `tests/common/oracle.py` adds fixed widths, value copies, and traps, and leaves the order of evaluation to CPython. `src/verify/tests.rs` writes MIR directly, for what lowering never makes.
 
 **A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same status and output value, leave the same memory state, and read the same addresses in the same memory states. A loop is covered by one iteration from arbitrary state, and a call by the proof of what it calls. z3 decides whether two results are equal if algebraic simplification does not already reduce them to the same term. The parser rejects any IR construct or flag that it does not understand, such as `nsw`.
 
@@ -439,12 +441,13 @@ Run from this directory. `uv` provides ty, ruff, and Python.
 | `cargo test -p metor-lang` | The compiler: samples against Rust, integers against exact arithmetic, evaluation order, refused programs, and what an edit reruns |
 | `cargo test -p metor-lang --features verify` | The same, with every call also run by the interpreter, and random programs |
 | `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code, and every function proven |
+| `just lang-check`, from the repository's root | Everything above, lints, each feature set, and whether `src/kernels.wasm` is stale |
 | `uvx ty@1.5.0 check` | The samples type-check against our stubs |
 | `uv run --no-project -p 3.14 python -B check/test_samples.py` | The ported UBX, NAV-PVT, and dipole tests pass, with wrapping integers |
 | `uv run --no-project -p 3.14 python check/lsp.py` | What an editor shows |
 | `uvx ruff check samples check && uvx ruff format --check samples check` | Lint and format |
 
-`METOR_PROGRAMS` sets how many random programs the tests make, and `METOR_SEED` where they start.
+`METOR_PROGRAMS` sets how many random programs the tests make, and `METOR_SEED` where they start. The random programs need Python 3.12 or later, as `python3` or what `METOR_PYTHON` names.
 
 `test_samples.py` runs under CPython with a shim, so it tests logic only. It cannot check ownership; the compiler's own tests do. Nothing yet checks `target.py`'s output.
 

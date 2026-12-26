@@ -11,9 +11,10 @@ mod common;
 
 use std::fmt::Write;
 
-use common::compile;
+use common::{compile, oracle};
 use metor_lang::Compiler;
 use metor_lang::verify::{Program, Stop};
+use serde_json::json;
 use wasmi::Val;
 
 const PRELUDE: &str = "
@@ -125,6 +126,16 @@ def look(p: Point | None) -> i32:
     if p is None:
         return -1
     return p.x
+
+def apart(a: i32, b: i32) -> i32:
+    return a * 7 - b
+
+def scale[T: (i32, f64)](x: T, k: T = 3) -> T:
+    return x * k
+
+def grow(b: Mut[Box], by: i32) -> None:
+    b.n += by
+    b.items.append(by)
 ";
 
 struct Random(u64);
@@ -211,6 +222,12 @@ impl Generator {
             && let Some(boxes) = self.var(Boxes)
         {
             let at = self.random.below(2);
+            if let Some(place) = self.var(Type::Box)
+                && self.random.chance(30)
+            {
+                let what = self.random.of(&["n", "bump()"]);
+                return Some(format!("{boxes}[usize({place}.{what} & 1)]"));
+            }
             return Some(format!("{boxes}[{at}]"));
         }
         self.var(Type::Box)
@@ -272,7 +289,14 @@ impl Generator {
                 2 => format!("i32(len({}))", e!(View)),
                 _ => format!("look({})", e!(Maybe)),
             },
-            (Int, _, _) => match self.random.below(3) {
+            (Int, 8, Some(place)) if self.random.chance(40) => {
+                format!("{place}.items[usize({} & 3)]", e!(Int))
+            }
+            (Int, _, _) => match self.random.below(6) {
+                // The order that they are written in, not of the parameters.
+                3 => format!("apart(b={}, a={})", e!(Int), e!(Int)),
+                4 => format!("scale({})", e!(Int)),
+                5 => format!("scale(k={}, x={})", e!(Int), e!(Int)),
                 0 => format!("({} if {} else {})", e!(Int), e!(Bool), e!(Int)),
                 1 => format!("{}[{}]", e!(View), self.random.below(2)),
                 _ => format!("i32({})", e!(Byte)),
@@ -288,6 +312,7 @@ impl Generator {
                 Some(p) => format!("move_on({p}, {})", e!(Point)),
                 None => format!("sqrt({})", e!(Float)),
             },
+            (Float, 5, _) => format!("scale({})", self.typed_float(d)),
             (Float, _, _) => format!("f64({})", e!(Int)),
             (Bool, 0..3, _) => {
                 let op = self.random.of(&["<", "<=", ">", ">=", "==", "!="]);
@@ -321,7 +346,11 @@ impl Generator {
             (View, 0, Some(place)) => format!("{place}.view()"),
             (View, 1, Some(place)) => format!("{place}.items"),
             (View, 2, Some(place)) => format!("{place}.rest({})", self.random.below(3)),
-            (View, 3, Some(place)) => format!("{place}.items[{}:]", self.random.below(2)),
+            (View, 3, Some(place)) => match self.random.below(3) {
+                0 => format!("{place}.items[usize({} & 3):]", e!(Int)),
+                1 => format!("{place}.items[:usize({} & 3)]", e!(Int)),
+                _ => format!("{place}.items[{}:]", self.random.below(2)),
+            },
             (View, 4, Some(place)) => format!("longest({place}, {})", e!(Type::Box)),
             (View, 5, _) => format!("pick({}, {}, {})", e!(Bool), e!(View), e!(View)),
             (View, 6, _) => format!("{}[{}:]", e!(View), self.random.below(2)),
@@ -330,6 +359,11 @@ impl Generator {
                 None => format!("{}.view()", e!(Type::Box)),
             },
         }
+    }
+
+    /// A float that is not a literal, which could be any type.
+    fn typed_float(&mut self, depth: usize) -> String {
+        format!("f64({})", self.expr(Float, depth))
     }
 
     fn line(&mut self, indent: usize, line: &str) {
@@ -380,7 +414,25 @@ impl Generator {
             }
             8 => {
                 if let Some(place) = self.place() {
-                    let line = match self.random.below(6) {
+                    let line = match self.random.below(10) {
+                        6 => {
+                            let index = self.expr(Int, 1);
+                            format!("{place}.items[usize({index} & 3)] = {}", self.expr(Int, 1))
+                        }
+                        7 => {
+                            let index = self.expr(Int, 1);
+                            format!("{place}.items[usize({index} & 3)] += {}", self.expr(Int, 1))
+                        }
+                        8 => format!(
+                            "{place}.items.remove_prefix(usize({} & 1))",
+                            self.expr(Int, 1)
+                        ),
+                        9 => {
+                            let other = self.place().unwrap_or_else(|| place.clone());
+                            let (a, b) = (self.expr(Int, 1), self.expr(Int, 1));
+                            let test = self.expr(Bool, 1);
+                            format!("grow({place}, {a}) if {test} else grow({other}, {b})")
+                        }
                         0 => format!("{place}.n = {}", self.expr(Int, 2)),
                         1 => format!("{place}.at = {}", self.expr(Maybe, 2)),
                         2 => format!("{place}.items = copy({}.items)", self.expr(Type::Box, 0)),
@@ -453,8 +505,12 @@ impl Generator {
                     self.line(indent + 1, "case Point(x, y) if y > 1.0:");
                     self.line(indent + 2, "h += x");
                     self.block(indent + 2, depth - 1, 2);
-                    self.line(indent + 1, "case Point() as p:");
-                    self.line(indent + 2, "h -= p.x");
+                    // What a case names is a copy, whatever then happens to it.
+                    self.line(indent + 1, "case Point(x=q) as p:");
+                    if self.random.chance(50) {
+                        self.line(indent + 2, &format!("{event} = Point(q + 1, 0.5)"));
+                    }
+                    self.line(indent + 2, "h -= p.x * 5 + q");
                     self.line(indent + 1, "case Tick(n):");
                     self.line(indent + 2, "h += i32(n)");
                     self.block(indent + 2, depth - 1, 2);
@@ -540,6 +596,10 @@ fn is_about_borrows(message: &str) -> bool {
         // next assigned to it.
         "needs a type, as in",
         "an earlier case takes everything",
+        "expected `Point`, found `Tick`",
+        "expected `Tick`, found `Point`",
+        "a `Point` is never a `Tick`",
+        "a `Tick` is never a `Point`",
     ];
     parts.iter().any(|part| message.contains(part))
 }
@@ -621,21 +681,67 @@ fn each(count: u64, check: impl Fn(u64) + Sync) {
 
 #[test]
 fn accepted_programs_break_no_rule_and_agree() {
+    let ran = std::sync::Mutex::new(Vec::new());
     each(400, |seed| {
-        let source = repair(&generate(seed));
+        let source = format!("{PRELUDE}{}\n", repair(&generate(seed)));
         let run = || {
-            let mut host = compile(&[("test", &format!("{PRELUDE}{source}\n"))], "test");
-            for (a, b, c) in ARGS {
+            let mut host = compile(&[("test", &source)], "test");
+            ARGS.map(|(a, b, c)| {
                 let args = [Val::I32(a), Val::F64(b.into()), Val::I32(c)];
                 // The host compares them all.
-                let _ = host.call("test", &args);
-            }
+                let result = host.call("test", &args).ok();
+                assert!(host.is_interpreted(), "the interpreter gave up");
+                result.map(|value| value.and_then(|value| value.i32()).expect("an i32"))
+            })
         };
-        if let Err(panic) = std::panic::catch_unwind(run) {
-            eprintln!("seed {seed}:\n{source}");
-            std::panic::resume_unwind(panic);
+        match std::panic::catch_unwind(run) {
+            Ok(results) => {
+                let mut ran = ran.lock().expect("no panic");
+                ran.push((seed, source, results.to_vec()));
+            }
+            Err(panic) => {
+                eprintln!("seed {seed}:\n{source}");
+                std::panic::resume_unwind(panic);
+            }
         }
     });
+    let ran = ran.into_inner().expect("no panic");
+    // All of the above share lowering, so could all be wrong. CPython is not.
+    let calls = ARGS.map(|(a, b, c)| json!([a, b, c != 0]));
+    let programs = ran.iter().map(|(_, source, _)| oracle::Program {
+        source,
+        name: "test",
+        calls: calls.to_vec(),
+    });
+    let programs: Vec<_> = programs.collect();
+    let mut finished = 0;
+    let mut wrong = Vec::new();
+    for ((seed, source, ours), theirs) in ran.iter().zip(oracle::run(&programs)) {
+        for ((args, ours), theirs) in ARGS.iter().zip(ours).zip(theirs) {
+            let theirs = theirs.map(|value| value.as_i64().expect("an integer"));
+            if ours.map(i64::from) != theirs {
+                wrong.push((source.len(), seed, args, ours, theirs, source));
+            }
+            finished += u32::from(ours.is_some());
+        }
+    }
+    // The shortest is the easiest to read.
+    wrong.sort_by_key(|(len, ..)| *len);
+    if let Some((_, seed, args, ours, theirs, source)) = wrong.first() {
+        let count = wrong.len();
+        let test = &source[PRELUDE.len()..];
+        panic!(
+            "{count} calls differ, as seed {seed} with {args:?}: {ours:?}, not {theirs:?}\n{test}"
+        );
+    }
+    eprintln!(
+        "{finished} of {} calls finish, as in CPython",
+        3 * ran.len()
+    );
+    assert!(
+        finished as usize * 4 > 3 * ran.len(),
+        "too few calls finish"
+    );
 }
 
 /// Without the borrow checker, the same programs often break a rule. So if it

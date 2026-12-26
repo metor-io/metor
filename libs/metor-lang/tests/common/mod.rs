@@ -8,6 +8,7 @@ pub mod expected;
 pub mod interpreted;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod oracle;
 
 use metor_lang::Compiler;
 use metor_lang::manifest::{FieldType, Frame, Manifest, RAN, System, WAITING};
@@ -193,6 +194,12 @@ impl Host {
         for native in &mut self.natives {
             native.rounds = true;
         }
+    }
+
+    /// Whether the interpreter still runs what this does.
+    #[cfg(feature = "verify")]
+    pub fn is_interpreted(&self) -> bool {
+        self.interpreted.is_some()
     }
 
     /// Stops comparing with the others.

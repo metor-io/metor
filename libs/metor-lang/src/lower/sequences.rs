@@ -382,10 +382,27 @@ impl<'db> Lower<'db> {
     ) {
         let mark = self.mark();
         let at = self.scalar(index, &USIZE_TY);
+        // A list has its length beside its elements, and the index could have
+        // called something that changed it. Any other length stays what it was.
+        let list = match *len.kind {
+            M::Load(ref at) if at.local == place.local && at.indices == place.indices => {
+                Some(at.offset)
+            }
+            _ => None,
+        };
         for index in &mut place.indices {
             self.settle_expr(mark, &mut index.index);
         }
-        self.settle_expr(mark, &mut len);
+        match list {
+            Some(offset) => {
+                let at = Place {
+                    offset,
+                    ..place.clone()
+                };
+                len = expr(USIZE, M::Load(at));
+            }
+            None => self.settle_expr(mark, &mut len),
+        }
         match (&*at.kind, &*len.kind) {
             (M::Int(at_val), M::Int(len_val)) if at_val < len_val => {
                 if let Some(off) = u32::try_from(*at_val)
@@ -513,7 +530,7 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         let refusal = self.refusal(&list);
         let value = list.value;
-        let Some((element, mut items, mut len)) = self.sequence(&value) else {
+        let Some((element, ..)) = self.sequence(&value) else {
             return Value::error();
         };
         let (Ty::FixedList(_, room), Kind::Memory { place, .. }) = (&value.ty, &value.kind) else {
@@ -521,8 +538,9 @@ impl<'db> Lower<'db> {
         };
         let (room, mut place) = (room.clone(), place.clone());
         let room = self.dim_expr(&room);
-        let mut whole = place.clone();
         let stride = self.size(&element).size;
+        let first = list_items(self.size(&element));
+        let parts = |place: &Place| (place.at(first), expr(USIZE, M::Load(place.clone())));
         if !matches!(name, "append" | "extend" | "remove_prefix" | "clear") {
             return self.no_attribute(&value.ty, name, span);
         }
@@ -540,22 +558,12 @@ impl<'db> Lower<'db> {
                 None => return Value::error(),
             }
         };
-        let settle_receiver = |l: &mut Self,
-                               mark: Mark,
-                               place: &mut Place,
-                               items: &mut Place,
-                               whole: &mut Place,
-                               len: &mut mir::Expr| {
-            for idx in &mut place.indices {
-                l.settle_expr(mark, &mut idx.index);
+        // Which list this is, is known before the argument is worked out. How
+        // long it is, is not: that can call something which also changes it.
+        let settle_receiver = |l: &mut Self, mark: Mark, place: &mut Place| {
+            for index in &mut place.indices {
+                l.settle_expr(mark, &mut index.index);
             }
-            for idx in &mut items.indices {
-                l.settle_expr(mark, &mut idx.index);
-            }
-            for idx in &mut whole.indices {
-                l.settle_expr(mark, &mut idx.index);
-            }
-            l.settle_expr(mark, len);
         };
         let result = Place::local(self.local(Local::Scalar(Scalar::Bool)));
         match (name, arg) {
@@ -565,14 +573,13 @@ impl<'db> Lower<'db> {
                 if let Kind::Scalar(e) = new.kind {
                     new.kind = Kind::Scalar(self.once(e));
                 }
-                settle_receiver(
-                    self, recv_mark, &mut place, &mut items, &mut whole, &mut len,
-                );
+                settle_receiver(self, recv_mark, &mut place);
+                let (items, len) = parts(&place);
                 let arg_mark = self.mark();
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
                 self.out.push(Stmt::Note(Note::Changed {
-                    at: whole.clone(),
+                    at: place.clone(),
                     size,
                 }));
                 if let Some(path) = &value.path {
@@ -598,13 +605,12 @@ impl<'db> Lower<'db> {
                 let Some(more) = self.view(arg, &ty) else {
                     return Value::error();
                 };
-                settle_receiver(
-                    self, recv_mark, &mut place, &mut items, &mut whole, &mut len,
-                );
+                settle_receiver(self, recv_mark, &mut place);
+                let (items, len) = parts(&place);
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
                 self.out.push(Stmt::Note(Note::Changed {
-                    at: whole.clone(),
+                    at: place.clone(),
                     size,
                 }));
                 if let Some(path) = &value.path {
@@ -633,13 +639,12 @@ impl<'db> Lower<'db> {
                 let recv_mark = self.mark();
                 let count = self.scalar(arg, &USIZE_TY);
                 let count = self.once(count);
-                settle_receiver(
-                    self, recv_mark, &mut place, &mut items, &mut whole, &mut len,
-                );
+                settle_receiver(self, recv_mark, &mut place);
+                let (items, len) = parts(&place);
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
                 self.out.push(Stmt::Note(Note::Changed {
-                    at: whole.clone(),
+                    at: place.clone(),
                     size,
                 }));
                 if let Some(path) = &value.path {
@@ -661,7 +666,7 @@ impl<'db> Lower<'db> {
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
                 self.out.push(Stmt::Note(Note::Changed {
-                    at: whole.clone(),
+                    at: place.clone(),
                     size,
                 }));
                 if let Some(path) = &value.path {

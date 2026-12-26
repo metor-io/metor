@@ -890,3 +890,41 @@ def test_u8_float_cast() -> i32:
     let mut nox = metor_lang::Compiler::default();
     assert!(nox.set_library("nox", b"\0asm\x01\0\0\0").is_err());
 }
+
+/// Which list a call changes is known before its argument, but how long the
+/// list is, only after.
+#[test]
+fn a_list_is_as_long_as_its_argument_leaves_it() {
+    let source = "
+from dataclasses import dataclass
+from typing import Literal
+
+@dataclass
+class Box:
+    items: FixedList[i32, Literal[4]]
+
+    @mut
+    def push(self, x: i32) -> i32:
+        self.items.append(x)
+        return x
+
+def appended() -> i32:
+    b = Box(FixedList())
+    b.items.append(b.push(1) + 1)
+    return b.items[0] * 10 + b.items[1]
+
+def indexed() -> i32:
+    b = Box(FixedList())
+    return b.items[usize(b.push(7)) - 7]
+
+def removed() -> i32:
+    b = Box(FixedList())
+    b.items.remove_prefix(usize(b.push(1)))
+    return i32(len(b.items))
+";
+    let mut host = compile(&[("test", source)], "test");
+    for (name, want) in [("appended", 12), ("indexed", 7), ("removed", 0)] {
+        let found = host.call(name, &[]).expect("no trap");
+        assert_eq!(found.and_then(|value| value.i32()), Some(want), "{name}");
+    }
+}
