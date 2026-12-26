@@ -12,7 +12,7 @@ This repository's CI runs on the metor-ci cluster that runs metor-io/ci's
   creates the jobs. Jobs land in `metor` because the runner sets `METOR_CI_PROJECT` in every task.
 - **`build`** (runners tagged `nix`, in the flake's `.#rust` shell) runs what `just ci` does: `fmt`,
   `clippy -D warnings`, the workspace tests under nextest plus doctests, then adcs-fsw3's tests on
-  their own. Both nextest runs upload JUnit reports (`.config/nextest.toml`).
+  their own, then metor-lang's machine code and proofs in the `.#native` shell. The nextest runs upload JUnit reports (`.config/nextest.toml`).
 - **`terraform`** runs on the deployer once `build` passes. It applies `terraform/` for pushes to
   `main` and plans it for other branches, as metor-io/ci's own `terraform` job does.
 

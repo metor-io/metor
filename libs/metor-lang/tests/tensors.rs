@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Host, compile, errors, sample};
-use nox::array::{Matrix, Vector};
+use nox::{Matrix, Vector};
 use wasmi::Val;
 
 type Mat<const R: usize, const C: usize> = [[f64; C]; R];
@@ -212,6 +212,17 @@ fn a_matrix_without_an_answer_is_none() {
     assert_eq!(call(&mut host, "inv3", &[&[0.0; 9]], 9, 8)[72], 0);
     assert_eq!(call(&mut host, "inv6", &[&[1.0; 36]], 36, 8)[288], 0);
     assert_eq!(call(&mut host, "inv6", &[&[f64::NAN; 36]], 36, 8)[288], 0);
+    // nox refuses a pivot that rounding could have made.
+    for (least, regular) in [(1e-12, true), (1e-17, false)] {
+        let mut m = [[0.0; 6]; 6];
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = if i == 5 { least } else { 1.0 };
+        }
+        let nox = Matrix::<f64, 6, 6>::from(m).try_inverse();
+        assert_eq!(nox.is_ok(), regular);
+        let ours = call(&mut host, "inv6", &[m.as_flattened()], 36, 8);
+        assert_eq!(ours[288], u8::from(regular));
+    }
     let mut indefinite = [0.0; 16];
     for i in 0..4 {
         indefinite[i * 5] = 1.0;

@@ -813,10 +813,13 @@ mod native {
     }
 
     /// The fixture's library, built once. It has to outlive the tests, because
-    /// a loaded library stays loaded.
+    /// a loaded library stays loaded. nextest runs each test in a process, so
+    /// they take turns to build it.
     pub fn reference() -> &'static PackRef {
         static BUILT: LazyLock<PackRef> = LazyLock::new(|| {
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lang-native");
+            let lock = std::fs::File::create(root.with_extension("lock")).expect("creates");
+            lock.lock().expect("locks");
             copy_project(&root);
             configure(&root, "native = true\n");
             let output = pack_dev(&root);

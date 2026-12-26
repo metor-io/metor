@@ -10,7 +10,7 @@ use adcs_contracts::{
 };
 use common::{Host, Running, Step, compile, sample};
 use metor_lang::manifest::Frame;
-use nox::tensor;
+use nox::array;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 fn load(name: &str) -> Host {
@@ -109,7 +109,7 @@ impl Noise {
             self.0 ^= self.0 << 17;
             (self.0 as f64 / u64::MAX as f64 * 2.0 - 1.0) * scale
         };
-        tensor![next(), next(), next()]
+        array![next(), next(), next()]
     }
 }
 
@@ -170,8 +170,8 @@ fn detumble_matches_rust() {
 fn detumble_follows_the_mode() {
     let mut host = load("detumble");
     let system = Running::new(&mut host, "detumble");
-    let estimate = estimate(tensor![0.1, 0.0, 0.0]);
-    let sensors = sensors(tensor![2e-5, -1e-5, 3e-5]);
+    let estimate = estimate(array![0.1, 0.0, 0.0]);
+    let sensors = sensors(array![2e-5, -1e-5, 3e-5]);
     let (on, off) = (ModeCmd::detumble(), ModeCmd::safe());
     let mut step = |estimate: Option<&[u8]>, mode: Option<&ModeCmd>, mag: Option<&Sensors>| {
         let samples = [
@@ -217,7 +217,7 @@ fn detumble_takes_its_gain_from_the_host() {
     let system = Running::new(&mut host, "detumble");
     let k: f64 = 1e-7;
     system.set_param(&mut host, "k_detumble", &k.to_le_bytes());
-    let (omega, mag) = (tensor![0.1, -0.2, 0.3], tensor![2e-5, -1e-5, 3e-5]);
+    let (omega, mag) = (array![0.1, -0.2, 0.3], array![2e-5, -1e-5, 3e-5]);
     let expected = MtqCmd {
         timestamp: at(0),
         dipole_b: clamp_dipole(detumble_dipole(k, &omega, &mag), MTQ_MAX_DIPOLE),
