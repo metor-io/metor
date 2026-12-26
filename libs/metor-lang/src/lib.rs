@@ -54,6 +54,8 @@ pub mod manifest;
 #[cfg(feature = "compiler")]
 mod mir;
 pub mod native;
+#[cfg(feature = "repl")]
+pub mod repl;
 #[cfg(feature = "compiler")]
 mod syntax;
 #[cfg(all(test, feature = "compiler"))]

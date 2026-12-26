@@ -251,7 +251,7 @@ impl Compiler {
         Ok(())
     }
 
-    #[cfg(feature = "verify")]
+    #[cfg(any(feature = "verify", feature = "repl"))]
     pub(crate) fn file(&self, name: &str) -> Option<SourceFile> {
         self.find_file(name)
     }

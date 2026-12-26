@@ -59,6 +59,8 @@ if [ -z "$quick" ]; then
     step test-default cargo test -p metor-lang || failed=1
     step only-manifest cargo check -p metor-lang --no-default-features || failed=1
     step only-run cargo check -p metor-lang --no-default-features --features run || failed=1
+    step repl cargo test -p metor-lang --features repl --test repl || failed=1
+    step repl-lint cargo clippy -p metor-lang --features repl --all-targets --no-deps -- -D warnings || failed=1
     step only-host cargo check -p metor-fsw-3 --no-default-features --features host || failed=1
     RUSTDOCFLAGS="-D warnings" step docs cargo doc "${lang[@]}" --no-deps || failed=1
 fi

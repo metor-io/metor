@@ -745,6 +745,10 @@ impl<'db> Lower<'db> {
         want: Option<&Ty<'db>>,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
+        #[cfg(feature = "repl")]
+        if let Some(value) = self.repl_call(name, args, span) {
+            return value;
+        }
         if let Some(value) = self.math_call(name, args, span, want, to) {
             return value;
         }

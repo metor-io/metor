@@ -15,6 +15,8 @@ mod generics;
 mod logs;
 mod math;
 mod patterns;
+#[cfg(feature = "repl")]
+mod repl;
 mod sequences;
 mod statements;
 
@@ -46,6 +48,9 @@ pub(crate) struct Lowered<'db> {
     pub hid: bool,
     /// The generic functions it calls.
     pub instances: Vec<Instance<'db>>,
+    /// The type of the last value that the REPL shows.
+    #[cfg(feature = "repl")]
+    pub shown: Option<Ty<'db>>,
 }
 
 /// Lowers a function's body.
@@ -451,6 +456,8 @@ struct Lower<'db> {
     /// The type parameters in scope.
     generics: Vec<(String, GenericArg<'db>)>,
     instances: Vec<Instance<'db>>,
+    #[cfg(feature = "repl")]
+    shown: Option<Ty<'db>>,
     /// What `probe` found, by where the expression is in memory.
     probed: HashMap<(usize, Span), Ty<'db>>,
     /// Canonical dummy local per symbolic size parameter name (`N`), so
@@ -488,6 +495,8 @@ impl<'db> Lower<'db> {
             errors: Vec::new(),
             generics: Vec::new(),
             instances: Vec::new(),
+            #[cfg(feature = "repl")]
+            shown: None,
             probed: HashMap::new(),
             symbolic_dims: HashMap::new(),
         };
@@ -515,6 +524,8 @@ impl<'db> Lower<'db> {
             hid: self.hid,
             errors: self.errors,
             instances: self.instances,
+            #[cfg(feature = "repl")]
+            shown: self.shown,
         }
     }
 

@@ -470,6 +470,18 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 
 `Pool`, `Handle`, `list`, and a heap wait until something needs them; milestones 1 to 4 do not. metor-expr stays as it is, and could later become a profile of this compiler without allocation or imports.
 
+## Trying it out
+
+`just lang-repl [FILE.py..]` is a prompt. It needs no LLVM.
+
+```text
+>>> v: Vec3 = [1.0, 2.0, 3.0]
+>>> v * 2.0
+[2.0, 4.0, 6.0] : Vec3
+```
+
+The entries are one function, which is compiled to WASM and run from its start each time. Nothing in the language can tell, so types, moves, and borrows work between entries as they do between lines. An entry that is refused or traps is not kept. `:help` lists the commands. It cannot run systems.
+
 ## Checks
 
 Run from this directory. `uv` provides ty, ruff, and Python.
@@ -481,6 +493,7 @@ Run from this directory. `uv` provides ty, ruff, and Python.
 | `cargo test -p metor-lang --features verify` | The same, with every call also run by the interpreter, and random programs |
 | `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code, and every function proven |
 | `just lang-check`, from the repository's root | Everything above, lints, each feature set, and whether `src/kernels.wasm` is stale |
+| `cargo test -p metor-lang --features repl --test repl` | What the prompt answers |
 | `scripts/fuzz.sh [SECONDS]` | Any source, library, or manifest is refused or works, and an edit gives what a new compiler would |
 | `scripts/miri.sh` | The unsafe code beside a native pack, and the kernels' allocator, have no undefined behavior |
 | `uvx ty@1.5.0 check` | The samples type-check against our stubs |

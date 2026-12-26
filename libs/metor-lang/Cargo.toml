@@ -27,6 +27,8 @@ run = ["dep:faer", "dep:libm", "dep:nox"]
 # Looks for the compiler's own mistakes: runs programs in an interpreter and,
 # with `native`, proves machine code.
 verify = ["compiler", "run"]
+# The `metor-lang` command, a prompt to try the language at.
+repl = ["compiler", "dep:rustyline", "dep:wasmi"]
 
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["linalg"], optional = true }
@@ -37,10 +39,12 @@ inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-pr
 ruff_python_ast = { version = "=0.0.8", optional = true }
 ruff_python_parser = { version = "=0.0.8", optional = true }
 ruff_text_size = { version = "=0.0.8", optional = true }
+rustyline = { version = "17", default-features = false, features = ["derive"], optional = true }
 salsa = { version = "0.29", default-features = false, features = ["inventory", "macros"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 wasm-encoder = { version = "0.256", optional = true }
+wasmi = { version = "1.1", default-features = false, features = ["simd", "std"], optional = true }
 wasmparser = { version = "0.256", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -58,6 +62,10 @@ wasmparser = "0.256"
 wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
 serde_json = "1"
 zerocopy = "0.8"
+
+[[bin]]
+name = "metor-lang"
+required-features = ["repl"]
 
 [[example]]
 name = "object"
