@@ -770,3 +770,58 @@ fn refused_programs_often_break_one() {
     eprintln!("{refused} refused, of which {faults} break a rule");
     assert!(refused > 0 && faults * 10 > refused);
 }
+
+/// A compiler that lives through edits gives what a new one does, for
+/// programs with errors too. Each edit changes one line of the program or of
+/// what it uses, or goes to another program.
+#[test]
+fn edits_give_what_a_new_compiler_does() {
+    let counts = std::sync::Mutex::new((0_u32, 0_u32));
+    each(100, |seed| {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut kept = Compiler::default();
+        let mut source = format!("{PRELUDE}{}\n", generate(seed));
+        for edit in 0..12 {
+            let mut lines: Vec<String> = source.lines().map(Into::into).collect();
+            let at = random.below(lines.len());
+            match random.below(6) {
+                0 => {
+                    let other = format!("{PRELUDE}{}", generate(seed + 1000 * (edit + 1)));
+                    lines = other.lines().map(Into::into).collect();
+                }
+                1 => drop(lines.remove(at)),
+                2 => lines.insert(at, String::new()),
+                3 => lines[at] = lines[at].replace('1', "2"),
+                4 => lines[at] = lines[at].replace("0.5", "-0.0").replace('+', "-"),
+                _ => {
+                    let other = random.below(lines.len());
+                    lines.swap(at, other);
+                }
+            }
+            source = lines.join("\n") + "\n";
+            kept.set_file("test", &*source);
+            // An editor asks for errors alone, which must change nothing.
+            if random.chance(30) {
+                kept.check();
+            }
+            let mut new = Compiler::default();
+            new.set_file("test", &*source);
+            let show = |compiler: &Compiler| match compiler.compile("test") {
+                Ok(module) => Ok((module.wasm.to_vec(), format!("{:?}", module.manifest))),
+                Err(errors) => Err(errors),
+            };
+            let (edited, clean) = (show(&kept), show(&new));
+            assert!(edited == clean, "seed {seed}, edit {edit}\n{source}");
+            let mut counts = counts.lock().expect("no panic");
+            counts.0 += 1;
+            counts.1 += u32::from(clean.is_ok());
+            // Back to one that compiles, so that edits are not all to errors.
+            if clean.is_err() {
+                source = format!("{PRELUDE}{}\n", generate(seed));
+            }
+        }
+    });
+    let (edits, compiled) = *counts.lock().expect("no panic");
+    eprintln!("{compiled} of {edits} edits compile");
+    assert!(compiled * 10 > edits);
+}

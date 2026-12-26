@@ -21,6 +21,7 @@
 #![warn(
     missing_debug_implementations,
     unreachable_pub,
+    clippy::undocumented_unsafe_blocks,
     rustdoc::broken_intra_doc_links
 )]
 
