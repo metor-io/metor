@@ -1,202 +1,147 @@
-//! Provides functionality to handle quaternions, which are constructs used to represent and manipulate spatial orientations and rotations in 3D space.
-
-use crate::ArrayRepr;
-use crate::Const;
-use crate::DefaultRepr;
-use crate::Elem;
-use crate::Matrix3;
-use crate::ReprMonad;
+//! Quaternions for representing 3D orientations and rotations.
 use core::ops::{Add, Mul};
 
-use crate::{Field, MRP, OwnedRepr, RealField, Scalar, TensorItem, Vector};
+use crate::{Const, Elem, MRP, Matrix3, RealField, Storage, Vector};
 
-/// Represents a quaternion for spatial orientation or rotation in 3D space.
+/// A unit quaternion stored in `[x, y, z, w]` layout.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::FromBytes)]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    zerocopy::IntoBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+    zerocopy::FromBytes,
+)]
 #[repr(transparent)]
-pub struct Quaternion<T: TensorItem, P: OwnedRepr = DefaultRepr>(
+pub struct Quaternion<T: Elem>(
     #[cfg_attr(
         feature = "serde",
         serde(bound(
-            deserialize = "Vector<T, 4, P>: serde::Deserialize<'de>",
-            serialize = "Vector<T, 4, P>: serde::Serialize"
+            deserialize = "Vector<T, 4>: serde::Deserialize<'de>",
+            serialize = "Vector<T, 4>: serde::Serialize"
         ))
     )]
-    pub Vector<T, 4, P>,
+    pub Vector<T, 4>,
 );
-impl<T: Field, R: OwnedRepr> Clone for Quaternion<T, R>
-where
-    R::Inner<T::Elem, Const<4>>: Clone,
-{
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
 
-impl<T: TensorItem, R: OwnedRepr> ReprMonad<R> for Quaternion<T, R> {
-    type Elem = T::Elem;
+pub type Quat<T> = Quaternion<T>;
 
-    type Dim = Const<4>;
-
-    fn into_inner(self) -> R::Inner<Self::Elem, Self::Dim> {
-        self.0.into_inner()
-    }
-
-    fn inner(&self) -> &R::Inner<Self::Elem, Self::Dim> {
-        self.0.inner()
-    }
-
-    fn from_inner(inner: R::Inner<Self::Elem, Self::Dim>) -> Self {
-        Quaternion(Vector::from_inner(inner))
-    }
-}
-
-impl<T: Field, R: OwnedRepr> Copy for Quaternion<T, R> where R::Inner<T::Elem, Const<4>>: Copy {}
-
-impl<T: RealField, R: OwnedRepr> Default for Quaternion<T, R> {
+impl<T: RealField> Default for Quaternion<T> {
+    #[inline]
     fn default() -> Self {
         Self::identity()
     }
 }
 
-impl<T: Elem + PartialEq> PartialEq for Quaternion<T, ArrayRepr> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<T: Field, R: OwnedRepr> core::fmt::Debug for Quaternion<T, R>
-where
-    R::Inner<T, Const<4>>: core::fmt::Debug,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Quaternion").field(&self.0).finish()
-    }
-}
-
-impl<T: RealField, R: OwnedRepr> Quaternion<T, R> {
-    /// Constructs a new quaternion from individual scalar components.
-    pub fn new(
-        w: impl Into<Scalar<T, R>>,
-        x: impl Into<Scalar<T, R>>,
-        y: impl Into<Scalar<T, R>>,
-        z: impl Into<Scalar<T, R>>,
-    ) -> Self {
-        let w = w.into();
-        let x = x.into();
-        let y = y.into();
-        let z = z.into();
-        let inner = Vector::from_arr([x, y, z, w]);
-        Quaternion(inner)
+impl<T: RealField> Quaternion<T> {
+    /// Constructs a new quaternion from scalar components `(w, x, y, z)`.
+    #[inline]
+    pub const fn new(w: T, x: T, y: T, z: T) -> Self {
+        Quaternion(Vector::from_buf([x, y, z, w]))
     }
 
-    // Constructs a new quaternion from euler angles
-    pub fn from_euler(
-        angles: Vector<T, 3, R>,
-        // roll: impl Into<Scalar<T, R>>,
-        // pitch: impl Into<Scalar<T, R>>,
-        // yaw: impl Into<Scalar<T, R>>,
-    ) -> Self {
+    /// Constructs a quaternion from roll-pitch-yaw Euler angles.
+    pub fn from_euler<S: Storage<T, Const<3>>>(angles: Vector<T, 3, S>) -> Self {
         let [roll, pitch, yaw] = angles.parts();
-        let cr = &(&roll / T::two()).cos();
-        let sr = &(&roll / T::two()).sin();
-        let cp = &(&pitch / T::two()).cos();
-        let sp = &(&pitch / T::two()).sin();
-        let cy = &(&yaw / T::two()).cos();
-        let sy = &(&yaw / T::two()).sin();
+        let cr = (roll / T::TWO).cos();
+        let sr = (roll / T::TWO).sin();
+        let cp = (pitch / T::TWO).cos();
+        let sp = (pitch / T::TWO).sin();
+        let cy = (yaw / T::TWO).cos();
+        let sy = (yaw / T::TWO).sin();
         let w = cr * cp * cy + sr * sp * sy;
         let x = sr * cp * cy - cr * sp * sy;
         let y = cr * sp * cy + sr * cp * sy;
         let z = cr * cp * sy - sr * sp * cy;
-        let inner = Vector::from_arr([x, y, z, w]);
-        Quaternion(inner)
+        Quaternion(Vector::from_buf([x, y, z, w]))
     }
 
-    /// Creates a unit quaternion with no rotation.
-    pub fn identity() -> Self {
-        let inner = T::zero::<R>()
-            .broadcast::<Const<3>>()
-            .concat(T::one().broadcast::<Const<1>>());
-        Quaternion(inner)
+    /// Creates the identity quaternion `[0, 0, 0, 1]`.
+    #[inline]
+    pub const fn identity() -> Self {
+        Quaternion(Vector::from_buf([T::ZERO, T::ZERO, T::ZERO, T::ONE]))
     }
 
-    /// Returns the four parts (components) of the quaternion as scalars, in the order [x,y,z, w];
-    pub fn parts(&self) -> [Scalar<T, R>; 4] {
-        let Quaternion(v) = self;
-        v.parts()
+    /// Returns the components in `[x, y, z, w]` order.
+    #[inline]
+    pub fn parts(&self) -> [T; 4] {
+        self.0.parts()
     }
 
-    /// Returns the conjugate of the quaternion.
+    /// Returns the conjugate `[-x, -y, -z, w]`.
+    #[inline]
     pub fn conjugate(&self) -> Self {
         let [i, j, k, w] = self.parts();
-        Quaternion(Vector::from_arr([-i, -j, -k, w]))
+        Quaternion(Vector::from_buf([-i, -j, -k, w]))
     }
 
     /// Normalizes to a unit quaternion.
+    #[inline]
     pub fn normalize(&self) -> Self {
-        Quaternion(&self.0 / self.0.norm())
+        Quaternion(self.0 / self.0.norm())
     }
 
     /// Computes the inverse of the quaternion.
+    #[inline]
     pub fn inverse(&self) -> Self {
-        // TODO: Check for division by zero
         Quaternion(self.conjugate().0 / self.0.norm_squared())
     }
 
-    /// Creates a quaternion from an axis and an angle.
-    pub fn from_axis_angle(
-        axis: impl Into<Vector<T, 3, R>>,
-        angle: impl Into<Scalar<T, R>>,
-    ) -> Self {
-        let axis = axis.into();
-        let axis = axis.normalize();
-        let angle = angle.into();
-        let half_angle = angle / (T::two::<R>());
+    /// Creates a quaternion from a rotation axis and angle (radians).
+    pub fn from_axis_angle<S: Storage<T, Const<3>>>(axis: Vector<T, 3, S>, angle: T) -> Self {
+        let [ax, ay, az] = axis.normalize().parts();
+        let half_angle = angle / T::TWO;
         let sin = half_angle.sin();
         let cos = half_angle.cos();
-        let inner = (axis * sin).concat(cos.broadcast::<Const<1>>());
-        Quaternion(inner)
+        Quaternion(Vector::from_buf([ax * sin, ay * sin, az * sin, cos]))
     }
 
-    pub fn mrp(&self) -> MRP<T, R> {
+    #[inline]
+    pub fn mrp(&self) -> MRP<T> {
         MRP::from(self)
     }
 
-    pub fn integrate_body(&self, body_delta: Vector<T, 3, R>) -> Self {
-        let half_omega: Vector<T, 3, R> = body_delta / T::two::<R>();
-        let zero = T::zero().broadcast::<Const<1>>();
-        let half_omega = Quaternion(half_omega.concat(zero));
-        let q = self + self * half_omega;
+    pub fn integrate_body<S: Storage<T, Const<3>>>(&self, body_delta: Vector<T, 3, S>) -> Self {
+        let [dx, dy, dz] = body_delta.parts();
+        let half_omega = Quaternion(Vector::from_buf([
+            dx / T::TWO,
+            dy / T::TWO,
+            dz / T::TWO,
+            T::ZERO,
+        ]));
+        let q = *self + *self * half_omega;
         q.normalize()
     }
 
-    /// Computes the angular distance (angle) between two quaternions in radians.
-    ///
-    /// The angular distance represents the magnitude of the rotation that transforms
-    /// one quaternion into another.
-    /// It is calculated through `2 acos(|<q1, q2>|)`
-    pub fn angular_distance(&self, other: &Self) -> Scalar<T, R> {
-        T::two() * self.0.dot(&other.0).abs().acos()
+    /// Computes the angular distance (radians) between two quaternions: `2 * acos(|<q1, q2>|)`.
+    #[inline]
+    pub fn angular_distance(&self, other: &Self) -> T {
+        let dot = self.0.dot(&other.0).abs();
+        let clamped = if dot > T::ONE { T::ONE } else { dot };
+        T::TWO * clamped.acos()
     }
-}
 
-impl<T: RealField> Quaternion<T, ArrayRepr> {
-    pub fn from_rot_mat(mat: Matrix3<T, ArrayRepr>) -> Self {
-        let m00 = mat.get([0, 0]).into_buf();
-        let m01 = mat.get([0, 1]).into_buf();
-        let m02 = mat.get([0, 2]).into_buf();
+    pub fn from_rot_mat<S: Storage<T, (Const<3>, Const<3>)>>(mat: Matrix3<T, S>) -> Self {
+        let m00 = mat.get([0, 0]);
+        let m01 = mat.get([0, 1]);
+        let m02 = mat.get([0, 2]);
 
-        let m10 = mat.get([1, 0]).into_buf();
-        let m11 = mat.get([1, 1]).into_buf();
-        let m12 = mat.get([1, 2]).into_buf();
+        let m10 = mat.get([1, 0]);
+        let m11 = mat.get([1, 1]);
+        let m12 = mat.get([1, 2]);
 
-        let m20 = mat.get([2, 0]).into_buf();
-        let m21 = mat.get([2, 1]).into_buf();
-        let m22 = mat.get([2, 2]).into_buf();
-        let w = (T::one_prim() + m00 + m11 + m22).max(T::zero_prim()).sqrt() / T::two_prim();
-        let x = (T::one_prim() + m00 - m11 - m22).max(T::zero_prim()).sqrt() / T::two_prim();
-        let y = (T::one_prim() - m00 + m11 - m22).max(T::zero_prim()).sqrt() / T::two_prim();
-        let z = (T::one_prim() - m00 - m11 + m22).max(T::zero_prim()).sqrt() / T::two_prim();
+        let m20 = mat.get([2, 0]);
+        let m21 = mat.get([2, 1]);
+        let m22 = mat.get([2, 2]);
+
+        let w = (T::ONE + m00 + m11 + m22).max(T::ZERO).sqrt() / T::TWO;
+        let x = (T::ONE + m00 - m11 - m22).max(T::ZERO).sqrt() / T::TWO;
+        let y = (T::ONE - m00 + m11 - m22).max(T::ZERO).sqrt() / T::TWO;
+        let z = (T::ONE - m00 - m11 + m22).max(T::ZERO).sqrt() / T::TWO;
         Quaternion::new(
             w,
             x.copysign(m21 - m12),
@@ -205,124 +150,126 @@ impl<T: RealField> Quaternion<T, ArrayRepr> {
         )
     }
 
-    pub fn look_at_rh(
-        dir: impl Into<Vector<T, 3, ArrayRepr>>,
-        up: impl Into<Vector<T, 3, ArrayRepr>>,
+    pub fn look_at_rh<S1: Storage<T, Const<3>>, S2: Storage<T, Const<3>>>(
+        dir: Vector<T, 3, S1>,
+        up: Vector<T, 3, S2>,
     ) -> Self {
         Self::from_rot_mat(Matrix3::look_at_rh(dir, up))
     }
 }
 
-impl<'a, T: RealField, R: OwnedRepr> From<&'a MRP<T, R>> for Quaternion<T, R> {
-    fn from(mrp: &'a MRP<T, R>) -> Self {
-        let MRP(mrp) = mrp;
-        let magsq = mrp.norm_squared();
-        let [m1, m2, m3] = mrp.parts();
-        let w = T::one::<R>() - &magsq;
-        let inner = Vector::<T, 4, R>::from_arr([
-            (m1 * T::two::<R>()),
-            (m2 * T::two::<R>()),
-            (m3 * T::two::<R>()),
-            w,
-        ]);
-        Quaternion(inner / (T::one::<R>() + magsq))
+impl<T: RealField> From<&MRP<T>> for Quaternion<T> {
+    fn from(mrp: &MRP<T>) -> Self {
+        let magsq = mrp.0.norm_squared();
+        let [m1, m2, m3] = mrp.0.parts();
+        let w = T::ONE - magsq;
+        let denom = T::ONE + magsq;
+        Quaternion(Vector::from_buf([
+            (m1 * T::TWO) / denom,
+            (m2 * T::TWO) / denom,
+            (m3 * T::TWO) / denom,
+            w / denom,
+        ]))
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Mul for Quaternion<T, R> {
+impl<T: RealField> Mul for Quaternion<T> {
     type Output = Self;
 
+    #[inline]
     fn mul(self, rhs: Self) -> Self::Output {
-        self * &rhs
-    }
-}
-
-impl<'a, T: RealField, R: OwnedRepr> Mul<&'a Quaternion<T, R>> for Quaternion<T, R> {
-    type Output = Quaternion<T, R>;
-
-    fn mul(self, rhs: &'a Quaternion<T, R>) -> Self::Output {
-        &self * rhs
-    }
-}
-
-impl<T: RealField, R: OwnedRepr> Mul<Quaternion<T, R>> for &Quaternion<T, R> {
-    type Output = Quaternion<T, R>;
-
-    fn mul(self, rhs: Quaternion<T, R>) -> Self::Output {
-        self * &rhs
-    }
-}
-
-impl<'a, T: RealField, R: OwnedRepr> Mul<&'a Quaternion<T, R>> for &'a Quaternion<T, R> {
-    type Output = Quaternion<T, R>;
-
-    fn mul(self, rhs: &Quaternion<T, R>) -> Self::Output {
-        let [l_i, l_j, l_k, l_w] = &self.parts();
-        let [r_i, r_j, r_k, r_w] = &rhs.parts();
+        let [l_i, l_j, l_k, l_w] = self.parts();
+        let [r_i, r_j, r_k, r_w] = rhs.parts();
         let i = l_w * r_i + l_i * r_w + l_j * r_k - l_k * r_j;
         let j = l_w * r_j - l_i * r_k + l_j * r_w + l_k * r_i;
         let k = l_w * r_k + l_i * r_j - l_j * r_i + l_k * r_w;
         let w = l_w * r_w - l_i * r_i - l_j * r_j - l_k * r_k;
-
-        Quaternion(Vector::from_arr([i, j, k, w]))
+        Quaternion(Vector::from_buf([i, j, k, w]))
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Mul<Vector<T, 3, R>> for Quaternion<T, R> {
-    type Output = Vector<T, 3, R>;
+impl<T: RealField> Mul<&Quaternion<T>> for Quaternion<T> {
+    type Output = Quaternion<T>;
 
-    fn mul(self, rhs: Vector<T, 3, R>) -> Self::Output {
-        let zero: Vector<T, 1, R> = T::zero().broadcast();
-        let v = Quaternion(rhs.concat(zero));
+    #[inline]
+    fn mul(self, rhs: &Quaternion<T>) -> Self::Output {
+        self * *rhs
+    }
+}
+
+impl<T: RealField> Mul<Quaternion<T>> for &Quaternion<T> {
+    type Output = Quaternion<T>;
+
+    #[inline]
+    fn mul(self, rhs: Quaternion<T>) -> Self::Output {
+        *self * rhs
+    }
+}
+
+impl<T: RealField> Mul<&Quaternion<T>> for &Quaternion<T> {
+    type Output = Quaternion<T>;
+
+    #[inline]
+    fn mul(self, rhs: &Quaternion<T>) -> Self::Output {
+        *self * *rhs
+    }
+}
+
+impl<T: RealField, S: Storage<T, Const<3>>> Mul<Vector<T, 3, S>> for Quaternion<T> {
+    type Output = Vector<T, 3>;
+
+    #[inline]
+    fn mul(self, rhs: Vector<T, 3, S>) -> Self::Output {
+        let [vx, vy, vz] = rhs.parts();
+        let v = Quaternion(Vector::from_buf([vx, vy, vz, T::ZERO]));
         let inv = self.inverse();
-        let [x, y, z, _] = (self * v * inv).0.parts();
-        Vector::from_arr([x, y, z]) // TODO: use fixed slice instead
+        let [x, y, z, _] = (self * v * inv).parts();
+        Vector::from_buf([x, y, z])
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Mul<Vector<T, 3, R>> for &Quaternion<T, R> {
-    type Output = Vector<T, 3, R>;
+impl<T: RealField, S: Storage<T, Const<3>>> Mul<Vector<T, 3, S>> for &Quaternion<T> {
+    type Output = Vector<T, 3>;
 
-    fn mul(self, rhs: Vector<T, 3, R>) -> Self::Output {
-        let zero: Vector<T, 1, R> = T::zero().broadcast();
-        let v = Quaternion(rhs.concat(zero));
-        let inv = self.inverse();
-        let [x, y, z, _] = (self * v * inv).0.parts();
-        Vector::from_arr([x, y, z]) // TODO: use fixed slice instead
+    #[inline]
+    fn mul(self, rhs: Vector<T, 3, S>) -> Self::Output {
+        *self * rhs
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Add for Quaternion<T, R> {
+impl<T: RealField> Add for Quaternion<T> {
     type Output = Self;
 
+    #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         Quaternion(self.0 + rhs.0)
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Add<Quaternion<T, R>> for &Quaternion<T, R> {
-    type Output = Quaternion<T, R>;
+impl<T: RealField> Add<Quaternion<T>> for &Quaternion<T> {
+    type Output = Quaternion<T>;
 
-    fn add(self, rhs: Quaternion<T, R>) -> Self::Output {
-        Quaternion(&self.0 + rhs.0)
+    #[inline]
+    fn add(self, rhs: Quaternion<T>) -> Self::Output {
+        Quaternion(self.0 + rhs.0)
     }
 }
 
-impl<'a, T: RealField, R: OwnedRepr> Add<&'a Quaternion<T, R>> for Quaternion<T, R> {
-    type Output = Quaternion<T, R>;
+impl<T: RealField> Add<&Quaternion<T>> for Quaternion<T> {
+    type Output = Quaternion<T>;
 
-    fn add(self, rhs: &'a Quaternion<T, R>) -> Self::Output {
-        Quaternion(self.0 + &rhs.0)
+    #[inline]
+    fn add(self, rhs: &Quaternion<T>) -> Self::Output {
+        Quaternion(self.0 + rhs.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use approx::assert_relative_eq;
     use core::f64::consts;
 
-    use crate::{ArrayRepr, Vector3, tensor};
+    use crate::{Vector3, array};
 
     use super::*;
 
@@ -331,7 +278,7 @@ mod tests {
         let q1 = Quaternion::from_axis_angle(Vector3::z_axis(), 0.0);
         let q2 = Quaternion::from_axis_angle(Vector3::z_axis(), consts::PI / 2.0);
         let distance = q1.angular_distance(&q2);
-        assert_relative_eq!(distance.into_buf(), consts::PI / 2.0, epsilon = 1e-6);
+        assert_relative_eq!(distance, consts::PI / 2.0, epsilon = 1e-6);
     }
 
     #[test]
@@ -341,7 +288,7 @@ mod tests {
 
         assert_eq!(
             out.0,
-            tensor![0.9092974268256817, 0.0, 0.0, -0.4161468365471424]
+            array![0.9092974268256817, 0.0, 0.0, -0.4161468365471424]
         )
     }
 
@@ -350,39 +297,37 @@ mod tests {
         let out = Quaternion::from_axis_angle(Vector3::x_axis(), 3.0).inverse();
         assert_eq!(
             out.0,
-            tensor![-0.9974949866040544, -0.0, -0.0, 0.0707372016677029]
+            array![-0.9974949866040544, -0.0, -0.0, 0.0707372016677029]
         )
     }
 
     #[test]
     fn test_quat_vec_mult() {
-        let out = Quaternion::from_axis_angle(Vector3::x_axis(), 3.0) * tensor![1.0, 2.0, 3.0];
+        let out = Quaternion::from_axis_angle(Vector3::x_axis(), 3.0) * array![1.0, 2.0, 3.0];
 
         approx::assert_relative_eq!(
             out,
-            tensor![1.0, -2.4033450173804924, -2.6877374736816018],
+            array![1.0, -2.4033450173804924, -2.6877374736816018],
             epsilon = 1.0e-6
         );
     }
 
     #[test]
     fn test_quat_convention() {
-        let out: Quaternion<f64, ArrayRepr> =
-            Quaternion::new(0.0, 1.0, 0.0, 0.0) * Quaternion::new(0.0, 0.0, 1.0, 0.0);
+        let out = Quaternion::new(0.0, 1.0, 0.0, 0.0) * Quaternion::new(0.0, 0.0, 1.0, 0.0);
         assert_eq!(Quaternion::new(0.0, 0.0, 0.0, 1.0).0, out.0);
     }
 
     #[test]
     fn test_quat_mrp_conversion() {
-        let input: Quaternion<f64, crate::ArrayRepr> =
-            Quaternion::from_axis_angle(Vector3::z_axis(), 3.1);
+        let input = Quaternion::from_axis_angle(Vector3::z_axis(), 3.1);
         let q = Quaternion::from(&input.mrp());
         approx::assert_relative_eq!(input.0, q.0, epsilon = 1.0e-6);
     }
 
     #[test]
     fn test_quat_mat_conv() {
-        let mat = tensor![
+        let mat = array![
             [0.34202014332566877, 0.9396926207859083, 0.0],
             [-0.9396926207859083, 0.34202014332566877, 0.0],
             [0.0, 0.0, 0.9999999999999999],
@@ -391,13 +336,13 @@ mod tests {
         let quat = Quaternion::from_rot_mat(mat);
         assert_relative_eq!(
             quat.0,
-            tensor![0.0, 0.0, 0.573576436351046, 0.8191520442889918],
+            array![0.0, 0.0, 0.573576436351046, 0.8191520442889918],
             epsilon = 1e-8,
         );
 
         assert_relative_eq!(
-            mat.dot(&tensor![1., 2., 3.]),
-            quat * tensor![1., 2., 3.],
+            mat.dot(&array![1., 2., 3.]),
+            quat * array![1., 2., 3.],
             epsilon = 1e-6,
         );
     }

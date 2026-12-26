@@ -1,5 +1,5 @@
 use metor_proto::types::{ComponentView, ElementValue, PrimType};
-use nox::{Array, ArrayBuf, Dyn, array::ArrayViewExt};
+use nox::{Array, Dyn, array::ArrayViewExt};
 use serde::{Deserialize, Serialize};
 use zerocopy::IntoBytes;
 
@@ -56,37 +56,37 @@ impl ComponentValue {
     pub fn fill_zeros(&mut self) {
         match self {
             Self::U8(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::U16(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::U32(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::U64(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::I8(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::I16(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::I32(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::I64(a) => {
-                a.buf.as_mut_buf().fill(0);
+                a.as_mut_slice().fill(0);
             }
             Self::Bool(a) => {
-                a.buf.as_mut_buf().fill(false);
+                a.as_mut_slice().fill(false);
             }
             Self::F32(a) => {
-                a.buf.as_mut_buf().fill(0.0);
+                a.as_mut_slice().fill(0.0);
             }
             Self::F64(a) => {
-                a.buf.as_mut_buf().fill(0.0);
+                a.as_mut_slice().fill(0.0);
             }
         }
     }
@@ -111,77 +111,77 @@ impl ComponentValue {
         match (self, view) {
             (Self::U8(arr), ComponentView::U8(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::U16(arr), ComponentView::U16(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::U32(arr), ComponentView::U32(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::U64(arr), ComponentView::U64(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::I8(arr), ComponentView::I8(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::I16(arr), ComponentView::I16(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::I32(arr), ComponentView::I32(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::I64(arr), ComponentView::I64(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = r.saturating_add(val);
                     }
                 }
             }
             (Self::Bool(arr), ComponentView::Bool(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r = *r || val; // Logical OR for booleans
                     }
                 }
             }
             (Self::F32(arr), ComponentView::F32(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r += val;
                     }
                 }
             }
             (Self::F64(arr), ComponentView::F64(view)) => {
                 for (i, &val) in view.buf().iter().enumerate() {
-                    if let Some(r) = arr.buf.as_mut_buf().get_mut(i) {
+                    if let Some(r) = arr.as_mut_slice().get_mut(i) {
                         *r += val;
                     }
                 }
@@ -193,53 +193,53 @@ impl ComponentValue {
     pub fn div(&mut self, count: f64) {
         match self {
             Self::U8(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as u8;
                 }
             }
             Self::U16(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as u16;
                 }
             }
             Self::U32(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as u32;
                 }
             }
             Self::U64(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as u64;
                 }
             }
             Self::I8(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as i8;
                 }
             }
             Self::I16(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as i16;
                 }
             }
             Self::I32(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as i32;
                 }
             }
             Self::I64(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r = (*r as f64 / count) as i64;
                 }
             }
             Self::Bool(_) => panic!("Cannot divide boolean values"),
             Self::F32(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r /= count as f32;
                 }
             }
             Self::F64(a) => {
-                for r in a.buf.as_mut_buf().iter_mut() {
+                for r in a.as_mut_slice().iter_mut() {
                     *r /= count;
                 }
             }
@@ -248,37 +248,37 @@ impl ComponentValue {
     pub fn copy_from_view(&mut self, view: ComponentView<'_>) -> Option<()> {
         match (self, view) {
             (Self::U8(arr), ComponentView::U8(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::U16(arr), ComponentView::U16(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::U32(arr), ComponentView::U32(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::U64(arr), ComponentView::U64(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::I8(arr), ComponentView::I8(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::I16(arr), ComponentView::I16(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::I32(arr), ComponentView::I32(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::I64(arr), ComponentView::I64(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::Bool(arr), ComponentView::Bool(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::F32(arr), ComponentView::F32(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             (Self::F64(arr), ComponentView::F64(view)) => {
-                arr.buf.as_mut_buf().copy_from_slice(view.buf());
+                arr.as_mut_slice().copy_from_slice(view.buf());
             }
             _ => {
                 return None;
@@ -305,55 +305,51 @@ impl ComponentValue {
 
     pub fn iter<'i>(&'i self) -> Box<dyn Iterator<Item = ElementValue> + 'i> {
         match self {
-            ComponentValue::U8(u8) => {
-                Box::new(u8.buf.as_buf().iter().map(|&x| ElementValue::U8(x)))
-            }
+            ComponentValue::U8(u8) => Box::new(u8.as_slice().iter().map(|&x| ElementValue::U8(x))),
             ComponentValue::U16(u16) => {
-                Box::new(u16.buf.as_buf().iter().map(|&x| ElementValue::U16(x)))
+                Box::new(u16.as_slice().iter().map(|&x| ElementValue::U16(x)))
             }
             ComponentValue::U32(u32) => {
-                Box::new(u32.buf.as_buf().iter().map(|&x| ElementValue::U32(x)))
+                Box::new(u32.as_slice().iter().map(|&x| ElementValue::U32(x)))
             }
             ComponentValue::U64(u64) => {
-                Box::new(u64.buf.as_buf().iter().map(|&x| ElementValue::U64(x)))
+                Box::new(u64.as_slice().iter().map(|&x| ElementValue::U64(x)))
             }
-            ComponentValue::I8(i8) => {
-                Box::new(i8.buf.as_buf().iter().map(|&x| ElementValue::I8(x)))
-            }
+            ComponentValue::I8(i8) => Box::new(i8.as_slice().iter().map(|&x| ElementValue::I8(x))),
             ComponentValue::I16(i16) => {
-                Box::new(i16.buf.as_buf().iter().map(|&x| ElementValue::I16(x)))
+                Box::new(i16.as_slice().iter().map(|&x| ElementValue::I16(x)))
             }
             ComponentValue::I32(i32) => {
-                Box::new(i32.buf.as_buf().iter().map(|&x| ElementValue::I32(x)))
+                Box::new(i32.as_slice().iter().map(|&x| ElementValue::I32(x)))
             }
             ComponentValue::I64(i64) => {
-                Box::new(i64.buf.as_buf().iter().map(|&x| ElementValue::I64(x)))
+                Box::new(i64.as_slice().iter().map(|&x| ElementValue::I64(x)))
             }
             ComponentValue::Bool(bool) => {
-                Box::new(bool.buf.as_buf().iter().map(|&x| ElementValue::Bool(x)))
+                Box::new(bool.as_slice().iter().map(|&x| ElementValue::Bool(x)))
             }
             ComponentValue::F32(f32) => {
-                Box::new(f32.buf.as_buf().iter().map(|&x| ElementValue::F32(x)))
+                Box::new(f32.as_slice().iter().map(|&x| ElementValue::F32(x)))
             }
             ComponentValue::F64(f64) => {
-                Box::new(f64.buf.as_buf().iter().map(|&x| ElementValue::F64(x)))
+                Box::new(f64.as_slice().iter().map(|&x| ElementValue::F64(x)))
             }
         }
     }
 
     pub fn get(&self, i: usize) -> Option<ElementValue> {
         match self {
-            ComponentValue::U8(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::U8(x)),
-            ComponentValue::U16(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::U16(x)),
-            ComponentValue::U32(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::U32(x)),
-            ComponentValue::U64(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::U64(x)),
-            ComponentValue::I8(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::I8(x)),
-            ComponentValue::I16(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::I16(x)),
-            ComponentValue::I32(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::I32(x)),
-            ComponentValue::I64(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::I64(x)),
-            ComponentValue::Bool(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::Bool(x)),
-            ComponentValue::F32(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::F32(x)),
-            ComponentValue::F64(x) => x.buf.as_buf().get(i).map(|&x| ElementValue::F64(x)),
+            ComponentValue::U8(x) => x.as_slice().get(i).map(|&x| ElementValue::U8(x)),
+            ComponentValue::U16(x) => x.as_slice().get(i).map(|&x| ElementValue::U16(x)),
+            ComponentValue::U32(x) => x.as_slice().get(i).map(|&x| ElementValue::U32(x)),
+            ComponentValue::U64(x) => x.as_slice().get(i).map(|&x| ElementValue::U64(x)),
+            ComponentValue::I8(x) => x.as_slice().get(i).map(|&x| ElementValue::I8(x)),
+            ComponentValue::I16(x) => x.as_slice().get(i).map(|&x| ElementValue::I16(x)),
+            ComponentValue::I32(x) => x.as_slice().get(i).map(|&x| ElementValue::I32(x)),
+            ComponentValue::I64(x) => x.as_slice().get(i).map(|&x| ElementValue::I64(x)),
+            ComponentValue::Bool(x) => x.as_slice().get(i).map(|&x| ElementValue::Bool(x)),
+            ComponentValue::F32(x) => x.as_slice().get(i).map(|&x| ElementValue::F32(x)),
+            ComponentValue::F64(x) => x.as_slice().get(i).map(|&x| ElementValue::F64(x)),
         }
     }
 
@@ -375,17 +371,17 @@ impl ComponentValue {
 
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            ComponentValue::U8(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::U16(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::U32(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::U64(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::I8(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::I16(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::I32(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::I64(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::Bool(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::F32(x) => x.buf.as_buf().as_bytes(),
-            ComponentValue::F64(x) => x.buf.as_buf().as_bytes(),
+            ComponentValue::U8(x) => x.as_slice().as_bytes(),
+            ComponentValue::U16(x) => x.as_slice().as_bytes(),
+            ComponentValue::U32(x) => x.as_slice().as_bytes(),
+            ComponentValue::U64(x) => x.as_slice().as_bytes(),
+            ComponentValue::I8(x) => x.as_slice().as_bytes(),
+            ComponentValue::I16(x) => x.as_slice().as_bytes(),
+            ComponentValue::I32(x) => x.as_slice().as_bytes(),
+            ComponentValue::I64(x) => x.as_slice().as_bytes(),
+            ComponentValue::Bool(x) => x.as_slice().as_bytes(),
+            ComponentValue::F32(x) => x.as_slice().as_bytes(),
+            ComponentValue::F64(x) => x.as_slice().as_bytes(),
         }
     }
 
@@ -416,8 +412,7 @@ impl ComponentValue {
         macro_rules! cast_from {
             ($src_array:expr, $src_type:ty, Bool) => {{
                 let values = $src_array
-                    .buf
-                    .as_buf()
+                    .as_slice()
                     .iter()
                     .map(|src_val| *src_val as u8 != 0)
                     .collect::<Vec<_>>();
@@ -425,8 +420,7 @@ impl ComponentValue {
             }};
             ($src_array:expr, bool, $target_type:ident) => {{
                 let values = $src_array
-                    .buf
-                    .as_buf()
+                    .as_slice()
                     .iter()
                     .map(|src_val| *src_val as u8 as _)
                     .collect::<Vec<_>>();
@@ -434,8 +428,7 @@ impl ComponentValue {
             }};
             ($src_array:expr, $src_type:ty, $target_type:ident) => {{
                 let values = $src_array
-                    .buf
-                    .as_buf()
+                    .as_slice()
                     .iter()
                     .map(|src_val| *src_val as _)
                     .collect::<Vec<_>>();
@@ -495,7 +488,7 @@ impl ComponentValue {
         let ComponentValue::U8(array) = self else {
             return None;
         };
-        let buf = array.buf.as_buf();
+        let buf = array.as_slice();
         let len = buf.iter().position(|p| *p == 0).unwrap_or(buf.len());
         let contents = buf.get(..len)?;
         std::str::from_utf8(contents).ok()

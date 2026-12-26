@@ -18,7 +18,7 @@
 //! Vector names end in the frame they are expressed in: `_b` for the body frame
 //! and `_eci` for Earth-centered inertial.
 
-use nox::{ArrayRepr, Quaternion, Vector};
+use nox::{Quaternion, Vector};
 
 #[cfg(feature = "environment")]
 mod environment;
@@ -51,6 +51,6 @@ pub use hifitime::Epoch;
 pub use wmm::MagneticModel;
 
 /// A 3-vector of `f64`.
-pub type V3 = Vector<f64, 3, ArrayRepr>;
+pub type V3 = Vector<f64, 3>;
 /// A quaternion of `f64`.
-pub type Quat = Quaternion<f64, ArrayRepr>;
+pub type Quat = Quaternion<f64>;

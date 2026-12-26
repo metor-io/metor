@@ -1,37 +1,50 @@
-use super::{ArrayBuf, dynamic::DynArray};
-use crate::{Array, ConstDim, Dim, DimGet, Dyn, Elem, Repr, utils::calculate_strides};
-use core::marker::PhantomData;
 use smallvec::SmallVec;
 
-pub use nox_array::ArrayView;
+use crate::{
+    Array, ArrayRef, ConstDim, Dim, Dyn, Elem, OwnedStorage, array::dynamic::DynBuf,
+    utils::calculate_strides,
+};
 
-pub struct ViewRepr<'a> {
-    _phantom: PhantomData<&'a ()>,
-}
-
-impl<'a> Repr for ViewRepr<'a> {
-    type Inner<T, D: crate::Dim>
-        = ArrayView<'a, T>
-    where
-        T: crate::Elem;
-
-    type Shape<D: crate::Dim> = &'a [usize];
-
-    fn shape<T1: crate::Elem, D1: crate::Dim>(arg: &Self::Inner<T1, D1>) -> Self::Shape<D1> {
-        arg.shape
-    }
-}
+pub use nox_array::{ArrayView, ArrayViewMut};
 
 pub trait ArrayViewExt<T: Elem> {
-    fn get(&self, index: <Dyn as DimGet>::Index) -> T;
+    /// Returns a dynamic [`ArrayRef`] wrapping this view with zero copies.
+    fn as_array_ref(&self) -> ArrayRef<'_, T, Dyn>;
+
+    /// Retrieves a single element by N-dimensional index.
+    fn get(&self, index: &[usize]) -> T;
+
+    /// Copies the view into an owned dynamic array.
     fn to_dyn_owned(&self) -> Array<T, Dyn>;
+
+    /// Copies the view into an owned fixed-shape array if the shapes match.
     fn try_to_owned<D: ConstDim + Dim>(&self) -> Option<Array<T, D>>;
+
+    /// Borrows the view as a typed [`ArrayRef`] if the runtime shape matches `D`.
+    fn try_as_ref<D: Dim>(&self) -> Option<ArrayRef<'_, T, D>>;
 }
 
 impl<T: Elem> ArrayViewExt<T> for ArrayView<'_, T> {
-    /// Retrieves a specific element from the array based on an index, effectively slicing the array.
-    fn get(&self, index: <Dyn as DimGet>::Index) -> T {
-        let index = <Dyn as DimGet>::index_as_slice(&index);
+    fn as_array_ref(&self) -> ArrayRef<'_, T, Dyn> {
+        Array::from_buf(*self)
+    }
+
+    fn get(&self, index: &[usize]) -> T {
+        assert_eq!(
+            index.len(),
+            self.shape.len(),
+            "index rank {} does not match array rank {}",
+            index.len(),
+            self.shape.len()
+        );
+        for (&idx, &dim) in index.iter().zip(self.shape.iter()) {
+            assert!(
+                idx < dim,
+                "index {:?} out of bounds for shape {:?}",
+                index,
+                self.shape
+            );
+        }
         let i: usize = calculate_strides(self.shape)
             .iter()
             .zip(index.iter())
@@ -41,18 +54,25 @@ impl<T: Elem> ArrayViewExt<T> for ArrayView<'_, T> {
     }
 
     fn to_dyn_owned(&self) -> Array<T, Dyn> {
-        Array {
-            buf: DynArray::from_shape_vec(SmallVec::from_slice(self.shape), self.buf.to_vec())
-                .unwrap(),
-        }
+        Array::from_buf(
+            DynBuf::from_shape_vec(SmallVec::from_slice(self.shape), self.buf.to_vec()).unwrap(),
+        )
     }
 
     fn try_to_owned<D: ConstDim + Dim>(&self) -> Option<Array<T, D>> {
         if self.shape != D::DIM {
             return None;
         }
-        let mut arr = Array::<T, D>::zeroed(D::DIM);
-        arr.buf.as_mut_buf().copy_from_slice(self.buf);
-        Some(arr)
+        let mut buf = D::Owned::<T>::zeroed(D::DIM);
+        let dst = crate::StorageMut::as_mut_slice(&mut buf);
+        if self.buf.len() != dst.len() {
+            return None;
+        }
+        dst.copy_from_slice(self.buf);
+        Some(Array::from_buf(buf))
+    }
+
+    fn try_as_ref<D: Dim>(&self) -> Option<ArrayRef<'_, T, D>> {
+        D::try_ref_from_parts(self.buf, self.shape).map(Array::from_buf)
     }
 }
