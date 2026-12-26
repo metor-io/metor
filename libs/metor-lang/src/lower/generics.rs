@@ -146,13 +146,13 @@ impl<'db> Lower<'db> {
         }
         let (errors, locals) = (self.errors.len(), self.locals.len());
         let (roots, instances) = (self.roots.len(), self.instances.len());
-        let (effects, circular) = (self.effects, self.circular);
+        let (effects, circular, hid) = (self.effects, self.circular, self.hid);
         let flow = self.flow.clone();
         let symbolic_dims = self.symbolic_dims.clone();
         let (value, _) = self.aside(|l| l.value(e, None, None));
         self.symbolic_dims = symbolic_dims;
         self.flow = flow;
-        (self.effects, self.circular) = (effects, circular);
+        (self.effects, self.circular, self.hid) = (effects, circular, hid);
         self.roots.truncate(roots);
         self.instances.truncate(instances);
         self.locals.truncate(locals);

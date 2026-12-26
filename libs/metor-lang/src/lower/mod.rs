@@ -41,6 +41,8 @@ pub(crate) struct Lowered<'db> {
     /// Meaningless if the project has errors.
     pub function: Function<'db>,
     pub errors: Vec<Error>,
+    /// Whether it has an error that only the definition it came from reports.
+    pub hid: bool,
     /// The generic functions it calls.
     pub instances: Vec<Instance<'db>>,
 }
@@ -228,6 +230,11 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
     }
     lower.finish(0)
 }
+
+/// How deep constants and defaults can be inside one another, and how many can
+/// be inside one.
+const MAX_NESTED: usize = 256;
+const MAX_EXPANSIONS: u32 = 4_096;
 
 struct Ctx<'db> {
     name: String,
@@ -427,6 +434,14 @@ struct Lower<'db> {
     expanding: Vec<Def<'db>>,
     /// Whether one did, which `elsewhere` would otherwise hide.
     circular: bool,
+    /// How many were, inside the outermost one.
+    expansions: u32,
+    /// Whether that was too many.
+    sprawling: bool,
+    /// Whether `elsewhere` hid an error, which something else must report.
+    hid: bool,
+    /// Constants that are only a number.
+    literals: HashMap<Def<'db>, Value<'db>>,
     errors: Vec<Error>,
     /// The type parameters in scope.
     generics: Vec<(String, GenericArg<'db>)>,
@@ -461,6 +476,10 @@ impl<'db> Lower<'db> {
             loops: Vec::new(),
             expanding: Vec::new(),
             circular: false,
+            expansions: 0,
+            sprawling: false,
+            hid: false,
+            literals: HashMap::new(),
             errors: Vec::new(),
             generics: Vec::new(),
             instances: Vec::new(),
@@ -475,7 +494,11 @@ impl<'db> Lower<'db> {
         lower
     }
 
-    fn finish(self, params: usize) -> Lowered<'db> {
+    fn finish(mut self, params: usize) -> Lowered<'db> {
+        if self.sprawling {
+            let message = "this needs too many constants and defaults inside one another";
+            self.error(Span::default(), message);
+        }
         Lowered {
             function: Function {
                 result: self.scalar_of(&self.returns),
@@ -484,6 +507,7 @@ impl<'db> Lower<'db> {
                 params,
                 body: self.out,
             },
+            hid: self.hid,
             errors: self.errors,
             instances: self.instances,
         }
@@ -651,6 +675,24 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// Expands a value of `def` with `f`, unless that takes too many others.
+    /// Without a limit, each of a chain of constants that uses the one before
+    /// twice would double the work.
+    fn expand<T>(&mut self, def: Def<'db>, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.expanding.is_empty() {
+            self.expansions = 0;
+        }
+        self.expansions += 1;
+        if self.expanding.len() >= MAX_NESTED || self.expansions > MAX_EXPANSIONS {
+            self.sprawling = true;
+            return None;
+        }
+        self.expanding.push(def);
+        let result = f(self);
+        self.expanding.pop();
+        Some(result)
+    }
+
     /// Runs `f` with only `file`'s names in scope, and reports nothing: the
     /// definition being expanded reports its own errors.
     fn elsewhere<T>(&mut self, file: SourceFile, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -661,6 +703,7 @@ impl<'db> Lower<'db> {
         let flow = self.flow.clone();
         let errors = self.errors.len();
         let result = f(self);
+        self.hid |= self.errors.len() > errors;
         self.errors.truncate(errors);
         self.flow = flow;
         self.ctx = ctx;

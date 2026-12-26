@@ -130,3 +130,74 @@ fn deeper_programs_are_refused() {
         assert_eq!(deep.count(), 1, "{errors:?}");
     }
 }
+
+/// Each constant uses the one before twice.
+fn doubled(count: usize, first: &str) -> String {
+    let mut text = format!("K0: f64 = {first}\n");
+    for i in 1..count {
+        let last = i - 1;
+        writeln!(text, "K{i}: f64 = K{last} + K{last}").expect("to a string");
+    }
+    let last = count - 1;
+    text + &format!("def f(x: i32) -> i32:\n    return x + i32(K{last} * 0.0)\n")
+}
+
+#[test]
+fn constants_do_not_double_the_work() {
+    assert_eq!(run(doubled(200, "1.0"), 3), 3);
+}
+
+/// These cannot be kept, as they are code and not a number.
+#[test]
+fn what_would_double_the_work_is_refused() {
+    let constants = doubled(60, "one()") + "def one() -> f64:\n    return 1.0\n";
+    let mut defaults = String::from("def f0(x: i32 = 1) -> i32:\n    return x\n");
+    for i in 1..60 {
+        let last = i - 1;
+        writeln!(
+            defaults,
+            "def f{i}(x: i32 = f{last}() + f{last}()) -> i32:\n    return x"
+        )
+        .expect("to a string");
+    }
+    for source in [constants, defaults] {
+        let errors = errors(&source);
+        assert!(!errors.is_empty());
+        for error in &errors {
+            assert!(error.contains("inside one another"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_long_chain_of_constants_is_refused() {
+    let chain = |count: usize| {
+        let mut text = String::from("K0: i32 = 0\n");
+        for i in 1..count {
+            writeln!(text, "K{i}: i32 = K{} + 1", i - 1).expect("to a string");
+        }
+        text + &format!("def f(x: i32) -> i32:\n    return x + K{}\n", count - 1)
+    };
+    assert_eq!(run(chain(250), 1), 250);
+    let errors = errors(&chain(3_000));
+    assert!(errors[0].contains("inside one another"), "{}", errors[0]);
+}
+
+#[test]
+fn a_default_that_needs_itself_is_refused() {
+    let source = "
+from dataclasses import dataclass
+
+@dataclass
+class A:
+    x: i32 = size(A())
+
+def size(a: A) -> i32:
+    return a.x
+
+def f() -> i32:
+    return A().x
+";
+    let errors = errors(source);
+    assert!(errors[0].contains("inside one another"), "{errors:?}");
+}

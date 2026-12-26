@@ -160,7 +160,11 @@ impl<'db> Lower<'db> {
         };
         if self.expanding.contains(&def) {
             self.circular = true;
+            self.hid = true;
             return Value::error();
+        }
+        if let Some(value) = self.literals.get(&def) {
+            return value.clone();
         }
         let mut errors = Vec::new();
         let ty = ty
@@ -169,7 +173,7 @@ impl<'db> Lower<'db> {
         if report {
             self.errors.append(&mut errors);
         }
-        self.expanding.push(def);
+        let before = (self.out.len(), self.events.len());
         let expand = |l: &mut Self| {
             let Some(ty) = ty else {
                 return l.value(value, None, None);
@@ -187,12 +191,24 @@ impl<'db> Lower<'db> {
             l.lower_into(value, &ty, &place);
             Value::owned(ty, place)
         };
-        let result = if report {
-            expand(self)
-        } else {
-            self.elsewhere(def.file(self.db), expand)
+        let result = self.expand(def, |l| {
+            if report {
+                expand(l)
+            } else {
+                l.elsewhere(def.file(l.db), expand)
+            }
+        });
+        let Some(result) = result else {
+            return Value::error();
         };
-        self.expanding.pop();
+        // Unless it also left code behind, which may not run before a later use.
+        if let Kind::Scalar(value) = &result.kind
+            && is_const(value)
+            && before == (self.out.len(), self.events.len())
+            && !(self.hid || self.circular || self.sprawling)
+        {
+            self.literals.insert(def, result.clone());
+        }
         result
     }
 

@@ -348,11 +348,11 @@ impl<'db> Lower<'db> {
                     );
                     continue;
                 }
-                self.expanding.push(def);
                 let start = call.passed.len();
-                self.elsewhere(def.file(self.db), |l| l.pass(call, default, param));
+                self.expand(def, |l| {
+                    l.elsewhere(def.file(l.db), |l| l.pass(call, default, param));
+                });
                 per_slot[idx] = call.passed.drain(start..).collect();
-                self.expanding.pop();
             }
         }
         for passed in per_slot {
@@ -658,7 +658,9 @@ impl<'db> Lower<'db> {
                     }
                 }
                 Some(default) => {
-                    self.elsewhere(def.file(self.db), |l| l.lower_into(default, &field.ty, &to));
+                    self.expand(def, |l| {
+                        l.elsewhere(def.file(l.db), |l| l.lower_into(default, &field.ty, &to))
+                    });
                 }
                 None => {}
             }

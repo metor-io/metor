@@ -25,8 +25,15 @@ use crate::types::{Float, signature};
 /// What is wrong with a function's MIR, which is a bug in the compiler.
 #[salsa::tracked]
 pub fn fault<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<String> {
-    check(db, &lower(db, instance).function).err()
+    let lowered = lower(db, instance);
+    if lowered.hid {
+        return Some(HID.into());
+    }
+    check(db, &lowered.function).err()
 }
+
+/// Only what has no errors is checked, so nothing reported the hidden one.
+const HID: &str = "an error in a constant or a default was not reported";
 
 /// The same for the functions that the compiler writes for a system.
 #[salsa::tracked]
