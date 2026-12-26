@@ -408,6 +408,8 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 - **A trap or running out of fuel** logs a fault and ends that system only.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
 
+**WASM is the default, for flight too.** It contains what the compiler cannot rule out: fuel ends an endless loop, and a wrong `@extern` reaches only its own pack's memory. Native code is opt-in, for a pack that needs the speed and whose `@extern` functions are trusted.
+
 **Native packs.** `native = true` in that table also compiles the pack to machine code. `target.py` then runs it natively, and `fsw.wasm(PACK)` picks the module instead, as for a Rust pack.
 
 - **What it takes.** Building needs a `metor` with the `lang-native` feature, which links LLVM, and a C linker. It builds for the machine that `metor` runs on. Running needs none of these.
