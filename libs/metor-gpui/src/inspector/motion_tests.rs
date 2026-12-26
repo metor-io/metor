@@ -217,5 +217,8 @@ fn toggle_rows_flip_and_stay_open(cx: &mut gpui::TestAppContext) {
             assert!(!inspector.dismissed);
         });
     });
-    assert_eq!(*seen.borrow(), [("bug", true), ("docs", false), ("bug", false)]);
+    assert_eq!(
+        *seen.borrow(),
+        [("bug", true), ("docs", false), ("bug", false)]
+    );
 }

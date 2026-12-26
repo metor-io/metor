@@ -653,7 +653,8 @@ impl<D: TableDelegate> Render for Table<D> {
                         }
                         if this.delegate.spans(row_ix) {
                             let cell = this.delegate.render_cell(row_ix, 0, window, cx);
-                            row = row.child(div().flex_1().h(row_height).overflow_hidden().child(cell));
+                            row = row
+                                .child(div().flex_1().h(row_height).overflow_hidden().child(cell));
                             items.push(row.into_any_element());
                             continue;
                         }

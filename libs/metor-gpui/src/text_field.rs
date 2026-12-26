@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, DispatchPhase, ParentElement, FocusHandle, HitboxBehavior, Hsla, InputHandler,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection, WeakEntity, Window, canvas,
-    fill, point, px, size,
+    App, Bounds, ClipboardItem, DispatchPhase, FocusHandle, HitboxBehavior, Hsla, InputHandler,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, ShapedLine, SharedString, Styled, TextRun, UTF16Selection,
+    WeakEntity, Window, canvas, fill, point, px, size,
 };
 use web_time::Instant;
 
@@ -1101,25 +1101,36 @@ impl TextField {
                 // Where an offset into a paragraph sits, relative to the paragraph's origin.
                 let position = |line: &gpui::WrappedLine, index: usize| {
                     line.position_for_index(index, line_height)
-                        .unwrap_or_else(|| point(line.width(), line.size(line_height).height - line_height))
+                        .unwrap_or_else(|| {
+                            point(line.width(), line.size(line_height).height - line_height)
+                        })
                 };
                 let selection = mark.min(cursor)..mark.max(cursor);
                 for (start, top, line) in laid.iter() {
                     let origin = point(bounds.origin.x, *top);
                     let end = start + line.len();
-                    if !showing_placeholder && !selection.is_empty()
-                        && selection.start <= end && selection.end >= *start
+                    if !showing_placeholder
+                        && !selection.is_empty()
+                        && selection.start <= end
+                        && selection.end >= *start
                     {
                         // The selection, one visual row at a time.
                         let from = position(line, selection.start.max(*start) - start);
                         let to = match selection.end > end {
-                            true => point(line.width() + px(4.0), line.size(line_height).height - line_height),
+                            true => point(
+                                line.width() + px(4.0),
+                                line.size(line_height).height - line_height,
+                            ),
                             false => position(line, selection.end - start),
                         };
                         let mut row_y = from.y;
                         while row_y <= to.y {
                             let left = if row_y == from.y { from.x } else { px(0.0) };
-                            let right = if row_y == to.y { to.x } else { bounds.size.width };
+                            let right = if row_y == to.y {
+                                to.x
+                            } else {
+                                bounds.size.width
+                            };
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(origin.x + left, origin.y + row_y),
@@ -1130,7 +1141,8 @@ impl TextField {
                             row_y += line_height;
                         }
                     }
-                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                    let _ =
+                        line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
 
                     let holds_caret = match showing_placeholder {
                         true => *start == 0,
@@ -1169,7 +1181,14 @@ impl TextField {
                     .text_color(gpui::transparent_black())
                     .child(sizer),
             )
-            .child(gpui::div().absolute().top_0().left_0().size_full().child(canvas))
+            .child(
+                gpui::div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(canvas),
+            )
     }
 
     fn render_element(&self, input: Option<Interactive>, caret: bool) -> impl IntoElement {

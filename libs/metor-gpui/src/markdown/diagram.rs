@@ -21,7 +21,9 @@ pub struct Diagram {
 
 impl std::fmt::Debug for Diagram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Diagram").field("size", &self.size).finish_non_exhaustive()
+        f.debug_struct("Diagram")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
     }
 }
 
@@ -86,7 +88,9 @@ mod imp {
         text_system: &Arc<TextSystem>,
     ) -> Result<Diagram, String> {
         let renderer = renderer(theme, font, text_system)?;
-        let request = renderer.default_draw_list_request().with_expand_markers(true);
+        let request = renderer
+            .default_draw_list_request()
+            .with_expand_markers(true);
         let list = renderer
             .render_draw_list_with(source, request, merman::OperationControl::new())
             .map_err(|e| first_line(&e.to_string()))?;
@@ -107,9 +111,11 @@ mod imp {
     ) -> Result<Arc<merman::Renderer>, String> {
         let config = config(theme, font);
         let key = config.to_string();
-        if let Some(renderer) =
-            RENDERER.with_borrow(|r| r.as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r.clone()))
-        {
+        if let Some(renderer) = RENDERER.with_borrow(|r| {
+            r.as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, r)| r.clone())
+        }) {
             return Ok(renderer);
         }
         let measure = {
@@ -128,7 +134,14 @@ mod imp {
                 let size = px(style.font_size as f32);
                 let width: f32 = text
                     .chars()
-                    .map(|c| f32::from(text_system.advance(id, size, c).map(|a| a.width).unwrap_or_default()))
+                    .map(|c| {
+                        f32::from(
+                            text_system
+                                .advance(id, size, c)
+                                .map(|a| a.width)
+                                .unwrap_or_default(),
+                        )
+                    })
                     .sum();
                 Some(width as f64)
             }
@@ -149,7 +162,11 @@ mod imp {
     fn config(theme: &Theme, font: &Font) -> serde_json::Value {
         let c = |color: Hsla| hex(color);
         let (page, card, lifted) = (theme.bg_primary, theme.bg_secondary, theme.bg_elevated);
-        let (text, muted, faint) = (theme.text_primary, theme.text_secondary, theme.text_tertiary);
+        let (text, muted, faint) = (
+            theme.text_primary,
+            theme.text_secondary,
+            theme.text_tertiary,
+        );
         let dark = {
             let p = Rgba::from(page);
             p.r + p.g + p.b < 1.5
@@ -259,7 +276,8 @@ mod imp {
 
         /// Whether the transform keeps rectangles axis-aligned.
         fn axis_aligned(&self) -> bool {
-            self.transform.is_none_or(|([[_, b], [c, _]], _)| b == 0.0 && c == 0.0)
+            self.transform
+                .is_none_or(|([[_, b], [c, _]], _)| b == 0.0 && c == 0.0)
         }
     }
 
@@ -283,7 +301,11 @@ mod imp {
         for group in diagram.list.groups() {
             let mut frame = base;
             if let Some(effects) = &group.effects {
-                if let Some(DrawGroupTransform { columns, translation }) = effects.transform {
+                if let Some(DrawGroupTransform {
+                    columns,
+                    translation,
+                }) = effects.transform
+                {
                     frame.transform = Some((columns, translation));
                 }
                 frame.alpha *= effects.opacity.unwrap_or(1.0) as f32;
@@ -296,18 +318,36 @@ mod imp {
 
     fn paint_item(item: &DrawItem, frame: &Frame, font: &Font, window: &mut Window, cx: &mut App) {
         match item {
-            DrawItem::Rect { bounds, radius, paint } if frame.axis_aligned() => {
-                rect(bounds, *radius, paint, frame, window)
-            }
+            DrawItem::Rect {
+                bounds,
+                radius,
+                paint,
+            } if frame.axis_aligned() => rect(bounds, *radius, paint, frame, window),
             DrawItem::Rect { bounds, paint, .. } => {
-                let DrawBox { x, y, width, height } = *bounds;
-                let points = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]];
+                let DrawBox {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = *bounds;
+                let points = [
+                    [x, y],
+                    [x + width, y],
+                    [x + width, y + height],
+                    [x, y + height],
+                ];
                 polygon(&points, paint, frame, window);
             }
-            DrawItem::Circle { center, radius, paint } => {
-                ellipse(*center, [*radius, *radius], paint, frame, window)
-            }
-            DrawItem::Ellipse { center, radii, paint } => ellipse(*center, *radii, paint, frame, window),
+            DrawItem::Circle {
+                center,
+                radius,
+                paint,
+            } => ellipse(*center, [*radius, *radius], paint, frame, window),
+            DrawItem::Ellipse {
+                center,
+                radii,
+                paint,
+            } => ellipse(*center, *radii, paint, frame, window),
             DrawItem::Polygon { points, paint } => polygon(points, paint, frame, window),
             DrawItem::Path(path) => draw_path(path, frame, window),
             DrawItem::WindowedPath { path, .. } => draw_path(path, frame, window),
@@ -317,8 +357,16 @@ mod imp {
             DrawItem::TextRuns(t) => {
                 for run in &t.runs {
                     text(
-                        &run.text, run.position, run.dy, t.anchor, t.baseline, &t.style, frame,
-                        font, window, cx,
+                        &run.text,
+                        run.position,
+                        run.dy,
+                        t.anchor,
+                        t.baseline,
+                        &t.style,
+                        frame,
+                        font,
+                        window,
+                        cx,
                     );
                 }
             }
@@ -326,10 +374,19 @@ mod imp {
     }
 
     fn rect(bounds: &DrawBox, radius: f64, paint: &DrawPaint, frame: &Frame, window: &mut Window) {
-        let DrawBox { x, y, width, height } = *bounds;
+        let DrawBox {
+            x,
+            y,
+            width,
+            height,
+        } = *bounds;
         let (a, b) = (frame.at([x, y]), frame.at([x + width, y + height]));
         let mut bounds = gpui::Bounds::from_corners(a, b);
-        let background = paint.fill.as_ref().map(|c| frame.color(c)).unwrap_or_default();
+        let background = paint
+            .fill
+            .as_ref()
+            .map(|c| frame.color(c))
+            .unwrap_or_default();
         let radius = frame.len(radius);
         match &paint.stroke {
             Some(stroke) => {
@@ -388,17 +445,26 @@ mod imp {
                     DrawPathCommand::QuadTo { control, end } => {
                         b.curve_to(frame.at(*end), frame.at(*control))
                     }
-                    DrawPathCommand::CubicTo { control1, control2, end } => {
+                    DrawPathCommand::CubicTo {
+                        control1,
+                        control2,
+                        end,
+                    } => {
                         b.cubic_bezier_to(frame.at(*end), frame.at(*control1), frame.at(*control2))
                     }
-                    DrawPathCommand::ArcTo { radii, x_axis_rotation_deg, large_arc, clockwise, end } => b
-                        .arc_to(
-                            point(frame.len(radii[0]), frame.len(radii[1])),
-                            px(*x_axis_rotation_deg as f32),
-                            *large_arc,
-                            *clockwise,
-                            frame.at(*end),
-                        ),
+                    DrawPathCommand::ArcTo {
+                        radii,
+                        x_axis_rotation_deg,
+                        large_arc,
+                        clockwise,
+                        end,
+                    } => b.arc_to(
+                        point(frame.len(radii[0]), frame.len(radii[1])),
+                        px(*x_axis_rotation_deg as f32),
+                        *large_arc,
+                        *clockwise,
+                        frame.at(*end),
+                    ),
                     DrawPathCommand::Close => b.close(),
                 }
             }
@@ -458,9 +524,12 @@ mod imp {
             underline: None,
             strikethrough: None,
         };
-        let line = window
-            .text_system()
-            .shape_line(SharedString::from(text.to_owned()), size, &[run], None);
+        let line = window.text_system().shape_line(
+            SharedString::from(text.to_owned()),
+            size,
+            &[run],
+            None,
+        );
         let at = frame.at([position[0], position[1] + dy]);
         let x = match anchor {
             DrawTextAnchor::Start => at.x,

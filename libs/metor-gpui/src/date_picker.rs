@@ -185,7 +185,13 @@ impl Mark {
         match to {
             Some(to) if self.opacity == 0.0 => (Self { opacity: 0.0, ..to }, to),
             Some(to) => (self, to),
-            None => (self, Self { opacity: 0.0, ..self }),
+            None => (
+                self,
+                Self {
+                    opacity: 0.0,
+                    ..self
+                },
+            ),
         }
     }
 }
@@ -557,7 +563,11 @@ impl DatePicker {
                 value: self.value,
                 hovered,
                 from: Selection { start, end, ..now },
-                to: Selection { start: to_start, end: to_end, fill },
+                to: Selection {
+                    start: to_start,
+                    end: to_end,
+                    fill,
+                },
                 since: Instant::now(),
                 lasts,
             });
@@ -660,9 +670,7 @@ impl DatePicker {
             .rounded(px(CONTROL_RADIUS))
             .text_size(px(TEXT))
             .text_color(color)
-            .when(self.cursor == date && !is_end, |d| {
-                d.bg(theme.selection_bg)
-            })
+            .when(self.cursor == date && !is_end, |d| d.bg(theme.selection_bg))
             .child(date.day().to_string());
         div()
             // Two months are drawn while one slides out, so a day's id names its month too.
@@ -713,7 +721,9 @@ impl DatePicker {
         let mut weeks = div()
             .relative()
             .children(self.selection(start, shown, cx))
-            .flex().flex_col().w(px(GRID_WIDTH));
+            .flex()
+            .flex_col()
+            .w(px(GRID_WIDTH));
         for week in 0..WEEKS {
             let mut row = div().flex().flex_row();
             for day in 0..7 {
@@ -753,8 +763,7 @@ impl DatePicker {
             );
         let sliding = self.leaving.and_then(|(from, since)| {
             let t = since.elapsed().as_secs_f32() / MONTH_SLIDE.as_secs_f32();
-            (t < 1.0 && from != month && motion::enabled(cx))
-                .then(|| (from, motion::ease_out(t)))
+            (t < 1.0 && from != month && motion::enabled(cx)).then(|| (from, motion::ease_out(t)))
         });
         let Some((from, t)) = sliding else {
             self.leaving = None;
@@ -855,9 +864,7 @@ impl DatePicker {
             .on_click(cx.listener(move |this, _, _, cx| this.activate(end, cx)))
             .child(label.clone())
             .child(match shown {
-                Some(date) => div()
-                    .text_color(theme.text_primary)
-                    .child(self.short(date)),
+                Some(date) => div().text_color(theme.text_primary).child(self.short(date)),
                 None => div().child("–"),
             })
     }
@@ -1153,7 +1160,10 @@ mod tests {
             p.pick(change, cx);
             // The text's reading no longer hides what was picked.
             assert_eq!((p.reading(), p.preview()), (None, None));
-            assert_eq!((p.value.end, p.cursor(), p.active()), (Some(day), day, DateEnd::End));
+            assert_eq!(
+                (p.value.end, p.cursor(), p.active()),
+                (Some(day), day, DateEnd::End)
+            );
         });
         assert_eq!(events.take(), [DatePickerEvent::Picked(change)]);
         picker.update(cx, |p, cx| p.finish(change, cx));

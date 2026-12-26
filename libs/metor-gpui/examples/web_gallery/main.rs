@@ -21,8 +21,8 @@ use metor_gpui::graph::{EdgeStyle, GraphEdge, GraphGroup, GraphModel, GraphNode,
 use metor_gpui::inspector::rows::{HeaderRow, InspectorRow};
 use metor_gpui::{
     Avatar, Banner, Column, ColumnSort, CommandRow, DateEnd, DatePicker, DatePreset, DateSpan,
-    Icon, IconAssets, Inspector, InspectorMode, Leading, List, ListDelegate, ListRow, Modal, StateTone, Tab, Table,
-    TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
+    Icon, IconAssets, Inspector, InspectorMode, Leading, List, ListDelegate, ListRow, Modal,
+    StateTone, Tab, Table, TableDelegate, Tabs, Toasts, font_family, side_tab, side_tabs, theme,
 };
 use smallvec::smallvec;
 use std::sync::Arc;

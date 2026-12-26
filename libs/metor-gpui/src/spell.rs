@@ -186,7 +186,10 @@ pub(crate) fn words(text: &str, checkable: impl Fn(usize) -> bool) -> Vec<Range<
     let mut out = Vec::new();
     let mut chunk_start = None;
     let bytes = text.as_bytes();
-    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+    for (i, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
         let inside = i < bytes.len() && !c.is_whitespace() && checkable(i);
         match (inside, chunk_start) {
             (true, None) => chunk_start = Some(i),
@@ -203,7 +206,10 @@ pub(crate) fn words(text: &str, checkable: impl Fn(usize) -> bool) -> Vec<Range<
 /// The words of one chunk, unless the chunk is code-like.
 fn chunk_words(text: &str, chunk: Range<usize>, out: &mut Vec<Range<usize>>) {
     let s = &text[chunk.clone()];
-    if s.contains("::") || s.chars().any(|c| c.is_ascii_digit() || "_/\\@#=<>{}|~$%^&*+`".contains(c)) {
+    if s.contains("::")
+        || s.chars()
+            .any(|c| c.is_ascii_digit() || "_/\\@#=<>{}|~$%^&*+`".contains(c))
+    {
         return;
     }
     // A dot or colon between letters makes a domain, a path or `a::b`.
@@ -245,7 +251,10 @@ mod tests {
     use super::*;
 
     fn found(text: &str) -> Vec<&str> {
-        words(text, |_| true).into_iter().map(|r| &text[r]).collect()
+        words(text, |_| true)
+            .into_iter()
+            .map(|r| &text[r])
+            .collect()
     }
 
     #[test]
@@ -258,7 +267,11 @@ mod tests {
             found("see example.com, std::fmt, a_b, v2, CIR-0012, @sphw, #12 and /tmp/x"),
             ["see", "and"]
         );
-        assert_eq!(found("HTTP and camelCase and I"), ["and", "and"], "acronyms, camelCase, letters");
+        assert_eq!(
+            found("HTTP and camelCase and I"),
+            ["and", "and"],
+            "acronyms, camelCase, letters"
+        );
         assert_eq!(found("e.g. this"), ["this"]);
         let text = "**bold**`code`word";
         let code = text.find('`').unwrap()..text.rfind('`').unwrap() + 1;
@@ -279,7 +292,9 @@ mod tests {
         )
         .unwrap();
         for entry in Speller::technical() {
-            dictionary.add(entry).unwrap_or_else(|e| panic!("{entry}: {e}"));
+            dictionary
+                .add(entry)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
             let word = entry.split('/').next().unwrap();
             assert!(dictionary.check(word), "{word}");
         }
@@ -298,10 +313,28 @@ mod tests {
         eprintln!("suggested in {:?}", start.elapsed());
         assert!(suggestions.iter().any(|s| s == "the"), "{suggestions:?}");
         assert!(!speller.check("metor"));
-        for word in ["config", "configs", "async", "designator", "designators", "rebased", "rebasing", "Telemetry", "websockets", "quaternions", "unwrapped", "Kubernetes"] {
+        for word in [
+            "config",
+            "configs",
+            "async",
+            "designator",
+            "designators",
+            "rebased",
+            "rebasing",
+            "Telemetry",
+            "websockets",
+            "quaternions",
+            "unwrapped",
+            "Kubernetes",
+        ] {
             assert!(speller.check(word), "{word}");
         }
-        assert!(!speller.check("rebaseing") && !speller.check("configz") && !speller.check("kubernetes"), "a name keeps its capital");
+        assert!(
+            !speller.check("rebaseing")
+                && !speller.check("configz")
+                && !speller.check("kubernetes"),
+            "a name keeps its capital"
+        );
         assert!(speller.add("metor"));
         assert!(speller.check("metor") && speller.check("Metor"));
     }

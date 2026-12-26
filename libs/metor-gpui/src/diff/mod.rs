@@ -567,7 +567,11 @@ impl<D: DiffDelegate> DiffView<D> {
     /// The row at the top of the view: the first of its slot's, which a split pair may
     /// hold two of. For a host that checks where a jump landed.
     pub fn top_row(&self) -> Option<usize> {
-        match *self.layout.slots.get(self.list.logical_scroll_top().item_ix)? {
+        match *self
+            .layout
+            .slots
+            .get(self.list.logical_scroll_top().item_ix)?
+        {
             Slot::Row(row) => Some(row),
             Slot::Pair { left, right } => left.or(right),
         }
