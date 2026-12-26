@@ -400,3 +400,45 @@ fn reveal_scrolls_a_column_to_the_card(cx: &mut gpui::TestAppContext) {
     // The other column stays where it was.
     assert_eq!(h.read(|b| b.column_scroll[0].offset().y), px(0.0));
 }
+
+#[gpui::test]
+fn a_wheel_past_the_top_still_draws_the_first_cards(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, |r| Cards::new(0, 1, 1_000, r));
+    // gpui leaves the handle past its end after a wheel, until the next paint.
+    h.read(|b| b.column_scroll[0].set_offset(point(px(0.0), px(5_000.0))));
+    assert!(h.cards_built() > 0, "the column isn't blank");
+}
+
+#[gpui::test]
+fn a_dropped_card_starts_from_the_preview(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, |r| Cards::new(0, 2, 5, r));
+    let (from, to) = (h.card_center(0, 0), h.card_center(1, 2));
+    h.drag(from, to);
+    h.release(to);
+    let pose = h.read(|b| b.landing_from(&0, (0, 1))).unwrap();
+    // Held 10px below its middle, where the drag began, and let go over the middle of place 2.
+    let m = Metrics::new(geometry::COLUMN_WIDTH, CARD_HEIGHT, 1.0);
+    assert!((pose.top + 10.0 - m.card_top(0.0, 2)).abs() < 1.0, "{pose:?}");
+    assert!((pose.x + 10.0).abs() < 1.0, "{pose:?}");
+}
+
+#[gpui::test]
+fn a_folding_column_narrows_over_frames(cx: &mut gpui::TestAppContext) {
+    let mut h = harness(cx, |r| Cards::new(0, 2, 5, r));
+    let board = h.board.clone();
+    h.cx.update(|_, cx| {
+        board.update(cx, |b, cx| {
+            b.delegate_mut().folded[0] = true;
+            cx.notify();
+        })
+    });
+    h.cx.refresh().unwrap();
+    let width = h.read(|b| b.layout.columns.width[0]);
+    assert!(
+        width > geometry::RAIL_WIDTH && width <= geometry::COLUMN_WIDTH,
+        "{width}"
+    );
+    std::thread::sleep(SLIDE);
+    h.cards_built();
+    assert_eq!(h.read(|b| b.layout.columns.width[0]), geometry::RAIL_WIDTH);
+}

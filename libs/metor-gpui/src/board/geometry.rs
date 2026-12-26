@@ -118,6 +118,15 @@ impl Columns {
         }
     }
 
+    /// Draws `column` at `width`, moving the ones right of it, while it folds or unfolds.
+    pub fn resize(&mut self, column: usize, width: f32) {
+        let by = width - self.width[column];
+        self.width[column] = width;
+        for left in &mut self.left[column + 1..] {
+            *left += by;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.left.len()
     }
@@ -206,6 +215,16 @@ impl Lanes {
         self.band + cells + foot
     }
 
+    /// Draws `lane`'s cells `cells` tall, moving the lanes below, while it folds or unfolds.
+    pub fn resize(&mut self, lane: usize, cells: f32) {
+        let before = self.height(lane);
+        self.cells[lane] = cells;
+        let by = self.height(lane) - before;
+        for top in &mut self.top[lane + 1..] {
+            *top += by;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.top.len()
     }
@@ -285,9 +304,33 @@ pub fn reveal(scroll: f32, view: f32, item: Range<f32>) -> f32 {
     }
 }
 
+/// Where a viewport `view` long is scrolled to over `content`, given the `offset` its handle
+/// holds, as a distance from the start. gpui leaves a handle past its ends after a wheel and
+/// brings it back only as it paints, too late for what is chosen to be drawn.
+pub fn scrolled(offset: f32, view: f32, content: f32) -> f32 {
+    (-offset).clamp(0.0, (content - view).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scroll_past_an_end_reads_as_the_end() {
+        assert_eq!(scrolled(300.0, 100.0, 1000.0), 0.0);
+        assert_eq!(scrolled(-300.0, 100.0, 1000.0), 300.0);
+        assert_eq!(scrolled(-3000.0, 100.0, 1000.0), 900.0);
+        assert_eq!(scrolled(-30.0, 100.0, 40.0), 0.0);
+    }
+
+    #[test]
+    fn a_resized_column_moves_the_ones_after_it() {
+        let m = metrics();
+        let mut columns = Columns::new(vec![false; 3], &[0.0, 10.0, 0.0], &m);
+        columns.resize(1, 100.0);
+        assert_eq!(columns.left, vec![0.0, 310.0, 410.0]);
+        assert_eq!(columns.total(), 710.0);
+    }
 
     fn metrics() -> Metrics {
         // Cards 100 tall: a pitch of 108, the first card's top 4 below the cell's.
