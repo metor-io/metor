@@ -11,10 +11,10 @@ use super::semantics::Prim;
 use crate::types::Float;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Term(u32);
+pub(super) struct Term(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Sort {
+pub(super) enum Sort {
     Bits(u32),
     /// Everything in memory.
     Memory,
@@ -22,7 +22,7 @@ pub enum Sort {
 
 /// What a call does, which depends on memory and its arguments alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Effect {
+pub(super) enum Effect {
     Status,
     Memory,
     /// A scalar of this many bits.
@@ -31,7 +31,7 @@ pub enum Effect {
 
 /// Memory comes first among the arguments of all but `Prim`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Function {
+pub(super) enum Function {
     Prim(Prim),
     /// This many bits at an address.
     Load(u32),
@@ -44,7 +44,7 @@ pub enum Function {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Node {
+pub(super) enum Node {
     Constant(u32, u64),
     /// Anything of its sort.
     Symbol(String, Sort),
@@ -52,7 +52,7 @@ pub enum Node {
 }
 
 /// A float's bits, but the same ones for every NaN.
-pub fn one_nan(float: Float, bits: u64) -> u64 {
+pub(super) fn one_nan(float: Float, bits: u64) -> u64 {
     match float {
         Float::F32 if f32::from_bits(bits as u32).is_nan() => f32::NAN.to_bits().into(),
         Float::F64 if f64::from_bits(bits).is_nan() => f64::NAN.to_bits(),
@@ -61,21 +61,21 @@ pub fn one_nan(float: Float, bits: u64) -> u64 {
 }
 
 #[derive(Default)]
-pub struct Terms {
+pub(super) struct Terms {
     nodes: Vec<(Node, Sort)>,
     known: HashMap<Node, Term>,
 }
 
 impl Terms {
-    pub fn node(&self, term: Term) -> &Node {
+    pub(super) fn node(&self, term: Term) -> &Node {
         &self.nodes[term.0 as usize].0
     }
 
-    pub fn sort(&self, term: Term) -> Sort {
+    pub(super) fn sort(&self, term: Term) -> Sort {
         self.nodes[term.0 as usize].1
     }
 
-    pub fn bits(&self, term: Term) -> u32 {
+    pub(super) fn bits(&self, term: Term) -> u32 {
         match self.sort(term) {
             Sort::Bits(bits) => bits,
             Sort::Memory => unreachable!("memory is not a number"),
@@ -92,24 +92,24 @@ impl Terms {
         term
     }
 
-    pub fn constant(&mut self, bits: u32, value: u64) -> Term {
+    pub(super) fn constant(&mut self, bits: u32, value: u64) -> Term {
         let value = value & (u64::MAX >> (64 - bits));
         self.intern(Node::Constant(bits, value), Sort::Bits(bits))
     }
 
-    pub fn symbol(&mut self, name: impl Into<String>, sort: Sort) -> Term {
+    pub(super) fn symbol(&mut self, name: impl Into<String>, sort: Sort) -> Term {
         self.intern(Node::Symbol(name.into(), sort), sort)
     }
 
     /// The value of a constant.
-    pub fn value(&self, term: Term) -> Option<u64> {
+    pub(super) fn value(&self, term: Term) -> Option<u64> {
         match self.node(term) {
             Node::Constant(_, value) => Some(*value),
             _ => None,
         }
     }
 
-    pub fn load(&mut self, bits: u32, memory: Term, at: Term) -> Term {
+    pub(super) fn load(&mut self, bits: u32, memory: Term, at: Term) -> Term {
         self.intern(
             Node::Apply(Function::Load(bits), vec![memory, at]),
             Sort::Bits(bits),
@@ -117,11 +117,11 @@ impl Terms {
     }
 
     /// Memory after `function` changed it.
-    pub fn change(&mut self, function: Function, args: Vec<Term>) -> Term {
+    pub(super) fn change(&mut self, function: Function, args: Vec<Term>) -> Term {
         self.intern(Node::Apply(function, args), Sort::Memory)
     }
 
-    pub fn call(&mut self, name: &str, effect: Effect, args: &[Term]) -> Term {
+    pub(super) fn call(&mut self, name: &str, effect: Effect, args: &[Term]) -> Term {
         let sort = match effect {
             Effect::Status => Sort::Bits(32),
             Effect::Memory => Sort::Memory,
@@ -131,35 +131,35 @@ impl Terms {
         self.intern(Node::Apply(function, args.to_vec()), sort)
     }
 
-    pub fn truth(&mut self, value: bool) -> Term {
+    pub(super) fn truth(&mut self, value: bool) -> Term {
         self.constant(1, value.into())
     }
 
-    pub fn not(&mut self, term: Term) -> Term {
+    pub(super) fn not(&mut self, term: Term) -> Term {
         let one = self.constant(1, 1);
         self.prim(Prim::Xor, &[term, one])
     }
 
-    pub fn and(&mut self, a: Term, b: Term) -> Term {
+    pub(super) fn and(&mut self, a: Term, b: Term) -> Term {
         self.prim(Prim::And, &[a, b])
     }
 
     /// Whether all of these are true.
-    pub fn all(&mut self, terms: &[Term]) -> Term {
+    pub(super) fn all(&mut self, terms: &[Term]) -> Term {
         let yes = self.truth(true);
         terms.iter().fold(yes, |a, b| self.and(a, *b))
     }
 
-    pub fn equal(&mut self, a: Term, b: Term) -> Term {
+    pub(super) fn equal(&mut self, a: Term, b: Term) -> Term {
         self.prim(Prim::Eq, &[a, b])
     }
 
-    pub fn select(&mut self, test: Term, a: Term, b: Term) -> Term {
+    pub(super) fn select(&mut self, test: Term, a: Term, b: Term) -> Term {
         self.prim(Prim::Select, &[test, a, b])
     }
 
     /// Whether `test` is one of `known`, or is made of them.
-    pub fn follows(&mut self, known: &[Term], test: Term) -> bool {
+    pub(super) fn follows(&mut self, known: &[Term], test: Term) -> bool {
         if self.value(test) == Some(1) || known.contains(&test) {
             return true;
         }
@@ -183,7 +183,7 @@ impl Terms {
         }
     }
 
-    pub fn prim(&mut self, prim: Prim, args: &[Term]) -> Term {
+    pub(super) fn prim(&mut self, prim: Prim, args: &[Term]) -> Term {
         let mut args = args.to_vec();
         if let Some(term) = self.fold(prim, &args) {
             return term;
@@ -376,7 +376,7 @@ impl Terms {
     }
 
     /// Writes a term out, down to `depth` operations.
-    pub fn show(&self, term: Term, depth: u32) -> String {
+    pub(super) fn show(&self, term: Term, depth: u32) -> String {
         match self.node(term) {
             Node::Constant(_, value) => format!("{value:#x}"),
             Node::Symbol(name, _) => name.clone(),

@@ -16,13 +16,13 @@ use crate::syntax::{Error, Span};
 use crate::types::{Ty, class};
 
 /// A variable, or a value that has no name.
-pub struct Root<'db> {
+pub(crate) struct Root<'db> {
     pub label: Label,
     pub ty: Ty<'db>,
     pub kind: RootKind,
 }
 
-pub enum Label {
+pub(crate) enum Label {
     Var(String),
     /// What a `for` loop goes over.
     Loop,
@@ -33,7 +33,7 @@ pub enum Label {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootKind {
+pub(crate) enum RootKind {
     /// Lives in this function, and ends with it.
     Owned,
     /// Belongs to a caller.
@@ -44,20 +44,20 @@ pub enum RootKind {
 
 /// A root, or a field inside one.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Path {
+pub(crate) struct Path {
     pub root: u32,
     pub fields: Vec<u32>,
 }
 
 impl Path {
-    pub fn root(root: u32) -> Self {
+    pub(crate) fn root(root: u32) -> Self {
         Path {
             root,
             fields: Vec::new(),
         }
     }
 
-    pub fn field(mut self, field: usize) -> Self {
+    pub(crate) fn field(mut self, field: usize) -> Self {
         self.fields.push(field as u32);
         self
     }
@@ -70,13 +70,13 @@ impl Path {
 
 /// Where a value went.
 #[derive(Clone, Debug)]
-pub enum Moved {
+pub(crate) enum Moved {
     Var(String),
     Call(String),
     Other,
 }
 
-pub enum Event {
+pub(crate) enum Event {
     Read(Path, Span),
     /// Changes part of something.
     Change(Path, Span),
@@ -217,14 +217,14 @@ impl State<'_> {
     }
 }
 
-pub struct Checker<'a, 'db> {
+pub(crate) struct Checker<'a, 'db> {
     pub db: &'db dyn Database,
     pub roots: &'a [Root<'db>],
 }
 
 impl<'db> Checker<'_, 'db> {
     /// Reports what `events` do wrong.
-    pub fn check(&self, events: &[Event]) -> Vec<Error> {
+    pub(crate) fn check(&self, events: &[Event]) -> Vec<Error> {
         let mut graph = Graph::default();
         let entry = graph.block();
         graph.add(events, Some(entry), None);
@@ -256,22 +256,28 @@ impl<'db> Checker<'_, 'db> {
 
         let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
         states[entry] = Some(State::default());
-        let mut work = vec![entry];
-        while let Some(block) = work.pop() {
+        // Process blocks in topological index order (`BTreeSet::pop_first`) so
+        // acyclic branches converge in a single pass rather than O(n^3).
+        let mut work = BTreeSet::from([entry]);
+        while let Some(block) = work.pop_first() {
             let mut state = states[block].clone().expect("queued with a state");
             for (event, loan) in &graph.blocks[block].events {
                 step(&mut state, event, *loan);
             }
             for &next in &graph.blocks[block].next {
+                // Drop loans held only by views dead on entry to `next`.
+                let live = &live_in[next];
+                let mut outgoing = state.clone();
+                outgoing.loans.retain(|holder, _| live.contains(holder));
                 let changed = match &mut states[next] {
-                    Some(before) => before.join(&state),
+                    Some(before) => before.join(&outgoing),
                     none => {
-                        *none = Some(state.clone());
+                        *none = Some(outgoing);
                         true
                     }
                 };
                 if changed {
-                    work.push(next);
+                    work.insert(next);
                 }
             }
         }

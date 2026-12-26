@@ -1,10 +1,12 @@
-//! Compiles a statically typed Python dialect to WebAssembly, and with the
-//! `native` feature to machine code.
+//! Compiler and runtime ABI for a statically typed Python dialect targeting
+//! WebAssembly and (with the `native` feature) native machine code via LLVM.
 //!
-//! See `docs/design.md` for the language. So far it compiles cyclic systems, and
-//! programs with structs, unions, slices, methods, and checked borrows.
+//! See `docs/design.md` for the language specification. The compiler supports
+//! cyclic systems, structs, unions, enums, fixed-size sequences, slices,
+//! matrices, methods, generics, and borrow checking.
 //!
-//! A host that only runs modules needs [`manifest`] and not the `compiler`
+//! A host that only loads and executes compiled packs only needs [`manifest`]
+//! (and [`native`] for native shared libraries) without enabling the `compiler`
 //! feature.
 //!
 //! ```
@@ -16,6 +18,12 @@
 //! # }
 //! ```
 
+#![warn(
+    missing_debug_implementations,
+    unreachable_pub,
+    rustdoc::broken_intra_doc_links
+)]
+
 #[cfg(feature = "compiler")]
 mod borrow;
 #[cfg(feature = "compiler")]
@@ -25,6 +33,7 @@ mod db;
 #[cfg(feature = "compiler")]
 mod entry;
 #[cfg(feature = "run")]
+#[allow(unreachable_pub)]
 #[path = "../kernels/src/kernels.rs"]
 mod kernels;
 #[cfg(feature = "compiler")]
@@ -53,6 +62,6 @@ mod wasm;
 #[cfg(feature = "native")]
 pub use compiler::NativeError;
 #[cfg(feature = "compiler")]
-pub use compiler::{Compiler, Diagnostic, Module};
+pub use compiler::{Compiler, Diagnostic, LibraryError, Module};
 #[cfg(feature = "native")]
 pub use llvm::{Jit, Machine, Object};

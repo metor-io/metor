@@ -10,13 +10,13 @@ use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt,
 };
 use crate::syntax::CompareOp;
-use crate::types::{Int, Size, Ty, is_frame, signature, size};
+use crate::types::{Int, Ty, is_frame, signature, size};
 
 /// Bytes of the log before its records: how many are used, and how many
 /// records did not fit.
-pub const LOG_HEADER: u32 = 8;
+pub(crate) const LOG_HEADER: u32 = 8;
 /// Bytes of records it holds.
-pub const LOG_SIZE: u32 = 4096 - LOG_HEADER;
+pub(crate) const LOG_SIZE: u32 = 4096 - LOG_HEADER;
 
 fn expr(ty: Scalar, kind: M) -> Expr {
     Expr {
@@ -37,7 +37,7 @@ fn load(ty: Scalar, place: Place) -> Expr {
 ///
 /// `step(state, now, params, inputs, outputs, written) -> status`, on a machine
 /// whose pointers have this many bytes.
-pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function<'db> {
+pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function<'db> {
     let [state, now, params, inputs, outputs, written] = [0, 1, 2, 3, 4, 5];
     let mut locals = vec![Local::Pointer; 6];
     locals[now as usize] = Local::Scalar(Scalar::I64);
@@ -76,8 +76,11 @@ pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function
             args.push(Arg::Pointer(sample));
             continue;
         }
-        let index = names.iter().position(|p| p.name == param.name);
-        let place = Place::local(params).at(index.map_or(0, |i| layout.offsets[i]));
+        let index = names
+            .iter()
+            .position(|p| p.name == param.name)
+            .expect("system parameter is present in layout");
+        let place = Place::local(params).at(layout.offsets[index]);
         let scalar = param.ty.scalar(db);
         args.push(match scalar {
             Some(scalar) => Arg::Value(load(scalar, place)),
@@ -87,7 +90,7 @@ pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function
 
     let mut to = None;
     if is_frame(db, &sig.returns) {
-        let size = size(db, &sig.returns).unwrap_or(Size { size: 0, align: 1 });
+        let size = size(db, &sig.returns).expect("validated frame return has finite size");
         let (size, align) = (size.size, size.align);
         to = Some(Place::local(local(Local::Memory { size, align })));
     }
@@ -101,7 +104,9 @@ pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function
             Ty::Option(inner) => inner,
             ty => ty,
         };
-        let payload = size(db, payload).map_or(0, |size| size.size);
+        let payload = size(db, payload)
+            .expect("validated frame payload has finite size")
+            .size;
         let output = local(Local::Pointer);
         let publish = vec![
             Stmt::Point {
@@ -135,21 +140,29 @@ pub fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function
     }
 }
 
-/// Writes [`Callee::Record`]: `(log, site, size) -> address`.
-pub fn record<'db>() -> Function<'db> {
+/// Generates MIR for [`Callee::Record`]: `(log, site, size) -> address`.
+pub(crate) fn record<'db>() -> Function<'db> {
     let [log, site, size, used, at] = [0, 1, 2, 3, 4];
-    let u32_ = |local| load(Scalar::U32, Place::local(local));
+    let load_u32 = |local| load(Scalar::U32, Place::local(local));
     let add = |a, b| expr(Scalar::U32, M::Binary(Op::Add, a, b));
+    let sub = |a, b| expr(Scalar::U32, M::Binary(Op::Sub, a, b));
     let dropped = Place::local(log).at(4);
-    let end = add(u32_(used), u32_(size));
-    let full = M::Compare(
-        CompareOp::Gt,
-        end.clone(),
-        int(Scalar::U32, LOG_SIZE.into()),
+    let end = add(load_u32(used), load_u32(size));
+    // Check `used > LOG_SIZE || size > LOG_SIZE - used` to prevent wrapping `used + size`.
+    let limit = int(Scalar::U32, LOG_SIZE.into());
+    let used_oob = expr(
+        Scalar::Bool,
+        M::Compare(CompareOp::Gt, load_u32(used), limit.clone()),
     );
+    let remaining = sub(limit, load_u32(used));
+    let too_large = expr(
+        Scalar::Bool,
+        M::Compare(CompareOp::Gt, load_u32(size), remaining),
+    );
+    let full = M::Or(used_oob, too_large);
     let mut start = Place::local(log).at(LOG_HEADER);
     start.indices.push(crate::mir::Index {
-        index: u32_(used),
+        index: load_u32(used),
         stride: 1,
         len: None,
     });
@@ -182,7 +195,7 @@ pub fn record<'db>() -> Function<'db> {
                 address: expr(Scalar::Address, M::Address(start)),
             },
             Stmt::Assign(Place::local(log), end),
-            Stmt::Assign(Place::local(at), u32_(site)),
+            Stmt::Assign(Place::local(at), load_u32(site)),
             Stmt::Return(Some(expr(Scalar::Address, M::Address(Place::local(at))))),
         ],
     }

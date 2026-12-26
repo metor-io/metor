@@ -1,9 +1,10 @@
-//! Checks the compiler's own work.
+//! Verification tools for checking the compiler's lowering, borrow checker,
+//! and LLVM backend.
 //!
-//! [`semantics`] says what MIR means. [`Program`] runs it, and stops at
-//! anything a sound program never does, which finds mistakes in lowering and in
-//! the borrow checker. [`prove`] shows that LLVM IR does the same as the MIR it
-//! came from, whatever the input, which finds mistakes in that backend.
+//! [`Program`] executes MIR under a borrow- and initialization-tracking
+//! interpreter to catch unsoundness in lowering or the borrow checker. With
+//! the `native` feature, [`Compiler::compile_proven`] symbolically verifies
+//! that emitted LLVM IR preserves MIR semantics before optimization.
 
 #[cfg(feature = "native")]
 mod emitted;
@@ -14,7 +15,7 @@ mod memory;
 #[cfg(feature = "native")]
 mod paths;
 #[cfg(feature = "native")]
-pub mod prove;
+pub(crate) mod prove;
 mod semantics;
 #[cfg(feature = "native")]
 mod solver;
@@ -39,6 +40,8 @@ use crate::types::signature;
 pub use interpret::Stop;
 use interpret::{Bodies, Interpreter, LOG_BYTES, Value};
 use memory::{Address, Memory};
+#[cfg(feature = "native")]
+pub use prove::Proof;
 
 /// A function that a host can call.
 struct Entry<'db> {
@@ -79,7 +82,7 @@ fn entries<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Entry<'db>> {
     entries
 }
 
-/// A compiled module, run by the interpreter over memory it shares with a host.
+/// A compiled module executed by the MIR interpreter over host-shared memory.
 pub struct Program {
     compiler: Compiler,
     file: SourceFile,
@@ -89,11 +92,20 @@ pub struct Program {
     log: Address,
 }
 
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("manifest", &self.manifest)
+            .field("base", &self.host.at)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Program {
-    /// Interprets the module `name`, whose errors are ignored. The host has
-    /// `size` bytes, all zeros.
+    /// Interprets the module `name`, ignoring any compile diagnostics. Allocates
+    /// `size` zero-initialized bytes of host memory.
     ///
-    /// Returns `None` if there is no such module.
+    /// Returns `None` if no module named `name` exists.
     pub fn new(compiler: &Compiler, name: &str, size: u32) -> Option<Program> {
         let compiler = compiler.clone();
         let file = compiler.file(name)?;
@@ -102,7 +114,7 @@ impl Program {
         let mut make = |name, size| {
             let at = memory.make(name, size);
             let zeros = vec![0; size as usize];
-            memory.fill(at, &zeros).expect("it was just made");
+            memory.fill(at, &zeros).expect("newly allocated block");
             at
         };
         let (host, log) = (make("the host's memory", size), make("the log", LOG_BYTES));
@@ -123,28 +135,41 @@ impl Program {
         }
     }
 
-    /// The address that the host's 0 has here.
+    /// Returns the base address corresponding to host offset 0.
     pub fn base(&self) -> u64 {
         self.host.at
     }
 
-    /// Writes the host's memory.
+    /// Writes `bytes` into host memory starting at `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at..at + bytes.len()` lies outside the allocated host memory.
     pub fn write(&mut self, at: u32, bytes: &[u8]) {
         let at = self.host.offset(at.into());
-        self.memory.fill(at, bytes).expect("in the host's memory");
+        self.memory.fill(at, bytes).expect("within host memory");
     }
 
-    /// Writes the log, as a host does to empty it.
+    /// Writes `bytes` into the log buffer starting at `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at..at + bytes.len()` lies outside the log buffer.
     pub fn write_log(&mut self, at: u32, bytes: &[u8]) {
         let at = self.log.offset(at.into());
-        self.memory.fill(at, bytes).expect("in the log");
+        self.memory.fill(at, bytes).expect("within log buffer");
     }
 
-    /// Writes the address of `to` in the host's memory, or null, in 8 bytes.
+    /// Writes the 8-byte address of host offset `to` (or null if `to == 0`) at
+    /// host offset `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at..at + 8` lies outside the allocated host memory.
     pub fn write_pointer(&mut self, at: u32, to: u32) {
         let (at, to) = (self.host.offset(at.into()), self.at(to));
         let written = self.memory.write(at, 8, to);
-        written.expect("in the host's memory");
+        written.expect("within host memory");
     }
 
     /// Reads the host's memory, with `None` for each byte that the program left

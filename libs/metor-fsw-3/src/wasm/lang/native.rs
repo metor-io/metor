@@ -26,18 +26,39 @@ type StepFn = unsafe extern "C" fn(
 ) -> i32;
 
 /// Bytes of an address in a table.
-const ADDRESS: u32 = 8;
+const ADDRESS: u32 = size_of::<*const u8>() as u32;
+/// Upper bound on an embedded manifest section (16 MiB).
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Reads the manifest of a pack compiled from Python, or `None` if `library`
-/// is another kind of pack.
-pub(super) fn manifest(library: &Library) -> Option<Result<Manifest, PackError>> {
-    // SAFETY: only `metor-lang` exports this name, as `MANIFEST` describes.
-    let json = unsafe {
-        let start = *library.get::<*const u8>(MANIFEST.as_bytes()).ok()?;
-        let len = u64::from_le_bytes(start.cast::<[u8; 8]>().read_unaligned());
-        core::slice::from_raw_parts(start.add(8), usize::try_from(len).ok()?)
+/// does not export a `metor-lang` manifest symbol.
+///
+/// # Safety
+///
+/// `library` must be a trusted shared library built for this host ABI whose
+/// exported `MANIFEST` symbol (if present) points to a valid 8-byte
+/// little-endian length prefix followed by that many readable bytes.
+pub(super) unsafe fn manifest(library: &Library) -> Option<Result<Manifest, PackError>> {
+    // SAFETY: caller guarantees that if `MANIFEST` is exported, it points to
+    // the length-prefixed JSON manifest format emitted by `metor-lang`.
+    let symbol = unsafe { library.get::<*const u8>(MANIFEST.as_bytes()).ok()? };
+    let start = *symbol;
+    if start.is_null() {
+        return Some(Err(PackError::Decode));
+    }
+    // SAFETY: `start` is non-null and points to at least an 8-byte length
+    // prefix per the caller's contract.
+    let len = unsafe { u64::from_le_bytes(start.cast::<[u8; 8]>().read_unaligned()) };
+    if len > MAX_MANIFEST_BYTES {
+        return Some(Err(PackError::Decode));
+    }
+    let Ok(len) = usize::try_from(len) else {
+        return Some(Err(PackError::Decode));
     };
-    Some(serde_json::from_slice(json).map_err(|_| PackError::Decode))
+    // SAFETY: `len <= MAX_MANIFEST_BYTES <= isize::MAX` and `start.add(8)` has
+    // `len` valid bytes per the `MANIFEST` contract.
+    let json = unsafe { core::slice::from_raw_parts(start.add(8), len) };
+    Some(super::parse_manifest(json))
 }
 
 /// One system's memory, and the library that runs on it.
@@ -53,28 +74,53 @@ pub(super) struct Native {
 
 impl Native {
     /// Reserves all that `system` needs.
-    pub(super) fn new(
+    ///
+    /// # Safety
+    ///
+    /// `library` must be a trusted shared library compiled by `metor-lang`
+    /// matching `manifest` and `system`.
+    pub(super) unsafe fn new(
         library: &Arc<Library>,
         manifest: &Manifest,
         system: &System,
     ) -> Result<Self, WasmError> {
-        let log = manifest.log.as_ref().map_or(0, log_end);
+        let too_large = || WasmError::TooLarge(usize::MAX);
+        let log = match &manifest.log {
+            Some(log) => log_end(log).ok_or_else(too_large)?,
+            None => 0,
+        };
+        let input_count = u32::try_from(system.inputs.len()).map_err(|_| too_large())?;
+        let input_table = ADDRESS.checked_mul(input_count).ok_or_else(too_large)?;
         let frames = system.inputs.iter().map(|input| input.frame.size);
         let blocks = [
             log,
             system.state_size,
             system.params_size,
-            ADDRESS * system.inputs.len() as u32,
+            input_table,
             system.output.as_ref().map_or(0, |frame| frame.size),
             // The table of outputs, and where the system counts them.
             ADDRESS,
             ADDRESS,
         ];
-        let sizes = frames.chain(blocks).map(|size| u64::from(size) + 16);
-        let memory = Memory::new(sizes.sum())?;
-        // The log is first, wherever the manifest says it is in WASM.
-        let context = Context::new(manifest, memory.0.as_ptr().cast()).map_err(|name| {
-            WasmError::Manifest(format!("it calls `{name}`, which this metor does not have"))
+        let total = frames
+            .chain(blocks)
+            .try_fold(0_u64, |acc, size| {
+                acc.checked_add(u64::from(size).checked_add(u64::from(BLOCK_ALIGN))?)
+            })
+            .ok_or_else(too_large)?;
+        let memory = Memory::new(total)?;
+        // Pass a null log pointer when the pack does not log so it cannot alias
+        // state or params at offset 0.
+        let log_ptr = if manifest.log.is_some() {
+            memory.0.as_ptr().cast()
+        } else {
+            core::ptr::null_mut()
+        };
+        let context = Context::new(manifest, log_ptr).map_err(|missing| {
+            WasmError::Manifest(format!(
+                "it calls `{}`, which this metor does not have",
+                missing.name()
+            ))
         })?;
         Ok(Self {
             library: library.clone(),
@@ -107,8 +153,8 @@ impl Native {
 }
 
 /// Where a log that starts at 0 ends.
-fn log_end(log: &Log) -> u32 {
-    log.size.saturating_add(HEADER)
+fn log_end(log: &Log) -> Option<u32> {
+    log.size.checked_add(HEADER)
 }
 
 /// Zeroed memory that compiled code also points into, so nothing here holds a
@@ -137,10 +183,14 @@ impl Machine for Native {
     const ADDRESS: u32 = ADDRESS;
 
     fn alloc(&mut self, len: u32) -> Result<u32, WasmError> {
-        let at = self.next.next_multiple_of(BLOCK_ALIGN);
+        let at = self
+            .next
+            .checked_next_multiple_of(BLOCK_ALIGN)
+            .ok_or(WasmError::Alloc(len))?;
+        let end = at.checked_add(len).ok_or(WasmError::Alloc(len))?;
         self.check(at, len as usize)
             .map_err(|_| WasmError::Alloc(len))?;
-        self.next = at + len;
+        self.next = end;
         Ok(at)
     }
 
@@ -161,12 +211,13 @@ impl Machine for Native {
         Ok(unsafe { core::slice::from_raw_parts(self.at(at), len) })
     }
 
-    fn point(&mut self, slot: u32, to: u32) -> Result<(), WasmError> {
-        let address = self.at(to).expose_provenance() as u64;
+    fn write_address(&mut self, slot: u32, to: u32) -> Result<(), WasmError> {
+        self.check(to, 0)?;
+        let address = self.at(to).expose_provenance();
         self.write(slot, &address.to_ne_bytes())
     }
 
-    fn fill(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
+    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
         let fill: FillFn = self.entry(system, what)?;
         let to = self.at(at);
         // SAFETY: the caller reserved what the manifest says it fills.
@@ -185,12 +236,17 @@ impl Machine for Native {
 
     fn run(&mut self, step: StepFn, args: StepArgs) -> Result<i32, Failure> {
         let (state, now, params, inputs, outputs, written) = args;
+        let state_ptr = if state == 0 {
+            core::ptr::null_mut()
+        } else {
+            self.at(state)
+        };
         // SAFETY: these are blocks of the sizes in the manifest, and the
         // tables hold addresses of more.
         let status = unsafe {
             step(
                 self.context.enter(),
-                self.at(state),
+                state_ptr,
                 now,
                 self.at(params),
                 self.at(inputs).cast(),

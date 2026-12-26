@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Rebuilds src/kernels.wasm and tests/library.wasm. Run it after changing
-# kernels/, tests/library/, or nox. Compiling a program needs no toolchain, only
-# the first file.
+# Rebuilds src/kernels.wasm and tests/library.wasm. Run this after modifying
+# kernels/, tests/library/, or nox.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="${CARGO_TARGET_DIR:-$here/kernels/target}"
+case "$target" in
+    /*) ;;
+    *) target="$(pwd)/$target" ;;
+esac
 
 # build DIR NAME OUT
 build() {
-    # `docs/design.md` says what the flag is for.
+    # `--emit-relocs` preserves relocation tables required by `src/library.rs`.
     (cd "$here/$1" && CARGO_TARGET_DIR="$target" RUSTFLAGS="-C link-arg=--emit-relocs" \
         cargo build --release --target wasm32-unknown-unknown)
     (cd "$here" && cargo run -q --example trim_library -- \

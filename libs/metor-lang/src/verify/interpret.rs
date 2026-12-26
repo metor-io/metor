@@ -48,20 +48,20 @@ const MAX_STACK: u32 = 64 * 1024;
 const MAX_BORROWS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Value {
+pub(super) struct Value {
     pub bits: u32,
     /// The value, or the address and where it came from.
     pub raw: Address,
 }
 
 impl Value {
-    pub fn new(bits: u32, value: u64) -> Value {
+    pub(super) fn new(bits: u32, value: u64) -> Value {
         let at = value & (u64::MAX >> (64 - bits));
         let raw = Address { at, origin: None };
         Value { bits, raw }
     }
 
-    pub fn address(raw: Address) -> Value {
+    pub(super) fn address(raw: Address) -> Value {
         Value { bits: ADDRESS, raw }
     }
 
@@ -72,17 +72,19 @@ impl Value {
 }
 
 /// What a function's body is, if not what lowering says.
-pub type Bodies<'a, 'db> = HashMap<Instance<'db>, &'a Function<'db>>;
+pub(super) type Bodies<'a, 'db> = HashMap<Instance<'db>, &'a Function<'db>>;
 
 struct Frame<'db> {
     locals: Vec<Local>,
     /// A scalar's value, or a pointer, or the address of a local in memory.
     values: Vec<Value>,
+    /// Whether each local has been initialized (always true for params and memory slots).
+    initialized: Vec<bool>,
     def: Def<'db>,
     leave: Option<Leave<Value>>,
 }
 
-pub struct Interpreter<'a, 'db> {
+pub(super) struct Interpreter<'a, 'db> {
     pub db: &'db dyn Database,
     pub memory: &'a mut Memory,
     /// The log, if anything logs.
@@ -95,7 +97,7 @@ pub struct Interpreter<'a, 'db> {
 }
 
 impl<'a, 'db> Interpreter<'a, 'db> {
-    pub fn new(
+    pub(super) fn new(
         db: &'db dyn Database,
         memory: &'a mut Memory,
         log: Address,
@@ -115,60 +117,106 @@ impl<'a, 'db> Interpreter<'a, 'db> {
     }
 
     /// Calls a function, returning its scalar result.
-    pub fn run(
+    pub(super) fn run(
         &mut self,
         function: &Function<'db>,
         def: Def<'db>,
         args: &[Value],
     ) -> Result<Option<Value>, Stop> {
-        assert_eq!(args.len(), function.params, "the call has other arguments");
+        if args.len() != function.params {
+            return Err(Stop::Fault(format!(
+                "call passed {} arguments, expected {}",
+                args.len(),
+                function.params
+            )));
+        }
         let mut values = Vec::with_capacity(function.locals.len());
+        let mut initialized = vec![true; function.params];
+        initialized.reserve(function.locals.len().saturating_sub(function.params));
         let mut held = Vec::new();
         for (i, borrow) in function.borrows.iter().enumerate() {
             let len = args.get(i + 1).map_or(0, |len| len.raw.at);
-            values.push(self.enter(*borrow, args[i], len, &mut held)?);
+            match self.enter(*borrow, args[i], len, &mut held) {
+                Ok(v) => values.push(v),
+                Err(err) => {
+                    for (address, _) in held {
+                        self.memory.release(address);
+                    }
+                    return Err(err);
+                }
+            }
         }
         let mut frame = 0_u32;
+        let mut allocated = Vec::new();
         for (i, local) in function.locals.iter().enumerate().skip(function.params) {
-            values.push(match local {
-                Local::Scalar(scalar) => Value::new(width(*scalar), 0),
-                Local::Pointer => Value::new(ADDRESS, 0),
+            let (val, init) = match local {
+                Local::Scalar(scalar) => (Value::new(width(*scalar), 0), false),
+                Local::Pointer => (Value::new(ADDRESS, 0), false),
                 Local::Memory { size, .. } => {
                     frame = frame.saturating_add(*size);
                     let name = format!("`{}`'s local {i}", def.name(self.db));
                     if self.stack.saturating_add(frame) > MAX_STACK {
+                        for addr in allocated {
+                            self.memory.end(addr);
+                        }
+                        for (address, _) in held {
+                            self.memory.release(address);
+                        }
                         return Err(Stop::Trap(STACK_OVERFLOW));
                     }
-                    Value::address(self.memory.make(name, *size))
+                    let addr = self.memory.make(name, *size);
+                    allocated.push(addr);
+                    (Value::address(addr), true)
                 }
-            });
+            };
+            values.push(val);
+            initialized.push(init);
         }
         if self.frames.len() == MAX_DEPTH {
+            for addr in allocated {
+                self.memory.end(addr);
+            }
+            for (address, _) in held {
+                self.memory.release(address);
+            }
             return Err(Stop::Trap(STACK_OVERFLOW));
         }
         self.stack += frame;
         self.frames.push(Frame {
             locals: function.locals.clone(),
             values,
+            initialized,
             def,
             leave: None,
         });
-        self.block(&function.body)?;
+        let run_result = self.block(&function.body);
         let done = self.frames.pop().expect("pushed above");
         self.stack -= frame;
+        for addr in allocated {
+            self.memory.end(addr);
+        }
+        if let Err(err) = run_result {
+            for (address, _) in held {
+                self.memory.release(address);
+            }
+            return Err(err);
+        }
         let result = match done.leave {
             Some(Leave::Return(result)) => result,
             None if function.result.is_none() => None,
-            _ => return Err(Stop::Fault("a path does not return".into())),
+            _ => {
+                for (address, _) in held {
+                    self.memory.release(address);
+                }
+                return Err(Stop::Fault("a path does not return".into()));
+            }
         };
         let bits = |value: Option<u32>| value.unwrap_or(0);
         if bits(result.map(|value| value.bits)) != bits(function.result.map(width)) {
-            return Err(Stop::Fault("the result has another type".into()));
-        }
-        for (i, local) in function.locals.iter().enumerate().skip(function.params) {
-            if let Local::Memory { .. } = local {
-                self.memory.end(done.values[i].raw);
+            for (address, _) in held {
+                self.memory.release(address);
             }
+            return Err(Stop::Fault("the result has another type".into()));
         }
         for (address, gone) in held {
             if gone > 0 {
@@ -218,63 +266,108 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         }
     }
 
-    /// Calls one of nox's functions on copies of what its arguments point to.
+    /// Calls one of `nox`'s matrix kernels on copied buffers with checked bounds.
     fn kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
         let Some((what, float)) = name.rsplit_once('_') else {
             return Err(Stop::Extern(name.into()));
         };
+        let stride: u32 = match float {
+            "f32" => 4,
+            "f64" => 8,
+            _ => return Err(Stop::Extern(name.into())),
+        };
+        let min_args = match what {
+            "matmul" => 6,
+            "transpose" => 4,
+            "inverse" | "cholesky" => 3,
+            _ => return Err(Stop::Extern(name.into())),
+        };
+        if args.len() != min_args {
+            return Err(Stop::Fault(format!(
+                "kernel `{name}` received {} arguments, expected {min_args}",
+                args.len()
+            )));
+        }
         let at = |i: usize| args[i].raw;
-        let sizes = |from: usize| args[from..].iter().map(|arg| arg.raw.at as usize);
+        let sizes = |from: usize| -> Result<Vec<usize>, Stop> {
+            args[from..]
+                .iter()
+                .map(|arg| {
+                    usize::try_from(arg.raw.at)
+                        .map_err(|_| Stop::Fault("kernel dimension overflow".into()))
+                })
+                .collect()
+        };
         let sizes: Vec<usize> = match what {
-            "matmul" => sizes(3).collect(),
-            _ => sizes(2).collect(),
+            "matmul" => sizes(3)?,
+            _ => sizes(2)?,
+        };
+        let mul = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| Stop::Fault("kernel element count overflow".into()))
         };
         let (out, inputs) = match (what, &sizes[..]) {
             ("matmul", [rows, inner, cols]) => (
-                rows * cols,
-                vec![(at(1), rows * inner), (at(2), inner * cols)],
+                mul(*rows, *cols)?,
+                vec![(at(1), mul(*rows, *inner)?), (at(2), mul(*inner, *cols)?)],
             ),
-            ("transpose", [rows, cols]) => (rows * cols, vec![(at(1), rows * cols)]),
-            ("inverse" | "cholesky", [n]) => (n * n, vec![(at(1), n * n)]),
+            ("transpose", [rows, cols]) => (mul(*rows, *cols)?, vec![(at(1), mul(*rows, *cols)?)]),
+            ("inverse" | "cholesky", [n]) => (mul(*n, *n)?, vec![(at(1), mul(*n, *n)?)]),
             _ => return Err(Stop::Extern(name.into())),
         };
-        let stride = if float == "f32" { 4 } else { 8 };
-        // Nothing may overlap what it writes.
-        let bytes = (out * stride as usize) as u64;
+        let byte_len = mul(out, stride as usize)?;
+        let bytes = u64::try_from(byte_len)
+            .map_err(|_| Stop::Fault("kernel byte length overflow".into()))?;
         let to = self.memory.borrow(at(0), bytes, Access::Exclusive, true)?;
         let mut words = Vec::new();
         for (from, len) in inputs {
-            let read = |i| {
-                self.memory
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                match self
+                    .memory
                     .read(from.offset(i as u64 * u64::from(stride)), stride)
-            };
-            let read = (0..len).map(read).map(|word| word.map(|word| word.at));
-            words.push(read.collect::<Result<Vec<u64>, _>>()?);
+                {
+                    Ok(word) => buf.push(word.at),
+                    Err(err) => {
+                        self.memory.release(to);
+                        return Err(err.into());
+                    }
+                }
+            }
+            words.push(buf);
         }
         macro_rules! run {
             ($float:ty, $bits:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {{
                 let floats = |words: &Vec<u64>| -> Vec<$float> {
-                    let words = words.iter();
                     words
+                        .iter()
                         .map(|word| <$float>::from_bits(*word as $bits))
                         .collect()
                 };
                 let inputs: Vec<_> = words.iter().map(floats).collect();
                 let mut result = vec![<$float>::NAN; out];
-                let (to, from) = (result.as_mut_ptr(), inputs[0].as_ptr());
-                // SAFETY: each has as many elements as the sizes say.
+                let (to_ptr, from_ptr) = (result.as_mut_ptr(), inputs[0].as_ptr());
+                // SAFETY: `result` and `inputs` were allocated with checked
+                // lengths matching the exact dimensions passed to the kernel.
                 let found = unsafe {
                     match (what, &sizes[..]) {
                         ("matmul", [rows, inner, cols]) => {
-                            kernels::$matmul(to, from, inputs[1].as_ptr(), *rows, *inner, *cols);
+                            kernels::$matmul(
+                                to_ptr,
+                                from_ptr,
+                                inputs[1].as_ptr(),
+                                *rows,
+                                *inner,
+                                *cols,
+                            );
                             None
                         }
                         ("transpose", [rows, cols]) => {
-                            kernels::$transpose(to, from, *rows, *cols);
+                            kernels::$transpose(to_ptr, from_ptr, *rows, *cols);
                             None
                         }
-                        ("inverse", [n]) => Some(kernels::$inverse(to, from, *n)),
-                        (_, sizes) => Some(kernels::$cholesky(to, from, sizes[0])),
+                        ("inverse", [n]) => Some(kernels::$inverse(to_ptr, from_ptr, *n)),
+                        (_, sizes) => Some(kernels::$cholesky(to_ptr, from_ptr, sizes[0])),
                     }
                 };
                 let result = result.iter().flat_map(|x| x.to_le_bytes());
@@ -300,8 +393,9 @@ impl<'a, 'db> Interpreter<'a, 'db> {
                 cholesky_f64
             )
         };
-        self.memory.fill(to, &result)?;
+        let fill_res = self.memory.fill(to, &result);
         self.memory.release(to);
+        fill_res?;
         Ok(found.map(|found| Value::new(1, found.into())))
     }
 }
@@ -322,18 +416,24 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
         compute(prim, args)
     }
 
-    fn get(&mut self, local: u32) -> Value {
-        self.frame().values[local as usize]
+    fn get(&mut self, local: u32) -> Eval<'db, Self> {
+        let frame = self.frame();
+        if !frame.initialized[local as usize] {
+            return Err(Stop::Fault(format!("read of unset local {local}")));
+        }
+        Ok(frame.values[local as usize])
     }
 
     fn set(&mut self, local: u32, value: Value) {
-        let slot = &mut self.frame().values[local as usize];
+        let frame = self.frame();
+        let slot = &mut frame.values[local as usize];
         assert_eq!(slot.bits, value.bits, "a local holds one type");
         *slot = value;
+        frame.initialized[local as usize] = true;
     }
 
     fn slot(&mut self, local: u32) -> Value {
-        self.get(local)
+        self.frame().values[local as usize]
     }
 
     fn offset(&mut self, address: Value, by: Value) -> Value {
@@ -487,8 +587,8 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
     fn note(&mut self, note: &Note) -> Done<'db, Self> {
         match note {
             Note::View { view, stride } => {
-                let len = self.get(view + 1).raw.at;
-                let at = self.get(*view).raw;
+                let len = self.get(view + 1)?.raw.at;
+                let at = self.get(*view)?.raw;
                 let size = len * u64::from(*stride);
                 let view_ = self.memory.borrow(at, size, Access::Shared, false)?;
                 self.set(*view, Value::address(view_));
@@ -507,10 +607,10 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
 }
 
 /// The log's size in memory.
-pub const LOG_BYTES: u32 = LOG_HEADER + LOG_SIZE;
+pub(super) const LOG_BYTES: u32 = LOG_HEADER + LOG_SIZE;
 
 /// Applies an operation.
-pub fn compute(prim: Prim, args: &[Value]) -> Value {
+pub(super) fn compute(prim: Prim, args: &[Value]) -> Value {
     let x = args[0];
     let a = x.raw.at;
     let b = args.get(1).map_or(0, |b| b.raw.at);

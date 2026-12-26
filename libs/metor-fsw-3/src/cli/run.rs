@@ -582,7 +582,9 @@ pub fn dev_packs(target_dir: &Path) -> Vec<PathBuf> {
     packs
 }
 
-/// Whether `root` is a cargo crate with a `[tool.metor.pack]` table.
+/// Returns whether `root` is a dev pack: a `pyproject.toml` with
+/// `[tool.metor.pack]` declaring either Python `source` or a sibling
+/// `Cargo.toml`.
 fn is_dev_pack(root: &Path) -> bool {
     let pack = |project: toml::Table| {
         let pack = project

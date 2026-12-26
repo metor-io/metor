@@ -185,12 +185,36 @@ impl<'db> Lower<'db> {
                 self.shapes(&value.ty)
             }
             PatternKind::As(inner, name) => {
+                let before = asked.names.len();
                 let covered = self.ask(inner, value, asked);
                 let narrowed = match &inner.kind {
                     PatternKind::Class(class, _) => self.part(value, class).map(|(_, part)| part),
                     _ => None,
                 };
-                let named = narrowed.unwrap_or_else(|| value.clone());
+                let mut named = narrowed.unwrap_or_else(|| value.clone());
+                if asked.names.len() > before {
+                    // Inner sub-patterns already captured parts of this value.
+                    // Disallow slot-stealing on both inner and outer captures
+                    // (and reject overlapping non-Copy captures).
+                    if !named.ty.is_copy(self.db) {
+                        self.error(
+                            pattern.span,
+                            format!(
+                                "cannot bind `{name}` together with inner captures of non-Copy `{}`",
+                                named.ty.display(self.db)
+                            ),
+                        );
+                        return covered;
+                    }
+                    if let Kind::Memory { owned, .. } = &mut named.kind {
+                        *owned = false;
+                    }
+                    for (_, captured, _) in &mut asked.names[before..] {
+                        if let Kind::Memory { owned, .. } = &mut captured.kind {
+                            *owned = false;
+                        }
+                    }
+                }
                 self.capture(name, named, pattern.span, asked);
                 covered
             }
@@ -319,9 +343,10 @@ impl<'db> Lower<'db> {
         asked.tests.extend(test);
         let mut covered = vec![Shape::Class(def)];
         let (class, offsets) = (class(self.db, def), &layout(self.db, def).offsets);
-        let Kind::Memory { place, owned } = &part.kind else {
+        let Kind::Memory { place, .. } = &part.kind else {
             return covered;
         };
+        let mut seen_fields = Vec::new();
         for (i, (arg, pattern)) in args.iter().enumerate() {
             let field = match arg {
                 Some(arg) => class.field(arg),
@@ -335,12 +360,20 @@ impl<'db> Lower<'db> {
                 self.error(pattern.span, message);
                 continue;
             };
+            if seen_fields.contains(&field) {
+                self.error(
+                    pattern.span,
+                    format!("`{}` is matched twice", class.fields[field].name),
+                );
+                continue;
+            }
+            seen_fields.push(field);
             let ty = class.fields[field].ty.clone();
             let path = part.path.clone().map(|path| path.field(field));
-            let mut inner = self.read(ty.clone(), place.at(offsets[field]), path);
-            if let Kind::Memory { owned: inner, .. } = &mut inner.kind {
-                *inner = *owned;
-            }
+            // Never propagate `owned = true` to field captures: a field at
+            // offset 0 shares `Place::local` with the enclosing temporary and
+            // would alias other captures if stolen.
+            let inner = self.read(ty.clone(), place.at(offsets[field]), path);
             let all = self.ask(pattern, &inner, asked);
             if self.shapes(&ty).iter().any(|shape| !all.contains(shape)) {
                 covered.clear();
@@ -393,7 +426,8 @@ impl<'db> Lower<'db> {
         };
         let ok = match &literal.kind {
             ExprKind::Attr(base, _) => is_member(base),
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Neg(_) => true,
+            ExprKind::Int(_) | ExprKind::Bool(_) => true,
+            ExprKind::Neg(inner) => matches!(inner.kind, ExprKind::Int(_)),
             _ => false,
         };
         if !ok {

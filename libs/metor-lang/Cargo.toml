@@ -30,8 +30,8 @@ verify = ["compiler", "run"]
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["linalg"], optional = true }
 nox = { workspace = true, optional = true }
-# Pinned exactly, with metor-expr: ruff's parser crates promise no stability.
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
+# Pinned exactly, matching metor-expr: ruff's parser crates do not promise API stability.
 ruff_python_ast = { version = "=0.0.8", optional = true }
 ruff_python_parser = { version = "=0.0.8", optional = true }
 ruff_text_size = { version = "=0.0.8", optional = true }

@@ -17,21 +17,22 @@ use crate::syntax::CompareOp;
 use crate::types::{Float, Int};
 
 /// The global that holds the stack pointer.
-pub const STACK_POINTER: u32 = 0;
+pub(crate) const STACK_POINTER: u32 = 0;
 /// Bytes of stack.
-pub const STACK: u32 = 64 * 1024;
+pub(crate) const STACK: u32 = 64 * 1024;
 /// The stack stops short of address 0, which means `None`.
-pub const STACK_END: u32 = 16;
+pub(crate) const STACK_END: u32 = 16;
 /// Where the log is, right above the stack.
-pub const LOG: u32 = STACK;
-/// Every frame, and so every local in one, has this alignment.
+pub(crate) const LOG: u32 = STACK;
+/// Every stack frame is aligned to 16 bytes; individual locals within a frame
+/// are placed at their own natural alignment.
 const FRAME_ALIGN: u32 = 16;
 /// Copies up to this many bytes are written out as loads and stores.
 const MAX_INLINE_COPY: u32 = 128;
 
 /// One function's code, before it is placed in a module.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Code<'db> {
+pub(crate) struct Code<'db> {
     pub params: Vec<Type>,
     pub result: Option<Type>,
     /// Locals after the parameters.
@@ -45,7 +46,7 @@ pub struct Code<'db> {
 }
 
 /// The longest a function's or a log site's index can be.
-pub const CALL_GAP: usize = 5;
+pub(crate) const CALL_GAP: usize = 5;
 
 /// A WASM value type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -101,7 +102,7 @@ pub fn step_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
     emit(&step(db, def, 4))
 }
 
-pub fn record_code<'db>() -> Code<'db> {
+pub(crate) fn record_code<'db>() -> Code<'db> {
     emit(&record())
 }
 
@@ -131,14 +132,14 @@ struct Emitter<'a, 'db> {
     loops: Vec<u32>,
 }
 
-pub fn local_type(local: &Local) -> Type {
+pub(crate) fn local_type(local: &Local) -> Type {
     match local {
         Local::Scalar(scalar) => Type::from(*scalar),
         _ => Type::I32,
     }
 }
 
-pub fn emit<'db>(function: &Function<'db>) -> Code<'db> {
+pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
     let ty = local_type;
     let params: Vec<Type> = function.locals[..function.params].iter().map(ty).collect();
     let mut locals = Vec::new();
@@ -148,8 +149,10 @@ pub fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         homes.push(match local {
             _ if i < function.params => Home::Local(i as u32),
             Local::Memory { size, align } => {
-                let at = frame.next_multiple_of(*align);
-                frame = at.saturating_add(*size);
+                let at = frame
+                    .checked_next_multiple_of(*align)
+                    .expect("stack frame alignment overflow");
+                frame = at.checked_add(*size).expect("stack frame size overflow");
                 Home::Frame(at)
             }
             local => {
@@ -171,7 +174,11 @@ pub fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         loops: Vec::new(),
     };
     if frame > 0 {
-        emitter.enter(frame.next_multiple_of(FRAME_ALIGN));
+        emitter.enter(
+            frame
+                .checked_next_multiple_of(FRAME_ALIGN)
+                .expect("stack frame alignment overflow"),
+        );
     }
     emitter.block(&function.body);
     // A function whose every path returns still has to look like it ends.
@@ -276,13 +283,13 @@ impl<'db> Emitter<'_, 'db> {
             Stmt::Copy { to, from, size } => self.copy(to, from, *size),
             Stmt::Zero { at: place, size } => {
                 // Padding is under 8 bytes, or within a few of it.
-                let start = self.pin(place);
+                let start = self.save_address(place);
                 for i in 0..*size {
-                    let offset = self.pinned(start, place);
+                    let offset = self.push_saved_address(start, place);
                     self.op(I::I32Const(0));
                     self.op(I::I32Store8(at(offset + i, 1)));
                 }
-                self.unpin(start);
+                self.release_address(start);
             }
             Stmt::Move { to, from, size } => {
                 self.push_address(to);
@@ -295,9 +302,10 @@ impl<'db> Emitter<'_, 'db> {
             }
             Stmt::Point { to, address } => {
                 self.expr(address);
-                if let Home::Local(local) = self.homes[*to as usize] {
-                    self.op(I::LocalSet(local));
-                }
+                let Home::Local(local) = self.homes[*to as usize] else {
+                    unreachable!("`Stmt::Point` targets a pointer local");
+                };
+                self.op(I::LocalSet(local));
             }
             Stmt::Assert(test) => {
                 self.expr(test);
@@ -372,7 +380,11 @@ impl<'db> Emitter<'_, 'db> {
 
     /// Branches to the innermost loop, or the block `out` levels outside it.
     fn branch(&mut self, out: u32) {
-        let inside = self.loops.last().copied().unwrap_or(self.depth);
+        let inside = self
+            .loops
+            .last()
+            .copied()
+            .expect("lowering refuses `break`/`continue` outside loops");
         self.op(I::Br(self.depth - inside + out));
     }
 
@@ -418,9 +430,10 @@ impl<'db> Emitter<'_, 'db> {
         offset
     }
 
-    /// Works out where a place is for good, if an index could change while
-    /// bytes are written. [`pinned`](Self::pinned) then pushes the address.
-    fn pin(&mut self, place: &Place) -> Option<(u32, u32)> {
+    /// Saves the dynamic base address of `place` in a scratch local so repeated
+    /// accesses compute indices only once. Call [`push_saved_address`](Self::push_saved_address)
+    /// to push the address and [`release_address`](Self::release_address) when done.
+    fn save_address(&mut self, place: &Place) -> Option<(u32, u32)> {
         if place.indices.is_empty() {
             return None;
         }
@@ -430,7 +443,7 @@ impl<'db> Emitter<'_, 'db> {
         Some((local, offset))
     }
 
-    fn pinned(&mut self, start: Option<(u32, u32)>, place: &Place) -> u32 {
+    fn push_saved_address(&mut self, start: Option<(u32, u32)>, place: &Place) -> u32 {
         let Some((local, offset)) = start else {
             return self.address(place);
         };
@@ -438,7 +451,7 @@ impl<'db> Emitter<'_, 'db> {
         offset
     }
 
-    fn unpin(&mut self, start: Option<(u32, u32)>) {
+    fn release_address(&mut self, start: Option<(u32, u32)>) {
         if let Some((local, _)) = start {
             self.release(Type::I32, local);
         }
@@ -457,11 +470,14 @@ impl<'db> Emitter<'_, 'db> {
             Arg::Value(value) => self.expr(value),
             Arg::Address(place) => self.push_address(place),
             Arg::Optional { place, tag } => {
+                let payload = self.scratch(Type::I32);
                 self.push_address(place);
+                self.op(I::LocalTee(payload));
                 self.op(I::I32Const(0));
-                let offset = self.address(&place.at(*tag));
-                self.op(I::I32Load8U(at(offset, 1)));
+                self.op(I::LocalGet(payload));
+                self.op(I::I32Load8U(at(*tag, 1)));
                 self.op(I::Select);
+                self.release(Type::I32, payload);
             }
             Arg::Pointer(local) => self.pointer(*local),
             Arg::Null => self.op(I::I32Const(0)),
@@ -490,14 +506,14 @@ impl<'db> Emitter<'_, 'db> {
             });
             return;
         }
-        let starts = [self.pin(to), self.pin(from)];
+        let starts = [self.save_address(to), self.save_address(from)];
         let mut done = 0;
         while done < size {
             let left = size - done;
             let step = [8, 4, 2, 1].into_iter().find(|step| *step <= left);
             let step = step.expect("something is left to copy");
-            let to_offset = self.pinned(starts[0], to) + done;
-            let from_offset = self.pinned(starts[1], from) + done;
+            let to_offset = self.push_saved_address(starts[0], to) + done;
+            let from_offset = self.push_saved_address(starts[1], from) + done;
             // Claim no alignment: only the whole value has a known one.
             let (to, from) = (at(to_offset, 1), at(from_offset, 1));
             let (load, store) = match step {
@@ -511,23 +527,28 @@ impl<'db> Emitter<'_, 'db> {
             done += step;
         }
         for start in starts {
-            self.unpin(start);
+            self.release_address(start);
         }
     }
 
     fn load(&mut self, ty: Scalar, offset: u32) {
-        self.op(match ty {
-            Scalar::Bool | Scalar::Int(Int::U8) => I::I32Load8U(at(offset, 1)),
-            Scalar::Int(Int::I8) => I::I32Load8S(at(offset, 1)),
-            Scalar::Int(Int::U16) => I::I32Load16U(at(offset, 2)),
-            Scalar::Int(Int::I16) => I::I32Load16S(at(offset, 2)),
-            Scalar::Int(Int::I32 | Int::U32 | Int::Usize) | Scalar::Address => {
-                I::I32Load(at(offset, 4))
+        match ty {
+            Scalar::Bool => {
+                self.op(I::I32Load8U(at(offset, 1)));
+                self.op(I::I32Const(0));
+                self.op(I::I32Ne);
             }
-            Scalar::Int(Int::I64 | Int::U64) => I::I64Load(at(offset, 8)),
-            Scalar::Float(Float::F32) => I::F32Load(at(offset, 4)),
-            Scalar::Float(Float::F64) => I::F64Load(at(offset, 8)),
-        });
+            Scalar::Int(Int::U8) => self.op(I::I32Load8U(at(offset, 1))),
+            Scalar::Int(Int::I8) => self.op(I::I32Load8S(at(offset, 1))),
+            Scalar::Int(Int::U16) => self.op(I::I32Load16U(at(offset, 2))),
+            Scalar::Int(Int::I16) => self.op(I::I32Load16S(at(offset, 2))),
+            Scalar::Int(Int::I32 | Int::U32 | Int::Usize) | Scalar::Address => {
+                self.op(I::I32Load(at(offset, 4)));
+            }
+            Scalar::Int(Int::I64 | Int::U64) => self.op(I::I64Load(at(offset, 8))),
+            Scalar::Float(Float::F32) => self.op(I::F32Load(at(offset, 4))),
+            Scalar::Float(Float::F64) => self.op(I::F64Load(at(offset, 8))),
+        }
     }
 
     fn store(&mut self, ty: Scalar, offset: u32) {
@@ -696,7 +717,7 @@ impl<'db> Emitter<'_, 'db> {
     /// Floor division or its remainder. WASM traps on a zero divisor.
     fn divide(&mut self, op: Op, int: Int, a: &Expr, b: &Expr) {
         let wide = int.bits() == 64;
-        let pick = |narrow, wide_| if wide { wide_ } else { narrow };
+        let pick = |narrow, if_64| if wide { if_64 } else { narrow };
         if !int.signed() {
             self.expr(a);
             self.expr(b);
@@ -798,7 +819,14 @@ impl<'db> Emitter<'_, 'db> {
             }
             (Scalar::Float(Float::F32), Scalar::Float(Float::F64)) => self.op(I::F64PromoteF32),
             (Scalar::Float(Float::F64), Scalar::Float(Float::F32)) => self.op(I::F32DemoteF64),
-            _ => {}
+            (Scalar::Bool, Scalar::Int(_)) => {}
+            (Scalar::Bool, Scalar::Float(Float::F32)) => self.op(I::F32ConvertI32U),
+            (Scalar::Bool, Scalar::Float(Float::F64)) => self.op(I::F64ConvertI32U),
+            (Scalar::Float(Float::F32), Scalar::Float(Float::F32))
+            | (Scalar::Float(Float::F64), Scalar::Float(Float::F64))
+            | (Scalar::Bool, Scalar::Bool)
+            | (Scalar::Address, Scalar::Address) => {}
+            (from, to) => unreachable!("unsupported conversion from {from:?} to {to:?}"),
         }
     }
 

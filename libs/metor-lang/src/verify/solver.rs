@@ -3,13 +3,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use super::semantics::Prim;
 use super::terms::{Function, Node, Sort, Term, Terms};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
+pub(super) enum Answer {
     Holds,
     /// There are values for which it does not. If an operation on floats is
     /// involved, they may not be values that it has.
@@ -21,21 +24,20 @@ pub enum Answer {
 /// takes multiplication and division to be any function.
 const FIRST: u32 = 2_000;
 const SECOND: u32 = if cfg!(test) { 1_000 } else { 20_000 };
+/// Extra wall-clock grace period beyond z3's internal timeout before killing
+/// a stuck process.
+const WALL_GRACE_MS: u64 = 5_000;
 
-/// A z3 that is running, and what it has said.
+/// A running z3 subprocess and a cache of its answers.
 #[derive(Default)]
-pub struct Solver {
-    process: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
-    known: HashMap<String, Answer>,
+pub(super) struct Solver {
+    process: Option<(Child, ChildStdin, Receiver<std::io::Result<String>>)>,
+    answers: HashMap<String, Answer>,
 }
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if let Some((mut child, ..)) = self.process.take() {
-            // It is ours, and has nothing to save.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.reset_process();
     }
 }
 
@@ -45,7 +47,7 @@ impl Solver {
     /// # Errors
     ///
     /// Returns why z3 could not be asked.
-    pub fn holds(&mut self, terms: &Terms, claim: Term) -> Result<Answer, String> {
+    pub(super) fn holds(&mut self, terms: &Terms, claim: Term) -> Result<Answer, String> {
         if let Some(value) = terms.value(claim) {
             return Ok(if value == 1 {
                 Answer::Holds
@@ -62,36 +64,95 @@ impl Solver {
         self.ask(text, SECOND)
     }
 
+    fn reset_process(&mut self) {
+        if let Some((mut child, stdin, _rx)) = self.process.take() {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     fn ask(&mut self, text: String, time: u32) -> Result<Answer, String> {
-        if let Some(answer) = self.known.get(&text) {
+        if let Some(answer) = self.answers.get(&text) {
             return Ok(*answer);
         }
         if self.process.is_none() {
             let z3 = std::env::var("METOR_Z3").unwrap_or_else(|_| "z3".into());
             let mut command = Command::new(z3);
             command.args(["-in", "-smt2"]);
-            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
             let mut child = command
                 .spawn()
-                .map_err(|why| format!("z3 does not run: {why}"))?;
-            let input = child.stdin.take().expect("it is piped");
-            let output = BufReader::new(child.stdout.take().expect("it is piped"));
-            self.process = Some((child, input, output));
+                .map_err(|why| format!("failed to launch z3: {why}"))?;
+            let input = child.stdin.take().expect("stdin is piped");
+            let stdout = child.stdout.take().expect("stdout is piped");
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+            self.process = Some((child, input, rx));
         }
-        let (_, input, output) = self.process.as_mut().expect("it was just started");
-        let failed = |why: std::io::Error| format!("z3 stopped: {why}");
         let script = format!("(reset)(set-option :timeout {time})\n{text}(check-sat)\n");
-        input.write_all(script.as_bytes()).map_err(failed)?;
-        input.flush().map_err(failed)?;
-        let mut line = String::new();
-        output.read_line(&mut line).map_err(failed)?;
+        let deadline = Duration::from_millis(u64::from(time) + WALL_GRACE_MS);
+        let reply = {
+            let (_, input, rx) = self.process.as_mut().expect("z3 process started");
+            let write_res = input
+                .write_all(script.as_bytes())
+                .and_then(|()| input.flush());
+            match write_res {
+                Ok(()) => match rx.recv_timeout(deadline) {
+                    Ok(Ok(line)) => Ok(Some(line)),
+                    Ok(Err(why)) => Err(format!("z3 read failed: {why}")),
+                    Err(RecvTimeoutError::Timeout) => Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => Err("z3 exited unexpectedly".into()),
+                },
+                Err(why) => Err(format!("z3 write failed: {why}")),
+            }
+        };
+        let line = match reply {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                // z3 hung past the wall-clock deadline; kill it so the next
+                // query starts with a clean process.
+                self.reset_process();
+                self.answers.insert(text, Answer::Unknown);
+                return Ok(Answer::Unknown);
+            }
+            Err(err) => {
+                // Kill and discard the process so no unread output can leak
+                // into a subsequent query.
+                self.reset_process();
+                return Err(err);
+            }
+        };
         let answer = match line.trim() {
             "unsat" => Answer::Holds,
             "sat" => Answer::Fails,
             "unknown" | "timeout" => Answer::Unknown,
-            other => return Err(format!("z3 says `{other}`")),
+            other => {
+                self.reset_process();
+                return Err(format!("unexpected z3 response: `{other}`"));
+            }
         };
-        self.known.insert(text, answer);
+        self.answers.insert(text, answer);
         Ok(answer)
     }
 }
@@ -125,6 +186,22 @@ struct Writer<'a> {
     names: HashMap<Term, String>,
     declared: BTreeSet<String>,
     body: String,
+}
+
+/// Encodes an arbitrary string as a valid SMT-LIB2 quoted symbol (`|...|`),
+/// escaping `|`, `\`, and control characters so symbol names cannot break out.
+fn smt_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('|');
+    for byte in raw.bytes() {
+        if matches!(byte, b'|' | b'\\' | b'"' | b'%' | 0..=0x1f | 0x7f..) {
+            let _ = write!(out, "%{byte:02x}");
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out.push('|');
+    out
 }
 
 fn sort(sort: Sort) -> String {
@@ -161,9 +238,9 @@ impl Writer<'_> {
         let value = match self.terms.node(term) {
             Node::Constant(bits, value) => format!("(_ bv{value} {bits})"),
             Node::Symbol(symbol, _) => {
-                self.declared
-                    .insert(format!("(declare-const |{symbol}| {own})"));
-                format!("|{symbol}|")
+                let sym = smt_quote(symbol);
+                self.declared.insert(format!("(declare-const {sym} {own})"));
+                sym
             }
             Node::Apply(function, args) => {
                 let names: Vec<_> = args.iter().map(|arg| self.names[arg].clone()).collect();
@@ -174,11 +251,11 @@ impl Writer<'_> {
                 match known {
                     Some(value) => value,
                     None => {
-                        let function = format!("|{function:?} {own}|").replace('"', "'");
                         let sorts = args.iter().map(|arg| sort(self.terms.sort(*arg)));
                         let sorts = sorts.collect::<Vec<_>>().join(" ");
                         // The same operation can take several widths.
-                        let function = format!("{}/{sorts}|", function.trim_end_matches('|'));
+                        let raw_name = format!("{function:?} {own}/{sorts}");
+                        let function = smt_quote(&raw_name);
                         self.declared
                             .insert(format!("(declare-fun {function} ({sorts}) {own})"));
                         format!("({function} {})", names.join(" "))

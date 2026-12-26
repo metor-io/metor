@@ -10,7 +10,7 @@ use crate::log::{LogEventExt, LogPort};
 use crate::wasm::WasmError;
 
 use super::Machine;
-use super::value::{fits_at, text};
+use super::value::{fits_at, format_value};
 
 /// Bytes before the records: the length used, and the count dropped.
 pub(super) const HEADER: u32 = 8;
@@ -43,8 +43,8 @@ impl Logs {
         Ok(Self(Arc::new(log)))
     }
 
-    /// Checks a `log` whose buffer starts its system's memory.
-    pub(super) fn alone(log: Log) -> Result<Self, WasmError> {
+    /// Validates a `log` whose buffer starts at offset 0 of its system's memory.
+    pub(super) fn at_start(log: Log) -> Result<Self, WasmError> {
         let heap = log.size.saturating_add(HEADER);
         Self::new(Log { at: 0, ..log }, heap)
     }
@@ -62,13 +62,14 @@ impl Logs {
             return Ok(());
         }
         let used = word(header);
-        port.lost(word(&header[INDEX..]));
+        let dropped = word(&header[INDEX..]);
         if used > *size {
             return Err(WasmError::OutOfBounds {
                 offset: *at,
                 len: used as usize,
             });
         }
+        port.lost(dropped);
         let mut rest = guest.bytes(*at + HEADER, used as usize)?;
         while !rest.is_empty() {
             let site = rest.get(..INDEX).map(word);
@@ -87,12 +88,10 @@ impl Logs {
     }
 }
 
-/// Reads the `u32` that `bytes` starts with.
+/// Reads the little-endian `u32` at the start of `bytes`.
 fn word(bytes: &[u8]) -> u32 {
-    let (word, _) = bytes.split_at(INDEX);
-    word.iter()
-        .rev()
-        .fold(0, |value, byte| (value << 8) | u32::from(*byte))
+    // PANIC Safety: all callers pass a slice of at least `INDEX` (4) bytes.
+    u32::from_le_bytes(bytes[..INDEX].try_into().expect("4 bytes"))
 }
 
 fn line(site: &LogSite, record: &[u8], now: Timestamp) -> LogEvent {
@@ -105,7 +104,7 @@ fn line(site: &LogSite, record: &[u8], now: Timestamp) -> LogEvent {
     let fields = site.fields.iter().map(|field| {
         let value = match &field.value {
             LogValue::Text(text) => text.clone(),
-            LogValue::At(at, ty) => text(ty, &record[*at as usize..]),
+            LogValue::At(at, ty) => format_value(ty, &record[*at as usize..]),
         };
         (field.name.clone().into(), value.into())
     });

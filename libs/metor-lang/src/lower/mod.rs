@@ -26,7 +26,7 @@ use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
 use crate::mir::{Borrow, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Span, StmtKind};
 use crate::types::{
-    F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
+    Dim, F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
     size, struct_layout, union_tag,
 };
 use crate::{mir, types};
@@ -35,7 +35,7 @@ use crate::{mir, types};
 const MAX_COMPARED: u32 = 16;
 
 #[derive(Debug, PartialEq, SalsaValue)]
-pub struct Lowered<'db> {
+pub(crate) struct Lowered<'db> {
     /// Meaningless if the project has errors.
     pub function: Function<'db>,
     pub errors: Vec<Error>,
@@ -166,12 +166,18 @@ pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'d
 pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
     let (params, layout) = system_params(db, def);
     // Any type that lives in memory makes local 0 the address to write to.
-    let mut lower = Lower::new(db, def.file(db), Ty::Tensor(Float::F64, 1));
+    let mut lower = Lower::new(db, def.file(db), Ty::Tensor(Float::F64, Dim::Known(1)));
     lower.borrows = vec![Borrow::Out(layout.size.size)];
     for (param, offset) in params.iter().zip(&layout.offsets) {
         if let Some(default) = &param.default {
             lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
         }
+    }
+    for &(offset, size) in &layout.padding {
+        lower.out.push(Stmt::Zero {
+            at: Place::local(0).at(offset),
+            size,
+        });
     }
     lower.finish(1).function
 }
@@ -183,7 +189,7 @@ pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db
 #[salsa::tracked]
 pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
     let mut lower = Lower::new(db, def.file(db), Ty::None);
-    let defaults: Vec<_> = match def.head(db) {
+    match def.head(db) {
         Head::Const { .. } => {
             lower.constant(def, None, true);
             if lower.circular {
@@ -193,22 +199,29 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
             return lower.finish(0);
         }
         Head::Function(_) => {
-            let Some(instance) = checked_as(db, def).first() else {
-                return lower.finish(0);
-            };
-            let params = signature(db, *instance).params.iter();
-            params.map(|param| (&param.default, &param.ty)).collect()
+            for instance in checked_as(db, def) {
+                let params = signature(db, *instance).params.clone();
+                let before = lower.errors.len();
+                for param in &params {
+                    if let Some(default) = &param.default {
+                        let to = lower.temp(&param.ty);
+                        lower.lower_into(default, &param.ty, &to);
+                    }
+                }
+                if lower.errors.len() > before {
+                    break;
+                }
+            }
         }
         Head::Alias(_) => return lower.finish(0),
         Head::Class(_) => {
-            let fields = class(db, def).fields.iter();
-            fields.map(|field| (&field.default, &field.ty)).collect()
-        }
-    };
-    for (default, ty) in defaults {
-        if let Some(default) = default {
-            let to = lower.temp(ty);
-            lower.lower_into(default, ty, &to);
+            let fields = class(db, def).fields.clone();
+            for field in &fields {
+                if let Some(default) = &field.default {
+                    let to = lower.temp(&field.ty);
+                    lower.lower_into(default, &field.ty, &to);
+                }
+            }
         }
     }
     lower.finish(0)
@@ -408,7 +421,7 @@ struct Lower<'db> {
     flow: Flow,
     /// Per enclosing loop, what is known where it ends.
     loops: Vec<Flow>,
-    /// Constants being expanded, to catch one that needs itself.
+    /// Constants or default-argument definitions currently being expanded.
     expanding: Vec<Def<'db>>,
     /// Whether one did, which `elsewhere` would otherwise hide.
     circular: bool,
@@ -418,6 +431,9 @@ struct Lower<'db> {
     instances: Vec<Instance<'db>>,
     /// What `probe` found, by where the expression is in memory.
     probed: HashMap<(usize, Span), Ty<'db>>,
+    /// Canonical dummy local per symbolic size parameter name (`N`), so
+    /// `a[len(a)]` compares equal during generic body checking.
+    symbolic_dims: HashMap<String, u32>,
 }
 
 impl<'db> Lower<'db> {
@@ -447,6 +463,7 @@ impl<'db> Lower<'db> {
             generics: Vec::new(),
             instances: Vec::new(),
             probed: HashMap::new(),
+            symbolic_dims: HashMap::new(),
         };
         if !matches!(returns, Ty::None | Ty::Error) && lower.scalar_of(&returns).is_none() {
             lower.local(Local::Pointer);
@@ -662,18 +679,25 @@ fn payload<'a, 'db>(ty: &'a Ty<'db>) -> &'a Ty<'db> {
 
 /// Storing and reading.
 impl<'db> Lower<'db> {
-    /// Lowers `expr` as a `ty` into `to`, which nothing in `expr` reads.
-    fn lower_into(&mut self, expr: &syntax::Expr, ty: &Ty<'db>, to: &Place) {
+    /// Lowers `expr` as a `ty` into `to` (which nothing in `expr` may read).
+    /// Returns `true` if `ty` is `Option<T>` and `expr` is statically known to
+    /// produce `Some`.
+    fn lower_into(&mut self, expr: &syntax::Expr, ty: &Ty<'db>, to: &Place) -> bool {
         // Each arm may be a `T` or `None`, so each converts on its own.
         if let ExprKind::If { test, then, orelse } = &expr.kind {
-            return self.branch(
+            let mut then_present = false;
+            let mut else_present = false;
+            self.branch(
                 test,
-                |l| l.lower_into(then, ty, to),
-                |l| l.lower_into(orelse, ty, to),
+                |l| then_present = l.lower_into(then, ty, to),
+                |l| else_present = l.lower_into(orelse, ty, to),
             );
+            return then_present && else_present;
         }
         let value = self.value(expr, Some(payload(ty)), Some(to));
+        let present = matches!(ty, Ty::Option(_)) && value.ty == *payload(ty);
         self.store(to, ty, value, expr.span);
+        present
     }
 
     /// Lowers an `if` whose arms change nothing that is known.

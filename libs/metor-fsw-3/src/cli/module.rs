@@ -331,9 +331,9 @@ pub fn render(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
     render_template("module", TEMPLATE, view(pack, def, true)?)
 }
 
-/// Renders `<module>/__init__.py` for a pack compiled from Python, which has
-/// no native library.
-pub(super) fn render_compiled(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
+/// Renders `<module>/__init__.py` for a WASM-only pack (without a native
+/// library).
+pub(super) fn render_wasm_only(pack: &PackRef, def: &PackDef) -> Result<String, PackDevError> {
     render_template("module", TEMPLATE, view(pack, def, false)?)
 }
 

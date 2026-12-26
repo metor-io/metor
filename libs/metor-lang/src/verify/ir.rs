@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Type {
+pub(super) enum Type {
     Void,
     Int(u32),
     Float,
@@ -17,7 +17,7 @@ pub enum Type {
 }
 
 impl Type {
-    pub fn bits(&self) -> Result<u32, String> {
+    pub(super) fn bits(&self) -> Result<u32, String> {
         Ok(match self {
             Type::Int(bits) => *bits,
             Type::Float => 32,
@@ -28,7 +28,7 @@ impl Type {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Operand {
+pub(super) enum Operand {
     Register(String),
     Constant {
         bits: u32,
@@ -41,7 +41,7 @@ pub enum Operand {
 
 /// A parameter or argument, and how it is extended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Passed<T> {
+pub(super) struct Passed<T> {
     pub ty: Type,
     /// `signext`, `zeroext`, or nothing.
     pub extension: String,
@@ -49,7 +49,7 @@ pub struct Passed<T> {
 }
 
 #[derive(Clone, Debug)]
-pub enum Instruction {
+pub(super) enum Instruction {
     /// Its type and alignment.
     Alloca(Type, u32),
     Load(Type, Operand, u32),
@@ -76,28 +76,29 @@ pub enum Instruction {
 }
 
 #[derive(Clone, Debug)]
-pub struct Block {
+pub(super) struct Block {
     pub label: String,
     /// Each with the register it sets.
     pub instructions: Vec<(Option<String>, Instruction)>,
 }
 
 #[derive(Clone, Debug)]
-pub struct Function {
+pub(super) struct Function {
     pub name: String,
+    pub internal: bool,
     pub params: Vec<Passed<String>>,
     pub attributes: Vec<String>,
     pub blocks: Vec<Block>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Module {
+pub(super) struct Module {
     pub functions: Vec<Function>,
     /// Those without a body.
     pub declared: HashSet<String>,
 }
 
-pub fn parse(text: &str) -> Result<Module, String> {
+pub(super) fn parse(text: &str) -> Result<Module, String> {
     let mut groups = HashMap::new();
     for line in text.lines().filter(|line| line.starts_with("attributes ")) {
         let mut line = Line::new(line)?;
@@ -150,7 +151,7 @@ type Groups = HashMap<String, Vec<String>>;
 
 fn header(line: &mut Line<'_>, groups: &Groups) -> Result<Function, String> {
     line.expect("define")?;
-    line.eat("internal");
+    let internal = line.eat("internal");
     line.eat("dso_local");
     line.expect("i32")?;
     let name = line.name('@')?;
@@ -172,6 +173,7 @@ fn header(line: &mut Line<'_>, groups: &Groups) -> Result<Function, String> {
     line.end()?;
     Ok(Function {
         name,
+        internal,
         params,
         attributes,
         blocks: Vec::new(),
@@ -180,11 +182,19 @@ fn header(line: &mut Line<'_>, groups: &Groups) -> Result<Function, String> {
 
 fn blocks(lines: &[&str], groups: &Groups) -> Result<Vec<Block>, String> {
     let mut blocks: Vec<Block> = Vec::new();
-    for text in lines.iter().filter(|line| !line.is_empty()) {
+    for text in lines.iter().filter(|line| !line.trim().is_empty()) {
+        if text.trim_start().starts_with(';') {
+            continue;
+        }
         if !text.starts_with(' ') {
-            let label = text.split(':').next().unwrap_or_default();
+            let Some((label, _)) = text.split_once(':') else {
+                return Err(format!(
+                    "expected block label ending with `:`, found `{text}`"
+                ));
+            };
+            let label = unescape_llvm_name(label.trim_matches('"'))?;
             blocks.push(Block {
-                label: label.trim_matches('"').into(),
+                label,
                 instructions: Vec::new(),
             });
             continue;
@@ -387,12 +397,16 @@ impl<'a> Line<'a> {
         }
     }
 
-    /// A name after `sigil`, without it.
+    /// A name after `sigil`, unquoted and with LLVM `\XX` hex escapes decoded.
     fn name(&mut self, sigil: char) -> Result<String, String> {
         let word = self.word()?;
         let name = word.strip_prefix(sigil);
         let name = name.ok_or_else(|| format!("`{word}` is not a name"))?;
-        Ok(name.trim_matches('"').into())
+        if let Some(quoted) = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            unescape_llvm_name(quoted)
+        } else {
+            Ok(name.into())
+        }
     }
 
     fn ty(&mut self) -> Result<Type, String> {
@@ -463,23 +477,65 @@ impl<'a> Line<'a> {
                 let value: i128 = number.parse().map_err(|_| bad())?;
                 value as u64 & (u64::MAX >> (64 - bits))
             }
-            (Type::Float | Type::Double, number) => {
-                // Hexadecimal is always the bits of a double.
+            (Type::Float, number) => match number.strip_prefix("0x") {
+                Some(hex) => {
+                    let value = f64::from_bits(u64::from_str_radix(hex, 16).map_err(|_| bad())?);
+                    let value = if value.is_nan() {
+                        f32::NAN
+                    } else {
+                        value as f32
+                    };
+                    value.to_bits().into()
+                }
+                None => {
+                    let value: f32 = number.parse().map_err(|_| bad())?;
+                    let value = if value.is_nan() { f32::NAN } else { value };
+                    value.to_bits().into()
+                }
+            },
+            (Type::Double, number) => {
                 let value = match number.strip_prefix("0x") {
                     Some(hex) => f64::from_bits(u64::from_str_radix(hex, 16).map_err(|_| bad())?),
                     None => number.parse().map_err(|_| bad())?,
                 };
-                // Which NaN it is means nothing.
                 let value = if value.is_nan() { f64::NAN } else { value };
-                match ty {
-                    Type::Double => value.to_bits(),
-                    _ => (value as f32).to_bits().into(),
-                }
+                value.to_bits()
             }
             _ => return Err(bad()),
         };
         Ok(Operand::Constant { bits, value })
     }
+}
+
+/// Decodes `\XX` two-hex-digit byte escapes in quoted LLVM IR identifiers
+/// (used by LLVM for non-ASCII UTF-8 bytes and special characters).
+fn unescape_llvm_name(raw: &str) -> Result<String, String> {
+    if !raw.contains('\\') {
+        return Ok(raw.into());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+                .ok_or_else(|| format!("invalid escape in LLVM name `{raw}`"))?;
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("non-UTF-8 LLVM name `{raw}`"))
 }
 
 /// The attributes at the end of a header or a call.

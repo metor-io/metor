@@ -1,11 +1,10 @@
-//! Memory that knows who may use it.
+//! Memory model that tracks borrows and byte-level initialization.
 //!
-//! Every address remembers the value it points into and the borrow it came
-//! through. Using it for anything else is a [`Fault`], even where the bytes at
-//! the address belong to something. The rules are a small part of Tree
-//! Borrows, which Miri uses for Rust: the borrows of a value form a tree, and
-//! an access through one of them ends those it conflicts with, unless a call
-//! still relies on them.
+//! Every address carries an allocation and borrow tag. Accessing memory
+//! outside the allocation, reading uninitialized bytes, or violating borrow
+//! aliasing rules returns a [`Fault`]. Borrow rules follow a minimal subset of
+//! Tree Borrows: borrows form a tree, and conflicting accesses invalidate
+//! sibling borrows unless a live call holds a protector on them.
 
 use std::collections::BTreeMap;
 
@@ -13,32 +12,32 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fault(pub String);
 
-pub fn fault<T>(message: impl Into<String>) -> Result<T, Fault> {
+pub(super) fn fault<T>(message: impl Into<String>) -> Result<T, Fault> {
     Err(Fault(message.into()))
 }
 
 /// Which value an address points into, and the borrow it came through. Borrow
 /// 0 is the value's owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Origin {
+pub(super) struct Origin {
     value: u32,
     borrow: u32,
 }
 
 /// An address. Without an origin nothing can be read there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Address {
+pub(super) struct Address {
     pub at: u64,
     pub origin: Option<Origin>,
 }
 
 impl Address {
-    pub const NULL: Address = Address {
+    pub(super) const NULL: Address = Address {
         at: 0,
         origin: None,
     };
 
-    pub fn offset(self, by: u64) -> Address {
+    pub(super) fn offset(self, by: u64) -> Address {
         Address {
             at: self.at.wrapping_add(by),
             ..self
@@ -48,7 +47,7 @@ impl Address {
 
 /// What a borrow allows until something conflicts with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
+pub(super) enum Access {
     /// Reading, while nothing writes.
     Shared,
     /// Anything, while nothing else reads or writes.
@@ -79,7 +78,7 @@ struct Value {
 
 /// Every value there is or was.
 #[derive(Default)]
-pub struct Memory {
+pub(super) struct Memory {
     values: Vec<Value>,
     borrows: u32,
     /// Where the next value goes.
@@ -92,7 +91,7 @@ const FIRST: u64 = 1 << 32;
 
 impl Memory {
     /// Makes a value of `size` bytes, which nothing has written yet.
-    pub fn make(&mut self, name: impl Into<String>, size: u32) -> Address {
+    pub(super) fn make(&mut self, name: impl Into<String>, size: u32) -> Address {
         let base = self.next.max(FIRST);
         self.next = (base + u64::from(size) + GAP).next_multiple_of(GAP);
         self.values.push(Value {
@@ -114,7 +113,7 @@ impl Memory {
     }
 
     /// Ends a value, and with it every address into it.
-    pub fn end(&mut self, address: Address) {
+    pub(super) fn end(&mut self, address: Address) {
         if let Some(origin) = address.origin {
             let value = &mut self.values[origin.value as usize];
             value.live = false;
@@ -189,7 +188,7 @@ impl Memory {
     }
 
     /// Borrows `size` bytes for a call, or until something conflicts.
-    pub fn borrow(
+    pub(super) fn borrow(
         &mut self,
         address: Address,
         size: u64,
@@ -216,7 +215,7 @@ impl Memory {
     }
 
     /// Lets other accesses end a borrow, once its call has returned.
-    pub fn release(&mut self, address: Address) {
+    pub(super) fn release(&mut self, address: Address) {
         let Some(origin) = address.origin else { return };
         let mut borrows = self.values[origin.value as usize].borrows.iter_mut();
         if let Some(borrow) = borrows.find(|borrow| borrow.id == origin.borrow) {
@@ -225,12 +224,12 @@ impl Memory {
     }
 
     /// Counts bytes as changed.
-    pub fn change(&mut self, address: Address, size: u64) -> Result<(), Fault> {
+    pub(super) fn change(&mut self, address: Address, size: u64) -> Result<(), Fault> {
         self.access(address, size, Access::Exclusive).map(|_| ())
     }
 
     /// Makes bytes unwritten again.
-    pub fn forget(&mut self, address: Address, size: u64) -> Result<(), Fault> {
+    pub(super) fn forget(&mut self, address: Address, size: u64) -> Result<(), Fault> {
         let (value, at) = self.access(address, size, Access::Exclusive)?;
         value.written[at..at + size as usize].fill(false);
         value.drop_origins(at as u64, size);
@@ -238,7 +237,7 @@ impl Memory {
     }
 
     /// Reads up to 8 bytes, and the origin if they are an address.
-    pub fn read(&mut self, address: Address, size: u32) -> Result<Address, Fault> {
+    pub(super) fn read(&mut self, address: Address, size: u32) -> Result<Address, Fault> {
         let (value, at) = self.access(address, size.into(), Access::Shared)?;
         let range = at..at + size as usize;
         if !value.written[range.clone()].iter().all(|written| *written) {
@@ -256,7 +255,7 @@ impl Memory {
         })
     }
 
-    pub fn write(&mut self, address: Address, size: u32, new: Address) -> Result<(), Fault> {
+    pub(super) fn write(&mut self, address: Address, size: u32, new: Address) -> Result<(), Fault> {
         let (value, at) = self.access(address, size.into(), Access::Exclusive)?;
         let range = at..at + size as usize;
         value.bytes[range.clone()].copy_from_slice(&new.at.to_le_bytes()[..size as usize]);
@@ -269,7 +268,7 @@ impl Memory {
     }
 
     /// Copies bytes, which may overlap, and what is known about them.
-    pub fn copy(&mut self, to: Address, from: Address, size: u64) -> Result<(), Fault> {
+    pub(super) fn copy(&mut self, to: Address, from: Address, size: u64) -> Result<(), Fault> {
         let len = size as usize;
         let (value, at) = self.access(from, size, Access::Shared)?;
         let bytes = value.bytes[at..at + len].to_vec();
@@ -287,7 +286,7 @@ impl Memory {
         Ok(())
     }
 
-    pub fn fill(&mut self, address: Address, bytes: &[u8]) -> Result<(), Fault> {
+    pub(super) fn fill(&mut self, address: Address, bytes: &[u8]) -> Result<(), Fault> {
         let size = bytes.len() as u64;
         let (value, at) = self.access(address, size, Access::Exclusive)?;
         value.bytes[at..at + bytes.len()].copy_from_slice(bytes);
@@ -296,56 +295,68 @@ impl Memory {
         Ok(())
     }
 
-    /// Bytes as a host sees them, or `None` for each that nothing wrote.
-    pub fn look(&self, address: Address, size: usize) -> Vec<Option<u8>> {
+    /// Bytes as a host sees them, or `None` for each byte that was never written.
+    pub(super) fn look(&self, address: Address, size: usize) -> Vec<Option<u8>> {
         let Some(origin) = address.origin else {
             return Vec::new();
         };
-        let value = &self.values[origin.value as usize];
-        let start = (address.at - value.base) as usize;
-        let range = start..start + size;
-        let bytes = value.bytes[range.clone()].iter();
-        let written = value.written[range].iter();
+        let Some(value) = self.values.get(origin.value as usize) else {
+            return Vec::new();
+        };
+        let Some(offset) = address.at.checked_sub(value.base) else {
+            return Vec::new();
+        };
+        let Ok(start) = usize::try_from(offset) else {
+            return Vec::new();
+        };
+        let Some(end) = start.checked_add(size) else {
+            return Vec::new();
+        };
+        let (Some(bytes), Some(written)) =
+            (value.bytes.get(start..end), value.written.get(start..end))
+        else {
+            return Vec::new();
+        };
         bytes
-            .zip(written)
+            .iter()
+            .zip(written.iter())
             .map(|(byte, written)| written.then_some(*byte))
             .collect()
     }
 
-    /// Drops borrows that nothing can use, given every address held outside
-    /// memory.
-    pub fn sweep(&mut self, held: impl Iterator<Item = Address>) {
+    /// Drops borrows that no live register or stored pointer can reach.
+    pub(super) fn sweep(&mut self, held: impl Iterator<Item = Address>) {
         let inside = self.values.iter().flat_map(|value| value.origins.values());
         let all = held.filter_map(|address| address.origin);
-        let mut used: Vec<u32> = all.chain(inside.copied()).map(|o| o.borrow).collect();
-        used.sort_unstable();
-        used.dedup();
+        let mut used: std::collections::HashSet<u32> =
+            all.chain(inside.copied()).map(|o| o.borrow).collect();
         for value in &mut self.values {
-            // A parent comes before its children, so one pass finds them all.
-            for i in (0..value.borrows.len()).rev() {
-                let Borrow {
-                    id, parent, held, ..
-                } = value.borrows[i];
-                if held || used.binary_search(&id).is_ok() {
-                    if let Err(at) = used.binary_search(&parent) {
-                        used.insert(at, parent);
-                    }
-                } else {
-                    value.borrows.remove(i);
+            // Parents precede children, so a reverse scan marks all live ancestors in O(n).
+            let mut keep = vec![false; value.borrows.len()];
+            for (i, borrow) in value.borrows.iter().enumerate().rev() {
+                if borrow.held || used.contains(&borrow.id) {
+                    keep[i] = true;
+                    used.insert(borrow.parent);
                 }
             }
+            let mut idx = 0;
+            value.borrows.retain(|_| {
+                let retain = keep[idx];
+                idx += 1;
+                retain
+            });
         }
     }
 
     /// Ends every borrow, after a call that stopped before it could.
-    pub fn abandon(&mut self) {
+    pub(super) fn abandon(&mut self) {
         for value in &mut self.values {
             value.borrows.clear();
         }
     }
 
     /// How many borrows there are, for deciding when to [`sweep`](Self::sweep).
-    pub fn borrowed(&self) -> usize {
+    pub(super) fn borrowed(&self) -> usize {
         self.values.iter().map(|value| value.borrows.len()).sum()
     }
 }

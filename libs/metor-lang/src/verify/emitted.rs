@@ -16,26 +16,28 @@ use crate::native::STACK_OVERFLOW;
 use crate::types::Float;
 
 /// What a call of another function in the module returns through memory.
-pub type Results = HashMap<String, Option<Scalar>>;
+pub(super) type Results = HashMap<String, Option<Scalar>>;
 
-pub struct Context<'a, 'db> {
+pub(super) struct Context<'a, 'db> {
     pub module: &'a Module,
     /// The MIR it came from.
     pub from: &'a mir::Function<'db>,
     pub is_step: bool,
+    /// Whether this target's C ABI extends narrow integer parameters.
+    pub extends: bool,
     /// Every function that has a body.
     pub results: &'a Results,
-    /// nox's functions, in the order of the host's table.
+    /// `nox` kernels in the order of the host's table.
     pub kernels: &'a [String],
 }
 
-pub struct Emitted {
+pub(super) struct Emitted {
     pub behavior: Behavior,
     /// What has to be true at the end of each path, or LLVM may do anything.
     pub required: Vec<(Vec<Term>, Term)>,
 }
 
-pub fn walk(
+pub(super) fn walk(
     terms: &mut Terms,
     function: &Function,
     context: &Context<'_, '_>,
@@ -59,6 +61,7 @@ pub fn walk(
         fixed: HashMap::new(),
         values: HashMap::new(),
         slots: Vec::new(),
+        slot_aligns: Vec::new(),
         arrivals: HashMap::new(),
         reached: HashSet::new(),
         done: HashSet::new(),
@@ -87,17 +90,21 @@ pub fn walk(
     let needs_stack = needs_stack
         .clone()
         .any(|l| matches!(l, Local::Memory { .. }));
-    if (needs_stack || calls(function, context)) && !walk.checked {
-        return Err("it does not check that the stack has room".into());
+    if (needs_stack || calls(function)) && !walk.checked {
+        return Err("missing stack overflow check".into());
     }
     Ok(walk.emitted)
 }
 
-fn calls(function: &Function, context: &Context<'_, '_>) -> bool {
+fn calls(function: &Function) -> bool {
     let mut all = function.blocks.iter().flat_map(|block| &block.instructions);
-    all.any(|(_, instruction)| {
-        matches!(instruction, Instruction::Call { callee: Operand::Global(name), .. }
-            if context.results.contains_key(name))
+    all.any(|(_, instruction)| match instruction {
+        Instruction::Call {
+            callee: Operand::Global(name),
+            ..
+        } => !name.starts_with("llvm."),
+        Instruction::Call { .. } => true,
+        _ => false,
     })
 }
 
@@ -146,6 +153,8 @@ struct Walk<'a, 'db> {
     values: HashMap<(u32, String), Term>,
     /// The address of each local's slot.
     slots: Vec<Term>,
+    /// The declared alignment of each local's `alloca`.
+    slot_aligns: Vec<u32>,
     /// The states that go to each block, and the blocks they come from.
     arrivals: HashMap<usize, Vec<(State, String)>>,
     /// The loops that are reached.
@@ -166,8 +175,22 @@ impl Walk<'_, '_> {
     /// Checks a function's parameters, and names their values as MIR does.
     fn params(&mut self, function: &Function) -> Result<(), String> {
         let from = self.context.from;
-        if function.attributes != ["nounwind"] {
-            return Err(format!("it is {:?}", function.attributes));
+        let has_memory = from
+            .locals
+            .iter()
+            .any(|local| matches!(local, Local::Memory { .. }));
+        let mut expected_attrs: Vec<&str> = if has_memory {
+            vec!["noinline", "nounwind"]
+        } else {
+            vec!["nounwind"]
+        };
+        expected_attrs.sort_unstable();
+        let mut actual_attrs: Vec<&str> = function.attributes.iter().map(String::as_str).collect();
+        actual_attrs.sort_unstable();
+        if actual_attrs != expected_attrs {
+            return Err(format!(
+                "unexpected function attributes: expected {expected_attrs:?}, found {actual_attrs:?}"
+            ));
         }
         let mut expected = vec![("host".to_owned(), Type::Pointer, None)];
         if from.result.is_some() && !self.context.is_step {
@@ -184,9 +207,16 @@ impl Walk<'_, '_> {
             return Err("it takes other parameters".into());
         }
         for (param, (name, ty, scalar)) in function.params.iter().zip(expected) {
-            let extends = scalar.is_none_or(|scalar| can_extend(scalar, &param.extension));
+            let extends = scalar.is_none_or(|scalar| {
+                can_extend(
+                    scalar,
+                    &param.extension,
+                    function.internal,
+                    self.context.extends,
+                )
+            });
             if param.ty != ty || !extends {
-                return Err(format!("`{name}` has another type"));
+                return Err(format!("`{name}` has unexpected type or extension"));
             }
             let term = self.terms.symbol(name.clone(), Sort::Bits(ty.bits()?));
             if name == "out" {
@@ -323,7 +353,7 @@ impl Walk<'_, '_> {
                     if let Operand::Global(name) = callee
                         && name.starts_with("llvm.")
                     {
-                        self.intrinsic(&mut state, name, args)?
+                        self.intrinsic(&mut state, name, result, extension, args, attributes)?
                     } else {
                         let result = (result, extension.as_str());
                         self.call(&mut state, result, callee, args, attributes)?
@@ -371,7 +401,7 @@ impl Walk<'_, '_> {
                 }
                 Instruction::Return(status) => {
                     let status = self.value(&state, status)?;
-                    let out = self.out.map(|_| self.result(&state));
+                    let out = state.out;
                     self.exit(state, End::Return { status, out });
                     return Ok(());
                 }
@@ -385,13 +415,6 @@ impl Walk<'_, '_> {
             }
         }
         Err("a block does not end".into())
-    }
-
-    /// What the function has left for its caller. It is one more local.
-    fn result(&mut self, state: &State) -> Term {
-        let count = self.context.from.locals.len();
-        let unset = self.terms.symbol("no result", Sort::Bits(1));
-        state.locals.get(count).copied().unwrap_or(unset)
     }
 
     fn alloca(
@@ -414,11 +437,17 @@ impl Walk<'_, '_> {
             Local::Scalar(Scalar::Bool) => *ty == Type::Int(8),
             Local::Scalar(scalar) => *ty == type_of(*scalar),
         };
-        if !suits || !state.path.is_empty() || state.from != 0 {
+        if !suits
+            || align == 0
+            || !align.is_power_of_two()
+            || !state.path.is_empty()
+            || state.from != 0
+        {
             return Err(format!("the slot of local {at} is wrong"));
         }
         let term = slot(self.terms, at);
         self.slots.push(term);
+        self.slot_aligns.push(align);
         self.fixed
             .insert(to.ok_or("a slot has no name")?.clone(), term);
         Ok(())
@@ -431,32 +460,61 @@ impl Walk<'_, '_> {
             if self.terms.bits(value) != ty.bits()? {
                 return Err("a slot is read as another type".into());
             }
+            if align > self.slot_aligns[slot] {
+                return Err(format!(
+                    "slot load alignment {align} exceeds alloca alignment {}",
+                    self.slot_aligns[slot]
+                ));
+            }
             return Ok(value);
         }
         let host = self.host();
-        for (offset, name) in [(0, "stack"), (8, "log"), (16, "kernels")] {
+        for (offset, name, expected_ty) in [
+            (0, "stack", Type::Int(ADDRESS)),
+            (8, "log", Type::Pointer),
+            (16, "kernels", Type::Pointer),
+        ] {
             let by = self.terms.constant(ADDRESS, offset);
-            if self.terms.prim(Prim::Add, &[host, by]) == at && ty.bits()? == ADDRESS {
+            if self.terms.prim(Prim::Add, &[host, by]) == at {
+                if *ty != expected_ty {
+                    return Err(format!(
+                        "context field `{name}` loaded with wrong type `{ty:?}`"
+                    ));
+                }
+                if align > 8 {
+                    return Err(format!(
+                        "context field `{name}` loaded with alignment {align} > 8"
+                    ));
+                }
                 return Ok(self.terms.symbol(name, Sort::Bits(ADDRESS)));
             }
         }
         let table = self.terms.symbol("kernels", Sort::Bits(ADDRESS));
         for i in 0..self.context.kernels.len() {
             let by = self.terms.constant(ADDRESS, 8 * i as u64);
-            if self.terms.prim(Prim::Add, &[table, by]) == at && *ty == Type::Pointer {
+            if self.terms.prim(Prim::Add, &[table, by]) == at {
+                if *ty != Type::Pointer {
+                    return Err(format!("kernel table slot loaded with wrong type `{ty:?}`"));
+                }
+                if align > 8 {
+                    return Err(format!(
+                        "kernel table slot loaded with alignment {align} > 8"
+                    ));
+                }
                 return Ok(self.terms.symbol(format!("kernel{i}"), Sort::Bits(ADDRESS)));
             }
         }
         if align != 1 {
-            return Err(format!("it reads an address as a multiple of {align}"));
+            return Err(format!("load alignment must be 1, got {align}"));
         }
         if self.out == Some(at) {
-            return Err("it reads its result".into());
+            return Err("function reads its own out pointer".into());
         }
         let value = self.terms.load(ty.bits()?, state.memory, at);
         self.emitted.behavior.reads.push(Read {
             from: state.from,
             path: state.path.clone(),
+            memory: state.memory,
             at,
             value,
         });
@@ -477,15 +535,20 @@ impl Walk<'_, '_> {
             if self.terms.bits(state.locals[slot]) != ty.bits()? {
                 return Err("a slot is written as another type".into());
             }
+            if align > self.slot_aligns[slot] {
+                return Err(format!(
+                    "slot store alignment {align} exceeds alloca alignment {}",
+                    self.slot_aligns[slot]
+                ));
+            }
             state.locals[slot] = value;
             return Ok(());
         }
         if align != 1 {
-            return Err(format!("it writes an address as a multiple of {align}"));
+            return Err(format!("store alignment must be 1, got {align}"));
         }
         if self.out == Some(at) {
-            state.locals.truncate(self.context.from.locals.len());
-            state.locals.push(value);
+            state.out = Some(value);
             return Ok(());
         }
         let args = vec![state.memory, at, value];
@@ -613,51 +676,100 @@ impl Walk<'_, '_> {
         &mut self,
         state: &mut State,
         name: &str,
+        result: &Type,
+        extension: &str,
         args: &[Passed<Operand>],
+        attributes: &[String],
     ) -> Result<Option<Term>, String> {
-        let mut values = Vec::new();
+        if !attributes.is_empty() || !extension.is_empty() {
+            return Err(format!(
+                "intrinsic `{name}` has unexpected attributes `{attributes:?}` / `{extension}`"
+            ));
+        }
+        let mut values = Vec::with_capacity(args.len());
         for arg in args {
             if !matches!(arg.extension.as_str(), "" | "align 1") {
-                return Err(format!("`{name}` promises `{}`", arg.extension));
+                return Err(format!("intrinsic `{name}` promises `{}`", arg.extension));
             }
             values.push(self.value(state, &arg.value)?);
         }
         let float = |name: &str| match name {
-            "f32" => Ok(Float::F32),
-            "f64" => Ok(Float::F64),
-            _ => Err(format!("`{name}` is not known")),
+            "f32" => Ok((Float::F32, Type::Float)),
+            "f64" => Ok((Float::F64, Type::Double)),
+            _ => Err(format!("unknown float intrinsic `{name}`")),
         };
         let mut parts = name.split('.').skip(1);
         let mut part = || parts.next().unwrap_or_default();
         let prim = match (part(), part(), part(), part(), part()) {
-            ("frameaddress", "p0", "", ..) if self.terms.value(values[0]) == Some(0) => {
+            ("frameaddress", "p0", "", ..) => {
+                if *result != Type::Pointer
+                    || values.len() != 1
+                    || self.terms.value(values[0]) != Some(0)
+                {
+                    return Err(format!("invalid `{name}` call"));
+                }
                 return Ok(Some(self.terms.symbol("frame", Sort::Bits(ADDRESS))));
             }
-            ("memmove", "p0", "p0", "i64", "") if self.terms.value(values[3]) == Some(0) => {
+            ("memmove", "p0", "p0", "i64", "") => {
+                if *result != Type::Void
+                    || values.len() != 4
+                    || self.terms.value(values[3]) != Some(0)
+                {
+                    return Err(format!("invalid `{name}` call"));
+                }
                 let args = vec![state.memory, values[0], values[1], values[2]];
                 state.memory = self.terms.change(F::Move, args);
                 return Ok(None);
             }
-            ("memset", "p0", "i64", "", _)
-                if self.terms.value(values[1]) == Some(0)
-                    && self.terms.value(values[3]) == Some(0) =>
-            {
+            ("memset", "p0", "i64", "", _) => {
+                if *result != Type::Void
+                    || values.len() != 4
+                    || self.terms.value(values[1]) != Some(0)
+                    || self.terms.value(values[3]) != Some(0)
+                {
+                    return Err(format!("invalid `{name}` call"));
+                }
                 let args = vec![state.memory, values[0], values[2]];
                 state.memory = self.terms.change(F::Zero, args);
                 return Ok(None);
             }
-            ("sqrt", ty, "", ..) => Prim::FSqrt(float(ty)?),
-            ("minimum", ty, "", ..) => Prim::FMin(float(ty)?),
-            ("maximum", ty, "", ..) => Prim::FMax(float(ty)?),
+            ("sqrt", ty, "", ..) => {
+                let (fl, expected_ty) = float(ty)?;
+                if *result != expected_ty || values.len() != 1 {
+                    return Err(format!("invalid `{name}` call"));
+                }
+                Prim::FSqrt(fl)
+            }
+            ("minimum", ty, "", ..) => {
+                let (fl, expected_ty) = float(ty)?;
+                if *result != expected_ty || values.len() != 2 {
+                    return Err(format!("invalid `{name}` call"));
+                }
+                Prim::FMin(fl)
+            }
+            ("maximum", ty, "", ..) => {
+                let (fl, expected_ty) = float(ty)?;
+                if *result != expected_ty || values.len() != 2 {
+                    return Err(format!("invalid `{name}` call"));
+                }
+                Prim::FMax(fl)
+            }
             (how @ ("fptosi" | "fptoui"), "sat", to, from, "") => {
-                let bits = to.strip_prefix('i').and_then(|bits| bits.parse().ok());
-                let bits = bits.ok_or("a conversion has no type")?;
+                let bits: u32 = to
+                    .strip_prefix('i')
+                    .and_then(|bits| bits.parse().ok())
+                    .filter(|b| matches!(b, 8 | 16 | 32 | 64))
+                    .ok_or("invalid integer width in saturating float conversion")?;
+                let (fl, _) = float(from)?;
+                if *result != Type::Int(bits) || values.len() != 1 {
+                    return Err(format!("invalid `{name}` call"));
+                }
                 match how {
-                    "fptosi" => Prim::FToS(float(from)?, bits),
-                    _ => Prim::FToU(float(from)?, bits),
+                    "fptosi" => Prim::FToS(fl, bits),
+                    _ => Prim::FToU(fl, bits),
                 }
             }
-            _ => return Err(format!("`{name}` is not known")),
+            _ => return Err(format!("unknown intrinsic `{name}`")),
         };
         Ok(Some(self.terms.prim(prim, &values)))
     }
@@ -673,8 +785,10 @@ impl Walk<'_, '_> {
         if let Operand::Global(name) = callee
             && let Some(returns) = self.context.results.get(name)
         {
-            if !attributes.is_empty() || !result.1.is_empty() {
-                return Err(format!("the call of `{name}` promises {attributes:?}"));
+            if !attributes.is_empty() || !result.1.is_empty() || *result.0 != Type::Int(32) {
+                return Err(format!(
+                    "call to `{name}` has unexpected return type/attributes"
+                ));
             }
             return self.call_own(state, name, *returns, args).map(Some);
         }
@@ -721,10 +835,21 @@ impl Walk<'_, '_> {
         let functions = &self.context.module.functions;
         let function = functions.iter().find(|function| function.name == name);
         let params = &function.ok_or("a call goes nowhere")?.params;
-        // LLVM has checked the types.
-        let same = args.iter().zip(params);
-        if !same.into_iter().all(|(a, b)| a.extension == b.extension) {
-            return Err(format!("`{name}` is passed something in another way"));
+        if args.len() != params.len() {
+            return Err(format!(
+                "call to `{name}` passes {} arguments, expected {}",
+                args.len(),
+                params.len()
+            ));
+        }
+        if !args
+            .iter()
+            .zip(params)
+            .all(|(a, b)| a.ty == b.ty && a.extension == b.extension)
+        {
+            return Err(format!(
+                "call to `{name}` has mismatched argument type or extension"
+            ));
         }
         let host = self.host();
         let mut args = args.iter().map(|arg| &arg.value);
@@ -758,7 +883,9 @@ impl Walk<'_, '_> {
         Ok(self.terms.call(name, Effect::Status, &values))
     }
 
-    /// Whether `test` is that the stack has room for this function's values.
+    /// Verifies that `test` checks the stack has room for this function's frame:
+    /// `frame >= limit` (when `frame_size == 0`) or
+    /// `frame >= limit && frame - limit >= frame_size` (avoiding `limit + frame_size` wrap).
     fn checks_stack(&mut self, state: &State, test: Term) -> Result<bool, String> {
         let frame = self.terms.symbol("frame", Sort::Bits(ADDRESS));
         let limit = self.terms.symbol("stack", Sort::Bits(ADDRESS));
@@ -766,15 +893,24 @@ impl Walk<'_, '_> {
             Local::Memory { size, .. } => u64::from(*size),
             _ => 0,
         });
-        let needed = self.terms.constant(ADDRESS, sizes.sum());
-        let needed = self.terms.prim(Prim::Add, &[limit, needed]);
-        let below = self.terms.prim(Prim::ULt, &[frame, needed]);
-        if self.terms.not(below) != test {
+        let frame_size: u64 = sizes.sum();
+        let below_limit = self.terms.prim(Prim::ULt, &[frame, limit]);
+        let above = self.terms.not(below_limit);
+        let expected = if frame_size == 0 {
+            above
+        } else {
+            let room = self.terms.prim(Prim::Sub, &[frame, limit]);
+            let needed = self.terms.constant(ADDRESS, frame_size);
+            let too_small = self.terms.prim(Prim::ULt, &[room, needed]);
+            let enough = self.terms.not(too_small);
+            self.terms.and(above, enough)
+        };
+        if expected != test {
             return Ok(false);
         }
         let first = start(self.terms, self.context.from, 0);
         if !state.path.is_empty() || state.memory != first.memory || state.from != 0 {
-            return Err("it checks the stack too late".into());
+            return Err("stack check must run before any side effects".into());
         }
         self.checked = true;
         Ok(true)
@@ -792,7 +928,7 @@ impl Walk<'_, '_> {
 }
 
 /// How LLVM writes a scalar in a register.
-pub fn type_of(scalar: Scalar) -> Type {
+pub(super) fn type_of(scalar: Scalar) -> Type {
     match scalar {
         Scalar::Address => Type::Pointer,
         Scalar::Float(Float::F32) => Type::Float,
@@ -801,20 +937,28 @@ pub fn type_of(scalar: Scalar) -> Type {
     }
 }
 
-/// Whether a narrow scalar may be passed this way. Whether it must be depends
-/// on the machine, and all that matters inside a module is that both agree.
-fn can_extend(scalar: Scalar, extension: &str) -> bool {
+/// Validates narrow-scalar ABI extension attributes. Exported functions must
+/// match the target ABI strictly; internal functions only need caller/callee
+/// agreement (checked in `call_own`).
+fn can_extend(scalar: Scalar, extension: &str, internal: bool, target_extends: bool) -> bool {
     match scalar {
         Scalar::Bool => extension == "zeroext",
         Scalar::Int(int) if int.bits() < 32 => {
-            extension.is_empty() || (extension == "signext") == int.signed()
+            let expected = if int.signed() { "signext" } else { "zeroext" };
+            if internal {
+                extension.is_empty() || extension == expected
+            } else if target_extends {
+                extension == expected
+            } else {
+                extension.is_empty()
+            }
         }
         _ => extension.is_empty(),
     }
 }
 
 /// Names a library's function, and how it is called.
-pub fn external(name: &str, args: &[(Type, String)], result: (&Type, &str)) -> String {
+pub(super) fn external(name: &str, args: &[(Type, String)], result: (&Type, &str)) -> String {
     let args = args.iter().map(|(ty, how)| format!("{ty:?} {how}"));
     let args = args.collect::<Vec<_>>().join(",");
     format!("{name}({args})->{:?} {}", result.0, result.1)

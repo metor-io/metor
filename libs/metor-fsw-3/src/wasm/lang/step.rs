@@ -60,6 +60,9 @@ struct Latch {
     at: u32,
     /// The input's entry in the input table.
     entry: u32,
+    /// Timestamp and byte length of the last rejected sample, to avoid logging
+    /// duplicate faults every cycle while the same invalid sample remains head.
+    last_fault: Option<(Timestamp, usize)>,
 }
 
 /// The output and the frame the guest leaves for it.
@@ -87,17 +90,33 @@ impl<M: Machine> LangStep<M> {
         mut guest: M,
         logs: Option<Logs>,
     ) -> Result<Self, MakeError> {
+        if rings.inputs.len() != system.inputs.len() {
+            return Err(MakeError::Pack(format!(
+                "expected {} input rings for `{}`, got {}",
+                system.inputs.len(),
+                system.name,
+                rings.inputs.len()
+            )));
+        }
         let step = guest.step(system).map_err(PackError::from)?;
         let state = match system.state_size {
             0 => 0,
-            size => guest.filled(system, "init", size)?,
+            size => guest.alloc_initialized(system, "init", size)?,
         };
-        let params = guest.filled(system, "params", system.params_size)?;
+        let params = guest.alloc_initialized(system, "params", system.params_size)?;
         set_params(&mut guest, system, given, params)?;
-        let addresses = M::ADDRESS * system.inputs.len() as u32;
+        let input_count = u32::try_from(system.inputs.len())
+            .map_err(|_| PackError::from(WasmError::TooLarge(usize::MAX)))?;
+        let addresses = M::ADDRESS
+            .checked_mul(input_count)
+            .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
         let input_table = guest.alloc(addresses).map_err(PackError::from)?;
         let mut inputs = Vec::with_capacity(system.inputs.len());
-        for (port, rings) in system.inputs.iter().zip(rings.inputs) {
+        for (index, (port, rings)) in system.inputs.iter().zip(rings.inputs).enumerate() {
+            let offset = M::ADDRESS
+                .checked_mul(index as u32)
+                .and_then(|o| input_table.checked_add(o))
+                .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
             inputs.push(Latch {
                 // PANIC Safety: the build pass counts one reader slot per edge.
                 input: Input::new(
@@ -109,7 +128,8 @@ impl<M: Machine> LangStep<M> {
                 checks: Check::all(&port.frame.fields),
                 size: port.frame.size as usize,
                 at: guest.alloc(port.frame.size).map_err(PackError::from)?,
-                entry: input_table + M::ADDRESS * inputs.len() as u32,
+                entry: offset,
+                last_fault: None,
             });
         }
         let dropped = Arc::<AtomicU32>::default();
@@ -117,7 +137,9 @@ impl<M: Machine> LangStep<M> {
         let output = match (&system.output, rings.outputs) {
             (Some(frame), [ring, ..]) => {
                 let at = guest.alloc(frame.size).map_err(PackError::from)?;
-                guest.point(output_table, at).map_err(PackError::from)?;
+                guest
+                    .write_address(output_table, at)
+                    .map_err(PackError::from)?;
                 let size = frame.size as usize;
                 // PANIC Safety: build allocates one ring per output.
                 let writer = ring.writer(NoWake).expect("one writer per output ring");
@@ -127,7 +149,13 @@ impl<M: Machine> LangStep<M> {
                     size,
                 })
             }
-            _ => None,
+            (Some(_), []) => {
+                return Err(MakeError::Pack(format!(
+                    "system `{}` has no output ring",
+                    system.name
+                )));
+            }
+            (None, _) => None,
         };
         let log = instance.def.log.and_then(|log| rings.outputs.get(log));
         let log = log.ok_or_else(|| MakeError::Pack("the system has no `log` port".into()))?;
@@ -220,23 +248,33 @@ impl Latch {
         now: Timestamp,
     ) -> Result<(), WasmError> {
         let sample = match self.input.latest() {
-            Ok(Some(sample)) => zerocopy::IntoBytes::as_bytes(sample),
+            Ok(Some(sample)) => sample,
             Ok(None) => return Ok(()),
             Err(error) => {
                 log.fault(now, "sample", error.to_string());
                 return Ok(());
             }
         };
-        if sample.len() != self.size || !self.checks.iter().all(|check| check.accepts(sample)) {
-            log.fault(
-                now,
-                "sample",
-                "a field holds a value its type does not have",
-            );
+        let stamp = crate::record::Payload::timestamp(sample).unwrap_or(Timestamp(0));
+        let bytes = zerocopy::IntoBytes::as_bytes(sample);
+        let fault = if bytes.len() != self.size {
+            Some("sample length does not match frame layout")
+        } else if !self.checks.iter().all(|check| check.accepts(bytes)) {
+            Some("a field holds a value its type does not have")
+        } else {
+            None
+        };
+        if let Some(reason) = fault {
+            let key = (stamp, bytes.len());
+            if self.last_fault != Some(key) {
+                self.last_fault = Some(key);
+                log.fault(now, "sample", reason);
+            }
             return Ok(());
         }
-        guest.write(self.at, sample)?;
-        guest.point(self.entry, self.at)
+        self.last_fault = None;
+        guest.write(self.at, bytes)?;
+        guest.write_address(self.entry, self.at)
     }
 }
 

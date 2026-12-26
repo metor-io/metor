@@ -28,10 +28,7 @@ pub enum CargoError {
         output: Vec<u8>,
     },
     #[error("cargo built no {0} for `{1}`")]
-    #[diagnostic(
-        code(M0412),
-        help("set `crate-type = [\"cdylib\"]` in the pack's Cargo.toml")
-    )]
+    #[diagnostic(code(M0412), help("check `crate-type` in the crate's Cargo.toml"))]
     NoArtifact(&'static str, String),
 }
 
@@ -112,6 +109,7 @@ pub fn wasm_build(
 
 /// Builds the crate at `dir` as a library that dialect packs call: a module
 /// whose functions can be copied out, or, if `native`, machine code to link in.
+#[cfg(feature = "lang")]
 pub(super) fn library_build(
     dir: &Path,
     native: bool,

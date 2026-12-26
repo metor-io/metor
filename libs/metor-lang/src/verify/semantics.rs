@@ -13,7 +13,7 @@ use crate::types::Float;
 
 /// An operation on bits that always has a result. A `bool` is one bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Prim {
+pub(super) enum Prim {
     Add,
     Sub,
     Mul,
@@ -57,14 +57,14 @@ pub enum Prim {
 
 /// How control leaves a block early.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Leave<V> {
+pub(super) enum Leave<V> {
     Break,
     Continue,
     Return(Option<V>),
 }
 
 /// Where a call leaves its result.
-pub enum To<V> {
+pub(super) enum To<V> {
     Nowhere,
     /// The callee returns a scalar, which goes in this local.
     Local(u32),
@@ -72,13 +72,13 @@ pub enum To<V> {
     Address(V),
 }
 
-pub type Done<'db, M> = Result<(), <M as Machine<'db>>::Halt>;
-pub type Eval<'db, M> = Result<<M as Machine<'db>>::Value, <M as Machine<'db>>::Halt>;
+pub(super) type Done<'db, M> = Result<(), <M as Machine<'db>>::Halt>;
+pub(super) type Eval<'db, M> = Result<<M as Machine<'db>>::Value, <M as Machine<'db>>::Halt>;
 
 /// The width of an address.
-pub const ADDRESS: u32 = 64;
+pub(super) const ADDRESS: u32 = 64;
 
-pub trait Machine<'db>: Sized {
+pub(super) trait Machine<'db>: Sized {
     /// Bits, or an address.
     type Value: Clone;
     /// Why nothing more can run here.
@@ -89,7 +89,7 @@ pub trait Machine<'db>: Sized {
     fn prim(&mut self, prim: Prim, args: &[Self::Value]) -> Self::Value;
 
     /// Reads a scalar or pointer local.
-    fn get(&mut self, local: u32) -> Self::Value;
+    fn get(&mut self, local: u32) -> Eval<'db, Self>;
     fn set(&mut self, local: u32, value: Self::Value);
     /// The address of a local in memory.
     fn slot(&mut self, local: u32) -> Self::Value;
@@ -143,7 +143,7 @@ pub trait Machine<'db>: Sized {
 }
 
 /// How many bits a scalar has.
-pub fn width(ty: Scalar) -> u32 {
+pub(super) fn width(ty: Scalar) -> u32 {
     match ty {
         Scalar::Int(int) => int.bits(),
         Scalar::Float(float) => float_width(float),
@@ -152,7 +152,7 @@ pub fn width(ty: Scalar) -> u32 {
     }
 }
 
-pub fn float_width(float: Float) -> u32 {
+pub(super) fn float_width(float: Float) -> u32 {
     match float {
         Float::F32 => 32,
         Float::F64 => 64,
@@ -163,7 +163,7 @@ fn is_signed(ty: Scalar) -> bool {
     matches!(ty, Scalar::Int(int) if int.signed())
 }
 
-pub fn stmt<'db, M: Machine<'db>>(m: &mut M, stmt: &Stmt<'db>) -> Done<'db, M> {
+pub(super) fn stmt<'db, M: Machine<'db>>(m: &mut M, stmt: &Stmt<'db>) -> Done<'db, M> {
     match stmt {
         Stmt::Assign(place, value) => {
             if let Local::Scalar(_) = m.kind(place.local) {
@@ -238,26 +238,27 @@ fn arg<'db, M: Machine<'db>>(m: &mut M, arg: &Arg) -> Result<(M::Value, Scalar),
         Arg::Address(place) => address(m, place)?,
         Arg::Optional { place, tag } => {
             let payload = address(m, place)?;
-            let tag = address(m, &place.at(*tag))?;
+            let tag_offset = m.constant(ADDRESS, (*tag).into());
+            let tag = m.offset(payload.clone(), tag_offset);
             let present = load(m, &tag, Scalar::Bool)?;
             let null = m.constant(ADDRESS, 0);
             m.prim(Prim::Select, &[present, payload, null])
         }
-        Arg::Pointer(local) => base(m, *local),
+        Arg::Pointer(local) => base(m, *local)?,
         Arg::Null => m.constant(ADDRESS, 0),
     };
     Ok((address_, Scalar::Address))
 }
 
-fn base<'db, M: Machine<'db>>(m: &mut M, local: u32) -> M::Value {
+fn base<'db, M: Machine<'db>>(m: &mut M, local: u32) -> Eval<'db, M> {
     match m.kind(local) {
-        Local::Memory { .. } => m.slot(local),
+        Local::Memory { .. } => Ok(m.slot(local)),
         _ => m.get(local),
     }
 }
 
-pub fn address<'db, M: Machine<'db>>(m: &mut M, place: &Place) -> Eval<'db, M> {
-    let mut at = base(m, place.local);
+pub(super) fn address<'db, M: Machine<'db>>(m: &mut M, place: &Place) -> Eval<'db, M> {
+    let mut at = base(m, place.local)?;
     if place.offset != 0 {
         let offset = m.constant(ADDRESS, place.offset.into());
         at = m.offset(at, offset);
@@ -304,7 +305,7 @@ fn not<'db, M: Machine<'db>>(m: &mut M, value: M::Value) -> M::Value {
     m.prim(Prim::Xor, &[value, one])
 }
 
-pub fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
+pub(super) fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
     Ok(match &*e.kind {
         ExprKind::Int(value) => m.constant(width(e.ty), *value as u64),
         // Which NaN it is means nothing.
@@ -319,7 +320,7 @@ pub fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
         ExprKind::Bool(value) => m.constant(1, (*value).into()),
         ExprKind::Load(place) => {
             if let Local::Scalar(_) = m.kind(place.local) {
-                m.get(place.local)
+                m.get(place.local)?
             } else {
                 let at = address(m, place)?;
                 load(m, &at, e.ty)?
@@ -327,7 +328,7 @@ pub fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
         }
         ExprKind::Address(place) => address(m, place)?,
         ExprKind::NotNull(local) => {
-            let (at, null) = (base(m, *local), m.constant(ADDRESS, 0));
+            let (at, null) = (base(m, *local)?, m.constant(ADDRESS, 0));
             let is_null = m.prim(Prim::Eq, &[at, null]);
             not(m, is_null)
         }

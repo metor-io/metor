@@ -74,28 +74,41 @@ mod lang {
             };
             let wasm = std::fs::read(&path).map_err(PackDevError::read(&path))?;
             let added = compiler.set_library(name, &wasm);
-            added.map_err(|reason| PackDevError::Library { path, reason })?;
+            added.map_err(|err| PackDevError::Library {
+                path,
+                reason: err.to_string(),
+            })?;
         }
+        let mut paths = Vec::new();
         for entry in std::fs::read_dir(source).map_err(PackDevError::read(source))? {
             let path = entry.map_err(PackDevError::read(source))?.path();
-            if path.extension().is_none_or(|extension| extension != "py") {
-                continue;
+            if path.extension().is_some_and(|extension| extension == "py") {
+                paths.push(path);
             }
+        }
+        paths.sort();
+        for path in paths {
             let text = std::fs::read_to_string(&path).map_err(PackDevError::read(&path))?;
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             compiler.set_file(&name, text);
         }
         let compiled = compiler
             .compile_systems()
-            .map_err(|errors| python(source, &errors))?;
+            .map_err(|errors| format_python_errors(source, &errors))?;
         if compiled.manifest.systems.is_empty() {
             return Err(PackDevError::NoSystems(source.to_path_buf()));
         }
         let mut staged = vec![module.artifact()];
-        write(&staged[0], compiled.wasm)?;
         if config.native {
-            staged.push(library.artifact());
-            native::compile(config, &compiler, &staged[1], watch)?;
+            // Compile and link the native library before installing the WASM
+            // module so a failed native build does not leave mismatched
+            // artifacts behind.
+            let lib_path = library.artifact();
+            native::compile(config, &compiler, &lib_path, watch)?;
+            write(&staged[0], compiled.wasm)?;
+            staged.push(lib_path);
+        } else {
+            write(&staged[0], compiled.wasm)?;
         }
         Ok(staged)
     }
@@ -107,7 +120,7 @@ mod lang {
         write_atomic(to, bytes).map_err(PackDevError::write(to))
     }
 
-    fn python(source: &Path, errors: &[Diagnostic]) -> PackDevError {
+    fn format_python_errors(source: &Path, errors: &[Diagnostic]) -> PackDevError {
         let lines = errors.iter().map(|error| {
             let path = source.join(format!("{}.py", error.file));
             let place = format!("{}:{}:{}", path.display(), error.line, error.column);
@@ -140,8 +153,8 @@ mod lang {
         use metor_lang::{Machine, NativeError};
 
         use super::{
-            Compiler, ExternLibrary, PackConfig, PackDevError, Path, PathBuf, Watch, library_build,
-            python, write,
+            Compiler, ExternLibrary, PackConfig, PackDevError, Path, PathBuf, Watch,
+            format_python_errors, library_build, write,
         };
         use crate::dl::store::copy_atomic;
         use crate::dl::triple;
@@ -160,25 +173,32 @@ mod lang {
             let proven = compiler.compile_systems_proven(&machine);
             let (object, proof) = proven.map_err(|error| match error {
                 NativeError::Source(errors) => {
-                    python(config.source.as_deref().unwrap_or(to), &errors)
+                    format_python_errors(config.source.as_deref().unwrap_or(to), &errors)
                 }
                 NativeError::Llvm(reason) => PackDevError::Llvm(reason),
+                other => PackDevError::Llvm(other.to_string()),
             })?;
             for (name, why) in &proof.unproven {
                 let warning = format!("the machine code of `{name}` was not proven right: {why}");
                 watch.warnings.push(warning);
             }
             let used: BTreeSet<_> = object.externs.values().collect();
-            let archives = used.into_iter().map(|name| match &config.libraries[name] {
-                ExternLibrary::Crate { dir } => Ok(library_build(dir, true, watch)?),
-                ExternLibrary::Module(path) => Err(PackDevError::Library {
-                    path: path.clone(),
-                    reason: format!(
-                        "it has no machine code; name its crate, as in \
+            let archives = used
+                .into_iter()
+                .map(|name| match config.libraries.get(name) {
+                    Some(ExternLibrary::Crate { dir }) => Ok(library_build(dir, true, watch)?),
+                    Some(ExternLibrary::Module(path)) => Err(PackDevError::Library {
+                        path: path.clone(),
+                        reason: format!(
+                            "it has no machine code; name its crate, as in \
                          `{name} = {{ crate = \"..\" }}`"
-                    ),
-                }),
-            });
+                        ),
+                    }),
+                    None => Err(PackDevError::Library {
+                        path: to.to_path_buf(),
+                        reason: format!("unknown extern library `{name}`"),
+                    }),
+                });
             let archives = archives.collect::<Result<Vec<_>, _>>()?;
             let work = work_dir(to)?;
             let linked = link(&work.0, &object.bytes, &archives)?;
@@ -195,8 +215,11 @@ mod lang {
         }
 
         fn work_dir(to: &Path) -> Result<Work, PackDevError> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let mut name = to.as_os_str().to_owned();
-            name.push(format!(".link{}", std::process::id()));
+            name.push(format!(".link{}.{id}", std::process::id()));
             let dir = PathBuf::from(name);
             std::fs::create_dir_all(&dir).map_err(PackDevError::write(&dir))?;
             Ok(Work(dir))
@@ -205,8 +228,7 @@ mod lang {
         fn link(dir: &Path, object: &[u8], archives: &[PathBuf]) -> Result<PathBuf, PackDevError> {
             let (from, to) = (dir.join("pack.o"), dir.join("pack"));
             write(&from, object)?;
-            let linker = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-            let mut command = Command::new(linker);
+            let mut command = linker_command();
             command.arg("-o").arg(&to).arg(&from).args(archives);
             if cfg!(target_os = "macos") {
                 command.args(["-dynamiclib", "-Wl,-dead_strip"]);
@@ -222,11 +244,36 @@ mod lang {
             }
             let output = command.output().map_err(PackDevError::NoLinker)?;
             if !output.status.success() {
-                return Err(PackDevError::Link {
-                    output: output.stderr,
-                });
+                let mut combined = output.stderr;
+                if !output.stdout.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with(b"\n") {
+                        combined.push(b'\n');
+                    }
+                    combined.extend_from_slice(&output.stdout);
+                }
+                return Err(PackDevError::Link { output: combined });
             }
             Ok(to)
+        }
+
+        /// Builds a [`Command`] from `$CC` (defaulting to `cc`), supporting
+        /// values that include flags such as `CC="gcc -O2"`.
+        fn linker_command() -> Command {
+            let Some(cc) = std::env::var_os("CC") else {
+                return Command::new("cc");
+            };
+            if Path::new(&cc).exists() {
+                return Command::new(cc);
+            }
+            if let Some(text) = cc.to_str() {
+                let mut parts = text.split_whitespace();
+                if let Some(program) = parts.next() {
+                    let mut command = Command::new(program);
+                    command.args(parts);
+                    return command;
+                }
+            }
+            Command::new(cc)
         }
     }
 }

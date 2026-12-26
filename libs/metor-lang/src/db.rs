@@ -6,29 +6,29 @@ use salsa::{Database, SalsaValue};
 
 use crate::library::Library;
 use crate::syntax::{self, Error, Head, Import, Span, Stmt};
-use crate::types::Ty;
+use crate::types::{Dim, Ty};
 
 /// One module's source.
 #[salsa::input(debug)]
-pub struct SourceFile {
+pub(crate) struct SourceFile {
     /// The module's name, as in `from name import x`.
     #[returns(deref)]
-    pub name: String,
+    pub(crate) name: String,
     #[returns(deref)]
-    pub text: String,
+    pub(crate) text: String,
 }
 
 /// Every module an import can name.
 #[salsa::input(singleton)]
-pub struct Project {
+pub(crate) struct Project {
     #[returns(deref)]
-    pub files: Vec<SourceFile>,
+    pub(crate) files: Vec<SourceFile>,
     /// What every module sees without importing it.
     #[returns(copy)]
-    pub prelude: SourceFile,
+    pub(crate) prelude: SourceFile,
     /// What `@extern` can name.
     #[returns(deref)]
-    pub libraries: Vec<Library>,
+    pub(crate) libraries: Vec<Library>,
 }
 
 /// A top-level definition, identified by its file and name.
@@ -37,56 +37,56 @@ pub struct Project {
 /// nothing that only read the head, and moving a definition reruns only what
 /// reports positions.
 #[salsa::tracked(debug)]
-pub struct Def<'db> {
+pub(crate) struct Def<'db> {
     #[returns(copy)]
-    pub file: SourceFile,
+    pub(crate) file: SourceFile,
     #[returns(deref)]
-    pub name: String,
+    pub(crate) name: String,
     #[tracked]
     #[returns(copy)]
-    pub start: u32,
+    pub(crate) start: u32,
     /// Where errors about the whole definition go.
     #[tracked]
     #[returns(copy)]
-    pub name_span: Span,
+    pub(crate) name_span: Span,
     #[tracked]
     #[returns(deref)]
-    pub doc: String,
+    pub(crate) doc: String,
     #[tracked]
-    pub head: Head,
-    #[tracked]
-    #[returns(deref)]
-    pub body: Vec<Stmt>,
+    pub(crate) head: Head,
     #[tracked]
     #[returns(deref)]
-    pub syntax_errors: Vec<Error>,
+    pub(crate) body: Vec<Stmt>,
+    #[tracked]
+    #[returns(deref)]
+    pub(crate) syntax_errors: Vec<Error>,
 }
 
 /// A function, with something for each of its type parameters.
 #[salsa::interned(debug)]
-pub struct Instance<'db> {
+pub(crate) struct Instance<'db> {
     #[returns(copy)]
-    pub def: Def<'db>,
+    pub(crate) def: Def<'db>,
     /// Empty if the function is not generic.
     #[returns(deref)]
-    pub args: Vec<GenericArg<'db>>,
+    pub(crate) args: Vec<GenericArg<'db>>,
 }
 
 /// What a type parameter stands for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum GenericArg<'db> {
+pub(crate) enum GenericArg<'db> {
     Type(Ty<'db>),
-    Size(u32),
+    Size(Dim),
 }
 
 impl<'db> Instance<'db> {
     /// A function that is not generic.
-    pub fn plain(db: &'db dyn Database, def: Def<'db>) -> Self {
+    pub(crate) fn plain(db: &'db dyn Database, def: Def<'db>) -> Self {
         Instance::new(db, def, Vec::new())
     }
 
     /// What each type parameter is, by name.
-    pub fn names(self, db: &'db dyn Database) -> Vec<(String, GenericArg<'db>)> {
+    pub(crate) fn names(self, db: &'db dyn Database) -> Vec<(String, GenericArg<'db>)> {
         let Head::Function(head) = self.def(db).head(db) else {
             return Vec::new();
         };
@@ -94,11 +94,12 @@ impl<'db> Instance<'db> {
         names.zip(self.args(db).iter().cloned()).collect()
     }
 
-    /// Names it, as in `inverse[T=f64, N=6]`.
-    pub fn display(self, db: &'db dyn Database) -> String {
+    /// Formats the instantiated function name, e.g. `inverse[T=f64, N=6]`.
+    pub(crate) fn display(self, db: &'db dyn Database) -> String {
         let args = self.names(db).into_iter().map(|(name, arg)| match arg {
             GenericArg::Type(ty) => format!("{name}={}", ty.display(db)),
-            GenericArg::Size(size) => format!("{name}={size}"),
+            GenericArg::Size(Dim::Known(size)) => format!("{name}={size}"),
+            GenericArg::Size(Dim::Param(param)) => format!("{name}={param}"),
         });
         let args: Vec<_> = args.collect();
         format!("{}[{}]", self.def(db).name(db), args.join(", "))
@@ -107,7 +108,7 @@ impl<'db> Instance<'db> {
 
 /// The top level of a file.
 #[derive(Debug, PartialEq, SalsaValue)]
-pub struct Items<'db> {
+pub(crate) struct Items<'db> {
     pub defs: Vec<Def<'db>>,
     pub imports: Vec<Import>,
     /// Positions are absolute.
@@ -124,8 +125,8 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
         if !names.insert(d.name.clone()) {
             errors.push(Error {
                 span: Span {
-                    start: d.start,
-                    end: d.start,
+                    start: d.start + d.name_span.start,
+                    end: d.start + d.name_span.end,
                 },
                 message: format!("`{}` is defined twice", d.name),
             });
@@ -156,37 +157,58 @@ pub fn defs<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
     items(db, file).defs.clone()
 }
 
+/// Position-free import bindings `(local, module, name)` so moving imports does
+/// not invalidate name resolution queries.
+#[salsa::tracked]
+pub fn imports(db: &dyn Database, file: SourceFile) -> Vec<(String, String, String)> {
+    items(db, file)
+        .imports
+        .iter()
+        .map(|i| (i.local.clone(), i.module.clone(), i.name.clone()))
+        .collect()
+}
+
 /// Modules whose names the compiler already knows.
 fn is_known_module(module: &str) -> bool {
     matches!(module, "dataclasses" | "enum" | "typing")
 }
 
-/// Finds the definition `name` refers to in `file`, following imports, or else
-/// in the prelude.
+/// Resolves `name` in `file` through local definitions and imports (not prelude).
+fn resolve_local<'db>(
+    db: &'db dyn Database,
+    mut file: SourceFile,
+    mut name: String,
+) -> Option<Def<'db>> {
+    // An import chain longer than the number of project files is cyclic.
+    for _ in 0..=Project::get(db).files(db).len() {
+        if let Some(def) = defs(db, file).iter().find(|def| def.name(db) == name) {
+            return Some(*def);
+        }
+        let file_imports = imports(db, file);
+        let (_, module, target_name) = file_imports.iter().find(|(local, _, _)| *local == name)?;
+        file = find_file(db, module)?;
+        name = target_name.clone();
+    }
+    None
+}
+
+/// Resolves `name` in `file`, checking local definitions, imports, and then
+/// the prelude.
 #[salsa::tracked(returns(copy))]
 pub fn resolve<'db>(db: &'db dyn Database, file: SourceFile, name: String) -> Option<Def<'db>> {
     let prelude = Project::get(db).prelude(db);
-    let known = items(db, file);
+    let local_defs = defs(db, file);
+    let local_imports = imports(db, file);
     if !name.starts_with('_')
-        && !known.defs.iter().any(|def| def.name(db) == name)
-        && !known.imports.iter().any(|import| import.local == name)
+        && !local_defs.iter().any(|def| def.name(db) == name)
+        && !local_imports.iter().any(|(local, _, _)| *local == name)
     {
-        let mut defs = defs(db, prelude).iter();
-        return defs.find(|def| def.name(db) == name).copied();
+        return defs(db, prelude)
+            .iter()
+            .find(|def| def.name(db) == name)
+            .copied();
     }
-    let (mut file, mut name) = (file, name);
-    // An import can name another import. A chain longer than the project has
-    // files goes in a circle.
-    for _ in 0..=Project::get(db).files(db).len() {
-        let items = items(db, file);
-        if let Some(def) = items.defs.iter().find(|def| def.name(db) == name) {
-            return Some(*def);
-        }
-        let import = items.imports.iter().find(|import| import.local == name)?;
-        file = find_file(db, &import.module)?;
-        name = import.name.clone();
-    }
-    None
+    resolve_local(db, file, name)
 }
 
 fn find_file(db: &dyn Database, module: &str) -> Option<SourceFile> {
@@ -194,24 +216,49 @@ fn find_file(db: &dyn Database, module: &str) -> Option<SourceFile> {
     files.iter().copied().find(|file| file.name(db) == module)
 }
 
-/// Errors in a file's imports. Positions are absolute.
+/// Validates a file's imports (missing modules/symbols, duplicates, and
+/// collisions with local definitions). Positions are absolute.
 #[salsa::tracked]
 pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
-    let imports = items(db, file).imports.iter();
-    let unknown = imports.filter(|import| !is_known_module(&import.module));
-    unknown
-        .filter_map(|import| {
-            let message = if find_file(db, &import.module).is_none() {
-                format!("no module is named `{}`", import.module)
-            } else if resolve(db, file, import.local.clone()).is_none() {
-                format!("`{}` has no `{}`", import.module, import.name)
-            } else {
-                return None;
-            };
-            Some(Error {
+    let file_items = items(db, file);
+    let local_names: HashSet<&str> = file_items.defs.iter().map(|def| def.name(db)).collect();
+    let mut seen_imports: HashSet<&str> = HashSet::new();
+    let mut errors = Vec::new();
+    for import in &file_items.imports {
+        if !seen_imports.insert(import.local.as_str()) {
+            errors.push(Error {
                 span: import.span,
-                message,
-            })
-        })
-        .collect()
+                message: format!("`{}` is imported twice", import.local),
+            });
+            continue;
+        }
+        if !is_known_module(&import.module) && local_names.contains(import.local.as_str()) {
+            errors.push(Error {
+                span: import.span,
+                message: format!("`{}` is both imported and defined here", import.local),
+            });
+            continue;
+        }
+        if is_known_module(&import.module) {
+            continue;
+        }
+        let Some(target) = find_file(db, &import.module) else {
+            errors.push(Error {
+                span: import.span,
+                message: format!("no module is named `{}`", import.module),
+            });
+            continue;
+        };
+        if !items(db, target).errors.is_empty() {
+            // Avoid cascading "`a` has no `k`" errors when `a` failed to parse.
+            continue;
+        }
+        if resolve_local(db, target, import.name.clone()).is_none() {
+            errors.push(Error {
+                span: import.span,
+                message: format!("`{}` has no `{}`", import.module, import.name),
+            });
+        }
+    }
+    errors
 }

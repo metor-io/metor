@@ -1,22 +1,21 @@
-//! Proves that LLVM IR does what the MIR it came from does.
+//! Symbolic equivalence checker comparing unoptimized LLVM IR against MIR.
 //!
-//! It is proved for each function alone, for every argument and everything in
-//! memory: both return the same status, leave the same in memory, and read
-//! nothing that the other does not. A call does the same in both if it gets
-//! the same, which the proof of its callee justifies. So does one iteration of
-//! a loop, if both started it with the same values.
+//! Each function is verified independently over symbolic arguments and memory:
+//! both representations must return the same status and output value, produce
+//! the same memory state, and perform the same memory reads. Calls rely on
+//! modular verification of their callees, and loops are checked inductively
+//! over one iteration from an arbitrary state.
 //!
-//! What this trusts:
+//! Trusted computing base and assumptions:
 //!
-//! - MIR breaks no rule, which the borrow checker promises and
-//!   [`Program`](super::Program) tests.
-//! - The rules in `semantics.rs`, those that simplify `terms.rs`, and z3.
-//! - LLVM, which goes on to optimize the IR and emit machine code.
+//! - MIR soundness (checked by the borrow checker and tested with [`Program`](super::Program)).
+//! - The MIR semantics in `semantics.rs`, term rewrites in `terms.rs`, and z3.
+//! - The [`Origin`] mapping produced by the LLVM backend (function names,
+//!   `is_step` flags, ABI `extends` flag, and manifest metadata).
+//! - LLVM's downstream optimizer and machine code generator.
 //!
-//! It takes an address to be a number, so it does not show that the IR reaches
-//! each value through the pointer that LLVM expects. That follows where both
-//! compute an address alike, which they do unless z3 is needed to see that two
-//! addresses are the same.
+//! Addresses are modeled as 64-bit bitvectors without provenance, so the proof
+//! does not check LLVM pointer provenance beyond identical address arithmetic.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +25,7 @@ use salsa::Database;
 
 use super::emitted::{self, Context, Results, external, type_of};
 use super::ir::{self, Type};
-use super::paths::{self, Behavior, End, Exit, Names, stored};
+use super::paths::{self, Behavior, CalleeNames, End, Exit, stored};
 use super::semantics::{ADDRESS, Prim};
 use super::solver::{Answer, Solver};
 use super::terms::{Term, Terms};
@@ -62,7 +61,7 @@ pub(crate) struct Origin<'db> {
 }
 
 impl<'db> Origin<'db> {
-    pub fn new(db: &'db dyn Database, built: &Built<'_, 'db>) -> Self {
+    pub(crate) fn new(db: &'db dyn Database, built: &Built<'_, 'db>) -> Self {
         let name = |value: &FunctionValue<'_>| value.get_name().to_string_lossy().into_owned();
         let units = built.origin.units.iter().map(|unit| Unit {
             name: name(&unit.value),
@@ -112,14 +111,7 @@ enum Failure {
 /// Returns how a function differs from its MIR, which is a bug in the backend.
 pub(crate) fn prove(origin: &Origin<'_>, text: &str) -> Result<Proof, String> {
     let mut proof = Proof::default();
-    let module = match ir::parse(text) {
-        Ok(module) => module,
-        Err(why) => {
-            let names = origin.units.iter().map(|unit| unit.name.clone());
-            proof.unproven = names.map(|name| (name, why.clone())).collect();
-            return Ok(proof);
-        }
-    };
+    let module = ir::parse(text).map_err(|why| format!("invalid emitted LLVM IR: {why}"))?;
     let mut solver = Solver::default();
     let named: HashMap<_, _> = origin.units.iter().map(|u| (&u.name, u)).collect();
     if let Some(extra) = module
@@ -154,14 +146,17 @@ fn prove_unit(
     let project = Project::get(origin.db);
     let kernels = &origin.manifest.kernels;
     let extends = origin.extends;
+    let missing_kernel = std::cell::Cell::new(false);
     let external = |library: u32, index: u32, args: &[Scalar], result: Option<Scalar>| {
         let library = &project.libraries(origin.db)[library as usize];
         let mut exports = library.exports.iter();
         let name = exports.find(|(_, other)| **other == index);
         let name = name.map(|(name, _)| name.as_str()).unwrap_or_default();
-        // The host has nox's functions, and the linker finds the others.
+        // The host provides `nox` kernels; the linker resolves other libraries.
         let is_nox = library.name == NOX.name;
-        assert!(!is_nox || kernels.iter().any(|kernel| kernel == name));
+        if is_nox && !kernels.iter().any(|kernel| kernel == name) {
+            missing_kernel.set(true);
+        }
         let args: Vec<_> = args.iter().map(|arg| passed(*arg, extends)).collect();
         let (ty, how) = result.map_or((Type::Void, ""), |result| {
             let (ty, _) = passed(result, extends);
@@ -169,13 +164,18 @@ fn prove_unit(
         });
         external(name, &args, (&ty, how))
     };
-    let names = Names {
+    let names = CalleeNames {
         functions: &origin.functions,
         external: &external,
         first_site: unit.first_site as u64,
     };
-    let unknown = Failure::Unknown;
-    let ours = paths::walk(&mut terms, &unit.body, &names, unit.is_step).map_err(unknown)?;
+    let ours =
+        paths::walk(&mut terms, &unit.body, &names, unit.is_step).map_err(Failure::Unknown)?;
+    if missing_kernel.get() {
+        return Err(Failure::Differs(
+            "manifest is missing a required `nox` kernel".into(),
+        ));
+    }
     let results: Results = origin
         .units
         .iter()
@@ -188,16 +188,17 @@ fn prove_unit(
         module,
         from: &unit.body,
         is_step: unit.is_step,
+        extends: origin.extends,
         results: &results,
         kernels,
     };
-    let theirs = emitted::walk(&mut terms, function, &context).map_err(unknown)?;
+    let theirs = emitted::walk(&mut terms, function, &context).map_err(Failure::Differs)?;
     let mut claims = Claims {
         terms: &mut terms,
         solver,
     };
     for (path, test) in &theirs.required {
-        claims.check(path, *test, "it does something undefined")?;
+        claims.require_follows(path, *test, "it does something undefined")?;
     }
     claims.compare_reads(&ours, &theirs.behavior)?;
     claims.compare_exits(&ours, &theirs.behavior)
@@ -263,16 +264,21 @@ struct Claims<'a> {
 }
 
 impl Claims<'_> {
-    /// Shows that `test` is true whenever all of `path` is.
-    fn check(&mut self, path: &[Term], test: Term, what: &str) -> Result<(), Failure> {
+    /// Shows that `test` holds whenever every predicate in `path` holds.
+    fn require_follows(&mut self, path: &[Term], test: Term, what: &str) -> Result<(), Failure> {
         if self.terms.follows(path, test) {
             return Ok(());
         }
         let path = self.terms.all(path);
-        self.claim(path, test, || what.into())
+        self.ask_solver(path, test, || what.into())
     }
 
-    fn claim(&mut self, given: Term, test: Term, what: impl Fn() -> String) -> Result<(), Failure> {
+    fn ask_solver(
+        &mut self,
+        given: Term,
+        test: Term,
+        what: impl Fn() -> String,
+    ) -> Result<(), Failure> {
         let not = self.terms.not(given);
         let claim = self.terms.prim(Prim::Or, &[not, test]);
         match self.solver.holds(self.terms, claim) {
@@ -286,23 +292,26 @@ impl Claims<'_> {
         }
     }
 
-    /// Both read the same, since a read can fail even if nothing uses it.
+    /// Verifies that every LLVM memory read corresponds to a MIR read of the
+    /// same address, width, and memory state (rejecting speculative reads
+    /// before initialization or writes).
     fn compare_reads(&mut self, ours: &Behavior, theirs: &Behavior) -> Result<(), Failure> {
         let known: HashSet<_> = ours.reads.iter().collect();
         for read in theirs.reads.iter().filter(|read| !known.contains(read)) {
-            // Then it reads what one of ours does whenever it gets there.
             let mut any = self.terms.truth(false);
             for ours in ours.reads.iter().filter(|ours| ours.from == read.from) {
                 if self.terms.bits(ours.value) != self.terms.bits(read.value) {
                     continue;
                 }
-                let same = self.terms.equal(ours.at, read.at);
+                let same_addr = self.terms.equal(ours.at, read.at);
+                let same_mem = self.terms.equal(ours.memory, read.memory);
                 let path = self.terms.all(&ours.path);
-                let both = self.terms.and(path, same);
+                let both = self.terms.and(path, same_addr);
+                let both = self.terms.and(both, same_mem);
                 any = self.terms.prim(Prim::Or, &[any, both]);
             }
             let what = format!("only LLVM reads {}", self.terms.show(read.at, 4));
-            self.check(&read.path, any, &what)?;
+            self.require_follows(&read.path, any, &what)?;
         }
         Ok(())
     }
@@ -328,20 +337,7 @@ impl Claims<'_> {
                 _ => rest.push(theirs),
             }
         }
-        let left = ours.exits.iter().enumerate();
-        let left: Vec<_> = left.filter(|(i, _)| !matched.contains(i)).collect();
-        if rest.is_empty() && !left.is_empty() {
-            // Then those that matched have to be all that can happen.
-            for (_, exit) in left {
-                let never = self.terms.truth(false);
-                let path = exit.state.path.clone();
-                if !matches!(exit.end, End::Never) {
-                    self.check(&path, never, "it leaves out a path")?;
-                }
-            }
-            return Ok(());
-        }
-        for theirs in rest {
+        for theirs in &rest {
             let path = self.terms.all(&theirs.state.path);
             let mut any = self.terms.truth(false);
             for ours in &ours.exits {
@@ -353,7 +349,24 @@ impl Claims<'_> {
                 let both = self.terms.and(path, other);
                 self.compare(ours, theirs, both)?;
             }
-            self.claim(path, any, || "it has another path".into())?;
+            self.ask_solver(path, any, || "it has another path".into())?;
+        }
+        // Always check that every unmatched reachable MIR exit is covered by
+        // some LLVM exit (not only when `rest` is empty).
+        for (i, exit) in ours.exits.iter().enumerate() {
+            if matched.contains(&i) || matches!(exit.end, End::Never) {
+                continue;
+            }
+            let path = self.terms.all(&exit.state.path);
+            let mut any = self.terms.truth(false);
+            for their_exit in &theirs.exits {
+                if their_exit.state.from != exit.state.from {
+                    continue;
+                }
+                let other = self.terms.all(&their_exit.state.path);
+                any = self.terms.prim(Prim::Or, &[any, other]);
+            }
+            self.ask_solver(path, any, || "it leaves out a path".into())?;
         }
         Ok(())
     }
@@ -371,9 +384,19 @@ impl Claims<'_> {
                 },
             ) => {
                 pairs.push(("status", *status, *their_status));
-                if let Some(out) = out {
-                    let theirs = their_out.unwrap_or(both);
-                    pairs.push(("result", *out, theirs));
+                match (out, their_out) {
+                    (Some(out), Some(their_out)) => pairs.push(("result", *out, *their_out)),
+                    (Some(_), None) => {
+                        let never = self.terms.truth(false);
+                        return self.ask_solver(both, never, || "LLVM omitted return value".into());
+                    }
+                    (None, Some(_)) => {
+                        let never = self.terms.truth(false);
+                        return self.ask_solver(both, never, || {
+                            "LLVM wrote unexpected return value".into()
+                        });
+                    }
+                    (None, None) => {}
                 }
             }
             (End::Loop(a), End::Loop(b)) if a == b => {
@@ -385,7 +408,7 @@ impl Claims<'_> {
             (a, b) => {
                 let never = self.terms.truth(false);
                 let what = format!("it ends with {b:?}, not {a:?}");
-                return self.claim(both, never, || what.clone());
+                return self.ask_solver(both, never, || what.clone());
             }
         }
         pairs.push(("memory", ours.state.memory, theirs.state.memory));
@@ -397,11 +420,11 @@ impl Claims<'_> {
             let what = || format!("its {what} is {}, not {}", shown.1, shown.0);
             if self.terms.sort(a) != self.terms.sort(b) {
                 let never = self.terms.truth(false);
-                self.claim(both, never, what)?;
+                self.ask_solver(both, never, what)?;
                 continue;
             }
             let same = self.terms.equal(a, b);
-            self.claim(both, same, what)?;
+            self.ask_solver(both, same, what)?;
         }
         Ok(())
     }

@@ -68,14 +68,14 @@ pub fn link_systems(db: &dyn Database, project: Project) -> Linked {
 
 /// Links a body that is not from any source, exported as `raw`.
 #[cfg(all(test, feature = "native", feature = "verify"))]
-pub fn link_body<'db>(db: &'db dyn Database, code: &'db Code<'db>, def: Def<'db>) -> Linked {
+pub(crate) fn link_body<'db>(db: &'db dyn Database, code: &'db Code<'db>, def: Def<'db>) -> Linked {
     let mut linker = Linker::default();
     let body = linker.code(code, def);
     linker.exports.export("raw", ExportKind::Func, body);
     linker.finish(db)
 }
 
-pub fn is_system<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
+pub(crate) fn is_system<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
     matches!(def.head(db), Head::Function(head) if head.system)
 }
 
@@ -205,8 +205,13 @@ impl<'db> Linker<'db> {
             return *address;
         }
         let data = &Project::get(db).libraries(db)[library as usize].data[index as usize];
-        let address = self.end.next_multiple_of(data.align);
-        self.end = address + data.size;
+        let address = self
+            .end
+            .checked_next_multiple_of(data.align)
+            .expect("linked library data address overflow");
+        self.end = address
+            .checked_add(data.size)
+            .expect("linked library data size overflow");
         self.addresses.insert((library, index), address);
         self.data.push((library, index, address));
         address
@@ -227,7 +232,9 @@ impl<'db> Linker<'db> {
             .ctx
             .as_ref()
             .and_then(|ctx| ctx.state);
-        if let Some(state) = state {
+        if let Some(state) = state
+            && layout(db, state).size.size > 0
+        {
             let init = self.code(initial_state_code(db, state), state);
             export(self, "init", init);
         }
@@ -274,10 +281,10 @@ impl<'db> Linker<'db> {
                     let locals = code.locals.iter().map(|ty| ValType::from(*ty));
                     let mut bytes = code.bytes.clone();
                     for (gap, callee) in &code.calls {
-                        fill(&mut bytes, *gap, self.callee(db, *callee));
+                        fill(&mut bytes, *gap, Form::Unsigned, self.callee(db, *callee));
                     }
                     for (gap, site) in &code.sites {
-                        fill(&mut bytes, *gap, self.sites.len() as u32);
+                        fill(&mut bytes, *gap, Form::Signed, self.sites.len() as u32);
                         self.sites.push(log_site(db, def, site));
                     }
                     let mut function = Function::new_with_locals_types(locals);
@@ -295,7 +302,7 @@ impl<'db> Linker<'db> {
         // The host provides the memory, so that it can limit it.
         let mut imports = ImportSection::new();
         let memory = MemoryType {
-            minimum: u64::from(heap / PAGE + 1),
+            minimum: u64::from(heap.div_ceil(PAGE).max(1)),
             maximum: None,
             memory64: false,
             shared: false,
@@ -364,11 +371,11 @@ impl<'db> Linker<'db> {
     }
 }
 
-fn fill(bytes: &mut [u8], gap: usize, index: u32) {
-    Form::Unsigned.write(&mut bytes[gap..gap + CALL_GAP], index);
+fn fill(bytes: &mut [u8], gap: usize, form: Form, index: u32) {
+    form.write(&mut bytes[gap..gap + CALL_GAP], index);
 }
 
-pub fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -> LogSite {
+pub(crate) fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -> LogSite {
     let file = def.file(db);
     let at = (def.start(db) + site.span.start) as usize;
     let before = file.text(db).get(..at).unwrap_or_default();
@@ -383,7 +390,7 @@ pub fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -> LogSi
 }
 
 /// Describes a system.
-pub fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
+pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
     let sig = signature(db, Instance::plain(db, def));
     let inputs = sig.params.iter().filter(|param| is_frame(db, &param.ty));
     let state = sig.ctx.as_ref().and_then(|ctx| ctx.state);
@@ -442,20 +449,20 @@ fn fields<'db>(db: &'db dyn Database, class: &Class<'db>, offsets: &[u32]) -> Ve
         .collect()
 }
 
-pub fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType {
+pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType {
     match ty {
         Ty::Bool => FieldType::Bool,
         Ty::Tensor(float, len) => FieldType::Tensor {
             element: Ty::Float(*float).display(db),
-            shape: vec![*len],
+            shape: vec![len.known().unwrap_or(1)],
         },
         Ty::Matrix(float, rows, cols) => FieldType::Tensor {
             element: Ty::Float(*float).display(db),
-            shape: vec![*rows, *cols],
+            shape: vec![rows.known().unwrap_or(1), cols.known().unwrap_or(1)],
         },
         Ty::Array(inner, len) => FieldType::Array {
             element: Box::new(field_type(db, inner)),
-            len: *len,
+            len: len.known().unwrap_or(1),
         },
         Ty::Enum(def) => {
             let class = class(db, *def);

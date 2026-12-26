@@ -1,6 +1,6 @@
 //! The compiler's interface.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use salsa::{Durability, Setter};
 
@@ -10,17 +10,26 @@ use crate::link::{self, Linked};
 #[cfg(feature = "native")]
 use crate::llvm::{self, Jit, Machine, Object};
 use crate::manifest::Manifest;
-use crate::syntax::{Bound, Error, Head, Span};
+use crate::syntax::{Error, Head, Span};
 #[cfg(all(feature = "native", feature = "verify"))]
 use crate::verify::prove::{Origin, Proof, prove, text};
 use crate::{lower, types};
 
-/// A compiler that keeps its work between calls, and redoes only what a
-/// change affects.
+/// Incremental compiler backed by Salsa.
 #[derive(Clone)]
 pub struct Compiler {
     pub(crate) db: Db,
-    files: BTreeMap<String, SourceFile>,
+}
+
+impl std::fmt::Debug for Compiler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = Project::get(&self.db)
+            .files(&self.db)
+            .iter()
+            .map(|file| file.name(&self.db))
+            .collect();
+        f.debug_struct("Compiler").field("files", &names).finish()
+    }
 }
 
 #[salsa::db]
@@ -34,7 +43,7 @@ impl salsa::Database for Db {}
 
 impl Default for Compiler {
     fn default() -> Self {
-        Compiler::with(Db::default())
+        Compiler::from_db(Db::default())
     }
 }
 
@@ -77,19 +86,67 @@ impl std::fmt::Display for Diagnostic {
             message,
             ..
         } = self;
-        write!(f, "{file}.py:{line}:{column}: {message}")
+        let suffix = if file.ends_with(".py") { "" } else { ".py" };
+        write!(f, "{file}{suffix}:{line}:{column}: {message}")
     }
 }
 
-/// Why there is no machine code.
+impl std::error::Error for Diagnostic {}
+
+/// Error returned when loading an external WebAssembly library via
+/// [`Compiler::set_library`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryError {
+    message: String,
+}
+
+impl LibraryError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for LibraryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LibraryError {}
+
+/// Error returned when native compilation or JIT compilation fails.
 #[cfg(feature = "native")]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeError {
-    /// The project was refused.
+    /// One or more source-level compilation diagnostics.
     Source(Vec<Diagnostic>),
-    /// LLVM failed.
+    /// An LLVM codegen, target, verification, or JIT error.
     Llvm(String),
 }
+
+#[cfg(feature = "native")]
+impl std::fmt::Display for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NativeError::Source(diagnostics) => {
+                for (i, diagnostic) in diagnostics.iter().enumerate() {
+                    if i > 0 {
+                        writeln!(f)?;
+                    }
+                    write!(f, "{diagnostic}")?;
+                }
+                Ok(())
+            }
+            NativeError::Llvm(message) => f.write_str(message),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+impl std::error::Error for NativeError {}
 
 #[cfg(feature = "native")]
 impl From<Vec<Diagnostic>> for NativeError {
@@ -98,15 +155,8 @@ impl From<Vec<Diagnostic>> for NativeError {
     }
 }
 
-#[cfg(feature = "native")]
-impl From<String> for NativeError {
-    fn from(error: String) -> Self {
-        NativeError::Llvm(error)
-    }
-}
-
 impl Compiler {
-    pub(crate) fn with(db: Db) -> Self {
+    pub(crate) fn from_db(db: Db) -> Self {
         let prelude = include_str!("prelude.py").into();
         let prelude = SourceFile::builder("prelude".into(), prelude)
             .durability(Durability::HIGH)
@@ -115,76 +165,95 @@ impl Compiler {
             .prelude_durability(Durability::HIGH)
             .libraries_durability(Durability::HIGH)
             .new(&db);
-        Compiler {
-            db,
-            files: BTreeMap::new(),
-        }
+        Compiler { db }
+    }
+
+    fn find_file(&self, name: &str) -> Option<SourceFile> {
+        Project::get(&self.db)
+            .files(&self.db)
+            .iter()
+            .copied()
+            .find(|file| file.name(&self.db) == name)
     }
 
     /// Adds the module `name`, or replaces its source.
     pub fn set_file(&mut self, name: &str, text: impl Into<String>) {
         let text = text.into();
-        if let Some(file) = self.files.get(name) {
+        if let Some(file) = self.find_file(name) {
             if file.text(&self.db) != text {
                 file.set_text(&mut self.db).to(text);
             }
             return;
         }
         let file = SourceFile::new(&self.db, name.into(), text);
-        self.files.insert(name.into(), file);
-        self.sync();
+        let project = Project::get(&self.db);
+        let mut files = project.files(&self.db).to_vec();
+        let pos = files.partition_point(|other| other.name(&self.db) < name);
+        files.insert(pos, file);
+        project.set_files(&mut self.db).to(files);
     }
 
-    /// Removes the module `name`, if there is one.
+    /// Removes the module `name`, if present.
     pub fn remove_file(&mut self, name: &str) {
-        if self.files.remove(name).is_some() {
-            self.sync();
+        let project = Project::get(&self.db);
+        let mut files = project.files(&self.db).to_vec();
+        let before = files.len();
+        files.retain(|file| file.name(&self.db) != name);
+        if files.len() != before {
+            project.set_files(&mut self.db).to(files);
         }
     }
 
-    /// Adds the compiled WASM module that `@extern("name.function")` calls
-    /// into, or replaces it.
+    /// Adds or replaces the compiled WebAssembly library that
+    /// `@extern("name.function")` declarations resolve against.
     ///
     /// # Errors
     ///
-    /// Returns why functions cannot be copied out of it.
-    pub fn set_library(&mut self, name: &str, wasm: &[u8]) -> Result<(), String> {
-        let library = Library::read(name, wasm)?;
+    /// Returns a [`LibraryError`] if `name` is reserved (`"nox"`) or `wasm`
+    /// cannot be parsed and relocated into a standalone library.
+    pub fn set_library(&mut self, name: &str, wasm: &[u8]) -> Result<(), LibraryError> {
+        if name == NOX.name {
+            return Err(LibraryError::new(
+                "`nox` is reserved for the built-in matrix kernels",
+            ));
+        }
+        let library = Library::read(name, wasm).map_err(LibraryError::new)?;
         let project = Project::get(&self.db);
         let mut libraries = project.libraries(&self.db).to_vec();
         libraries.retain(|other| other.name != name);
         libraries.push(library);
-        project.set_libraries(&mut self.db).to(libraries);
+        project
+            .set_libraries(&mut self.db)
+            .with_durability(Durability::HIGH)
+            .to(libraries);
         Ok(())
-    }
-
-    fn sync(&mut self) {
-        let files = self.files.values().copied().collect();
-        Project::get(&self.db).set_files(&mut self.db).to(files);
     }
 
     #[cfg(feature = "verify")]
     pub(crate) fn file(&self, name: &str) -> Option<SourceFile> {
-        self.files.get(name).copied()
+        self.find_file(name)
     }
 
-    /// Checks every module, returning what is wrong in source order.
+    /// Checks every module, returning diagnostics ordered by module and source span.
     pub fn check(&self) -> Vec<Diagnostic> {
-        let files = self.files.values();
-        let mut errors: Vec<_> = files.flat_map(|file| self.check_file(*file)).collect();
+        let files = Project::get(&self.db).files(&self.db).to_vec();
+        let mut errors: Vec<_> = files
+            .iter()
+            .flat_map(|file| self.check_file(*file))
+            .collect();
         if errors.is_empty() {
             errors = self.check_instances();
         }
         errors
     }
 
-    /// Checks each version of a generic function that the project uses. Little
-    /// can be wrong that checking the function itself did not find.
+    /// Checks each concrete instantiation of a generic function reached by the project.
     fn check_instances(&self) -> Vec<Diagnostic> {
         let db = &self.db;
+        let files = Project::get(db).files(db).to_vec();
         let mut waiting: Vec<Instance<'_>> = Vec::new();
-        for file in self.files.values() {
-            for def in defs(db, *file) {
+        for file in files {
+            for def in defs(db, file) {
                 waiting.extend(&lower::check_values(db, *def).instances);
                 if let [plain] = &types::checked_as(db, *def)[..]
                     && plain.args(db).is_empty()
@@ -199,11 +268,12 @@ impl Compiler {
             if !seen.insert(instance) {
                 continue;
             }
+            let sig = types::signature(db, instance);
             let lowered = lower::lower(db, instance);
             waiting.extend(&lowered.instances);
             let (def, name) = (instance.def(db), instance.display(db));
             let file = def.file(db);
-            for error in &lowered.errors {
+            for error in sig.errors.iter().chain(&lowered.errors) {
                 let mut error = Error {
                     span: error.span,
                     message: format!("in `{name}`: {}", error.message),
@@ -215,6 +285,7 @@ impl Compiler {
             }
         }
         errors.sort_by(|a, b| (&a.file, a.start, &a.message).cmp(&(&b.file, b.start, &b.message)));
+        errors.dedup();
         errors
     }
 
@@ -237,19 +308,13 @@ impl Compiler {
             .into_iter()
             .map(|(base, error)| locate(file.name(db), text, base, error))
             .collect();
-        diagnostics.sort_by_key(|d| (d.start, d.end));
+        diagnostics.sort_by(|a, b| (a.start, a.end, &a.message).cmp(&(b.start, b.end, &b.message)));
         diagnostics.dedup();
         diagnostics
     }
 
-    /// Compiles the module `name` and everything it calls.
-    ///
-    /// # Errors
-    ///
-    /// Returns what is wrong with any module, or one [`Diagnostic`] if there
-    /// is no module `name`.
-    pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
-        let Some(file) = self.files.get(name) else {
+    fn check_module(&self, name: &str) -> Result<SourceFile, Vec<Diagnostic>> {
+        let Some(file) = self.find_file(name) else {
             let missing = Error {
                 span: Span::default(),
                 message: format!("no module is named `{name}`"),
@@ -260,17 +325,10 @@ impl Compiler {
         if !errors.is_empty() {
             return Err(errors);
         }
-        Ok(link::link(&self.db, *file).into())
+        Ok(file)
     }
 
-    /// Compiles every system in the project into one module, which exports
-    /// only them.
-    ///
-    /// # Errors
-    ///
-    /// Returns what is wrong with any module, or each system whose name
-    /// another module's system has.
-    pub fn compile_systems(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
+    fn check_systems(&self) -> Result<(), Vec<Diagnostic>> {
         let mut errors = self.check();
         if errors.is_empty() {
             errors = self.repeated_systems();
@@ -278,67 +336,87 @@ impl Compiler {
         if !errors.is_empty() {
             return Err(errors);
         }
+        Ok(())
+    }
+
+    /// Compiles the module `name` and everything it calls to WebAssembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns diagnostics for any project error, or a single [`Diagnostic`]
+    /// if no module named `name` exists.
+    pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
+        let file = self.check_module(name)?;
+        Ok(link::link(&self.db, file).into())
+    }
+
+    /// Compiles every system in the project into one WebAssembly module.
+    ///
+    /// # Errors
+    ///
+    /// Returns diagnostics for any project error or duplicate system names.
+    pub fn compile_systems(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
+        self.check_systems()?;
         Ok(link::link_systems(&self.db, Project::get(&self.db)).into())
     }
 
-    /// Compiles the module `name`, and everything it calls, to machine code.
-    /// [`native`](crate::native) says how to call it.
+    /// Compiles the module `name` and everything it calls to native machine code.
+    /// See [`native`](crate::native) for the calling convention.
     ///
     /// # Errors
     ///
-    /// Returns what is wrong with any module, or what LLVM cannot do.
+    /// Returns source diagnostics or an LLVM backend error.
     #[cfg(feature = "native")]
     pub fn compile_native(&self, name: &str, machine: &Machine) -> Result<Object, NativeError> {
-        self.compile(name)?;
-        let file = self.files.get(name).copied();
-        Ok(llvm::object(&self.db, file, machine, |_| Ok(()))?)
+        let file = self.check_module(name)?;
+        llvm::object(&self.db, Some(file), machine, |_| Ok(())).map_err(NativeError::Llvm)
     }
 
-    /// Compiles every system in the project to machine code.
+    /// Compiles every system in the project to native machine code.
     ///
     /// # Errors
     ///
-    /// As for [`compile_native`](Self::compile_native) and
-    /// [`compile_systems`](Self::compile_systems).
+    /// Returns source diagnostics, duplicate system errors, or an LLVM error.
     #[cfg(feature = "native")]
     pub fn compile_systems_native(&self, machine: &Machine) -> Result<Object, NativeError> {
-        self.compile_systems()?;
-        Ok(llvm::object(&self.db, None, machine, |_| Ok(()))?)
+        self.check_systems()?;
+        llvm::object(&self.db, None, machine, |_| Ok(())).map_err(NativeError::Llvm)
     }
 
-    /// As [`compile_native`](Self::compile_native), but also proves that what
-    /// LLVM is given does what the program says. See
-    /// [`prove`](crate::verify::prove).
+    /// Compiles the module `name` to native machine code and verifies that the
+    /// emitted LLVM IR matches MIR semantics before optimization.
     ///
     /// # Errors
     ///
-    /// Also returns what LLVM was told to do differently.
+    /// Returns source diagnostics, proof failures, or an LLVM error.
     #[cfg(all(feature = "native", feature = "verify"))]
     pub fn compile_proven(
         &self,
         name: &str,
         machine: &Machine,
     ) -> Result<(Object, Proof), NativeError> {
-        self.compile(name)?;
-        self.proven(self.files.get(name).copied(), machine)
+        let file = self.check_module(name)?;
+        self.compile_and_prove(Some(file), machine)
     }
 
-    /// The same for [`compile_systems_native`](Self::compile_systems_native).
+    /// Compiles every system in the project to native machine code and verifies
+    /// the emitted LLVM IR against MIR before optimization.
     ///
     /// # Errors
     ///
-    /// As for [`compile_proven`](Self::compile_proven).
+    /// Returns source diagnostics, duplicate system errors, proof failures, or
+    /// an LLVM error.
     #[cfg(all(feature = "native", feature = "verify"))]
     pub fn compile_systems_proven(
         &self,
         machine: &Machine,
     ) -> Result<(Object, Proof), NativeError> {
-        self.compile_systems()?;
-        self.proven(None, machine)
+        self.check_systems()?;
+        self.compile_and_prove(None, machine)
     }
 
     #[cfg(all(feature = "native", feature = "verify"))]
-    fn proven(
+    fn compile_and_prove(
         &self,
         file: Option<SourceFile>,
         machine: &Machine,
@@ -347,16 +425,17 @@ impl Compiler {
         let object = llvm::object(&self.db, file, machine, |built| {
             proof = prove(&Origin::new(&self.db, built), &text(built))?;
             Ok(())
-        })?;
+        })
+        .map_err(NativeError::Llvm)?;
         Ok((object, proof))
     }
 
-    /// Compiles the module `name` into this process. `externs` gives the
-    /// address of each library function it calls.
+    /// JIT-compiles the module `name` into the current process. `externs`
+    /// resolves addresses of external library symbols.
     ///
     /// # Errors
     ///
-    /// As for [`compile_native`](Self::compile_native).
+    /// Returns source diagnostics or an LLVM JIT error.
     #[cfg(feature = "native")]
     pub fn jit(
         &self,
@@ -364,22 +443,22 @@ impl Compiler {
         optimize: bool,
         externs: &dyn Fn(&str) -> Option<usize>,
     ) -> Result<Jit, NativeError> {
-        self.compile(name)?;
-        let file = self.files.get(name).copied();
-        Ok(llvm::jit(&self.db, file, optimize, externs)?)
+        let file = self.check_module(name)?;
+        llvm::jit(&self.db, Some(file), optimize, externs).map_err(NativeError::Llvm)
     }
 
     fn repeated_systems(&self) -> Vec<Diagnostic> {
         let db = &self.db;
+        let files = Project::get(db).files(db).to_vec();
         let mut names = HashMap::new();
         let mut errors = Vec::new();
-        for file in self.files.values() {
-            for def in defs(db, *file)
+        for file in files {
+            for def in defs(db, file)
                 .iter()
                 .filter(|def| link::is_system(db, **def))
             {
-                let first = *names.entry(def.name(db)).or_insert(*file);
-                if first != *file {
+                let first = *names.entry(def.name(db)).or_insert(file);
+                if first != file {
                     let (name, first) = (def.name(db), first.name(db));
                     let error = Error {
                         span: def.name_span(db),
@@ -397,6 +476,12 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
     let mut errors = def.syntax_errors(db).to_vec();
     match def.head(db) {
         Head::Function(head) => {
+            if !head.system && head.receiver.is_none() && def.name(db) == "heap_base" {
+                errors.push(Error {
+                    span: def.name_span(db),
+                    message: "`heap_base` is a reserved export name".into(),
+                });
+            }
             errors.extend(types::generics_errors(db, def));
             for instance in types::checked_as(db, def) {
                 let mut found = types::signature(db, *instance).errors.clone();
@@ -404,19 +489,8 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
                 if found.is_empty() {
                     continue;
                 }
-                for (i, param) in (0..).zip(&head.generics) {
-                    if param.bound == Bound::Size {
-                        let size = (types::STAND_IN + i).to_string();
-                        for error in &mut found {
-                            let message = error
-                                .message
-                                .replace(&format!("Literal[{size}]"), &param.name);
-                            error.message = message.replace(&size, &param.name);
-                        }
-                    }
-                }
                 errors.append(&mut found);
-                // The rest would mostly repeat these for other types.
+                // Remaining type instantiations would mostly repeat these errors.
                 break;
             }
         }
@@ -434,8 +508,11 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
 }
 
 fn locate(file: &str, text: &str, base: u32, error: &Error) -> Diagnostic {
-    let (start, end) = (base + error.span.start, base + error.span.end);
-    let before = text.get(..start as usize).unwrap_or(text);
+    let start = base.saturating_add(error.span.start);
+    let end = base.saturating_add(error.span.end);
+    let clamped = (start as usize).min(text.len());
+    let boundary = text.floor_char_boundary(clamped);
+    let before = &text[..boundary];
     let line_start = before.rfind('\n').map_or(0, |at| at + 1);
     Diagnostic {
         file: file.into(),

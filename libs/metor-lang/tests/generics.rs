@@ -367,3 +367,34 @@ def f(a: Mat3, big: Mat6) -> bool:
         ]
     );
 }
+
+#[test]
+fn generic_default_and_symbolic_div_regressions() {
+    // An invalid default for one concrete instantiation of a generic must be rejected.
+    let bad_default = "
+def g[T: (f64, i32)](x: T, k: T = 0.5) -> T:
+    return x + k
+def f() -> i32:
+    return g(7)
+";
+    assert!(
+        !errors(bad_default).is_empty(),
+        "invalid generic default `k: i32 = 0.5` must be rejected"
+    );
+
+    // `10 // (len(v) - 3)` inside a generic must compile even when instantiated at N=3
+    // and trap at run time rather than failing compilation with division by zero.
+    let sym_div = "
+def div_len[N: int](v: Tensor[f64, N]) -> i32:
+    return 10 // (i32(len(v)) - 3)
+def f(v: Vec3) -> i32:
+    return div_len(v)
+";
+    let mut host = compile(&[("test", sym_div)], "test");
+    let v = [0.0_f64; 3].map(f64::to_le_bytes).concat();
+    let ptr = host.put(&v);
+    assert!(
+        host.call("f", &[Val::I32(ptr as i32)]).is_err(),
+        "division by zero at N=3 must trap at runtime"
+    );
+}

@@ -1,8 +1,8 @@
-//! What a checked function does, with every address, conversion, and copy
-//! written out.
+//! Structured mid-level IR (MIR) produced by lowering and consumed by the
+//! WebAssembly backend, LLVM backend, interpreter, and prover.
 //!
-//! It is structured, because Python has no `goto` and WASM wants none. Types
-//! are gone: only machine scalars, offsets, and sizes are left.
+//! Control flow is structured (`If`, `Loop`, `Break`, `Continue`, `Return`),
+//! and source types are erased to machine scalars, byte offsets, and sizes.
 
 use salsa::SalsaValue;
 
@@ -27,7 +27,7 @@ impl Scalar {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Local {
+pub(crate) enum Local {
     Scalar(Scalar),
     /// The address of something that lives elsewhere. Null means absent.
     Pointer,
@@ -40,14 +40,14 @@ pub enum Local {
 
 /// A scalar local, or an address.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Place {
+pub(crate) struct Place {
     pub local: u32,
     pub offset: u32,
     pub indices: Vec<Index>,
 }
 
 impl Place {
-    pub fn local(local: u32) -> Self {
+    pub(crate) fn local(local: u32) -> Self {
         Place {
             local,
             offset: 0,
@@ -55,7 +55,7 @@ impl Place {
         }
     }
 
-    pub fn at(&self, offset: u32) -> Self {
+    pub(crate) fn at(&self, offset: u32) -> Self {
         Place {
             offset: self.offset.saturating_add(offset),
             ..self.clone()
@@ -65,7 +65,7 @@ impl Place {
 
 /// An offset known only when running.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Index {
+pub(crate) struct Index {
     pub index: Expr,
     pub stride: u32,
     /// Traps unless `index` is below this. Absent if that is already known.
@@ -73,13 +73,13 @@ pub struct Index {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Expr {
+pub(crate) struct Expr {
     pub ty: Scalar,
     pub kind: Box<ExprKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum ExprKind {
+pub(crate) enum ExprKind {
     Int(i128),
     Float(f64),
     Bool(bool),
@@ -102,15 +102,17 @@ pub enum ExprKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Op {
+pub(crate) enum Op {
     Add,
     Sub,
     Mul,
     /// Floats only.
     Div,
-    /// Integers only. Rounds toward negative infinity.
+    /// Integers only. Rounds toward negative infinity; traps on zero divisor
+    /// and wraps `INT_MIN // -1` to `INT_MIN`.
     FloorDiv,
-    /// Integers only. Takes the sign of the divisor.
+    /// Integers only. Result takes the sign of the divisor; traps on zero
+    /// divisor and returns `0` for `INT_MIN % -1`.
     Mod,
     And,
     Or,
@@ -122,7 +124,7 @@ pub enum Op {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum Arg {
+pub(crate) enum Arg {
     Value(Expr),
     Address(Place),
     /// The address of an optional's payload, or null when its tag is 0.
@@ -139,7 +141,7 @@ pub enum Arg {
 
 /// What a call calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum Callee<'db> {
+pub(crate) enum Callee<'db> {
     Def(Instance<'db>),
     /// By index.
     External {
@@ -153,7 +155,7 @@ pub enum Callee<'db> {
 
 /// A call that logs.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Site {
+pub(crate) struct Site {
     pub level: Level,
     pub message: String,
     pub fields: Vec<LogField>,
@@ -163,8 +165,11 @@ pub struct Site {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum Stmt<'db> {
+pub(crate) enum Stmt<'db> {
     Assign(Place, Expr),
+    /// Copies `size` bytes from `from` to `to`. The regions must either be
+    /// identical (`to == from`) or completely non-overlapping; use
+    /// [`Stmt::Move`] when regions may partially overlap.
     Copy {
         to: Place,
         from: Place,
@@ -208,7 +213,7 @@ pub enum Stmt<'db> {
 
 /// What the borrow checker promises, for checking that it is so.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum Note {
+pub(crate) enum Note {
     /// The pointer local `view` now borrows as many elements, each `stride`
     /// bytes long, as the local after it says.
     View { view: u32, stride: u32 },
@@ -220,7 +225,7 @@ pub enum Note {
 
 /// What a function may do through a parameter while it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Borrow {
+pub(crate) enum Borrow {
     /// It is a scalar, or an address that a host vouches for.
     None,
     /// Read this many bytes, which nothing changes meanwhile.
@@ -237,7 +242,7 @@ pub enum Borrow {
 
 /// A checked function.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Function<'db> {
+pub(crate) struct Function<'db> {
     /// The first `params` are the parameters. A function whose result lives in
     /// memory takes the address to write it to as its first.
     pub locals: Vec<Local>,

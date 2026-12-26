@@ -85,7 +85,7 @@ impl Interpreted {
                     part.at + 8 * i
                 );
             }
-            // What depends on what the stack held is what nothing wrote.
+            // Bytes that vary with stack contents were never written.
             let firsts = part.first.iter().zip(part.second).zip(&ours);
             for (i, ((first, second), ours)) in firsts.enumerate() {
                 assert!(

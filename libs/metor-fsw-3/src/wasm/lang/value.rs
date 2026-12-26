@@ -7,6 +7,10 @@ use serde_json::{Map, Number, Value, json};
 use crate::coordinator::{ParamError, Params};
 use crate::wasm::WasmError;
 
+/// Maximum expanded leaves/elements permitted in a manifest type definition to
+/// prevent untrusted manifests from triggering OOM or quadratic expansion.
+const MAX_LEAVES: usize = 4096;
+
 /// Bytes `ty` takes, once [`fits`] has accepted it.
 pub(super) fn byte_len(ty: &FieldType) -> u32 {
     checked_len(ty).unwrap_or(0)
@@ -14,21 +18,62 @@ pub(super) fn byte_len(ty: &FieldType) -> u32 {
 
 /// Bytes `ty` takes, or `None` if it is malformed.
 fn checked_len(ty: &FieldType) -> Option<u32> {
+    let mut budget = MAX_LEAVES;
+    checked_len_budget(ty, &mut budget)
+}
+
+fn checked_len_budget(ty: &FieldType, budget: &mut usize) -> Option<u32> {
+    if *budget == 0 {
+        return None;
+    }
     match ty {
-        FieldType::Bool => Some(1),
-        FieldType::Scalar(name) => scalar_len(name),
-        FieldType::Tensor { element, shape } => shape
-            .iter()
-            .try_fold(scalar_len(element)?, |len, n| len.checked_mul(*n)),
+        FieldType::Bool => {
+            *budget -= 1;
+            Some(1)
+        }
+        FieldType::Scalar(name) => {
+            *budget -= 1;
+            scalar_len(name)
+        }
+        FieldType::Tensor { element, shape } => {
+            *budget -= 1;
+            if shape.is_empty() || shape.iter().any(|&n| n == 0) {
+                return None;
+            }
+            shape
+                .iter()
+                .try_fold(scalar_len(element)?, |len, n| len.checked_mul(*n))
+        }
         FieldType::Array { element, len } => {
             // Elements without bytes would make the length unbounded.
-            let element = checked_len(element).filter(|len| *len > 0)?;
-            element.checked_mul(*len)
+            let mut elem_budget = *budget;
+            let elem_len = checked_len_budget(element, &mut elem_budget).filter(|len| *len > 0)?;
+            let elem_cost = (*budget - elem_budget).max(1);
+            let total_cost = usize::try_from(*len)
+                .ok()
+                .and_then(|n| n.checked_mul(elem_cost))?;
+            *budget = budget.checked_sub(total_cost.max(1))?;
+            elem_len.checked_mul(*len)
         }
         FieldType::Enum { size, members } => {
-            (matches!(size, 1 | 2 | 4 | 8) && !members.is_empty()).then_some(*size)
+            *budget -= 1;
+            if !matches!(size, 1 | 2 | 4 | 8) || members.is_empty() {
+                return None;
+            }
+            let max = if *size == 8 {
+                u64::MAX
+            } else {
+                (1_u64 << (*size * 8)) - 1
+            };
+            members
+                .iter()
+                .all(|(_, value)| *value <= max)
+                .then_some(*size)
         }
-        FieldType::Struct { size, fields } => fits(fields, *size).then_some(*size),
+        FieldType::Struct { size, fields } => {
+            *budget -= 1;
+            fits_budget(fields, *size, budget).then_some(*size)
+        }
     }
 }
 
@@ -44,14 +89,24 @@ fn scalar_len(name: &str) -> Option<u32> {
 
 /// Returns `true` if every field is well formed and within `size` bytes.
 pub(super) fn fits(fields: &[Field], size: u32) -> bool {
+    let mut budget = MAX_LEAVES;
+    fits_budget(fields, size, &mut budget)
+}
+
+fn fits_budget(fields: &[Field], size: u32, budget: &mut usize) -> bool {
     fields
         .iter()
-        .all(|field| fits_at(&field.ty, field.offset, size))
+        .all(|field| fits_at_budget(&field.ty, field.offset, size, budget))
 }
 
 /// Returns `true` if a well formed `ty` at `at` ends within `size` bytes.
 pub(super) fn fits_at(ty: &FieldType, at: u32, size: u32) -> bool {
-    let end = checked_len(ty).and_then(|len| at.checked_add(len));
+    let mut budget = MAX_LEAVES;
+    fits_at_budget(ty, at, size, &mut budget)
+}
+
+fn fits_at_budget(ty: &FieldType, at: u32, size: u32, budget: &mut usize) -> bool {
+    let end = checked_len_budget(ty, budget).and_then(|len| at.checked_add(len));
     end.is_some_and(|end| end <= size)
 }
 
@@ -126,25 +181,36 @@ pub(super) fn schema(
     if params.is_empty() {
         return Ok(None);
     }
-    let mut schema = object_schema(params);
+    let mut schema = object_schema(params, false);
     for param in params.iter().filter(|param| !param.required) {
         let at = param.offset as usize;
         let default = decode(&param.ty, &defaults[at..at + byte_len(&param.ty) as usize]);
-        schema["properties"][&param.name]["default"] = default;
+        if !contains_null(&default) {
+            schema["properties"][&param.name]["default"] = default;
+        }
     }
     serde_json::value::to_raw_value(&schema)
         .map(Some)
         .map_err(|e| WasmError::Manifest(e.to_string()))
 }
 
-fn object_schema(fields: &[Field]) -> Value {
+fn contains_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.iter().any(contains_null),
+        Value::Object(map) => map.values().any(contains_null),
+        _ => false,
+    }
+}
+
+fn object_schema(fields: &[Field], all_required: bool) -> Value {
     let properties: Map<String, Value> = fields
         .iter()
         .map(|field| (field.name.clone(), type_schema(&field.ty)))
         .collect();
     let required: Vec<&str> = fields
         .iter()
-        .filter(|field| field.required)
+        .filter(|field| all_required || field.required)
         .map(|field| field.name.as_str())
         .collect();
     json!({
@@ -174,7 +240,7 @@ fn type_schema(ty: &FieldType) -> Value {
             let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
             json!({ "type": "string", "enum": names })
         }
-        FieldType::Struct { fields, .. } => object_schema(fields),
+        FieldType::Struct { fields, .. } => object_schema(fields, true),
     }
 }
 
@@ -248,8 +314,8 @@ fn decode_tensor(element: &str, shape: &[u32], bytes: &[u8]) -> Value {
     }
 }
 
-/// Formats the value of type `ty` that starts `bytes`, as `{:?}` would.
-pub(super) fn text(ty: &FieldType, bytes: &[u8]) -> String {
+/// Formats the value of type `ty` at the start of `bytes`, matching `{:?}`.
+pub(super) fn format_value(ty: &FieldType, bytes: &[u8]) -> String {
     let bytes = &bytes[..byte_len(ty) as usize];
     match ty {
         // JSON has no infinities or NaN.
@@ -260,6 +326,29 @@ pub(super) fn text(ty: &FieldType, bytes: &[u8]) -> String {
             format!("{:?}", f32::from_bits(unsigned(bytes) as u32))
         }
         FieldType::Tensor { element, shape } => tensor_text(element, shape, bytes),
+        FieldType::Array { element, .. } => {
+            let stride = byte_len(element) as usize;
+            let items: Vec<String> = bytes
+                .chunks_exact(stride)
+                .map(|chunk| format_value(element, chunk))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        FieldType::Struct { fields, .. } => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|field| {
+                    let at = field.offset as usize;
+                    let end = at + byte_len(&field.ty) as usize;
+                    format!(
+                        "{}: {}",
+                        field.name,
+                        format_value(&field.ty, &bytes[at..end])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
         FieldType::Enum { .. } => match decode(ty, bytes) {
             Value::String(name) => name,
             _ => unsigned(bytes).to_string(),
@@ -270,7 +359,7 @@ pub(super) fn text(ty: &FieldType, bytes: &[u8]) -> String {
 
 fn tensor_text(element: &str, shape: &[u32], bytes: &[u8]) -> String {
     let [len, rest @ ..] = shape else {
-        return text(&FieldType::Scalar(element.into()), bytes);
+        return format_value(&FieldType::Scalar(element.into()), bytes);
     };
     let stride = (bytes.len() / (*len).max(1) as usize).max(1);
     let items: Vec<String> = bytes
@@ -410,8 +499,21 @@ fn encode_scalar(
         let value = value
             .as_f64()
             .ok_or_else(|| expected(path, "a number", value))?;
+        if !value.is_finite() {
+            return Err(ParamError::Decode(format!(
+                "`{path}` must be a finite number"
+            )));
+        }
         match name {
-            "f32" => bytes.copy_from_slice(&(value as f32).to_le_bytes()),
+            "f32" => {
+                let narrowed = value as f32;
+                if !narrowed.is_finite() {
+                    return Err(ParamError::Decode(format!(
+                        "`{path}` is out of range for `f32`"
+                    )));
+                }
+                bytes.copy_from_slice(&narrowed.to_le_bytes());
+            }
             _ => bytes.copy_from_slice(&value.to_le_bytes()),
         }
         return Ok(());

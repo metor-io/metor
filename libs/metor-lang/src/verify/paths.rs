@@ -14,21 +14,23 @@ use crate::manifest::RAN;
 use crate::mir::{Arg, Callee, Function, Local, Note, Scalar, Site, Stmt};
 use crate::types::Int;
 
-/// Where execution is.
+/// Symbolic execution state at a program point.
 #[derive(Clone, Debug)]
-pub struct State {
-    /// What this started from: 0 for the function's start, or a loop's number.
+pub(super) struct State {
+    /// Origin point: 0 for function entry, or the enclosing loop number.
     pub from: u32,
-    /// All that has to be true for execution to get here from there.
+    /// Path predicates that must hold to reach this point from `from`.
     pub path: Vec<Term>,
     pub memory: Term,
-    /// One for each local. One in memory has its address.
+    /// One term per local; memory locals hold their address symbol.
     pub locals: Vec<Term>,
+    /// Value written to the caller's `out` pointer (used by LLVM IR verification).
+    pub out: Option<Term>,
 }
 
 impl State {
     /// Goes on only if `test` is true. Returns whether it can be.
-    pub fn assume(&mut self, terms: &Terms, test: Term) -> bool {
+    pub(super) fn assume(&mut self, terms: &Terms, test: Term) -> bool {
         match terms.value(test) {
             Some(value) => value != 0,
             None => {
@@ -40,7 +42,7 @@ impl State {
 }
 
 #[derive(Clone, Debug)]
-pub enum End {
+pub(super) enum End {
     Return {
         status: Term,
         /// A scalar result as its bytes in memory, if this knows of one.
@@ -54,16 +56,17 @@ pub enum End {
 
 /// How a stretch of execution ends.
 #[derive(Clone, Debug)]
-pub struct Exit {
+pub(super) struct Exit {
     pub state: State,
     pub end: End,
 }
 
 /// A read of so many bits. One that has no effect on anything can still fail.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Read {
+pub(super) struct Read {
     pub from: u32,
     pub path: Vec<Term>,
+    pub memory: Term,
     pub at: Term,
     /// The term for what is read.
     pub value: Term,
@@ -71,14 +74,14 @@ pub struct Read {
 
 /// All that a function does.
 #[derive(Debug, Default)]
-pub struct Behavior {
+pub(super) struct Behavior {
     pub exits: Vec<Exit>,
     pub reads: Vec<Read>,
 }
 
 /// Merges the states that started from the same place. The result does not
 /// depend on their order.
-pub fn merge(terms: &mut Terms, states: Vec<State>) -> Vec<State> {
+pub(super) fn merge(terms: &mut Terms, states: Vec<State>) -> Vec<State> {
     let mut groups: BTreeMap<u32, Vec<State>> = BTreeMap::new();
     for state in states {
         groups.entry(state.from).or_default().push(state);
@@ -87,53 +90,85 @@ pub fn merge(terms: &mut Terms, states: Vec<State>) -> Vec<State> {
     groups.map(|states| join(terms, states, 0)).collect()
 }
 
-/// Merges states whose paths are the same up to `at`.
+/// Merges states whose paths are identical up to index `at`.
 fn join(terms: &mut Terms, mut states: Vec<State>, mut at: usize) -> State {
     if states.len() == 1 {
         return states.remove(0);
     }
     states.sort_by(|a, b| a.path.cmp(&b.path));
-    // Paths that fork differ somewhere, so none is all of another.
     while states
         .iter()
-        .all(|state| state.path[at] == states[0].path[at])
+        .all(|state| state.path.get(at).is_some() && state.path.get(at) == states[0].path.get(at))
     {
         at += 1;
     }
-    let first = states[0].path[at];
-    let others = states.partition_point(|state| state.path[at] == first);
-    let rest = states.split_off(others);
-    let opposite = terms.not(first);
-    let splits = rest.iter().all(|state| state.path[at] == opposite);
-    let (a, b) = (join(terms, states, at), join(terms, rest, at));
-    let prefix = &a.path[..at];
-    let (test, open) = if splits {
-        let (yes, no) = (terms.all(&a.path[at + 1..]), terms.all(&b.path[at + 1..]));
-        (first, terms.select(first, yes, no))
+    let (a, b, test, open) = if states[0].path.get(at).is_none() {
+        // One state's path is a prefix of (or equal to) the rest.
+        let first = states.remove(0);
+        let rest = join(terms, states, at);
+        let cond = terms.truth(true);
+        (first, rest, cond, cond)
     } else {
-        let (yes, no) = (terms.all(&a.path[at..]), terms.all(&b.path[at..]));
-        (yes, terms.prim(Prim::Or, &[yes, no]))
+        let first = states[0].path[at];
+        let others = states.partition_point(|state| state.path.get(at) == Some(&first));
+        let rest = states.split_off(others);
+        let opposite = terms.not(first);
+        let splits = rest
+            .iter()
+            .all(|state| state.path.get(at) == Some(&opposite));
+        let (a, b) = (join(terms, states, at), join(terms, rest, at));
+        let (test, open) = if splits {
+            let (yes, no) = (terms.all(&a.path[at + 1..]), terms.all(&b.path[at + 1..]));
+            (first, terms.select(first, yes, no))
+        } else {
+            let (yes, no) = (terms.all(&a.path[at..]), terms.all(&b.path[at..]));
+            (yes, terms.prim(Prim::Or, &[yes, no]))
+        };
+        (a, b, test, open)
     };
-    let mut path = prefix.to_vec();
+    let mut path = a.path[..at].to_vec();
     if terms.value(open) != Some(1) {
         path.push(open);
     }
-    let locals = a.locals.iter().zip(&b.locals);
+    assert_eq!(
+        a.locals.len(),
+        b.locals.len(),
+        "merged states must have equal local counts"
+    );
+    let locals = a
+        .locals
+        .iter()
+        .zip(&b.locals)
+        .map(|(a, b)| terms.select(test, *a, *b))
+        .collect();
+    let out = match (a.out, b.out) {
+        (Some(x), Some(y)) => Some(terms.select(test, x, y)),
+        (Some(x), None) => {
+            let unset = terms.symbol("no result", terms.sort(x));
+            Some(terms.select(test, x, unset))
+        }
+        (None, Some(y)) => {
+            let unset = terms.symbol("no result", terms.sort(y));
+            Some(terms.select(test, unset, y))
+        }
+        (None, None) => None,
+    };
     State {
         from: a.from,
         path,
         memory: terms.select(test, a.memory, b.memory),
-        locals: locals.map(|(a, b)| terms.select(test, *a, *b)).collect(),
+        locals,
+        out,
     }
 }
 
 /// The address of a local in memory.
-pub fn slot(terms: &mut Terms, local: usize) -> Term {
+pub(super) fn slot(terms: &mut Terms, local: usize) -> Term {
     terms.symbol(format!("local{local}"), Sort::Bits(ADDRESS))
 }
 
 /// The state that a function or a loop starts with.
-pub fn start(terms: &mut Terms, function: &Function<'_>, from: u32) -> State {
+pub(super) fn start(terms: &mut Terms, function: &Function<'_>, from: u32) -> State {
     let mut locals = Vec::with_capacity(function.locals.len());
     for (i, local) in function.locals.iter().enumerate() {
         let bits = match local {
@@ -157,6 +192,7 @@ pub fn start(terms: &mut Terms, function: &Function<'_>, from: u32) -> State {
         path: Vec::new(),
         memory: terms.symbol(format!("memory{from}"), Sort::Memory),
         locals,
+        out: None,
     }
 }
 
@@ -165,7 +201,7 @@ pub fn start(terms: &mut Terms, function: &Function<'_>, from: u32) -> State {
 type External<'a> = dyn Fn(u32, u32, &[Scalar], Option<Scalar>) -> String + 'a;
 
 /// What a function's MIR is called and counted by elsewhere.
-pub struct Names<'a, 'db> {
+pub(super) struct CalleeNames<'a, 'db> {
     /// The LLVM function of each that is called.
     pub functions: &'a HashMap<Callee<'db>, String>,
     /// What an external function is called, and how C passes its arguments and
@@ -176,10 +212,10 @@ pub struct Names<'a, 'db> {
 }
 
 /// Works out what MIR does.
-pub fn walk<'db>(
+pub(super) fn walk<'db>(
     terms: &mut Terms,
     function: &Function<'db>,
-    names: &Names<'_, 'db>,
+    names: &CalleeNames<'_, 'db>,
     is_step: bool,
 ) -> Result<Behavior, String> {
     let mut walk = Walk {
@@ -196,7 +232,7 @@ pub fn walk<'db>(
         within: Vec::new(),
         breaks: Vec::new(),
     };
-    walk.count(&function.body)?;
+    walk.number_loops_and_sites(&function.body)?;
     if walk.block(&function.body).is_ok() {
         let last = [walk.state.clone()].into_iter().chain(walk.others.clone());
         for state in last {
@@ -215,12 +251,12 @@ pub fn walk<'db>(
 }
 
 /// Every path has ended.
-pub struct Dead;
+pub(super) struct Dead;
 
 struct Walk<'a, 'db> {
     terms: &'a mut Terms,
     function: &'a Function<'db>,
-    names: &'a Names<'a, 'db>,
+    names: &'a CalleeNames<'a, 'db>,
     is_step: bool,
     state: State,
     /// States from elsewhere that are at the same place.
@@ -238,8 +274,8 @@ struct Walk<'a, 'db> {
 }
 
 impl<'db> Walk<'_, 'db> {
-    /// Numbers loops and log sites in the order of the text.
-    fn count(&mut self, stmts: &[Stmt<'db>]) -> Result<(), String> {
+    /// Numbers loops and log sites in source order.
+    fn number_loops_and_sites(&mut self, stmts: &[Stmt<'db>]) -> Result<(), String> {
         for stmt in stmts {
             match stmt {
                 Stmt::Loop(body) if body.is_empty() => {
@@ -249,11 +285,11 @@ impl<'db> Walk<'_, 'db> {
                     self.entered.push(false);
                     let number = self.entered.len() as u32;
                     self.loops.insert(body.as_ptr(), number);
-                    self.count(body)?;
+                    self.number_loops_and_sites(body)?;
                 }
                 Stmt::If { then, orelse, .. } => {
-                    self.count(then)?;
-                    self.count(orelse)?;
+                    self.number_loops_and_sites(then)?;
+                    self.number_loops_and_sites(orelse)?;
                 }
                 Stmt::Call { args, .. } => {
                     for arg in args {
@@ -303,8 +339,8 @@ impl<'db> Machine<'db> for Walk<'_, 'db> {
         self.terms.prim(prim, args)
     }
 
-    fn get(&mut self, local: u32) -> Term {
-        self.state.locals[local as usize]
+    fn get(&mut self, local: u32) -> Eval<'db, Self> {
+        Ok(self.state.locals[local as usize])
     }
 
     fn set(&mut self, local: u32, value: Term) {
@@ -312,7 +348,7 @@ impl<'db> Machine<'db> for Walk<'_, 'db> {
     }
 
     fn slot(&mut self, local: u32) -> Term {
-        self.get(local)
+        self.state.locals[local as usize]
     }
 
     fn offset(&mut self, address: Term, by: Term) -> Term {
@@ -324,6 +360,7 @@ impl<'db> Machine<'db> for Walk<'_, 'db> {
         self.behavior.reads.push(Read {
             from: self.state.from,
             path: self.state.path.clone(),
+            memory: self.state.memory,
             at: *at,
             value,
         });
@@ -554,7 +591,7 @@ fn result_of(
 }
 
 /// A scalar as it is in memory, where a `bool` takes a byte.
-pub fn stored(terms: &mut Terms, value: Term) -> Term {
+pub(super) fn stored(terms: &mut Terms, value: Term) -> Term {
     match terms.sort(value) {
         Sort::Bits(1) => terms.prim(Prim::ZExt(8), &[value]),
         _ => value,

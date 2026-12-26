@@ -309,19 +309,20 @@ The compiler emits memory accesses that nothing checks at run time, so three thi
 
 **Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. `src/verify/tests.rs` writes MIR directly, for what lowering never makes.
 
-**A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same, leave the same in memory, and read the same addresses. A loop is covered by one iteration that starts with any values, and a call by the proof of what it calls. z3 decides whether two results are equal if that is not plain from how they are written. The parser refuses any word of IR that it does not know, such as `nsw`.
+**A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same status and output value, leave the same memory state, and read the same addresses in the same memory states. A loop is covered by one iteration from arbitrary state, and a call by the proof of what it calls. z3 decides whether two results are equal if algebraic simplification does not already reduce them to the same term. The parser rejects any IR construct or flag that it does not understand, such as `nsw`.
 
-`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. IR that does something else fails the build. If z3 is missing or gives up, the build warns that a function is unproven. No program in the tests needs z3.
+`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. Any parse error, unsupported IR construct, missing stack check, or behavioral mismatch fails the build. If z3 is missing or times out on a remaining obligation, the build warns that a function is unproven.
 
-The prover is tested by spoiling IR in small ways. It must refuse each change, or the changed code must still do the same when it runs.
+The prover is tested by spoiling IR in small ways. It must refuse each change, or the changed code must still behave identically when run.
 
 This does not prove everything:
 
 - WASM is tested, not proven.
-- LLVM's own optimizer and code generation are trusted, as are z3, nox, and Rust libraries.
-- The borrow checker and lowering are tested by running programs, so a mistake that no program shows is not found.
-- The proof takes an address to be a number.
-- A call can fail because the stack is full. The proof shows that a function checks for this first, but counts only its values in memory, not the registers that LLVM saves.
+- LLVM's own optimizer and code generation are trusted, as are z3, nox, Rust libraries, and the `Origin` metadata emitted by the LLVM backend.
+- Memory operations and floating-point arithmetic are modeled as uninterpreted functions in z3, so a solver `sat` result can be a conservative false positive rather than a concrete miscompile.
+- The borrow checker and lowering are tested by running programs (and by the interpreter's borrow/initialization checks), so an uncovered program shape is not proven sound.
+- Addresses are modeled as 64-bit bitvectors without pointer provenance.
+- A call can fail because the stack is full. The proof shows that a function checks for this first, but counts only its stack-allocated memory locals, not spilled registers or host call frames.
 
 ### Rust FFI
 

@@ -13,8 +13,18 @@ impl<'db> Lower<'db> {
     pub(super) fn stmt(&mut self, stmt: &syntax::Stmt) {
         match &stmt.kind {
             StmtKind::Assign { target, ty, value } => self.assign(target, ty.as_ref(), value),
+            StmtKind::AugAssign { target, op, value } => {
+                self.aug_assign(target, *op, value, stmt.span);
+            }
             StmtKind::Expr(expr) => {
-                self.value(expr, None, None);
+                let value = self.value(expr, None, None);
+                // Force evaluation of pure-looking scalar expressions that may
+                // trap (e.g., `a // b` or indexed loads) even if their result is unused.
+                if let Kind::Scalar(e) = value.kind
+                    && !matches!(*e.kind, M::Int(_) | M::Float(_) | M::Bool(_))
+                {
+                    let _ = self.once(e);
+                }
             }
             StmtKind::Return(value) => {
                 self.stmt_return(stmt.span, value.as_ref());
@@ -149,15 +159,26 @@ impl<'db> Lower<'db> {
                 );
             }
         };
+        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
+            self.error(target.span, format!("`{name}` cannot be assigned"));
+            return;
+        }
         let declared =
             ty.map(|ty| read_type(self.db, self.file, &self.generics, ty, &mut self.errors));
         let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
         match (self.vars.iter().position(|var| var.name == *name), declared) {
-            (None, Some(ty)) if !matches!(ty, Ty::None | Ty::Slice(_) | Ty::Error) => {
-                // Built where it will stay.
+            // Only construct in-place outside loops; inside a loop a reused
+            // stack slot may still be borrowed by a view read in `value`.
+            (None, Some(ty))
+                if self.loops.is_empty() && !matches!(ty, Ty::None | Ty::Slice(_) | Ty::Error) =>
+            {
                 let place = self.temp(&ty);
-                self.lower_into(value, &ty, &place);
+                let present = self.lower_into(value, &ty, &place);
                 self.declare(name, target.span, ty, place);
+                if present {
+                    let var = self.vars.len() - 1;
+                    self.flow.present.insert(var);
+                }
             }
             (var, declared) => {
                 let known = var.map(|var| self.vars[var].ty.clone());
@@ -168,6 +189,47 @@ impl<'db> Lower<'db> {
             }
         }
         self.destination = outer;
+    }
+
+    pub(super) fn aug_assign(
+        &mut self,
+        target: &syntax::Expr,
+        op: BinaryOp,
+        value: &syntax::Expr,
+        span: Span,
+    ) {
+        if let ExprKind::Name(name) = &target.kind {
+            let mut left = self.value(target, None, None);
+            let mark = self.mark();
+            let hint = match left.ty.floats() {
+                Some((float, _)) if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
+                    Some(Ty::Float(float))
+                }
+                _ => Some(left.ty.clone()),
+            };
+            let right = self.value(value, hint.as_ref(), None);
+            self.settle(mark, &mut left);
+            let result = self.binary_values(op, left, right, span, None, None);
+            self.set(name, target.span, None, result, span);
+            return;
+        }
+        self.assign_place_with(
+            target,
+            |l, place, target_ty| {
+                let mut left = l.read(target_ty.clone(), place.clone(), None);
+                let mark = l.mark();
+                let hint = match target_ty.floats() {
+                    Some((float, _)) if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
+                        Some(Ty::Float(float))
+                    }
+                    _ => Some(target_ty.clone()),
+                };
+                let right = l.value(value, hint.as_ref(), None);
+                l.settle(mark, &mut left);
+                l.binary_values(op, left, right, span, None, None)
+            },
+            span,
+        );
     }
 
     /// Assigns each part of the tuple `all` to a target.
@@ -184,14 +246,19 @@ impl<'db> Lower<'db> {
                 return;
             }
         };
-        let Kind::Memory { place, owned } = all.kind else {
+        let Kind::Memory { place, owned } = all.kind.clone() else {
             return;
         };
+        let moves_whole = parts.iter().any(|ty| !ty.is_copy(self.db));
+        if moves_whole {
+            self.take(&all, span);
+        }
         let offsets = struct_layout(self.db, parts.iter()).offsets;
         for ((target, ty), offset) in targets.iter().zip(parts).zip(offsets) {
-            let mut part = self.read(ty, place.at(offset), all.path.clone());
+            let path = if moves_whole { None } else { all.path.clone() };
+            let mut part = self.read(ty, place.at(offset), path);
             if let Kind::Memory { owned: part, .. } = &mut part.kind {
-                *part = owned;
+                *part = owned && self.loops.is_empty();
             }
             match &target.kind {
                 ExprKind::Name(name) => self.set(name, target.span, None, part, span),
@@ -208,6 +275,15 @@ impl<'db> Lower<'db> {
         value: impl FnOnce(&mut Self, &Ty<'db>) -> Value<'db>,
         span: Span,
     ) {
+        self.assign_place_with(target, |l, _, ty| value(l, payload(ty)), span);
+    }
+
+    fn assign_place_with(
+        &mut self,
+        target: &syntax::Expr,
+        value: impl FnOnce(&mut Self, &Place, &Ty<'db>) -> Value<'db>,
+        span: Span,
+    ) {
         let field = self.init_field(target);
         // Setting a field for the first time is not reading it.
         let first = field.is_some_and(|field| self.flow.fields.insert(field));
@@ -217,7 +293,6 @@ impl<'db> Lower<'db> {
             self.flow.fields.remove(&field);
         }
         if self.effects != effects {
-            // An augmented assignment would run this twice.
             self.error(target.span, "call this first, in its own statement");
         }
         if let Some(reason) = self.refusal(&loc) {
@@ -228,10 +303,9 @@ impl<'db> Lower<'db> {
             return;
         };
         let effects = self.effects;
-        let value = value(self, payload(&loc.value.ty));
+        let value = value(self, &place, &loc.value.ty);
         let mut indices = place.indices.iter();
         if self.effects != effects && indices.any(|index| self.reads_memory(&index.index)) {
-            // An augmented assignment could read one element and write another.
             self.error(
                 target.span,
                 "work out this index first, in its own statement",
@@ -319,10 +393,15 @@ impl<'db> Lower<'db> {
         if let Ty::None | Ty::Error = ty {
             return self.declare(name, span, Ty::Error, Place::local(0));
         }
+        let present = value.ty == *payload(&ty) && matches!(ty, Ty::Option(_));
         let place = match &value.kind {
-            // The temporary becomes the variable.
+            // Outside loops, adopt an owned temporary slot directly. Inside
+            // loops, copy into a dedicated local so `Event::Write` cannot alias
+            // a view read during RHS evaluation.
             Kind::Memory { place, owned: true }
-                if value.ty == ty && *place == Place::local(place.local) =>
+                if self.loops.is_empty()
+                    && value.ty == ty
+                    && *place == Place::local(place.local) =>
             {
                 place.clone()
             }
@@ -333,6 +412,10 @@ impl<'db> Lower<'db> {
             }
         };
         self.declare(name, span, ty, place);
+        if present {
+            let var = self.vars.len() - 1;
+            self.flow.present.insert(var);
+        }
     }
 
     pub(super) fn declare(&mut self, name: &str, span: Span, ty: Ty<'db>, place: Place) {

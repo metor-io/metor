@@ -423,3 +423,45 @@ def apart(m: Mat3, v: Vec3) -> Mat3:
     let field = floats(&call(&mut host, "field", &[&pair, v], 9, 0));
     assert_same(&field, &apart, "field");
 }
+
+#[test]
+fn singular_2x2_and_3x3_inverses_return_none() {
+    let source = "
+def inv2_f64() -> bool:
+    m: Matrix[f64, Literal[2], Literal[2]] = zeros()
+    m[0, 0] = 1.0
+    m[0, 1] = 2.0
+    m[1, 0] = 2.0
+    m[1, 1] = 4.0
+    return inverse(m) is None
+
+def inv2_f32() -> bool:
+    m: Matrix[f32, Literal[2], Literal[2]] = zeros()
+    m[0, 0] = f32(1.0)
+    m[0, 1] = f32(2.0)
+    m[1, 0] = f32(2.0)
+    m[1, 1] = f32(4.0)
+    return inverse(m) is None
+
+def inv3_f64() -> bool:
+    m: Mat3 = from_rows(vec3(1.0, 2.0, 3.0), vec3(2.0, 4.0, 6.0), vec3(0.0, 1.0, 0.0))
+    return inverse(m) is None
+
+def inv3_f32() -> bool:
+    m: Matrix[f32, Literal[3], Literal[3]] = zeros()
+    m[0, 0] = f32(1.0)
+    m[0, 1] = f32(2.0)
+    m[1, 0] = f32(2.0)
+    m[1, 1] = f32(4.0)
+    return inverse(m) is None
+";
+    let mut host = compile(&[("test", source)], "test");
+    for name in ["inv2_f64", "inv2_f32", "inv3_f64", "inv3_f32"] {
+        let got = host.call(name, &[]).expect("no trap");
+        assert_eq!(
+            got.and_then(|v| v.i32()),
+            Some(1),
+            "{name} should return None"
+        );
+    }
+}

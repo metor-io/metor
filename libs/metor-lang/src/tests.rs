@@ -24,7 +24,7 @@ impl Watched {
                 log.lock().expect("not poisoned").push(name);
             }
         })));
-        let mut compiler = Compiler::with(Db { storage });
+        let mut compiler = Compiler::from_db(Db { storage });
         for (name, text) in files {
             compiler.set_file(name, *text);
         }

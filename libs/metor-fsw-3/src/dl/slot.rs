@@ -242,8 +242,9 @@ enum Occupancy {
 /// The loaded system and the pack it was created from.
 struct Loaded {
     index: usize,
-    pack: Pack,
+    /// Declared before `pack` so the step drops before its backing pack.
     step: Box<dyn Step>,
+    pack: Pack,
 }
 
 impl DlSlot {

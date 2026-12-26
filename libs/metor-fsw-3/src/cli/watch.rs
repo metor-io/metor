@@ -70,17 +70,44 @@ fn warn(ui: &Ui, message: &str) {
 }
 
 /// The directories to watch for `target`, each recursively: its own, and
-/// each local crate its dev packs build from. A root under another is
-/// left out. Roots are canonical, as the OS reports changed paths.
+/// each local crate or external source its dev packs build from. A root under
+/// another is left out. Roots are canonical, as the OS reports changed paths.
 pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
     let dir = dir_of(target);
     let packs = dev_packs(dir);
-    let libraries = packs.iter().flat_map(|pack| library_crates(pack));
-    let crates = packs.iter().cloned().chain(libraries);
-    let crates = crates.flat_map(|dir| local_crates(&dir));
+    let mut extra = Vec::new();
+    for pack in &packs {
+        match PackConfig::read(pack) {
+            Ok(config) if config.source.is_some() => {
+                // Pure Python packs do not invoke `cargo metadata` on their
+                // own directory (which could otherwise pull in an enclosing
+                // Rust workspace). Watch their Python source dir, any extern
+                // `.wasm` parent dirs, and any extern Rust crates.
+                if let Some(source) = config.source {
+                    extra.push(source);
+                }
+                for library in config.libraries.into_values() {
+                    match library {
+                        ExternLibrary::Crate { dir } => {
+                            extra.extend(local_crates(&dir));
+                            extra.push(dir);
+                        }
+                        ExternLibrary::Module(path) => {
+                            if let Some(parent) = path.parent() {
+                                extra.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                extra.extend(local_crates(pack));
+            }
+        }
+    }
     let mut roots: Vec<PathBuf> = core::iter::once(dir.to_path_buf())
-        .chain(packs.iter().cloned())
-        .chain(crates)
+        .chain(packs)
+        .chain(extra)
         .map(|root| root.canonicalize().unwrap_or(root))
         .collect();
     roots.sort();
@@ -94,20 +121,6 @@ pub fn watch_roots(target: &Path) -> Vec<PathBuf> {
         .iter()
         .filter(|root| !covered(root))
         .cloned()
-        .collect()
-}
-
-/// Returns the crates that the pack's Python calls.
-fn library_crates(pack: &Path) -> Vec<PathBuf> {
-    let Ok(config) = PackConfig::read(pack) else {
-        return Vec::new();
-    };
-    let libraries = config.libraries.into_values();
-    libraries
-        .filter_map(|library| match library {
-            ExternLibrary::Crate { dir } => Some(dir),
-            ExternLibrary::Module(_) => None,
-        })
         .collect()
 }
 

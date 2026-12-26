@@ -112,7 +112,8 @@ impl Pack {
     ///
     /// As for [`DlPack::open`].
     unsafe fn from_library(library: Arc<libloading::Library>) -> Result<Self, PackError> {
-        match LangPack::from_library(&library) {
+        // SAFETY: caller's contract.
+        match unsafe { LangPack::from_library(&library) } {
             Some(pack) => pack.map(Pack::Lang),
             // SAFETY: caller's contract.
             None => unsafe { DlPack::from_library(library) }.map(Pack::Dl),

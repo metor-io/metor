@@ -8,7 +8,6 @@ use super::*;
 use crate::link::field_type;
 use crate::manifest::{Level, LogField, LogValue};
 use crate::mir::{Arg, Callee, Site};
-use crate::types::STAND_IN;
 
 /// The most elements a tensor or matrix can have and be logged.
 const MAX_LOGGED: u32 = 16;
@@ -42,23 +41,49 @@ impl<'db> Lower<'db> {
                 self.error(at, "name this field, as in `rate=rate`");
                 continue;
             };
+            if names.iter().any(|(existing, _)| existing == name) {
+                self.error(at, format!("`{name}` is logged twice"));
+                continue;
+            }
             if let ExprKind::Str(text) = &arg.value.kind {
                 names.push((name.clone(), Some(text.clone())));
                 continue;
             }
             // An integer literal has no type of its own.
             let want = is_literal(&arg.value).then_some(Ty::Int(Int::I64));
-            let value = self.value(&arg.value, want.as_ref(), None);
+            let mut value = self.value(&arg.value, want.as_ref(), None);
             let short = value
                 .ty
                 .floats()
-                .is_some_and(|(_, len)| len <= MAX_LOGGED || len >= STAND_IN);
+                .is_some_and(|(_, len)| len.is_none_or(|len| len <= MAX_LOGGED));
             if !value.ty.is_scalar() && !short {
                 if value.ty != Ty::Error {
                     let ty = value.ty.display(self.db);
                     self.error(at, format!("a `{ty}` cannot be logged"));
                 }
                 continue;
+            }
+            // Evaluate fields before `Callee::Record` reserves a log slot so a
+            // trap in any field cannot publish a partial/stale record (and still
+            // traps when the log buffer is full).
+            match &mut value.kind {
+                Kind::Scalar(e) => {
+                    *e = self.once(e.clone());
+                }
+                Kind::Memory { place, .. } => {
+                    for index in &mut place.indices {
+                        index.index = self.once(index.index.clone());
+                        if let Some(len) = &mut index.len {
+                            *len = self.once(len.clone());
+                            self.out.push(Stmt::Assert(expr(
+                                Scalar::Bool,
+                                M::Compare(CompareOp::Lt, index.index.clone(), len.clone()),
+                            )));
+                            index.len = None;
+                        }
+                    }
+                }
+                _ => {}
             }
             types.push(value.ty.clone());
             names.push((name.clone(), None));

@@ -13,19 +13,32 @@ pub const RAN: i32 = 0;
 /// What `step` returns when a required input has no sample yet.
 pub const WAITING: i32 = 1;
 
-/// What a module holds, for the host that runs it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Metadata embedded in a compiled module describing its systems, log buffer,
+/// and required native kernels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct Manifest {
-    /// The [`VERSION`] of what the module exports.
+    /// Format version matching [`VERSION`].
     pub version: u32,
     pub systems: Vec<System>,
     /// Absent if nothing in the module logs.
     pub log: Option<Log>,
-    /// For machine code, the functions of nox's that it calls through
-    /// [`Context`](crate::native::Context). WASM holds its own.
+    /// Built-in `nox` kernel names required by native machine code via
+    /// [`Context`](crate::native::Context). WebAssembly modules bundle their
+    /// own kernels.
     #[serde(default)]
     pub kernels: Vec<String>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            systems: Vec::new(),
+            log: None,
+            kernels: Vec::new(),
+        }
+    }
 }
 
 /// Where a module leaves what it logs, and how to read it.
@@ -105,13 +118,24 @@ pub struct Input {
     pub frame: Frame,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct Frame {
     pub name: String,
     pub size: u32,
     pub align: u32,
     pub fields: Vec<Field>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            size: 0,
+            align: 1,
+            fields: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

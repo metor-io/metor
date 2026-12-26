@@ -84,6 +84,7 @@ impl<'db> Lower<'db> {
         let Some((float, len)) = ty.floats() else {
             return Value::error();
         };
+        let len = len.unwrap_or(1);
         let to = self.target(&ty, to);
         let (left, right) = (self.elements(left), self.elements(right));
         self.each(len, |l, i| {
@@ -102,6 +103,7 @@ impl<'db> Lower<'db> {
         let Some((float, len)) = ty.floats() else {
             return Value::error();
         };
+        let len = len.unwrap_or(1);
         let to = self.temp(&ty);
         let elements = self.elements(value);
         self.each(len, |l, i| {
@@ -124,11 +126,29 @@ impl<'db> Lower<'db> {
             (Ty::Matrix(f, rows, inner), Ty::Matrix(g, inner_, cols))
                 if (f, inner) == (g, inner_) =>
             {
-                (*f, [*rows, *inner, *cols], Ty::Matrix(*f, *rows, *cols))
+                if let (Some(r), Some(c)) = (rows.known(), cols.known())
+                    && r.checked_mul(c).is_none_or(|n| n > crate::types::MAX_LEN)
+                {
+                    return self.error(
+                        span,
+                        format!("a matrix holds at most {} elements", crate::types::MAX_LEN),
+                    );
+                }
+                (
+                    *f,
+                    [
+                        rows.known().unwrap_or(1),
+                        inner.known().unwrap_or(1),
+                        cols.known().unwrap_or(1),
+                    ],
+                    Ty::Matrix(*f, rows.clone(), cols.clone()),
+                )
             }
-            (Ty::Matrix(f, rows, inner), Ty::Tensor(g, inner_)) if (f, inner) == (g, inner_) => {
-                (*f, [*rows, *inner, 1], Ty::Tensor(*f, *rows))
-            }
+            (Ty::Matrix(f, rows, inner), Ty::Tensor(g, inner_)) if (f, inner) == (g, inner_) => (
+                *f,
+                [rows.known().unwrap_or(1), inner.known().unwrap_or(1), 1],
+                Ty::Tensor(*f, rows.clone()),
+            ),
             (a, b) => {
                 let (a, b) = (a.display(self.db), b.display(self.db));
                 return self.error(span, format!("`@` does not work on `{a}` and `{b}`"));
@@ -173,7 +193,7 @@ impl<'db> Lower<'db> {
         else {
             return base;
         };
-        let (float, rows, cols, mut place) = (*float, *rows, *cols, place.clone());
+        let (float, rows, cols, mut place) = (*float, rows.clone(), cols.clone(), place.clone());
         let at = match &index.kind {
             ExprKind::Tuple(at) => &at[..],
             _ => &[],
@@ -184,11 +204,11 @@ impl<'db> Lower<'db> {
             return Loc { value, ..base };
         };
         let stride = stride(float);
-        for (index, len, stride) in [
-            (row, rows, cols.saturating_mul(stride)),
-            (col, cols, stride),
-        ] {
-            self.index_place(&mut place, index, usize_(len), stride);
+        let row_stride = cols.known().unwrap_or(1).saturating_mul(stride);
+        let rows_expr = self.dim_expr(&rows);
+        let cols_expr = self.dim_expr(&cols);
+        for (index, len, stride) in [(row, rows_expr, row_stride), (col, cols_expr, stride)] {
+            self.index_place(&mut place, index, len, stride);
         }
         Loc {
             value: Value::memory(Ty::Float(float), place, base.value.path.clone()),
@@ -256,9 +276,10 @@ impl<'db> Lower<'db> {
     }
 
     fn dot_of(&mut self, [left, right]: [Value<'db>; 2], args: &[syntax::Arg]) -> Value<'db> {
-        let Ty::Tensor(float, len) = left.ty else {
+        let Ty::Tensor(float, len) = &left.ty else {
             return self.no_operator("dot", &left.ty, args[0].value.span);
         };
+        let (float, len) = (*float, len.known().unwrap_or(1));
         if left.ty != right.ty {
             return self.mismatch(args[1].value.span, &left.ty, &right.ty);
         }
@@ -268,7 +289,7 @@ impl<'db> Lower<'db> {
     /// The products of `len` pairs of elements, added in order.
     fn dot(&mut self, float: Float, len: u32, left: Value<'db>, right: Value<'db>) -> mir::Expr {
         if len > MAX_UNROLLED {
-            let ty = Ty::Tensor(float, 1);
+            let ty = Ty::Tensor(float, Dim::Known(1));
             let sum = self.product(float, &left, &right, [1, len, 1], ty, None);
             return load(float, place(&sum));
         }
@@ -316,11 +337,11 @@ impl<'db> Lower<'db> {
         };
         if name == "zeros" {
             let to = self.target(ty, to);
-            self.fill_zero(&to, float, len);
+            self.fill_zero(&to, float, len.unwrap_or(1));
             return Value::owned(ty.clone(), to);
         }
         let n = match ty {
-            Ty::Matrix(_, rows, cols) if rows == cols => *rows,
+            Ty::Matrix(_, rows, cols) if rows == cols => rows.known().unwrap_or(1),
             _ => {
                 let ty = ty.display(self.db);
                 return self.error(span, format!("`eye` makes a square matrix, not a `{ty}`"));
@@ -344,19 +365,32 @@ impl<'db> Lower<'db> {
         }
         let rows = self.settled(args.iter().map(|arg| &arg.value));
         let row = rows[0].ty.clone();
-        let Ty::Tensor(float, cols) = row else {
+        let Ty::Tensor(float, cols) = &row else {
             return self.no_operator("from_rows", &row, args[0].value.span);
         };
+        let (float, cols) = (*float, cols.clone());
         for (value, arg) in rows.iter().zip(args) {
             if value.ty != row {
                 return self.mismatch(arg.value.span, &row, &value.ty);
             }
         }
-        let ty = Ty::Matrix(float, rows.len() as u32, cols);
+        let row_count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        if let Some(c) = cols.known()
+            && row_count
+                .checked_mul(c)
+                .is_none_or(|n| n > crate::types::MAX_LEN)
+        {
+            return self.error(
+                span,
+                format!("a matrix holds at most {} elements", crate::types::MAX_LEN),
+            );
+        }
+        let ty = Ty::Matrix(float, Dim::Known(row_count), cols.clone());
         let to = self.target(&ty, to);
+        let cols_n = cols.known().unwrap_or(1);
         for (i, value) in (0..).zip(&rows) {
             self.copy(
-                &to.at((i * cols).saturating_mul(stride(float))),
+                &to.at((i * cols_n).saturating_mul(stride(float))),
                 place(value),
                 &row,
             );
@@ -384,7 +418,12 @@ impl<'db> Lower<'db> {
         let Ty::Matrix(_, rows, cols) = self.probe(base) else {
             return None;
         };
+        // Evaluate `base` for side effects, bounds checks, and borrow checking.
+        let lowered = self.value(base, None, None);
+        if lowered.ty == Ty::Error {
+            return Some(Value::error());
+        }
         let size = if name == "rows" { rows } else { cols };
-        Some(Value::scalar(Ty::Int(Int::Usize), usize_(size)))
+        Some(Value::scalar(Ty::Int(Int::Usize), self.dim_expr(&size)))
     }
 }

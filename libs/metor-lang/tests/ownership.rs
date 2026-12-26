@@ -644,3 +644,140 @@ def keeps(ctx: Mut[Ctx[Kept]]) -> Out:
         assert_eq!(bytes[8..12], n.to_le_bytes());
     }
 }
+
+#[test]
+fn ownership_and_borrow_regressions() {
+    // `case O(inner=i) as o:` with Copy inner must not alias `o` when mutating `i`.
+    let copy_as = "
+@derive(Copy)
+@dataclass
+class Inner:
+    a: i32
+
+@derive(Copy)
+@dataclass
+class Outer:
+    inner: Inner
+
+@derive(Copy)
+@dataclass
+class Other:
+    b: i32
+
+def test_as() -> i32:
+    x: Outer | Other = Outer(Inner(10))
+    match x:
+        case Outer(inner=i) as o:
+            i.a = 50
+            return o.inner.a * 100 + i.a
+        case Other(_):
+            return 0
+";
+    let mut host = run(copy_as);
+    assert_eq!(int(&mut host, "test_as", &[]), Some(1050));
+
+    // Passing `A` to a read-only `A | B` parameter must not move `a`.
+    let union_borrow = "
+@dataclass
+class A:
+    n: i32
+
+@dataclass
+class B:
+    n: i32
+
+def read_union(u: A | B) -> i32:
+    match u:
+        case A(n=n):
+            return n
+        case B(n=n):
+            return n
+
+def test_union_borrow() -> i32:
+    a = A(7)
+    first = read_union(a)
+    return first * 10 + a.n
+";
+    let mut host = run(union_borrow);
+    assert_eq!(int(&mut host, "test_union_borrow", &[]), Some(77));
+
+    // Partial move out of a list element must be refused.
+    let partial_move = "
+class Owned:
+    n: i32
+
+    def __init__(self, n: i32) -> None:
+        self.n = n
+
+def f() -> i32:
+    xs: FixedList[Owned, Literal[2]] = FixedList()
+    xs.append(Owned(1))
+    a = xs[0]
+    return a.n
+";
+    assert!(
+        !errors(partial_move).is_empty(),
+        "partial move from list must fail"
+    );
+
+    // Overlapping `as` capture of a non-Copy class must be refused.
+    let non_copy_as = "
+class Inner:
+    a: i32
+
+    def __init__(self, a: i32) -> None:
+        self.a = a
+
+class Outer:
+    inner: Inner
+
+    def __init__(self) -> None:
+        self.inner = Inner(1)
+
+class Other:
+    b: i32
+
+    def __init__(self) -> None:
+        self.b = 2
+
+def f() -> i32:
+    x: Outer | Other = Outer()
+    match x:
+        case Outer(inner=i) as o:
+            return i.a + o.inner.a
+        case Other(_):
+            return 0
+";
+    assert!(
+        !errors(non_copy_as).is_empty(),
+        "overlapping non-Copy `as` capture must fail"
+    );
+
+    // Loop-carried slice borrowing a fresh temporary must be refused.
+    let loop_temp = "
+def make_arr(s: Slice[i32]) -> FixedList[i32, Literal[2]]:
+    out: FixedList[i32, Literal[2]] = FixedList()
+    out.append(s[0])
+    return out
+
+def f() -> i32:
+    base: FixedList[i32, Literal[2]] = FixedList()
+    base.append(1)
+    s: Slice[i32] = base[:]
+    for _ in range(3):
+        s = make_arr(s)[:]
+    return s[0]
+";
+    assert!(
+        !errors(loop_temp).is_empty(),
+        "loop-carried temp borrow must fail"
+    );
+
+    // Borrow checker scaling: 250 sequential `if`s must finish well under a second.
+    let mut many_ifs = String::from("def f(c: bool, x: i32) -> i32:\n    n: i32 = x\n");
+    for _ in 0..250 {
+        many_ifs.push_str("    if c:\n        n += 1\n");
+    }
+    many_ifs.push_str("    return n\n");
+    assert_eq!(errors(&many_ifs), Vec::<String>::new());
+}

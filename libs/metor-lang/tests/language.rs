@@ -732,3 +732,161 @@ fn floats_match_rust_at_their_edges() {
         );
     }
 }
+
+#[test]
+fn evaluation_order_and_frontend_regressions() {
+    let source = "
+@dataclass
+class Counter:
+    n: i32
+
+def next_val(c: Mut[Counter]) -> i32:
+    c.n += 1
+    return c.n
+
+def sub(a: i32, b: i32) -> i32:
+    return a * 10 + b
+
+def test_append_side_effect() -> i32:
+    c = Counter(0)
+    xs: FixedList[i32, Literal[4]] = FixedList()
+    xs.append(next_val(c))
+    xs.append(next_val(c))
+    return xs[0] * 10 + xs[1]
+
+def test_keyword_arg_order() -> i32:
+    c = Counter(0)
+    return sub(b=next_val(c), a=next_val(c))
+
+def mk_mat(c: Mut[Counter]) -> Mat3:
+    c.n += 7
+    return eye()
+
+def test_rows_evaluates_receiver() -> i32:
+    c = Counter(0)
+    r = mk_mat(c).rows
+    return c.n * 10 + i32(r)
+
+@dataclass
+class Idx:
+    n: usize
+
+def bump_idx(i: Mut[Idx]) -> usize:
+    i.n = 1
+    return 0
+
+def test_nested_list_index_and_append() -> i32:
+    ls: FixedList[FixedList[i32, Literal[4]], Literal[2]] = FixedList()
+    ls.append(FixedList())
+    ls.append(FixedList())
+    ls[0].append(11)
+    ls[1].append(22)
+    i = Idx(0)
+    first = ls[i.n][bump_idx(i)]
+    i.n = 0
+    ls[i.n].append(i32(bump_idx(i)) + 99)
+    return first * 1000 + ls[0][1]
+
+def bump_none(c: Mut[Counter], d: i32) -> None:
+    c.n += d
+
+def test_none_ternary(flag: bool) -> i32:
+    c = Counter(0)
+    bump_none(c, 3) if flag else bump_none(c, 5)
+    return c.n
+
+type A = Literal[4]
+type B = A
+
+def test_chained_size_alias() -> i32:
+    xs: FixedList[i32, B] = FixedList()
+    xs.append(1)
+    xs.append(2)
+    xs.append(3)
+    xs.append(4)
+    return xs[3]
+
+def pos_only(x: i32, /, y: i32) -> i32:
+    return x * 10 + y
+
+def test_pos_only() -> i32:
+    return pos_only(2, y=3)
+
+def test_u8_float_cast() -> i32:
+    return i32(u8(1.5))
+";
+    let mut host = compile(&[("test", source)], "test");
+    let call_i32 = |host: &mut common::Host, name: &str, args: &[Val]| {
+        host.call(name, args)
+            .expect("no trap")
+            .and_then(|v| v.i32())
+            .expect("an i32")
+    };
+    assert_eq!(call_i32(&mut host, "test_append_side_effect", &[]), 12);
+    assert_eq!(call_i32(&mut host, "test_keyword_arg_order", &[]), 21);
+    assert_eq!(call_i32(&mut host, "test_rows_evaluates_receiver", &[]), 73);
+    assert_eq!(
+        call_i32(&mut host, "test_nested_list_index_and_append", &[]),
+        11099
+    );
+    assert_eq!(call_i32(&mut host, "test_none_ternary", &[Val::I32(1)]), 3);
+    assert_eq!(call_i32(&mut host, "test_none_ternary", &[Val::I32(0)]), 5);
+    assert_eq!(call_i32(&mut host, "test_chained_size_alias", &[]), 4);
+    assert_eq!(call_i32(&mut host, "test_pos_only", &[]), 23);
+    assert_eq!(call_i32(&mut host, "test_u8_float_cast", &[]), 1);
+
+    // Rejected programs:
+    let bad_cases = [
+        ("def f() -> i8:\n    return -(-128)\n", "-(-128)"),
+        ("def f[T: ()](x: T) -> T:\n    return x\n", "empty OneOf"),
+        ("class C(metaclass=int):\n    x: i32\n", "class kwarg"),
+        (
+            "def p(x: i32, /) -> i32:\n    return x\ndef g() -> i32:\n    return p(x=1)\n",
+            "pos-only kwarg",
+        ),
+        (
+            "def f() -> i32:\n    t = (1, 2)\n    t[0] = 3\n    return t[0]\n",
+            "tuple element assign",
+        ),
+        (
+            "def heap_base() -> i32:\n    return 1\n",
+            "reserved heap_base",
+        ),
+        (
+            "class Status(Frame):\n    x: i32\n",
+            "reserved Status frame",
+        ),
+        ("class Log(Frame):\n    x: i32\n", "reserved Log frame"),
+        (
+            "def f() -> None:\n    a: Array[Array[u8, Literal[10000]], Literal[10000]]\n",
+            "MAX_SIZE overflow",
+        ),
+    ];
+    for (src, label) in bad_cases {
+        let mut compiler = metor_lang::Compiler::default();
+        compiler.set_file("test", src);
+        assert!(
+            compiler.compile("test").is_err(),
+            "expected error for {label}"
+        );
+    }
+
+    // Duplicate import and shadowed import must be rejected.
+    let mut dup = metor_lang::Compiler::default();
+    dup.set_file("a", "X: i32 = 1\n");
+    dup.set_file("b", "X: i32 = 2\n");
+    dup.set_file(
+        "test",
+        "from a import X\nfrom b import X\ndef f() -> i32:\n    return X\n",
+    );
+    assert!(!dup.check().is_empty(), "duplicate import must fail");
+
+    let mut shadow = metor_lang::Compiler::default();
+    shadow.set_file("a", "X: i32 = 1\n");
+    shadow.set_file("test", "from a import X\nX: i32 = 2\n");
+    assert!(!shadow.check().is_empty(), "shadowed import must fail");
+
+    // `nox` is reserved in `set_library`.
+    let mut nox = metor_lang::Compiler::default();
+    assert!(nox.set_library("nox", b"\0asm\x01\0\0\0").is_err());
+}

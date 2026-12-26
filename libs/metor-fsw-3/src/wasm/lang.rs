@@ -67,6 +67,24 @@ impl core::fmt::Debug for LangPack {
     }
 }
 
+/// Peeks the manifest `version` field before deserializing the full schema so
+/// version mismatches report [`PackError::ManifestMismatch`] rather than a
+/// generic decode error.
+pub(super) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, PackError> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        version: u32,
+    }
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| PackError::Decode)?;
+    if header.version != VERSION {
+        return Err(PackError::ManifestMismatch {
+            found: header.version,
+            expected: VERSION,
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|_| PackError::Decode)
+}
+
 impl LangPack {
     /// Opens `module` if it holds a `metor-lang` manifest, and otherwise
     /// returns it.
@@ -74,7 +92,7 @@ impl LangPack {
         let Some(manifest) = module.custom_section(SECTION) else {
             return Ok(Err(module));
         };
-        let manifest = serde_json::from_slice(manifest).map_err(|_| PackError::Decode)?;
+        let manifest = parse_manifest(manifest)?;
         let code = Code::Module {
             module,
             memory: limits.memory.unwrap_or(DEFAULT_MEMORY),
@@ -84,8 +102,13 @@ impl LangPack {
     }
 
     /// Opens `library` if it holds a `metor-lang` manifest.
-    pub(crate) fn from_library(library: &Arc<Library>) -> Option<Result<Self, PackError>> {
-        let manifest = native::manifest(library)?;
+    ///
+    /// # Safety
+    ///
+    /// `library` must be a trusted shared library built for this host ABI.
+    pub(crate) unsafe fn from_library(library: &Arc<Library>) -> Option<Result<Self, PackError>> {
+        // SAFETY: caller's contract.
+        let manifest = unsafe { native::manifest(library)? };
         Some(manifest.and_then(|manifest| Self::new(Code::Library(library.clone()), manifest)))
     }
 
@@ -96,24 +119,32 @@ impl LangPack {
                 expected: VERSION,
             });
         }
+        // Validate the log section before executing any guest setup code.
+        let logs = manifest
+            .log
+            .clone()
+            .map(|log| match &code {
+                Code::Module { module, memory, .. } => {
+                    let guest = LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?;
+                    Logs::new(log, guest.next)
+                }
+                Code::Library(_) => Logs::at_start(log),
+            })
+            .transpose()?;
         let defs = manifest.systems.iter().map(|system| match &code {
             Code::Module { module, memory, .. } => {
                 describe(LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?, system)
             }
-            Code::Library(library) => describe(Native::new(library, &manifest, system)?, system),
+            // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
+            Code::Library(library) => {
+                describe(unsafe { Native::new(library, &manifest, system)? }, system)
+            }
         });
         let def = PackDef {
             systems: defs.collect::<Result<_, _>>()?,
         };
-        let logs = manifest.log.clone().map(|log| match &code {
-            Code::Module { module, memory, .. } => {
-                let guest = LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?;
-                Logs::new(log, guest.next)
-            }
-            Code::Library(_) => Logs::alone(log),
-        });
         Ok(Self {
-            logs: logs.transpose()?,
+            logs,
             code,
             manifest,
             def,
@@ -157,7 +188,8 @@ impl LangPack {
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
             Code::Library(library) => {
-                let guest = Native::new(library, &self.manifest, system);
+                // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
+                let guest = unsafe { Native::new(library, &self.manifest, system) };
                 let guest = guest.map_err(PackError::from)?;
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
@@ -212,24 +244,29 @@ trait Machine {
     fn alloc(&mut self, len: u32) -> Result<u32, WasmError>;
     fn write(&mut self, at: u32, bytes: &[u8]) -> Result<(), WasmError>;
     fn bytes(&self, at: u32, len: usize) -> Result<&[u8], WasmError>;
-    /// Writes the address of `to` to `slot`, in a table.
-    fn point(&mut self, slot: u32, to: u32) -> Result<(), WasmError>;
-    /// Has entry point `what` fill the block at `at`.
-    fn fill(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError>;
+    /// Writes the address of `to` to `slot` in a pointer table.
+    fn write_address(&mut self, slot: u32, to: u32) -> Result<(), WasmError>;
+    /// Invokes entry point `what` to initialize the block at `at`.
+    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError>;
     fn step(&self, system: &System) -> Result<Self::Step, WasmError>;
     /// Runs a step, and returns its status.
     fn run(&mut self, step: Self::Step, args: StepArgs) -> Result<i32, Failure>;
 
-    /// Reserves `len` bytes and has entry point `what` fill them.
-    fn filled(&mut self, system: &System, what: &str, len: u32) -> Result<u32, PackError> {
+    /// Reserves `len` bytes and invokes entry point `what` to initialize them.
+    fn alloc_initialized(
+        &mut self,
+        system: &System,
+        what: &str,
+        len: u32,
+    ) -> Result<u32, PackError> {
         let at = self.alloc(len)?;
-        self.fill(system, what, at)?;
+        self.call_initializer(system, what, at)?;
         Ok(at)
     }
 }
 
 fn describe(mut machine: impl Machine, system: &System) -> Result<PackSystemDef, PackError> {
-    let at = machine.filled(system, "params", system.params_size)?;
+    let at = machine.alloc_initialized(system, "params", system.params_size)?;
     let defaults = machine.bytes(at, system.params_size as usize)?;
     Ok(PackSystemDef {
         ty: system.name.clone(),
@@ -257,19 +294,24 @@ struct LangGuest {
 
 impl LangGuest {
     fn new(module: &Module, ceiling: usize, fuel: u64) -> Result<Self, WasmError> {
-        let (store, memory, instance, backing) =
-            Guest::instantiate(module, ceiling, DEFAULT_SETUP_FUEL)?;
-        let base = instance.get_global(&store, "heap_base");
+        let inst = Guest::instantiate(module, ceiling, DEFAULT_SETUP_FUEL)?;
+        let base = inst.instance.get_global(&inst.store, "heap_base");
         let next = base
-            .and_then(|global| global.get(&store).i32())
-            .ok_or(WasmError::MissingExport("heap_base"))?;
+            .and_then(|global| global.get(&inst.store).i32())
+            .ok_or(WasmError::MissingExport("heap_base"))?
+            .cast_unsigned();
+        if next == 0 || (next as usize) > inst.memory.data_size(&inst.store) {
+            return Err(WasmError::Manifest(format!(
+                "invalid `heap_base` offset {next}"
+            )));
+        }
         Ok(Self {
-            next: next.cast_unsigned(),
-            store,
-            memory,
-            instance,
+            next,
+            store: inst.store,
+            memory: inst.memory,
+            instance: inst.instance,
             fuel,
-            _backing: backing,
+            _backing: inst.backing,
         })
     }
 
@@ -299,12 +341,19 @@ impl Machine for LangGuest {
             .checked_next_multiple_of(BLOCK_ALIGN)
             .ok_or_else(too_large)?;
         let end = at.checked_add(len).ok_or_else(too_large)?;
-        let missing = (end as usize).saturating_sub(self.memory.data_size(&self.store));
+        let prev_size = self.memory.data_size(&self.store);
+        let missing = (end as usize).saturating_sub(prev_size);
         if missing > 0 {
             let pages = missing.div_ceil(PAGE) as u64;
             self.memory
                 .grow(&mut self.store, pages)
                 .map_err(|_| WasmError::Alloc(len))?;
+        }
+        // Zero any pre-existing bytes within the original memory size; newly
+        // grown pages are guaranteed zeroed by WebAssembly.
+        let existing_end = (end as usize).min(prev_size);
+        if (at as usize) < existing_end {
+            self.memory.data_mut(&mut self.store)[at as usize..existing_end].fill(0);
         }
         self.next = end;
         Ok(at)
@@ -327,11 +376,11 @@ impl Machine for LangGuest {
             .ok_or(WasmError::OutOfBounds { offset: at, len })
     }
 
-    fn point(&mut self, slot: u32, to: u32) -> Result<(), WasmError> {
+    fn write_address(&mut self, slot: u32, to: u32) -> Result<(), WasmError> {
         self.write(slot, &to.to_le_bytes())
     }
 
-    fn fill(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
+    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
         let fill: TypedFunc<u32, ()> = self.entry(system, what)?;
         Ok(call(&mut self.store, fill, at, DEFAULT_SETUP_FUEL)?)
     }

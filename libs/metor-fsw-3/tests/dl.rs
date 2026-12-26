@@ -47,8 +47,8 @@ fn open() -> Arc<Pack> {
     Arc::new(Pack::Dl(pack))
 }
 
-/// Returns the fixture's loaded library. Panics for a wasm pack, which has
-/// none.
+/// Returns the fixture's loaded `DlPack` library. Panics for WASM or Python
+/// packs.
 fn library(pack: &Pack) -> &Arc<libloading::Library> {
     match pack {
         Pack::Dl(pack) => pack.library(),

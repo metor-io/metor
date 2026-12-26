@@ -11,26 +11,26 @@ use salsa::SalsaValue;
 
 /// A byte range, relative to the start of a definition unless noted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
-pub struct Span {
+pub(crate) struct Span {
     pub start: u32,
     pub end: u32,
 }
 
 /// One reason a definition was refused. An empty span means the whole of it.
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
-pub struct Error {
+pub(crate) struct Error {
     pub span: Span,
     pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Expr {
+pub(crate) struct Expr {
     pub span: Span,
     pub kind: ExprKind,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum ExprKind {
+pub(crate) enum ExprKind {
     Int(i128),
     Float(f64),
     Bool(bool),
@@ -66,13 +66,13 @@ pub enum ExprKind {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Arg {
+pub(crate) struct Arg {
     pub name: Option<String>,
     pub value: Expr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum BinaryOp {
+pub(crate) enum BinaryOp {
     Add,
     Sub,
     Mul,
@@ -86,7 +86,7 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    pub fn symbol(self) -> &'static str {
+    pub(crate) fn symbol(self) -> &'static str {
         match self {
             BinaryOp::Add => "+",
             BinaryOp::Sub => "-",
@@ -103,7 +103,7 @@ impl BinaryOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum CompareOp {
+pub(crate) enum CompareOp {
     Eq,
     Ne,
     Lt,
@@ -113,17 +113,23 @@ pub enum CompareOp {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Stmt {
+pub(crate) struct Stmt {
     pub span: Span,
     pub kind: StmtKind,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum StmtKind {
+pub(crate) enum StmtKind {
     /// `target = value`, or `target: ty = value`.
     Assign {
         target: Expr,
         ty: Option<Expr>,
+        value: Expr,
+    },
+    /// `target op= value` (evaluates `target` once).
+    AugAssign {
+        target: Expr,
+        op: BinaryOp,
         value: Expr,
     },
     Expr(Expr),
@@ -151,20 +157,20 @@ pub enum StmtKind {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Case {
+pub(crate) struct Case {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Pattern {
+pub(crate) struct Pattern {
     pub span: Span,
     pub kind: PatternKind,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum PatternKind {
+pub(crate) enum PatternKind {
     Wildcard,
     Capture(String),
     None,
@@ -180,7 +186,7 @@ pub enum PatternKind {
 
 /// What other definitions can see of a definition.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum Head {
+pub(crate) enum Head {
     Function(FunctionHead),
     Class(ClassHead),
     Const {
@@ -193,7 +199,7 @@ pub enum Head {
 
 /// How a method takes `self`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Receiver {
+pub(crate) enum Receiver {
     Borrow,
     Mut,
     Own,
@@ -202,7 +208,7 @@ pub enum Receiver {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct FunctionHead {
+pub(crate) struct FunctionHead {
     pub system: bool,
     /// Set for a method, whose name is `Class.method` and whose first
     /// parameter is `self`.
@@ -216,13 +222,13 @@ pub struct FunctionHead {
 
 /// What a generic function is generic over.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct TypeParam {
+pub(crate) struct TypeParam {
     pub name: String,
     pub bound: Bound,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub enum Bound {
+pub(crate) enum Bound {
     /// `T`: any type.
     Any,
     /// `T: (f32, f64)`.
@@ -232,16 +238,17 @@ pub enum Bound {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Param {
+pub(crate) struct Param {
     pub name: String,
     pub span: Span,
     pub ty: Option<Expr>,
     pub default: Option<Expr>,
+    pub positional_only: bool,
     pub keyword_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum ClassKind {
+pub(crate) enum ClassKind {
     Dataclass,
     /// A class with its own `__init__`.
     Plain,
@@ -251,7 +258,7 @@ pub enum ClassKind {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct ClassHead {
+pub(crate) struct ClassHead {
     pub kind: ClassKind,
     /// The span of `@derive(Copy)`.
     pub copy: Option<Span>,
@@ -260,7 +267,7 @@ pub struct ClassHead {
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub struct Field {
+pub(crate) struct Field {
     pub name: String,
     pub span: Span,
     pub ty: Option<Expr>,
@@ -268,7 +275,7 @@ pub struct Field {
 }
 
 /// A top-level definition, before Salsa tracks it.
-pub struct Definition {
+pub(crate) struct Definition {
     pub name: String,
     /// Where the definition starts in its file.
     pub start: u32,
@@ -282,7 +289,7 @@ pub struct Definition {
 
 /// A name bound by `from module import name as local`.
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
-pub struct Import {
+pub(crate) struct Import {
     pub local: String,
     pub module: String,
     pub name: String,
@@ -292,14 +299,14 @@ pub struct Import {
 
 /// Everything at the top level of a file. Its own errors are absolute.
 #[derive(Default)]
-pub struct File {
+pub(crate) struct File {
     pub definitions: Vec<Definition>,
     pub imports: Vec<Import>,
     pub errors: Vec<Error>,
 }
 
 /// Parses `text`, refusing what the language does not have.
-pub fn parse(text: &str) -> File {
+pub(crate) fn parse(text: &str) -> File {
     let parsed = ruff_python_parser::parse_unchecked_source(text, ast::PySourceType::Python);
     let mut file = File::default();
     for error in parsed.errors() {
@@ -344,11 +351,6 @@ fn is_string(stmt: &ast::Stmt) -> bool {
 impl File {
     fn top_level(&mut self, stmt: &ast::Stmt, first: bool) {
         let start = u32::from(stmt.range().start());
-        if let ast::Stmt::ClassDef(c) = stmt {
-            for method in c.body.iter().filter_map(ast::Stmt::as_function_def_stmt) {
-                self.method(&c.name, method);
-            }
-        }
         let mut lower = Lower {
             base: start,
             errors: Vec::new(),
@@ -363,12 +365,28 @@ impl File {
                 let head = Head::Function(lower.function_head(f, false));
                 (f.name.to_string(), head, lower.body(&f.body))
             }
-            ast::Stmt::ClassDef(c) => (c.name.to_string(), Head::Class(lower.class(c)), Vec::new()),
-            ast::Stmt::AnnAssign(a) if a.target.is_name_expr() && a.value.is_some() => {
-                let ty = Some(lower.expr(&a.annotation));
-                let value = lower.expr(a.value.as_deref().expect("checked by the guard"));
-                (name_of(&a.target), Head::Const { ty, value }, Vec::new())
+            ast::Stmt::ClassDef(c) => {
+                let class_head = lower.class(c);
+                if class_head.kind != ClassKind::Enum {
+                    for method in c.body.iter().filter_map(ast::Stmt::as_function_def_stmt) {
+                        self.method(&c.name, method);
+                    }
+                }
+                (c.name.to_string(), Head::Class(class_head), Vec::new())
             }
+            ast::Stmt::AnnAssign(a) if a.target.is_name_expr() => match &a.value {
+                Some(value) => {
+                    let ty = Some(lower.expr(&a.annotation));
+                    let value = lower.expr(value);
+                    (name_of(&a.target), Head::Const { ty, value }, Vec::new())
+                }
+                None => {
+                    return self.errors.push(Error {
+                        span: relative(stmt.range(), 0),
+                        message: "a constant needs a value".into(),
+                    });
+                }
+            },
             ast::Stmt::Assign(a) if matches!(&a.targets[..], [t] if t.is_name_expr()) => {
                 let value = lower.expr(&a.value);
                 (
@@ -438,6 +456,13 @@ impl File {
             }
         };
         for alias in &import.names {
+            if alias.name.as_str() == "*" {
+                self.errors.push(Error {
+                    span: relative(alias.range, 0),
+                    message: "wildcard imports (`*`) are not supported".into(),
+                });
+                continue;
+            }
             self.imports.push(Import {
                 local: alias.asname.as_ref().unwrap_or(&alias.name).to_string(),
                 module: module.clone(),
@@ -475,30 +500,55 @@ impl Lower {
     fn function_head(&mut self, f: &ast::StmtFunctionDef, method: bool) -> FunctionHead {
         let mut system = false;
         let mut external = None;
-        let mut receiver = method.then_some(Receiver::Borrow);
+        let is_init = method && f.name.as_str() == "__init__";
+        let mut receiver = if is_init {
+            Some(Receiver::Init)
+        } else {
+            method.then_some(Receiver::Borrow)
+        };
+        let mut receiver_marked = false;
         for decorator in &f.decorator_list {
+            if is_init {
+                self.error(decorator, "`__init__` always writes to `self`");
+                continue;
+            }
             if let ast::Expr::Call(call) = &decorator.expression
                 && name_of(&call.func) == "extern"
                 && !method
             {
-                external = self.external(call, f);
+                if external.is_some() {
+                    self.error(decorator, "duplicate `@extern` decorator");
+                } else {
+                    external = self.external(call, f);
+                }
                 continue;
             }
             match (name_of(&decorator.expression).as_str(), method) {
-                ("system", false) => system = true,
-                ("mut", true) => receiver = Some(Receiver::Mut),
-                ("own", true) => receiver = Some(Receiver::Own),
+                ("system", false) => {
+                    if system {
+                        self.error(decorator, "duplicate `@system` decorator");
+                    }
+                    system = true;
+                }
+                ("mut", true) => {
+                    if receiver_marked {
+                        self.error(decorator, "conflicting receiver decorator on method");
+                    }
+                    receiver = Some(Receiver::Mut);
+                    receiver_marked = true;
+                }
+                ("own", true) => {
+                    if receiver_marked {
+                        self.error(decorator, "conflicting receiver decorator on method");
+                    }
+                    receiver = Some(Receiver::Own);
+                    receiver_marked = true;
+                }
                 ("mut" | "own", false) => {
                     self.error(decorator, "only a method has a `self` to mark");
                 }
                 _ => self.error(decorator, "unknown decorator"),
             }
-        }
-        if method && f.name.as_str() == "__init__" {
-            if let Some(decorator) = f.decorator_list.first() {
-                self.error(decorator, "`__init__` always writes to `self`");
-            }
-            receiver = Some(Receiver::Init);
         }
         if f.is_async {
             self.error(&f.name, "`async` is not supported");
@@ -518,14 +568,18 @@ impl Lower {
         for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
             self.error(&**extra, "`*args` and `**kwargs` are not supported");
         }
-        let positional = p.posonlyargs.iter().chain(&p.args).map(|p| (p, false));
-        let params = positional
-            .chain(p.kwonlyargs.iter().map(|p| (p, true)))
-            .map(|(p, keyword_only)| Param {
+        let posonly = p.posonlyargs.iter().map(|p| (p, true, false));
+        let regular = p.args.iter().map(|p| (p, false, false));
+        let kwonly = p.kwonlyargs.iter().map(|p| (p, false, true));
+        let params = posonly
+            .chain(regular)
+            .chain(kwonly)
+            .map(|(p, positional_only, keyword_only)| Param {
                 name: p.parameter.name.to_string(),
                 span: self.span(&p.parameter),
                 ty: p.parameter.annotation.as_deref().map(|e| self.expr(e)),
                 default: p.default.as_deref().map(|e| self.expr(e)),
+                positional_only,
                 keyword_only,
             })
             .collect();
@@ -569,6 +623,10 @@ impl Lower {
         }
         let bound = match var.bound.as_deref() {
             None => Bound::Any,
+            Some(ast::Expr::Tuple(all)) if all.elts.is_empty() => {
+                self.error(param, "list at least one type in a type parameter bound");
+                return None;
+            }
             Some(ast::Expr::Tuple(all)) => {
                 Bound::OneOf(all.elts.iter().map(|ty| self.expr(ty)).collect())
             }
@@ -604,6 +662,11 @@ impl Lower {
         }
         if let Some(params) = &c.type_params {
             self.error(&**params, "generic classes are not supported yet");
+        }
+        if let Some(args) = c.arguments.as_deref() {
+            for kw in &args.keywords {
+                self.error(kw, "class keyword arguments are not supported");
+            }
         }
         let bases = c.arguments.as_deref().map_or(&[][..], |a| &a.args);
         let kind = match bases {
@@ -703,16 +766,8 @@ impl Lower {
             ast::Stmt::AugAssign(a) => {
                 let target = self.expr(&a.target);
                 let op = self.operator(a.op, stmt)?;
-                let right = self.expr(&a.value);
-                let sum = ExprKind::Binary(op, Box::new(target.clone()), Box::new(right));
-                StmtKind::Assign {
-                    target,
-                    ty: None,
-                    value: Expr {
-                        span: self.span(stmt),
-                        kind: sum,
-                    },
-                }
+                let value = self.expr(&a.value);
+                StmtKind::AugAssign { target, op, value }
             }
             ast::Stmt::Expr(e) => StmtKind::Expr(self.expr(&e.value)),
             ast::Stmt::Return(r) => StmtKind::Return(r.value.as_deref().map(|e| self.expr(e))),

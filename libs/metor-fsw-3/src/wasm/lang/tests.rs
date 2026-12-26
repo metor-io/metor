@@ -143,3 +143,54 @@ fn test_checks_cover_nested_fields() {
     assert!(accepts([0, 1, 1, 0]) && accepts([1, 0, 44, 1]));
     assert!(!accepts([0, 2, 1, 0]) && !accepts([0, 1, 0, 0]) && !accepts([0, 1, 44, 0]));
 }
+
+#[test]
+fn test_untrusted_manifest_types_and_limits() {
+    // Zero-dimension and empty-shape tensors must be rejected.
+    assert!(!fits(
+        &[field(
+            0,
+            FieldType::Tensor {
+                element: "f64".into(),
+                shape: vec![0, 3],
+            }
+        )],
+        64
+    ));
+    assert!(!fits(
+        &[field(
+            0,
+            FieldType::Tensor {
+                element: "f64".into(),
+                shape: vec![],
+            }
+        )],
+        64
+    ));
+    // Enum discriminant exceeding byte width must be rejected.
+    assert!(!fits(
+        &[field(
+            0,
+            FieldType::Enum {
+                size: 1,
+                members: vec![("TooBig".into(), 256)],
+            }
+        )],
+        8
+    ));
+    // Array exceeding leaf budget must be rejected.
+    assert!(!fits(&[field(0, array(scalar("u8"), 10_000))], 10_000));
+    // f32 overflow to infinity must be rejected when encoding params.
+    assert!(round_trip(scalar("f32"), 4, json!(1e40)).is_err());
+    // Nested struct schema requires all fields.
+    let params = [field(0, point())];
+    let schema = schema(&params, &[0; 8]).expect("fits").expect("a schema");
+    let schema: Value = serde_json::from_str(schema.get()).expect("JSON");
+    assert_eq!(schema["properties"]["x"]["required"], json!(["x"]));
+    // Recursive `format_value` formats NaN inside structs/arrays without turning into JSON `null`.
+    let nan_bytes = f32::NAN.to_le_bytes();
+    let mut struct_bytes = [0u8; 8];
+    struct_bytes[4..8].copy_from_slice(&nan_bytes);
+    let formatted = super::value::format_value(&point(), &struct_bytes);
+    assert!(formatted.contains("NaN"), "{formatted}");
+}

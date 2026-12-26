@@ -177,7 +177,7 @@ fn changed(mut change: impl FnMut(&Payload<'_>, &[u8]) -> Option<Vec<u8>>) -> Ve
 fn a_library_that_cannot_be_linked_is_refused() {
     let error = |library: &[u8]| {
         let added = Compiler::default().set_library("x", library);
-        added.expect_err("a bad library")
+        added.expect_err("a bad library").to_string()
     };
     let stripped = changed(|payload, data| {
         let custom = matches!(payload, Payload::CustomSection(_));

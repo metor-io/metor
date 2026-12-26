@@ -185,7 +185,7 @@ struct Generator {
     vars: Vec<(String, Type)>,
     names: usize,
     text: String,
-    /// The result of `test`, which every loop variable is folded into.
+    /// Counter for generating unique loop variable names.
     loops: usize,
 }
 

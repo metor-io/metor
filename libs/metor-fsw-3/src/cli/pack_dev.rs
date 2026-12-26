@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use super::cargo::{CargoError, PackConfig, Watch, cargo_build, wasm_build};
 use super::doctor::Status;
-use super::module::{render, render_compiled};
+use super::module::{render, render_wasm_only};
 use super::ui::Ui;
 use super::ui::caps::Depth;
 use super::ui::event::{Event, LogLine, Phase, PhaseState, Source, Verb};
@@ -238,7 +238,7 @@ fn build(
         let text = if config.native {
             render(&reference, pack.descriptor())?
         } else {
-            render_compiled(&reference, pack.descriptor())?
+            render_wasm_only(&reference, pack.descriptor())?
         };
         return write_module(&module, &text, staged);
     }

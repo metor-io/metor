@@ -1,7 +1,6 @@
 //! Lowers operators, literals, and names.
 
 use super::*;
-use crate::types::STAND_IN;
 
 /// Expressions.
 impl<'db> Lower<'db> {
@@ -175,6 +174,9 @@ impl<'db> Lower<'db> {
             let Some(ty) = ty else {
                 return l.value(value, None, None);
             };
+            if matches!(ty, Ty::Slice(_)) {
+                return l.error(value.span, "a constant cannot be a `Slice`");
+            }
             if l.scalar_of(&ty).is_some() {
                 return Value::scalar(ty.clone(), l.scalar(value, &ty));
             }
@@ -202,7 +204,17 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         // `-128` fits an `i8`, though `128` does not.
         if let ExprKind::Int(value) = inner.kind {
-            return self.int_literal(-value, want, span);
+            if let Some(negated) = value.checked_neg() {
+                return self.int_literal(negated, want, span);
+            }
+            return self.error(span, "integer literal overflows");
+        }
+        // Fold `-(-n)` on integer literals so `-(-128)` checks range against `i8`
+        // instead of silently wrapping.
+        if let ExprKind::Neg(nested) = &inner.kind
+            && let ExprKind::Int(value) = nested.kind
+        {
+            return self.int_literal(value, want, span);
         }
         let value = self.value(inner, want, None);
         if value.ty.floats().is_some() {
@@ -277,6 +289,18 @@ impl<'db> Lower<'db> {
         to: Option<&Place>,
     ) -> Value<'db> {
         let (left, right) = self.sides(a, b, want);
+        self.binary_values(op, left, right, span, want, to)
+    }
+
+    pub(super) fn binary_values(
+        &mut self,
+        op: BinaryOp,
+        left: Value<'db>,
+        right: Value<'db>,
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<&Place>,
+    ) -> Value<'db> {
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return Value::error();
         }
@@ -346,7 +370,10 @@ impl<'db> Lower<'db> {
         let scalar = a.ty;
         let folded = match (&*a.kind, &*b.kind, scalar) {
             (_, M::Int(0), _) if matches!(mir_op, Op::FloorDiv | Op::Mod) => {
-                return self.error(span, "this divides by zero");
+                if self.generics.is_empty() {
+                    return self.error(span, "this divides by zero");
+                }
+                None
             }
             (M::Int(a), M::Int(b), Scalar::Int(int)) => {
                 let value = fold_int(mir_op, *a, *b).filter(|value| int.contains(*value));
@@ -358,12 +385,16 @@ impl<'db> Lower<'db> {
                 // result wraps when it runs.
                 value.map(M::Int)
             }
-            (M::Float(a), M::Float(b), Scalar::Float(Float::F64)) => match mir_op {
-                Op::Add => Some(M::Float(a + b)),
-                Op::Sub => Some(M::Float(a - b)),
-                Op::Mul => Some(M::Float(a * b)),
-                _ => Some(M::Float(a / b)),
-            },
+            (M::Float(a), M::Float(b), Scalar::Float(Float::F64)) => {
+                let result = match mir_op {
+                    Op::Add => a + b,
+                    Op::Sub => a - b,
+                    Op::Mul => a * b,
+                    _ => a / b,
+                };
+                // Avoid storing NaN in Salsa-tracked MIR (NaN != NaN breaks early cutoff).
+                (!result.is_nan()).then_some(M::Float(result))
+            }
             _ => None,
         };
         Value::scalar(ty, expr(scalar, folded.unwrap_or(M::Binary(mir_op, a, b))))
@@ -426,7 +457,7 @@ impl<'db> Lower<'db> {
         match ty {
             Ty::Tensor(..) | Ty::Matrix(..) => ty
                 .floats()
-                .is_some_and(|(_, len)| len <= MAX_COMPARED || len >= STAND_IN),
+                .is_some_and(|(_, len)| len.is_none_or(|len| len <= MAX_COMPARED)),
             Ty::Tuple(parts) => parts.iter().all(|ty| self.has_equality(ty)),
             Ty::Struct(def) => {
                 let class = class(self.db, *def);
@@ -448,9 +479,9 @@ impl<'db> Lower<'db> {
         }
         let parts: Vec<(Ty<'db>, u32)> = match ty {
             Ty::Tensor(..) | Ty::Matrix(..) => {
-                let (float, len) = ty.floats().unwrap_or((Float::F64, 0));
-                // Only checked, never run.
-                let len = if len >= STAND_IN { 1 } else { len };
+                let (float, len) = ty.floats().unwrap_or((Float::F64, Some(0)));
+                // Symbolic dimensions are only type-checked, never executed.
+                let len = len.unwrap_or(1);
                 let element = Ty::Float(float);
                 let stride = self.size(&element).size;
                 (0..len).map(|i| (element.clone(), i * stride)).collect()
@@ -567,6 +598,13 @@ impl<'db> Lower<'db> {
             };
         }
         if ty == Ty::None {
+            if !a_stmts.stmts.is_empty()
+                || !b_stmts.stmts.is_empty()
+                || !a_stmts.events.is_empty()
+                || !b_stmts.events.is_empty()
+            {
+                self.push_if(cond, a_stmts, b_stmts);
+            }
             return Value::none();
         }
         let to = self.temp(&ty);

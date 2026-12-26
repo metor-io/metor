@@ -148,7 +148,9 @@ impl<'db> Lower<'db> {
         let (roots, instances) = (self.roots.len(), self.instances.len());
         let (effects, circular) = (self.effects, self.circular);
         let flow = self.flow.clone();
+        let symbolic_dims = self.symbolic_dims.clone();
         let (value, _) = self.aside(|l| l.value(e, None, None));
+        self.symbolic_dims = symbolic_dims;
         self.flow = flow;
         (self.effects, self.circular) = (effects, circular);
         self.roots.truncate(roots);
@@ -194,7 +196,7 @@ impl<'db> Lower<'db> {
     /// The function of nox's that this names.
     pub(super) fn nox(&self, function: &str) -> Callee<'db> {
         let symbol = self.symbol(&format!("nox.{function}"));
-        let (library, function) = symbol.expect("a test calls each of these");
+        let (library, function) = symbol.expect("the bundled nox library exports this kernel");
         Callee::External { library, function }
     }
 
@@ -212,7 +214,7 @@ impl<'db> Lower<'db> {
         };
         for arg in instance.args(self.db) {
             if let GenericArg::Size(size) = arg {
-                args.push(Arg::Value(sequences::usize_(*size)));
+                args.push(Arg::Value(sequences::usize_(size.known().unwrap_or(1))));
             }
         }
         let callee = Callee::External { library, function };
@@ -261,8 +263,8 @@ impl<'db> Lower<'db> {
         };
         let library = &Project::get(self.db).libraries(self.db)[library as usize];
         let found = &library.functions[function as usize];
-        if let Some(fixed) = &found.fixed {
-            let message = format!("this cannot be linked, because it uses {fixed}");
+        if let Some(reason) = &found.unlinkable_reason {
+            let message = format!("this cannot be linked, because it uses {reason}");
             self.error(Span::default(), message);
             return;
         }

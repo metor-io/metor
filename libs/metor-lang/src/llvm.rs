@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Once;
 
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
@@ -60,8 +61,20 @@ impl Machine {
     }
 
     pub(crate) fn target(&self) -> Result<TargetMachine, String> {
-        Target::initialize_x86(&InitializationConfig::default());
-        Target::initialize_aarch64(&InitializationConfig::default());
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            Target::initialize_x86(&InitializationConfig::default());
+            Target::initialize_aarch64(&InitializationConfig::default());
+        });
+        let supported = self.triple.starts_with("x86_64-")
+            || self.triple.starts_with("aarch64-")
+            || self.triple.starts_with("arm64-");
+        if !supported {
+            return Err(format!(
+                "unsupported target `{}`; only 64-bit little-endian x86_64 and aarch64 are supported",
+                self.triple
+            ));
+        }
         let triple = TargetTriple::create(&self.triple);
         let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
         let cpu = if self.triple.starts_with("x86_64") {
@@ -128,7 +141,7 @@ impl Drop for Jit {
 /// systems. The project must have no errors.
 ///
 /// `check` sees the module before LLVM optimizes it, and can refuse it.
-pub fn object<'db>(
+pub(crate) fn object<'db>(
     db: &'db dyn Database,
     file: Option<SourceFile>,
     machine: &Machine,
@@ -150,7 +163,7 @@ pub fn object<'db>(
 }
 
 /// As [`object`], but loaded here. `externs` finds library functions.
-pub fn jit(
+pub(crate) fn jit(
     db: &dyn Database,
     file: Option<SourceFile>,
     optimize: bool,
@@ -163,7 +176,7 @@ pub fn jit(
 
 /// As [`jit`], for a body that is not from any source. It is called `raw`.
 #[cfg(all(test, feature = "verify"))]
-pub fn jit_body<'db>(
+pub(crate) fn jit_body<'db>(
     db: &'db dyn Database,
     body: Function<'db>,
     def: Def<'db>,
@@ -183,50 +196,55 @@ fn load<'db>(
         &TargetMachine,
     ) -> Result<Built<'static, 'db>, String>,
 ) -> Result<Jit, String> {
-    let machine = Machine::host(optimize);
-    let target = machine.target()?;
-    let context = Box::into_raw(Box::new(Context::create()));
-    let load = || {
-        // SAFETY: `Jit` frees it after everything that uses it, and the error
-        // path below after `built` is gone.
-        let built = build(unsafe { &*context }, &machine, &target)?;
-        built.optimize(&machine, &target)?;
-        let level = if optimize {
-            OptimizationLevel::Default
-        } else {
-            OptimizationLevel::None
-        };
-        let engine = built.module.create_jit_execution_engine(level);
-        let engine = engine.map_err(|e| e.to_string())?;
-        for name in built.externs.keys() {
-            let address = externs(name).ok_or_else(|| format!("nothing provides `{name}`"))?;
-            // Optimizing can drop the only call.
-            if let Some(function) = built.module.get_function(name) {
-                engine.add_global_mapping(&function, address);
+    struct ContextGuard(*mut Context);
+
+    impl Drop for ContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `Box::into_raw` and is freed
+                // only when ownership was not transferred to `Jit`.
+                drop(unsafe { Box::from_raw(self.0) });
             }
         }
-        Ok((engine, built.manifest))
+    }
+
+    let machine = Machine::host(optimize);
+    let target = machine.target()?;
+    let mut guard = ContextGuard(Box::into_raw(Box::new(Context::create())));
+    // SAFETY: `guard` outlives `built` and `engine` on error/panic, and
+    // transfers ownership to `Jit` on success (where `engine` drops first).
+    let built = build(unsafe { &*guard.0 }, &machine, &target)?;
+    built.optimize(&machine, &target)?;
+    let level = if optimize {
+        OptimizationLevel::Default
+    } else {
+        OptimizationLevel::None
     };
-    match load() {
-        Ok((engine, manifest)) => Ok(Jit {
-            engine: std::mem::ManuallyDrop::new(engine),
-            context,
-            manifest,
-        }),
-        Err(error) => {
-            // SAFETY: `load` dropped all that used it.
-            drop(unsafe { Box::from_raw(context) });
-            Err(error)
+    let engine = built
+        .module
+        .create_jit_execution_engine(level)
+        .map_err(|e| e.to_string())?;
+    for name in built.externs.keys() {
+        let address = externs(name).ok_or_else(|| format!("nothing provides `{name}`"))?;
+        // Optimizing can drop the only call.
+        if let Some(function) = built.module.get_function(name) {
+            engine.add_global_mapping(&function, address);
         }
     }
+    let context = std::mem::replace(&mut guard.0, std::ptr::null_mut());
+    Ok(Jit {
+        engine: std::mem::ManuallyDrop::new(engine),
+        context,
+        manifest: built.manifest,
+    })
 }
 
 /// How the names of the blocks that begin loops start. LLVM adds a number to
 /// all but the first.
-pub const LOOP: &str = "loop";
+pub(crate) const LOOP: &str = "loop";
 
 /// A module that LLVM has not optimized yet.
-pub struct Built<'ctx, 'db> {
+pub(crate) struct Built<'ctx, 'db> {
     pub module: Module<'ctx>,
     pub manifest: Manifest,
     externs: BTreeMap<String, String>,
@@ -236,7 +254,7 @@ pub struct Built<'ctx, 'db> {
 
 /// Which MIR a module came from.
 #[allow(dead_code, reason = "only what checks the module reads it")]
-pub struct Origin<'ctx, 'db> {
+pub(crate) struct Origin<'ctx, 'db> {
     /// Every function that has a body.
     pub units: Vec<Unit<'ctx, 'db>>,
     /// The function of each that is called.
@@ -288,7 +306,7 @@ fn build<'ctx, 'db>(
 
 /// Builds a body that is not from any source, called `raw`.
 #[cfg(all(test, feature = "verify"))]
-pub fn build_body<'ctx, 'db>(
+pub(crate) fn build_body<'ctx, 'db>(
     db: &'db dyn Database,
     context: &'ctx Context,
     body: Function<'db>,
@@ -314,7 +332,7 @@ fn embed<'ctx>(context: &'ctx Context, module: &Module<'ctx>, manifest: &Manifes
 }
 
 /// A function and the MIR for its body.
-pub struct Unit<'ctx, 'db> {
+pub(crate) struct Unit<'ctx, 'db> {
     pub value: FunctionValue<'ctx>,
     pub body: Cow<'db, Function<'db>>,
     /// Whose text its log sites are in.
@@ -334,6 +352,7 @@ struct Backend<'ctx, 'db> {
     /// Whether callers extend narrow integers to 32 bits.
     extends: bool,
     functions: HashMap<Callee<'db>, FunctionValue<'ctx>>,
+    extern_decls: HashMap<String, FunctionValue<'ctx>>,
     waiting: VecDeque<Unit<'ctx, 'db>>,
     externs: BTreeMap<String, String>,
     /// nox's functions, in the order of the host's table.
@@ -359,9 +378,14 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             context,
             module,
             size: context.ptr_sized_int_type(&layout, None),
-            // Every other target extends narrow integers when it passes them.
-            extends: !machine.triple.starts_with("aarch64") || machine.triple.contains("apple"),
+            // SysV x86_64 and Darwin aarch64 extend narrow integer parameters;
+            // Windows x64 and non-Apple aarch64 do not.
+            extends: !machine.triple.contains("windows")
+                && (!(machine.triple.starts_with("aarch64")
+                    || machine.triple.starts_with("arm64"))
+                    || machine.triple.contains("apple")),
             functions: HashMap::new(),
+            extern_decls: HashMap::new(),
             waiting: VecDeque::new(),
             externs: BTreeMap::new(),
             kernels: Vec::new(),
@@ -476,9 +500,18 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
                 _ => self.pointer().into(),
             });
         }
+        let has_memory = body
+            .locals
+            .iter()
+            .any(|local| matches!(local, Local::Memory { .. }));
         let ty = self.context.i32_type().fn_type(&params, false);
         let value = self.module.add_function(name, ty, Some(Linkage::Internal));
         value.add_attribute(AttributeLoc::Function, self.attribute("nounwind"));
+        if has_memory {
+            // Prevent LLVM from inlining stack-allocated frames into callers
+            // and bypassing the per-function stack budget check.
+            value.add_attribute(AttributeLoc::Function, self.attribute("noinline"));
+        }
         for (i, local) in body.locals[..body.params].iter().enumerate() {
             if let Local::Scalar(scalar) = local
                 && let Some(attribute) = self.extension(*scalar)
@@ -504,35 +537,54 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             Callee::Def(instance) => {
                 let def = instance.def(self.db);
                 let body = Cow::Borrowed(&lower(self.db, instance).function);
-                self.declare(def.name(self.db), body, def, false)
+                let internal_name = format!("metor.fn.{}", def.name(self.db));
+                self.declare(&internal_name, body, def, false)
             }
-            Callee::Record => self.declare("record", Cow::Owned(record()), caller, false),
+            Callee::Record => self.declare("metor.record", Cow::Owned(record()), caller, false),
             Callee::External { .. } => unreachable!("`external` calls these"),
         };
         self.functions.insert(callee, function);
         function
     }
 
-    /// Exports what a host needs to run a system.
+    fn export_system_fn(
+        &mut self,
+        system_name: &str,
+        suffix: &str,
+        body: Cow<'db, Function<'db>>,
+        def: Def<'db>,
+        is_step: bool,
+    ) {
+        let name = format!("{system_name}.{suffix}");
+        let function = self.declare(&name, body, def, is_step);
+        function.set_linkage(Linkage::External);
+    }
+
+    /// Exports system entry points (`NAME.params`, optional `NAME.init`, `NAME.step`).
     fn system(&mut self, def: Def<'db>) {
         let db = self.db;
-        let mut export = |what, body, is_step| {
-            let name = format!("{}.{what}", def.name(db));
-            let function = self.declare(&name, body, def, is_step);
-            function.set_linkage(Linkage::External);
-        };
-        export("params", Cow::Borrowed(default_params(db, def)), false);
+        let name = def.name(db);
+        self.export_system_fn(
+            name,
+            "params",
+            Cow::Borrowed(default_params(db, def)),
+            def,
+            false,
+        );
         let sig = signature(db, Instance::plain(db, def));
-        if let Some(state) = sig.ctx.as_ref().and_then(|ctx| ctx.state) {
-            export("init", Cow::Borrowed(initial_state(db, state)), false);
+        if let Some(state) = sig.ctx.as_ref().and_then(|ctx| ctx.state)
+            && crate::types::layout(db, state).size.size > 0
+        {
+            self.export_system_fn(
+                name,
+                "init",
+                Cow::Borrowed(initial_state(db, state)),
+                state,
+                false,
+            );
         }
         let pointer = self.size.get_bit_width() / 8;
-        let mut export = |what, body, is_step| {
-            let name = format!("{}.{what}", def.name(db));
-            let function = self.declare(&name, body, def, is_step);
-            function.set_linkage(Linkage::External);
-        };
-        export("step", Cow::Owned(step(db, def, pointer)), true);
+        self.export_system_fn(name, "step", Cow::Owned(step(db, def, pointer)), def, true);
     }
 
     fn emit(&mut self, waiting: &Unit<'ctx, 'db>) -> Result<(), BuilderError> {
@@ -554,9 +606,13 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             loops: Vec::new(),
             backend: self,
         };
-        for (i, local) in function.locals.iter().enumerate() {
+        for local in &function.locals {
             let slot = emitter.slot(local)?;
             emitter.slots.push(slot);
+        }
+        emitter.check_stack()?;
+        for (i, local) in function.locals.iter().enumerate() {
+            let slot = emitter.slots[i];
             let start = match local {
                 _ if i < function.params => param(i + 1 + usize::from(has_out)),
                 Local::Scalar(scalar) => emitter.backend.scalar(*scalar).const_zero(),
@@ -569,7 +625,6 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             };
             emitter.store(scalar, slot, start)?;
         }
-        emitter.check_stack()?;
         emitter.block(&function.body)?;
         match function.result {
             // Lowering has checked that every path returns.
@@ -580,7 +635,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
     }
 }
 
-type Result_<T> = Result<T, BuilderError>;
+type BuildResult<T> = Result<T, BuilderError>;
 
 struct Emitter<'a, 'ctx, 'db> {
     backend: &'a mut Backend<'ctx, 'db>,
@@ -601,7 +656,7 @@ struct Emitter<'a, 'ctx, 'db> {
 
 /// Statements.
 impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
-    fn slot(&self, local: &Local) -> Result_<PointerValue<'ctx>> {
+    fn slot(&self, local: &Local) -> BuildResult<PointerValue<'ctx>> {
         let (ty, align) = match local {
             Local::Scalar(scalar) => {
                 return self
@@ -627,14 +682,14 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         self.builder.position_at_end(block);
     }
 
-    fn status(&self, status: i32) -> Result_<inkwell::values::InstructionValue<'ctx>> {
+    fn status(&self, status: i32) -> BuildResult<inkwell::values::InstructionValue<'ctx>> {
         let ty = self.backend.context.i32_type();
         let status = ty.const_int(u64::from(status.cast_unsigned()), false);
         self.builder.build_return(Some(&status))
     }
 
     /// Stops with `status` unless `test` is true.
-    fn stop_unless(&self, test: IntValue<'ctx>, status: i32) -> Result_<()> {
+    fn stop_unless(&self, test: IntValue<'ctx>, status: i32) -> BuildResult<()> {
         let (stop, go) = (self.new_block(), self.new_block());
         self.builder.build_conditional_branch(test, go, stop)?;
         self.at(stop);
@@ -645,7 +700,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
 
     /// Checks that the stack has room, in a function that could need much:
     /// one with values in memory, or that calls others.
-    fn check_stack(&self) -> Result_<()> {
+    fn check_stack(&self) -> BuildResult<()> {
         let sizes = self.function.locals.iter().map(|local| match local {
             Local::Memory { size, .. } => u64::from(*size),
             _ => 0,
@@ -661,21 +716,34 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         let here = self
             .builder
             .build_ptr_to_int(here.into_pointer_value(), size, "")?;
-        let limit = self.builder.build_load(size, self.host, "")?;
-        let needed =
-            self.builder
-                .build_int_add(limit.into_int_value(), size.const_int(frame, false), "")?;
-        let fits = self
+        let limit = self
             .builder
-            .build_int_compare(IntPredicate::UGE, here, needed, "")?;
+            .build_load(size, self.host, "")?
+            .into_int_value();
+        // Check `here >= limit && here - limit >= frame` to avoid wrapping `limit + frame`.
+        let above = self
+            .builder
+            .build_int_compare(IntPredicate::UGE, here, limit, "")?;
+        let fits = if frame == 0 {
+            above
+        } else {
+            let room = self.builder.build_int_sub(here, limit, "")?;
+            let enough = self.builder.build_int_compare(
+                IntPredicate::UGE,
+                room,
+                size.const_int(frame, false),
+                "",
+            )?;
+            self.builder.build_and(above, enough, "")?
+        };
         self.stop_unless(fits, STACK_OVERFLOW)
     }
 
-    fn block(&mut self, stmts: &[Stmt<'db>]) -> Result_<()> {
+    fn block(&mut self, stmts: &[Stmt<'db>]) -> BuildResult<()> {
         stmts.iter().try_for_each(|stmt| self.stmt(stmt))
     }
 
-    fn stmt(&mut self, stmt: &Stmt<'db>) -> Result_<()> {
+    fn stmt(&mut self, stmt: &Stmt<'db>) -> BuildResult<()> {
         match stmt {
             Stmt::Assign(place, value) => {
                 let to = match self.scalar_slot(place) {
@@ -766,7 +834,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         Ok(())
     }
 
-    fn call(&mut self, to: Option<&Place>, callee: Callee<'db>, args: &[Arg]) -> Result_<()> {
+    fn call(&mut self, to: Option<&Place>, callee: Callee<'db>, args: &[Arg]) -> BuildResult<()> {
         if let Callee::External { library, function } = callee {
             return self.external(to, library, function, args);
         }
@@ -818,7 +886,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         library: u32,
         function: u32,
         args: &[Arg],
-    ) -> Result_<()> {
+    ) -> BuildResult<()> {
         let library = &Project::get(self.backend.db).libraries(self.backend.db)[library as usize];
         let mut exports = library.exports.iter();
         let export = exports.find(|(_, index)| **index == function);
@@ -885,7 +953,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         library: &str,
         name: &str,
         ty: FunctionType<'ctx>,
-    ) -> Result_<PointerValue<'ctx>> {
+    ) -> BuildResult<PointerValue<'ctx>> {
         let backend = &mut *self.backend;
         if library == NOX.name {
             let known = backend.kernels.iter().position(|other| other == name);
@@ -906,19 +974,22 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         if known.is_some_and(|known| known != library) {
             backend.clash = Some(name.into());
         }
-        let declared = backend.module.get_function(name);
-        let declared = declared.unwrap_or_else(|| backend.module.add_function(name, ty, None));
+        let declared = *backend
+            .extern_decls
+            .entry(name.into())
+            .or_insert_with(|| backend.module.add_function(name, ty, None));
         // Two declarations can give one function different types.
         Ok(declared.as_global_value().as_pointer_value())
     }
 
-    fn arg(&mut self, arg: &Arg) -> Result_<BasicValueEnum<'ctx>> {
+    fn arg(&mut self, arg: &Arg) -> BuildResult<BasicValueEnum<'ctx>> {
         Ok(match arg {
             Arg::Value(value) => self.expr(value)?,
             Arg::Address(place) => self.address(place)?.into(),
             Arg::Optional { place, tag } => {
                 let payload = self.address(place)?;
-                let tag = self.address(&place.at(*tag))?;
+                let tag_offset = self.backend.size.const_int((*tag).into(), false);
+                let tag = self.offset(payload, tag_offset)?;
                 let tag = self.load(Scalar::Bool, tag)?.into_int_value();
                 let null = payload.get_type().const_null();
                 self.builder.build_select(tag, payload, null, "")?
@@ -955,7 +1026,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
     }
 
     /// The address a local holds, or its own if it is in memory.
-    fn base(&self, local: u32) -> Result_<PointerValue<'ctx>> {
+    fn base(&self, local: u32) -> BuildResult<PointerValue<'ctx>> {
         let slot = self.slots[local as usize];
         match self.function.locals[local as usize] {
             Local::Memory { .. } => Ok(slot),
@@ -963,7 +1034,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         }
     }
 
-    fn address(&mut self, place: &Place) -> Result_<PointerValue<'ctx>> {
+    fn address(&mut self, place: &Place) -> BuildResult<PointerValue<'ctx>> {
         let mut at = self.base(place.local)?;
         if place.offset != 0 {
             let offset = self.backend.size.const_int(place.offset.into(), false);
@@ -986,7 +1057,11 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         Ok(at)
     }
 
-    fn offset(&self, at: PointerValue<'ctx>, by: IntValue<'ctx>) -> Result_<PointerValue<'ctx>> {
+    fn offset(
+        &self,
+        at: PointerValue<'ctx>,
+        by: IntValue<'ctx>,
+    ) -> BuildResult<PointerValue<'ctx>> {
         let byte = self.backend.context.i8_type();
         // SAFETY: this only builds the instruction, which without `inbounds`
         // gives every result a meaning.
@@ -994,17 +1069,17 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
     }
 
     /// Makes a `usize`, which is 32 bits here, as wide as the machine's.
-    fn widen(&self, value: IntValue<'ctx>) -> Result_<IntValue<'ctx>> {
+    fn widen(&self, value: IntValue<'ctx>) -> BuildResult<IntValue<'ctx>> {
         self.builder
             .build_int_z_extend_or_bit_cast(value, self.backend.size, "")
     }
 
-    fn index(&mut self, value: &Expr) -> Result_<IntValue<'ctx>> {
+    fn index(&mut self, value: &Expr) -> BuildResult<IntValue<'ctx>> {
         let value = self.expr(value)?.into_int_value();
         self.widen(value)
     }
 
-    fn load(&self, ty: Scalar, at: PointerValue<'ctx>) -> Result_<BasicValueEnum<'ctx>> {
+    fn load(&self, ty: Scalar, at: PointerValue<'ctx>) -> BuildResult<BasicValueEnum<'ctx>> {
         let value = self.builder.build_load(self.backend.stored(ty), at, "")?;
         let instruction = value.as_instruction_value().expect("it was just built");
         // A host's address may promise less than the type wants.
@@ -1025,7 +1100,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         ty: Scalar,
         at: PointerValue<'ctx>,
         mut value: BasicValueEnum<'ctx>,
-    ) -> Result_<()> {
+    ) -> BuildResult<()> {
         if ty == Scalar::Bool {
             let byte = self.backend.context.i8_type();
             let value_ = value.into_int_value();
@@ -1044,7 +1119,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         name: &str,
         types: &[BasicTypeEnum<'ctx>],
         args: &[BasicMetadataValueEnum<'ctx>],
-    ) -> Result_<BasicValueEnum<'ctx>> {
+    ) -> BuildResult<BasicValueEnum<'ctx>> {
         let intrinsic = Intrinsic::find(name).expect("LLVM has it");
         let declared = intrinsic.get_declaration(&self.backend.module, types);
         let declared = declared.expect("the types suit it");
@@ -1052,7 +1127,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         Ok(call.try_as_basic_value().unwrap_basic())
     }
 
-    fn expr(&mut self, e: &Expr) -> Result_<BasicValueEnum<'ctx>> {
+    fn expr(&mut self, e: &Expr) -> BuildResult<BasicValueEnum<'ctx>> {
         let ty = self.backend.scalar(e.ty);
         Ok(match &*e.kind {
             ExprKind::Int(value) => match ty {
@@ -1106,13 +1181,15 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
             }
             ExprKind::And(a, b) => {
                 let no = |l: &mut Self| Ok(l.backend.context.bool_type().const_zero().into());
-                self.pick(a, e.ty, |l| l.expr(b), no)?
+                self.build_conditional(a, e.ty, |l| l.expr(b), no)?
             }
             ExprKind::Or(a, b) => {
                 let yes = |l: &mut Self| Ok(l.backend.context.bool_type().const_all_ones().into());
-                self.pick(a, e.ty, yes, |l| l.expr(b))?
+                self.build_conditional(a, e.ty, yes, |l| l.expr(b))?
             }
-            ExprKind::If(test, a, b) => self.pick(test, e.ty, |l| l.expr(a), |l| l.expr(b))?,
+            ExprKind::If(test, a, b) => {
+                self.build_conditional(test, e.ty, |l| l.expr(a), |l| l.expr(b))?
+            }
             ExprKind::Convert(value) => self.convert(value, e.ty)?,
             ExprKind::Sqrt(value) => {
                 let value = self.expr(value)?;
@@ -1122,13 +1199,13 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
     }
 
     /// Evaluates one of two expressions.
-    fn pick(
+    fn build_conditional(
         &mut self,
         test: &Expr,
         ty: Scalar,
-        then: impl FnOnce(&mut Self) -> Result_<BasicValueEnum<'ctx>>,
-        orelse: impl FnOnce(&mut Self) -> Result_<BasicValueEnum<'ctx>>,
-    ) -> Result_<BasicValueEnum<'ctx>> {
+        then: impl FnOnce(&mut Self) -> BuildResult<BasicValueEnum<'ctx>>,
+        orelse: impl FnOnce(&mut Self) -> BuildResult<BasicValueEnum<'ctx>>,
+    ) -> BuildResult<BasicValueEnum<'ctx>> {
         let test = self.expr(test)?.into_int_value();
         let (yes, no, after) = (self.new_block(), self.new_block(), self.new_block());
         self.builder.build_conditional_branch(test, yes, no)?;
@@ -1153,7 +1230,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         op: Op,
         a: BasicValueEnum<'ctx>,
         b: BasicValueEnum<'ctx>,
-    ) -> Result_<BasicValueEnum<'ctx>> {
+    ) -> BuildResult<BasicValueEnum<'ctx>> {
         let (x, y) = (a.into_float_value(), b.into_float_value());
         let builder = &self.builder;
         Ok(match op {
@@ -1173,7 +1250,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         signed: bool,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
-    ) -> Result_<IntValue<'ctx>> {
+    ) -> BuildResult<IntValue<'ctx>> {
         let builder = &self.builder;
         match op {
             Op::Add => builder.build_int_add(a, b, ""),
@@ -1196,7 +1273,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         signed: bool,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
-    ) -> Result_<IntValue<'ctx>> {
+    ) -> BuildResult<IntValue<'ctx>> {
         let builder = &self.builder;
         let ty = a.get_type();
         let zero = ty.const_zero();
@@ -1238,7 +1315,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         ty: Scalar,
         a: BasicValueEnum<'ctx>,
         b: BasicValueEnum<'ctx>,
-    ) -> Result_<IntValue<'ctx>> {
+    ) -> BuildResult<IntValue<'ctx>> {
         let signed = matches!(ty, Scalar::Int(int) if int.signed());
         let pick = |yes, no| if signed { yes } else { no };
         let int = match op {
@@ -1272,7 +1349,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         }
     }
 
-    fn convert(&mut self, value: &Expr, to: Scalar) -> Result_<BasicValueEnum<'ctx>> {
+    fn convert(&mut self, value: &Expr, to: Scalar) -> BuildResult<BasicValueEnum<'ctx>> {
         let from = value.ty;
         let value = self.expr(value)?;
         let ty = self.backend.scalar(to);

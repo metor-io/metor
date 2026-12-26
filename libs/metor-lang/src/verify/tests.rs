@@ -1,4 +1,4 @@
-//! Checks what the checks rest on, with MIR that no source makes.
+//! Tests the MIR semantics, prover, and term simplifier on synthetic MIR.
 
 use std::collections::HashSet;
 
@@ -791,7 +791,14 @@ impl<'db> Generator<'db> {
                     to: i as u32,
                     address: expr(Scalar::Address, ExprKind::Address(Place::local(last))),
                 }),
-                Local::Scalar(_) => {}
+                Local::Scalar(ty) => {
+                    let zero = match ty {
+                        Scalar::Bool => expr(*ty, ExprKind::Bool(false)),
+                        Scalar::Float(_) => expr(*ty, ExprKind::Float(0.0)),
+                        Scalar::Int(_) | Scalar::Address => expr(*ty, ExprKind::Int(0)),
+                    };
+                    start.push(Stmt::Assign(place, zero));
+                }
             }
         }
         start.append(&mut body);

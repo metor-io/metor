@@ -1,9 +1,11 @@
-//! The kernels, for any machine.
+//! Dense matrix kernels shared between WASM and native execution.
 //!
-//! Each does what nox does, with the same calls to faer, at a size known when
-//! it runs. Addresses are to row-major elements, and nothing overlaps an output.
+//! Each kernel calls the same `faer` routines as `nox` for dimensions known at
+//! run time. All pointers refer to row-major buffers; outputs must not overlap
+//! inputs.
 
 use core::mem::MaybeUninit;
+use core::ptr;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
@@ -15,13 +17,87 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use nox::{Matrix, RealField};
 
+/// Runs `f` and catches panics on native targets so a kernel failure never
+/// unwinds across an `extern "C"` boundary and aborts the host process.
+#[cfg(not(target_family = "wasm"))]
+fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+#[cfg(target_family = "wasm")]
+fn guard<R>(_fallback: R, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Copies `len` elements from a possibly unaligned `src` into an aligned
+/// `MemStack` slice, or borrows `src` directly when it is already aligned.
+///
+/// # Safety
+///
+/// `src` must be valid for reading `len` initialized `T` values.
+unsafe fn with_input<T: Copy, R>(src: *const T, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
+    if len == 0 {
+        return f(&[]);
+    }
+    if src.is_aligned() {
+        // SAFETY: `src` is aligned and valid for `len` initialized `T` values.
+        return f(unsafe { from_raw_parts(src, len) });
+    }
+    scratch(StackReq::new::<T>(len), |stack| {
+        // SAFETY: `i < len` and `src` is valid for reading `len` unaligned `T` values.
+        let (buf, _) = stack.make_with(len, |i| unsafe { src.add(i).read_unaligned() });
+        f(&buf)
+    })
+}
+
+/// Provides an initialized, aligned mutable slice of `len` elements for `dst`,
+/// writing the result back to `dst` if `dst` was unaligned.
+///
+/// # Safety
+///
+/// `dst` must be valid for writing `len` `T` values and must not alias any
+/// other active reference during `f`.
+unsafe fn with_output<T: Copy + Default, R>(
+    dst: *mut T,
+    len: usize,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    if len == 0 {
+        return f(&mut []);
+    }
+    if dst.is_aligned() {
+        // SAFETY: Zero-initializing `dst` establishes validity for `f32`/`f64`
+        // before creating `&mut [T]`, preventing UB on uninitialized stack slots.
+        unsafe {
+            ptr::write_bytes(dst, 0, len);
+            return f(from_raw_parts_mut(dst, len));
+        }
+    }
+    scratch(StackReq::new::<T>(len), |stack| {
+        let (mut buf, _) = stack.make_with(len, |_| T::default());
+        let res = f(&mut buf);
+        // SAFETY: `dst` is valid for writing `len * size_of::<T>()` bytes and
+        // does not overlap the stack-allocated `buf`.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                buf.as_ptr().cast::<u8>(),
+                dst.cast::<u8>(),
+                len * size_of::<T>(),
+            );
+        }
+        res
+    })
+}
+
 macro_rules! kernels {
     ($float:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {
-        /// `out = left · right`.
+        /// Computes `out = left * right` for `(rows x inner) * (inner x cols)`.
         ///
         /// # Safety
         ///
-        /// The addresses hold matrices of these dimensions.
+        /// `out`, `left`, and `right` must be valid for `rows * cols`,
+        /// `rows * inner`, and `inner * cols` elements respectively. `out`
+        /// must not overlap `left` or `right`.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $matmul(
             out: *mut $float,
@@ -31,25 +107,36 @@ macro_rules! kernels {
             inner: usize,
             cols: usize,
         ) {
-            // SAFETY: the caller promises as much.
-            let (out, left, right) = unsafe {
-                (
-                    from_raw_parts_mut(out, rows * cols),
-                    from_raw_parts(left, rows * inner),
-                    from_raw_parts(right, inner * cols),
-                )
+            let (Some(out_len), Some(left_len), Some(right_len)) = (
+                rows.checked_mul(cols),
+                rows.checked_mul(inner),
+                inner.checked_mul(cols),
+            ) else {
+                return;
             };
-            let out = MatMut::from_row_major_slice_mut(out, rows, cols);
-            let left = MatRef::from_row_major_slice(left, rows, inner);
-            let right = MatRef::from_row_major_slice(right, inner, cols);
-            matmul(out, Accum::Replace, left, right, 1.0, Par::Seq);
+            guard((), || {
+                // SAFETY: Caller guarantees buffer bounds and non-aliasing.
+                unsafe {
+                    with_input(left, left_len, |left| {
+                        with_input(right, right_len, |right| {
+                            with_output(out, out_len, |out| {
+                                let out = MatMut::from_row_major_slice_mut(out, rows, cols);
+                                let left = MatRef::from_row_major_slice(left, rows, inner);
+                                let right = MatRef::from_row_major_slice(right, inner, cols);
+                                matmul(out, Accum::Replace, left, right, 1.0, Par::Seq);
+                            });
+                        });
+                    });
+                }
+            });
         }
 
-        /// `out = fromᵀ`, where `from` is `rows × cols`.
+        /// Computes `out = from^T` where `from` is `rows x cols`.
         ///
         /// # Safety
         ///
-        /// The addresses hold matrices of these dimensions.
+        /// `out` and `from` must be valid for `rows * cols` elements and must
+        /// not overlap.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $transpose(
             out: *mut $float,
@@ -57,75 +144,107 @@ macro_rules! kernels {
             rows: usize,
             cols: usize,
         ) {
+            if rows.checked_mul(cols).is_none() {
+                return;
+            }
             for row in 0..rows {
                 for col in 0..cols {
-                    // SAFETY: the caller promises as much.
-                    unsafe { *out.add(col * rows + row) = *from.add(row * cols + col) };
+                    // SAFETY: `row < rows` and `col < cols`, so both indices
+                    // are in bounds of `rows * cols`; unaligned access supports
+                    // 1-byte-aligned host buffers.
+                    unsafe {
+                        let val = from.add(row * cols + col).read_unaligned();
+                        out.add(col * rows + row).write_unaligned(val);
+                    }
                 }
             }
         }
 
-        /// `out = from⁻¹`, for an `n × n` matrix. Returns whether it has one
-        /// by nox's rule, and fills `out` with zeros if not.
+        /// Computes `out = from^-1` for an `n x n` matrix. Returns whether it has
+        /// one by nox's rule, and fills `out` with zeros if not.
         ///
         /// # Safety
         ///
-        /// `out` and `from` hold `n * n` elements.
+        /// `out` and `from` must be valid for `n * n` elements and must not
+        /// overlap.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $inverse(out: *mut $float, from: *const $float, n: usize) -> bool {
-            // SAFETY: the caller promises as much.
-            let (out, from) =
-                unsafe { (from_raw_parts_mut(out, n * n), from_raw_parts(from, n * n)) };
-            // `Array::try_inverse` has closed forms for these.
-            let done = match n {
-                2 => closed::<$float, 2>(out, from),
-                3 => closed::<$float, 3>(out, from),
-                _ => lu_inverse(out, from, n),
+            let Some(len) = n.checked_mul(n) else {
+                return false;
             };
-            if !done {
-                out.fill(0.0);
-            }
-            done
+            guard(false, || {
+                // SAFETY: Caller guarantees buffer bounds and non-aliasing.
+                unsafe {
+                    with_input(from, len, |from| {
+                        with_output(out, len, |out| {
+                            // `Array::try_inverse` has closed forms for these.
+                            let done = match n {
+                                2 => closed::<$float, 2>(out, from),
+                                3 => closed::<$float, 3>(out, from),
+                                _ => lu_inverse(out, from, n),
+                            };
+                            if !done {
+                                out.fill(0.0);
+                            }
+                            done
+                        })
+                    })
+                }
+            })
         }
 
-        /// Writes the lower Cholesky factor of an `n × n` matrix to `out`,
-        /// returning whether it has one, and fills `out` with zeros if not.
+        /// Writes the lower Cholesky factor of an `n x n` matrix to `out`.
+        /// Returns whether it has one, and fills `out` with zeros if not.
         ///
         /// # Safety
         ///
-        /// `out` and `from` hold `n * n` elements.
+        /// `out` and `from` must be valid for `n * n` elements and must not
+        /// overlap.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $cholesky(
             out: *mut $float,
             from: *const $float,
             n: usize,
         ) -> bool {
-            // SAFETY: the caller promises as much.
-            let (out, from) =
-                unsafe { (from_raw_parts_mut(out, n * n), from_raw_parts(from, n * n)) };
-            if !from.iter().all(|x| x.is_finite()) {
-                out.fill(0.0);
+            let Some(len) = n.checked_mul(n) else {
                 return false;
-            }
-            out.copy_from_slice(from);
-            let req = cholesky_in_place_scratch::<$float>(n, Par::Seq, Default::default());
-            let done = scratch(req, |stack| {
-                cholesky_in_place(
-                    MatMut::from_row_major_slice_mut(out, n, n),
-                    LltRegularization::default(),
-                    Par::Seq,
-                    stack,
-                    Default::default(),
-                )
-            });
-            if done.is_err() {
-                out.fill(0.0);
-                return false;
-            }
-            for row in 0..n {
-                out[row * n + row + 1..(row + 1) * n].fill(0.0);
-            }
-            true
+            };
+            guard(false, || {
+                // SAFETY: Caller guarantees buffer bounds and non-aliasing.
+                unsafe {
+                    with_input(from, len, |from| {
+                        with_output(out, len, |out| {
+                            if !from.iter().all(|x| x.is_finite()) {
+                                out.fill(0.0);
+                                return false;
+                            }
+                            out.copy_from_slice(from);
+                            let req = cholesky_in_place_scratch::<$float>(
+                                n,
+                                Par::Seq,
+                                Default::default(),
+                            );
+                            let done = scratch(req, |stack| {
+                                cholesky_in_place(
+                                    MatMut::from_row_major_slice_mut(out, n, n),
+                                    LltRegularization::default(),
+                                    Par::Seq,
+                                    stack,
+                                    Default::default(),
+                                )
+                            });
+                            if done.is_err() {
+                                out.fill(0.0);
+                                return false;
+                            }
+                            for row in 0..n {
+                                out[row * n + row + 1..(row + 1) * n].fill(0.0);
+                            }
+                            true
+                        })
+                    })
+                }
+            })
         }
     };
 }
@@ -190,7 +309,8 @@ fn regular<T: RealField>(lu: MatRef<'_, T>) -> bool {
     (0..n).all(|i| lu[(i, i)].abs() > least)
 }
 
-/// Lends `f` memory, from the stack if it needs little.
+/// Provides scratch space from the stack for small requests, falling back to
+/// the global allocator for larger matrices.
 fn scratch<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
     let mut small = [MaybeUninit::uninit(); 4096];
     if req.unaligned_bytes_required() <= small.len() {

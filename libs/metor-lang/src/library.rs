@@ -12,14 +12,15 @@ use std::sync::LazyLock;
 use salsa::SalsaValue;
 use wasmparser::{
     BlockType, FunctionBody, KnownCustom, Linking, Operator, Parser, Payload, RelocationEntry,
-    RelocationType, SymbolFlags, SymbolInfo,
+    RelocationType, SymbolFlags, SymbolInfo, Validator, WasmFeatures,
 };
 
 use crate::wasm::Type;
 
-/// nox's kernels, whose source is `kernels/`.
-pub static NOX: LazyLock<Library> = LazyLock::new(|| {
-    Library::read("nox", include_bytes!("kernels.wasm")).expect("a test reads it")
+/// Bundled `nox` matrix kernels, built from `kernels/`.
+pub(crate) static NOX: LazyLock<Library> = LazyLock::new(|| {
+    Library::read("nox", include_bytes!("kernels.wasm"))
+        .expect("bundled kernels.wasm is a valid relocatable library")
 });
 
 /// The most memory a library's data can take.
@@ -31,35 +32,36 @@ const PANICS: [&str; 2] = ["9panicking9panic_fmt", "rust_begin_unwind"];
 
 /// One function, before it is placed in a module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
-pub struct Function {
+pub(crate) struct Function {
     pub params: Vec<Type>,
     pub result: Option<Type>,
     pub locals: Vec<(u32, Type)>,
     /// Its instructions, whose relocations are still to fill.
     pub code: Code,
-    /// Why it, or something it reaches, cannot move to another module.
-    pub fixed: Option<String>,
+    /// Reason this function (or a callee/data item it references) cannot be
+    /// relocated into another module.
+    pub unlinkable_reason: Option<String>,
 }
 
 /// A constant or a variable, or several that overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
-pub struct Data {
+pub(crate) struct Data {
     /// What it starts as. The rest of `size` is zeros.
     pub code: Code,
     pub size: u32,
     pub align: u32,
-    fixed: Option<String>,
+    unlinkable_reason: Option<String>,
 }
 
 /// Bytes, and the places in them that depend on where things are.
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
-pub struct Code {
+pub(crate) struct Code {
     pub bytes: Vec<u8>,
     pub relocations: Vec<Relocation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
-pub struct Relocation {
+pub(crate) struct Relocation {
     pub at: usize,
     pub form: Form,
     pub target: Target,
@@ -67,7 +69,7 @@ pub struct Relocation {
 
 /// How a relocation writes its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Form {
+pub(crate) enum Form {
     /// LEB128 in five bytes.
     Unsigned,
     Signed,
@@ -77,7 +79,7 @@ pub enum Form {
 
 /// What a relocation refers to, by its index in the library.
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Target {
+pub(crate) enum Target {
     Function(u32),
     /// A function's place in the table, which is what a pointer to it holds.
     Pointer(u32),
@@ -87,7 +89,7 @@ pub enum Target {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
-pub struct Library {
+pub(crate) struct Library {
     pub name: String,
     pub functions: Vec<Function>,
     pub data: Vec<Data>,
@@ -103,6 +105,10 @@ struct Reader<'a> {
     /// Where each function's instructions are.
     bodies: Vec<Range<usize>>,
     segments: Vec<Segment>,
+    segment_alignments: Vec<u32>,
+    has_stack_pointer: bool,
+    has_reloc_code: bool,
+    has_calls: bool,
     /// Where the code and data sections start.
     code: usize,
     data: usize,
@@ -128,20 +134,32 @@ enum Symbol {
 }
 
 impl Library {
-    /// Reads a module, marking functions that could not move to another one.
-    pub fn read(name: &str, wasm: &[u8]) -> Result<Self, String> {
+    /// Reads and validates a relocatable WASM library, marking functions that
+    /// cannot be moved into another module.
+    pub(crate) fn read(name: &str, wasm: &[u8]) -> Result<Self, String> {
+        let mut features = WasmFeatures::WASM1;
+        features.insert(WasmFeatures::MUTABLE_GLOBAL);
+        features.insert(WasmFeatures::SATURATING_FLOAT_TO_INT);
+        features.insert(WasmFeatures::SIGN_EXTENSION);
+        features.insert(WasmFeatures::BULK_MEMORY);
+        features.insert(WasmFeatures::SIMD);
+        features.insert(WasmFeatures::REFERENCE_TYPES);
+        Validator::new_with_features(features)
+            .validate_all(wasm)
+            .map_err(parse_error)?;
         let mut reader = Reader::default();
         for payload in Parser::new(0).parse_all(wasm) {
-            reader.payload(payload.map_err(bad)?)?;
+            reader.payload(payload.map_err(parse_error)?)?;
         }
         let mut library = reader.finish(wasm)?;
-        library.spread_fixed();
+        library.propagate_unlinkable();
         library.name = name.into();
         Ok(library)
     }
 
-    /// Marks what reaches something that cannot move.
-    fn spread_fixed(&mut self) {
+    /// Propagates unlinkable reasons backward through relocation edges so any
+    /// function reaching an unlinkable item is also marked unlinkable.
+    fn propagate_unlinkable(&mut self) {
         // What refers to each function, and to each piece of data.
         let functions = self.functions.len();
         let node = |target: &Target| match target {
@@ -157,15 +175,17 @@ impl Library {
                 users[target].push(user);
             }
         }
-        let fixed = self.functions.iter_mut().map(|f| &mut f.fixed);
-        let mut fixed: Vec<_> = fixed
-            .chain(self.data.iter_mut().map(|d| &mut d.fixed))
+        let reasons = self.functions.iter_mut().map(|f| &mut f.unlinkable_reason);
+        let mut reasons: Vec<_> = reasons
+            .chain(self.data.iter_mut().map(|d| &mut d.unlinkable_reason))
             .collect();
-        let mut waiting: Vec<_> = (0..fixed.len()).filter(|i| fixed[*i].is_some()).collect();
+        let mut waiting: Vec<_> = (0..reasons.len())
+            .filter(|i| reasons[*i].is_some())
+            .collect();
         while let Some(i) = waiting.pop() {
             for &user in &users[i] {
-                if fixed[user].is_none() {
-                    *fixed[user] = fixed[i].clone();
+                if reasons[user].is_none() {
+                    *reasons[user] = reasons[i].clone();
                     waiting.push(user);
                 }
             }
@@ -179,13 +199,13 @@ impl<'a> Reader<'a> {
         match payload {
             Payload::TypeSection(section) => {
                 for ty in section.into_iter_err_on_gc_types() {
-                    let ty = ty.map_err(bad)?;
+                    let ty = ty.map_err(parse_error)?;
                     self.types.push((types(ty.params())?, types(ty.results())?));
                 }
             }
             Payload::FunctionSection(section) => {
                 for ty in section {
-                    let (params, result) = signature(&self.types, ty.map_err(bad)?)?;
+                    let (params, result) = signature(&self.types, ty.map_err(parse_error)?)?;
                     library.functions.push(Function {
                         params,
                         result,
@@ -195,9 +215,20 @@ impl<'a> Reader<'a> {
             }
             Payload::ExportSection(section) => {
                 for export in section {
-                    let export = export.map_err(bad)?;
+                    let export = export.map_err(parse_error)?;
                     if export.kind == wasmparser::ExternalKind::Func {
                         library.exports.insert(export.name.into(), export.index);
+                    }
+                }
+            }
+            Payload::GlobalSection(section) => {
+                for (i, global) in section.into_iter().enumerate() {
+                    let global = global.map_err(parse_error)?;
+                    if i == 0
+                        && global.ty.mutable
+                        && global.ty.content_type == wasmparser::ValType::I32
+                    {
+                        self.has_stack_pointer = true;
                     }
                 }
             }
@@ -205,14 +236,20 @@ impl<'a> Reader<'a> {
             Payload::CodeSectionEntry(body) => {
                 let function = library.functions.get_mut(self.bodies.len());
                 let function = function.ok_or("a body has no function")?;
-                self.bodies.push(function.scan(&body)?);
+                let (range, has_call) = function.scan(&body)?;
+                self.has_calls |= has_call;
+                self.bodies.push(range);
             }
             Payload::DataSection(section) => {
                 self.data = section.range().start;
                 for data in section {
-                    let data = data.map_err(bad)?;
-                    let wasmparser::DataKind::Active { offset_expr, .. } = &data.kind else {
-                        return Err("its data has no address".into());
+                    let data = data.map_err(parse_error)?;
+                    let wasmparser::DataKind::Active {
+                        memory_index: 0,
+                        offset_expr,
+                    } = &data.kind
+                    else {
+                        return Err("its data has no address in memory 0".into());
                     };
                     self.segments.push(Segment {
                         address: constant(offset_expr).ok_or("its data has no address")?,
@@ -230,17 +267,20 @@ impl<'a> Reader<'a> {
             Payload::CustomSection(section) => match section.as_known() {
                 KnownCustom::Linking(linking) => {
                     for part in linking.subsections() {
-                        self.linking(part.map_err(bad)?)?;
+                        self.linking(part.map_err(parse_error)?)?;
                     }
                 }
                 KnownCustom::Reloc(relocations) => {
                     let to = match section.name() {
-                        "reloc.CODE" => &mut self.code_relocations,
+                        "reloc.CODE" => {
+                            self.has_reloc_code = true;
+                            &mut self.code_relocations
+                        }
                         "reloc.DATA" => &mut self.data_relocations,
                         _ => return Ok(()),
                     };
                     for relocation in relocations.entries() {
-                        to.push(relocation.map_err(bad)?);
+                        to.push(relocation.map_err(parse_error)?);
                     }
                 }
                 _ => {}
@@ -254,12 +294,13 @@ impl<'a> Reader<'a> {
         match part {
             Linking::SymbolTable(symbols) => {
                 let symbols: Result<_, _> = symbols.into_iter().collect();
-                self.symbols = Some(symbols.map_err(bad)?);
+                self.symbols = Some(symbols.map_err(parse_error)?);
             }
             Linking::SegmentInfo(segments) => {
-                for (info, segment) in segments.into_iter().zip(&mut self.segments) {
-                    let align = 1_u32.checked_shl(info.map_err(bad)?.alignment);
-                    segment.align = align.ok_or("its data has no alignment")?;
+                for info in segments {
+                    let align = 1_u32.checked_shl(info.map_err(parse_error)?.alignment);
+                    self.segment_alignments
+                        .push(align.ok_or("its data has no alignment")?);
                 }
             }
             _ => {}
@@ -269,6 +310,9 @@ impl<'a> Reader<'a> {
 
     /// Cuts the module into functions and data that refer to each other.
     fn finish(mut self, wasm: &[u8]) -> Result<Library, String> {
+        for (align, segment) in self.segment_alignments.iter().zip(&mut self.segments) {
+            segment.align = *align;
+        }
         let symbols = self.symbols.take().ok_or(
             "it does not say where its addresses are; link it with `--emit-relocs`, and do not \
              strip it",
@@ -276,12 +320,29 @@ impl<'a> Reader<'a> {
         if self.bodies.len() != self.library.functions.len() {
             return Err("a function has no body".into());
         }
-        let (symbols, data) = self.pieces(&symbols, wasm)?;
+        if self.has_calls && !self.has_reloc_code {
+            return Err(
+                "missing `reloc.CODE` section; link with `--emit-relocs` and do not strip it"
+                    .into(),
+            );
+        }
+        for (export_name, &index) in &self.library.exports {
+            if index as usize >= self.library.functions.len() {
+                return Err(format!(
+                    "export `{export_name}` references out-of-range function index {index}"
+                ));
+            }
+        }
+        let (symbols, data, replaced_panics) = self.split_data(&symbols, wasm)?;
         let mut library = self.library;
         library.data = data.iter().map(|(_, data)| data.clone()).collect();
-        for (function, body) in library.functions.iter_mut().zip(&self.bodies) {
-            // A panic has its code already.
-            if function.code.bytes.is_empty() {
+        for ((function, body), replaced) in library
+            .functions
+            .iter_mut()
+            .zip(&self.bodies)
+            .zip(&replaced_panics)
+        {
+            if !replaced {
                 function.code.bytes = wasm[body.clone()].to_vec();
             }
         }
@@ -309,9 +370,12 @@ impl<'a> Reader<'a> {
                         RelocationType::MemoryAddrSleb => Form::Signed,
                         _ => Form::Word,
                     };
+                    let addend = i32::try_from(entry.addend)
+                        .map_err(|_| String::from("relocation addend out of 32-bit range"))?
+                        .cast_unsigned();
                     let target = match symbols.get(entry.index as usize) {
                         Some(Symbol::Data(data, at)) => {
-                            Ok(Target::Address(*data, at.wrapping_add(entry.addend as u32)))
+                            Ok(Target::Address(*data, at.wrapping_add(addend)))
                         }
                         Some(Symbol::Other(name)) => Err(name.clone()),
                         _ => return Err("an address names no data".into()),
@@ -332,15 +396,18 @@ impl<'a> Reader<'a> {
             let body = self.bodies.get(found).filter(|body| body.contains(&at));
             let body = body.ok_or("a relocation is in no function")?;
             let function = &mut library.functions[found];
-            // It is a panic, whose code was replaced.
-            if function.code.bytes.len() != body.len() {
+            if replaced_panics[found] {
                 continue;
             }
             if entry.ty == RelocationType::GlobalIndexLeb {
-                // The stack pointer is the first global here too.
+                // Global 0 is reserved for `__stack_pointer`.
                 match symbols.get(entry.index as usize) {
-                    Some(Symbol::Other(name)) if name == "__stack_pointer" => {}
-                    _ => function.fixed = Some("a global variable of the module's".into()),
+                    Some(Symbol::Other(name))
+                        if name == "__stack_pointer" && self.has_stack_pointer => {}
+                    _ => {
+                        function.unlinkable_reason =
+                            Some("a global variable of the module's".into());
+                    }
                 }
                 continue;
             }
@@ -356,36 +423,42 @@ impl<'a> Reader<'a> {
                     let relocation = Relocation { at, form, target };
                     function.code.relocations.push(relocation);
                 }
-                Err(name) => function.fixed = Some(what(&name)),
+                Err(name) => function.unlinkable_reason = Some(describe_symbol(&name)),
             }
         }
         for entry in &self.data_relocations {
             let at = self.data + entry.offset as usize;
             let segment = self.segments.iter().find(|s| s.bytes.contains(&at));
             let segment = segment.ok_or("a relocation is in no data")?;
-            let address = segment.address + (at - segment.bytes.start) as u32;
+            let rel_offset = u32::try_from(at - segment.bytes.start)
+                .map_err(|_| String::from("data relocation offset out of range"))?;
+            let address = segment
+                .address
+                .checked_add(rel_offset)
+                .ok_or("data relocation address overflow")?;
             // No symbol covers it if nothing refers to it.
             let found = data.partition_point(|(start, _)| *start <= address);
             let Some(found) = found.checked_sub(1) else {
                 continue;
             };
+            let (form, target) = resolve(entry)?;
+            let width = form.len();
             let piece = &mut library.data[found];
             let within = (address - data[found].0) as usize;
-            if within + 4 > piece.size as usize {
+            if within + width > piece.size as usize {
                 continue;
             }
-            // The zeros at its end were cut, and some may be this one's.
-            if within + 4 > piece.code.bytes.len() {
-                piece.code.bytes.resize(within + 4, 0);
+            // Trailing zeros were stripped; restore bytes covered by this relocation.
+            if within + width > piece.code.bytes.len() {
+                piece.code.bytes.resize(within + width, 0);
             }
-            let (form, target) = resolve(entry)?;
             match target {
                 Ok(target) => piece.code.relocations.push(Relocation {
                     at: within,
                     form,
                     target,
                 }),
-                Err(name) => piece.fixed = Some(what(&name)),
+                Err(name) => piece.unlinkable_reason = Some(describe_symbol(&name)),
             }
         }
         Ok(library)
@@ -393,14 +466,18 @@ impl<'a> Reader<'a> {
 
     /// Finds what each symbol names. Symbols that overlap, as strings with a
     /// common ending do, become one piece of data. Each has its old address.
-    #[expect(clippy::type_complexity, reason = "it is used once")]
-    fn pieces(
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal helper returning symbols, data, and panic mask"
+    )]
+    fn split_data(
         &mut self,
         symbols: &[SymbolInfo<'_>],
         wasm: &[u8],
-    ) -> Result<(Vec<Symbol>, Vec<(u32, Data)>), String> {
+    ) -> Result<(Vec<Symbol>, Vec<(u32, Data)>, Vec<bool>), String> {
         let mut found = Vec::new();
         let mut ranges = Vec::new();
+        let mut replaced_panics = vec![false; self.library.functions.len()];
         for (i, symbol) in symbols.iter().enumerate() {
             found.push(match symbol {
                 SymbolInfo::Func { index, name, .. } => {
@@ -411,7 +488,8 @@ impl<'a> Reader<'a> {
                         // `unreachable` and `end`.
                         function.code.bytes = vec![0x00, 0x0b];
                         function.locals.clear();
-                        function.fixed = None;
+                        function.unlinkable_reason = None;
+                        replaced_panics[*index as usize] = true;
                     }
                     Symbol::Function(*index)
                 }
@@ -471,15 +549,15 @@ impl<'a> Reader<'a> {
                 "its data takes {total} bytes, and can take {MAX_DATA}"
             ));
         }
-        Ok((found, pieces))
+        Ok((found, pieces, replaced_panics))
     }
 }
 
 const CHANGED: &str = "its relocations do not match its code; something changed it after it was \
                        linked";
 
-/// Says what refers to a symbol that `wasm-ld` made up.
-fn what(symbol: &str) -> String {
+/// Describes what refers to a linker-synthesized `wasm-ld` symbol.
+fn describe_symbol(symbol: &str) -> String {
     match symbol {
         "__heap_base" | "__heap_end" => "the heap".into(),
         _ => format!("`{symbol}`"),
@@ -496,6 +574,13 @@ fn expected(target: &Target, data: &[(u32, Data)]) -> Option<u32> {
 }
 
 impl Form {
+    fn len(self) -> usize {
+        match self {
+            Form::Word => 4,
+            Form::Unsigned | Form::Signed => 5,
+        }
+    }
+
     /// Reads a value from the start of `bytes`.
     fn read(self, bytes: &[u8]) -> Option<u32> {
         if let Form::Word = self {
@@ -511,7 +596,7 @@ impl Form {
     }
 
     /// Writes a value to the start of `bytes`.
-    pub fn write(self, bytes: &mut [u8], value: u32) {
+    pub(crate) fn write(self, bytes: &mut [u8], value: u32) {
         let mut rest = match self {
             Form::Word => {
                 bytes[..4].copy_from_slice(&value.to_le_bytes());
@@ -529,26 +614,29 @@ impl Form {
 }
 
 impl Function {
-    /// Reads its locals, and looks for what cannot move. Returns where its
-    /// instructions are.
-    fn scan(&mut self, body: &FunctionBody<'_>) -> Result<Range<usize>, String> {
-        for local in body.get_locals_reader().map_err(bad)? {
-            let (count, ty) = local.map_err(bad)?;
+    /// Reads locals and scans instructions for unlinkable operations. Returns
+    /// the instruction byte range and whether the function makes any calls.
+    fn scan(&mut self, body: &FunctionBody<'_>) -> Result<(Range<usize>, bool), String> {
+        for local in body.get_locals_reader().map_err(parse_error)? {
+            let (count, ty) = local.map_err(parse_error)?;
             self.locals.push((count, val_type(ty)?));
         }
-        let mut reader = body.get_operators_reader().map_err(bad)?;
+        let mut reader = body.get_operators_reader().map_err(parse_error)?;
         let start = reader.original_position();
+        let mut has_call = false;
         while !reader.eof() {
-            let operator = reader.read().map_err(bad)?;
+            let operator = reader.read().map_err(parse_error)?;
             match operator {
-                Operator::MemoryGrow { .. } => self.fixed = Some("the heap".into()),
-                // The stack pointer.
+                Operator::Call { .. } => has_call = true,
+                Operator::CallIndirect { table_index: 0, .. } => has_call = true,
+                Operator::MemoryGrow { .. } => self.unlinkable_reason = Some("the heap".into()),
+                // Global 0 is reserved for `__stack_pointer` (verified in `finish`).
                 Operator::GlobalGet { global_index: 0 }
-                | Operator::GlobalSet { global_index: 0 }
-                | Operator::CallIndirect { table_index: 0, .. } => {}
+                | Operator::GlobalSet { global_index: 0 } => {}
                 Operator::GlobalGet { .. }
                 | Operator::GlobalSet { .. }
                 | Operator::CallIndirect { .. }
+                | Operator::ReturnCall { .. }
                 | Operator::ReturnCallIndirect { .. }
                 | Operator::RefFunc { .. }
                 | Operator::TableGet { .. }
@@ -569,16 +657,16 @@ impl Function {
                 }
                 | Operator::If {
                     blockty: BlockType::FuncType(_),
-                } => self.fixed = Some(format!("{operator:?}")),
+                } => self.unlinkable_reason = Some(format!("{operator:?}")),
                 _ => {}
             }
         }
-        Ok(start..body.range().end)
+        Ok((start..body.range().end, has_call))
     }
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "it is for `map_err`")]
-fn bad(error: wasmparser::BinaryReaderError) -> String {
+fn parse_error(error: wasmparser::BinaryReaderError) -> String {
     error.to_string()
 }
 

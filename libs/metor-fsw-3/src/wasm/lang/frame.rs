@@ -16,6 +16,8 @@ use crate::wasm::WasmError;
 
 /// Bytes of the timestamp that starts every frame.
 const STAMP_LEN: u32 = size_of::<Timestamp>() as u32;
+/// Maximum byte size of a single frame accepted from a manifest (16 MiB).
+const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
 /// Bytes of any frame, which all start with their timestamp.
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -51,18 +53,24 @@ pub(super) struct PortFrame<'a> {
 
 impl<'a> PortFrame<'a> {
     pub(super) fn new(frame: &'a Frame) -> Result<Self, WasmError> {
+        let record = frame.name.to_case(Case::Snake);
+        if record.is_empty() || matches!(record.as_str(), "log" | "status") {
+            let message = format!("frame `{}` has an invalid or reserved name", frame.name);
+            return Err(WasmError::Manifest(message));
+        }
         let stamp = frame.fields.first().is_some_and(|field| {
             field.offset == 0 && field.ty == FieldType::Scalar("Timestamp".into())
         });
-        let aligned =
-            (frame.align == 8 || frame.align == 16) && frame.size.is_multiple_of(frame.align);
+        let aligned = (frame.align == 8 || frame.align == 16)
+            && frame.size <= MAX_FRAME_SIZE
+            && frame.size.is_multiple_of(frame.align);
         if !stamp || !aligned || !fits(&frame.fields, frame.size) {
             let message = format!("frame `{}` has a bad layout", frame.name);
             return Err(WasmError::Manifest(message));
         }
         Ok(Self {
             // The name `#[derive(Frame)]` gives a struct of the same name.
-            record: frame.name.to_case(Case::Snake),
+            record,
             frame,
         })
     }

@@ -22,6 +22,9 @@ fn main() {
     };
     match compiler.compile_systems_native(&machine) {
         Ok(object) => std::fs::write(out, object.bytes).expect("writes"),
-        Err(error) => panic!("{error:?}"),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
 }

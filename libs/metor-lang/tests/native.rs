@@ -171,3 +171,59 @@ def f(x: i32) -> i32:
     };
     assert!(error.starts_with("nothing provides `"), "{error}");
 }
+
+#[test]
+fn stack_overflow_not_bypassed_by_inlining() {
+    // 16 nested functions, each keeping a live 32 KiB local FixedList across
+    // its call (512 KiB total > 256 KiB budget).
+    let mut source = String::from(
+        "def f0(s: Slice[u8], x: i32) -> i32:\n    buf: FixedList[u8, Literal[32768]] = FixedList()\n    buf.append(u8(x))\n    return i32(buf[0]) + i32(s[0])\n",
+    );
+    for i in 1..15 {
+        source.push_str(&format!(
+            "def f{i}(s: Slice[u8], x: i32) -> i32:\n    buf: FixedList[u8, Literal[32768]] = FixedList()\n    buf.append(u8(x))\n    return f{}(buf[:], x) + i32(s[0])\n",
+            i - 1
+        ));
+    }
+    source.push_str(
+        "def f15(x: i32) -> i32:\n    buf: FixedList[u8, Literal[32768]] = FixedList()\n    buf.append(u8(x))\n    return f14(buf[:], x)\n",
+    );
+    let jit = compiler(&source)
+        .jit("test", true, &|_| None)
+        .expect("LLVM compiles it");
+    assert_eq!(call(&jit, "f15", 1), Err(STACK_OVERFLOW));
+}
+
+#[test]
+fn extern_name_does_not_clash_with_dialect_function() {
+    extern "C" fn host_third(x: f64) -> f64 {
+        x * 3.0
+    }
+    let source = "
+@extern(\"mine.third\")
+def ext_third(x: f64) -> f64: ...
+
+def third(x: i32) -> i32:
+    return i32(ext_third(f64(x)))
+";
+    let mut c = compiler(source);
+    let library = include_bytes!("library.wasm");
+    c.set_library("mine", library).expect("a library");
+    let jit = c
+        .jit("test", true, &|name| {
+            (name == "third").then_some(host_third as *const () as usize)
+        })
+        .expect("LLVM compiles it");
+    assert_eq!(call(&jit, "third", 7), Ok(21));
+}
+
+#[cfg(feature = "verify")]
+#[test]
+fn non_ascii_function_name_compiles_and_proves() {
+    let source = "def größe(x: i32) -> i32:\n    return x + 1\n";
+    let machine = Machine::host(true);
+    let (_object, proof) = compiler(source)
+        .compile_proven("test", &machine)
+        .expect("non-ASCII name proves and compiles");
+    assert_eq!(proof.unproven, []);
+}
