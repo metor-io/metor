@@ -20,7 +20,7 @@ use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind, Function, Index, Local, Op, Place, Scalar, Stmt,
 };
 use crate::native;
-use crate::syntax::CompareOp;
+use crate::syntax::{CompareOp, Real};
 use crate::types::{Float, Int};
 
 /// What raw bodies can call.
@@ -543,8 +543,10 @@ impl<'db> Generator<'db> {
                 let bits = self.random.bits(int.bits());
                 ExprKind::Int(exact(int, bits))
             }
-            (0, Scalar::Float(Float::F64)) => ExprKind::Float(self.random.float()),
-            (0, Scalar::Float(Float::F32)) => ExprKind::Float((self.random.float() as f32).into()),
+            (0, Scalar::Float(Float::F64)) => ExprKind::Float(Real(self.random.float())),
+            (0, Scalar::Float(Float::F32)) => {
+                ExprKind::Float(Real((self.random.float() as f32).into()))
+            }
             (0, Scalar::Bool) => ExprKind::Bool(self.random.below(2) == 0),
             (1..=2, _) => {
                 let local = self.local(|local| *local == Local::Scalar(ty));
@@ -610,7 +612,7 @@ impl<'db> Generator<'db> {
         let Scalar::Float(_) = ty else {
             return value;
         };
-        let zero = expr(ty, ExprKind::Float(0.0));
+        let zero = expr(ty, ExprKind::Float(Real(0.0)));
         let test = ExprKind::Compare(CompareOp::Eq, value.clone(), value.clone());
         expr(ty, ExprKind::If(expr(Scalar::Bool, test), value, zero))
     }
@@ -794,7 +796,7 @@ impl<'db> Generator<'db> {
                 Local::Scalar(ty) => {
                     let zero = match ty {
                         Scalar::Bool => expr(*ty, ExprKind::Bool(false)),
-                        Scalar::Float(_) => expr(*ty, ExprKind::Float(0.0)),
+                        Scalar::Float(_) => expr(*ty, ExprKind::Float(Real(0.0))),
                         Scalar::Int(_) | Scalar::Address => expr(*ty, ExprKind::Int(0)),
                     };
                     start.push(Stmt::Assign(place, zero));

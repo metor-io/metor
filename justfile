@@ -71,6 +71,10 @@ test-lang:
   cargo test -p metor-lang --features native,verify --no-fail-fast
   cargo test -p metor-fsw-3 --features lang-native --test lang --test pack_dev --no-fail-fast
 
+# Run every check that metor-lang has: tests, proofs, lints, and whether its kernels are stale. `--quick` leaves out the longest.
+lang-check *ARGS:
+  nix develop .#native --command libs/metor-lang/scripts/check.sh {{ARGS}}
+
 # Decode the GPS simulator's signal with GNSS-SDR. Takes a few GB of disk while it runs.
 gps-check:
   nix shell {{ gnss_sdr }} -c \

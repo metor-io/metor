@@ -311,7 +311,7 @@ The compiler emits memory accesses that nothing checks at run time, so three thi
 
 **A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same status and output value, leave the same memory state, and read the same addresses in the same memory states. A loop is covered by one iteration from arbitrary state, and a call by the proof of what it calls. z3 decides whether two results are equal if algebraic simplification does not already reduce them to the same term. The parser rejects any IR construct or flag that it does not understand, such as `nsw`.
 
-`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. Any parse error, unsupported IR construct, missing stack check, or behavioral mismatch fails the build. If z3 is missing or times out on a remaining obligation, the build warns that a function is unproven.
+`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. Any parse error, unsupported IR construct, missing stack check, or behavioral mismatch fails the build. A function that it cannot decide about, because z3 is missing or takes too long, fails the build too, unless the pack sets `allow-unproven = true`.
 
 The prover is tested by spoiling IR in small ways. It must refuse each change, or the changed code must still behave identically when run.
 

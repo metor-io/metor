@@ -62,7 +62,7 @@ impl<'db> Lower<'db> {
         move |i| match &kind {
             Kind::Scalar(value) => value.clone(),
             Kind::Memory { place, .. } => load(float, advance(place, i, stride(float))),
-            _ => expr(Scalar::Float(float), M::Float(0.0)),
+            _ => expr(Scalar::Float(float), M::Float(Real(0.0))),
         }
     }
 
@@ -309,7 +309,7 @@ impl<'db> Lower<'db> {
 
     fn fill_zero(&mut self, to: &Place, float: Float, len: u32) {
         self.each(len, |l, i| {
-            let zero = expr(Scalar::Float(float), M::Float(0.0));
+            let zero = expr(Scalar::Float(float), M::Float(Real(0.0)));
             let to = advance(to, i, stride(float));
             l.out.push(Stmt::Assign(to, zero));
         });
@@ -348,7 +348,7 @@ impl<'db> Lower<'db> {
             }
         };
         let to = self.target(ty, to);
-        let one = expr(Scalar::Float(float), M::Float(1.0));
+        let one = expr(Scalar::Float(float), M::Float(Real(1.0)));
         self.diagonal(&to, float, n, |_| one.clone());
         Value::owned(ty.clone(), to)
     }

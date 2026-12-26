@@ -13,7 +13,7 @@ use crate::manifest::Manifest;
 use crate::syntax::{Error, Head, Span};
 #[cfg(all(feature = "native", feature = "verify"))]
 use crate::verify::prove::{Origin, Proof, prove, text};
-use crate::{lower, types};
+use crate::{check, lower, types};
 
 /// Incremental compiler backed by Salsa.
 #[derive(Clone)]
@@ -155,6 +155,19 @@ impl From<Vec<Diagnostic>> for NativeError {
     }
 }
 
+/// Runs `f` with room to recurse [`MAX_DEPTH`](crate::syntax::MAX_DEPTH) deep,
+/// however small this thread's stack is.
+pub(crate) fn deep<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        // Only the pages that are used take memory.
+        const STACK: usize = 256 << 20;
+        stacker::maybe_grow(STACK / 2, STACK, f)
+    }
+    #[cfg(target_family = "wasm")]
+    f()
+}
+
 impl Compiler {
     pub(crate) fn from_db(db: Db) -> Self {
         let prelude = include_str!("prelude.py").into();
@@ -236,6 +249,10 @@ impl Compiler {
 
     /// Checks every module, returning diagnostics ordered by module and source span.
     pub fn check(&self) -> Vec<Diagnostic> {
+        deep(|| self.check_all())
+    }
+
+    fn check_all(&self) -> Vec<Diagnostic> {
         let files = Project::get(&self.db).files(&self.db).to_vec();
         let mut errors: Vec<_> = files
             .iter()
@@ -284,9 +301,48 @@ impl Compiler {
                 errors.push(locate(file.name(db), file.text(db), def.start(db), &error));
             }
         }
+        if errors.is_empty() {
+            errors = self.check_lowered(seen);
+        }
         errors.sort_by(|a, b| (&a.file, a.start, &a.message).cmp(&(&b.file, b.start, &b.message)));
         errors.dedup();
         errors
+    }
+
+    /// Checks the MIR of everything that can be compiled, given each instance
+    /// of a generic function. Whatever is wrong is a bug in the compiler.
+    fn check_lowered<'db>(&'db self, generic: HashSet<Instance<'db>>) -> Vec<Diagnostic> {
+        let db = &self.db;
+        let mut faults: Vec<_> = generic
+            .into_iter()
+            .filter(|instance| !is_extern(db, instance.def(db)))
+            .map(|instance| (instance.def(db), check::fault(db, instance)))
+            .collect();
+        for file in Project::get(db).files(db) {
+            for def in defs(db, *file) {
+                if let Head::Function(head) = def.head(db)
+                    && head.generics.is_empty()
+                    && head.external.is_none()
+                {
+                    faults.push((*def, check::fault(db, Instance::plain(db, *def))));
+                    if link::is_system(db, *def) {
+                        faults.push((*def, check::system_fault(db, *def)));
+                    }
+                }
+            }
+        }
+        let errors = faults.into_iter().filter_map(|(def, fault)| {
+            let error = Error {
+                span: def.name_span(db),
+                message: format!(
+                    "the compiler has a bug, and made no code: {}",
+                    fault.as_ref()?
+                ),
+            };
+            let file = def.file(db);
+            Some(locate(file.name(db), file.text(db), def.start(db), &error))
+        });
+        errors.collect()
     }
 
     pub(crate) fn check_file(&self, file: SourceFile) -> Vec<Diagnostic> {
@@ -347,7 +403,7 @@ impl Compiler {
     /// if no module named `name` exists.
     pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
         let file = self.check_module(name)?;
-        Ok(link::link(&self.db, file).into())
+        Ok(deep(|| link::link(&self.db, file)).into())
     }
 
     /// Compiles every system in the project into one WebAssembly module.
@@ -357,7 +413,7 @@ impl Compiler {
     /// Returns diagnostics for any project error or duplicate system names.
     pub fn compile_systems(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
         self.check_systems()?;
-        Ok(link::link_systems(&self.db, Project::get(&self.db)).into())
+        Ok(deep(|| link::link_systems(&self.db, Project::get(&self.db))).into())
     }
 
     /// Compiles the module `name` and everything it calls to native machine code.
@@ -369,7 +425,7 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_native(&self, name: &str, machine: &Machine) -> Result<Object, NativeError> {
         let file = self.check_module(name)?;
-        llvm::object(&self.db, Some(file), machine, |_| Ok(())).map_err(NativeError::Llvm)
+        deep(|| llvm::object(&self.db, Some(file), machine, |_| Ok(()))).map_err(NativeError::Llvm)
     }
 
     /// Compiles every system in the project to native machine code.
@@ -380,7 +436,7 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_systems_native(&self, machine: &Machine) -> Result<Object, NativeError> {
         self.check_systems()?;
-        llvm::object(&self.db, None, machine, |_| Ok(())).map_err(NativeError::Llvm)
+        deep(|| llvm::object(&self.db, None, machine, |_| Ok(()))).map_err(NativeError::Llvm)
     }
 
     /// Compiles the module `name` to native machine code and verifies that the
@@ -422,9 +478,11 @@ impl Compiler {
         machine: &Machine,
     ) -> Result<(Object, Proof), NativeError> {
         let mut proof = Proof::default();
-        let object = llvm::object(&self.db, file, machine, |built| {
-            proof = prove(&Origin::new(&self.db, built), &text(built))?;
-            Ok(())
+        let object = deep(|| {
+            llvm::object(&self.db, file, machine, |built| {
+                proof = prove(&Origin::new(&self.db, built), &text(built))?;
+                Ok(())
+            })
         })
         .map_err(NativeError::Llvm)?;
         Ok((object, proof))
@@ -444,7 +502,7 @@ impl Compiler {
         externs: &dyn Fn(&str) -> Option<usize>,
     ) -> Result<Jit, NativeError> {
         let file = self.check_module(name)?;
-        llvm::jit(&self.db, Some(file), optimize, externs).map_err(NativeError::Llvm)
+        deep(|| llvm::jit(&self.db, Some(file), optimize, externs)).map_err(NativeError::Llvm)
     }
 
     fn repeated_systems(&self) -> Vec<Diagnostic> {
@@ -470,6 +528,10 @@ impl Compiler {
         }
         errors
     }
+}
+
+fn is_extern(db: &Db, def: Def<'_>) -> bool {
+    matches!(def.head(db), Head::Function(head) if head.external.is_some())
 }
 
 fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {

@@ -24,7 +24,9 @@ use salsa::{Database, SalsaValue};
 use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
 use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
 use crate::mir::{Borrow, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
-use crate::syntax::{self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Span, StmtKind};
+use crate::syntax::{
+    self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
+};
 use crate::types::{
     Dim, F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
     size, struct_layout, union_tag,

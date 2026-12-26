@@ -39,7 +39,7 @@ impl<'db> Lower<'db> {
             ExprKind::Int(value) => self.int_literal(*value, want, e.span),
             ExprKind::Float(value) => match want {
                 Some(Ty::Float(Float::F32)) => {
-                    let value = M::Float(f64::from(*value as f32));
+                    let value = M::Float(Real(f64::from(value.0 as f32)));
                     let float = Float::F32;
                     Value::scalar(Ty::Float(float), expr(Scalar::Float(float), value))
                 }
@@ -79,10 +79,10 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         match want {
             Some(Ty::Float(float)) => {
-                let value = M::Float(match float {
+                let value = M::Float(Real(match float {
                     Float::F32 => f64::from(value as f32),
                     Float::F64 => value as f64,
-                });
+                }));
                 Value::scalar(Ty::Float(*float), expr(Scalar::Float(*float), value))
             }
             Some(ty @ Ty::Int(int)) => {
@@ -225,7 +225,7 @@ impl<'db> Lower<'db> {
         };
         match (inner.ty, &*inner.kind) {
             (Scalar::Float(_), M::Float(x)) => {
-                Value::scalar(value.ty, expr(inner.ty, M::Float(-x)))
+                Value::scalar(value.ty, expr(inner.ty, M::Float(Real(-x.0))))
             }
             (Scalar::Int(int), _) if !int.signed() || !matches!(value.ty, Ty::Int(_)) => {
                 self.no_operator("-", &value.ty, span)
@@ -387,13 +387,13 @@ impl<'db> Lower<'db> {
             }
             (M::Float(a), M::Float(b), Scalar::Float(Float::F64)) => {
                 let result = match mir_op {
-                    Op::Add => a + b,
-                    Op::Sub => a - b,
-                    Op::Mul => a * b,
-                    _ => a / b,
+                    Op::Add => a.0 + b.0,
+                    Op::Sub => a.0 - b.0,
+                    Op::Mul => a.0 * b.0,
+                    _ => a.0 / b.0,
                 };
-                // Avoid storing NaN in Salsa-tracked MIR (NaN != NaN breaks early cutoff).
-                (!result.is_nan()).then_some(M::Float(result))
+                // Each backend picks its own NaN, so leave that to run time.
+                (!result.is_nan()).then_some(M::Float(Real(result)))
             }
             _ => None,
         };

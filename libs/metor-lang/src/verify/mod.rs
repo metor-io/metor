@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use salsa::Database;
 
 use crate::Compiler;
+use crate::compiler::deep;
 use crate::db::{Def, Instance, SourceFile, defs};
 use crate::entry::step;
 use crate::link::is_system;
@@ -213,7 +214,7 @@ impl Program {
             &self.manifest,
             &bodies,
         );
-        let result = interpreter.run(&entry.body, entry.def, &args);
+        let result = deep(|| interpreter.run(&entry.body, entry.def, &args));
         if result.is_err() {
             self.memory.abandon();
         }

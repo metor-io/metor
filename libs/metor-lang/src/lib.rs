@@ -27,6 +27,8 @@
 #[cfg(feature = "compiler")]
 mod borrow;
 #[cfg(feature = "compiler")]
+mod check;
+#[cfg(feature = "compiler")]
 mod compiler;
 #[cfg(feature = "compiler")]
 mod db;

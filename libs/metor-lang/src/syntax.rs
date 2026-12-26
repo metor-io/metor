@@ -23,6 +23,28 @@ pub(crate) struct Error {
     pub message: String,
 }
 
+/// A float constant, equal to another only if their bits are.
+///
+/// Salsa keeps what it compiled before if a value is equal to the last one, so
+/// `0.0` and `-0.0` must differ here, and a NaN must equal itself.
+#[derive(Clone, Copy, Debug, SalsaValue)]
+pub(crate) struct Real(pub f64);
+
+impl PartialEq for Real {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for Real {}
+
+/// How deeply the parts of a definition can be nested. Each term of a sum,
+/// `elif`, and `case` counts, because what follows it is nested in it.
+///
+/// Later stages recurse this deeply, which [`deep`](crate::compiler::deep)
+/// makes room for.
+pub(crate) const MAX_DEPTH: u32 = 4_000;
+
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Expr {
     pub span: Span,
@@ -32,7 +54,7 @@ pub(crate) struct Expr {
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) enum ExprKind {
     Int(i128),
-    Float(f64),
+    Float(Real),
     Bool(bool),
     /// Text, which can only be logged.
     Str(String),
@@ -353,6 +375,8 @@ impl File {
         let start = u32::from(stmt.range().start());
         let mut lower = Lower {
             base: start,
+            depth: 0,
+            too_deep: false,
             errors: Vec::new(),
         };
         let name_span = match stmt {
@@ -432,6 +456,8 @@ impl File {
         let start = u32::from(f.range().start());
         let mut lower = Lower {
             base: start,
+            depth: 0,
+            too_deep: false,
             errors: Vec::new(),
         };
         self.definitions.push(Definition {
@@ -481,12 +507,27 @@ fn name_of(expr: &ast::Expr) -> String {
 
 struct Lower {
     base: u32,
+    /// How deeply nested this is, up to [`MAX_DEPTH`].
+    depth: u32,
+    /// Whether that was reported.
+    too_deep: bool,
     errors: Vec<Error>,
 }
 
 impl Lower {
     fn span(&self, node: &impl Ranged) -> Span {
         relative(node.range(), self.base)
+    }
+
+    /// Goes one level deeper, or reports that this is too deep. The caller
+    /// restores `depth`, even then.
+    fn deeper(&mut self, node: &impl Ranged) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH && !self.too_deep {
+            self.too_deep = true;
+            self.error(node, "this is nested too deeply; split it up");
+        }
+        self.depth <= MAX_DEPTH
     }
 
     fn error(&mut self, node: &impl Ranged, message: impl Into<String>) {
@@ -744,6 +785,13 @@ impl Lower {
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) -> Option<Stmt> {
+        let depth = self.depth;
+        let result = self.deeper(stmt).then(|| self.shallow_stmt(stmt));
+        self.depth = depth;
+        result.flatten()
+    }
+
+    fn shallow_stmt(&mut self, stmt: &ast::Stmt) -> Option<Stmt> {
         let kind = match stmt {
             ast::Stmt::Pass(_) => return None,
             _ if is_string(stmt) || is_ellipsis(stmt) => return None,
@@ -790,7 +838,13 @@ impl Lower {
             },
             ast::Stmt::Match(m) => StmtKind::Match {
                 subject: self.expr(&m.subject),
-                cases: m.cases.iter().map(|case| self.case(case)).collect(),
+                // Each case is the `else` of the one before. `stmt` restores
+                // the depth.
+                cases: m
+                    .cases
+                    .iter()
+                    .map_while(|case| self.deeper(case).then(|| self.case(case)))
+                    .collect(),
             },
             ast::Stmt::Raise(_) | ast::Stmt::Try(_) => {
                 return self.refuse(stmt, "there are no exceptions; return a union instead");
@@ -812,6 +866,10 @@ impl Lower {
         let [clause, rest @ ..] = clauses else {
             return Vec::new();
         };
+        // `stmt` restores the depth.
+        if !self.deeper(clause) {
+            return Vec::new();
+        }
         match &clause.test {
             None => self.body(&clause.body),
             Some(test) => {
@@ -899,8 +957,13 @@ impl Lower {
 
     fn expr(&mut self, expr: &ast::Expr) -> Expr {
         let span = self.span(expr);
-        let kind = self.expr_kind(expr).unwrap_or(ExprKind::Error);
-        Expr { span, kind }
+        let depth = self.depth;
+        let kind = self.deeper(expr).then(|| self.expr_kind(expr)).flatten();
+        self.depth = depth;
+        Expr {
+            span,
+            kind: kind.unwrap_or(ExprKind::Error),
+        }
     }
 
     fn expr_kind(&mut self, expr: &ast::Expr) -> Option<ExprKind> {
@@ -910,7 +973,7 @@ impl Lower {
                     Ok(value) => ExprKind::Int(value),
                     Err(_) => return self.refuse_expr(expr, "this integer fits no type"),
                 },
-                ast::Number::Float(value) => ExprKind::Float(*value),
+                ast::Number::Float(value) => ExprKind::Float(Real(*value)),
                 ast::Number::Complex { .. } => {
                     return self.refuse_expr(expr, "complex numbers are not supported");
                 }
@@ -949,6 +1012,10 @@ impl Lower {
                 let mut values = b.values.iter();
                 let mut all = self.expr(values.next()?);
                 for value in values {
+                    // `expr` restores the depth.
+                    if !self.deeper(value) {
+                        return None;
+                    }
                     let right = self.expr(value);
                     all = Expr {
                         span: Span {

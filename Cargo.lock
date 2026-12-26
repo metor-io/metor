@@ -9194,6 +9194,7 @@ dependencies = [
  "salsa",
  "serde",
  "serde_json",
+ "stacker",
  "wasm-encoder",
  "wasmi",
  "wasmparser 0.256.0",

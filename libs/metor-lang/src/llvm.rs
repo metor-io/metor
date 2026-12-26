@@ -1138,7 +1138,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
                 // The only address that is a number is null.
                 ty => ty.const_zero(),
             },
-            ExprKind::Float(value) => ty.into_float_type().const_float(*value).into(),
+            ExprKind::Float(value) => ty.into_float_type().const_float(value.0).into(),
             ExprKind::Bool(value) => ty.into_int_type().const_int((*value).into(), false).into(),
             ExprKind::Load(place) => {
                 let at = match self.scalar_slot(place) {

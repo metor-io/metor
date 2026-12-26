@@ -309,13 +309,13 @@ pub(super) fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
     Ok(match &*e.kind {
         ExprKind::Int(value) => m.constant(width(e.ty), *value as u64),
         // Which NaN it is means nothing.
-        ExprKind::Float(value) if value.is_nan() => match e.ty {
+        ExprKind::Float(value) if value.0.is_nan() => match e.ty {
             Scalar::Float(Float::F32) => m.constant(32, f32::NAN.to_bits().into()),
             _ => m.constant(64, f64::NAN.to_bits()),
         },
         ExprKind::Float(value) => match e.ty {
-            Scalar::Float(Float::F32) => m.constant(32, (*value as f32).to_bits().into()),
-            _ => m.constant(64, value.to_bits()),
+            Scalar::Float(Float::F32) => m.constant(32, (value.0 as f32).to_bits().into()),
+            _ => m.constant(64, value.0.to_bits()),
         },
         ExprKind::Bool(value) => m.constant(1, (*value).into()),
         ExprKind::Load(place) => {

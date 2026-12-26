@@ -572,8 +572,8 @@ impl<'db> Emitter<'_, 'db> {
                 _ => self.op(I::I32Const(*value as i32)),
             },
             ExprKind::Float(value) => match Type::from(e.ty) {
-                Type::F32 => self.op(I::F32Const((*value as f32).into())),
-                _ => self.op(I::F64Const((*value).into())),
+                Type::F32 => self.op(I::F32Const((value.0 as f32).into())),
+                _ => self.op(I::F64Const(value.0.into())),
             },
             ExprKind::Bool(value) => self.op(I::I32Const((*value).into())),
             ExprKind::Load(place) => match self.scalar_home(place) {

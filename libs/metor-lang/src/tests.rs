@@ -92,7 +92,8 @@ fn editing_a_body_recompiles_only_it() {
         .compiler
         .set_file("lib", LIB.replace("x * K", "K * x"));
     let ran = watched.compile();
-    assert_eq!(ran, ["code", "items", "link", "lower"]);
+    // `fault` runs for it and for what calls it.
+    assert_eq!(ran, ["code", "fault", "fault", "items", "link", "lower"]);
 }
 
 #[test]

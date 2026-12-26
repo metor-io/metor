@@ -8,7 +8,7 @@ use salsa::SalsaValue;
 
 use crate::db::Instance;
 use crate::manifest::{Level, LogField};
-use crate::syntax::{CompareOp, Span};
+use crate::syntax::{CompareOp, Real, Span};
 use crate::types::{Float, Int};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
@@ -81,7 +81,7 @@ pub(crate) struct Expr {
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) enum ExprKind {
     Int(i128),
-    Float(f64),
+    Float(Real),
     Bool(bool),
     Load(Place),
     Address(Place),
