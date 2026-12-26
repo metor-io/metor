@@ -1746,7 +1746,12 @@ pub struct PanelApp {
     /// chosen: the session DB is picked by probing it when the app runs.
     deferred_peer: Option<SocketAddr>,
     session_lookback: std::time::Duration,
+    /// Opens the app's own windows in place of the panel's (see [`PanelApp::run_with`]).
+    host: Option<Host>,
 }
+
+/// Opens an app's windows once its session's services are running.
+type Host = Box<dyn FnOnce(Session, &mut App)>;
 
 impl PanelApp {
     /// Start from a consumer-owned database.
@@ -1784,6 +1789,7 @@ impl PanelApp {
             session_lookback: std::time::Duration::from_micros(
                 crate::temporal::DEFAULT_SESSION_LOOKBACK as u64,
             ),
+            host: None,
         }
     }
 
@@ -2106,6 +2112,27 @@ impl PanelApp {
         self
     }
 
+    /// Boot the session's services for an app with windows of its own, and block until it
+    /// quits.
+    ///
+    /// `open` gets the running session in place of the first panel window. The connections,
+    /// themes and widget, inspector and command registries are all there, so
+    /// [`WidgetRegistry`](crate::views::dashboard::WidgetRegistry) builds any panel view. The
+    /// tiles, menus and key bindings of panel windows are left out.
+    ///
+    /// Views ask for an inspector through
+    /// [`OpenInspectorGlobal`](crate::inspector::OpenInspectorGlobal), which `open` sets if its
+    /// windows show one. Storage has to be chosen already, by [`remote`](PanelApp::remote),
+    /// [`temporary`](PanelApp::temporary) or the like: the startup screen opens panel windows.
+    pub fn run_with(mut self, open: impl FnOnce(Session, &mut App) + 'static) {
+        assert!(
+            self.db.is_some() || self.deferred_peer.is_some(),
+            "run_with needs storage chosen before it starts"
+        );
+        self.host = Some(Box::new(open));
+        self.run();
+    }
+
     /// Boot the gpui application and block until it quits.
     ///
     /// Registers the theme, fonts, icons, edit queue, palette providers,
@@ -2189,6 +2216,7 @@ impl PanelApp {
             storage,
             deferred_peer: _,
             session_lookback,
+            host,
         } = self;
 
         let db = db.expect("session selected before DB services start");
@@ -2198,7 +2226,10 @@ impl PanelApp {
         });
         let session = Session::new(db.clone(), cx);
         session.install(cx);
-        cx.set_global(RunningDatabase(session.clone(), offline));
+        // What a dock click reopens a panel window on, which another app doesn't have.
+        if host.is_none() {
+            cx.set_global(RunningDatabase(session.clone(), offline));
+        }
         let tasks = crate::background_tasks::BackgroundTasks::default();
         // A page can't listen, so the browser build serves no one.
         #[cfg(target_family = "wasm")]
@@ -2330,6 +2361,12 @@ impl PanelApp {
             hook(cx);
         }
         install_overlay_builders(&overlays, cx);
+
+        if let Some(open) = host {
+            register_shutdown(tasks, cx);
+            open(session, cx);
+            return Task::ready(());
+        }
 
         // `secondary-` resolves to cmd on macOS and ctrl elsewhere
         // (`cmd-` would be the Win/Super key off-macOS).

@@ -657,6 +657,22 @@ pub enum TimeAction {
 pub fn dispatch(session: &Session, action: TimeAction, cx: &mut App) -> Result<(), String> {
     session.temporal().update(cx, |c, cx| c.apply(action, cx))
 }
+/// Open the editor for `session`'s visible time range beside `position`, in the inspector
+/// the window's app installed.
+pub fn open_range_editor(
+    session: &Session,
+    position: gpui::Point<gpui::Pixels>,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    if let Some(open) = crate::inspector::open_inspector(cx) {
+        let request = crate::inspector::InspectorRequest {
+            rows: picker::editor(picker::Target::Range, session, cx),
+            mode: crate::inspector::InspectorMode::Anchored(position),
+        };
+        open(request, window, cx);
+    }
+}
 pub fn snapshot(session: &Session, cx: &App) -> TemporalSnapshot {
     session.temporal().read(cx).snapshot.clone()
 }
