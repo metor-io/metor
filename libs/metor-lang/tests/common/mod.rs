@@ -53,7 +53,8 @@ pub fn compile(files: &[(&str, &str)], name: &str) -> Host {
                 #[cfg(feature = "verify")]
                 native::prove(&compiler, name);
                 let size = host.memory.data_size(&host.store);
-                host.natives = native::Native::both(&compiler, name, module.manifest, size);
+                host.natives =
+                    native::Native::both(&compiler, name, module.manifest, size, &|_| None);
             }
             host
         }
@@ -82,6 +83,21 @@ pub fn sample(name: &str) -> String {
 }
 
 impl Host {
+    /// Also runs every call in machine code, where `externs` finds libraries'
+    /// functions.
+    #[cfg(feature = "native")]
+    pub fn add_natives(
+        &mut self,
+        compiler: &Compiler,
+        name: &str,
+        externs: &dyn Fn(&str) -> Option<usize>,
+    ) {
+        #[cfg(feature = "verify")]
+        native::prove(compiler, name);
+        let size = self.memory.data_size(&self.store);
+        self.natives = native::Native::both(compiler, name, &self.manifest, size, externs);
+    }
+
     pub fn new(wasm: &[u8], manifest: Manifest) -> Host {
         let engine = Engine::default();
         // This also validates it.

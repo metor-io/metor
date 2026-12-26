@@ -9,6 +9,7 @@ use wasm_encoder::{
     Module, RefType, TableSection, TableType, TypeSection, ValType,
 };
 
+use crate::compiler::{Diagnostic, locate};
 use crate::db::{Def, Instance, Project, SourceFile, defs};
 use crate::entry::{LOG_HEADER, LOG_SIZE};
 use crate::library::{self, Form, Target};
@@ -17,11 +18,11 @@ use crate::manifest::{
     Field, FieldType, Frame, Input, Log, LogSite, Manifest, SECTION, System, VERSION,
 };
 use crate::mir::{Callee, Site};
-use crate::syntax::{ClassKind, Head};
+use crate::syntax::{ClassKind, Error, Head};
 use crate::types::{Class, Ty, class, is_frame, layout, signature};
 use crate::wasm::{
-    CALL_GAP, Code, LOG, STACK, Type, code, default_params_code, initial_state_code, record_code,
-    step_code,
+    CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_params_code, initial_state_code,
+    record_code, step_code,
 };
 
 /// Where libraries' data starts, after the log.
@@ -33,6 +34,9 @@ const PAGE: u32 = 64 * 1024;
 pub struct Linked {
     pub wasm: Vec<u8>,
     pub manifest: Manifest,
+    /// Functions whose own locals do not fit the stack, so that every call
+    /// would trap.
+    pub cramped: Vec<Diagnostic>,
 }
 
 /// Links every function in `file`, and all they call. The project must have
@@ -247,6 +251,7 @@ impl<'db> Linker<'db> {
         let libraries = Project::get(db).libraries(db);
         let mut data = DataSection::new();
         let (mut next, mut next_data) = (0, 0);
+        let mut cramped = Vec::new();
         // Placing a callee or data can add another body or more data to visit.
         while next < self.bodies.len() || next_data < self.data.len() {
             if next == self.bodies.len() {
@@ -278,6 +283,9 @@ impl<'db> Linker<'db> {
                 }
                 Body::Code(code, def) => {
                     let (code, def) = (*code, *def);
+                    if code.frame > STACK - STACK_END {
+                        cramped.push(too_large(db, def, code.frame));
+                    }
                     let locals = code.locals.iter().map(|ty| ValType::from(*ty));
                     let mut bytes = code.bytes.clone();
                     for (gap, callee) in &code.calls {
@@ -367,8 +375,23 @@ impl<'db> Linker<'db> {
         Linked {
             wasm: module.finish(),
             manifest,
+            cramped,
         }
     }
+}
+
+fn too_large<'db>(db: &'db dyn Database, def: Def<'db>, frame: u32) -> Diagnostic {
+    let error = Error {
+        span: def.name_span(db),
+        message: format!(
+            "`{}` needs {} KiB of stack for its values, and WebAssembly has {}",
+            def.name(db),
+            frame.div_ceil(1024),
+            STACK / 1024
+        ),
+    };
+    let file = def.file(db);
+    locate(file.name(db), file.text(db), def.start(db), &error)
 }
 
 fn fill(bytes: &mut [u8], gap: usize, form: Form, index: u32) {

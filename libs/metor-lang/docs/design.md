@@ -297,6 +297,8 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 **A trap is a status.** In WASM a trap is `unreachable`. A machine's trap would stop the whole flight process, so each native function returns a status that its callers pass on: an index or length out of range, a division by zero, or a full stack. Neither backend says where yet, because MIR does not record it.
 
+**The WASM stack is 64 KiB.** A function whose own values need more is refused, because no call could succeed. One that fits can still trap in what it calls: an `f64` `inverse` works to about 72 by 72, and is refused from about 90. The stack is at the bottom of memory, so a full one traps and overwrites nothing.
+
 **Nothing is global.** Each native call takes a `Context`, from `native.rs`, which holds the stack limit and the log's address. Two instances of a system can so run on two threads. A call may use 256 KiB of its thread's stack.
 
 ### Checking the compiler

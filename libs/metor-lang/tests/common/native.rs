@@ -18,9 +18,15 @@ pub struct Native {
 
 impl Native {
     /// Compiles without and with optimization.
-    pub fn both(compiler: &Compiler, name: &str, manifest: &Manifest, size: usize) -> Vec<Native> {
+    pub fn both(
+        compiler: &Compiler,
+        name: &str,
+        manifest: &Manifest,
+        size: usize,
+        externs: &dyn Fn(&str) -> Option<usize>,
+    ) -> Vec<Native> {
         let one = |optimize| {
-            let jit = compiler.jit(name, optimize, &|_| None);
+            let jit = compiler.jit(name, optimize, externs);
             let jit = jit.expect("LLVM compiles it");
             assert_eq!(jit.manifest.systems, manifest.systems);
             let sites = |manifest: &Manifest| manifest.log.clone().map(|log| log.sites);

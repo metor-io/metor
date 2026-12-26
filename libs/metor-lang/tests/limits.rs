@@ -201,3 +201,22 @@ def f() -> i32:
     let errors = errors(source);
     assert!(errors[0].contains("inside one another"), "{errors:?}");
 }
+
+/// One that cannot fit would trap on every call.
+#[test]
+fn values_too_large_for_the_stack_are_refused() {
+    let source = |n: usize| {
+        let matrix = format!("Matrix[f64, Literal[{n}], Literal[{n}]]");
+        format!(
+            "from typing import Literal\n\ndef twice(m: {matrix}) -> {matrix}:\n    \
+             a: {matrix} = m + m\n    return a @ a\n"
+        )
+    };
+    let mut compiler = Compiler::default();
+    compiler.set_file("test", source(60));
+    assert!(compiler.compile("test").is_ok());
+    compiler.set_file("test", source(100));
+    let errors = compiler.compile("test").expect_err("no room");
+    let message = &errors[0].message;
+    assert!(message.contains("KiB of stack"), "{message}");
+}

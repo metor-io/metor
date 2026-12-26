@@ -21,7 +21,78 @@ fn with_library(source: &str) -> Compiler {
 fn load(source: &str) -> Host {
     let compiler = with_library(source);
     let module = compiler.compile("test").expect("no errors");
-    Host::new(module.wasm, module.manifest.clone())
+    #[cfg_attr(not(feature = "native"), expect(unused_mut))]
+    let mut host = Host::new(module.wasm, module.manifest.clone());
+    #[cfg(feature = "native")]
+    host.add_natives(&compiler, "test", &native::find);
+    host
+}
+
+/// What `tests/library` does, as a host links it. A panic here would end the
+/// process, so calls that panic run only in WASM.
+#[cfg(feature = "native")]
+mod native {
+    use std::cell::Cell;
+    use std::slice::from_raw_parts;
+
+    extern "C" fn ninth(x: f64) -> f64 {
+        x / 9.0
+    }
+
+    unsafe extern "C" fn first(out: *mut f64, xs: *const f64, len: usize) -> bool {
+        assert_eq!(len, 3);
+        // SAFETY: the compiler passes a place for the result, and `len` values.
+        unsafe {
+            out.write_unaligned(xs.read_unaligned());
+            xs.read_unaligned() > 0.0
+        }
+    }
+
+    extern "C" fn count(_: *const u8, len: usize, more: i64) -> i64 {
+        len as i64 + more
+    }
+
+    thread_local!(static TICKS: Cell<i32> = const { Cell::new(0) });
+
+    /// 1, then 2, for each of the versions that call it twice.
+    extern "C" fn tick() -> i32 {
+        TICKS.set(TICKS.get() % 2 + 1);
+        TICKS.get()
+    }
+
+    extern "C" fn area(shape: usize, x: f64) -> f64 {
+        [1.0, 3.0][shape] * x * x
+    }
+
+    extern "C" fn scale(up: bool, x: f64) -> f64 {
+        if up { x * 2.0 } else { x / 2.0 }
+    }
+
+    unsafe extern "C" fn median(xs: *const f64, len: usize) -> f64 {
+        // SAFETY: the compiler passes `len` values, in a list that is aligned.
+        let mut all = unsafe { from_raw_parts(xs, len) }.to_vec();
+        all.sort_unstable_by(f64::total_cmp);
+        all[len / 2]
+    }
+
+    unsafe extern "C" fn sum(xs: *const f64, len: usize) -> f64 {
+        // SAFETY: as above.
+        unsafe { from_raw_parts(xs, len) }.iter().sum()
+    }
+
+    pub fn find(name: &str) -> Option<usize> {
+        Some(match name {
+            "ninth" => ninth as *const () as usize,
+            "first_f64" => first as *const () as usize,
+            "count" => count as *const () as usize,
+            "tick" => tick as *const () as usize,
+            "area" => area as *const () as usize,
+            "scale" => scale as *const () as usize,
+            "median" => median as *const () as usize,
+            "sum" => sum as *const () as usize,
+            _ => return None,
+        })
+    }
 }
 
 const SOURCE: &str = "
@@ -118,7 +189,6 @@ fn a_library_calls_through_pointers() {
     };
     assert_eq!(area(0, 3.0), Ok(Some(10.0)));
     assert_eq!(area(1, 3.0), Ok(Some(28.0)));
-    assert!(area(2, 3.0).is_err(), "it panics");
     assert_eq!(area(0, 1.0), Ok(Some(2.0)));
     let mut scaled = |up: i32| {
         let result = host.call("scaled", &[Val::I32(up), Val::F64(3.0.into())]);
@@ -127,6 +197,9 @@ fn a_library_calls_through_pointers() {
     };
     assert_eq!(scaled(1), Some(6.0));
     assert_eq!(scaled(0), Some(1.5));
+    host.only_wasm();
+    let past = host.call("area_of", &[Val::I32(2), Val::F64(3.0.into())]);
+    assert!(past.is_err(), "it panics");
 }
 
 /// A panic traps, though `std` would format a message on the heap first.
@@ -138,8 +211,9 @@ fn a_library_can_panic_and_use_simd() {
         result.map(|v| v.and_then(|v| v.f64()).map(f64::from))
     };
     assert_eq!(middle(30), Ok(Some(15.0 * 1000.0 + 435.0)));
-    assert!(middle(34).is_err());
     assert_eq!(middle(2), Ok(Some(1001.0)));
+    host.only_wasm();
+    assert!(host.call("middle", &[Val::I32(34)]).is_err());
 }
 
 /// Only what is called is linked, with the data it needs.

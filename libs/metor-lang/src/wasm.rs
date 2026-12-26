@@ -37,6 +37,8 @@ pub(crate) struct Code<'db> {
     pub result: Option<Type>,
     /// Locals after the parameters.
     pub locals: Vec<Type>,
+    /// Bytes of stack that it needs, without what it calls.
+    pub frame: u32,
     /// Instructions, with [`CALL_GAP`] bytes left after each `call` opcode.
     pub bytes: Vec<u8>,
     /// Where each gap is, and which function goes there.
@@ -191,6 +193,7 @@ pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         params,
         result: function.result.map(Type::from),
         locals: emitter.locals,
+        frame: emitter.frame.map_or(0, |(_, size)| size),
         bytes: emitter.bytes,
         calls: emitter.calls,
         sites: emitter.sites,

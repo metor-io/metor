@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use salsa::{Durability, Setter};
+use salsa::{Durability, SalsaValue, Setter};
 
 use crate::db::{Def, Instance, Project, SourceFile, defs, import_errors, items};
 use crate::library::{Library, NOX};
@@ -54,6 +54,15 @@ pub struct Module<'a> {
     pub manifest: &'a Manifest,
 }
 
+/// Refuses a module with functions that could never run.
+fn fits(linked: &Linked) -> Result<Module<'_>, Vec<Diagnostic>> {
+    if linked.cramped.is_empty() {
+        Ok(linked.into())
+    } else {
+        Err(linked.cramped.clone())
+    }
+}
+
 impl<'a> From<&'a Linked> for Module<'a> {
     fn from(linked: &'a Linked) -> Self {
         Module {
@@ -64,7 +73,7 @@ impl<'a> From<&'a Linked> for Module<'a> {
 }
 
 /// One reason the project was refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub struct Diagnostic {
     pub file: String,
     /// From 1.
@@ -403,7 +412,7 @@ impl Compiler {
     /// if no module named `name` exists.
     pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
         let file = self.check_module(name)?;
-        Ok(deep(|| link::link(&self.db, file)).into())
+        fits(deep(|| link::link(&self.db, file)))
     }
 
     /// Compiles every system in the project into one WebAssembly module.
@@ -413,7 +422,9 @@ impl Compiler {
     /// Returns diagnostics for any project error or duplicate system names.
     pub fn compile_systems(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
         self.check_systems()?;
-        Ok(deep(|| link::link_systems(&self.db, Project::get(&self.db))).into())
+        fits(deep(|| {
+            link::link_systems(&self.db, Project::get(&self.db))
+        }))
     }
 
     /// Compiles the module `name` and everything it calls to native machine code.
@@ -569,7 +580,7 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
     errors
 }
 
-fn locate(file: &str, text: &str, base: u32, error: &Error) -> Diagnostic {
+pub(crate) fn locate(file: &str, text: &str, base: u32, error: &Error) -> Diagnostic {
     let start = base.saturating_add(error.span.start);
     let end = base.saturating_add(error.span.end);
     let clamped = (start as usize).min(text.len());
