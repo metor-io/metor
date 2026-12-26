@@ -135,7 +135,11 @@ impl RenderOnce for DialogButton {
                 theme.text_secondary,
             ),
         };
-        let hover = theme.selection_bg;
+        // A toned button keeps its tone under the pointer, stronger.
+        let hover = match self.tone {
+            Some(tone) => Theme::dim(theme.state_color(tone), 0.32),
+            None => theme.selection_bg,
+        };
         div()
             .id(self.id)
             .flex()
@@ -150,6 +154,7 @@ impl RenderOnce for DialogButton {
             .text_color(text)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
+            .active(|s| s.opacity(crate::button::PRESSED))
             .child(self.label)
             .when_some(self.on_click, |button, on_click| button.on_click(on_click))
     }

@@ -11,6 +11,9 @@ use crate::{Theme, ui_px};
 /// boxes, which icon buttons in a row of them share.
 const LARGE_ICON_HEIGHT: f32 = 25.5;
 
+/// How opaque a button is while it is held down.
+pub(crate) const PRESSED: f32 = 0.75;
+
 /// A square button `height` tall showing `icon`, named by `tooltip` on
 /// hover. Inert until [`pressable`] makes it act on click.
 pub fn icon_button(
@@ -50,7 +53,10 @@ pub fn icon_button(
 /// don't read as pressable.
 pub fn pressable(button: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
     let hover = theme.selection_bg;
-    button.cursor_pointer().hover(move |s| s.bg(hover))
+    button
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.opacity(PRESSED))
 }
 
 /// A text button in a chip header, the caller adding its id and click.
@@ -174,7 +180,11 @@ impl gpui::RenderOnce for SplitButton {
             true => theme.text_tertiary,
             false => text,
         };
-        let hover = theme.selection_bg;
+        // A toned button keeps its tone under the pointer, stronger.
+        let hover = match self.tone {
+            Some(tone) => Theme::dim(theme.state_color(tone), 0.32),
+            None => theme.selection_bg,
+        };
         let radius = ui_px(crate::CONTROL_RADIUS);
         let mut primary = div()
             .id("split-primary")
@@ -189,7 +199,10 @@ impl gpui::RenderOnce for SplitButton {
             .children(self.icon.map(|i| i.svg(13.0, text)))
             .child(self.label);
         if !self.disabled {
-            primary = primary.cursor_pointer().hover(move |s| s.bg(hover));
+            primary = primary
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(PRESSED));
             if let Some(on_click) = self.on_click {
                 primary = primary.on_click(move |event, window, cx| on_click(event, window, cx));
             }

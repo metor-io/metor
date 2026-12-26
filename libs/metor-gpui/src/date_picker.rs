@@ -1013,6 +1013,10 @@ impl TextFieldHost for DatePicker {
 
 impl Render for DatePicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Before anything has been drawn: the picker is opening.
+        if self.glide.is_none() {
+            crate::tooltip::cover(window, cx);
+        }
         let field = self
             .field
             .input_element(&self.focus, cx.entity().downgrade())

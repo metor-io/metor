@@ -1,11 +1,16 @@
 //! Toasts: short notices stacked in the window's bottom-right corner, such as an action that
 //! failed, so they never cover the page's own header or controls.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Global, SharedString, Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, Global, Pixels, SharedString, Window, canvas, div,
+    prelude::*, px,
 };
+use web_time::Instant;
 
 use crate::button::icon_button;
 use crate::menu::MENU_RADIUS;
@@ -16,6 +21,12 @@ pub const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 
 /// The most toasts shown at once; a new one past it drops the oldest.
 pub const MAX_TOASTS: usize = 4;
+
+/// How long a dismissed toast takes to fade, the rest closing over it.
+const TOAST_EXIT: Duration = crate::motion::SECTION_SLIDE;
+
+/// The space over each toast.
+const TOAST_GAP: f32 = 8.0;
 
 /// The widest a toast grows before its message wraps.
 const TOAST_WIDTH: f32 = 360.0;
@@ -33,6 +44,10 @@ pub struct Toast {
 #[derive(Default)]
 pub struct Toasts {
     items: Vec<Toast>,
+    /// Toasts fading out, with the time each left.
+    leaving: Vec<(Toast, Instant)>,
+    /// How tall each toast was last drawn, so the rest close over one that leaves.
+    heights: Rc<RefCell<HashMap<u64, Pixels>>>,
     next: u64,
 }
 
@@ -69,24 +84,54 @@ impl Toasts {
 
     /// Removes toast `id`, if it is still shown.
     pub fn dismiss(id: u64, cx: &mut App) {
+        let motion = crate::motion::enabled(cx);
         let toasts = cx.default_global::<Self>();
-        let before = toasts.items.len();
-        toasts.items.retain(|t| t.id != id);
-        if toasts.items.len() != before {
-            cx.refresh_windows();
+        let Some(at) = toasts.items.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let toast = toasts.items.remove(at);
+        if motion {
+            toasts.leaving.push((toast, Instant::now()));
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(TOAST_EXIT).await;
+                cx.update(|cx| Self::forget(id, cx));
+            })
+            .detach();
+        } else {
+            toasts.heights.borrow_mut().remove(&id);
         }
+        cx.refresh_windows();
+    }
+
+    /// Drops toast `id` once it has faded out.
+    fn forget(id: u64, cx: &mut App) {
+        let toasts = cx.default_global::<Self>();
+        toasts.leaving.retain(|(t, _)| t.id != id);
+        toasts.heights.borrow_mut().remove(&id);
+        cx.refresh_windows();
     }
 
     /// The stack, pinned to the bottom-right corner over the page, or nothing when empty.
     /// The root view draws it last, so it sits above the page.
-    pub fn render(_window: &mut Window, cx: &App) -> Option<AnyElement> {
-        let items = Self::items(cx);
-        if items.is_empty() {
+    pub fn render(window: &mut Window, cx: &App) -> Option<AnyElement> {
+        let toasts = cx.try_global::<Self>()?;
+        if toasts.items.is_empty() && toasts.leaving.is_empty() {
             return None;
         }
         let theme = theme(cx);
         let motion = crate::motion::enabled(cx);
-        let stack = items.iter().fold(
+        // Ids count up, so they order toasts leaving among the ones that stay.
+        let mut shown: Vec<(&Toast, Option<Instant>)> = toasts
+            .items
+            .iter()
+            .map(|t| (t, None))
+            .chain(toasts.leaving.iter().map(|(t, at)| (t, Some(*at))))
+            .collect();
+        shown.sort_by_key(|(t, _)| t.id);
+        if !toasts.leaving.is_empty() {
+            window.request_animation_frame();
+        }
+        let stack = shown.into_iter().fold(
             div()
                 .absolute()
                 .bottom(px(16.0))
@@ -94,18 +139,39 @@ impl Toasts {
                 .left(px(16.0))
                 .flex()
                 .flex_col()
-                .items_end()
-                .gap(px(8.0)),
-            |stack, toast| {
-                let card = card(toast, &theme);
+                .items_end(),
+            |stack, (toast, left)| {
+                let (id, heights) = (toast.id, toasts.heights.clone());
+                let measure = canvas(
+                    move |bounds, _, _| {
+                        heights.borrow_mut().insert(id, bounds.size.height);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full();
+                // The gap is part of what closes.
+                let slot = div()
+                    .relative()
+                    .flex_none()
+                    .pt(px(TOAST_GAP))
+                    .child(card(toast, &theme));
+                if let Some(left) = left {
+                    let t = (left.elapsed().as_secs_f32() / TOAST_EXIT.as_secs_f32()).min(1.0);
+                    let height = toasts.heights.borrow().get(&id).copied();
+                    return stack.child(slot.opacity(1.0 - t).when_some(height, |slot, h| {
+                        slot.h(h * (1.0 - crate::motion::ease_out(t)))
+                    }));
+                }
+                let slot = slot.child(measure);
                 if motion {
-                    stack.child(card.with_animation(
+                    stack.child(slot.with_animation(
                         ("toast-in", toast.id),
                         Animation::new(crate::motion::MENU_ENTER * 2),
-                        |card, t| card.opacity(t).mt(px(8.0 * (1.0 - t))),
+                        |slot, t| slot.opacity(t).top(px(8.0 * (1.0 - t))),
                     ))
                 } else {
-                    stack.child(card)
+                    stack.child(slot)
                 }
             },
         );
@@ -140,7 +206,7 @@ fn card(toast: &Toast, theme: &Theme) -> gpui::Stateful<gpui::Div> {
                 .flex_none()
                 .mt(px(9.0))
                 .size(px(6.0))
-                .rounded_full()
+                .rounded(px(1.0))
                 .bg(accent),
         )
         .child(

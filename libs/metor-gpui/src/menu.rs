@@ -119,7 +119,7 @@ pub fn floating(
     card: impl IntoElement,
     cx: &App,
 ) -> AnyElement {
-    let card = div().child(card);
+    let card = div().child(card).child(crate::tooltip::cover_element());
     let card = if motion::enabled(cx) {
         card.with_animation(
             id,

@@ -4,22 +4,58 @@
 //! depend on zed's `ui::Tooltip`. This fills that gap so any view can attach
 //! a one-line label without pulling in heavier UI dependencies.
 
-use gpui::{AnyView, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyView, App, Context, Global, IntoElement, Pixels, Point, Render, SharedString, Window,
+    canvas, div, prelude::*, px,
+};
 
 use crate::{CONTROL_RADIUS, font_family, theme};
 
+/// Where the pointer was when a popup last opened.
+#[derive(Default)]
+struct Covered(Option<Point<Pixels>>);
+
+impl Global for Covered {}
+
+/// Notes that a popup opened over the page. The tooltip of the button that opened it is often
+/// still due, and gpui shows it on time though the popup covers the button; one that comes up
+/// while the pointer hasn't moved since is left blank.
+pub fn cover(window: &Window, cx: &mut App) {
+    cx.set_global(Covered(Some(window.mouse_position())));
+}
+
+/// An element that [`cover`]s the page while it is drawn, for popups that keep no state.
+pub(crate) fn cover_element() -> impl IntoElement {
+    canvas(|_, window, cx| cover(window, cx), |_, _, _, _| {})
+        .absolute()
+        .size_0()
+}
+
 pub struct TooltipText {
     text: SharedString,
+    /// Whether a popup covers what the tooltip is for, once drawn.
+    covered: Option<bool>,
 }
 
 impl TooltipText {
     pub fn build(text: SharedString, cx: &mut App) -> AnyView {
-        cx.new(|_cx| Self { text }).into()
+        cx.new(|_cx| Self {
+            text,
+            covered: None,
+        })
+        .into()
     }
 }
 
 impl Render for TooltipText {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let covered = *self.covered.get_or_insert_with(|| {
+            cx.try_global::<Covered>()
+                .is_some_and(|c| c.0 == Some(window.mouse_position()))
+        });
+        if covered {
+            return div();
+        }
         let theme = theme(cx);
         // A tooltip is its own root, outside the app's, so it inherits none
         // of the app's text style.
