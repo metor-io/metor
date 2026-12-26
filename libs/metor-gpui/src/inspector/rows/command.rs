@@ -24,6 +24,8 @@ pub enum Leading {
     Avatar(Avatar),
     /// Three rising bars, the first so many of them lit, such as a priority.
     Level(u8, Hsla),
+    /// A character on a filled badge, such as an urgent priority's `!`.
+    Mark(&'static str, Hsla),
 }
 
 impl Leading {
@@ -46,6 +48,17 @@ impl Leading {
                             false => Theme::dim(theme.text_tertiary, 0.35),
                         })
                 }))
+                .into_any_element(),
+            Self::Mark(mark, color) => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(14.0))
+                .rounded(px(3.0))
+                .bg(color)
+                .text_size(px(11.0))
+                .text_color(gpui::black())
+                .child(mark)
                 .into_any_element(),
             Self::Swatch(color) => div()
                 .size(px(10.0))

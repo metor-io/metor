@@ -666,7 +666,9 @@ impl<D: TableDelegate> Render for Table<D> {
                       cx: &mut Context<Self>| {
                     let mut items = Vec::new();
                     for row_ix in range {
+                        // The id is what redraws the row as the pointer enters and leaves it.
                         let mut row = div()
+                            .id(("table-row", row_ix))
                             .flex()
                             .flex_row()
                             .items_center()

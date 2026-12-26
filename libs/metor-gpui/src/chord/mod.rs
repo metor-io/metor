@@ -99,6 +99,9 @@ impl Transient {
         if self.dismissed {
             return;
         }
+        // The chord's key is the chord's alone. A command gives the focus back before the event
+        // is done, so the owner would otherwise take the same press as a shortcut of its own.
+        cx.stop_propagation();
         let key = event.keystroke.key.as_str();
         match key {
             "escape" | "backspace" => {

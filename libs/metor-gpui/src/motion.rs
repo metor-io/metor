@@ -360,10 +360,11 @@ impl<K: Hash + Eq + Clone> Slide<K> {
             .map_or(0.0, |d| d * (1.0 - self.progress))
     }
 
-    /// The opacity of `key`'s row now: rows new to the list fade in.
+    /// The opacity of `key`'s row now: rows new to the list fade in. They start in a pile under
+    /// their header, so they stay faint until they have nearly spread to their places.
     pub fn opacity(&self, key: &K) -> f32 {
         if self.fresh.contains(key) {
-            self.progress
+            self.progress.powi(4)
         } else {
             1.0
         }
