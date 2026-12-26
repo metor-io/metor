@@ -140,6 +140,16 @@ pub trait TableDelegate: Sized + 'static {
     fn row_tint(&self, _row_ix: usize, _cx: &App) -> Option<Hsla> {
         None
     }
+    /// Whether clicking row `row_ix` does something, so it lights under the pointer.
+    fn row_clickable(&self, _row_ix: usize) -> bool {
+        false
+    }
+    /// How far below its place row `row_ix` is drawn, in rows, and how opaque, while a
+    /// [`Slide`](crate::Slide) the delegate owns moves rows to new places. `None` draws the row
+    /// where it belongs.
+    fn row_slide(&self, _row_ix: usize) -> Option<(f32, f32)> {
+        None
+    }
     /// Whether row `row_ix` is one cell across every column, such as a group's heading. The
     /// table then asks [`render_cell`](Self::render_cell) for column 0 alone and draws no
     /// column borders in the row.
@@ -174,6 +184,9 @@ struct ColState {
     width: Pixels,
     sort: ColumnSort,
     bounds: Bounds<Pixels>,
+    /// The width the delegate last gave, which the column follows until the user resizes it.
+    declared: Pixels,
+    resized: bool,
     /// Whether the width has been widened to fit the header label; that
     /// takes the window's font, so it waits for the first render.
     fitted: bool,
@@ -186,8 +199,40 @@ impl ColState {
             width: col.width,
             sort: ColumnSort::Default,
             bounds: Bounds::default(),
+            declared: col.width,
+            resized: false,
             fitted: false,
         }
+    }
+
+    /// Takes the width the delegate gives now, unless the user has set one.
+    fn follow(&mut self, col: &Column) {
+        if self.declared != col.width && !self.resized {
+            self.width = col.width;
+            self.fitted = false;
+        }
+        self.declared = col.width;
+    }
+}
+
+/// How wide a column is laid out, the same in the header and in every row.
+#[derive(Clone, Copy)]
+struct ColumnSize {
+    /// The width, or the least of one that grows.
+    width: Pixels,
+    /// Whether the column shares the width left over.
+    grows: bool,
+}
+
+impl ColumnSize {
+    fn apply(self, cell: gpui::Div) -> gpui::Div {
+        // Without shrink the cell keeps its column's width in a row too narrow for them all.
+        let mut cell = match self.grows {
+            true => cell.flex_1().min_w(self.width),
+            false => cell.w(self.width),
+        };
+        cell.style().flex_shrink = Some(0.0);
+        cell
     }
 }
 
@@ -259,9 +304,6 @@ pub struct Table<D: TableDelegate> {
     /// multiplied by this; a resize drag, which runs outside any dashboard
     /// zoom, divides it back out.
     scale: f32,
-    /// On-screen width of the table at the last paint. Columns that don't
-    /// fill it leave the last column to take up the rest.
-    viewport: Pixels,
 }
 
 impl<D: TableDelegate> Table<D> {
@@ -273,7 +315,6 @@ impl<D: TableDelegate> Table<D> {
             scroll_handle: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             scale: 1.0,
-            viewport: px(0.0),
         }
     }
 
@@ -339,19 +380,21 @@ impl<D: TableDelegate> Table<D> {
                 .iter()
                 .zip(&columns)
                 .all(|(s, c)| s.name == c.name);
-        if unchanged {
-            return;
+        if !unchanged {
+            let mut old = std::mem::take(&mut self.col_states);
+            self.col_states = columns
+                .iter()
+                .map(|col| {
+                    old.iter()
+                        .position(|s| s.name == col.name)
+                        .map(|ix| old.swap_remove(ix))
+                        .unwrap_or_else(|| ColState::seed(col))
+                })
+                .collect();
         }
-        let mut old = std::mem::take(&mut self.col_states);
-        self.col_states = columns
-            .iter()
-            .map(|col| {
-                old.iter()
-                    .position(|s| s.name == col.name)
-                    .map(|ix| old.swap_remove(ix))
-                    .unwrap_or_else(|| ColState::seed(col))
-            })
-            .collect();
+        for (state, col) in self.col_states.iter_mut().zip(&columns) {
+            state.follow(col);
+        }
     }
 
     /// Widen each newly seen fixed column so its whole label fits; a column
@@ -512,6 +555,7 @@ impl<D: TableDelegate> Table<D> {
             && state.width != new_width
         {
             state.width = new_width;
+            state.resized = true;
             cx.notify();
         }
     }
@@ -527,35 +571,29 @@ impl<D: TableDelegate> Render for Table<D> {
         let scale = ui_scale(window);
         self.scale = scale;
         self.fit_headers(&columns, window);
-        // Flex columns share what the fixed ones leave, but never go below their minimum
-        // width: on a narrow page the table scrolls sideways rather than squeezing the name
-        // column out of sight.
-        let fixed_width: f32 = self
+        // Layout sizes the columns, so they are right in the first frame: flex columns share what
+        // the fixed ones leave, never going below their minimum width, and without one the last
+        // column takes the slack, so the grid reaches the edge. Columns that don't fit make the
+        // table scroll sideways.
+        let last_col = columns.len().saturating_sub(1);
+        let has_flex = columns.iter().any(|c| c.flex);
+        let sizes: Vec<ColumnSize> = self
             .col_states
             .iter()
-            .zip(columns.iter())
-            .filter(|(_, c)| !c.flex)
-            .map(|(s, _)| f32::from(s.width))
-            .sum();
-        let flex_count = columns.iter().filter(|c| c.flex).count();
-        let flex_share = match flex_count {
-            0 => px(0.0),
-            n => (self.viewport - px(fixed_width * scale)).max(px(0.0)) / n as f32,
-        };
-        let flex_widths: Vec<Pixels> = columns
-            .iter()
-            .map(|c| flex_share.max(c.min_width * scale))
+            .zip(&columns)
+            .enumerate()
+            .map(|(ix, (state, col))| match col.flex {
+                true => ColumnSize {
+                    width: col.min_width * scale,
+                    grows: true,
+                },
+                false => ColumnSize {
+                    width: state.width * scale,
+                    grows: !has_flex && ix == last_col,
+                },
+            })
             .collect();
-        let total_width = px(fixed_width * scale)
-            + columns
-                .iter()
-                .zip(&flex_widths)
-                .filter(|(c, _)| c.flex)
-                .map(|(_, w)| *w)
-                .fold(px(0.0), |a, b| a + b);
-        // Fixed columns narrower than the table leave the slack to the last
-        // one, so the grid reaches the edge instead of stopping short.
-        let slack = (self.viewport - total_width).max(px(0.0));
+        let least_width = sizes.iter().fold(px(0.0), |sum, c| sum + c.width);
         let row_height = self.delegate.row_height() * scale;
 
         let mut header = div()
@@ -569,12 +607,7 @@ impl<D: TableDelegate> Render for Table<D> {
             .border_color(theme.border_primary);
 
         let view = cx.entity().clone();
-        let last_col = columns.len().saturating_sub(1);
         for (ix, col) in columns.iter().enumerate() {
-            let mut width = self.col_states[ix].width * scale;
-            if ix == last_col {
-                width += slack;
-            }
             let is_flex = col.flex;
             let is_resizable = col.resizable;
 
@@ -600,14 +633,7 @@ impl<D: TableDelegate> Render for Table<D> {
             if ix < last_col {
                 col_div = col_div.border_r_1().border_color(theme.border_primary);
             }
-            if is_flex {
-                width = flex_widths[ix];
-                if ix == last_col {
-                    width += slack;
-                }
-            }
-            col_div = col_div.w(width);
-            col_div.style().flex_shrink = Some(0.0);
+            col_div = sizes[ix].apply(col_div);
 
             let cell = self.render_header_cell(ix, col, window, cx);
             col_div = col_div.child(bounds_canvas).child(cell);
@@ -621,7 +647,7 @@ impl<D: TableDelegate> Render for Table<D> {
 
         let col_count = columns.len();
         let col_flex: Vec<bool> = columns.iter().map(|c| c.flex).collect();
-        let body_flex_widths = flex_widths.clone();
+        let clickable = theme.selection_bg.opacity(0.5);
         let col_resizable: Vec<bool> = columns.iter().map(|c| c.resizable).collect();
 
         let border_color = theme.border_primary;
@@ -648,8 +674,16 @@ impl<D: TableDelegate> Render for Table<D> {
                             .h(row_height)
                             .border_b_1()
                             .border_color(border_color);
-                        if let Some(tint) = this.delegate.row_tint(row_ix, cx) {
+                        let tint = this.delegate.row_tint(row_ix, cx);
+                        if let Some(tint) = tint {
                             row = row.bg(tint);
+                        }
+                        if this.delegate.row_clickable(row_ix) {
+                            let lit = tint.map_or(clickable, |tint| tint.blend(clickable));
+                            row = row.cursor_pointer().hover(move |s| s.bg(lit));
+                        }
+                        if let Some((rows, opacity)) = this.delegate.row_slide(row_ix) {
+                            row = row.relative().top(row_height * rows).opacity(opacity);
                         }
                         if this.delegate.spans(row_ix) {
                             let cell = this.delegate.render_cell(row_ix, 0, window, cx);
@@ -669,20 +703,7 @@ impl<D: TableDelegate> Render for Table<D> {
                             if col_ix + 1 < col_count {
                                 cell_div = cell_div.border_r_1().border_color(border_color);
                             }
-                            // Without explicit flex_shrink=0 the cell
-                            // collapses below its column width and the
-                            // strip's flex_wrap breaks element boxes onto a
-                            // new line.
-                            let mut width = match col_flex[col_ix] {
-                                true => body_flex_widths[col_ix],
-                                false => this.col_states[col_ix].width * scale,
-                            };
-                            if col_ix + 1 == col_count {
-                                width += slack;
-                            }
-                            cell_div = cell_div.w(width).h(row_height);
-                            cell_div.style().flex_shrink = Some(0.0);
-
+                            cell_div = sizes[col_ix].apply(cell_div).h(row_height);
                             cell_div = cell_div.child(cell);
                             if col_resizable[col_ix] && !col_flex[col_ix] {
                                 cell_div = cell_div.child(this.render_resize_handle(
@@ -708,7 +729,7 @@ impl<D: TableDelegate> Render for Table<D> {
             .flex()
             .flex_col()
             .size_full()
-            .w(total_width + slack)
+            .min_w(least_width)
             .child(header)
             .child(body);
 
@@ -720,64 +741,30 @@ impl<D: TableDelegate> Render for Table<D> {
             .track_scroll(&hscroll_handle);
         scroll_wrap.style().restrict_scroll_to_axis = Some(true);
 
-        let vertical_scrollbar = {
-            let state = scrollbar_handle.0.borrow();
-            let offset = state.base_handle.offset();
-            let max_off = state.base_handle.max_offset();
-            let max_y = f32::from(max_off.y);
-            let scroll_y = f32::from(-offset.y).clamp(0.0, max_y);
-            let vp = f32::from(state.base_handle.bounds().size.height);
-            let vp = if vp > 0.0 {
-                vp
-            } else {
-                row_count as f32 * f32::from(row_height)
-            };
-            div()
-                .absolute()
-                .top(ui_px(HEADER_HEIGHT))
-                .right_0()
-                .bottom_0()
-                .left_0()
-                .child(Scrollbar::new(Axis::Vertical, vp, vp + max_y, scroll_y))
-        };
+        let vertical_scrollbar = div()
+            .absolute()
+            .top(ui_px(HEADER_HEIGHT))
+            .right_0()
+            .bottom_0()
+            .w(ui_px(10.0))
+            .child(Scrollbar::following(
+                "table-scrollbar",
+                Axis::Vertical,
+                &scrollbar_handle.0.borrow().base_handle,
+            ));
+        let horizontal_scrollbar = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(ui_px(10.0))
+            .child(Scrollbar::following(
+                "table-hscrollbar",
+                Axis::Horizontal,
+                &hscroll_indicator,
+            ));
 
-        let horizontal_scrollbar = {
-            let offset = hscroll_indicator.offset();
-            let max_off = hscroll_indicator.max_offset();
-            let vp = f32::from(hscroll_indicator.bounds().size.width);
-            let max_x = f32::from(max_off.x);
-            if max_x > 0.0 && vp > 0.0 {
-                let scroll_x = f32::from(-offset.x).clamp(0.0, max_x);
-                Some(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(ui_px(10.0))
-                        .child(Scrollbar::new(Axis::Horizontal, vp, vp + max_x, scroll_x)),
-                )
-            } else {
-                None
-            }
-        };
-
-        let view = cx.entity().clone();
-        let viewport_canvas = gpui::canvas(
-            move |bounds, _window, cx| {
-                view.update(cx, |table, cx| {
-                    if table.viewport != bounds.size.width {
-                        table.viewport = bounds.size.width;
-                        cx.notify();
-                    }
-                });
-            },
-            |_, _, _, _| {},
-        )
-        .size_full()
-        .absolute();
-
-        let mut outer = div()
+        div()
             .flex()
             .flex_col()
             .size_full()
@@ -785,13 +772,9 @@ impl<D: TableDelegate> Render for Table<D> {
             .bg(theme.bg_primary)
             .on_drag_move(cx.listener(Self::resize_column))
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(viewport_canvas)
             .child(scroll_wrap)
-            .child(vertical_scrollbar);
-        if let Some(h) = horizontal_scrollbar {
-            outer = outer.child(h);
-        }
-        outer
+            .child(vertical_scrollbar)
+            .child(horizontal_scrollbar)
     }
 }
 
