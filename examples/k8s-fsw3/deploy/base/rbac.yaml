@@ -1,0 +1,39 @@
+# Read access to what the telemetry systems watch, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-telemetry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: metor-k8s-example-telemetry
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, nodes, events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods, nodes]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: metor-k8s-example-telemetry
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: metor-k8s-example-telemetry
+subjects:
+  - kind: ServiceAccount
+    name: k8s-telemetry
+    namespace: metor-k8s-example

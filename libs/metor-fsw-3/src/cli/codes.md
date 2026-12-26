@@ -1149,7 +1149,8 @@ metor run --target fsw
 
 **Interrupted**
 
-The run was stopped with SIGINT, usually Ctrl-C. The summary already says
-so, so no diagnostic is printed. metor exits with status 130.
+The run was stopped with SIGINT, usually Ctrl-C, or with SIGTERM. The
+summary already says so, so no diagnostic is printed. metor exits with
+status 130.
 
 To stop a run on its own, pass `--cycles` or `--for`.

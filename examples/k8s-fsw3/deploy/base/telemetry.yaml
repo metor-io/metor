@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-telemetry
+  labels: &labels
+    app.kubernetes.io/name: k8s-telemetry
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: *labels
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      serviceAccountName: k8s-telemetry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        # The db and systems run on io_uring, which containerd's default
+        # profile blocks.
+        seccompProfile:
+          type: Unconfined
+      containers:
+        - name: telemetry
+          image: metor-k8s-telemetry
+          ports:
+            - name: db
+              containerPort: 2250
+          readinessProbe:
+            tcpSocket:
+              port: db
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        # The db never deletes data. At the limit the pod is evicted, and its
+        # replacement starts with an empty db.
+        - name: data
+          emptyDir:
+            sizeLimit: 8Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8s-telemetry
+spec:
+  selector:
+    app.kubernetes.io/name: k8s-telemetry
+  ports:
+    - name: db
+      port: 2250
+      targetPort: db

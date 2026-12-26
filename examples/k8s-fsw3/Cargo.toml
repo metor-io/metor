@@ -1,0 +1,20 @@
+[package]
+name = "k8s-fsw3"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+description = "Kubernetes example: pods, workloads, jobs, services, and nodes as telemetry"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+k8s-systems = { package = "k8s-systems-3", path = "systems/k8s", default-features = false }
+metor-fsw-3 = { path = "../../libs/metor-fsw-3" }
+metor-proto = { path = "../../libs/metor-proto" }
+metor-proto-wkt = { path = "../../libs/metor-proto/wkt", features = ["std"] }
+serde_json = "1"
+stellarator = { path = "../../libs/stellarator" }
+tempfile = "3"
+tracing-subscriber = "0.3"

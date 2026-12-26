@@ -1,0 +1,10 @@
+[project]
+name = "k8s-fsw3"
+version = "0.1.0"
+description = "A target that records the state of a Kubernetes cluster"
+requires-python = ">=3.11"
+dependencies = ["k8s-pack", "metor-config"]
+
+[tool.uv.sources]
+k8s-pack = { path = "systems/k8s", editable = true }
+metor-config = { path = "../../libs/metor-fsw-3/python/metor-config", editable = true }

@@ -387,8 +387,8 @@ fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitSta
     None
 }
 
-#[test]
-fn test_sigint_ends_every_child() {
+/// Sends `signal` to a run of two targets and checks that it ends cleanly.
+fn signal_ends_every_child(signal: libc::c_int) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let target = two_targets(dir.path(), "");
     let mut parent = metor()
@@ -403,13 +403,13 @@ fn test_sigint_ends_every_child() {
         .spawn()
         .expect("metor runs");
 
-    // The parent only watches for SIGINT after it evaluates the target file.
+    // The parent only watches for signals after it evaluates the target file.
     std::thread::sleep(std::time::Duration::from_secs(3));
     // SAFETY: `kill` takes a pid and a signal number and does not touch
     // memory.
-    unsafe { libc::kill(parent.id() as i32, libc::SIGINT) };
+    unsafe { libc::kill(parent.id() as i32, signal) };
 
-    let status = wait_bounded(&mut parent).expect("the deployment ends on SIGINT");
+    let status = wait_bounded(&mut parent).expect("the deployment ends on the signal");
     let output = parent.wait_with_output().expect("its output is ours");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(status.code(), Some(130), "{stderr}");
@@ -417,6 +417,16 @@ fn test_sigint_ends_every_child() {
         !stderr.contains("did not exit cleanly"),
         "an interrupted child is not a failed one: {stderr}"
     );
+}
+
+#[test]
+fn test_sigint_ends_every_child() {
+    signal_ends_every_child(libc::SIGINT);
+}
+
+#[test]
+fn test_sigterm_ends_every_child() {
+    signal_ends_every_child(libc::SIGTERM);
 }
 
 /// Builds the chain `sampler -> meter -> echo`, all from the fixture pack.

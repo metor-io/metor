@@ -1,0 +1,17 @@
+# Only the panel reaches the db, which has no login of its own.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8s-telemetry
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: k8s-telemetry
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: k8s-panel
+      ports:
+        - port: db

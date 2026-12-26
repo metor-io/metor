@@ -7,20 +7,22 @@
 //! and the page needs no configuration.
 //!
 //! The tunnel dials on behalf of whoever can reach it, so by default it only
-//! dials loopback addresses; `--allow` widens that.
+//! dials loopback addresses; `--allow` widens that. `--map` dials another address
+//! in place of one the page asks for, such as a service name behind a fixed
+//! loopback address.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{
     Router,
     extract::{
-        Query, State,
+        Query, RawQuery, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use clap::Parser;
@@ -42,6 +44,14 @@ struct Args {
     /// everything. Repeatable. Loopback is always allowed.
     #[arg(long = "allow", value_name = "ADDR")]
     allow: Vec<String>,
+    /// Dial `TO` (host:port) when the page asks for exactly `FROM` (ip:port),
+    /// which needs no `--allow`. Repeatable.
+    #[arg(long = "map", value_name = "FROM=TO")]
+    map: Vec<String>,
+    /// Redirect a request for `/` with no query to `/?QUERY`, so the bare
+    /// address opens a session, e.g. `connect=127.0.0.1:2250`.
+    #[arg(long, value_name = "QUERY", requires = "serve")]
+    open: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,9 +87,65 @@ fn permitted(allow: &[Allow], addr: SocketAddr) -> bool {
     addr.ip().is_loopback() || allow.iter().any(|a| a.permits(addr))
 }
 
+/// A target the page asks for, and the host:port dialed in its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mapping {
+    from: SocketAddr,
+    to: String,
+}
+
+impl Mapping {
+    fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("--map {text}: expected ip:port=host:port");
+        let (from, to) = text.split_once('=').ok_or_else(bad)?;
+        let from = from.parse().map_err(|_| bad())?;
+        let (host, port) = to.rsplit_once(':').ok_or_else(bad)?;
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return Err(bad());
+        }
+        let to = to.to_string();
+        Ok(Self { from, to })
+    }
+}
+
+/// What the tunnel may dial.
+#[derive(Debug, Default)]
+struct Targets {
+    allow: Vec<Allow>,
+    map: Vec<Mapping>,
+}
+
+impl Targets {
+    fn parse(allow: &[String], map: &[String]) -> Result<Self, String> {
+        Ok(Self {
+            allow: allow
+                .iter()
+                .map(|a| Allow::parse(a))
+                .collect::<Result<_, _>>()?,
+            map: map
+                .iter()
+                .map(|m| Mapping::parse(m))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The address dialed in place of `target`, if it is mapped.
+    fn mapped(&self, target: &str) -> Option<&str> {
+        let target: SocketAddr = target.parse().ok()?;
+        let mapping = self.map.iter().find(|m| m.from == target)?;
+        Some(&mapping.to)
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct TunnelQuery {
     target: String,
+}
+
+/// The files of `dir`. A `.br` or `.gz` beside a file is sent in its place
+/// to a browser that accepts it.
+fn files(dir: &Path) -> ServeDir {
+    ServeDir::new(dir).precompressed_br().precompressed_gzip()
 }
 
 fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
@@ -97,7 +163,7 @@ async fn tunnel(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     Query(query): Query<TunnelQuery>,
-    State(allow): State<Arc<Vec<Allow>>>,
+    State(targets): State<Arc<Targets>>,
 ) -> Response {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -105,15 +171,17 @@ async fn tunnel(
         tracing::warn!(?origin, ?host, "refused: cross-origin WebSocket upgrade");
         return (StatusCode::FORBIDDEN, "cross-origin tunnel request refused").into_response();
     }
-    let addrs = match tokio::net::lookup_host(&query.target).await {
+    let mapped = targets.mapped(&query.target);
+    let dial = mapped.unwrap_or(&query.target);
+    let addrs = match tokio::net::lookup_host(dial).await {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
         Err(err) => {
-            return (StatusCode::BAD_REQUEST, format!("{}: {err}", query.target)).into_response();
+            return (StatusCode::BAD_REQUEST, format!("{dial}: {err}")).into_response();
         }
     };
     let permitted_addrs: Vec<SocketAddr> = addrs
         .into_iter()
-        .filter(|addr| permitted(&allow, *addr))
+        .filter(|addr| mapped.is_some() || permitted(&targets.allow, *addr))
         .collect();
     if permitted_addrs.is_empty() {
         tracing::warn!(target = %query.target, "refused: not an allowed address");
@@ -189,6 +257,34 @@ async fn relay(socket: WebSocket, stream: TcpStream, addr: SocketAddr) {
     tracing::info!(%addr, "tunnel closed");
 }
 
+/// Serves `/`: a redirect to `/?{open}`, or the page once there is a query.
+async fn landing(
+    State((dir, open)): State<(PathBuf, String)>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if query.is_none_or(|q| q.is_empty()) {
+        return Redirect::temporary(&format!("/?{open}")).into_response();
+    }
+    match tokio::fs::read_to_string(dir.join("index.html")).await {
+        Ok(page) => Html(page).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Completes on SIGINT or SIGTERM. A container's first process ignores both
+/// unless it handles them.
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let wait = async |kind| match signal(kind) {
+        Ok(mut signal) => drop(signal.recv().await),
+        Err(_) => std::future::pending().await,
+    };
+    tokio::select! {
+        () = wait(SignalKind::interrupt()) => {}
+        () = wait(SignalKind::terminate()) => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -198,8 +294,8 @@ async fn main() {
         )
         .init();
     let args = Args::parse();
-    let allow = match args.allow.iter().map(|a| Allow::parse(a)).collect() {
-        Ok(allow) => Arc::new(allow),
+    let targets = match Targets::parse(&args.allow, &args.map) {
+        Ok(targets) => Arc::new(targets),
         Err(err) => {
             eprintln!("{err}");
             std::process::exit(2);
@@ -207,11 +303,15 @@ async fn main() {
     };
     let mut app = Router::new()
         .route("/tunnel", get(tunnel))
-        .with_state(allow);
+        .with_state(targets);
     if let Some(dir) = &args.serve {
+        if let Some(open) = &args.open {
+            let state = (dir.clone(), open.clone());
+            app = app.route("/", get(landing).with_state(state));
+        }
         // `js-profiling` lets the page sample itself (wasm frames included)
         // with the JS Self-Profiling API, to see what blocks a slow load.
-        app = app.fallback_service(ServeDir::new(dir)).layer(
+        app = app.fallback_service(files(dir)).layer(
             tower_http::set_header::SetResponseHeaderLayer::overriding(
                 axum::http::header::HeaderName::from_static("document-policy"),
                 axum::http::HeaderValue::from_static("js-profiling"),
@@ -229,7 +329,11 @@ async fn main() {
         Some(dir) => tracing::info!("serving {} at http://{}/", dir.display(), args.listen),
         None => tracing::info!("tunnel at ws://{}/tunnel", args.listen),
     }
-    if let Err(err) = axum::serve(listener, app).await {
+    let served = tokio::select! {
+        served = async { axum::serve(listener, app).await } => served,
+        () = terminated() => Ok(()),
+    };
+    if let Err(err) = served {
         eprintln!("serve: {err}");
         std::process::exit(1);
     }
@@ -249,6 +353,41 @@ mod tests {
         assert!(!permitted(&[Allow::parse("10.0.0.5:9").unwrap()], remote));
         assert!(permitted(&[Allow::parse("any").unwrap()], remote));
         assert!(Allow::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn only_the_exact_mapped_target_is_replaced() {
+        let map = ["127.0.0.1:2250=k8s-telemetry:2250".to_string()];
+        let targets = Targets::parse(&[], &map).unwrap();
+        assert_eq!(targets.mapped("127.0.0.1:2250"), Some("k8s-telemetry:2250"));
+        assert_eq!(targets.mapped("127.0.0.1:2251"), None);
+        assert_eq!(targets.mapped("k8s-telemetry:2250"), None);
+        for bad in [
+            "127.0.0.1:2250",
+            "db:1=db:2",
+            "127.0.0.1:1=db",
+            "127.0.0.1:1=:2",
+        ] {
+            assert!(Mapping::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_bare_page_redirects_to_its_query() {
+        let dir = std::env::temp_dir().join(format!("panel-tunnel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "page").unwrap();
+        let get = |query: Option<&str>| {
+            landing(
+                State((dir.clone(), "connect=127.0.0.1:1".into())),
+                RawQuery(query.map(String::from)),
+            )
+        };
+        let bare = get(None).await;
+        assert_eq!(bare.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(bare.headers()[header::LOCATION], "/?connect=127.0.0.1:1");
+        assert_eq!(get(Some("log=info")).await.status(), StatusCode::OK);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
