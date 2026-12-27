@@ -1239,8 +1239,27 @@ impl Msg for DbInfoResp {
 /// Asks a db to stream every message log outside its command set over this
 /// connection: the log's latest record first, then live records. Gated on
 /// [`FEATURE_MSG_SYNC`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-pub struct SyncMsgs;
+///
+/// This once had no body. A server takes an empty one for the default, and an
+/// older server ignores the body, which leaves it at [`MsgSource::Ring`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncMsgs {
+    pub source: MsgSource,
+}
+
+/// Where a [`SyncMsgs`] stream reads live records. Neither skips any.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MsgSource {
+    /// The ring that records enter the db through, for the least latency. A
+    /// record stays there until every reader has sent it, so a client that
+    /// stops reading makes its logs refuse records once their rings are full.
+    #[default]
+    Ring,
+    /// The stored log, which a record reaches after the db's persist pass,
+    /// within milliseconds. A client may fall behind as far as it likes and
+    /// holds up nobody.
+    Storage,
+}
 
 impl Msg for SyncMsgs {
     const ID: PacketId = short_id([224, 63]);

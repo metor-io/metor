@@ -17,6 +17,7 @@ use std::time::Duration;
 use gpui::SharedString;
 use metor_db::DB;
 use metor_db::remote::{Hydrator, MirrorEvent, Peer, RemoteDb, fsw_stream, identify};
+use metor_proto_wkt::MsgSource;
 use stellarator::util::CancelToken;
 
 use super::options::{ConnectionOption, ConnectionOptions, OptionSpec};
@@ -95,6 +96,8 @@ pub struct ConnectContext {
     /// against its spec. A snapshot: changing one restarts the backend
     /// through here rather than mutating it in flight.
     pub options: ConnectionOptions,
+    /// Where a metor-db should read the messages it streams here.
+    pub msg_source: MsgSource,
     /// The database a metor-db mirror must find at its address: the cached
     /// peer, in a session whose DB is that peer's cache. Anything else
     /// answering ends the mirror instead of mixing into the cache.
@@ -222,6 +225,8 @@ pub struct ConnectionTarget {
     /// built-in kinds and for anything a discoverer produces — those fall
     /// back to the panel-wide set installed on the store.
     pub options: OptionSpec,
+    /// Where a metor-db reads the messages it streams to this target.
+    pub(crate) msg_source: MsgSource,
 }
 
 impl ConnectionTarget {
@@ -241,6 +246,7 @@ impl ConnectionTarget {
             address: Some(SharedString::from(addr.to_string())),
             peer: Some(addr),
             options: OptionSpec::default(),
+            msg_source: MsgSource::default(),
         }
     }
 
@@ -255,6 +261,7 @@ impl ConnectionTarget {
             address: Some(SharedString::from(format!("db://{addr}"))),
             peer: Some(addr),
             options: OptionSpec::default(),
+            msg_source: MsgSource::default(),
         }
     }
 
@@ -269,6 +276,7 @@ impl ConnectionTarget {
             address: Some(SharedString::from(format!("fsw://{addr}"))),
             peer: None,
             options: OptionSpec::default(),
+            msg_source: MsgSource::default(),
         }
     }
 
@@ -286,6 +294,7 @@ impl ConnectionTarget {
             address: None,
             peer: None,
             options: OptionSpec::default(),
+            msg_source: MsgSource::default(),
         }
     }
 
@@ -346,6 +355,7 @@ impl ConnectionBackend for TcpBackend {
     fn connect(&self, ctx: ConnectContext) -> Connected {
         let remote = RemoteDb::new(self.addr)
             .expect_instance(ctx.expect_instance)
+            .msg_source(ctx.msg_source)
             .on_event(mirror_status(ctx.status.clone()));
         let hydrator = remote.hydrator();
         let db = ctx.db.clone();
@@ -439,6 +449,7 @@ impl ConnectionBackend for DiscoverBackend {
         let (tx, rx) = std::sync::mpsc::channel();
         let (db, status, addr) = (ctx.db.clone(), ctx.status.clone(), self.addr);
         let expected = ctx.expect_instance;
+        let msg_source = ctx.msg_source;
         ctx.spawn(move || async move {
             let mut backoff = LINK_BACKOFF_INITIAL;
             loop {
@@ -449,6 +460,7 @@ impl ConnectionBackend for DiscoverBackend {
                     Ok(Peer::Db(_)) => {
                         let remote = RemoteDb::new(addr)
                             .expect_instance(expected)
+                            .msg_source(msg_source)
                             .on_event(mirror_status(status.clone()));
                         let _ = tx.send(Resolved {
                             hydrator: Some(remote.hydrator()),

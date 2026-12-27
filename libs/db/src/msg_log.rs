@@ -29,6 +29,8 @@ pub struct MsgLog {
     pub list: Arc<AtomicStack<MsgLogNode>>,
     path: PathBuf,
     data_waker: Arc<WaitQueue>,
+    /// Woken once accepted messages are in `list`.
+    stored_waker: Arc<WaitQueue>,
     metadata: Option<MsgMetadata>,
     wal: Disruptor,
     pending: Arc<Mutex<MsgLogPersistence>>,
@@ -384,6 +386,7 @@ impl MsgLog {
             list,
             path: path.to_path_buf(),
             data_waker: Arc::new(WaitQueue::new()),
+            stored_waker: Arc::new(WaitQueue::new()),
             metadata,
             wal,
             pending,
@@ -619,6 +622,7 @@ impl MsgLog {
                 self.persist_msg(writer, timestamp, msg)?;
                 remaining = rest;
             }
+            self.stored_waker.wake_all();
         }
         Ok(())
     }
@@ -655,8 +659,71 @@ impl MsgLog {
         Ok(())
     }
 
+    /// Reads messages as they are accepted. The log refuses new ones while
+    /// this is a whole WAL behind; see [`stored_reader`](Self::stored_reader).
     pub fn wal_reader(&self) -> Reader {
         self.wal.reader()
+    }
+
+    /// Reads stored messages in order, from the latest one there is now.
+    /// However far it falls behind, the log takes new messages.
+    pub fn stored_reader(&self) -> Result<StoredReader, Error> {
+        self.flush_pending()?;
+        let at = self.latest().map(|latest| (latest.node, latest.index));
+        Ok(StoredReader {
+            list: self.list.clone(),
+            stored: self.stored_waker.clone(),
+            at,
+        })
+    }
+}
+
+/// Follows a log's stored messages; see [`MsgLog::stored_reader`].
+pub struct StoredReader {
+    list: Arc<AtomicStack<MsgLogNode>>,
+    stored: Arc<WaitQueue>,
+    /// The next message's node and index, or `None` until the log has a node.
+    at: Option<(Arc<AtomicNode<MsgLogNode>>, usize)>,
+}
+
+impl StoredReader {
+    pub async fn next(&mut self) -> MsgRef {
+        let stored = self.stored.clone();
+        stored
+            .wait_for_value(|| self.try_next())
+            .await
+            .expect("queue closed")
+    }
+
+    pub fn try_next(&mut self) -> Option<MsgRef> {
+        loop {
+            let Some((node, index)) = &mut self.at else {
+                self.at = Some((self.list.iter().last()?, 0));
+                continue;
+            };
+            // Only the head is written to, so a node that wasn't the head
+            // before its messages were counted has no more to come.
+            let is_head = self.list.is_head(node);
+            if let Some(timestamp) = node.timestamps().get(*index).copied() {
+                let next = MsgRef {
+                    node: node.clone(),
+                    timestamp,
+                    index: *index,
+                };
+                *index += 1;
+                return Some(next);
+            }
+            if is_head {
+                return None;
+            }
+            // The links run from newer to older.
+            let newer = self
+                .list
+                .iter()
+                .take_while(|newer| !Arc::ptr_eq(newer, node))
+                .last()?;
+            self.at = Some((newer, 0));
+        }
     }
 }
 
@@ -755,5 +822,37 @@ mod tests {
         assert!(log.get_range(Timestamp(0)..Timestamp(5)).is_none());
         assert!(log.get_range(Timestamp(25)..Timestamp(35)).is_none());
         assert!(log.get_range(Timestamp(60)..Timestamp(70)).is_none());
+    }
+
+    #[test]
+    fn a_stored_reader_goes_on_through_new_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = MsgLog::create(dir.path(), crate::background::test_background()).unwrap();
+        let node = |name: &str, msgs: &[&[u8]]| {
+            let (node, mut writer) = MsgLogNode::create(dir.path().join(name)).unwrap();
+            for msg in msgs {
+                writer.push(Timestamp(1), msg).unwrap();
+            }
+            log.list.push(node);
+            writer
+        };
+        let read = |reader: &mut StoredReader| {
+            std::iter::from_fn(|| reader.try_next())
+                .map(|msg| msg.data().unwrap().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let mut from_empty = log.stored_reader().unwrap();
+        assert!(from_empty.try_next().is_none());
+
+        let mut first = node("1", &[b"a", b"b"]);
+        let mut from_latest = log.stored_reader().unwrap();
+        assert_eq!(read(&mut from_latest), [b"b"]);
+        assert!(from_latest.try_next().is_none());
+        first.push(Timestamp(1), b"c").unwrap();
+        node("2", &[b"d"]);
+        node("3", &[]);
+        node("4", &[b"e"]);
+        assert_eq!(read(&mut from_latest), [b"c", b"d", b"e"]);
+        assert_eq!(read(&mut from_empty), [b"a", b"b", b"c", b"d", b"e"]);
     }
 }

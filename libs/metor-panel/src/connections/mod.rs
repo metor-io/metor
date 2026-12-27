@@ -681,6 +681,7 @@ impl ConnectionsStore {
             cancel: cancel.clone(),
             status: status.clone(),
             options: self.state.options_for(&target),
+            msg_source: target.msg_source,
             expect_instance: cached.map(|peer| peer.id),
             tasks: self.tasks.clone(),
         });

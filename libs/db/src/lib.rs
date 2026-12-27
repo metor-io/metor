@@ -1798,9 +1798,13 @@ mod msg_sync_tests {
     }
 
     /// Send `SyncMsgs` and record every packet the server pushes back.
-    async fn sync(addr: SocketAddr) -> Seen {
+    async fn sync(addr: SocketAddr, source: MsgSource) -> Seen {
         let mut client = Client::connect(addr).await.unwrap();
-        client.send((&SyncMsgs).with_request_id(2)).await.0.unwrap();
+        client
+            .send((&SyncMsgs { source }).with_request_id(2))
+            .await
+            .0
+            .unwrap();
         let seen: Seen = Arc::new(StdMutex::new(Vec::new()));
         let sink = seen.clone();
         let Client { mut rx, .. } = client;
@@ -1935,6 +1939,11 @@ mod msg_sync_tests {
     /// after the request joins.
     #[stellarator::test]
     async fn sync_msgs_streams_latest_then_live_and_skips_commands() {
+        streams_latest_then_live(MsgSource::Ring).await;
+        streams_latest_then_live(MsgSource::Storage).await;
+    }
+
+    async fn streams_latest_then_live(source: MsgSource) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
         db.set_identity(None, vec![CMD]);
@@ -1955,7 +1964,7 @@ mod msg_sync_tests {
         db.push_msg(Timestamp(12), CMD, b"c0").unwrap();
 
         let addr = serve(db.clone());
-        let seen = sync(addr).await;
+        let seen = sync(addr, source).await;
 
         let probe = seen.clone();
         wait_for(
@@ -2003,11 +2012,16 @@ mod msg_sync_tests {
     /// arrive twice; it is dropped once.
     #[stellarator::test]
     async fn sync_msgs_does_not_duplicate_the_seed() {
+        seeds_once(MsgSource::Ring).await;
+        seeds_once(MsgSource::Storage).await;
+    }
+
+    async fn seeds_once(source: MsgSource) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
         db.push_msg(Timestamp(1), LOG_A, b"first").unwrap();
         let addr = serve(db.clone());
-        let seen = sync(addr).await;
+        let seen = sync(addr, source).await;
         let probe = seen.clone();
         wait_for(move || !payloads(&probe, LOG_A).is_empty(), "the seed").await;
         db.push_msg(Timestamp(2), LOG_A, b"second").unwrap();
@@ -2022,6 +2036,71 @@ mod msg_sync_tests {
             payloads(&seen, LOG_A),
             vec![b"first".to_vec(), b"second".to_vec()]
         );
+    }
+
+    /// Clients from before [`MsgSource`] send no body, and get the ring.
+    #[stellarator::test]
+    async fn sync_msgs_without_a_body_still_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        db.push_msg(Timestamp(1), LOG_A, b"first").unwrap();
+        let mut client = Client::connect(serve(db)).await.unwrap();
+        let request = LenPacket::msg(SyncMsgs::ID, 0).with_request_id(2);
+        client.send(request).await.0.unwrap();
+        let Packet::Msg(msg) = client.rx.next_grow(vec![0; 4096]).await.unwrap() else {
+            panic!("not a message");
+        };
+        assert_eq!((msg.id, &msg.buf[..]), (LOG_A, &b"first"[..]));
+    }
+
+    /// A client that stops reading fills the ring for everyone, unless it
+    /// reads from storage. Then it still gets all there is, in order.
+    #[stellarator::test]
+    async fn a_stalled_client_holds_up_nobody_from_storage() {
+        // More than the sockets between them hold.
+        const RECORDS: u32 = 400;
+        const SIZE: usize = 100 << 10;
+        for source in [MsgSource::Ring, MsgSource::Storage] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+            db.push_msg(Timestamp(0), LOG_A, b"seed").unwrap();
+            let log = db.get_or_insert_msg_log(LOG_A).unwrap();
+            let mut client = Client::connect(serve(db.clone())).await.unwrap();
+            client
+                .send((&SyncMsgs { source }).with_request_id(2))
+                .await
+                .0
+                .unwrap();
+            let packet = client.rx.next_grow(vec![0; 4096]).await.unwrap();
+            let mut buf = packet.into_buf().into_inner();
+
+            let mut accepted = 0;
+            for number in 0..RECORDS {
+                let mut record = vec![0; SIZE];
+                record[..4].copy_from_slice(&number.to_le_bytes());
+                if db.push_msg(Timestamp(1), LOG_A, &record).is_err() {
+                    break;
+                }
+                accepted += 1;
+                // So that only the client can be behind.
+                log.flush_pending().unwrap();
+                stellarator::sleep(Duration::from_millis(1)).await;
+            }
+            if source == MsgSource::Ring {
+                assert!(accepted < RECORDS, "the ring took all of it");
+                continue;
+            }
+            assert_eq!(accepted, RECORDS);
+            for number in 0..RECORDS {
+                let packet = client.rx.next_grow(buf).await.unwrap();
+                let Packet::Msg(msg) = &packet else {
+                    panic!("not a message");
+                };
+                assert_eq!(msg.buf.len(), SIZE);
+                assert_eq!(msg.buf[..4], number.to_le_bytes());
+                buf = packet.into_buf().into_inner();
+            }
+        }
     }
 }
 

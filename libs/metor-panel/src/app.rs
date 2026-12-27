@@ -2078,6 +2078,17 @@ impl PanelApp {
         self.connection(target).auto_connect(id)
     }
 
+    /// Has the targets added so far stream a metor-db's messages from
+    /// `source`. An app that may stall for long, as a page on a laptop that
+    /// sleeps, takes [`MsgSource::Storage`](metor_proto_wkt::MsgSource::Storage) so the db refuses nobody's
+    /// messages on its account.
+    pub fn msg_source(mut self, source: metor_proto_wkt::MsgSource) -> Self {
+        for target in &mut self.targets {
+            target.msg_source = source;
+        }
+        self
+    }
+
     /// Register a custom palette category with a pull-based provider. The
     /// provider is evaluated on every palette open, so it always reflects the
     /// current world state.

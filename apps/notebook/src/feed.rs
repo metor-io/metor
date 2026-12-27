@@ -231,7 +231,7 @@ async fn connection(
         requests: Cell::new(SYNC),
         alive: Cell::new(Instant::now()),
     };
-    line.ask((&SyncMsgs).with_request_id(SYNC));
+    line.ask((&SyncMsgs::default()).with_request_id(SYNC));
     let followed: Vec<PacketId> = line.logs.borrow().keys().copied().collect();
     followed.into_iter().for_each(|log| line.begin(log));
     let _ = tell.send(Heard::Connected).await;

@@ -414,6 +414,40 @@ mod tests {
         db
     }
 
+    /// A mirror that has its peer read from storage misses nothing either.
+    #[test]
+    async fn remote_db_mirrors_message_logs_from_storage() {
+        let (addr, src_db) = setup_test_db().await.unwrap();
+        src_db.push_msg(Timestamp(1), MIRROR_LOG, b"seed").unwrap();
+        let dir = std::env::temp_dir().join(format!("metor_db_mirror_{}", fastrand::u64(..)));
+        let local_db = Arc::new(DB::create(dir).unwrap());
+        metor_db::remote::RemoteDb::new(addr)
+            .msg_source(MsgSource::Storage)
+            .spawn(local_db.clone());
+        let probe = local_db.clone();
+        wait_for(
+            move || log_records(&probe, MIRROR_LOG).len() == 1,
+            "the seed",
+        )
+        .await;
+        for number in 0..50u8 {
+            src_db
+                .push_msg(Timestamp(2 + number as i64), MIRROR_LOG, &[number])
+                .unwrap();
+        }
+        let probe = local_db.clone();
+        wait_for(
+            move || log_records(&probe, MIRROR_LOG).len() == 51,
+            "the live records",
+        )
+        .await;
+        let live: Vec<_> = log_records(&local_db, MIRROR_LOG)[1..]
+            .iter()
+            .map(|(_, record)| record[0])
+            .collect();
+        assert_eq!(live, (0..50).collect::<Vec<u8>>());
+    }
+
     async fn wait_for(pred: impl Fn() -> bool, what: &str) {
         for _ in 0..80 {
             if pred() {

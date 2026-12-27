@@ -514,9 +514,15 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             )));
         }
         Packet::Msg(m) if m.id == SyncMsgs::ID => {
+            // Clients from before there was a choice send no body.
+            let SyncMsgs { source } = match m.buf.is_empty() {
+                true => SyncMsgs::default(),
+                false => m.parse()?,
+            };
             conn.track(stellarator::spawn(handle_msg_sync(
                 tx.tx.clone(),
                 db.clone(),
+                source,
                 m.req_id,
             )));
         }
@@ -871,6 +877,7 @@ pub async fn handle_msg_stream<A: AsyncWrite>(
 async fn handle_msg_sync<A: AsyncWrite + 'static>(
     sink: Arc<Mutex<PacketSink<A>>>,
     db: Arc<DB>,
+    source: MsgSource,
     req_id: RequestId,
 ) -> Result<(), Error> {
     let mut visited: HashSet<PacketId> = HashSet::new();
@@ -885,20 +892,23 @@ async fn handle_msg_sync<A: AsyncWrite + 'static>(
         });
         for (id, log) in fresh {
             visited.insert(id);
-            _tasks
-                .push(stellarator::spawn(sync_msg_log(sink.clone(), id, log, req_id)).drop_guard());
+            _tasks.push(
+                stellarator::spawn(sync_msg_log(sink.clone(), id, log, source, req_id))
+                    .drop_guard(),
+            );
         }
         db.metadata_gen.wait().await;
     }
 }
 
-/// One log's tail: the WAL reader is taken before `latest` is read, so no
-/// record falls between the two; the reader's own copy of the seeded latest
-/// is dropped once.
+/// One log's tail. From the ring, the WAL reader is taken before `latest` is
+/// read, so no record falls between the two; the reader's own copy of the
+/// seeded latest is dropped once. From storage, one reader gives both.
 async fn sync_msg_log<A: AsyncWrite>(
     sink: Arc<Mutex<PacketSink<A>>>,
     id: PacketId,
     log: MsgLog,
+    source: MsgSource,
     req_id: RequestId,
 ) -> Result<(), Error> {
     use crate::msg_log::read_msg;
@@ -926,6 +936,21 @@ async fn sync_msg_log<A: AsyncWrite>(
         let pkt = (&SetMsgMetadata { id, metadata }).with_request_id(req_id);
         if !send(&sink, pkt).await? {
             return Ok(());
+        }
+    }
+
+    if source == MsgSource::Storage {
+        let mut reader = log.stored_reader()?;
+        loop {
+            let record = reader.next().await;
+            let Some(msg) = record.data() else {
+                continue;
+            };
+            let mut pkt = LenPacket::msg_with_timestamp(id, record.timestamp(), msg.len());
+            pkt.extend_from_slice(msg);
+            if !send(&sink, pkt.with_request_id(req_id)).await? {
+                return Ok(());
+            }
         }
     }
 

@@ -4,8 +4,8 @@ use metor_proto::schema::Schema;
 use metor_proto::types::{ComponentId, IntoLenPacket, Timestamp};
 use metor_proto_stellar::Client;
 use metor_proto_wkt::{
-    DbInfoResp, DumpMetadata, DumpMetadataResp, FEATURE_MSG_SYNC, GetDbInfo, InstanceId, Stream,
-    StreamBehavior, SyncMsgs,
+    DbInfoResp, DumpMetadata, DumpMetadataResp, FEATURE_MSG_SYNC, GetDbInfo, InstanceId, MsgSource,
+    Stream, StreamBehavior, SyncMsgs,
 };
 use stellarator::sync::{Mutex, WaitQueue};
 use tracing::{info, warn};
@@ -49,6 +49,7 @@ type EventFn = Arc<dyn Fn(MirrorEvent) + Send + Sync>;
 pub struct RemoteDb {
     addr: SocketAddr,
     expected: Option<InstanceId>,
+    msgs: MsgSource,
     store: Arc<PeerStore>,
     hydrator: Hydrator,
     on_event: Option<EventFn>,
@@ -68,6 +69,7 @@ impl RemoteDb {
         Self {
             addr,
             expected: None,
+            msgs: MsgSource::default(),
             store: Arc::new(PeerStore::new(addr)),
             hydrator: Hydrator::new(),
             on_event: None,
@@ -83,6 +85,14 @@ impl RemoteDb {
     pub fn expect_instance(mut self, id: Option<InstanceId>) -> Self {
         self.expected = id;
         self.store = Arc::new(PeerStore::new(self.addr).expect_instance(id));
+        self
+    }
+
+    /// Where the peer reads the message logs it streams here. With
+    /// [`MsgSource::Storage`] this mirror can stall without the peer
+    /// refusing messages, at the cost of a little latency.
+    pub fn msg_source(mut self, source: MsgSource) -> Self {
+        self.msgs = source;
         self
     }
 
@@ -112,6 +122,7 @@ impl RemoteDb {
         let Self {
             addr,
             expected,
+            msgs,
             store,
             hydrator,
             on_event,
@@ -142,7 +153,7 @@ impl RemoteDb {
                     }
                     emit(event)
                 };
-                match mirror(&db, addr, expected, &emit).await {
+                match mirror(&db, addr, expected, msgs, &emit).await {
                     Ok(event) => {
                         warn!(
                             ?addr,
@@ -191,6 +202,7 @@ async fn mirror(
     db: &Arc<DB>,
     addr: SocketAddr,
     expected: Option<InstanceId>,
+    msgs: MsgSource,
     emit: &impl Fn(MirrorEvent),
 ) -> Result<MirrorEvent, Error> {
     let mut client = handshake_request(Client::connect(addr)).await?;
@@ -232,7 +244,10 @@ async fn mirror(
     };
     client.send((&stream).with_request_id(1)).await.0?;
     if info.features & FEATURE_MSG_SYNC != 0 {
-        client.send((&SyncMsgs).with_request_id(2)).await.0?;
+        client
+            .send((&SyncMsgs { source: msgs }).with_request_id(2))
+            .await
+            .0?;
     }
 
     let Client { tx, rx, .. } = client;
