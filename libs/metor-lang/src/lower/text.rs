@@ -277,13 +277,18 @@ impl<'db> Lower<'db> {
             address: expr(Scalar::Address, M::Address(place)),
         });
         let at = Place::local(at);
-        let size = self.dim_expr(&size);
+        let len = self.text_len(&at, &size);
+        Some(View { at, len, root })
+    }
+
+    /// How much of the `size` bytes at `at` is text.
+    pub(super) fn text_len(&mut self, at: &Place, size: &Dim) -> mir::Expr {
+        let size = self.dim_expr(size);
         let len = Place::local(self.local(Local::Scalar(USIZE)));
         let address = expr(Scalar::Address, M::Address(at.clone()));
         let args = vec![Arg::Value(address), Arg::Value(size)];
         self.kernel("_text_len", Vec::new(), args, Some(len.clone()));
-        let len = expr(USIZE, M::Load(len));
-        Some(View { at, len, root })
+        expr(USIZE, M::Load(len))
     }
 
     /// Stops unless `at` is between two characters of `text`, or at an end.

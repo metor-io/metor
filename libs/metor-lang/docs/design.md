@@ -155,6 +155,12 @@ def total(line: str) -> f64:
         if x is not None:
             sum += x
     return sum
+
+def summary(status: Status, rate: Vec3) -> FrameStr[Literal[64]]:
+    line: FrameStr[Literal[64]] = f"{status.name:>8} {rate:.2f}"
+    if norm(rate) > 0.1:
+        line += " spinning"
+    return line
 ```
 
 - A `str` owns nothing, so a struct cannot hold one. One in quotes borrows nothing either, so a function can return it.
@@ -164,6 +170,10 @@ def total(line: str) -> f64:
 - Text has `==`, `in`, `startswith`, `endswith`, `find`, `strip`, and `match`. `strip()` removes ASCII spaces, not all of Unicode's.
 - `s.split(",")` works only in a `for`, and copies nothing.
 - `i32.parse(s)` and `f64.parse(s)` take what Rust's `parse` does, and give `None` for anything else. So `nan` and `inf` are floats, and `" 1"` and `1_000` are not numbers.
+- An f-string makes a `FrameStr`: the one that is wanted, or else one with room for the longest text it could make. `f"{x:.2f}"` alone takes 339 bytes, because an `f64` can have 309 digits, so give it a type where the stack is small. A `str` of any length in an f-string that has no type is an error.
+- `line += text` adds to a `FrameStr`, and cuts what does not fit. `a + b` is an error that suggests an f-string.
+- `{x}` takes numbers, `bool`, text, enums, and arrays of up to 16 numbers. An enum is the name of its member, without its class. In an array, the format applies to each number.
+- Formats give what CPython's do, and the tests compare them: fill, alignment, sign, `#`, `0`, width, precision, and `d`, `x`, `X`, `o`, `b`, `f`, and `e`. Without one, a float has the fewest digits that read back as the same float. `g`, `%`, `,`, `_`, `!r`, `{x=}`, and a width from a variable are errors.
 
 ### The prelude
 
@@ -175,7 +185,7 @@ def total(line: str) -> f64:
 log.info("mode changed", to=mode.mode)
 ```
 
-`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, an array of up to 16 numbers, or text, of which a line has room for 127 bytes. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
+`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is text, and the rest are named fields: a scalar, an enum, an array of up to 16 numbers, or text. The module stores an index and the raw values, and the host turns them into a line with the file and line number. Text in quotes stays in the manifest. An f-string is formatted on board, and that and other text is copied, up to 127 bytes. So prefer fields to an f-string where a line is logged often.
 
 ### Ownership
 

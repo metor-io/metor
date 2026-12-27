@@ -204,6 +204,10 @@ impl<'db> Lower<'db> {
         if let ExprKind::Name(name) = &target.kind {
             let mut left = self.value(target, None, None);
             let mark = self.mark();
+            if op == BinaryOp::Add && left.ty.is_text() {
+                let result = self.add_text(left, mark, value, span);
+                return self.set(name, target.span, None, result, span);
+            }
             let hint = self.other_side(op, &left.ty, value);
             let right = self.value(value, hint.as_ref(), None);
             self.settle(mark, &mut left);
@@ -216,6 +220,9 @@ impl<'db> Lower<'db> {
             |l, place, target_ty| {
                 let mut left = l.read(target_ty.clone(), place.clone(), None);
                 let mark = l.mark();
+                if op == BinaryOp::Add && left.ty.is_text() {
+                    return l.add_text(left, mark, value, span);
+                }
                 let hint = l.other_side(op, target_ty, value);
                 let right = l.value(value, hint.as_ref(), None);
                 l.settle(mark, &mut left);

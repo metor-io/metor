@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "metor.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// What `step` returns when it ran.
 pub const RAN: i32 = 0;
@@ -59,7 +59,8 @@ pub struct Log {
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct LogSite {
     pub level: Level,
-    pub message: String,
+    /// Literal text, or text that the record holds.
+    pub message: LogValue,
     pub file: String,
     pub line: u32,
     /// The size of its records, a multiple of 8.

@@ -32,10 +32,15 @@ impl Logs {
             let record = ALIGN..=log.size;
             record.contains(&site.size)
                 && site.size.is_multiple_of(ALIGN)
-                && site.fields.iter().all(|field| match &field.value {
-                    LogValue::Text(_) => true,
-                    LogValue::At(at, ty) => fits_at(ty, *at, site.size),
-                })
+                && site
+                    .fields
+                    .iter()
+                    .map(|field| &field.value)
+                    .chain([&site.message])
+                    .all(|value| match value {
+                        LogValue::Text(_) => true,
+                        LogValue::At(at, ty) => fits_at(ty, *at, site.size),
+                    })
         };
         if end.is_none_or(|end| end > heap) || !log.sites.iter().all(sound) {
             return Err(WasmError::Manifest("the log has a bad layout".into()));
@@ -101,16 +106,15 @@ fn line(site: &LogSite, record: &[u8], now: Timestamp) -> LogEvent {
         Level::Warn => LogLevel::Warn,
         Level::Error => LogLevel::Error,
     };
-    let fields = site.fields.iter().map(|field| {
-        let value = match &field.value {
-            LogValue::Text(text) => text.clone(),
-            LogValue::At(at, ty) => format_value(ty, &record[*at as usize..]),
-        };
-        (field.name.clone().into(), value.into())
-    });
+    let read = |value: &LogValue| match value {
+        LogValue::Text(text) => text.clone(),
+        LogValue::At(at, ty) => format_value(ty, &record[*at as usize..]),
+    };
+    let fields = site.fields.iter();
+    let fields = fields.map(|field| (field.name.clone().into(), read(&field.value).into()));
     LogEvent {
         file: Some(site.file.clone().into()),
         line: Some(site.line),
-        ..LogEvent::line(now, level, site.message.clone(), fields.collect())
+        ..LogEvent::line(now, level, read(&site.message), fields.collect())
     }
 }

@@ -6,6 +6,7 @@
 //! can tell, and borrows, moves, and types work between entries as they do
 //! between lines. An entry that is refused or traps is not kept.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -393,7 +394,7 @@ fn read_logs(manifest: &Manifest, memory: &[u8], logs: &mut Vec<String>) {
         let Some(site) = log.sites.get(word(memory, at) as usize) else {
             break;
         };
-        if site.message == MARK {
+        if site.message == LogValue::Text(MARK.into()) {
             marked = true;
         } else if marked {
             logs.push(log_line(site, memory, at));
@@ -412,7 +413,16 @@ fn log_line(site: &LogSite, memory: &[u8], at: u32) -> String {
         Level::Warn => "warn",
         Level::Error => "error",
     };
-    let mut line = format!("{level}: {}", site.message);
+    let message = match &site.message {
+        LogValue::Text(text) => text.clone(),
+        LogValue::At(offset, ty) => match ty {
+            FieldType::Text { len } => {
+                text(&memory[(at + offset) as usize..][..*len as usize]).into()
+            }
+            ty => logged(ty, memory, at + offset),
+        },
+    };
+    let mut line = format!("{level}: {message}");
     for LogField { name, value } in &site.fields {
         let value = match value {
             LogValue::Text(text) => text.clone(),
@@ -505,9 +515,12 @@ fn nested(
 
 /// Text up to its first NUL, as a literal.
 fn quoted(bytes: &[u8]) -> String {
+    format!("{:?}", text(bytes))
+}
+
+fn text(bytes: &[u8]) -> Cow<'_, str> {
     let end = bytes.iter().position(|byte| *byte == 0);
-    let text = String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]);
-    format!("{text:?}")
+    String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())])
 }
 
 /// A finished program's memory.

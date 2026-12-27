@@ -11,6 +11,7 @@
 mod arrays;
 mod calls;
 mod expressions;
+mod format;
 mod generics;
 mod logs;
 mod math;

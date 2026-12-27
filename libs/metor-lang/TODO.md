@@ -21,7 +21,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 - [ ] ✓ `range(start, stop)`, a step, and a counter that is not `usize`.
 - [ ] ✓ Loop over elements that are not `Copy`. `enumerate` and `zip`.
 - [ ] ✓ `FixedList`: `pop` and `insert`.
-- [ ] ✓ `==` and `in` on slices.
+- [ ] ✓ `==` and `in` on slices of anything but bytes, which have both.
 - [ ] ✓ `Mut[Slice[T]]`, to fill part of a buffer.
 
 ### Optionals, unions, and `match`
@@ -52,7 +52,8 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 - [ ] ✓ `**`, unary `+`, `0.0 < x < 1.0`, `//` and `%` on floats, and negative constant indices.
 - [ ] ✓ Declaring a local without a value, `a = b = 1.0`, and `while .. else`.
 - [ ] ✓ `auto()` and negative values in enums.
-- [ ] ✓ Text constants as log messages, and logging a dataclass or an optional.
+- [ ] ✓ Logging a dataclass or an optional.
+- [ ] ✓ Text from bytes: a `Slice[u8]` does not become a `str` yet. **decide:** what to do with bytes that are not UTF-8.
 - [ ] Give each refusal of valid Python a message that says what to write instead. Several only say "not supported yet".
 
 ## 3. Systems and packs
@@ -75,7 +76,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 - [ ] **Native safety.** Nothing stops an endless loop, and a wrong `@extern` can corrupt the process. **decide:** whether to add a watchdog.
 - [ ] **Shared definitions (5).** Generate Rust from contracts written in the dialect. Today `contracts.py` repeats the Rust frames by hand.
 - [ ] **Config (6).** Run `target.py` in the dialect. It needs:
-  - [ ] a heap, `list`, `str` with `split` and f-strings, and statements at the top level of a file
+  - [ ] a heap, `list`, a `str` that owns its text, and statements at the top level of a file
   - [ ] `metor.config` in Rust, and imports with dots
   - [ ] ports as typed handles, with the error in `rejected_config.py`
   - [ ] stubs generated from Rust packs, like `adcs_pack.pyi`

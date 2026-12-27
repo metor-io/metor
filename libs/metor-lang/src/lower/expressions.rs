@@ -1,6 +1,7 @@
 //! Lowers operators, literals, and names.
 
 use super::arrays::{element_of, place};
+use super::format::Room;
 use super::*;
 use crate::db::MATH_CONSTANTS;
 use crate::mir::{Arg, Callee};
@@ -43,6 +44,13 @@ impl<'db> Lower<'db> {
             ExprKind::None => Value::none(),
             ExprKind::Bytes(bytes) => self.byte_literal(bytes, want, to, e.span),
             ExprKind::Str(text) => self.text_literal(text, want, to, e.span),
+            ExprKind::Format(parts) => {
+                let room = match want {
+                    Some(Ty::FrameStr(size)) => Room::Exact(size.clone()),
+                    _ => Room::Longest,
+                };
+                self.format(parts, room, e.span)
+            }
             ExprKind::Bool(value) => Value::scalar(Ty::Bool, bool_(*value)),
             ExprKind::Int(value) => self.int_literal(*value, want, e.span),
             ExprKind::Float(value) => match want {

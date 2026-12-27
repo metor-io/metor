@@ -63,7 +63,10 @@ fn a_record_holds_every_value() {
 
     let log = host.manifest.log.clone().expect("it logs");
     let first = &log.sites[records[0].0];
-    assert_eq!((first.level, &*first.message), (Level::Info, "no fields"));
+    assert_eq!(
+        (first.level, &first.message),
+        (Level::Info, &LogValue::Text("no fields".into()))
+    );
     assert_eq!((&*first.file, first.line), ("test.py", 7));
     assert!(first.fields.is_empty());
 
@@ -93,7 +96,10 @@ fn a_record_holds_every_value() {
 fn records_that_do_not_fit_are_counted() {
     let mut host = load();
     let log = host.manifest.log.clone().expect("it logs");
-    let again = log.sites.iter().find(|s| s.message == "again");
+    let again = log
+        .sites
+        .iter()
+        .find(|s| s.message == LogValue::Text("again".into()));
     let room = (log.size / again.expect("the site").size) as usize;
     host.call("many", &[Val::I32(room as i32)])
         .expect("no trap");
@@ -132,16 +138,12 @@ fn bad_calls_are_refused() {
         ))
     };
     for (line, message) in [
-        ("log.info()", "this starts with its message, in quotes"),
-        ("log.info(x)", "this starts with its message, in quotes"),
+        ("log.info()", "this starts with its message, which is text"),
+        ("log.info(x)", "this starts with its message, which is text"),
         ("log.info(\"a\", x)", "name this field, as in `rate=rate`"),
         ("log.info(\"a\", b=b)", "a `Mat6` cannot be logged"),
         ("log.info(\"a\", o=o)", "a `Vec3 | None` cannot be logged"),
         ("log.shout(\"a\")", "`log` has no `shout`"),
-        (
-            "log.info(f\"{x}\")",
-            "text is not formatted here; log values by name, as in `log.info(\"spinning\", rate=rate)`",
-        ),
     ] {
         assert!(
             body(line).contains(&format!("2: {message}")),
@@ -246,5 +248,43 @@ fn a_record_holds_the_start_of_text() {
                 (128, text[..half].into()),
             ]
         );
+    }
+}
+
+const FORMATTED: &str = r#"
+from typing import Literal
+
+def note(s: str, x: f64) -> None:
+    log.info(f"x is {x:.2f}", s=f"<{s}>", n=f"{x:.0f}")
+    log.warn(s)
+"#;
+
+#[test]
+fn formatted_text_is_in_the_record() {
+    let mut host = compile(&[("test", FORMATTED)], "test");
+    for s in ["ab".to_string(), "é".repeat(80)] {
+        let at = host.put(s.as_bytes());
+        let args = [
+            Val::I32(at as i32),
+            Val::I32(s.len() as i32),
+            Val::F64(1.5.into()),
+        ];
+        host.call("note", &args).expect("no trap");
+        let (records, _) = drain(&mut host);
+        let sites = &host.manifest.log.as_ref().expect("it logs").sites;
+        let text = |i: usize, value: &LogValue| match value {
+            LogValue::At(at, FieldType::Text { len }) => {
+                let bytes = &records[i].1[*at as usize..][..*len as usize];
+                let text = bytes.split(|byte| *byte == 0).next().expect("a NUL");
+                String::from_utf8(text.to_vec()).expect("text")
+            }
+            other => panic!("{other:?}"),
+        };
+        let cut = |text: String| text[..text.floor_char_boundary(127)].to_string();
+        let [first, second] = [0, 1].map(|i| &sites[records[i].0]);
+        assert_eq!(text(0, &first.message), "x is 1.50");
+        assert_eq!(text(0, &first.fields[0].value), cut(format!("<{s}>")));
+        assert_eq!(text(0, &first.fields[1].value), "2");
+        assert_eq!(text(1, &second.message), cut(s));
     }
 }

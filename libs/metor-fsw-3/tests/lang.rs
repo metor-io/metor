@@ -501,6 +501,8 @@ fn test_logs_reach_the_log_port() {
             ["name=naïve", "part=naï", "label=one"]
         );
 
+        assert_eq!(fields(line("naïve is [0.5, -1.0, inf]")), ["text=SAFE/001"]);
+
         // Lines that fit neither the guest's buffer nor the ring are counted.
         let again = seen.lines.iter().filter(|line| line.message == "again");
         let again = again.count();

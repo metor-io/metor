@@ -51,6 +51,14 @@ pub(crate) struct Expr {
     pub kind: ExprKind,
 }
 
+/// A part of an f-string.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub(crate) enum Part {
+    Text(String),
+    /// A value, and what follows its `:`.
+    Value(Expr, String),
+}
+
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) enum ExprKind {
     Int(i128),
@@ -58,6 +66,8 @@ pub(crate) enum ExprKind {
     Bool(bool),
     Str(String),
     Bytes(Vec<u8>),
+    /// `f".."`
+    Format(Vec<Part>),
     None,
     Name(String),
     Attr(Box<Expr>, String),
@@ -996,11 +1006,7 @@ impl Lower {
             ast::Expr::BooleanLiteral(b) => ExprKind::Bool(b.value),
             ast::Expr::StringLiteral(s) => ExprKind::Str(s.value.to_str().into()),
             ast::Expr::BytesLiteral(b) => ExprKind::Bytes(b.value.bytes().collect()),
-            ast::Expr::FString(_) => {
-                let message = "text is not formatted here; log values by name, as in \
-                               `log.info(\"spinning\", rate=rate)`";
-                return self.refuse_expr(expr, message);
-            }
+            ast::Expr::FString(f) => return self.format(f),
             ast::Expr::NoneLiteral(_) => ExprKind::None,
             ast::Expr::Name(n) => ExprKind::Name(n.id.to_string()),
             ast::Expr::Attribute(a) => ExprKind::Attr(self.boxed(&a.value), a.attr.to_string()),
@@ -1052,6 +1058,63 @@ impl Lower {
             },
             _ => return self.refuse_expr(expr, "this expression is not supported yet"),
         })
+    }
+
+    fn format(&mut self, f: &ast::ExprFString) -> Option<ExprKind> {
+        let mut parts = Vec::new();
+        let push = |parts: &mut Vec<Part>, text: &str| {
+            if let Some(Part::Text(last)) = parts.last_mut() {
+                last.push_str(text);
+            } else if !text.is_empty() {
+                parts.push(Part::Text(text.into()));
+            }
+        };
+        for part in &f.value {
+            let elements = match part {
+                ast::FStringPart::Literal(text) => {
+                    push(&mut parts, text.as_str());
+                    continue;
+                }
+                ast::FStringPart::FString(f) => &f.elements,
+            };
+            for element in elements {
+                match element {
+                    ast::InterpolatedStringElement::Literal(text) => push(&mut parts, &text.value),
+                    ast::InterpolatedStringElement::Interpolation(value) => {
+                        let (value, spec) = self.braced(value)?;
+                        parts.push(Part::Value(value, spec));
+                    }
+                }
+            }
+        }
+        Some(match &mut parts[..] {
+            [] => ExprKind::Str(String::new()),
+            [Part::Text(text)] => ExprKind::Str(std::mem::take(text)),
+            _ => ExprKind::Format(parts),
+        })
+    }
+
+    /// Reads `{value:spec}`.
+    fn braced(&mut self, braced: &ast::InterpolatedElement) -> Option<(Expr, String)> {
+        if braced.debug_text.is_some() {
+            self.error(braced, "`{x=}` is not supported; write `x={x}`");
+            return None;
+        }
+        if braced.conversion != ast::ConversionFlag::None {
+            self.error(braced, "`!r`, `!s`, and `!a` are not supported");
+            return None;
+        }
+        let mut spec = String::new();
+        for element in braced.format_spec.iter().flat_map(|spec| &spec.elements) {
+            match element {
+                ast::InterpolatedStringElement::Literal(text) => spec.push_str(&text.value),
+                ast::InterpolatedStringElement::Interpolation(value) => {
+                    self.error(value, "a format cannot depend on a value");
+                    return None;
+                }
+            }
+        }
+        Some((self.expr(&braced.expression), spec))
     }
 
     fn refuse_expr(&mut self, expr: &ast::Expr, message: &str) -> Option<ExprKind> {

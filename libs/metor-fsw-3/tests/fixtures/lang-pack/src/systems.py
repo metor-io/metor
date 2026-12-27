@@ -92,6 +92,7 @@ def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
         log.debug("a matrix", tilt=tilt)
         name: FrameStr[Literal[8]] = "naïve"
         log.info("text", name=name, part=name[:4], label=label(n))
+        log.info(f"{name} is {rate:.1f}", text=f"{Phase.SAFE}/{n:03d}")
     if n == 2:
         for i in range(1000):
             log.warn("again", i=i)

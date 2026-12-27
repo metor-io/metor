@@ -31,21 +31,8 @@ fn run_part(programs: &[Program<'_>]) -> Vec<Vec<Option<Value>>> {
     let asked = programs.iter().map(
         |program| json!({"source": program.source, "name": program.name, "calls": program.calls}),
     );
-    let asked = Value::Array(asked.collect()).to_string();
-    let python = std::env::var("METOR_PYTHON").unwrap_or_else(|_| "python3".into());
-    let mut child = Command::new(&python)
-        .args(["-I", "-c", include_str!("oracle.py")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|why| panic!("`{python}` does not run: {why}"));
-    let mut input = child.stdin.take().expect("it is piped");
-    // It reads everything before it writes anything.
-    input.write_all(asked.as_bytes()).expect("CPython reads");
-    drop(input);
-    let output = child.wait_with_output().expect("CPython ends");
-    assert!(output.status.success(), "the oracle failed");
-    let answers: Vec<Vec<Value>> = serde_json::from_slice(&output.stdout).expect("JSON");
+    let answers = python(include_str!("oracle.py"), &Value::Array(asked.collect()));
+    let answers: Vec<Vec<Value>> = serde_json::from_slice(&answers).expect("JSON");
     assert_eq!(answers.len(), programs.len());
     let answers = answers.into_iter().zip(programs);
     let read = |(answers, program): (Vec<Value>, &Program<'_>)| {
@@ -58,4 +45,31 @@ fn run_part(programs: &[Program<'_>]) -> Vec<Vec<Option<Value>>> {
         answers.into_iter().map(read).collect()
     };
     answers.map(read).collect()
+}
+
+/// Formats each number, given as a type, its bits, and a format.
+pub fn format(asked: &[(&str, u64, &str)]) -> Vec<String> {
+    let answers = python(include_str!("format.py"), &json!(asked));
+    let answers: Vec<String> = serde_json::from_slice(&answers).expect("JSON");
+    assert_eq!(answers.len(), asked.len());
+    answers
+}
+
+/// Gives `asked` to a script, and returns what it prints.
+fn python(script: &str, asked: &Value) -> Vec<u8> {
+    let asked = asked.to_string();
+    let python = std::env::var("METOR_PYTHON").unwrap_or_else(|_| "python3".into());
+    let mut child = Command::new(&python)
+        .args(["-I", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|why| panic!("`{python}` does not run: {why}"));
+    let mut input = child.stdin.take().expect("it is piped");
+    // It reads everything before it writes anything.
+    input.write_all(asked.as_bytes()).expect("CPython reads");
+    drop(input);
+    let output = child.wait_with_output().expect("CPython ends");
+    assert!(output.status.success(), "the oracle failed");
+    output.stdout
 }
