@@ -9,7 +9,7 @@ use core::{
     ops::{Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 use faer::{
-    Accum, MatMut, MatRef, Par,
+    MatMut, Par,
     linalg::{
         cholesky::llt::factor::{LltRegularization, cholesky_in_place, cholesky_in_place_scratch},
         lu::partial_pivoting::{factor::lu_in_place_scratch, inverse::inverse_scratch},
@@ -20,9 +20,9 @@ use smallvec::SmallVec;
 
 use crate::{
     ArrayShape, BroadcastDim, BroadcastedDim, Const, ConstDim, Dim, DimGet, DimRow, DotDim,
-    DottedOutput, Dyn, Elem, Error, Field, MappableDim, NonScalarDim, NonTupleDim, Primitive,
-    RealField, RowDim, ScalarDim, ShapeConstraint, SquareDim, TransposeDim, TransposedDim,
-    utils::calculate_strides,
+    DotElem, DottedOutput, Dyn, Elem, Error, Field, MappableDim, NonScalarDim, NonTupleDim,
+    Primitive, RealField, RowDim, ScalarDim, ShapeConstraint, SquareDim, TransposeDim,
+    TransposedDim, utils::calculate_strides,
 };
 
 pub mod dynamic;
@@ -1048,7 +1048,8 @@ impl<T: Elem, D2: Dim> Array<T, D2> {
 
 // --- Dot product ---
 
-impl<T: RealField, D1: Dim, S1: Storage<T, D1>> Array<T, D1, S1> {
+impl<T: DotElem, D1: Dim, S1: Storage<T, D1>> Array<T, D1, S1> {
+    /// The matrix product, or the dot product of two vectors. Integers wrap.
     #[inline]
     pub fn dot<D2: Dim, S2: Storage<T, D2>>(
         &self,
@@ -1492,7 +1493,7 @@ macro_rules! array {
 
 // --- Matrix multiplication helpers (used by DotDim) ---
 
-pub(crate) fn matmul_2d<T: RealField, DOut: Dim>(
+pub(crate) fn matmul_2d<T: DotElem, DOut: Dim>(
     left_buf: &[T],
     dim_left: &[usize],
     right_buf: &[T],
@@ -1503,23 +1504,31 @@ pub(crate) fn matmul_2d<T: RealField, DOut: Dim>(
         1 => (1, dim_left[0]),
         _ => unreachable!("dot is only valid for args of rank 1 or 2"),
     };
-    let left = MatRef::from_row_major_slice(left_buf, row_left, col_left);
-
     let row_right = dim_right.first().copied().unwrap_or(1);
     let col_right = dim_right.get(1).copied().unwrap_or(1);
-    let right = MatRef::from_row_major_slice(right_buf, row_right, col_right);
 
     let (dims, rank) = matmul_dims(dim_left, dim_right).expect("incompatible matmul dims");
     let dims = &dims[..rank];
     let mut out = Array::<T, DOut>::zeroed(dims);
     let out_rows = dims.first().copied().unwrap_or(1);
     let out_cols = dims.get(1).copied().unwrap_or(1);
-    let out_mat = MatMut::from_row_major_slice_mut(out.as_mut_slice(), out_rows, out_cols);
-    faer::linalg::matmul::matmul(out_mat, Accum::Replace, left, right, T::ONE, Par::Seq);
+    // `matmul_dims` checked the rest.
+    debug_assert_eq!(
+        [row_left, col_left, col_right],
+        [out_rows, row_right, out_cols]
+    );
+    T::matmul(
+        out.as_mut_slice(),
+        left_buf,
+        right_buf,
+        row_left,
+        col_left,
+        col_right,
+    );
     out
 }
 
-pub(crate) fn matmul_dyn<T: RealField>(
+pub(crate) fn matmul_dyn<T: DotElem>(
     left_buf: &[T],
     dim_left: &[usize],
     right_buf: &[T],

@@ -3,7 +3,7 @@ use alloc::{vec, vec::Vec};
 use smallvec::SmallVec;
 
 use crate::{
-    Array, Elem, OwnedStorage, RealField, Storage, StorageMut,
+    Array, DotElem, Elem, OwnedStorage, Storage, StorageMut,
     array::{ArrayView, ArrayViewMut, dynamic::DynBuf, matmul_2d, matmul_dyn},
 };
 
@@ -453,7 +453,7 @@ where
 pub trait DotDim<D1: Dim, D2: Dim> {
     type Output<T: Elem>;
 
-    fn dot<T: RealField, S1: Storage<T, D1>, S2: Storage<T, D2>>(
+    fn dot<T: DotElem, S1: Storage<T, D1>, S2: Storage<T, D2>>(
         left: &Array<T, D1, S1>,
         right: &Array<T, D2, S2>,
     ) -> Self::Output<T>;
@@ -465,15 +465,11 @@ impl<const N: usize> DotDim<Const<N>, Const<N>> for ShapeConstraint {
     type Output<T: Elem> = T;
 
     #[inline]
-    fn dot<T: RealField, S1: Storage<T, Const<N>>, S2: Storage<T, Const<N>>>(
+    fn dot<T: DotElem, S1: Storage<T, Const<N>>, S2: Storage<T, Const<N>>>(
         left: &Array<T, Const<N>, S1>,
         right: &Array<T, Const<N>, S2>,
     ) -> T {
-        let mut acc = T::ZERO;
-        for (&a, &b) in left.as_slice().iter().zip(right.as_slice().iter()) {
-            acc += a * b;
-        }
-        acc
+        T::dot(left.as_slice(), right.as_slice())
     }
 }
 
@@ -488,7 +484,7 @@ where
 {
     type Output<T: Elem> = Array<T, (D1, D3)>;
 
-    fn dot<T: RealField, S1: Storage<T, (D1, D2)>, S2: Storage<T, (D2, D3)>>(
+    fn dot<T: DotElem, S1: Storage<T, (D1, D2)>, S2: Storage<T, (D2, D3)>>(
         left: &Array<T, (D1, D2), S1>,
         right: &Array<T, (D2, D3), S2>,
     ) -> Array<T, (D1, D3)> {
@@ -509,7 +505,7 @@ where
 {
     type Output<T: Elem> = Array<T, D1>;
 
-    fn dot<T: RealField, S1: Storage<T, (D1, D2)>, S2: Storage<T, D2>>(
+    fn dot<T: DotElem, S1: Storage<T, (D1, D2)>, S2: Storage<T, D2>>(
         left: &Array<T, (D1, D2), S1>,
         right: &Array<T, D2, S2>,
     ) -> Array<T, D1> {
@@ -525,7 +521,7 @@ where
 impl DotDim<Dyn, Dyn> for ShapeConstraint {
     type Output<T: Elem> = Array<T, Dyn>;
 
-    fn dot<T: RealField, S1: Storage<T, Dyn>, S2: Storage<T, Dyn>>(
+    fn dot<T: DotElem, S1: Storage<T, Dyn>, S2: Storage<T, Dyn>>(
         left: &Array<T, Dyn, S1>,
         right: &Array<T, Dyn, S2>,
     ) -> Array<T, Dyn> {
