@@ -81,6 +81,7 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 - `m[0, 1]` is an element and `m[0]` a row. Both can be assigned, and trap outside the array. `for row in m` goes through the rows, and `m[1:]` is a `Slice` of them.
 - `+ - * /` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
 - `@`, `inverse`, and `cholesky` are for floats, and for at most two dimensions.
+- `v @ w` is `dot(v, w)`, for two vectors of one length. `v @ m` is an error, though NumPy allows it: for a square `m`, a mistyped `m @ v` would use the transpose without a word. Write `transpose(m) @ v`.
 - There are no blocks yet, such as `p[0:3, 3:6]`.
 
 ```python

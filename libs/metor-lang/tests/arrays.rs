@@ -291,6 +291,61 @@ def same(a: Mat3, b: Mat3) -> bool:
     }
 }
 
+/// `v @ w` is `dot(v, w)` to the bit: written out, as a kernel, at `f32`, at a
+/// size known later, and when an operand changes before the sum is used.
+#[test]
+fn a_product_of_vectors_is_their_dot() {
+    let source = "
+type Vec20 = Array[f64, Literal[20]]
+type Small = Array[f32, Literal[3]]
+
+def short(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
+    return [a @ b, dot(a, b)]
+def long(a: Vec20, b: Vec20) -> Array[f64, Literal[2]]:
+    return [a @ b, dot(a, b)]
+def single(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
+    x: Small = [f32(a[0]), f32(a[1]), f32(a[2])]
+    y: Small = [f32(b[0]), f32(b[1]), f32(b[2])]
+    return [f64(x @ y), f64(dot(x, y))]
+def product[N: int](a: Array[f64, N], b: Array[f64, N]) -> f64:
+    return a @ b
+def sized(a: Vec20, b: Vec20) -> Array[f64, Literal[2]]:
+    return [product(a, b), dot(a, b)]
+def clear(v: Mut[Vec3]) -> f64:
+    v[0] = 0.0
+    return 0.0
+def changed(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
+    c = copy(a)
+    return [c @ b + clear(c), dot(a, b) + 0.0]
+def chained(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
+    m = outer(a, b)
+    return [a @ (m @ b), dot(a, m @ b)]
+";
+    let mut host = compile(&[("test", source)], "test");
+    // The backends round differently in faer, but `@` and `dot` use the same one.
+    host.rounds();
+    let random = &mut Random(0xD1B5_4A32_D192_ED03);
+    for _ in 0..20 {
+        let (a, b) = (random.matrix::<20, 1>(), random.matrix::<20, 1>());
+        for (name, len) in [
+            ("short", 3),
+            ("single", 3),
+            ("changed", 3),
+            ("chained", 3),
+            ("long", 20),
+            ("sized", 20),
+        ] {
+            let args = [&a.as_flattened()[..len], &b.as_flattened()[..len]];
+            let ours = floats(&call(&mut host, name, &args, 2, 0));
+            assert_same(&ours[..1], &ours[1..], name);
+            if name == "short" {
+                let sum: f64 = args[0].iter().zip(args[1]).map(|(a, b)| a * b).sum();
+                assert_near(&ours[..1], &[sum], name);
+            }
+        }
+    }
+}
+
 #[test]
 fn only_the_kernels_a_program_calls_are_linked() {
     let size = |source: &str| {
@@ -314,6 +369,11 @@ fn bad_matrices_are_refused() {
     for (line, message) in [
         ("x = a @ b", "`@` does not work on `Mat3` and `Mat6`"),
         ("x = v @ a", "`@` does not work on `Vec3` and `Mat3`"),
+        (
+            "x = v @ b[0]",
+            "`@` does not work on `Vec3` and `Array[f64, Literal[6]]`",
+        ),
+        ("x: Vec3 = v @ v", "expected `Vec3`, found `f64`"),
         ("x = k @ k", "`@` does not work on `f64` and `f64`"),
         ("x = a * b", "`*` does not work on `Mat3` and `Mat6`"),
         ("x = a // a", "`//` does not work on `Mat3` and `Mat3`"),

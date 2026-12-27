@@ -237,7 +237,7 @@ impl<'db> Lower<'db> {
         })
     }
 
-    /// Lowers `m @ n` or `m @ v`.
+    /// Lowers `m @ n`, `m @ v`, or `v @ w`, which is `dot(v, w)`.
     pub(super) fn matmul(
         &mut self,
         left: &Value<'db>,
@@ -245,6 +245,13 @@ impl<'db> Lower<'db> {
         span: Span,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
+        if let Some((Ty::Float(float), [len])) = left.ty.numbers()
+            && left.ty == right.ty
+        {
+            let (float, len) = (*float, len.known().unwrap_or(1));
+            let sum = self.dot(float, len, left, right);
+            return Value::scalar(Ty::Float(float), sum);
+        }
         let element = element_of(&left.ty);
         let shapes = (shape(&left.ty), shape(&right.ty));
         let (float, [rows, inner], cols) = match (element, shapes) {
@@ -577,17 +584,17 @@ impl<'db> Lower<'db> {
         if left.ty != right.ty {
             return self.mismatch(args[1].value.span, &left.ty, &right.ty);
         }
-        Value::scalar(Ty::Float(float), self.dot(float, len, left, right))
+        Value::scalar(Ty::Float(float), self.dot(float, len, &left, &right))
     }
 
     /// The products of `len` pairs of elements, added in order.
-    fn dot(&mut self, float: Float, len: u32, left: Value<'db>, right: Value<'db>) -> mir::Expr {
+    fn dot(&mut self, float: Float, len: u32, left: &Value<'db>, right: &Value<'db>) -> mir::Expr {
         if len > MAX_UNROLLED {
             let ty = Ty::Array(Box::new(Ty::Float(float)), vec![Dim::Known(1)]);
-            let sum = self.product(float, &left, &right, [1, len, 1], ty, None);
+            let sum = self.product(float, left, right, [1, len, 1], ty, None);
             return load(float, place(&sum));
         }
-        let (left, right) = (place(&left), place(&right));
+        let (left, right) = (place(left), place(right));
         let at = |place: &Place, i| load(float, place.at(i * stride(float)));
         let product = |i| binary(Op::Mul, at(&left, i), at(&right, i));
         (1..len).fold(product(0), |sum, i| binary(Op::Add, sum, product(i)))
