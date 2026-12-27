@@ -164,6 +164,11 @@ pub enum FieldType {
         element: Box<FieldType>,
         len: u32,
     },
+    /// UTF-8 in `len` bytes, the last of which is a NUL, and so is all after
+    /// the text. This is Rust's `FrameStr`.
+    Text {
+        len: u32,
+    },
     /// An unsigned integer of `size` bytes. A host must not pass any value
     /// but a member's.
     Enum {

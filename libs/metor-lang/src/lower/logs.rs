@@ -12,6 +12,8 @@ use crate::types::is_quat;
 
 /// The most elements an array can have and be logged.
 const MAX_LOGGED: u32 = 16;
+/// The size of the longest text in a record.
+const MAX_TEXT: u32 = 128;
 /// Records start at a multiple of this, so that every field is aligned.
 const RECORD_ALIGN: u32 = 8;
 
@@ -57,7 +59,20 @@ impl<'db> Lower<'db> {
                     crate::types::count(dims).is_none_or(|len| len <= MAX_LOGGED)
                 }),
             };
-            if !value.ty.is_scalar() && !short {
+            // Text is copied, up to what a line has room for.
+            let ty = match (&value.ty, &value.kind) {
+                (Ty::Str, Kind::View(view)) => match *view.len.kind {
+                    M::Int(len) if len < i128::from(MAX_TEXT) => Some(len as u32 + 1),
+                    _ => Some(MAX_TEXT),
+                },
+                (Ty::FrameStr(size), _) => size.known().map(|size| size.min(MAX_TEXT)),
+                _ => None,
+            };
+            let ty = match ty {
+                Some(size) => Ty::FrameStr(Dim::Known(size)),
+                None => value.ty.clone(),
+            };
+            if !value.ty.is_scalar() && !short && !ty.is_text() {
                 if value.ty != Ty::Error {
                     let ty = value.ty.display(self.db);
                     self.error(at, format!("a `{ty}` cannot be logged"));
@@ -84,9 +99,16 @@ impl<'db> Lower<'db> {
                         }
                     }
                 }
+                // Its place may be worked out again once the record is there.
+                Kind::View(view) => {
+                    for index in &mut view.at.indices {
+                        index.index = self.once(index.index.clone());
+                    }
+                    view.len = self.once(view.len.clone());
+                }
                 _ => {}
             }
-            types.push(value.ty.clone());
+            types.push(ty);
             names.push((name.clone(), None));
             values.push((value, self.mark(), at));
         }

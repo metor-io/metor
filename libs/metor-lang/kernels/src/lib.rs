@@ -1,6 +1,6 @@
-//! Matrix kernels that `metor-lang` links into compiled WASM modules.
+//! Kernels for matrices, mathematics, and text that `metor-lang` links into compiled WASM modules.
 //!
-//! Implementations live in `kernels.rs`, declarations in `src/prelude.py`, and
+//! Implementations live in `kernels.rs` and `text.rs`, declarations in `src/prelude.py`, and
 //! linking constraints in `src/library.rs`.
 
 #![no_std]
@@ -11,6 +11,7 @@ use arena::Arena;
 
 mod arena;
 mod kernels;
+mod text;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {

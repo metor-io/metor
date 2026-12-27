@@ -14,13 +14,13 @@ use super::memory::{Access, Address, Fault, Memory};
 use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To, float_width, width};
 use crate::db::{Def, Instance, Project};
 use crate::entry::{LOG_HEADER, LOG_SIZE, record};
-use crate::kernels;
 use crate::link::log_site;
 use crate::lower::lower;
 use crate::manifest::Manifest;
 use crate::mir::{Borrow, Callee, Function, Local, Note, Scalar, Site, Stmt};
 use crate::native::STACK_OVERFLOW;
 use crate::types::Float;
+use crate::{kernels, text};
 
 /// Why a call did not return.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,11 +266,95 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         }
     }
 
+    /// Calls one of the kernels for text, if `name` is one. Each checks all that
+    /// the kernel reads and writes.
+    fn text_kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Option<Value>>, Stop> {
+        let int = |i: usize| args[i].raw.at;
+        let mut read = |i: usize, len: u64| -> Result<Vec<u8>, Stop> {
+            let mut bytes = Vec::with_capacity(len as usize);
+            for at in 0..len {
+                let byte = self.memory.read(args[i].raw.offset(at), 1)?;
+                bytes.push(byte.at as u8);
+            }
+            Ok(bytes)
+        };
+        let usize_ = |x: usize| Some(Some(Value::new(32, x as u64)));
+        if name == "text_len" {
+            let bytes = read(0, int(1))?;
+            // SAFETY: `bytes` is borrowed for the call.
+            return Ok(usize_(unsafe {
+                text::text_len(bytes.as_ptr(), bytes.len())
+            }));
+        }
+        if name.starts_with("parse_") {
+            let s = read(1, int(2))?;
+            let Some((value, found)) = text::call_parse(name, &s) else {
+                return Ok(None);
+            };
+            self.memory.fill(args[0].raw, &value)?;
+            return Ok(Some(Some(Value::new(1, found.into()))));
+        }
+        if !name.starts_with("write_") {
+            return Ok(None);
+        }
+        let size = int(args.len() - 1);
+        let room = size.saturating_sub(1);
+        let before = int(1).min(room);
+        if name == "write_end" {
+            let mut bytes = read(0, before)?;
+            bytes.resize(size as usize, 0xAA);
+            // SAFETY: `bytes` is borrowed for the call, and has `size` bytes.
+            unsafe { text::write_end(bytes.as_mut_ptr(), int(1) as usize, bytes.len()) };
+            self.memory.fill(args[0].raw, &bytes)?;
+            return Ok(Some(None));
+        }
+        let mut bytes = vec![0; size as usize];
+        let (out, len) = (bytes.as_mut_ptr(), int(1) as usize);
+        let style = args.len() - 4;
+        let (fill, width) = (int(style) as u32, int(style + 1) as usize);
+        let (style, size) = (int(style + 2) as u32, bytes.len());
+        // SAFETY: `bytes` and `s` are borrowed for the calls, and `bytes` has
+        // `size` bytes.
+        let after = unsafe {
+            match name {
+                "write_text" => {
+                    let s = read(2, int(3))?;
+                    text::write_text(out, len, s.as_ptr(), s.len(), fill, width, style, size)
+                }
+                "write_number_f32" => {
+                    let x = f32::from_bits(int(2) as u32);
+                    text::write_number_f32(out, len, x, fill, width, style, size)
+                }
+                "write_number_f64" => {
+                    let x = f64::from_bits(int(2));
+                    text::write_number_f64(out, len, x, fill, width, style, size)
+                }
+                "write_number_i64" => {
+                    let x = int(2).cast_signed();
+                    text::write_number_i64(out, len, x, fill, width, style, size)
+                }
+                "write_number_u64" => {
+                    text::write_number_u64(out, len, int(2), fill, width, style, size)
+                }
+                _ => return Ok(None),
+            }
+        };
+        let new = before..(after as u64).min(room);
+        if new.start < new.end {
+            let bytes = &bytes[new.start as usize..new.end as usize];
+            self.memory.fill(args[0].raw.offset(new.start), bytes)?;
+        }
+        Ok(usize_(after))
+    }
+
     /// Calls one of `nox`'s matrix kernels on copied buffers with checked bounds.
     fn kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
         let bits: Vec<u64> = args.iter().map(|arg| arg.raw.at).collect();
         if let Some(result) = kernels::call_math(name, &bits) {
             return Ok(Some(Value::new(args[0].bits, result)));
+        }
+        if let Some(result) = self.text_kernel(name, args)? {
+            return Ok(result);
         }
         let Some((what, number)) = name.rsplit_once('_') else {
             return Err(Stop::Extern(name.into()));

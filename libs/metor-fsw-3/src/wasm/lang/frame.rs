@@ -122,6 +122,7 @@ struct Leaf<'a> {
     prim: PrimType,
     shape: Vec<u64>,
     members: &'a [(String, u64)],
+    is_text: bool,
 }
 
 impl Leaf<'_> {
@@ -137,6 +138,9 @@ impl Leaf<'_> {
             name: self.path.clone(),
             metadata: Default::default(),
         };
+        if self.is_text {
+            return metadata.with_string();
+        }
         // Readers look a variant up by its position.
         let ordered = (0..).zip(self.members).all(|(i, (_, value))| i == *value);
         if self.members.is_empty() || !ordered {
@@ -164,6 +168,7 @@ fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Ve
             prim,
             shape,
             members,
+            is_text: matches!(ty, FieldType::Text { .. }),
         });
     };
     match ty {
@@ -175,6 +180,7 @@ fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Ve
             let shape = shape.iter().map(|n| u64::from(*n)).collect();
             leaf(prim(element), shape, &[]);
         }
+        FieldType::Text { len } => leaf(PrimType::U8, vec![u64::from(*len)], &[]),
         FieldType::Enum { size, members } => {
             let prim = match size {
                 1 => PrimType::U8,

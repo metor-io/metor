@@ -56,7 +56,6 @@ pub(crate) enum ExprKind {
     Int(i128),
     Float(Real),
     Bool(bool),
-    /// Text, which can only be logged.
     Str(String),
     Bytes(Vec<u8>),
     None,
@@ -74,6 +73,12 @@ pub(crate) enum ExprKind {
     Not(Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
     Compare(CompareOp, Box<Expr>, Box<Expr>),
+    /// `part in whole`, or `part not in whole` when `negated`.
+    In {
+        part: Box<Expr>,
+        whole: Box<Expr>,
+        negated: bool,
+    },
     /// `x is None`, or `x is not None` when `negated`.
     IsNone {
         value: Box<Expr>,
@@ -1091,6 +1096,13 @@ impl Lower {
                 negated: *op == ast::CmpOp::IsNot,
             });
         }
+        if let ast::CmpOp::In | ast::CmpOp::NotIn = op {
+            return Some(ExprKind::In {
+                part: self.boxed(&c.left),
+                whole: self.boxed(right),
+                negated: *op == ast::CmpOp::NotIn,
+            });
+        }
         let op = match op {
             ast::CmpOp::Eq => CompareOp::Eq,
             ast::CmpOp::NotEq => CompareOp::Ne,
@@ -1098,10 +1110,7 @@ impl Lower {
             ast::CmpOp::LtE => CompareOp::Le,
             ast::CmpOp::Gt => CompareOp::Gt,
             ast::CmpOp::GtE => CompareOp::Ge,
-            _ => {
-                self.error(c, "`in` is not supported yet");
-                return None;
-            }
+            _ => return None,
         };
         Some(ExprKind::Compare(
             op,

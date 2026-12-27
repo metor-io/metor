@@ -411,7 +411,7 @@ fn is_valid(frame: &Frame, bytes: &[u8]) -> bool {
 
 fn is_valid_at(ty: &FieldType, bytes: &[u8], at: usize) -> bool {
     match ty {
-        FieldType::Scalar(_) | FieldType::Tensor { .. } => true,
+        FieldType::Scalar(_) | FieldType::Tensor { .. } | FieldType::Text { .. } => true,
         FieldType::Bool => bytes[at] < 2,
         FieldType::Enum { size, members } => {
             let bytes = &bytes[at..at + *size as usize];
@@ -445,6 +445,7 @@ fn size_of(ty: &FieldType) -> usize {
             size_of(&FieldType::Scalar(element.clone())) * count as usize
         }
         FieldType::Bool => 1,
+        FieldType::Text { len } => *len as usize,
         FieldType::Enum { size, .. } | FieldType::Struct { size, .. } => *size as usize,
         FieldType::Array { element, len } => size_of(element) * *len as usize,
     }

@@ -99,9 +99,9 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             Mode::Init => Borrow::Out(size),
         });
         let kind = match &param.ty {
-            Ty::Slice(element) => {
+            ty if ty.is_view() => {
                 lower.local(Local::Scalar(USIZE));
-                let stride = lower.size(element).size;
+                let stride = lower.stride(ty);
                 lower.borrows.pop();
                 lower.borrows.extend([Borrow::View(stride), Borrow::None]);
                 RootKind::View
@@ -635,6 +635,12 @@ impl<'db> Lower<'db> {
                 *place = self.snapshot(mark, place.clone(), &value.ty);
                 *owned = true;
             }
+            Kind::View(view) => {
+                for index in view.at.indices.iter_mut().rev() {
+                    self.settle_expr(mark, &mut index.index);
+                }
+                self.settle_expr(mark, &mut view.len);
+            }
             _ => {}
         }
     }
@@ -808,6 +814,11 @@ impl<'db> Lower<'db> {
             let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
             let tag = Stmt::Assign(to.at(union_tag(self.db, all)), tag);
             return self.out.push(tag);
+        } else if let Ty::FrameStr(size) = ty
+            && value.ty != *ty
+            && value.ty.is_text()
+        {
+            return self.store_text(to, size, value, span);
         } else if value.ty != *ty {
             self.mismatch(span, ty, &value.ty);
             return;
@@ -1043,7 +1054,7 @@ impl<'db> Lower<'db> {
                 };
             }
             Ty::Option(_) if param.is_some() => value.kind = Kind::Nullable(*local),
-            Ty::Slice(_) => {
+            ty if ty.is_view() => {
                 value.kind = Kind::View(View {
                     at: Place::local(*local),
                     len: expr(USIZE, M::Load(Place::local(local + 1))),

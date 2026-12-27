@@ -229,6 +229,10 @@ impl<'db> Lower<'db> {
         let before = self.events.len();
         let receiver = self.loc(base);
         match &receiver.value.ty {
+            ty if ty.is_text() => {
+                let receiver = (receiver, base.span, before);
+                self.text_method(receiver, name, args, span, want, to)
+            }
             ty if BYTES_METHODS.contains(&name) && self.is_bytes(ty) => {
                 let def = self.prelude(&format!("_Bytes.{name}"));
                 self.invoke(
@@ -268,7 +272,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Calls `def`, on `receiver` if it is a method.
-    fn invoke(
+    pub(super) fn invoke(
         &mut self,
         def: Def<'db>,
         receiver: Option<(Loc<'db>, Span, usize)>,
@@ -287,7 +291,7 @@ impl<'db> Lower<'db> {
         let mut call = Call {
             name,
             // Only a call that returns a view can borrow for longer than it runs.
-            lends: matches!(sig.returns, Ty::Slice(_)),
+            lends: sig.returns.is_view(),
             changes: can_change(&sig.params),
             passed: Vec::new(),
             mutable: Vec::new(),
@@ -298,7 +302,7 @@ impl<'db> Lower<'db> {
             && let Some((this, rest)) = params.split_first()
         {
             params = rest;
-            if let Ty::Slice(_) = this.ty {
+            if this.ty.is_view() {
                 if let Some(view) = self.coerce_at(receiver.value, &this.ty, at, before) {
                     self.pass_view(&mut call, view);
                 }
@@ -331,7 +335,7 @@ impl<'db> Lower<'db> {
                 ..Value::none()
             };
         };
-        if let Ty::Slice(_) = ty {
+        if ty.is_view() {
             let view = self.new_view(Label::Temp, &ty);
             let load = |ty, place| expr(ty, M::Load(place));
             self.out.push(Stmt::Point {
@@ -469,7 +473,7 @@ impl<'db> Lower<'db> {
             call.passed.push((Arg::Value(value), self.mark(), None));
             return;
         }
-        if let Ty::Slice(_) = ty {
+        if ty.is_view() {
             if let Some(view) = self.view(arg, ty) {
                 self.pass_view(call, view);
             }

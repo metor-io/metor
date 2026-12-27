@@ -108,6 +108,12 @@ pub(crate) enum Ty<'db> {
     /// A borrowed view of any number of elements. It can only be a parameter,
     /// a local, or a result.
     Slice(Box<Ty<'db>>),
+    /// A borrowed view of UTF-8.
+    Str,
+    /// UTF-8 in this many bytes, the last of which is a NUL, and so is all
+    /// after the text. A frame from Rust can break this, so what is not text
+    /// ends it when it is read.
+    FrameStr(Dim),
     Struct(Def<'db>),
     Enum(Def<'db>),
     /// A type parameter, while checking the generic function it belongs to.
@@ -135,6 +141,15 @@ impl<'db> Ty<'db> {
             Ty::Enum(def) => Scalar::Int(class(db, *def).repr()),
             _ => return None,
         })
+    }
+
+    /// Whether it is only an address and a length, which borrow something.
+    pub(crate) fn is_view(&self) -> bool {
+        matches!(self, Ty::Slice(_) | Ty::Str)
+    }
+
+    pub(crate) fn is_text(&self) -> bool {
+        matches!(self, Ty::Str | Ty::FrameStr(_))
     }
 
     pub(crate) fn is_number(&self) -> bool {
@@ -192,6 +207,8 @@ impl<'db> Ty<'db> {
                 format!("FixedList[{}, {}]", element.display(db), n.display())
             }
             Ty::Slice(element) => format!("Slice[{}]", element.display(db)),
+            Ty::Str => "str".into(),
+            Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
             Ty::Tuple(all) => {
                 let all: Vec<_> = all.iter().map(|ty| ty.display(db)).collect();
                 format!("tuple[{}]", all.join(", "))
@@ -245,7 +262,7 @@ impl<'db> Param<'db> {
     /// Whether a view the function returns could look into this argument.
     pub(crate) fn is_borrow(&self, db: &'db dyn Database) -> bool {
         match self.mode {
-            Mode::Read => !self.ty.is_copy(db) || matches!(self.ty, Ty::Slice(_)),
+            Mode::Read => !self.ty.is_copy(db) || self.ty.is_view(),
             Mode::Borrow | Mode::Mut => true,
             Mode::Own | Mode::Init => false,
         }
@@ -363,7 +380,9 @@ impl<'db> Reader<'_, 'db> {
     /// Reads a type that something else holds, so it cannot be a view.
     fn stored(&mut self, expr: &Expr) -> Ty<'db> {
         match self.ty(expr) {
-            Ty::Slice(_) => self.error(expr.span, "only a parameter, local, or result can borrow"),
+            ty if ty.is_view() => {
+                self.error(expr.span, "only a parameter, local, or result can borrow")
+            }
             ty => ty,
         }
     }
@@ -475,6 +494,7 @@ impl<'db> Reader<'_, 'db> {
             "f32" => Ty::Float(Float::F32),
             "f64" => F64,
             "bool" => Ty::Bool,
+            "str" => Ty::Str,
             "Timestamp" => Ty::Timestamp,
             "int" => self.error(
                 span,
@@ -503,6 +523,7 @@ impl<'db> Reader<'_, 'db> {
                     (element, Some(len)) => Ty::FixedList(Box::new(element), len),
                 }
             }
+            ("FrameStr", [len]) => self.len(len).map_or(Ty::Error, Ty::FrameStr),
             ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
             // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
             ("Matrix", [element, dims @ ..]) if dims.len() == 2 => self.array(span, element, dims),
@@ -869,7 +890,7 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
         Ty::Int(Int::Usize) => Some("`usize` has no fixed size; use `u32` or `u64`".into()),
         Ty::Array(element, _) => unshareable(db, element),
         Ty::Option(_) => Some("a frame cannot hold an optional value".into()),
-        Ty::Union(_) | Ty::FixedList(..) | Ty::Tuple(_) | Ty::Slice(_) => {
+        Ty::Union(_) | Ty::FixedList(..) | Ty::Tuple(_) | Ty::Slice(_) | Ty::Str => {
             Some(format!("a frame cannot hold a `{}` yet", ty.display(db)))
         }
         Ty::Struct(def) if class(db, *def).kind == ClassKind::State => {
@@ -945,7 +966,7 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
             if ty == Ty::None {
                 reader.error(field.span, "a field cannot be only `None`");
             }
-            if let Ty::Slice(_) = ty {
+            if ty.is_view() {
                 reader.error(field.span, "a struct cannot store a borrow");
             }
             if head.kind == ClassKind::Plain && field.default.is_some() {
@@ -1236,7 +1257,11 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
             }
         }
         // Address (8 bytes on all targets) + u32 length + 4 bytes padding.
-        Ty::Slice(_) => Size { size: 16, align: 8 },
+        Ty::Slice(_) | Ty::Str => Size { size: 16, align: 8 },
+        Ty::FrameStr(len) => Size {
+            size: len.known().unwrap_or(1),
+            align: 1,
+        },
         Ty::Struct(def) => {
             let layout = layout(db, *def);
             if layout.recursive {
@@ -1340,7 +1365,7 @@ pub(crate) fn bound_types<'db>(
     for expr in all {
         match read_type(db, def.file(db), &[], expr, errors) {
             Ty::Error => {}
-            ty if matches!(ty, Ty::None | Ty::Slice(_)) => errors.push(Error {
+            ty if ty == Ty::None || ty.is_view() => errors.push(Error {
                 span: expr.span,
                 message: format!("a type parameter cannot be `{}`", ty.display(db)),
             }),
@@ -1377,7 +1402,7 @@ impl<'db> Matcher<'_, 'db> {
     pub(crate) fn ty(&mut self, expr: &Expr, ty: &Ty<'db>) {
         match &expr.kind {
             ExprKind::Name(name) => {
-                let usable = !matches!(ty, Ty::None | Ty::Error | Ty::Slice(_));
+                let usable = !matches!(ty, Ty::None | Ty::Error) && !ty.is_view();
                 for (param, bound, arg) in &mut self.known {
                     if param == name && usable && arg.is_none() && **bound != Bound::Size {
                         *arg = Some(GenericArg::Type(ty.clone()));
@@ -1416,6 +1441,7 @@ impl<'db> Matcher<'_, 'db> {
                         self.ty(element, e);
                         self.size(len, n);
                     }
+                    ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
                     ("Slice", [element], Ty::Array(e, dims)) => {
                         self.ty(element, &Ty::row(e, dims));
                     }

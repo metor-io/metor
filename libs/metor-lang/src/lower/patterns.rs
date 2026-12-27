@@ -1,7 +1,7 @@
 //! Lowers `match`.
 
 use super::{Aside, Flow, Kind, Lower, M, Value, bool_, expr, not, payload};
-use crate::borrow::Event;
+use crate::borrow::{Event, Path};
 use crate::db::{Def, resolve};
 use crate::mir::{self, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, Case, ClassKind, CompareOp, ExprKind, Head, Pattern, PatternKind, Span};
@@ -24,6 +24,8 @@ enum Shape<'db> {
 struct Asked<'db> {
     /// All of these must hold. Later ones may read what earlier ones check.
     tests: Vec<mir::Expr>,
+    /// These also hold wherever any of `tests` is tried.
+    given: Vec<mir::Expr>,
     names: Vec<(String, Value<'db>, Span)>,
 }
 
@@ -37,6 +39,22 @@ impl<'db> Lower<'db> {
             let message = format!("a `{}` cannot be matched", value.ty.display(self.db));
             self.error(subject.span, message);
             return;
+        }
+        if let Ty::FrameStr(_) = value.ty {
+            // So that not every case has to work out where the text ends.
+            let before = self.events.len();
+            let Some(view) = self.coerce_at(value, &Ty::Str, subject.span, before) else {
+                return;
+            };
+            value = Value {
+                ty: Ty::Str,
+                kind: Kind::View(view),
+                path: None,
+            };
+        }
+        if let Kind::View(view) = &value.kind {
+            self.events
+                .push(Event::Read(Path::root(view.root), subject.span));
         }
         if let Kind::Scalar(scalar) = value.kind {
             value.kind = Kind::Scalar(self.once(scalar));
@@ -222,7 +240,10 @@ impl<'db> Lower<'db> {
                 let mut covered = Vec::new();
                 let mut any: Option<mir::Expr> = None;
                 for one in all {
-                    let mut asks = Asked::default();
+                    let mut asks = Asked {
+                        given: [&asked.given[..], &asked.tests[..]].concat(),
+                        ..Asked::default()
+                    };
                     covered.extend(self.ask(one, value, &mut asks));
                     if let Some((_, _, span)) = asks.names.first() {
                         self.error(*span, "a name inside `|` is not supported yet");
@@ -390,6 +411,11 @@ impl<'db> Lower<'db> {
     ) -> Vec<Shape<'db>> {
         let present = self.is_some(value);
         let value = self.inside(value);
+        if value.ty.is_text() {
+            asked.tests.extend(present);
+            self.ask_text(literal, value, asked);
+            return Vec::new();
+        }
         let ty = &value.ty;
         let wanted = self.scalar_literal(literal, ty);
         // An optional scalar parameter is read through its pointer.
@@ -413,6 +439,31 @@ impl<'db> Lower<'db> {
         let test = M::Compare(CompareOp::Eq, found, wanted);
         asked.tests.push(expr(Scalar::Bool, test));
         shape
+    }
+
+    /// Compares text with a literal, but only once the tests before this hold:
+    /// until then the text may not be there.
+    fn ask_text(&mut self, literal: &syntax::Expr, value: Value<'db>, asked: &mut Asked<'db>) {
+        let ExprKind::Str(_) = literal.kind else {
+            self.error(literal.span, "a case for text is text in quotes");
+            return;
+        };
+        let matched = Place::local(self.local(Local::Scalar(Scalar::Bool)));
+        self.out.push(Stmt::Assign(matched.clone(), bool_(false)));
+        let given = asked.given.iter().chain(&asked.tests).cloned();
+        let given = given.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
+        let ((), compare) = self.aside(|l| {
+            let wanted = l.value(literal, Some(&Ty::Str), None);
+            if let Some(same) = l.same_text(value, wanted, [literal.span; 2]) {
+                l.out.push(Stmt::Assign(matched.clone(), same));
+            }
+        });
+        self.push_if(
+            given.unwrap_or_else(|| bool_(true)),
+            compare,
+            Aside::default(),
+        );
+        asked.tests.push(expr(Scalar::Bool, M::Load(matched)));
     }
 
     /// Lowers a pattern's literal, or reports that it is not one.

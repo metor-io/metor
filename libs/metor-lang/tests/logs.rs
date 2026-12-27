@@ -138,7 +138,6 @@ fn bad_calls_are_refused() {
         ("log.info(\"a\", b=b)", "a `Mat6` cannot be logged"),
         ("log.info(\"a\", o=o)", "a `Vec3 | None` cannot be logged"),
         ("log.shout(\"a\")", "`log` has no `shout`"),
-        ("y = \"text\"", "text can only be logged"),
         (
             "log.info(f\"{x}\")",
             "text is not formatted here; log values by name, as in `log.info(\"spinning\", rate=rate)`",
@@ -192,4 +191,60 @@ def outer() -> None:
     let ints = |bytes: &[u8]| -> Vec<u8> { bytes[4..].iter().copied().step_by(4).collect() };
     let got: Vec<_> = records.iter().map(|(_, bytes)| ints(bytes)).collect();
     assert_eq!(got, [vec![1], vec![5], vec![2, 6, 0]]);
+}
+
+const TEXT: &str = r#"
+from typing import Literal
+
+def note(s: str, name: FrameStr[Literal[8]], long: FrameStr[Literal[300]]) -> None:
+    log.info("text", s=s, name=name, long=long, known="abc"[1:], cut=s[:len(s) // 2])
+"#;
+
+#[test]
+fn a_record_holds_the_start_of_text() {
+    let mut host = compile(&[("test", TEXT)], "test");
+    let long = ["é".repeat(100), "x".repeat(127), "ab".into(), String::new()];
+    for text in long {
+        let at = host.put(if text.is_empty() {
+            b"\0"
+        } else {
+            text.as_bytes()
+        });
+        let name = host.put(b"SAFE\0\0\0\0");
+        let mut bytes = text.clone().into_bytes();
+        bytes.resize(300, 0);
+        let long = host.put(&bytes);
+        let args = [at, text.len() as u32, name, long].map(|x| Val::I32(x as i32));
+        let half = text.len() / 2;
+        if !text.is_char_boundary(half) {
+            assert!(host.call("note", &args).is_err());
+            continue;
+        }
+        host.call("note", &args).expect("no trap");
+        let (records, _) = drain(&mut host);
+        let site = &host.manifest.log.as_ref().expect("it logs").sites[0];
+        let found = site.fields.iter().map(|field| match &field.value {
+            LogValue::At(at, FieldType::Text { len }) => {
+                let bytes = &records[0].1[*at as usize..][..*len as usize];
+                let text = bytes.split(|byte| *byte == 0).next().expect("a NUL");
+                (*len, String::from_utf8(text.to_vec()).expect("text"))
+            }
+            other => panic!("{other:?}"),
+        });
+        let mut end = text.len().min(127);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = text[..end].to_string();
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [
+                (128, cut.clone()),
+                (8, "SAFE".into()),
+                (128, cut),
+                (3, "bc".into()),
+                (128, text[..half].into()),
+            ]
+        );
+    }
 }

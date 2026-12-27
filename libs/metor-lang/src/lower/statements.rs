@@ -120,7 +120,7 @@ impl<'db> Lower<'db> {
             None
         } else if self.scalar_of(&returns).is_some() {
             Some(self.scalar(value, &returns))
-        } else if let Ty::Slice(_) = returns {
+        } else if returns.is_view() {
             if let Some(view) = self.view(value, &returns) {
                 self.events.push(Event::Give(view.root, value.span));
                 let address = expr(Scalar::Address, M::Address(view.at));
@@ -171,7 +171,9 @@ impl<'db> Lower<'db> {
             // Only construct in-place outside loops; inside a loop a reused
             // stack slot may still be borrowed by a view read in `value`.
             (None, Some(ty))
-                if self.loops.is_empty() && !matches!(ty, Ty::None | Ty::Slice(_) | Ty::Error) =>
+                if self.loops.is_empty()
+                    && !matches!(ty, Ty::None | Ty::Error)
+                    && !ty.is_view() =>
             {
                 let place = self.temp(&ty);
                 let present = self.lower_into(value, &ty, &place);
@@ -350,7 +352,7 @@ impl<'db> Lower<'db> {
         }
         self.flow.assigned.insert(var);
         let Var { local, root, .. } = self.vars[var];
-        if let Ty::Slice(_) = ty {
+        if ty.is_view() {
             if let Some(view) = self.coerce(value, &ty, value_span) {
                 self.set_view(local, root, view);
             }
@@ -378,7 +380,7 @@ impl<'db> Lower<'db> {
         value_span: Span,
     ) {
         let ty = declared.unwrap_or_else(|| value.ty.clone());
-        if let Ty::Slice(_) = ty {
+        if ty.is_view() {
             let local = self.local(Local::Pointer);
             self.local(Local::Scalar(USIZE));
             self.declare(name, span, ty.clone(), Place::local(local));
@@ -421,7 +423,7 @@ impl<'db> Lower<'db> {
 
     pub(super) fn declare(&mut self, name: &str, span: Span, ty: Ty<'db>, place: Place) {
         let kind = match ty {
-            Ty::Slice(_) => RootKind::View,
+            _ if ty.is_view() => RootKind::View,
             _ => RootKind::Owned,
         };
         let root = self.root(Label::Var(name.into()), &ty, kind);

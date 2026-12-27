@@ -42,7 +42,7 @@ impl<'db> Lower<'db> {
             ExprKind::Error => Value::error(),
             ExprKind::None => Value::none(),
             ExprKind::Bytes(bytes) => self.byte_literal(bytes, want, to, e.span),
-            ExprKind::Str(_) => self.error(e.span, "text can only be logged"),
+            ExprKind::Str(text) => self.text_literal(text, want, to, e.span),
             ExprKind::Bool(value) => Value::scalar(Ty::Bool, bool_(*value)),
             ExprKind::Int(value) => self.int_literal(*value, want, e.span),
             ExprKind::Float(value) => match want {
@@ -73,6 +73,11 @@ impl<'db> Lower<'db> {
             }
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, e.span, want, to),
             ExprKind::Compare(op, a, b) => self.compare(*op, a, b, e.span),
+            ExprKind::In {
+                part,
+                whole,
+                negated,
+            } => self.contains(part, whole, *negated, e.span),
             ExprKind::IsNone { value, negated } => self.is_none(value, *negated, e.span),
             ExprKind::And(a, b) => self.logical(a, b, true),
             ExprKind::Or(a, b) => self.logical(a, b, false),
@@ -198,6 +203,9 @@ impl<'db> Lower<'db> {
             let Some(ty) = ty else {
                 return l.value(value, None, None);
             };
+            if ty == Ty::Str {
+                return l.value(value, Some(&ty), None);
+            }
             if matches!(ty, Ty::Slice(_)) {
                 return l.error(value.span, "a constant cannot be a `Slice`");
             }
@@ -315,6 +323,8 @@ impl<'db> Lower<'db> {
                 want.or_else(|| l.bare_type(e, element_of(other)))
             }
             None if fills => want.filter(|_| !product).cloned(),
+            // Text to compare with need not fit where the other is.
+            Some(Ty::FrameStr(_)) => Some(Ty::Str),
             Some(other) => Some(element(other)),
             None if b_fills => want.map(element),
             // In `k * v`, wanting an array says nothing about the scalar, unless
@@ -472,6 +482,10 @@ impl<'db> Lower<'db> {
         {
             return value;
         }
+        if op == BinaryOp::Add && left.ty.is_text() && right.ty.is_text() {
+            let message = "text does not join with `+`; write `f\"{a}{b}\"`";
+            return self.error(span, message);
+        }
         let (a, b) = (left.ty.clone(), right.ty.clone());
         if a.numbers().is_some() || b.numbers().is_some() {
             if let Some(value) = self.elementwise(op, left, right, span, to) {
@@ -604,6 +618,16 @@ impl<'db> Lower<'db> {
             return Value::error();
         }
         let ordered = !matches!(op, CompareOp::Eq | CompareOp::Ne);
+        if left.ty.is_text() && right.ty.is_text() {
+            if ordered {
+                return self.error(span, "text has no order here; it compares with `==`");
+            }
+            let Some(same) = self.same_text(left, right, [a.span, b.span]) else {
+                return Value::error();
+            };
+            let same = if op == CompareOp::Eq { same } else { not(same) };
+            return Value::scalar(Ty::Bool, same);
+        }
         // Arrays have to be of one length, so they compare as any others do.
         let is_array = |ty: &Ty<'db>| matches!(ty, Ty::Array(..));
         if !ordered
@@ -661,16 +685,20 @@ impl<'db> Lower<'db> {
                     && !layout(self.db, *def).recursive
                     && fields.all(|field| self.has_equality(&field.ty))
             }
+            Ty::FrameStr(_) => true,
             ty => ty.is_scalar(),
         }
     }
 
     /// Compares two values part by part, which skips any padding.
-    pub(super) fn equal(&self, ty: &Ty<'db>, a: &Place, b: &Place) -> mir::Expr {
+    pub(super) fn equal(&mut self, ty: &Ty<'db>, a: &Place, b: &Place) -> mir::Expr {
         if let Some(scalar) = self.scalar_of(ty) {
             let load = |place: &Place| expr(scalar, M::Load(place.clone()));
             let same = M::Compare(CompareOp::Eq, load(a), load(b));
             return expr(Scalar::Bool, same);
+        }
+        if let Ty::FrameStr(_) = ty {
+            return self.equal_text(ty, a, b);
         }
         let parts: Vec<(Ty<'db>, u32)> = match ty {
             Ty::Array(element, dims) => {
@@ -730,9 +758,7 @@ impl<'db> Lower<'db> {
         if types.contains(&Ty::Error) {
             return Value::error();
         }
-        let bad = types
-            .iter()
-            .position(|ty| matches!(ty, Ty::None | Ty::Slice(_)));
+        let bad = types.iter().position(|ty| *ty == Ty::None || ty.is_view());
         if let Some(bad) = bad {
             let message = format!("a tuple cannot hold a `{}`", types[bad].display(self.db));
             return self.error(parts[bad].span, message);
@@ -753,7 +779,7 @@ impl<'db> Lower<'db> {
         orelse: &syntax::Expr,
         want: Option<&Ty<'db>>,
     ) -> Value<'db> {
-        if let Some(ty @ Ty::Slice(_)) = want {
+        if let Some(ty) = want.filter(|ty| ty.is_view()) {
             return self.view_either(test, then, orelse, ty);
         }
         let cond = self.condition(test);

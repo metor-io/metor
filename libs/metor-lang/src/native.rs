@@ -11,9 +11,9 @@
 //! counterparts.
 
 #[cfg(feature = "run")]
-use crate::kernels;
-#[cfg(feature = "run")]
 use crate::manifest::Manifest;
+#[cfg(feature = "run")]
+use crate::{kernels, text};
 
 /// Symbol name exporting the embedded [`Manifest`]:
 /// an 8-byte little-endian `u64` byte length followed by UTF-8 JSON bytes.
@@ -169,7 +169,7 @@ fn kernel(name: &str) -> Option<*const ()> {
         "inverse_f64" => kernels::inverse_f64 as *const (),
         "cholesky_f32" => kernels::cholesky_f32 as *const (),
         "cholesky_f64" => kernels::cholesky_f64 as *const (),
-        _ => return kernels::math(name),
+        _ => return kernels::math(name).or_else(|| text::find(name)),
     })
 }
 

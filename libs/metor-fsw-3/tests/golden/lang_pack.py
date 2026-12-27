@@ -48,10 +48,10 @@ class Mixed(Record):
     _name = "mixed"
     _kind = "frame"
     _pack = PACK
-    _fields = {"phase": "u8", "count": "i32", "rate": "f64[3]", "css": "f64[2]", "point.x": "f32", "point.on": "u8"}
+    _fields = {"phase": "u8", "count": "i32", "rate": "f64[3]", "css": "f64[2]", "point.x": "f32", "point.on": "u8", "name": "u8[8]"}
 
-    def __init__(self, *, phase: Field[Literal["u8"]] | None = None, count: Field[Literal["i32"]] | None = None, rate: Field[Literal["f64[3]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, css: Field[Literal["f64[2]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, point: Field[Literal["{on:u8,x:f32}"]] | None = None) -> None:
-        super().__init__(**{"phase": phase, "count": count, "rate": rate, "css": css, "point": point})
+    def __init__(self, *, phase: Field[Literal["u8"]] | None = None, count: Field[Literal["i32"]] | None = None, rate: Field[Literal["f64[3]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, css: Field[Literal["f64[2]"]] | Mapping[int, Field[Literal["f64"]] | Calibrated] | None = None, point: Field[Literal["{on:u8,x:f32}"]] | None = None, name_: Field[Literal["u8[8]"]] | Mapping[int, Field[Literal["u8"]]] | None = None) -> None:
+        super().__init__(**{"phase": phase, "count": count, "rate": rate, "css": css, "point": point, "name": name_})
 
 
 class MixedPort(OutPort[Mixed]):
@@ -74,6 +74,10 @@ class MixedPort(OutPort[Mixed]):
     @property
     def point(self) -> MixedPort_point:
         return MixedPort_point(self, "point", "{on:u8,x:f32}")
+
+    @property
+    def name_(self) -> ArrayField[Literal["u8[8]"], Field[Literal["u8"]]]:
+        return ArrayField(self, "name", "u8[8]")
 
 
 class MixedPort_point(Field[Literal["{on:u8,x:f32}"]]):
@@ -149,8 +153,8 @@ class Configured(System):
     _ty = "configured"
     _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
 
-    def __init__(self, *, count: int, phase: str = "SAFE", rate: list[float] = _UNSET) -> None:
-        super().__init__({}, {"count": count, "phase": phase, "rate": [1.0, 2.0, 3.0] if rate is _UNSET else rate})
+    def __init__(self, *, count: int, name: str = "imu", phase: str = "SAFE", rate: list[float] = _UNSET) -> None:
+        super().__init__({}, {"count": count, "name": name, "phase": phase, "rate": [1.0, 2.0, 3.0] if rate is _UNSET else rate})
 
     imu: ImuPort
     log: OutPort[LogEvent]

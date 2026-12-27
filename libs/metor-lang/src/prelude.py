@@ -60,6 +60,34 @@ def inverse[T: (f32, f64), N: int](m: Array[T, N, N], /) -> Array[T, N, N] | Non
 def cholesky[T: (f32, f64), N: int](m: Array[T, N, N], /) -> Array[T, N, N] | None: ...
 
 
+# The compiler calls these to read and build text. The writers take how long the
+# text in `out` is so far, and return how long it is then.
+
+
+@extern("nox.text_len")
+def _text_len(s: Slice[u8], /) -> usize: ...
+
+
+@extern("nox.write_text")
+def _write_text[N: int](
+    out: Mut[FrameStr[N]], len: usize, s: Slice[u8], fill: u32, width: usize, style: u32, /
+) -> usize: ...
+
+
+@extern("nox.write_number")
+def _write_number[T: (i64, u64, f32, f64), N: int](
+    out: Mut[FrameStr[N]], len: usize, x: T, fill: u32, width: usize, style: u32, /
+) -> usize: ...
+
+
+@extern("nox.write_end")
+def _write_end[N: int](out: Mut[FrameStr[N]], len: usize, /) -> None: ...
+
+
+@extern("nox.parse")
+def _parse[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](s: Slice[u8], /) -> T | None: ...
+
+
 @derive(Copy)
 @dataclass
 class Quat:
@@ -211,6 +239,17 @@ class _Bytes:
         return None
 
     @staticmethod
+    def contains(s: Slice[u8], part: Slice[u8], /) -> bool:
+        return _Bytes.find(s, part) is not None
+
+    @staticmethod
+    def until(s: Slice[u8], part: Slice[u8], /) -> usize:
+        at = _Bytes.find(s, part)
+        if at is None:
+            return len(s)
+        return at
+
+    @staticmethod
     def has(chars: Slice[u8], c: u8, /) -> bool:
         for other in chars:
             if other == c:
@@ -225,4 +264,49 @@ class _Bytes:
             start += 1
         while start < end and _Bytes.has(chars, s[end - 1]):
             end -= 1
+        return s[start:end]
+
+
+@dataclass
+class _Text:
+    """The compiler calls these for methods on text."""
+
+    @staticmethod
+    def is_edge(s: Slice[u8], at: usize, /) -> bool:
+        """Whether no character of `s` goes on past `at`."""
+        if at >= len(s):
+            return True
+        return s[at] & 0xC0 != 0x80
+
+    @staticmethod
+    def startswith(s: str, prefix: str, /) -> bool:
+        return s.as_bytes().startswith(prefix.as_bytes())
+
+    @staticmethod
+    def endswith(s: str, suffix: str, /) -> bool:
+        return s.as_bytes().endswith(suffix.as_bytes())
+
+    @staticmethod
+    def find(s: str, part: str, /) -> usize | None:
+        return s.as_bytes().find(part.as_bytes())
+
+    @staticmethod
+    def strip(s: str, chars: str = " \t\n\r\x0b\x0c", /) -> str:
+        b = s.as_bytes()
+        start: usize = 0
+        end = len(b)
+        while start < end:
+            after = start + 1
+            while not _Text.is_edge(b, after):
+                after += 1
+            if s[start:after] not in chars:
+                break
+            start = after
+        while start < end:
+            before = end - 1
+            while not _Text.is_edge(b, before):
+                before -= 1
+            if s[before:end] not in chars:
+                break
+            end = before
         return s[start:end]

@@ -35,6 +35,10 @@ fn checked_len_budget(ty: &FieldType, budget: &mut usize) -> Option<u32> {
             *budget -= 1;
             scalar_len(name)
         }
+        FieldType::Text { len } => {
+            *budget -= 1;
+            (*len > 0).then_some(*len)
+        }
         FieldType::Tensor { element, shape } => {
             *budget -= 1;
             if shape.is_empty() || shape.iter().any(|&n| n == 0) {
@@ -142,7 +146,8 @@ fn struct_checks(fields: &[Field], base: u32, checks: &mut Vec<Check>) {
 
 fn type_checks(ty: &FieldType, at: u32, checks: &mut Vec<Check>) {
     let values = match ty {
-        FieldType::Scalar(_) | FieldType::Tensor { .. } => return,
+        // What is not text ends it where the system reads it.
+        FieldType::Scalar(_) | FieldType::Tensor { .. } | FieldType::Text { .. } => return,
         FieldType::Array { element, len } => {
             for i in 0..*len {
                 type_checks(element, at + i * byte_len(element), checks);
@@ -228,6 +233,7 @@ fn type_schema(ty: &FieldType) -> Value {
             Some((min, max)) => json!({ "type": "integer", "minimum": min, "maximum": max }),
             None => json!({ "type": "number" }),
         },
+        FieldType::Text { len } => json!({ "type": "string", "maxLength": len - 1 }),
         FieldType::Tensor { element, shape } => {
             let scalar = type_schema(&FieldType::Scalar(element.clone()));
             shape
@@ -268,6 +274,7 @@ fn decode(ty: &FieldType, bytes: &[u8]) -> Value {
     match ty {
         FieldType::Bool => Value::Bool(bytes != [0]),
         FieldType::Scalar(name) => decode_scalar(name, bytes),
+        FieldType::Text { .. } => text(bytes).into(),
         FieldType::Tensor { element, shape } => decode_tensor(element, shape, bytes),
         FieldType::Array { element, .. } => bytes
             .chunks_exact(byte_len(element) as usize)
@@ -286,6 +293,16 @@ fn decode(ty: &FieldType, bytes: &[u8]) -> Value {
             });
             Value::Object(fields.collect())
         }
+    }
+}
+
+/// The text that a system reads from `bytes`: up to the first NUL, or the
+/// first byte that is not UTF-8.
+fn text(bytes: &[u8]) -> &str {
+    let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
     }
 }
 
@@ -325,6 +342,7 @@ pub(super) fn format_value(ty: &FieldType, bytes: &[u8]) -> String {
         FieldType::Scalar(name) if name == "f32" => {
             format!("{:?}", f32::from_bits(unsigned(bytes) as u32))
         }
+        FieldType::Text { .. } => text(bytes).into(),
         FieldType::Tensor { element, shape } => tensor_text(element, shape, bytes),
         FieldType::Array { element, .. } => {
             let stride = byte_len(element) as usize;
@@ -431,6 +449,17 @@ fn encode(ty: &FieldType, value: &Value, path: &str, bytes: &mut [u8]) -> Result
             bytes[0] = value.into();
         }
         FieldType::Scalar(name) => encode_scalar(name, value, path, bytes)?,
+        FieldType::Text { len } => {
+            let most = *len as usize - 1;
+            let text = value.as_str();
+            let text = text.filter(|text| text.len() <= most && !text.contains('\0'));
+            let text = text.ok_or_else(|| {
+                let what = format!("text of at most {most} bytes");
+                expected(path, &what, value)
+            })?;
+            bytes.fill(0);
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+        }
         FieldType::Tensor { element, shape } => encode_tensor(element, shape, value, path, bytes)?,
         FieldType::Array { element, len } => {
             for (i, (value, bytes)) in items(value, *len, path, bytes)?.enumerate() {

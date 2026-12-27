@@ -31,9 +31,15 @@ def configured(
     count: i32,
     phase: Phase = Phase.SAFE,
     rate: Vec3 = vec3(1.0, 2.0, 3.0),
+    name: FrameStr[Literal[8]] = "imu",
 ) -> Imu:
     """Publishes its parameters added up."""
     extra = 100.0 if phase == Phase.DETUMBLE else 0.0
+    match name:
+        case "imu":
+            pass
+        case _:
+            extra += 1000.0 * f64(len(name))
     return Imu(sample=f64(count) + rate[0] + rate[1] + rate[2] + extra)
 
 
@@ -52,6 +58,7 @@ def echo(ctx: Ctx, *, mixed: Mixed) -> Mixed:
         rate=mixed.rate,
         css=copy(mixed.css),
         point=mixed.point,
+        name=mixed.name,
     )
 
 
@@ -70,6 +77,10 @@ def spin(ctx: Ctx, *, imu: Imu) -> Imu:
     return Imu(sample=imu.sample)
 
 
+def label(n: i32) -> str:
+    return "one" if n == 1 else "more"
+
+
 @system
 def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
     """Logs as its input goes up, and then divides by zero."""
@@ -79,6 +90,8 @@ def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
         tilt: Mat3 = eye()
         log.info("every kind", phase=Phase.SAFE, n=n, rate=rate, on=n > 0, by="test")
         log.debug("a matrix", tilt=tilt)
+        name: FrameStr[Literal[8]] = "naïve"
+        log.info("text", name=name, part=name[:4], label=label(n))
     if n == 2:
         for i in range(1000):
             log.warn("again", i=i)

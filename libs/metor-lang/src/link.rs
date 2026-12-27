@@ -517,6 +517,9 @@ pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType 
                     len,
                 })
         }
+        Ty::FrameStr(len) => FieldType::Text {
+            len: len.known().unwrap_or(1),
+        },
         // One component, as nox's `Quaternion` is in a Rust frame.
         Ty::Struct(def) if is_quat(db, *def) => FieldType::Tensor {
             element: "f64".into(),

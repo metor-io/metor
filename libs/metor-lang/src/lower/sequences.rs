@@ -124,6 +124,14 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// How far apart the elements of a view are.
+    pub(super) fn stride(&self, ty: &Ty<'db>) -> u32 {
+        match ty {
+            Ty::Slice(element) => self.size(element).size,
+            _ => 1,
+        }
+    }
+
     /// Sets the view at `local` and `local + 1`.
     pub(super) fn set_view(&mut self, local: u32, root: u32, view: View) {
         if view.root != root {
@@ -149,8 +157,9 @@ impl<'db> Lower<'db> {
 
     /// Notes that the view at `local` now borrows what it looks at.
     pub(super) fn note_view(&mut self, local: u32, root: u32) {
-        if let Ty::Slice(element) = &self.roots[root as usize].ty {
-            let stride = self.size(element).size;
+        let ty = self.roots[root as usize].ty.clone();
+        if ty.is_view() {
+            let stride = self.stride(&ty);
             let note = Note::View {
                 view: local,
                 stride,
@@ -168,14 +177,30 @@ impl<'db> Lower<'db> {
         span: Span,
         before: usize,
     ) -> Option<(Ty<'db>, View)> {
+        if value.ty.is_text() {
+            return Some((Ty::Str, self.text_view(value, span, before)?));
+        }
         let (element, at, len) = self.sequence(&value)?;
         let ty = Ty::Slice(Box::new(element));
         if let Kind::View(view) = value.kind {
             return Some((ty, view));
         }
-        let root = self.root(Label::Temp, &ty, RootKind::View);
-        let path = value.path.unwrap_or_else(|| {
-            let temp = self.root(Label::Temp, &value.ty, RootKind::Owned);
+        let root = self.lend_all(value.ty, value.path, ty.clone(), span, before);
+        Some((ty, View { at, len, root }))
+    }
+
+    /// Makes what holds the loan of a view of all of an `of`.
+    pub(super) fn lend_all(
+        &mut self,
+        of: Ty<'db>,
+        path: Option<Path>,
+        view: Ty<'db>,
+        span: Span,
+        before: usize,
+    ) -> u32 {
+        let root = self.root(Label::Temp, &view, RootKind::View);
+        let path = path.unwrap_or_else(|| {
+            let temp = self.root(Label::Temp, &of, RootKind::Owned);
             let at = before.min(self.events.len());
             self.events.insert(at, Event::Write(temp, span));
             Path::root(temp)
@@ -187,7 +212,7 @@ impl<'db> Lower<'db> {
             mutable: false,
             span,
         });
-        Some((ty, View { at, len, root }))
+        root
     }
 
     /// Turns `value` into a view of type `ty`.
@@ -263,10 +288,7 @@ impl<'db> Lower<'db> {
         let Some((ty, mut view)) = self.view_all(base_value, base.span, before) else {
             return self.error(base.span, format!("a `{name}` cannot be sliced"));
         };
-        let Ty::Slice(element) = &ty else {
-            return Value::error();
-        };
-        let stride = self.size(element).size;
+        let stride = self.stride(&ty);
         let mark = self.mark();
         let mut bound = |bound: Option<&syntax::Expr>| {
             bound.map(|bound| {
@@ -275,6 +297,7 @@ impl<'db> Lower<'db> {
             })
         };
         let (from, to) = (bound(from), bound(to));
+        let ends = [from.clone(), to.clone()];
         for index in &mut view.at.indices {
             self.settle_expr(mark, &mut index.index);
         }
@@ -291,6 +314,12 @@ impl<'db> Lower<'db> {
                     return self.error(span, "this range is out of order or past the end");
                 }
                 _ => self.out.push(Stmt::Assert(check)),
+            }
+        }
+        if ty == Ty::Str {
+            view.len = len.clone();
+            for end in ends.into_iter().flatten() {
+                self.check_edge(&view, &end);
             }
         }
         // Its own root, so that `rest = rest[1:]` can replace `rest`'s loans.
@@ -321,6 +350,11 @@ impl<'db> Lower<'db> {
     ) -> Loc<'db> {
         let mut base = self.loc(base);
         if base.value.ty == Ty::Error {
+            return base;
+        }
+        if base.value.ty.is_text() {
+            let message = "text has no single bytes; write `s.as_bytes()[i]`, or `s[i:j]` for text";
+            base.value = self.error(span, message);
             return base;
         }
         if let Ty::Array(..) = base.value.ty {
@@ -440,7 +474,7 @@ impl<'db> Lower<'db> {
 /// Library functions on sequences.
 impl<'db> Lower<'db> {
     /// The one unnamed argument of `name`.
-    fn only<'a>(
+    pub(super) fn only<'a>(
         &mut self,
         name: &str,
         args: &'a [syntax::Arg],
@@ -462,6 +496,15 @@ impl<'db> Lower<'db> {
         let value = self.loc(arg).value;
         if let Some(path) = &value.path {
             self.events.push(Event::Read(path.clone(), arg.span));
+        }
+        if value.ty.is_text() {
+            let before = self.events.len();
+            let Some(view) = self.coerce_at(value, &Ty::Str, arg.span, before) else {
+                return Value::error();
+            };
+            self.events
+                .push(Event::Read(Path::root(view.root), arg.span));
+            return Value::scalar(USIZE_TY, view.len);
         }
         match self.sequence(&value) {
             Some((_, _, len)) => Value::scalar(USIZE_TY, len),
@@ -680,6 +723,9 @@ impl<'db> Lower<'db> {
         args: &[syntax::Arg],
         span: Span,
     ) -> Value<'db> {
+        if let ("parse", Some(number)) = (name, conversion(ty)) {
+            return self.parse(number, args, span);
+        }
         let Some(int @ Ty::Int(_)) = conversion(ty).filter(|_| name == "from_le_bytes") else {
             return self.error(span, format!("`{ty}` has no `{name}`"));
         };
@@ -735,6 +781,12 @@ impl<'db> Lower<'db> {
             self.error(target.span, "a loop assigns to one name");
             return;
         };
+        if let ExprKind::Call(func, args) = &iter.kind
+            && let ExprKind::Attr(text, method) = &func.kind
+            && method == "split"
+        {
+            return self.for_split((name, target.span), text, args, iter.span, body);
+        }
         let range = match &iter.kind {
             ExprKind::Call(func, args) => match &func.kind {
                 ExprKind::Name(name) if name == "range" => Some(args),
@@ -753,6 +805,11 @@ impl<'db> Lower<'db> {
             let before = self.events.len();
             let value = self.loc(iter).value;
             if value.ty == Ty::Error {
+                return;
+            }
+            if value.ty.is_text() {
+                let message = "loop over `s.split(\",\")` or `s.as_bytes()`";
+                self.error(iter.span, message);
                 return;
             }
             let ty = value.ty.display(self.db);

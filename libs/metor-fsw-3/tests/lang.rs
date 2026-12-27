@@ -18,8 +18,8 @@ use metor_fsw_3::wasm::{Limits, PAGE};
 use metor_fsw_3::zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use metor_fsw_3::{
     Adapter, ChannelConfig, ChannelName, Coordinator, CoordinatorConfig, DefCx, Fields, Frame,
-    FrameArray, Input, InputConfig, Output, Pack, PackError, PortRef, RunState, SystemConfig,
-    Timestamp, system,
+    FrameArray, FrameStr, Input, InputConfig, Output, Pack, PackError, PortRef, RunState,
+    SystemConfig, Timestamp, system,
 };
 use metor_lang::manifest::SECTION;
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ struct Mixed {
     rate: FrameArray<f64, 3>,
     css: FrameArray<f64, 2>,
     point: Point,
+    name: FrameStr<8>,
 }
 
 #[derive(Fields, IntoBytes, Immutable, KnownLayout, FromBytes, Clone, Copy, Debug, PartialEq)]
@@ -62,6 +63,7 @@ fn mixed(count: i32) -> Mixed {
             on: 1,
             _pad: [0; 3],
         },
+        name: FrameStr::truncated("naïve"),
     }
 }
 
@@ -320,6 +322,7 @@ fn test_params_override_defaults() {
         assert_eq!(sum(json!({ "count": -7 })), -1.0);
         let all = json!({ "count": 1, "phase": "DETUMBLE", "rate": [0.5, 0, 0] });
         assert_eq!(sum(all), 101.5);
+        assert_eq!(sum(json!({ "count": 1, "name": "né" })), 3007.0);
     });
 }
 
@@ -346,6 +349,11 @@ fn test_bad_params_are_refused() {
                 json!({ "count": 1, "rate": [1, 2, "3"] }),
                 "`rate.2` takes a number",
             ),
+            (
+                json!({ "count": 1, "name": "12345678" }),
+                "`name` takes text of at most 7 bytes, not \"12345678\"",
+            ),
+            (json!({ "count": 1, "name": 3 }), "`name` takes text"),
             (json!([1]), "`params` takes an object"),
         ] {
             let table = table(pack(), Vec::new(), &Shared::default());
@@ -389,6 +397,10 @@ fn test_descriptor_describes_params() {
         let properties = &schema["properties"];
         assert_eq!(properties["count"].get("default"), None);
         assert_eq!(properties["phase"]["default"], "SAFE");
+        assert_eq!(
+            properties["name"],
+            json!({ "type": "string", "maxLength": 7, "default": "imu" })
+        );
         assert_eq!(properties["rate"]["default"], json!([1.0, 2.0, 3.0]));
     });
 }
@@ -482,6 +494,11 @@ fn test_logs_reach_the_log_port() {
         assert_eq!(
             fields(matrix),
             ["tilt=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]"]
+        );
+
+        assert_eq!(
+            fields(line("text")),
+            ["name=naïve", "part=naï", "label=one"]
         );
 
         // Lines that fit neither the guest's buffer nor the ring are counted.

@@ -77,6 +77,7 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 
 - An element can be any type that can be stored. An array of number arrays is an error that names the flat type, such as `Mat3` for three `Vec3`s.
 - `b"$GPGGA"` is an `Array[u8, Literal[6]]`, a `FixedList[u8, ..]`, or a `Slice[u8]`, whichever is wanted. As a `Slice` it borrows nothing, so a function can return it.
+- `str` is a borrowed view of UTF-8, as Rust's `&str` is, and `FrameStr[Literal[N]]` stores text of up to `N - 1` bytes. The next section says more.
 - Anything that a `Slice[u8]` can view has `startswith`, `endswith`, `find`, and `strip`, and `==` compares two of them. `find` gives `usize | None`, where Python gives -1. `strip()` removes ASCII spaces, and `strip(b"*\r")` any of those bytes.
 - A list takes its type from where it is used, or else from the values in it. It must fill an `Array`. It may leave room in a `FixedList`.
 - With neither, literals are `i64`, or `f64` if one of them is a float: `x = [1, 2, 3]` is an `Array[i64, Literal[3]]`, and `y = 1` an `i64`. That is only a default, so in `[1, k]` an `f32` `k` makes both `f32`. Nothing converts later: passing `y` as an `i32` is an error. An empty list, `eye()`, and `zeros()` always need a type.
@@ -138,6 +139,32 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 - `N` is a type, not a value, because ty treats it so. Read a size with `len(v)`, `m.rows`, or `m.cols`.
 - Functions and methods can be generic. Classes, `type` aliases, and systems cannot yet.
 
+### Text
+
+```python
+class Status(Frame):
+    name: FrameStr[Literal[16]]
+
+def label(mode: Mode) -> str:
+    return "safe" if mode == Mode.SAFE else "moving"
+
+def total(line: str) -> f64:
+    sum = 0.0
+    for field in line.split(","):
+        x = f64.parse(field.strip())
+        if x is not None:
+            sum += x
+    return sum
+```
+
+- A `str` owns nothing, so a struct cannot hold one. One in quotes borrows nothing either, so a function can return it.
+- A `FrameStr` is laid out as Rust's: the text, and then NULs to the end. Telemetry shows it as text. It goes wherever a `str` does, and any text can be stored in one. Text that does not fit is cut at a character, and so is text with a NUL. It is an error for text in quotes not to fit.
+- A frame from Rust can hold bytes that are not UTF-8. The text ends before the first of them.
+- `len(s)` and `s[2:5]` count bytes, as in Rust and unlike in Python. A range that ends inside a character traps. `s[0]` is an error, because it could be part of a character; `s.as_bytes()[0]` is a byte.
+- Text has `==`, `in`, `startswith`, `endswith`, `find`, `strip`, and `match`. `strip()` removes ASCII spaces, not all of Unicode's.
+- `s.split(",")` works only in a `for`, and copies nothing.
+- `i32.parse(s)` and `f64.parse(s)` take what Rust's `parse` does, and give `None` for anything else. So `nan` and `inf` are floats, and `" 1"` and `1_000` are not numbers.
+
 ### The prelude
 
 [`src/prelude.py`](../src/prelude.py) holds what every module sees without importing it: `Mat3`, `Quat`, `norm`, `cross`, `inverse`, and others, in the dialect itself. A module's own names come first. A few things stay in the compiler because no signature describes them, or because they emit one instruction: `dot`, `vec3`, `eye`, `zeros`, `len`, `copy`, `range`, `abs`, `min`, `max`, `round`, `clamp`, conversions, and `log`.
@@ -148,7 +175,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 log.info("mode changed", to=mode.mode)
 ```
 
-`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, an array of up to 16 numbers, or literal text. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
+`log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, an array of up to 16 numbers, or text, of which a line has room for 127 bytes. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
 
 ### Ownership
 
@@ -372,7 +399,7 @@ This does not prove everything:
 - Pass pointers, never structs by value. By-value conventions differ per target, and the compiler would have to reimplement each one.
 - Return a status and never unwind. Whoever allocates frees. A native `f` is exported as `f.call(context, out, args...) -> status`.
 - A `Slice` argument is two values, an address and a length. In memory it is an address in 8 bytes, then a `u32`. A result that is not a scalar, a slice included, goes to an address passed first.
-- A union is its largest class, then a byte with the index of the one that is there. An optional is its value, then a byte that is 1 if it is there. A `FixedList` is a `u32` length, then its elements.
+- A union is its largest class, then a byte with the index of the one that is there. An optional is its value, then a byte that is 1 if it is there. A `FixedList` is a `u32` length, then its elements. A `FrameStr` is its bytes, aligned to 1.
 - Both sides assert size and field offsets from one manifest. Start by reading types from Rust derives, and later generate Rust from the dialect.
 - `@extern` calls Rust that way today. See below.
 - The rings stay in Rust, where Kani, Loom, and Miri cover them. A Rust adapter calls:

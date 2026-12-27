@@ -28,3 +28,4 @@ class Mixed(Frame):
     rate: Vec3
     css: Array[f64, Literal[2]]
     point: Point
+    name: FrameStr[Literal[8]]

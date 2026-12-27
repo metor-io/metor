@@ -43,6 +43,11 @@ fn values_of_every_type_are_shown() {
         ("i8(-3)", "-3 : i8"),
         ("f32(0.1)", "0.1 : f32"),
         ("1.0 < 2.0", "True : bool"),
+        ("\"naïve\"[:4]", "\"naï\" : str"),
+        (
+            "s: FrameStr[Literal[8]] = \"SAFE\"\ns",
+            "\"SAFE\" : FrameStr[Literal[8]]",
+        ),
         ("Mode.ON", "Mode.ON : Mode"),
         ("vec3(1.0, 2.0, 3.0) * 2.0", "[2.0, 4.0, 6.0] : Vec3"),
         (

@@ -439,6 +439,7 @@ fn logged(ty: &FieldType, memory: &[u8], at: u32) -> String {
             let item = |at| scalar(element, memory, at);
             nested(&shape, at, None, &item).0
         }
+        FieldType::Text { len } => quoted(&memory[at as usize..][..*len as usize]),
         FieldType::Array { .. } | FieldType::Struct { .. } => "?".into(),
     }
 }
@@ -500,6 +501,13 @@ fn nested(
         _ => ", ".into(),
     };
     (format!("[{}]", parts.join(&between)), at)
+}
+
+/// Text up to its first NUL, as a literal.
+fn quoted(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|byte| *byte == 0);
+    let text = String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]);
+    format!("{text:?}")
 }
 
 /// A finished program's memory.
@@ -574,6 +582,14 @@ impl<'db> View<'_, 'db> {
                 let named = all.iter().zip(values);
                 let named = named.map(|(field, value)| format!("{}={value}", field.name));
                 format!("{}({})", def.name(db), named.collect::<Vec<_>>().join(", "))
+            }
+            Ty::Str => {
+                let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
+                quoted(&self.memory[start as usize..][..len as usize])
+            }
+            Ty::FrameStr(len) => {
+                let len = len.known().unwrap_or(0) as usize;
+                quoted(&self.memory[at as usize..][..len])
             }
             Ty::Param(_) | Ty::Error => "?".into(),
         }

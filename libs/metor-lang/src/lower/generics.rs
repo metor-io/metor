@@ -261,7 +261,7 @@ impl<'db> Lower<'db> {
         if !sig.errors.is_empty() {
             return;
         }
-        if let Ty::Slice(_) = sig.returns {
+        if sig.returns.is_view() {
             self.error(Span::default(), "an extern function cannot return a view");
             return;
         }

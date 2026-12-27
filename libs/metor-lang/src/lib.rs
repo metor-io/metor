@@ -60,6 +60,10 @@ pub mod repl;
 mod syntax;
 #[cfg(all(test, feature = "compiler"))]
 mod tests;
+#[cfg(feature = "run")]
+#[allow(unreachable_pub)]
+#[path = "../kernels/src/text.rs"]
+mod text;
 #[cfg(feature = "compiler")]
 mod types;
 #[cfg(feature = "verify")]
