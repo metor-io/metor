@@ -199,9 +199,19 @@ impl Editor {
     /// line at its x. `None` before the first paint.
     pub fn point_of(&self, offset: usize) -> Option<Point<Pixels>> {
         let origin = self.origin.get()?;
-        let laid = self.laid.borrow().clone()?;
-        let (at, _) = laid.position(offset.min(self.field.text.len()));
+        let at = self.point_in(offset)?;
         Some(point(origin.x + at.x, origin.y + at.y))
+    }
+
+    /// The same from the editor's own top left, which holds when the page scrolls.
+    pub fn point_in(&self, offset: usize) -> Option<Point<Pixels>> {
+        let laid = self.laid.borrow().clone()?;
+        Some(laid.position(offset.min(self.field.text.len())).0)
+    }
+
+    /// The height of a line of body text or code.
+    pub fn line_height(&self) -> Pixels {
+        Scale::line_height(self.scale.text)
     }
 
     /// Lays lines out at `scale`'s sizes.

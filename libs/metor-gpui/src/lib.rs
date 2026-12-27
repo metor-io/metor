@@ -15,6 +15,7 @@ pub mod board;
 pub mod button;
 pub mod chord;
 mod clamped_text;
+pub mod completion;
 mod date_picker;
 pub mod diff;
 pub mod drag;

@@ -52,9 +52,15 @@ pub const ACCENT_FILL: f32 = 0.18;
 
 /// Width of `text` at `size` in the window's font.
 pub fn measure(text: &str, size: Pixels, window: &Window) -> Pixels {
+    measure_in(window.text_style().font(), text, size, window)
+}
+
+/// Width of `text` at `size` in `font`. For a view's own `render`, where the window's font is
+/// not yet the one its elements will have.
+pub(crate) fn measure_in(font: gpui::Font, text: &str, size: Pixels, window: &Window) -> Pixels {
     let run = gpui::TextRun {
         len: text.len(),
-        font: window.text_style().font(),
+        font,
         color: Hsla::transparent_black(),
         background_color: None,
         underline: None,
