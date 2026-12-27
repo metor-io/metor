@@ -195,6 +195,8 @@ fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Ve
                 field_leaves(field, &path, offset, leaves);
             }
         }
+        // `fits` refuses a frame with one.
+        FieldType::Slice(_) => {}
     }
 }
 

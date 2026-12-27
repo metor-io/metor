@@ -119,6 +119,10 @@ impl<'db> Lower<'db> {
             let (Some(arg), Some(wanted)) = (arg, &param.ty) else {
                 continue;
             };
+            // Only a message takes text, whose type is never in question.
+            if matches!(arg.kind, ExprKind::Str(_)) {
+                continue;
+            }
             let found = self.value(arg, None, None).ty;
             if matcher.needs(wanted) && !matches!(found, Ty::Error | Ty::None) {
                 let (wanted, found) = (spell(wanted), found.display(self.db));

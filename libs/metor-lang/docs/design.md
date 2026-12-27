@@ -111,6 +111,17 @@ log.info("mode changed", to=mode.mode)
 
 `log.debug`, `log.info`, `log.warn`, and `log.error` work in any function. The message is a literal, and the rest are named fields: a scalar, an enum, a tensor or matrix of up to 16 elements, or literal text. There are no f-strings, because the module does not format. It stores an index and the raw values, and the host turns them into a line with the file and line number.
 
+### Messages
+
+```python
+@message
+def plot[T](x: Slice[Timestamp], y: Slice[T], /, *, label: str = "") -> None: ...
+```
+
+Calling a `@message` function hands its arguments to whoever runs the module, which knows the message by its name. A call leaves a record where log lines go, in the same buffer. Parameters can be what a log field can be, literal text, or a `Slice`. A slice is not copied: the record holds its address, so the host reads it right after the call, and only from memory it handed out itself, because the stack is reused.
+
+The notebook draws plots this way. A pack whose systems send messages does not load yet: they are meant to become message ports in fsw-3.
+
 ### Ownership
 
 | Written | Means |

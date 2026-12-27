@@ -282,6 +282,7 @@ impl Latch {
 pub(super) enum Failure {
     Trap(Trap),
     /// Machine code stopped itself, and said why.
+    #[cfg(feature = "host")]
     Stopped(&'static str),
     /// The module left its memory in a state its manifest does not allow.
     Memory(WasmError),
@@ -310,6 +311,7 @@ impl Failure {
                 EndReason::Failed("out of fuel".into()),
             ),
             Self::Trap(trap) => ("trap", trap.as_str().into(), EndReason::Panicked),
+            #[cfg(feature = "host")]
             Self::Stopped(reason) => ("trap", reason.into(), EndReason::Panicked),
             Self::Memory(error) => ("trap", error.to_string().into(), EndReason::Panicked),
             Self::Status => (

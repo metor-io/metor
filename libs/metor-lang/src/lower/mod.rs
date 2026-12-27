@@ -54,6 +54,9 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     let sig = signature(db, instance);
     let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
     lower.generics = instance.names(db);
+    if matches!(def.head(db), Head::Function(head) if head.message) {
+        return lower.finish(0);
+    }
     if let Some(ctx) = &sig.ctx {
         let state = ctx.state.map(|state| (lower.local(Local::Pointer), state));
         if let Some((_, state)) = state {
@@ -208,6 +211,10 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
                 let before = lower.errors.len();
                 for param in &params {
                     if let Some(default) = &param.default {
+                        if param.ty == Ty::Str {
+                            lower.text(default);
+                            continue;
+                        }
                         let to = lower.temp(&param.ty);
                         lower.lower_into(default, &param.ty, &to);
                     }

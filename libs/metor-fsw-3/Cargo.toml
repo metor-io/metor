@@ -10,7 +10,7 @@ metor-fsw-3-ring = { path = "ring", default-features = false, features = ["notif
 
 metor-component = { workspace = true }
 metor-db = { path = "../db", optional = true }
-metor-lang = { path = "../metor-lang", default-features = false, features = ["run"], optional = true }
+metor-lang = { path = "../metor-lang", default-features = false, optional = true }
 metor-proto = { path = "../metor-proto", features = ["std"] }
 metor-proto-stellar = { path = "../metor-proto/stellar", optional = true }
 metor-proto-wkt = { path = "../metor-proto/wkt", features = ["std"] }
@@ -65,21 +65,23 @@ io-uring = { version = "0.7.1", optional = true }
 
 [features]
 default = ["host", "db", "lang"]
+# Runs packs written in Python that are WASM modules, and nothing else. A browser can build it.
+wasm = ["dep:convert_case", "dep:metor-lang", "dep:wasmi"]
 host = [
     "threads",
+    "wasm",
+    "metor-lang/run",
     "dep:anstyle",
     "dep:anstyle-lossy",
     "dep:blake3",
     "dep:clap",
     "dep:clap_complete",
     "dep:comfy-table",
-    "dep:convert_case",
     "dep:unicode-width",
     "dep:indicatif",
     "dep:jiff",
     "dep:libc",
     "dep:libloading",
-    "dep:metor-lang",
     "dep:metor-proto-stellar",
     "dep:miette",
     "dep:minijinja",
@@ -87,7 +89,6 @@ host = [
     "dep:polling",
     "dep:io-uring",
     "dep:toml",
-    "dep:wasmi",
     "dep:strsim",
     "dep:supports-color",
     "dep:terminal-colorsaurus",

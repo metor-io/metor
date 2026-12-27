@@ -37,7 +37,7 @@ fn checked_len_budget(ty: &FieldType, budget: &mut usize) -> Option<u32> {
         }
         FieldType::Tensor { element, shape } => {
             *budget -= 1;
-            if shape.is_empty() || shape.iter().any(|&n| n == 0) {
+            if shape.is_empty() || shape.contains(&0) {
                 return None;
             }
             shape
@@ -74,6 +74,8 @@ fn checked_len_budget(ty: &FieldType, budget: &mut usize) -> Option<u32> {
             *budget -= 1;
             fits_budget(fields, *size, budget).then_some(*size)
         }
+        // Only a message has these, which `Logs` reads itself.
+        FieldType::Slice(_) => None,
     }
 }
 
@@ -142,7 +144,7 @@ fn struct_checks(fields: &[Field], base: u32, checks: &mut Vec<Check>) {
 
 fn type_checks(ty: &FieldType, at: u32, checks: &mut Vec<Check>) {
     let values = match ty {
-        FieldType::Scalar(_) | FieldType::Tensor { .. } => return,
+        FieldType::Scalar(_) | FieldType::Tensor { .. } | FieldType::Slice(_) => return,
         FieldType::Array { element, len } => {
             for i in 0..*len {
                 type_checks(element, at + i * byte_len(element), checks);
@@ -241,6 +243,7 @@ fn type_schema(ty: &FieldType) -> Value {
             json!({ "type": "string", "enum": names })
         }
         FieldType::Struct { fields, .. } => object_schema(fields, true),
+        FieldType::Slice(_) => Value::Bool(false),
     }
 }
 
@@ -286,6 +289,7 @@ fn decode(ty: &FieldType, bytes: &[u8]) -> Value {
             });
             Value::Object(fields.collect())
         }
+        FieldType::Slice(_) => Value::Null,
     }
 }
 
@@ -456,6 +460,7 @@ fn encode(ty: &FieldType, value: &Value, path: &str, bytes: &mut [u8]) -> Result
             }
             encode_fields(fields, given, path, bytes)?;
         }
+        FieldType::Slice(_) => return Err(expected(path, "nothing", value)),
     }
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! Runs one instantiated module in memory the host allocates.
 //!
 //! This is the only file that uses the interpreter directly.
+// Only packs written in Rust use some of it, and those need a whole host.
+#![cfg_attr(not(feature = "host"), allow(dead_code))]
 
 use core::ptr::NonNull;
 use std::alloc::Layout;
@@ -422,6 +424,17 @@ pub(super) fn call<P: WasmParams, R: WasmResults>(
     // `Module::compile` always enables fuel metering, so this cannot fail.
     store.set_fuel(fuel).map_err(|_| Trap::Other)?;
     func.call(store, params).map_err(Trap::from)
+}
+
+/// Calls `func`, which returns nothing, as [`call`] does.
+pub(super) fn call_any(
+    store: &mut Store<StoreLimits>,
+    func: wasmi::Func,
+    params: &[wasmi::Val],
+    fuel: u64,
+) -> Result<(), Trap> {
+    store.set_fuel(fuel).map_err(|_| Trap::Other)?;
+    func.call(store, params, &mut []).map_err(Trap::from)
 }
 
 /// The page-aligned, zeroed allocation that backs a guest's memory.

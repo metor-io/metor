@@ -966,3 +966,120 @@ def mixes(ctx: Ctx, *, imu: Imu) -> Imu | None:
         }
     }
 }
+
+/// What a notebook does: replay a system, and call a function that sends.
+mod outside_a_target {
+    use metor_fsw_3::wasm::{Arg, LangPack, MessageValue, Sent, Trap};
+    use metor_lang::Compiler;
+
+    use super::*;
+
+    const SOURCE: &str = "
+class Rate(Frame):
+    omega: Vec3
+
+class Total(Frame):
+    value: f64
+    runs: i32
+
+class Sum(State):
+    value: f64 = 0.0
+    runs: i32 = 0
+
+@system
+def total(ctx: Mut[Ctx[Sum]], *, rate: Rate, gain: f64 = 1.0) -> Total | None:
+    ctx.state.value += gain * rate.omega[0]
+    ctx.state.runs += 1
+    if ctx.state.runs == 2:
+        log.info(\"skipped\", runs=ctx.state.runs)
+        return None
+    return Total(value=ctx.state.value, runs=ctx.state.runs)
+
+@message
+def plot(y: Slice[f64], *, label: str) -> None: ...
+
+def show(y: Slice[f64]) -> None:
+    log.info(\"showing\")
+    plot(y[1:], label=\"y\")
+    own: FixedList[f64, Literal[2]] = FixedList()
+    own.append(1.0)
+    plot(own, label=\"own\")
+    plot(y[5:], label=\"past the end\")
+";
+
+    fn pack() -> LangPack {
+        let mut compiler = Compiler::default();
+        compiler.set_file("test", SOURCE);
+        let module = compiler.compile("test").expect("no errors");
+        LangPack::from_bytes(module.wasm, &Limits::default()).expect("it opens")
+    }
+
+    fn rate(at: i64, x: f64) -> Vec<u8> {
+        let values = [x, 0.0, 0.0].map(f64::to_le_bytes);
+        [at.to_le_bytes()]
+            .into_iter()
+            .chain(values)
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn a_replay_steps_as_a_target_does() {
+        let mut replay = pack()
+            .replay("total", &json!({ "gain": 2.0 }))
+            .expect("it takes a gain");
+        let mut left = Vec::new();
+        let mut said = Vec::new();
+        for at in 0..200_i64 {
+            let sample = rate(at, 1.0);
+            let stepped = replay.step(Timestamp(at), &[Some(&sample)]).expect("room");
+            assert_eq!(stepped.ended, None);
+            left.push(stepped.output);
+            said.extend(
+                stepped
+                    .lines
+                    .into_iter()
+                    .map(|line| line.message.to_string()),
+            );
+        }
+        assert_eq!(said, ["skipped"]);
+        assert_eq!(left[1], None);
+        let last = left.pop().flatten().expect("a frame");
+        assert_eq!(last[..8], 199_i64.to_le_bytes());
+        assert_eq!(last[8..16], 400.0_f64.to_le_bytes());
+        assert_eq!(last[16..20], 200_i32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_replay_waits_for_its_input() {
+        let mut replay = pack().replay("total", &Value::Null).expect("defaults do");
+        let stepped = replay.step(Timestamp(1), &[None]).expect("room");
+        assert_eq!((stepped.output, stepped.ended), (None, None));
+        assert!(pack().replay("total", &json!({ "gian": 2.0 })).is_err());
+        assert!(pack().replay("absent", &Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_call_collects_what_it_sent_before_it_trapped() {
+        let y = [1.0_f64, 2.0, 3.0].map(f64::to_le_bytes).concat();
+        let args = [Arg {
+            bytes: &y,
+            count: 3,
+        }];
+        let called = pack()
+            .call("show", &args, Timestamp(0), 1_000_000)
+            .expect("it runs");
+        assert_eq!(called.ended, Some(Trap::Unreachable));
+        let [Sent::Line(line), Sent::Message(first), Sent::Message(own)] = &called.sent[..] else {
+            panic!("{:?}", called.sent);
+        };
+        assert_eq!(line.message, "showing");
+        assert_eq!((&*first.name, first.line), ("plot", 27));
+        let MessageValue::Slice(_, bytes) = &first.fields[0].1 else {
+            panic!("{first:?}");
+        };
+        assert_eq!(*bytes, y[8..]);
+        assert_eq!(first.fields[1].1, MessageValue::Text("y".into()));
+        assert_eq!(own.fields[0].1, MessageValue::Gone);
+    }
+}

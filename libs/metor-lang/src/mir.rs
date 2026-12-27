@@ -7,7 +7,7 @@
 use salsa::SalsaValue;
 
 use crate::db::Instance;
-use crate::manifest::{Level, LogField};
+use crate::manifest::{LogField, SiteKind};
 use crate::syntax::{CompareOp, Real, Span};
 use crate::types::{Float, Int};
 
@@ -153,10 +153,10 @@ pub(crate) enum Callee<'db> {
     Record,
 }
 
-/// A call that logs.
+/// A call that logs or sends a message.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Site {
-    pub level: Level,
+    pub kind: SiteKind,
     pub message: String,
     pub fields: Vec<LogField>,
     pub size: u32,

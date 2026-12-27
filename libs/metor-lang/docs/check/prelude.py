@@ -134,6 +134,7 @@ NAMES = {
     "Copy": object(),
     "derive": lambda *_: lambda cls: cls,
     "extern": lambda *_: lambda f: f,
+    "message": lambda f: f,
     "Slice": list,
     "Array": Tensor,
     "FixedList": FixedList,

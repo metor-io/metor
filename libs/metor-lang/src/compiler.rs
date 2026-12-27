@@ -324,14 +324,14 @@ impl Compiler {
         let db = &self.db;
         let mut faults: Vec<_> = generic
             .into_iter()
-            .filter(|instance| !is_extern(db, instance.def(db)))
+            .filter(|instance| !is_declaration(db, instance.def(db)))
             .map(|instance| (instance.def(db), check::fault(db, instance)))
             .collect();
         for file in Project::get(db).files(db) {
             for def in defs(db, *file) {
                 if let Head::Function(head) = def.head(db)
                     && head.generics.is_empty()
-                    && head.external.is_none()
+                    && !head.is_declaration()
                 {
                     faults.push((*def, check::fault(db, Instance::plain(db, *def))));
                     if link::is_system(db, *def) {
@@ -541,8 +541,8 @@ impl Compiler {
     }
 }
 
-fn is_extern(db: &Db, def: Def<'_>) -> bool {
-    matches!(def.head(db), Head::Function(head) if head.external.is_some())
+fn is_declaration(db: &Db, def: Def<'_>) -> bool {
+    matches!(def.head(db), Head::Function(head) if head.is_declaration())
 }
 
 fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {

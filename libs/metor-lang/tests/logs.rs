@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Host, compile, errors};
-use metor_lang::manifest::{FieldType, Level, LogValue};
+use metor_lang::manifest::{FieldType, Level, LogValue, SiteKind};
 use wasmi::Val;
 
 const SOURCE: &str = "
@@ -63,13 +63,16 @@ fn a_record_holds_every_value() {
 
     let log = host.manifest.log.clone().expect("it logs");
     let first = &log.sites[records[0].0];
-    assert_eq!((first.level, &*first.message), (Level::Info, "no fields"));
+    assert_eq!(
+        (first.kind, &*first.message),
+        (SiteKind::Line(Level::Info), "no fields")
+    );
     assert_eq!((&*first.file, first.line), ("test.py", 7));
     assert!(first.fields.is_empty());
 
     let (site, record) = &records[1];
     let site = &log.sites[*site];
-    assert_eq!((site.level, site.line), (Level::Warn, 8));
+    assert_eq!((site.kind, site.line), (SiteKind::Line(Level::Warn), 8));
     let names: Vec<_> = site.fields.iter().map(|f| &*f.name).collect();
     assert_eq!(names, ["mode", "kind", "n", "rate", "spin", "seven", "ok"]);
     let value = |i: usize, len: usize| match &site.fields[i].value {
@@ -192,4 +195,129 @@ def outer() -> None:
     let ints = |bytes: &[u8]| -> Vec<u8> { bytes[4..].iter().copied().step_by(4).collect() };
     let got: Vec<_> = records.iter().map(|(_, bytes)| ints(bytes)).collect();
     assert_eq!(got, [vec![1], vec![5], vec![2, 6, 0]]);
+}
+
+const MESSAGES: &str = "
+@message
+def plot[T](x: Slice[Timestamp], y: Slice[T], /, *, label: str = \"line\", width: f32 = 1.5) -> None: ...
+
+@message
+def mark(at: Vec3, on: bool) -> None: ...
+
+def show(times: Slice[Timestamp], rates: Slice[Vec3], n: usize) -> None:
+    plot(times, rates[n:], label=\"spin\")
+    plot(times, times)
+    mark(rates[0], n > 0)
+";
+
+#[test]
+fn a_message_refers_to_what_it_is_given() {
+    let mut compiler = metor_lang::Compiler::default();
+    compiler.set_file("test", MESSAGES);
+    let module = compiler.compile("test").expect("no errors");
+    let mut host = Host::new(module.wasm, module.manifest.clone());
+    let times = host.put(&[1_i64, 2].map(i64::to_le_bytes).concat());
+    let rates = host.put(&[0.5_f64; 6].map(f64::to_le_bytes).concat());
+    let args = [times, 2, rates, 2, 1].map(|arg| Val::I32(arg as i32));
+    host.call("show", &args).expect("no trap");
+
+    let log = host.manifest.log.clone().expect("it sends messages");
+    let (records, _) = drain(&mut host);
+    let names: Vec<_> = records
+        .iter()
+        .map(|(at, _)| &*log.sites[*at].message)
+        .collect();
+    assert_eq!(names, ["plot", "plot", "mark"]);
+    assert!(log.sites.iter().all(|site| site.kind == SiteKind::Message));
+
+    let (site, record) = &records[0];
+    let site = &log.sites[*site];
+    let names: Vec<_> = site.fields.iter().map(|f| &*f.name).collect();
+    assert_eq!(names, ["x", "y", "label", "width"]);
+    assert_eq!(site.fields[2].value, LogValue::Text("spin".into()));
+    let at = |at: usize, len: usize| &record[at..at + len];
+    let LogValue::At(y, FieldType::Slice(element)) = &site.fields[1].value else {
+        panic!("{:?} is not a slice", site.fields[1].value);
+    };
+    assert!(matches!(&**element, FieldType::Tensor { shape, .. } if shape == &[3]));
+    // The second of two vectors.
+    assert_eq!(at(*y as usize, 8), u64::from(rates + 24).to_le_bytes());
+    assert_eq!(at(*y as usize + 8, 4), 1_u32.to_le_bytes());
+
+    let site = &log.sites[records[1].0];
+    assert_eq!(site.fields[2].value, LogValue::Text("line".into()));
+}
+
+/// Its fields and defaults are checked as other calls are, in every backend.
+#[test]
+fn a_message_without_views_runs_everywhere() {
+    let source = "
+@message
+def mark(at: Vec3, on: bool, note: str = \"here\", n: i32 = 7) -> None: ...
+
+def f(x: f64) -> None:
+    mark(vec3(x, 2.0, 3.0), x > 1.0)
+    log.info(\"done\")
+    mark(on=False, at=vec3(x, x, x), n=1, note=\"there\")
+";
+    let mut host = compile(&[("test", source)], "test");
+    host.call("f", &[Val::F64(1.5.into())]).expect("no trap");
+    assert_eq!(drain(&mut host).0.len(), 3);
+}
+
+#[test]
+fn bad_messages_are_refused() {
+    let head = "@message\ndef plot(y: Slice[f64], *, label: str = \"\") -> None: ...\n\n";
+    let body = |line: &str| {
+        errors(&format!(
+            "{head}def f(y: Slice[f64], n: i32) -> None:\n    {line}\n"
+        ))
+    };
+    for (line, message) in [
+        ("plot(n)", "5: expected `Slice[f64]`, found `i32`"),
+        (
+            "plot(y, label=n)",
+            "5: this is text, written here in quotes",
+        ),
+        ("plot()", "5: `y` is missing"),
+        ("plot(y, \"a\")", "5: write `label=`"),
+    ] {
+        assert!(
+            body(line).iter().any(|e| e == message),
+            "{line}: {:?}",
+            body(line)
+        );
+    }
+    for (source, message) in [
+        (
+            "@message\ndef m(x: f64) -> None:\n    y = x\n",
+            "a message's body is `...`",
+        ),
+        (
+            "@message\ndef m(x: f64) -> f64: ...\n",
+            "a message returns nothing",
+        ),
+        (
+            "@message\ndef m(x: Mat6) -> None: ...\n",
+            "a message cannot hold a `Mat6`",
+        ),
+        (
+            "@message\ndef m(x: str = 1) -> None: ...\n",
+            "this is text, written here in quotes",
+        ),
+        (
+            "def m(x: str) -> None:\n    return\n",
+            "only a message's parameter can be a `str`",
+        ),
+        (
+            "@message\n@system\ndef m(ctx: Ctx) -> None: ...\n",
+            "a message cannot also be a system or extern",
+        ),
+    ] {
+        let found = errors(source);
+        assert!(
+            found.iter().any(|e| e.ends_with(message)),
+            "{source}: {found:?}"
+        );
+    }
 }

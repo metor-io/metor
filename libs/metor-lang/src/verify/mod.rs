@@ -76,7 +76,7 @@ fn entries<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Entry<'db>> {
                 );
             }
             add(format!("{name}.step"), Cow::Owned(step(db, def, 8)));
-        } else if head.generics.is_empty() && head.external.is_none() {
+        } else if head.generics.is_empty() && !head.is_declaration() {
             add(name.into(), Cow::Borrowed(&lower(db, plain).function));
         }
     }

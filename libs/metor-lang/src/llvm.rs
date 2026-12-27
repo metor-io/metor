@@ -293,7 +293,7 @@ fn build<'ctx, 'db>(
             systems.push(system(db, *def));
         } else if let (Some(_), Head::Function(head)) = (file, def.head(db))
             && head.generics.is_empty()
-            && head.external.is_none()
+            && !head.is_declaration()
         {
             let function = backend.function(Callee::Def(Instance::plain(db, *def)), *def);
             let name = format!("{}.call", def.name(db));

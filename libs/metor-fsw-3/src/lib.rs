@@ -197,7 +197,7 @@ pub mod coordinator;
 pub mod def;
 #[cfg(feature = "host")]
 pub mod deploy;
-#[cfg(feature = "host")]
+#[cfg(feature = "wasm")]
 pub mod dl;
 pub mod fn_system;
 pub mod frame;
@@ -218,7 +218,7 @@ mod rng;
 pub mod sequence;
 pub mod system;
 pub mod thread;
-#[cfg(feature = "host")]
+#[cfg(feature = "wasm")]
 pub mod wasm;
 
 #[cfg(test)]
@@ -235,8 +235,10 @@ pub use coordinator::{
     Params, PortRef, RunState, Step, SystemConfig, SystemKind, SystemStatus, SystemTable, WallRate,
 };
 pub use def::{DefCx, DefError, Records};
+#[cfg(feature = "wasm")]
+pub use dl::PackError;
 #[cfg(feature = "host")]
-pub use dl::{DlPack, DlStep, Pack, PackError};
+pub use dl::{DlPack, DlStep, Pack};
 pub use fn_system::{
     ArrayParam, AsyncSystemFn, Bound, Ctor, Cycle, FnSignature, FnSystem, InSet, OutSet, Param,
     ParamPath, SystemFn, WithDef,

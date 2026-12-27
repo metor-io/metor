@@ -101,13 +101,13 @@ impl LogPort {
     }
 
     /// Counts `count` lines that were dropped before they got here.
-    #[cfg(feature = "host")]
+    #[cfg(feature = "wasm")]
     pub(crate) fn lost(&mut self, count: u32) {
         self.dropped = self.dropped.saturating_add(count);
     }
 
     /// Reports dropped lines, if there are any and there is space.
-    #[cfg(feature = "host")]
+    #[cfg(feature = "wasm")]
     pub(crate) fn flush(&mut self, now: Timestamp) {
         self.now = now;
         self.report_dropped();

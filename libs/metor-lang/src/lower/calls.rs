@@ -8,11 +8,22 @@ use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{Dim, F64, Float, Int, Mode, Param, Ty, class, layout, signature};
 
 /// What a call binds arguments to: a parameter or a field.
-struct Slot<'a> {
+pub(super) struct Slot<'a> {
     name: &'a str,
     default: Option<&'a syntax::Expr>,
     positional_only: bool,
     keyword_only: bool,
+}
+
+impl<'a> Slot<'a> {
+    pub(super) fn param(param: &'a Param<'_>) -> Self {
+        Slot {
+            name: &param.name,
+            default: param.default.as_ref(),
+            positional_only: param.positional_only,
+            keyword_only: param.keyword_only,
+        }
+    }
 }
 
 /// A call being lowered.
@@ -67,6 +78,7 @@ impl<'db> Lower<'db> {
                 span,
                 "calling a system builds a node, which only a config can do",
             ),
+            Head::Function(head) if head.message => self.send(def, args, span),
             Head::Function(_) => self.invoke(def, None, args, span, want, to),
             Head::Class(head) if head.kind == ClassKind::Enum => {
                 self.error(span, format!("use a member of `{name}`"))
@@ -88,7 +100,7 @@ impl<'db> Lower<'db> {
     /// Matches arguments to slots, reporting what does not match.
     /// Matches arguments to slots, returning slot bindings and the source-order
     /// list of `(slot_index, arg_expr)` so arguments evaluate left-to-right.
-    fn bind_ordered<'a>(
+    pub(super) fn bind_ordered<'a>(
         &mut self,
         slots: &[Slot<'_>],
         args: &'a [syntax::Arg],
@@ -318,15 +330,7 @@ impl<'db> Lower<'db> {
         args: &[syntax::Arg],
         span: Span,
     ) {
-        let slots: Vec<_> = params
-            .iter()
-            .map(|param| Slot {
-                name: &param.name,
-                default: param.default.as_ref(),
-                positional_only: param.positional_only,
-                keyword_only: param.keyword_only,
-            })
-            .collect();
+        let slots: Vec<_> = params.iter().map(Slot::param).collect();
         let (bound, order) = self.bind_ordered(&slots, args, span);
         let mut per_slot: Vec<Vec<(Arg, Mark, Option<Ty<'db>>)>> = vec![Vec::new(); params.len()];
         for (idx, arg) in order {

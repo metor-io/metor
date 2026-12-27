@@ -117,6 +117,9 @@ def copy[T](x: T, /) -> T: ...
 # Names a function in a compiled library, as in `@extern("nox.inverse")`.
 def extern[F: Callable[..., object]](name: str, /) -> Callable[[F], F]: ...
 
+# Makes a call of a function whose body is `...` send its arguments to the host.
+def message[F: Callable[..., None]](f: F, /) -> F: ...
+
 # Sequences
 
 class Slice[T]:

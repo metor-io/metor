@@ -6,14 +6,20 @@
 
 mod frame;
 mod logs;
+#[cfg(feature = "host")]
 mod native;
+mod replay;
 mod step;
 #[cfg(test)]
 mod tests;
 mod value;
 
+#[cfg(feature = "host")]
 use libloading::Library;
+#[cfg(feature = "host")]
+use metor_lang::manifest::SiteKind;
 use metor_lang::manifest::{Manifest, SECTION, System, VERSION};
+#[cfg(feature = "host")]
 use std::sync::Arc;
 use wasmi::{
     Instance as WasmInstance, Memory, Store, StoreLimits, TypedFunc, WasmParams, WasmResults,
@@ -29,11 +35,13 @@ use crate::system::SystemDef;
 
 use self::frame::PortFrame;
 use self::logs::Logs;
+pub use self::logs::{Message, MessageValue, Sent};
+#[cfg(feature = "host")]
 use self::native::Native;
+pub use self::replay::{Arg, Called, Replay, Stepped};
 use self::step::{Failure, LangStep, StepArgs};
 use super::guest::{Guest, GuestMemory, Module, PAGE, WasmError, call};
-use super::pack::Limits;
-use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL};
+use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL, Limits};
 
 /// Alignment of every block the host places in a guest.
 const BLOCK_ALIGN: u32 = 16;
@@ -55,13 +63,14 @@ enum Code {
         memory: usize,
         fuel: u64,
     },
+    #[cfg(feature = "host")]
     Library(Arc<Library>),
 }
 
 impl core::fmt::Debug for LangPack {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LangPack")
-            .field("native", &matches!(self.code, Code::Library(_)))
+            .field("native", &!matches!(self.code, Code::Module { .. }))
             .field("def", &self.def)
             .finish()
     }
@@ -88,17 +97,41 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, PackError> {
 impl LangPack {
     /// Opens `module` if it holds a `metor-lang` manifest, and otherwise
     /// returns it.
+    #[cfg(feature = "host")]
     pub(super) fn open(module: Module, limits: &Limits) -> Result<Result<Self, Module>, PackError> {
         let Some(manifest) = module.custom_section(SECTION) else {
             return Ok(Err(module));
         };
         let manifest = parse_manifest(manifest)?;
+        // Every site in a pack is one of its systems'.
+        let mut sites = manifest.log.iter().flat_map(|log| &log.sites);
+        if let Some(site) = sites.find(|site| site.kind == SiteKind::Message) {
+            return Err(WasmError::Manifest(format!(
+                "{}:{} sends a `{}` message, and systems can only log so far",
+                site.file, site.line, site.message
+            ))
+            .into());
+        }
+        Self::from_code(module, manifest, limits).map(Ok)
+    }
+
+    /// Opens a module that `metor-lang` just compiled, to run what is in it
+    /// outside a target: a system with [`replay`](Self::replay), or any other
+    /// function with [`call`](Self::call).
+    pub fn from_bytes(bytes: &[u8], limits: &Limits) -> Result<Self, PackError> {
+        let module = Module::compile(bytes)?;
+        let manifest = module.custom_section(SECTION).ok_or(PackError::Decode)?;
+        let manifest = parse_manifest(manifest)?;
+        Self::from_code(module, manifest, limits)
+    }
+
+    fn from_code(module: Module, manifest: Manifest, limits: &Limits) -> Result<Self, PackError> {
         let code = Code::Module {
             module,
             memory: limits.memory.unwrap_or(DEFAULT_MEMORY),
             fuel: limits.fuel.unwrap_or(DEFAULT_FUEL),
         };
-        Self::new(code, manifest).map(Ok)
+        Self::new(code, manifest)
     }
 
     /// Opens `library` if it holds a `metor-lang` manifest.
@@ -106,6 +139,7 @@ impl LangPack {
     /// # Safety
     ///
     /// `library` must be a trusted shared library built for this host ABI.
+    #[cfg(feature = "host")]
     pub(crate) unsafe fn from_library(library: &Arc<Library>) -> Option<Result<Self, PackError>> {
         // SAFETY: caller's contract.
         let manifest = unsafe { native::manifest(library)? };
@@ -128,6 +162,7 @@ impl LangPack {
                     let guest = LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?;
                     Logs::new(log, guest.next)
                 }
+                #[cfg(feature = "host")]
                 Code::Library(_) => Logs::at_start(log),
             })
             .transpose()?;
@@ -135,9 +170,11 @@ impl LangPack {
             Code::Module { module, memory, .. } => {
                 describe(LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?, system)
             }
-            // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
+            #[cfg(feature = "host")]
             Code::Library(library) => {
-                describe(unsafe { Native::new(library, &manifest, system)? }, system)
+                // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
+                let guest = unsafe { Native::new(library, &manifest, system)? };
+                describe(guest, system)
             }
         });
         let def = PackDef {
@@ -187,6 +224,7 @@ impl LangPack {
                 let guest = LangGuest::new(module, *memory, *fuel).map_err(PackError::from)?;
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
+            #[cfg(feature = "host")]
             Code::Library(library) => {
                 // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
                 let guest = unsafe { Native::new(library, &self.manifest, system) };

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "metor.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// What `step` returns when it ran.
 pub const RAN: i32 = 0;
@@ -41,7 +41,8 @@ impl Default for Manifest {
     }
 }
 
-/// Where a module leaves what it logs, and how to read it.
+/// Where a module leaves what it logs and the messages it sends, and how to
+/// read them.
 ///
 /// At `at` are two `u32`s, how many bytes are used and how many records did not
 /// fit, and then `size` bytes for the records. Each starts with the `u32` index
@@ -54,17 +55,26 @@ pub struct Log {
     pub sites: Vec<LogSite>,
 }
 
-/// One call that logs.
+/// One call that logs, or that sends a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct LogSite {
-    pub level: Level,
+    pub kind: SiteKind,
+    /// What a log line says, or a message's name.
     pub message: String,
     pub file: String,
     pub line: u32,
     /// The size of its records, a multiple of 8.
     pub size: u32,
     pub fields: Vec<LogField>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum SiteKind {
+    Line(Level),
+    /// A call of a `@message` function, for whoever knows it by name.
+    Message,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,4 +183,10 @@ pub enum FieldType {
         size: u32,
         fields: Vec<Field>,
     },
+    /// Any number of these, elsewhere in memory: their address in 8 bytes, and
+    /// then a `u32` count. Only a message has one.
+    ///
+    /// It is not a copy. It holds until the module runs again, and only if it
+    /// is in memory that the host handed out, since the stack is reused.
+    Slice(Box<FieldType>),
 }

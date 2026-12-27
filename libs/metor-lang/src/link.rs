@@ -49,7 +49,7 @@ pub fn link(db: &dyn Database, file: SourceFile) -> Linked {
             linker.system(db, *def);
         } else if let Head::Function(head) = def.head(db)
             && head.generics.is_empty()
-            && head.external.is_none()
+            && !head.is_declaration()
         {
             let body = linker.function(db, *def);
             linker.exports.export(def.name(db), ExportKind::Func, body);
@@ -403,7 +403,7 @@ pub(crate) fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -
     let at = (def.start(db) + site.span.start) as usize;
     let before = file.text(db).get(..at).unwrap_or_default();
     LogSite {
-        level: site.level,
+        kind: site.kind,
         message: site.message.clone(),
         file: format!("{}.py", file.name(db)),
         line: before.matches('\n').count() as u32 + 1,
@@ -502,6 +502,7 @@ pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType 
             size: layout(db, *def).size.size,
             fields: fields(db, class(db, *def), &layout(db, *def).offsets),
         },
+        Ty::Slice(inner) => FieldType::Slice(Box::new(field_type(db, inner))),
         ty => FieldType::Scalar(ty.display(db)),
     }
 }

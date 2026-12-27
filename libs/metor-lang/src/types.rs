@@ -110,6 +110,8 @@ pub(crate) enum Ty<'db> {
     /// A borrowed view of any number of elements. It can only be a parameter,
     /// a local, or a result.
     Slice(Box<Ty<'db>>),
+    /// Literal text. Only a message's parameter has it.
+    Str,
     Struct(Def<'db>),
     Enum(Def<'db>),
     /// A type parameter, while checking the generic function it belongs to.
@@ -193,6 +195,7 @@ impl<'db> Ty<'db> {
                 format!("FixedList[{}, {}]", element.display(db), n.display())
             }
             Ty::Slice(element) => format!("Slice[{}]", element.display(db)),
+            Ty::Str => "str".into(),
             Ty::Tuple(all) => {
                 let all: Vec<_> = all.iter().map(|ty| ty.display(db)).collect();
                 format!("tuple[{}]", all.join(", "))
@@ -476,6 +479,7 @@ impl<'db> Reader<'_, 'db> {
             ),
             "float" => self.error(span, "`float` is not a type; use `f64` or `f32`"),
             "Ctx" => self.error(span, "only a system's first parameter can be a `Ctx`"),
+            "str" => self.error(span, "only a message's parameter can be a `str`"),
             _ => self.error(span, format!("no type is named `{name}`")),
         }
     }
@@ -713,6 +717,7 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
     }
     for param in params {
         let (ty, mode) = match &param.ty {
+            Some(ty) if head.message && is_name(ty, "str") => (Ty::Str, Mode::Read),
             Some(ty) => reader.param(ty),
             None => {
                 reader.error(param.span, format!("`{}` needs a type", param.name));
@@ -736,6 +741,12 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
                 .any(|p: &Param| p.name == param.name)
         {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
+        }
+        if head.message && !can_send(&ty) {
+            let message = format!("a message cannot hold a `{}`", ty.display(db));
+            reader.error(param.span, message);
+        } else if head.message && mode != Mode::Read {
+            reader.error(param.span, "a message's parameters are read-only");
         }
         let is_input = is_frame(db, &ty);
         if head.system && !param.keyword_only {
@@ -781,6 +792,9 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             reader.error(returns.span, "`__init__` returns nothing");
             signature.returns = Ty::Error;
         }
+        if head.message && !matches!(signature.returns, Ty::None | Ty::Error) {
+            reader.error(returns.span, "a message returns nothing");
+        }
         if head.system && !ok {
             let message = "a system returns a `Frame`, a `Frame | None`, or nothing; several \
                            outputs are not supported yet";
@@ -789,6 +803,23 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
     }
     signature.errors = reader.errors;
     signature
+}
+
+/// The most elements a tensor or matrix can have to be copied into a record.
+pub(crate) const MAX_RECORDED: u32 = 16;
+
+/// Whether a message can hold a `ty`: literal text, a value small enough to
+/// copy, or a view of values.
+fn can_send(ty: &Ty<'_>) -> bool {
+    let small = |len: Option<u32>| len.is_none_or(|len| len <= MAX_RECORDED);
+    match ty {
+        Ty::Str | Ty::Error | Ty::Param(_) => true,
+        Ty::Slice(element) => {
+            let element = &**element;
+            element.is_scalar() || element.floats().is_some() || matches!(element, Ty::Param(_))
+        }
+        ty => ty.is_scalar() || ty.floats().is_some_and(|(_, len)| small(len)),
+    }
 }
 
 /// Reads a method's `self`.
@@ -1167,7 +1198,7 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         Ty::Float(Float::F32) => Size::scalar(4),
         Ty::Float(Float::F64) | Ty::Timestamp => Size::scalar(8),
         Ty::Bool => Size::scalar(1),
-        Ty::None | Ty::Error => Size { size: 0, align: 1 },
+        Ty::None | Ty::Str | Ty::Error => Size { size: 0, align: 1 },
         Ty::Param(_) => Size::scalar(8),
         Ty::Enum(def) => Size::scalar(class(db, *def).repr().bits() / 8),
         Ty::Tensor(float, len) => {

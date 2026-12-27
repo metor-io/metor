@@ -3,7 +3,6 @@
 use core::ptr::NonNull;
 
 use metor_fsw_3_ring::{NoWake, PAYLOAD_ALIGNMENT, RingBuffer, View};
-use serde::{Deserialize, Serialize};
 
 use crate::coordinator::MakeError;
 use crate::def::{DefCx, DefError};
@@ -19,26 +18,13 @@ use super::guest::{Guest, Module, WasmError};
 use super::io::IoCopy;
 use super::lang::LangPack;
 use super::step::WasmStep;
-use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL};
+use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL, Limits};
 
 /// How many times larger a guest's copy of a ring is than the real ring.
 ///
 /// The copy wraps at a different point than the real ring, so the records from
 /// a full ring can need more than one ring's worth of space.
 const COPY_FACTOR: usize = 2;
-
-/// Resource limits for each guest of a module.
-///
-/// Unset fields use the defaults.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Limits {
-    /// The memory ceiling for each guest, in bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<usize>,
-    /// The fuel each step gets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fuel: Option<u64>,
-}
 
 /// A pack compiled from a WebAssembly module.
 ///
@@ -178,16 +164,6 @@ impl Guest {
         let out = args.descriptor_out()?;
         let status = args.guest.pack_def(out, DEFAULT_SETUP_FUEL)?;
         PackDef::decode(status, Some(&args.written(out)?))
-    }
-}
-
-impl From<PackError> for MakeError {
-    /// A trap means the guest panicked. Any other failure is the host's.
-    fn from(error: PackError) -> Self {
-        match error {
-            PackError::Trap(trap) => MakeError::Panicked(trap.to_string()),
-            error => MakeError::Wasm(error.to_string()),
-        }
     }
 }
 

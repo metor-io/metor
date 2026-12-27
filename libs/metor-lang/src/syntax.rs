@@ -238,8 +238,17 @@ pub(crate) struct FunctionHead {
     pub generics: Vec<TypeParam>,
     /// `library.function`, from `@extern`.
     pub external: Option<String>,
+    /// Whether calling it sends the host a message, from `@message`.
+    pub message: bool,
     pub params: Vec<Param>,
     pub returns: Option<Expr>,
+}
+
+impl FunctionHead {
+    /// Whether it has no code of its own.
+    pub(crate) fn is_declaration(&self) -> bool {
+        self.external.is_some() || self.message
+    }
 }
 
 /// What a generic function is generic over.
@@ -540,6 +549,7 @@ impl Lower {
 
     fn function_head(&mut self, f: &ast::StmtFunctionDef, method: bool) -> FunctionHead {
         let mut system = false;
+        let mut message = false;
         let mut external = None;
         let is_init = method && f.name.as_str() == "__init__";
         let mut receiver = if is_init {
@@ -570,6 +580,13 @@ impl Lower {
                         self.error(decorator, "duplicate `@system` decorator");
                     }
                     system = true;
+                }
+                ("message", false) => {
+                    if message {
+                        self.error(decorator, "duplicate `@message` decorator");
+                    }
+                    message = true;
+                    self.declaration(f, "a message");
                 }
                 ("mut", true) => {
                     if receiver_marked {
@@ -605,6 +622,9 @@ impl Lower {
         if system && external.is_some() {
             self.error(&f.name, "a system cannot be extern");
         }
+        if message && (system || external.is_some()) {
+            self.error(&f.name, "a message cannot also be a system or extern");
+        }
         let p = &f.parameters;
         for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
             self.error(&**extra, "`*args` and `**kwargs` are not supported");
@@ -629,17 +649,23 @@ impl Lower {
             receiver,
             generics,
             external,
+            message,
             params,
             returns: f.returns.as_deref().map(|e| self.expr(e)),
         }
     }
 
-    /// Reads `@extern("library.function")`.
-    fn external(&mut self, call: &ast::ExprCall, f: &ast::StmtFunctionDef) -> Option<String> {
+    /// Reports a body where there can be none.
+    fn declaration(&mut self, f: &ast::StmtFunctionDef, what: &str) {
         let is_empty = |stmt| is_string(stmt) || is_ellipsis(stmt);
         if !f.body.iter().all(is_empty) {
-            self.error(&f.name, "an extern function's body is `...`");
+            self.error(&f.name, format!("{what}'s body is `...`"));
         }
+    }
+
+    /// Reads `@extern("library.function")`.
+    fn external(&mut self, call: &ast::ExprCall, f: &ast::StmtFunctionDef) -> Option<String> {
+        self.declaration(f, "an extern function");
         let name = match &call.arguments.args[..] {
             [ast::Expr::StringLiteral(name)] if call.arguments.keywords.is_empty() => {
                 Some(name.value.to_str())
