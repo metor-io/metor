@@ -133,6 +133,9 @@ impl DB {
                 format!("{}\n", self.instance_id).into_bytes(),
             ),
         ];
+        for (name, text) in self.notebooks().files()? {
+            files.push(SnapshotFile::bytes(format!("db/{name}"), text));
+        }
         let mut gaps = Vec::new();
         for (id, component, metadata) in components {
             let prefix = format!("db/{}", id.0);

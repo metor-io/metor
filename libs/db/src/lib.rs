@@ -66,6 +66,7 @@ pub mod fs;
 pub mod lod;
 pub mod manifest;
 pub mod msg_log;
+pub mod notebooks;
 #[cfg(not(target_family = "wasm"))]
 pub mod peer_cache;
 #[cfg(target_family = "wasm")]

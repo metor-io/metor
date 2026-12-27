@@ -734,10 +734,7 @@ mod tests {
             }
         }
         let batch = &batches[0];
-        let arr = batch
-            .column_by_name("value")
-            .unwrap()
-            .as_fixed_size_list();
+        let arr = batch.column_by_name("value").unwrap().as_fixed_size_list();
         let arr = arr.values();
         let arr = arr.as_primitive::<Float64Type>();
         assert_eq!(arr.values(), &[0.0, 10.0, 20.0, 30.0, 40.0]);
