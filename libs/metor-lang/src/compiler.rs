@@ -190,7 +190,7 @@ impl Compiler {
         Compiler { db }
     }
 
-    fn find_file(&self, name: &str) -> Option<SourceFile> {
+    pub(crate) fn find_file(&self, name: &str) -> Option<SourceFile> {
         Project::get(&self.db)
             .files(&self.db)
             .iter()

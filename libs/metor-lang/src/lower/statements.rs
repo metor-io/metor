@@ -11,6 +11,7 @@ impl<'db> Lower<'db> {
     }
 
     pub(super) fn stmt(&mut self, stmt: &syntax::Stmt) {
+        self.watch_stmt(stmt.span);
         match &stmt.kind {
             StmtKind::Assign { target, ty, value } => self.assign(target, ty.as_ref(), value),
             StmtKind::AugAssign { target, op, value } => {

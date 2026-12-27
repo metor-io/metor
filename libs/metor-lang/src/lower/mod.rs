@@ -12,12 +12,16 @@ mod calls;
 mod expressions;
 mod generics;
 mod logs;
+mod look;
 mod patterns;
 mod sequences;
 mod statements;
 mod tensors;
 
+pub(crate) use look::{Look, look};
+
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use salsa::{Database, SalsaValue};
 
@@ -52,7 +56,14 @@ pub(crate) struct Lowered<'db> {
 pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db> {
     let def = instance.def(db);
     let sig = signature(db, instance);
-    let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
+    let lower = Lower::new(db, def.file(db), sig.returns.clone());
+    function(lower, instance)
+}
+
+fn function<'db>(mut lower: Lower<'db>, instance: Instance<'db>) -> Lowered<'db> {
+    let db = lower.db;
+    let def = instance.def(db);
+    let sig = signature(db, instance);
     lower.generics = instance.names(db);
     if matches!(def.head(db), Head::Function(head) if head.message) {
         return lower.finish(0);
@@ -458,6 +469,8 @@ struct Lower<'db> {
     /// Canonical dummy local per symbolic size parameter name (`N`), so
     /// `a[len(a)]` compares equal during generic body checking.
     symbolic_dims: HashMap<String, u32>,
+    /// Set to note what is known at a place.
+    watch: Option<Rc<look::Watch<'db>>>,
 }
 
 impl<'db> Lower<'db> {
@@ -492,6 +505,7 @@ impl<'db> Lower<'db> {
             instances: Vec::new(),
             probed: HashMap::new(),
             symbolic_dims: HashMap::new(),
+            watch: None,
         };
         if !matches!(returns, Ty::None | Ty::Error) && lower.scalar_of(&returns).is_none() {
             lower.local(Local::Pointer);
@@ -908,6 +922,7 @@ impl<'db> Lower<'db> {
                 }
             }
             ExprKind::Attr(base, name) => {
+                self.watch_name(name);
                 if let Some(value) = self.attribute(base, name, e.span) {
                     let access = Access::Attribute(name.clone());
                     return Loc { value, access };

@@ -45,7 +45,10 @@ impl<'db> Lower<'db> {
                 }
                 _ => Value::scalar(F64, expr(Scalar::Float(Float::F64), M::Float(*value))),
             },
-            ExprKind::Name(name) => self.name(name, want, to, e.span),
+            ExprKind::Name(name) => {
+                self.watch_name(name);
+                self.name(name, want, to, e.span)
+            }
             ExprKind::Attr(base, name) => match self.attribute(base, name, e.span) {
                 Some(value) => value,
                 None => match self.dimension(base, name) {

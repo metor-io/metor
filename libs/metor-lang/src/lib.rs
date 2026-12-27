@@ -5,6 +5,8 @@
 //! cyclic systems, structs, unions, enums, fixed-size sequences, slices,
 //! matrices, methods, generics, and borrow checking.
 //!
+//! An editor can ask what could be written at a place with [`complete`].
+//!
 //! A host that only loads and executes compiled packs only needs [`manifest`]
 //! (and [`native`] for native shared libraries) without enabling the `compiler`
 //! feature.
@@ -34,6 +36,8 @@ mod borrow;
 mod check;
 #[cfg(feature = "compiler")]
 mod compiler;
+#[cfg(feature = "compiler")]
+pub mod complete;
 #[cfg(feature = "compiler")]
 mod db;
 #[cfg(feature = "compiler")]
