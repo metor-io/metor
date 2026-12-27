@@ -273,6 +273,8 @@ pub fn unbind(config: &str, published: &Published) -> Result<String, String> {
             trace.component_id = column.stored();
         }
     }
+    // Made from the names of the lines, which each page has its own of.
+    config.label = String::new();
     config.x_range = String::new();
     print(&config)
 }

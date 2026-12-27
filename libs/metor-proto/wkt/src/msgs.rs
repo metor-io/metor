@@ -1033,11 +1033,6 @@ pub const FEATURE_RANGE_FETCH: u64 = 1 << 2;
 /// server has not sealed into a node yet.
 pub const FEATURE_UNSEALED_HEAD: u64 = 1 << 3;
 
-/// [`DbInfoResp::features`] bit: the server keeps notebooks, and answers [`ListNotebooks`],
-/// [`GetNotebook`], [`PutNotebook`] and [`MoveNotebook`]. A server without it would record them
-/// as telemetry.
-pub const FEATURE_NOTEBOOKS: u64 = 1 << 4;
-
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
 pub struct GetDbInfo;
 
@@ -1249,114 +1244,6 @@ pub struct SyncMsgs;
 
 impl Msg for SyncMsgs {
     const ID: PacketId = short_id([224, 63]);
-}
-
-/// Asks a db for the names of the notebooks it keeps. Gated on [`FEATURE_NOTEBOOKS`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-pub struct ListNotebooks;
-
-impl Msg for ListNotebooks {
-    const ID: PacketId = short_id([224, 64]);
-}
-
-impl Request for ListNotebooks {
-    type Reply<B: IoBuf + Clone> = NotebookList;
-}
-
-/// The answer to [`ListNotebooks`], in alphabetical order.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-pub struct NotebookList {
-    pub names: Vec<String>,
-}
-
-impl Msg for NotebookList {
-    const ID: PacketId = short_id([224, 65]);
-}
-
-/// Asks for a notebook's text.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GetNotebook {
-    pub name: String,
-}
-
-impl Msg for GetNotebook {
-    const ID: PacketId = short_id([224, 66]);
-}
-
-impl Request for GetNotebook {
-    type Reply<B: IoBuf + Clone> = Notebook;
-}
-
-/// The answer to [`GetNotebook`].
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct Notebook {
-    /// `None` when there is no notebook of that name.
-    pub text: Option<String>,
-}
-
-impl Msg for Notebook {
-    const ID: PacketId = short_id([224, 67]);
-}
-
-/// Stores a notebook, if nobody else changed it since the sender last read or wrote it.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PutNotebook {
-    pub name: String,
-    pub text: String,
-    /// The text the sender believes is there; `None` for a new notebook.
-    pub replaces: Option<String>,
-}
-
-impl Msg for PutNotebook {
-    const ID: PacketId = short_id([224, 68]);
-}
-
-impl Request for PutNotebook {
-    type Reply<B: IoBuf + Clone> = NotebookPut;
-}
-
-/// The answer to [`PutNotebook`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotebookPut {
-    /// `false` when the notebook there was not the one to replace, and was left alone.
-    pub stored: bool,
-}
-
-impl Msg for NotebookPut {
-    const ID: PacketId = short_id([224, 69]);
-}
-
-/// Renames or deletes a notebook, if nobody else changed it since the sender last read or wrote
-/// it.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct MoveNotebook {
-    pub name: String,
-    /// The new name; `None` deletes the notebook.
-    pub to: Option<String>,
-    /// The text the sender believes is there.
-    pub text: String,
-}
-
-impl Msg for MoveNotebook {
-    const ID: PacketId = short_id([224, 70]);
-}
-
-impl Request for MoveNotebook {
-    type Reply<B: IoBuf + Clone> = NotebookMoved;
-}
-
-/// The answer to [`MoveNotebook`].
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotebookMoved {
-    Done,
-    /// It has another text than the sender believes, and was left alone.
-    Changed,
-    /// There is already a notebook with the new name.
-    Taken,
-}
-
-impl Msg for NotebookMoved {
-    const ID: PacketId = short_id([224, 71]);
 }
 
 /// Durable summary of one sealed storage node. Defined here because it is
@@ -1648,14 +1535,6 @@ pub const NODE_PROTOCOL_MESSAGES: &[PacketId] = &[
     short_id([224, 57]),
     LinkInfo::ID,
     SyncMsgs::ID,
-    ListNotebooks::ID,
-    NotebookList::ID,
-    GetNotebook::ID,
-    Notebook::ID,
-    PutNotebook::ID,
-    NotebookPut::ID,
-    MoveNotebook::ID,
-    NotebookMoved::ID,
 ];
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ struct Replay {
 
 impl NotebookView {
     fn python_cells(&self) -> impl Iterator<Item = (CellId, &CellView)> {
-        let cells = self.document.cells().iter();
+        let cells = self.live.document().cells().iter();
         cells
             .filter(|cell| matches!(cell.content, Content::Python { .. }))
             .filter_map(|cell| Some((cell.id, self.cells.get(&cell.id)?)))
@@ -59,7 +59,7 @@ impl NotebookView {
     /// The queries' results, for Python.
     pub(super) fn results(&self) -> Results {
         let mut results = Results::new();
-        for cell in self.document.cells() {
+        for cell in self.live.document().cells() {
             if let Content::Sql { name, .. } = &cell.content
                 && let Some(live) = self.cells.get(&cell.id)
             {

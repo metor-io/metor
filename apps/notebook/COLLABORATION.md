@@ -54,19 +54,23 @@ connections, and streams it to everyone who asks. So the log decides the order, 
 host: every page reads the same log and applies the same rules.
 
 - **One log per notebook**, under a random 8-byte id, and **one catalog log** that says which
-  notebooks there are: made, renamed and deleted. Each log is named with `SetMsgMetadata`.
+  notebooks there are: made, renamed, deleted and restored.
 - **Joining** is a message. A person's replica number is its place among the joins, so nobody
   hands numbers out. The first edit waits for that one round trip.
-- **Reading.** `SyncMsgs` streams new messages without skipping any, and a page's session asks
-  for it already. `GetMsgs` gives what came before, and the two are joined where they overlap.
-  `MsgStream` doesn't do: it sends only the latest message and skips others under load.
+- **Reading** (`feed.rs`). `SyncMsgs` streams new messages without skipping any, on a connection
+  of the notebook's own. The first one of a log is stored by the time it is sent, so the history
+  that `GetMsgs` then gives reaches it. Each message says its connection and number, which tells
+  what is in both. `MsgStream` doesn't do: it skips messages under load.
 - **Refusing.** A batch out of turn, or one no client would make, is skipped by everyone alike,
-  by the rules `live::Host` has.
-- **Snapshots.** Now and then a page adds the whole notebook as a message, so that opening one
-  doesn't replay every edit ever made. A snapshot counts only if no edit came between what it
-  covers and itself.
-- **Size.** The log takes messages up to about 1 MB, so larger ones are sent in parts.
-- **Times** are not quite in order between connections, so order comes from the log alone.
+  by the rules in `metor_notebook_doc::log`.
+- **New logs.** Opening a notebook replays its log. After 20,000 batches a page puts the whole
+  notebook in a new log and ends the old one, which counts only if no edit came in between.
+  Everyone goes on in the new one, with what they had not sent. What was typed but not run counts
+  as run there.
+- **Size.** Larger entries are sent in parts, waiting for each to come back: a log that takes in
+  more than 1 MB faster than it is read refuses the rest.
+- **Times.** A message moves the db's newest time, which others take for now, so messages carry the
+  newest time there was. The real one is inside, and order comes from the log alone.
 
 Tried on 2026-12-27 on a real server: 8 connections wrote 2,400 messages at once, and three
 readers and the history all had the same order. A small message took under a millisecond on one
@@ -77,7 +81,9 @@ What this gives up:
 - **Nothing is ever erased.** A deleted notebook is only marked so.
 - **Presence is stored too**, since every message is. Carets go to a log of their own, at most
   ten times a second and only when they move: some 2 MB for each hour of constant movement.
-- **A page gets all message logs**, those of telemetry too, as every mirror does now.
+- **A page gets all message logs twice**, those of telemetry too: for its mirror and for notebooks.
+- **A reader that hangs** while a log takes in 1 MB makes the db refuse more until it is gone, as
+  with all its messages. Pages keep what was refused and send it again.
 - **A db that mirrors another** has only the messages since it connected, so notebooks are opened
   on the db they were made on.
 
@@ -97,11 +103,11 @@ known by their number and skipped.
 - **Drags**: a block someone else drags is faint, with the gap where it would land.
 - **State**: "Offline" in the header while unconnected.
 
-Presence is relayed and never stored.
+Presence has a log of its own, and nobody reads its history.
 
 ## Filled in
 
-- Typing is sent in batches every 50 ms, and someone silent for 45 s has left, as in circular.
+- Each change is sent as it is made, and someone silent for 45 s has left, as in circular.
 - A panel's settings are shared as one value: if two people change one plot at once, the last wins.
 - Scrolling, selected blocks and folded menus are not shared.
 - Notebooks opened from a file in the desktop app stay single-user.
@@ -113,8 +119,8 @@ Presence is relayed and never stored.
 1. The crates: `metor-text` with its tests, and `metor-notebook-doc` out of the app. Done.
 2. The shared document (`metor_notebook_doc::live`): operations, unconfirmed changes, own undo,
    and a test that random edits by several people in any order converge. Done.
-3. The log in place of the server: catalog, joins, snapshots and reading, and removing what
+3. Done: the log in place of the server: catalog, joins, new logs and reading, and removing what
    metor-db has for notebooks (`notebooks.rs`, its messages and feature bit).
-4. The app on top of it, in place of saving the file itself, with reconnecting.
+4. Done: the app on top of it, in place of saving the file itself, with reconnecting.
 5. Presence: carets, people, drags, and the messages about deleted blocks and notebooks.
 6. Two pages side by side in the browser, with dropped connections and a restarted server.

@@ -43,10 +43,6 @@ pub enum Error {
     MsgNotFound(PacketId),
     #[error("bad message")]
     BadMessage,
-    #[error(
-        "`{0}` can't name a notebook: use letters, digits, spaces, `-` and `_`, up to 100 of them"
-    )]
-    InvalidNotebookName(String),
     #[error("unsupported archive format")]
     UnsupportedArchiveFormat,
     #[error("unsupported manifest version {0}")]

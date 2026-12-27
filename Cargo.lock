@@ -5156,6 +5156,9 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+dependencies = [
+ "getrandom 0.4.3",
+]
 
 [[package]]
 name = "fax"
@@ -9241,6 +9244,7 @@ name = "metor-notebook"
 version = "0.14.2"
 dependencies = [
  "arrow",
+ "async-channel",
  "clap 4.6.3",
  "fastrand",
  "futures-lite",
@@ -9256,6 +9260,8 @@ dependencies = [
  "metor-proto",
  "metor-proto-stellar",
  "metor-proto-wkt",
+ "metor-text",
+ "postcard",
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",

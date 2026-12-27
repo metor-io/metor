@@ -4,12 +4,13 @@
 //! of the UI: [`python`] runs the Python cells, with [`cells`] to take them apart and [`convert`] to
 //! hand them columns, and [`complete`] finds what to offer while a cell is typed.
 
-pub use metor_notebook_doc::{document, file};
+pub use metor_notebook_doc::{document, file, live, log};
 
 pub mod cells;
 pub mod chart;
 pub mod complete;
 pub mod convert;
+pub mod feed;
 pub mod python;
 pub mod query;
 pub mod sql;

@@ -2,6 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::document::Landing;
+use crate::log::{Entry, Log, Said};
 
 fn cell(text: &str) -> Cell {
     Cell::new(Content::Markdown { text: text.into() })
@@ -22,6 +23,49 @@ fn document(cells: impl IntoIterator<Item = Cell>) -> Document {
         document.apply(Edit::Insert { after, cell });
     }
     document
+}
+
+/// The log, and someone who only reads it.
+struct Host {
+    log: Log,
+    start: Document,
+    batches: Vec<Batch>,
+    reader: Live,
+    people: u64,
+}
+
+impl Host {
+    fn new(start: Document) -> Self {
+        let mut log = Log::default();
+        log.read(0, Entry::Start(start.clone()));
+        Self {
+            log,
+            reader: Live::open(u16::MAX, start.clone(), []),
+            start,
+            batches: Vec::new(),
+            people: 0,
+        }
+    }
+
+    fn join(&mut self) -> Option<u16> {
+        self.people += 1;
+        let person = self.people;
+        match self.log.read(person, Entry::Join { person })? {
+            Said::Joined { replica, .. } => Some(replica),
+            _ => None,
+        }
+    }
+
+    /// Adds a batch from the connection of `replica`. Returns whether it counts.
+    fn receive(&mut self, replica: u16, batch: Batch) -> bool {
+        let writer = u64::from(replica - metor_text::FIRST_USER) + 1;
+        let Some(Said::Batch(batch)) = self.log.read(writer, Entry::Batch(batch)) else {
+            return false;
+        };
+        self.reader.receive(&batch);
+        self.batches.push(batch);
+        true
+    }
 }
 
 /// People, and the network between each of them and the host.
@@ -50,9 +94,9 @@ impl Room {
 
     fn join(&mut self) {
         let replica = self.host.join().unwrap();
-        let log = self.host.log().to_vec();
+        let log = self.host.batches.clone();
         self.people.push(Person {
-            live: Live::open(replica, self.host.start().clone(), log),
+            live: Live::open(replica, self.host.start.clone(), log),
             sent: 0,
             up: VecDeque::new(),
             down: VecDeque::new(),
@@ -122,7 +166,7 @@ impl Room {
     fn reconnect(&mut self, who: usize) {
         let person = &mut self.people[who];
         person.up.clear();
-        person.down = self.host.log()[person.live.seen()..]
+        person.down = self.host.batches[person.live.seen()..]
             .iter()
             .cloned()
             .collect();
@@ -156,21 +200,17 @@ impl Room {
 
     /// Everyone has the same as the host.
     fn assert_same(&self) {
-        let host = self.host.document();
+        let host = self.host.reader.document().clone();
         for person in &self.people {
             let live = &person.live;
             assert_eq!(live.document(), &host);
             assert_eq!(live.document().gone(), host.gone());
-            assert_eq!(live.shown.commits, self.host.blocks.commits);
-            assert_eq!(live.shown.movers, self.host.blocks.movers);
+            assert_eq!(live.shown.commits, self.host.reader.shown.commits);
+            assert_eq!(live.shown.movers, self.host.reader.shown.movers);
             assert_eq!(live.pending().count(), 0);
         }
         // Someone who comes now sees it too.
-        let new = Live::open(
-            u16::MAX,
-            self.host.start().clone(),
-            self.host.log().to_vec(),
-        );
+        let new = Live::open(u16::MAX, self.host.start.clone(), self.host.batches.clone());
         assert_eq!(new.document(), &host);
         for cell in host.cells() {
             for person in &self.people {
@@ -553,12 +593,13 @@ proptest! {
         }
         let old = room.people.remove(0).live;
         // The host may have more than was heard of, so it stops where this person is.
-        let mut host = Host::new(room.host.start().clone());
-        for batch in &room.host.log()[..old.seen()] {
+        let mut host = Host::new(room.host.start.clone());
+        (0..room.host.people).for_each(|_| assert!(host.join().is_some()));
+        for batch in &room.host.batches[..old.seen()] {
             prop_assert!(host.receive(batch.replica, batch.clone()));
         }
-        let read = crate::file::read(&crate::file::write(&host.document())).unwrap();
-        let unchanged = read == with_new_ids(&host.document(), &read);
+        let read = crate::file::read(&crate::file::write(host.reader.document())).unwrap();
+        let unchanged = read == with_new_ids(host.reader.document(), &read);
         prop_assume!(unchanged);
         let mut room = Room::new(read, 1);
         room.live(0).carry(&old, 0);

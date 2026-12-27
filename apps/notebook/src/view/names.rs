@@ -1,26 +1,19 @@
 //! Renames query results, and renames and deletes whole notebooks.
 
-use metor_gpui::Modal;
-use metor_proto_wkt::NotebookMoved;
+use std::ops::Range;
 
 use super::*;
 use crate::cells;
+use crate::log::Listing;
+#[cfg(not(target_family = "wasm"))]
+use crate::store::Moved;
 
-/// Makes a deleted cell use the result `new` where it used `old`, for when it comes back.
-fn rename_in(cell: &mut Cell, old: &str, new: &str) {
-    let (places, text) = match &mut cell.content {
-        Content::Sql { text, .. } => (query::rename(text, old, new), text),
-        Content::Python { text } => (cells::places(text, old), text),
-        Content::Panel { source, .. } => {
-            if source.as_deref() == Some(old) {
-                *source = Some(new.into());
-            }
-            return;
-        }
-        _ => return,
-    };
-    if let Some(places) = places {
-        *text = query::replaced(text, &places, new);
+/// Where a cell with this content names the result `old`. `None` if it can't be read.
+fn places(content: &Content, text: &str, old: &str, new: &str) -> Option<Vec<Range<usize>>> {
+    match content {
+        Content::Sql { .. } => query::rename(text, old, new),
+        Content::Python { .. } => cells::places(text, old),
+        _ => Some(Vec::new()),
     }
 }
 
@@ -35,7 +28,7 @@ fn mentions(text: &str, name: &str) -> bool {
 impl NotebookView {
     /// Whether a Python cell has something of its own called `name`.
     pub(super) fn python_has(&self, name: &str) -> bool {
-        let cells = self.document.cells().iter();
+        let cells = self.live.document().cells().iter();
         let mut texts = cells.filter_map(|cell| match &cell.content {
             Content::Python { text } => Some(text),
             _ => None,
@@ -43,47 +36,72 @@ impl NotebookView {
         texts.any(|text| cells::places(text, name).is_some_and(|places| !places.is_empty()))
     }
 
-    /// Makes the cells that use the result `old` use `new`, and says which could not be changed.
-    pub(super) fn rename_uses(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
-        for cell in self.blocks.gone() {
-            rename_in(cell, old, new);
-        }
+    /// Calls a query's result `new`, and makes the cells that use it follow, deleted ones too,
+    /// for when they come back. Says which could not be changed.
+    pub(super) fn rename_result(
+        &mut self,
+        id: CellId,
+        old: &str,
+        new: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let name = new.to_string();
+        let mut edits = vec![Edit::SetName { id, name }];
+        let mut texts = Vec::new();
         let mut left = Vec::new();
-        for cell in self.document.cells().to_vec() {
-            let (sql, label, text) = match &cell.content {
-                Content::Sql { name, text, .. } => (true, name.as_str(), text),
-                Content::Python { text } => (false, "a Python cell", text),
+        // Of two cells with the old name, others use the first one's result.
+        let owner = self.named(old) == Some(id);
+        let document = self.live.document();
+        let all = document.cells().iter().chain(document.gone());
+        for cell in all.filter(|_| owner) {
+            let label = match &cell.content {
+                Content::Panel { source, .. } if source.as_deref() == Some(old) => {
+                    let source = Some(new.to_string());
+                    edits.push(Edit::SetSource {
+                        id: cell.id,
+                        source,
+                    });
+                    continue;
+                }
+                Content::Sql { name, .. } => name.as_str(),
+                Content::Python { .. } => "a Python cell",
                 _ => continue,
             };
-            let places = |text: &str| match sql {
-                true => query::rename(text, old, new),
-                false => cells::places(text, old),
-            };
-            let Some(live) = self.cells.get_mut(&cell.id) else {
-                continue;
-            };
-            // What last ran may not be what is written now.
-            if let Some(places) = places(&live.committed) {
-                live.committed = query::replaced(&live.committed, &places, new);
-            }
-            match places(text) {
+            let text = cell.content.text().unwrap_or_default();
+            match places(&cell.content, text, old, new) {
                 Some(places) if places.is_empty() => {}
                 Some(places) => {
-                    if let Some(editor) = &mut live.editor {
-                        let cursor = editor.field.cursor;
-                        live.history.record(text, cursor, Instant::now());
-                        for place in places.iter().rev() {
-                            editor.field.replace(place.clone(), new);
-                        }
-                        editor.field.take_edits();
-                    }
-                    let (id, text) = (cell.id, query::replaced(text, &places, new));
-                    self.document.set_text(id, text);
+                    let ran = self.live.committed(cell.id).as_deref() == Some(text);
+                    texts.push((cell.id, places, ran));
                 }
                 None if mentions(text, old) => left.push(label.to_string()),
                 None => {}
             }
         }
+        for cell in self.live.document().cells() {
+            // What last ran may not be what is written now.
+            if owner
+                && let Some(live) = self.cells.get_mut(&cell.id)
+                && let Some(places) = places(&cell.content, &live.committed, old, new)
+            {
+                live.committed = query::replaced(&live.committed, &places, new);
+            }
+        }
+        let change = |live: &mut Live| {
+            live.together(|live| {
+                live.edit(edits);
+                for (id, places, ran) in texts {
+                    let places = places.into_iter().rev().map(|place| (place, new));
+                    live.end_typing(id);
+                    live.type_in(id, &places.collect::<Vec<_>>(), room::now());
+                    live.end_typing(id);
+                    if ran {
+                        live.commit(id);
+                    }
+                }
+            });
+        };
+        self.change(change, cx);
         if !left.is_empty() {
             let said = format!(
                 "{old} is still named in {}: change it there.",
@@ -105,91 +123,87 @@ impl NotebookView {
         cx.notify();
     }
 
-    /// Calls the notebook `to` where it is stored, or deletes it there when that is `None`.
-    pub(super) fn move_notebook(&mut self, to: Option<String>, cx: &mut Context<Self>) {
+    /// Calls the notebook `to`, for everyone.
+    pub(super) fn rename_notebook(&mut self, to: String, cx: &mut Context<Self>) {
         let Some(place) = self.stored.place.clone() else {
             return;
         };
-        if let Some(to) = &to {
-            if *to == place.label() {
-                return;
-            }
-            let fits = match &place {
-                Place::Server { .. } => metor_db::notebooks::is_name(to),
-                #[cfg(not(target_family = "wasm"))]
-                Place::File(_) => !to.is_empty() && !to.contains(['/', '\\']),
-            };
-            if !fits {
-                let said = "A name is letters, digits, spaces, `-` and `_`.";
-                Toasts::push(StateTone::Failure, said, cx);
-                return;
-            }
-        }
-        if self.stored.moving {
+        if to == place.label() || to.is_empty() {
             return;
         }
-        // Nothing is saved meanwhile, or the old name could come back.
-        self.stored.moving = true;
-        let saving = self.stored.saving.take();
-        cx.spawn(async move |this, cx| {
-            if let Some((_, saving)) = saving {
-                saving.await;
-            }
-            let saved = this.update(cx, |view, _| view.stored.saved.clone());
-            let moved = match saved {
-                Ok(Some(text)) => place.clone().rename(to.clone(), text).await,
-                // It was never written.
-                Ok(None) => Ok(NotebookMoved::Done),
-                Err(_) => return,
-            };
-            let _ = this.update(cx, |view, cx| {
-                if view.stored.place.as_ref() == Some(&place) {
-                    view.moved_notebook(&place, to, moved, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn moved_notebook(
-        &mut self,
-        place: &Place,
-        to: Option<String>,
-        moved: Result<NotebookMoved, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.stored.moving = false;
-        let label = place.label();
-        let done = if to.is_some() { "renamed" } else { "deleted" };
-        let said = match (moved, to) {
-            (Ok(NotebookMoved::Done), Some(to)) => {
-                self.stored.place = Some(place.renamed(&to));
+        let refused = match &place {
+            Place::Server(_) if !log::is_name(&to) => "A name is up to 100 letters on one line.",
+            Place::Server(_) if self.is_taken(&to) => "There is already a notebook with that name.",
+            Place::Server(_) if !self.is_shared() => {
+                // It isn't there yet.
+                self.stored.place = Some(Place::Server(to));
                 self.place_changed();
-                self.list(cx);
-                cx.notify();
                 return;
             }
-            (Ok(NotebookMoved::Done), None) => {
-                // Before the new one opens, which saves the old one.
-                self.stored = Stored::default();
-                self.open_new(cx);
-                format!("{label} was deleted.")
+            Place::Server(_) => {
+                // The new name shows once it is the notebook's.
+                self.list(|id| Listing::Renamed { id, name: to }, cx);
+                return;
             }
-            (Ok(NotebookMoved::Taken), to) => {
-                let to = to.unwrap_or_default();
-                format!("There is already a notebook called {to}. Pick another name.")
+            #[cfg(not(target_family = "wasm"))]
+            Place::File(_) if to.contains(['/', '\\']) => "A file's name has no slashes.",
+            #[cfg(not(target_family = "wasm"))]
+            Place::File(path) => {
+                if self.move_file(path, Some(&to), cx) {
+                    self.stored.place = Some(Place::File(path.with_file_name(&to)));
+                    cx.notify();
+                }
+                return;
             }
-            (Ok(NotebookMoved::Changed), _) => {
-                format!("{label} was changed by someone else, so it was not {done}.")
-            }
-            (Err(err), _) => format!("{label} was not {done}: {err}"),
         };
-        let tone = match self.stored.place {
-            None => StateTone::Success,
-            Some(_) => StateTone::Failure,
+        Toasts::push(StateTone::Failure, refused, cx);
+    }
+
+    fn delete_notebook(&mut self, cx: &mut Context<Self>) {
+        let Some(place) = self.stored.place.clone() else {
+            return;
         };
-        Toasts::push(tone, said, cx);
-        cx.notify();
+        match &place {
+            Place::Server(_) => {
+                if self.is_shared() && !self.list(|id| Listing::Deleted { id }, cx) {
+                    return;
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Place::File(path) => {
+                if self.stored.saved.is_some() && !self.move_file(path, None, cx) {
+                    return;
+                }
+            }
+        }
+        self.clear(cx);
+        self.open_new(cx);
+        let said = format!("{} was deleted.", place.label());
+        Toasts::push(StateTone::Success, said, cx);
+    }
+
+    /// Renames the notebook's file, or deletes it. Returns whether it was, and says why not.
+    #[cfg(not(target_family = "wasm"))]
+    fn move_file(
+        &mut self,
+        path: &std::path::Path,
+        to: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // What is there has to be what is shown.
+        self.save(cx);
+        let Some(text) = &self.stored.saved else {
+            return true;
+        };
+        let label = path.display();
+        let said = match store::move_file(path, to, text) {
+            Ok(Moved::Done) => return true,
+            Ok(Moved::Taken) => "There is already a file with that name.".to_string(),
+            Ok(Moved::Changed) => format!("{label} was changed by someone else, so it was kept."),
+            Err(err) => format!("{label} was kept as it was: {err}"),
+        };
+        Toasts::push(StateTone::Failure, said, cx);
+        false
     }
 
     /// Asks whether to delete the notebook.
@@ -197,13 +211,19 @@ impl NotebookView {
         let place = self.stored.place.as_ref().filter(|_| self.confirming)?;
         Some(Modal::confirm(
             format!("Delete {}?", place.label()),
-            "Its text, queries and code are gone for everyone, and can't be brought back. The \
-             telemetry stays.",
+            match place {
+                Place::Server(_) => {
+                    "It goes for everyone who has it open. Its content stays in the database, and \
+                     the notebook menu can restore it."
+                }
+                #[cfg(not(target_family = "wasm"))]
+                Place::File(_) => "The file is deleted, and can't be brought back.",
+            },
             "Delete notebook",
             StateTone::Failure,
             cx.listener(|view, _, _, cx| {
                 view.confirming = false;
-                view.move_notebook(None, cx);
+                view.delete_notebook(cx);
                 cx.notify();
             }),
             cx.listener(|view, _, _, cx| {
@@ -219,22 +239,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_deleted_cell_follows_a_rename() {
-        let renamed = |content| {
-            let mut cell = Cell::new(content);
-            rename_in(&mut cell, "rates", "gyro");
-            cell.content.text().map(str::to_string)
+    fn cells_say_where_they_name_a_result() {
+        let renamed = |content: Content| {
+            let text = content.text().unwrap();
+            let places = places(&content, text, "rates", "gyro").unwrap();
+            query::replaced(text, &places, "gyro")
         };
         let sql = Content::Sql {
             name: "a".into(),
             text: "select * from rates".into(),
             refresh: None,
         };
-        assert_eq!(renamed(sql).as_deref(), Some("select * from gyro"));
+        assert_eq!(renamed(sql), "select * from gyro");
         let text = "plot(rates.time, rates.x)\n".into();
         assert_eq!(
-            renamed(Content::Python { text }).as_deref(),
-            Some("plot(gyro.time, gyro.x)\n")
+            renamed(Content::Python { text }),
+            "plot(gyro.time, gyro.x)\n"
         );
     }
 

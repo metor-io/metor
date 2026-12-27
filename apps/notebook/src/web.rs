@@ -1,5 +1,9 @@
 //! The browser page a notebook is on.
 
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
 /// Makes a reload of the page, or a copy of its address, open the notebook called `name`.
@@ -31,4 +35,22 @@ pub fn download(name: &str, text: &str) -> Result<(), JsValue> {
     link.set_download(name);
     link.click();
     Ok(())
+}
+
+/// Has the browser ask before the page closes, while `warn` is set.
+pub fn warn_before_closing(warn: bool) {
+    static WARN: AtomicBool = AtomicBool::new(false);
+    static LISTENS: Once = Once::new();
+    WARN.store(warn, Ordering::Relaxed);
+    LISTENS.call_once(|| {
+        let ask = Closure::<dyn Fn(web_sys::Event)>::new(|event: web_sys::Event| {
+            if WARN.load(Ordering::Relaxed) {
+                event.prevent_default();
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let ask = ask.into_js_value();
+            let _ = window.add_event_listener_with_callback("beforeunload", ask.unchecked_ref());
+        }
+    });
 }

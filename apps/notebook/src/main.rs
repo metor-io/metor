@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = <Args as clap::Parser>::parse();
     let place = match (args.file, args.connect, args.notebook) {
         (Some(path), ..) => Some(Place::File(path)),
-        (None, Some(addr), Some(name)) => Some(Place::Server { addr, name }),
+        (None, Some(_), Some(name)) => Some(Place::Server(name)),
         _ => None,
     };
     // The copy the panel's views draw from is temporary: the notebook is what lasts.
@@ -79,7 +79,7 @@ mod web {
                 return;
             }
         };
-        let place = web_page::query_param("notebook").map(|name| Place::Server { addr, name });
+        let place = web_page::query_param("notebook").map(|name| Place::Server(name));
         PanelApp::choose_session()
             .remote(addr)
             .run_with(move |session, cx| view::open(session, Some(addr), place, cx));

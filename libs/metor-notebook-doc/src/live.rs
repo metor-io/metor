@@ -1,16 +1,16 @@
 //! A notebook several people edit at once.
 //!
-//! Everyone's changes are [`Batch`]es of [`Op`]s, which the [`Host`] puts in one order. Changes to
+//! Everyone's changes are [`Batch`]es of [`Op`]s, which a [`Log`](crate::log::Log) puts in one order. Changes to
 //! blocks are made in that order everywhere, so the last one wins. Each block's text is a
 //! [`metor_text::Doc`], which comes out the same in any order.
 //!
-//! A [`Live`] is one person's copy. It shows what the host has confirmed with its own unconfirmed
+//! A [`Live`] is one person's copy. It shows what the log has with its own unconfirmed
 //! changes made again on top, so they show at once and end up where they do for everyone else.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use metor_text::{BASE, Change, Doc, FIRST_USER, Version};
+use metor_text::{BASE, Change, Doc, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::document::{Cell, CellId, Content, Document, Edit};
@@ -39,6 +39,17 @@ pub struct Batch {
     /// Counts this replica's batches, from 1.
     pub number: u32,
     pub ops: Vec<Op>,
+}
+
+impl Batch {
+    /// Whether all of it is by `replica`.
+    pub fn is_by(&self, replica: u16) -> bool {
+        let by = |op: &Op| match op {
+            Op::Text { op, .. } => op.id().replica == replica,
+            _ => true,
+        };
+        self.replica == replica && self.ops.iter().all(by)
+    }
 }
 
 /// What depends on the order of batches: all but the texts, which are left as they were first.
@@ -183,7 +194,7 @@ pub struct Live {
     replica: u16,
     /// The last batch number used.
     number: u32,
-    /// How many batches the host has sent.
+    /// How many batches the log had.
     seen: usize,
     confirmed: Blocks,
     /// The newest confirmed version of the texts that have changed.
@@ -235,12 +246,17 @@ impl Live {
         &self.shown.document
     }
 
-    /// How many batches the host has sent, from which a new connection goes on.
+    /// The notebook as everyone has it, with the texts that cells came with.
+    pub fn confirmed(&self) -> &Document {
+        &self.confirmed.document
+    }
+
+    /// How many batches the log had, from which a new connection goes on.
     pub fn seen(&self) -> usize {
         self.seen
     }
 
-    /// The batches the host has not confirmed, to send again on a new connection.
+    /// The batches the log doesn't have, to send again on a new connection.
     pub fn pending(&self) -> impl Iterator<Item = &Batch> {
         self.pending.iter()
     }
@@ -415,6 +431,13 @@ impl Live {
         self.typed(id, ops);
     }
 
+    /// Makes what is typed next in a cell a step of its own to undo.
+    pub fn end_typing(&mut self, id: CellId) {
+        if let Some(text) = self.texts.docs.get_mut(&id) {
+            text.doc.break_group();
+        }
+    }
+
     /// Undoes this person's last typing in a cell. Returns how its text changed.
     pub fn undo_typing(&mut self, id: CellId) -> Vec<Change> {
         let text = self.texts.docs.get_mut(&id);
@@ -462,7 +485,7 @@ impl Live {
         self.push(op);
     }
 
-    /// Takes the next batch from the host, this person's own included.
+    /// Takes the next batch from the log, this person's own included.
     pub fn receive(&mut self, batch: &Batch) -> News {
         if batch.replica == self.replica {
             // It shows already. Only a copy that didn't keep it gets here without it.
@@ -544,7 +567,7 @@ impl Live {
         self.texts.fill(&mut self.shown.document);
     }
 
-    /// A cell as the host last confirmed it.
+    /// A cell as the log last had it.
     fn confirmed_cell(&self, id: CellId) -> Option<Cell> {
         let mut cell = self.confirmed.document.cell(id)?.clone();
         if let Some(text) = self.confirmed_text(id)
@@ -579,7 +602,7 @@ impl Live {
                 if let Edit::Insert { cell, .. } = edit
                     && !now_at.contains_key(&cell.id)
                 {
-                    // The host may have taken it before the connection dropped.
+                    // The log may have taken it before the connection dropped.
                     let known: HashSet<CellId> = now_at.values().copied().collect();
                     let shown = old.any_cell(cell.id).map(|cell| &cell.content);
                     let there = now_is
@@ -634,7 +657,7 @@ impl Live {
         });
     }
 
-    /// Whether a cell's text was `text` after some of the unconfirmed changes, which the host
+    /// Whether a cell's text was `text` after some of the unconfirmed changes, which the log
     /// must then have taken before the connection dropped.
     fn text_when(&self, id: CellId, text: &str) -> bool {
         let Some(own) = self.texts.docs.get(&id) else {
@@ -760,79 +783,6 @@ fn with_ids(edit: Edit, ids: &HashMap<CellId, CellId>) -> Option<Edit> {
         },
         Edit::SetRange { range } => Edit::SetRange { range },
     })
-}
-
-/// The notebook where its order is made.
-#[derive(Clone, Debug)]
-pub struct Host {
-    start: Document,
-    log: Vec<Batch>,
-    blocks: Blocks,
-    texts: Texts,
-    /// The last batch number taken from each replica.
-    taken: HashMap<u16, u32>,
-    replicas: u16,
-}
-
-impl Host {
-    /// Begins a session with the notebook `start`.
-    pub fn new(start: Document) -> Self {
-        Self {
-            texts: Texts::new(BASE, &start),
-            blocks: Blocks {
-                document: start.clone(),
-                ..Blocks::default()
-            },
-            start,
-            log: Vec::new(),
-            taken: HashMap::new(),
-            replicas: FIRST_USER,
-        }
-    }
-
-    /// The number for one more person, or `None` when they have run out.
-    pub fn join(&mut self) -> Option<u16> {
-        let replica = self.replicas;
-        self.replicas = self.replicas.checked_add(1)?;
-        Some(replica)
-    }
-
-    /// The notebook the session began with.
-    pub fn start(&self) -> &Document {
-        &self.start
-    }
-
-    /// Every batch since, in order.
-    pub fn log(&self) -> &[Batch] {
-        &self.log
-    }
-
-    /// Takes a batch from the person `replica`. Returns whether to send it to everyone: not if
-    /// it came before, or is not theirs to send.
-    pub fn receive(&mut self, replica: u16, batch: Batch) -> bool {
-        let taken = self.taken.get(&replica).copied().unwrap_or(0);
-        let forged = batch.ops.iter().any(|op| match op {
-            Op::Text { op, .. } => op.id().replica != replica,
-            _ => false,
-        });
-        if batch.replica != replica || batch.number != taken + 1 || forged {
-            return false;
-        }
-        self.taken.insert(replica, batch.number);
-        for op in &batch.ops {
-            self.blocks.apply(op, replica);
-            self.texts.apply(op);
-        }
-        self.log.push(batch);
-        true
-    }
-
-    /// The notebook as it is now.
-    pub fn document(&self) -> Document {
-        let mut document = self.blocks.document.clone();
-        self.texts.fill(&mut document);
-        document
-    }
 }
 
 #[cfg(test)]

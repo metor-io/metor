@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use metor_db::manifest::SpanSource;
 use metor_db::{ComponentSchema, DB, Server};
+use metor_notebook::{file, store};
 use metor_proto::types::{ComponentId, PrimType, Timestamp};
 use metor_proto_wkt::ComponentMetadata;
 
@@ -69,8 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         live.push((component, value));
     }
-    let example = include_str!("example.py");
-    db.notebooks().put("example", example, None)?;
+    let example = file::read(include_str!("example.py"))?;
     println!("serving on {addr}");
     std::thread::spawn(move || {
         loop {
@@ -81,6 +81,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("a sample was refused: {err}");
                 }
             }
+        }
+    });
+    std::thread::spawn(move || {
+        // Until the server listens.
+        std::thread::sleep(Duration::from_millis(300));
+        let put = store::publish(addr, "example", example);
+        if let Err(err) = futures_lite::future::block_on(put) {
+            eprintln!("the example notebook was not made: {err}");
         }
     });
     stellarator::run(|| async move {

@@ -10,10 +10,14 @@ description = "What a metor notebook holds, and the Python file it is stored in"
 [dependencies]
 fastrand = "2"
 metor-text = { path = "../metor-text" }
+postcard = { version = "1.1", features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 
+# Without this every page starts from the same seed, and two would make the same ids.
+[target.'cfg(target_family = "wasm")'.dependencies]
+fastrand = { version = "2", features = ["js"] }
+
 [dev-dependencies]
-postcard = { version = "1.1", features = ["alloc"] }
 proptest = "1"
 
 [lints]

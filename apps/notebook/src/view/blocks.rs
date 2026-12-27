@@ -21,13 +21,6 @@ const EDGE: f32 = 80.0;
 /// How visible a block is while it is dragged.
 const LIFTED: f32 = 0.4;
 
-/// What undoing or redoing a change to the blocks goes back to.
-struct Step {
-    rows: Layout,
-    /// Cells of `rows` that are not in the document.
-    gone: Vec<Cell>,
-}
-
 /// What gpui carries during a drag: the block it started on.
 pub(super) struct BlockDrag(CellId);
 
@@ -55,8 +48,6 @@ pub(super) struct Blocks {
     /// The ends of a selection of several: where it began, and the one that moves.
     anchor: Option<CellId>,
     head: Option<CellId>,
-    undo: Vec<Step>,
-    redo: Vec<Step>,
     /// Where each block was last drawn, in the window.
     bounds: Rc<RefCell<HashMap<CellId, Bounds<Pixels>>>>,
     drag: Option<Drag>,
@@ -72,8 +63,6 @@ impl Default for Blocks {
             selected: Vec::new(),
             anchor: None,
             head: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
             bounds: Rc::default(),
             drag: None,
             gaps: Vec::new(),
@@ -93,13 +82,17 @@ impl Blocks {
         (self.anchor, self.head) = (None, None);
     }
 
-    /// The deleted cells that undoing or redoing would bring back.
-    pub fn gone(&mut self) -> impl Iterator<Item = &mut Cell> {
-        let steps = self.undo.iter_mut().chain(&mut self.redo);
-        steps.flat_map(|step| &mut step.gone)
+    /// Forgets the blocks that `there` says are gone.
+    pub fn keep(&mut self, there: impl Fn(CellId) -> bool) {
+        self.selected.retain(|id| there(*id));
+        self.anchor = self.anchor.filter(|id| there(*id));
+        self.head = self.head.filter(|id| there(*id));
+        if let Some(drag) = &mut self.drag {
+            drag.cells.retain(|id| there(*id));
+        }
     }
 
-    fn select(&mut self, id: CellId) {
+    pub fn select(&mut self, id: CellId) {
         self.selected = vec![id];
         (self.anchor, self.head) = (Some(id), Some(id));
     }
@@ -201,7 +194,7 @@ impl Render for Ghost {
 impl NotebookView {
     /// The selected blocks, in the notebook's order.
     fn selection(&self) -> Vec<CellId> {
-        let cells = self.document.cells().iter().map(|cell| cell.id);
+        let cells = self.live.document().cells().iter().map(|cell| cell.id);
         cells.filter(|id| self.blocks.is_selected(*id)).collect()
     }
 
@@ -227,11 +220,13 @@ impl NotebookView {
     }
 
     fn select_to(&mut self, anchor: CellId, head: CellId) {
-        let (Some(a), Some(b)) = (self.document.position(anchor), self.document.position(head))
-        else {
+        let (Some(a), Some(b)) = (
+            self.live.document().position(anchor),
+            self.live.document().position(head),
+        ) else {
             return self.blocks.select(head);
         };
-        let cells = &self.document.cells()[a.min(b)..=a.max(b)];
+        let cells = &self.live.document().cells()[a.min(b)..=a.max(b)];
         self.blocks.selected = cells.iter().map(|cell| cell.id).collect();
         (self.blocks.anchor, self.blocks.head) = (Some(anchor), Some(head));
     }
@@ -262,8 +257,11 @@ impl NotebookView {
                 self.reveal(window, cx);
             }
             key @ ("up" | "down") if !primary => {
-                let cells = self.document.cells();
-                let head = self.blocks.head.and_then(|id| self.document.position(id));
+                let cells = self.live.document().cells();
+                let head = self
+                    .blocks
+                    .head
+                    .and_then(|id| self.live.document().position(id));
                 let to = match (head, key) {
                     (None, "down") => 0,
                     (None, _) => cells.len().saturating_sub(1),
@@ -287,7 +285,12 @@ impl NotebookView {
             }
             "enter" => {
                 let id = self.blocks.head.unwrap_or(selected[0]);
-                match self.document.cell(id).and_then(|cell| cell.content.text()) {
+                match self
+                    .live
+                    .document()
+                    .cell(id)
+                    .and_then(|cell| cell.content.text())
+                {
                     Some(text) => self.activate(id, text.len(), window, cx),
                     None => return false,
                 }
@@ -322,7 +325,7 @@ impl NotebookView {
     }
 
     pub(super) fn delete_blocks(&mut self, ids: &[CellId], cx: &mut Context<Self>) {
-        let cells = self.document.cells();
+        let cells = self.live.document().cells();
         let last = cells.iter().rposition(|cell| ids.contains(&cell.id));
         let left = |cell: &&Cell| !ids.contains(&cell.id);
         let (before, after) = cells.split_at(last.map_or(0, |ix| ix + 1));
@@ -331,10 +334,10 @@ impl NotebookView {
             .find(left)
             .or_else(|| before.iter().rfind(left));
         let next = next.map(|cell| cell.id);
-        let mut rows = self.document.layout();
+        let mut rows = self.live.document().layout();
         rows.iter_mut()
             .for_each(|row| row.retain(|id| !ids.contains(id)));
-        self.change(rows, Vec::new(), cx);
+        self.arrange(&rows, &[], cx);
         match next {
             Some(next) => self.blocks.select(next),
             None => self.blocks.deselect(),
@@ -343,7 +346,7 @@ impl NotebookView {
 
     /// Moves blocks past the row above or below them, or out of a row they share.
     pub(super) fn move_blocks(&mut self, ids: &[CellId], down: bool, cx: &mut Context<Self>) {
-        let rows = self.document.layout();
+        let rows = self.live.document().layout();
         let has = |row: &Vec<CellId>| row.iter().any(|id| ids.contains(id));
         let whole = |row: &Vec<CellId>| row.iter().all(|id| ids.contains(id));
         let ends = (rows.iter().position(has), rows.iter().rposition(has));
@@ -355,96 +358,45 @@ impl NotebookView {
             false => first.saturating_sub(usize::from(whole(&rows[first]))),
         };
         let to = Landing::Row(rows.get(to).map(|row| row[0]));
-        let rows = self.document.moved(ids, to);
-        self.change(rows, Vec::new(), cx);
+        let rows = self.live.document().moved(ids, to);
+        self.arrange(&rows, &[], cx);
     }
 
     /// Adds a cell on a row of its own, under the one that has `after`, or first.
     pub(super) fn add_below(&mut self, after: Option<CellId>, cell: Cell, cx: &mut Context<Self>) {
-        let mut rows = self.document.layout();
+        let mut rows = self.live.document().layout();
         let row = after.and_then(|id| rows.iter().position(|row| row.contains(&id)));
         rows.insert(row.map_or(0, |ix| ix + 1), vec![cell.id]);
-        self.change(rows, vec![cell], cx);
+        self.arrange(&rows, &[cell], cx);
     }
 
     /// Gives the blocks the layout `rows`, with `new` among them, so that it can be undone.
-    fn change(&mut self, rows: Layout, new: Vec<Cell>, cx: &mut Context<Self>) {
-        if rows
-            .iter()
-            .filter(|row| !row.is_empty())
-            .eq(&self.document.layout())
-        {
-            return;
+    fn arrange(&mut self, rows: &Layout, new: &[Cell], cx: &mut Context<Self>) {
+        let edits = self.live.document().arrange(rows, new);
+        if !edits.is_empty() {
+            self.change(|live| live.edit(edits), cx);
         }
-        let step = self.restructure(Step { rows, gone: new }, cx);
-        self.blocks.undo.push(step);
-        self.blocks.redo.clear();
     }
 
-    /// Undoes the last change to the blocks, or does it again.
+    /// Undoes the last change made here to the blocks, or does it again.
     fn step_blocks(&mut self, back: bool, cx: &mut Context<Self>) {
-        let blocks = &mut self.blocks;
-        let from = if back {
-            &mut blocks.undo
-        } else {
-            &mut blocks.redo
+        let step = |live: &mut Live| {
+            if back {
+                live.undo()
+            } else {
+                live.redo()
+            };
         };
-        let Some(step) = from.pop() else { return };
-        let returned: Vec<CellId> = step.gone.iter().map(|cell| cell.id).collect();
-        let step = self.restructure(step, cx);
-        let blocks = &mut self.blocks;
-        let to = if back {
-            &mut blocks.redo
-        } else {
-            &mut blocks.undo
-        };
-        to.push(step);
+        let returned = self.change(step, cx);
         if let (Some(first), Some(last)) = (returned.first(), returned.last()) {
-            blocks.selected.clone_from(&returned);
+            let blocks = &mut self.blocks;
             (blocks.anchor, blocks.head) = (Some(*first), Some(*last));
+            blocks.selected = returned;
         }
     }
 
-    /// Changes the document to `step`, and what depends on it. Returns the step back.
-    fn restructure(&mut self, step: Step, cx: &mut Context<Self>) -> Step {
-        // A view that goes keeps the settings it had.
-        self.read_panels(cx);
-        let rows = self.document.layout();
-        let mut gone = Vec::new();
-        let mut affected = Vec::new();
-        for edit in self.document.arrange(&step.rows, &step.gone) {
-            match edit {
-                Edit::Insert { after, cell } => {
-                    affected.push(cell.id);
-                    self.insert(after, cell, cx);
-                    affected.extend(
-                        affected
-                            .last()
-                            .map(|id| self.users(*id))
-                            .unwrap_or_default(),
-                    );
-                }
-                Edit::Remove { id } => {
-                    affected.extend(self.users(id));
-                    gone.extend(self.document.cell(id).cloned());
-                    self.forget(id);
-                }
-                edit => self.document.apply(edit),
-            }
-        }
-        affected.retain(|id| self.document.cell(*id).is_some());
-        let cells = &self.cells;
-        self.blocks.selected.retain(|id| cells.contains_key(id));
-        self.check(cx);
-        self.settle(affected, cx);
-        self.run_python(true, cx);
-        cx.notify();
-        Step { rows, gone }
-    }
-
-    /// Takes a cell out of the document and the view.
-    fn forget(&mut self, id: CellId) {
-        self.document.apply(Edit::Remove { id });
+    /// Drops the view of a cell that is gone.
+    pub(super) fn forget(&mut self, id: CellId) {
         self.cells.remove(&id);
         self.blocks.bounds.borrow_mut().remove(&id);
         if self.active == Some(id) {
@@ -464,7 +416,7 @@ impl NotebookView {
         let count = cells.len();
         let up = self.scroll.offset().y;
         let bounds = self.blocks.bounds.borrow();
-        let rows = self.document.layout().into_iter().map(|row| {
+        let rows = self.live.document().layout().into_iter().map(|row| {
             let row = row.into_iter().filter_map(|id| {
                 let mut bounds = *bounds.get(&id)?;
                 bounds.origin.y -= up;
@@ -502,7 +454,7 @@ impl NotebookView {
         let drag = self.blocks.drag.as_ref()?;
         let at = point(pointer.x, pointer.y - self.scroll.offset().y);
         let to = landing(&drag.regions, at)?;
-        (self.document.moved(&drag.cells, to) != self.document.layout()).then_some(to)
+        (self.live.document().moved(&drag.cells, to) != self.live.document().layout()).then_some(to)
     }
 
     pub(super) fn drop_blocks(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -512,8 +464,8 @@ impl NotebookView {
         // The blocks take the gap's place.
         self.blocks.gaps.clear();
         if let (Some(target), Some(drag)) = (target, drag) {
-            let rows = self.document.moved(&drag.cells, target);
-            self.change(rows, Vec::new(), cx);
+            let rows = self.live.document().moved(&drag.cells, target);
+            self.arrange(&rows, &[], cx);
         }
         cx.notify();
     }
@@ -584,7 +536,7 @@ impl NotebookView {
         // The space around a gap opens with it.
         let space = |gap: &Opening| px(GAP * (gap.open - 1.0));
         let mut rows = Vec::new();
-        for ids in self.document.layout() {
+        for ids in self.live.document().layout() {
             let first = ids[0];
             let row_gap = |gap: &Opening| card(gap).flex_none().h(px(ROW_GAP * gap.open));
             if let Some(gap) = gap(Landing::Row(Some(first))) {
@@ -604,7 +556,7 @@ impl NotebookView {
                 if let Some(gap) = gap(Landing::Beside { row: first, before }) {
                     row = row.child(side_gap(gap).mr(space(gap)));
                 }
-                if let Some(cell) = self.document.cell(id) {
+                if let Some(cell) = self.live.document().cell(id) {
                     row = row.child(self.render_cell(cell, theme, window, cx));
                 }
             }

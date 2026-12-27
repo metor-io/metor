@@ -576,29 +576,6 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             };
             tx.send_msg(&MsgBatch { data }).await?;
         }
-        Packet::Msg(m) if m.id == ListNotebooks::ID => {
-            let names = db.notebooks().list()?;
-            tx.send_msg(&NotebookList { names }).await?;
-        }
-        Packet::Msg(m) if m.id == GetNotebook::ID => {
-            let GetNotebook { name } = m.parse()?;
-            let text = db.notebooks().get(&name)?;
-            tx.send_msg(&Notebook { text }).await?;
-        }
-        Packet::Msg(m) if m.id == PutNotebook::ID => {
-            let PutNotebook {
-                name,
-                text,
-                replaces,
-            } = m.parse()?;
-            let stored = db.notebooks().put(&name, &text, replaces.as_deref())?;
-            tx.send_msg(&NotebookPut { stored }).await?;
-        }
-        Packet::Msg(m) if m.id == MoveNotebook::ID => {
-            let MoveNotebook { name, to, text } = m.parse()?;
-            let moved = db.notebooks().rename(&name, to.as_deref(), &text)?;
-            tx.send_msg(&moved).await?;
-        }
         #[cfg(feature = "sql")]
         Packet::Msg(m) if m.id == SaveArchive::ID => {
             let SaveArchive { path, format } = m.parse()?;
@@ -661,10 +638,7 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             });
             tx.send_msg(&DbInfoResp {
                 protocol_version: NODE_PROTOCOL_VERSION,
-                features: FEATURE_MSG_SYNC
-                    | FEATURE_RANGE_FETCH
-                    | FEATURE_UNSEALED_HEAD
-                    | FEATURE_NOTEBOOKS,
+                features: FEATURE_MSG_SYNC | FEATURE_RANGE_FETCH | FEATURE_UNSEALED_HEAD,
                 command_ids,
                 namespace,
                 commands,
