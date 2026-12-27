@@ -1,0 +1,15 @@
+[package]
+name = "metor-gnss-contracts"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The frames a GNSS receiver writes, whichever receiver it is"
+
+[lints]
+workspace = true
+
+[dependencies]
+metor-fsw-3 = { path = "../metor-fsw-3", default-features = false }
+zerocopy = { version = "0.8", features = ["derive"] }

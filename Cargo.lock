@@ -5927,6 +5927,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gps-bench-systems"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-gnss-contracts",
+ "metor-gps-sim",
+ "metor-gps-sim-contracts",
+ "metor-proto-stellar",
+ "metor-proto-wkt",
+ "metor-sdr-contracts",
+ "schemars",
+ "serde",
+ "serde_json",
+ "stellarator",
+ "zerocopy",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9013,6 +9031,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-gnss-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-gnss-sdr"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-gnss-contracts",
+ "metor-gps-sim",
+ "metor-sdr",
+ "metor-sdr-contracts",
+ "prost",
+ "rustix 1.1.6",
+ "schemars",
+ "serde",
+ "tempfile",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-gps-sim"
+version = "0.14.2"
+dependencies = [
+ "approx",
+ "hifitime",
+ "metor-sdr",
+ "nox",
+ "rand 0.9.5",
+ "rand_distr 0.5.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "metor-gps-sim-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-component",
+ "metor-fsw-3",
+ "nox",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-gps-sim-pack"
+version = "0.14.2"
+dependencies = [
+ "hifitime",
+ "metor-fsw-3",
+ "metor-gps-sim",
+ "metor-gps-sim-contracts",
+ "metor-sdr",
+ "metor-sdr-contracts",
+ "schemars",
+ "serde",
+ "zerocopy",
+]
+
+[[package]]
 name = "metor-gpui"
 version = "0.14.2"
 dependencies = [
@@ -9165,6 +9246,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-sdr"
+version = "0.14.2"
+dependencies = [
+ "approx",
+ "libc",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-contracts"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-pack"
+version = "0.14.2"
+dependencies = [
+ "metor-fsw-3",
+ "metor-sdr",
+ "metor-sdr-contracts",
+ "metor-sdr-uhd",
+ "schemars",
+ "serde",
+ "zerocopy",
+]
+
+[[package]]
+name = "metor-sdr-uhd"
+version = "0.14.2"
+dependencies = [
+ "libc",
+ "libloading",
+ "metor-gps-sim",
+ "metor-sdr",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "metor-star"
 version = "0.14.2"
 dependencies = [
@@ -9178,6 +9303,21 @@ dependencies = [
  "rand_distr 0.5.1",
  "wgpu 30.0.1",
  "zerocopy",
+]
+
+[[package]]
+name = "metor-ublox"
+version = "0.14.2"
+dependencies = [
+ "futures-lite",
+ "libc",
+ "metor-fsw-3",
+ "metor-gnss-contracts",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

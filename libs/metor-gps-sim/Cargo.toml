@@ -1,0 +1,23 @@
+[package]
+name = "metor-gps-sim"
+license = "Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "GPS L1 C/A signal simulator"
+
+[lints]
+workspace = true
+
+[dependencies]
+hifitime = "4.0"
+metor-sdr = { path = "../metor-sdr" }
+nox = { workspace = true }
+rand = { version = "0.9", default-features = false, features = ["small_rng"] }
+rand_distr = { version = "0.5", default-features = false }
+thiserror = "2.0"
+
+[dev-dependencies]
+approx = "0.5"
+metor-sdr = { path = "../metor-sdr", features = ["fake"] }

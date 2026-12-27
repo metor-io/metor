@@ -4,5 +4,10 @@
 [profile.ci.junit]
 path = "junit.xml"
 
+# The radio's tests keep real time, which they cannot with every core busy, so each runs alone.
+[[profile.ci.overrides]]
+filter = "package(metor-sdr-pack)"
+threads-required = "num-test-threads"
+
 [profile.ci-adcs.junit]
 path = "junit.xml"
