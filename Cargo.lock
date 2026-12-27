@@ -9276,6 +9276,10 @@ name = "metor-notebook-doc"
 version = "0.14.2"
 dependencies = [
  "fastrand",
+ "metor-text",
+ "postcard",
+ "proptest",
+ "serde",
 ]
 
 [[package]]

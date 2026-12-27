@@ -1,10 +1,12 @@
-//! A notebook in memory: a list of cells, changed only through [`Edit`]s.
+//! A notebook in memory: a list of cells, changed only through [`Edit`]s and by setting texts.
 //!
-//! Cells are named by id rather than position, and every change is a value, so edits can later
-//! be sent to other people and applied there.
+//! Cells are named by id rather than position, and every change is a value, so edits can be
+//! sent to other people and applied there. [`live`](crate::live) does that, and merges texts.
+
+use serde::{Deserialize, Serialize};
 
 /// Names a cell for as long as the document lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CellId(u64);
 
 impl CellId {
@@ -20,7 +22,7 @@ impl CellId {
 }
 
 /// What a cell holds. Results are not stored: they are computed again from this.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Content {
     Markdown {
         text: String,
@@ -54,7 +56,7 @@ impl Content {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
     pub id: CellId,
     /// Whether it sits to the right of the cell before it rather than below.
@@ -72,10 +74,12 @@ impl Cell {
     }
 }
 
-/// One change to a document. An edit to a cell that is gone does nothing.
-#[derive(Clone, Debug, PartialEq)]
+/// One change to a document. A removed cell can't be moved, but it keeps the settings it is
+/// given, for when it comes back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Edit {
-    /// Adds `cell` after `after`, or first when that is `None`.
+    /// Adds `cell` after `after`, or first when that is `None`. One that was removed comes back
+    /// with the content it has now, not the one in `cell`.
     Insert {
         after: Option<CellId>,
         cell: Cell,
@@ -87,10 +91,6 @@ pub enum Edit {
     Move {
         id: CellId,
         after: Option<CellId>,
-    },
-    SetText {
-        id: CellId,
-        text: String,
     },
     /// Names a query's result.
     SetName {
@@ -132,11 +132,19 @@ pub enum Landing {
 /// The cells of a document, row by row.
 pub type Layout = Vec<Vec<CellId>>;
 
-/// A notebook.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A notebook. Two are equal if they show the same, whatever was removed from them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Document {
     cells: Vec<Cell>,
     range: Option<String>,
+    /// The removed cells.
+    gone: Vec<Cell>,
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells == other.cells && self.range == other.range
+    }
 }
 
 impl Document {
@@ -252,10 +260,21 @@ impl Document {
         match edit {
             Edit::Insert { after, cell } => {
                 if self.position(cell.id).is_none() {
-                    self.cells.insert(self.slot(after), cell);
+                    let gone = self.gone.iter().position(|gone| gone.id == cell.id);
+                    let content = match gone {
+                        Some(ix) => self.gone.remove(ix).content,
+                        None => cell.content,
+                    };
+                    self.cells
+                        .insert(self.slot(after), Cell { content, ..cell });
                 }
             }
-            Edit::Remove { id } => self.cells.retain(|cell| cell.id != id),
+            Edit::Remove { id } => {
+                if let Some(ix) = self.position(id) {
+                    let cell = self.cells.remove(ix);
+                    self.gone.push(cell);
+                }
+            }
             Edit::Move { id, after } => {
                 if after == Some(id) {
                     return;
@@ -263,16 +282,6 @@ impl Document {
                 if let Some(from) = self.position(id) {
                     let cell = self.cells.remove(from);
                     self.cells.insert(self.slot(after), cell);
-                }
-            }
-            Edit::SetText { id, text } => {
-                if let Some(
-                    Content::Markdown { text: old }
-                    | Content::Sql { text: old, .. }
-                    | Content::Python { text: old },
-                ) = self.content_mut(id)
-                {
-                    *old = text;
                 }
             }
             Edit::SetName { id, name } => {
@@ -304,9 +313,27 @@ impl Document {
         }
     }
 
+    /// Sets what a cell's editor holds.
+    pub fn set_text(&mut self, id: CellId, text: String) {
+        if let Some(
+            Content::Markdown { text: old }
+            | Content::Sql { text: old, .. }
+            | Content::Python { text: old },
+        ) = self.content_mut(id)
+        {
+            *old = text;
+        }
+    }
+
+    /// The removed cells.
+    pub fn gone(&self) -> &[Cell] {
+        &self.gone
+    }
+
     fn content_mut(&mut self, id: CellId) -> Option<&mut Content> {
         self.cells
             .iter_mut()
+            .chain(&mut self.gone)
             .find(|cell| cell.id == id)
             .map(|cell| &mut cell.content)
     }
@@ -437,13 +464,10 @@ mod tests {
     }
 
     #[test]
-    fn edits_to_a_removed_cell_do_nothing() {
+    fn a_removed_cell_stays_gone_until_it_is_inserted() {
         let (mut document, [a, b, _]) = three();
         document.apply(Edit::Remove { id: b });
-        document.apply(Edit::SetText {
-            id: b,
-            text: "x".into(),
-        });
+        document.set_text(b, "x".into());
         document.apply(Edit::Move { id: b, after: None });
         assert_eq!(order(&document), ["a", "c"]);
         document.apply(Edit::Insert {
@@ -455,10 +479,7 @@ mod tests {
             ["a", "c", "d"],
             "after a removed cell is last"
         );
-        document.apply(Edit::SetText {
-            id: a,
-            text: "A".into(),
-        });
+        document.set_text(a, "A".into());
         assert_eq!(order(&document), ["A", "c", "d"]);
     }
 }

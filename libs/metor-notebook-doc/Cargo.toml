@@ -9,6 +9,12 @@ description = "What a metor notebook holds, and the Python file it is stored in"
 
 [dependencies]
 fastrand = "2"
+metor-text = { path = "../metor-text" }
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+postcard = { version = "1.1", features = ["alloc"] }
+proptest = "1"
 
 [lints]
 workspace = true

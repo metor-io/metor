@@ -78,7 +78,7 @@ impl NotebookView {
                         editor.field.take_edits();
                     }
                     let (id, text) = (cell.id, query::replaced(text, &places, new));
-                    self.document.apply(Edit::SetText { id, text });
+                    self.document.set_text(id, text);
                 }
                 None if mentions(text, old) => left.push(label.to_string()),
                 None => {}

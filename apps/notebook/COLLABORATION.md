@@ -14,22 +14,21 @@ made while writing this and can still change.
 | Results | Each page runs the cells itself. A cell runs for everyone when whoever edited it commits it. |
 | Merging | A text CRDT per block. Changes to blocks are small operations the server orders; the last wins. |
 | The CRDT | Circular's, moved to `libs/metor-text`. Circular may switch to it later. |
-| Server | metor-db holds the live copy, relays and logs edits, and writes the `.notebook.py` file. |
+| Server | metor-db is unchanged and knows nothing of notebooks. Everything is messages in its log, and its order is the order of edits. |
 | Saving | By itself, as before. No drafts. |
 | Presence | Carets and selections, people in the header (a click scrolls to them), live drags. |
 | Offline | Editing goes on in the open page and merges on return. Closing the page then warns first. |
 | Undo | Only your own typing and block changes. |
 | Deleted under you | The block goes, with a message that has a Restore button. |
 | Notebook renamed or deleted | A rename carries everyone along. After a delete, others keep what they see and can save it. |
-| History | A snapshot is stored when a session ends. A way to view them comes later. |
-| Outside edits | A whole-file save sent to metor-db merges into the live copy. A file changed on disk is read when nobody has it open. |
+| History | The log keeps every edit. A way to view old versions comes later. |
+| Files | Notebooks are not kept as files on the server. The Python file is what a notebook is downloaded as, and what the desktop app opens. |
 
 ## The shared document (`libs/metor-notebook-doc`)
 
-A live notebook is a sequence of operations, which the server numbers:
+A live notebook is a sequence of operations, in the order the log has them:
 
-- **`Edit`**: a change to blocks, as the app makes now (insert, remove, move, name, refresh,
-  config, source, range), but without `SetText`.
+- **`Edit`**: a change to blocks (insert, remove, move, name, refresh, config, source, range).
 - **`Text { cell, op }`**: a `metor_text::Op` in one block's text.
 - **`Commit { cell, version }`**: run the cell with its text as of `version`. Everyone runs the
   same text, even if someone has typed more since.
@@ -48,28 +47,47 @@ going back to an old layout as the app does now, which would undo other people's
 **Renaming a query** is a `SetName` and text edits in the cells that use it, sent as one batch so
 that nobody runs half of it.
 
-## metor-db
+## In metor-db's message log
 
-- **Joining.** A client keeps one connection open per notebook. It sends its name, and gets the
-  document, a replica number, a color and who else is there. Then operations and presence flow
-  both ways. A new feature bit says that a server can do this; with an older one, the app works
-  as it does today.
-- **The log.** Operations are appended to `<name>.notebook.ops` before they are relayed, so an
-  edit others have seen survives a crash. A restarted server reads the log over the file.
-- **The file** is written about two seconds after the last change and when the last person
-  leaves. The log is then removed.
-- **Snapshots.** When a session that changed something ends, the text it began with is kept in
-  `<name>.notebook.history/`, named by time.
-- **`PutNotebook`** on a live notebook is compared with the text it says it replaces, and the
-  difference joins as edits by nobody in particular (`metor_text::BASE`).
-- **`MoveNotebook`** tells everyone in the notebook where it went.
+metor-db stores a message under any id it doesn't know, in the order messages arrive from all
+connections, and streams it to everyone who asks. So the log decides the order, and there is no
+host: every page reads the same log and applies the same rules.
+
+- **One log per notebook**, under a random 8-byte id, and **one catalog log** that says which
+  notebooks there are: made, renamed and deleted. Each log is named with `SetMsgMetadata`.
+- **Joining** is a message. A person's replica number is its place among the joins, so nobody
+  hands numbers out. The first edit waits for that one round trip.
+- **Reading.** `SyncMsgs` streams new messages without skipping any, and a page's session asks
+  for it already. `GetMsgs` gives what came before, and the two are joined where they overlap.
+  `MsgStream` doesn't do: it sends only the latest message and skips others under load.
+- **Refusing.** A batch out of turn, or one no client would make, is skipped by everyone alike,
+  by the rules `live::Host` has.
+- **Snapshots.** Now and then a page adds the whole notebook as a message, so that opening one
+  doesn't replay every edit ever made. A snapshot counts only if no edit came between what it
+  covers and itself.
+- **Size.** The log takes messages up to about 1 MB, so larger ones are sent in parts.
+- **Times** are not quite in order between connections, so order comes from the log alone.
+
+Tried on 2026-12-27 on a real server: 8 connections wrote 2,400 messages at once, and three
+readers and the history all had the same order. A small message took under a millisecond on one
+machine, and the log was whole after opening a copy of the files, taken without flushing.
+
+What this gives up:
+
+- **Nothing is ever erased.** A deleted notebook is only marked so.
+- **Presence is stored too**, since every message is. Carets go to a log of their own, at most
+  ten times a second and only when they move: some 2 MB for each hour of constant movement.
+- **A page gets all message logs**, those of telemetry too, as every mirror does now.
+- **A db that mirrors another** has only the messages since it connected, so notebooks are opened
+  on the db they were made on.
+
+If any of these comes to matter, the answer is a general feature of message logs, such as how
+long one is kept or streaming a single one in full, and not one for notebooks.
 
 ## Reconnecting
 
-A client sends the session it was in and the last number it saw. In the same session it gets what
-it missed, and sends its unconfirmed operations again; the server drops those it has. In a new
-session, after everyone had left, the client compares its text with the one it last had confirmed,
-and makes its changes again on the new document.
+A page asks for what it missed and sends its unconfirmed batches again. Those that did arrive are
+known by their number and skipped.
 
 ## What people see
 
@@ -92,10 +110,11 @@ Presence is relayed and never stored.
 
 ## Steps
 
-1. The crates: `metor-text` with its tests, and `metor-notebook-doc` out of the app.
-2. The shared document: operations, unconfirmed changes, own undo, and a test that random edits
-   by several people in any order converge.
-3. metor-db: sessions, the log, the file, snapshots, and merging whole-file saves.
+1. The crates: `metor-text` with its tests, and `metor-notebook-doc` out of the app. Done.
+2. The shared document (`metor_notebook_doc::live`): operations, unconfirmed changes, own undo,
+   and a test that random edits by several people in any order converge. Done.
+3. The log in place of the server: catalog, joins, snapshots and reading, and removing what
+   metor-db has for notebooks (`notebooks.rs`, its messages and feature bit).
 4. The app on top of it, in place of saving the file itself, with reconnecting.
 5. Presence: carets, people, drags, and the messages about deleted blocks and notebooks.
 6. Two pages side by side in the browser, with dropped connections and a restarted server.

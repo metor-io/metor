@@ -795,7 +795,7 @@ impl NotebookView {
     }
 
     fn set_text(&mut self, id: CellId, text: String, cx: &mut Context<Self>) {
-        self.document.apply(Edit::SetText { id, text });
+        self.document.set_text(id, text);
         let content = self.document.cell(id).map(|cell| &cell.content);
         if matches!(content, Some(Content::Python { .. })) {
             self.check(cx);
