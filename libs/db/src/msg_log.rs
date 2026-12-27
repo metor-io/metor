@@ -515,11 +515,14 @@ impl MsgLog {
         let head = self.list.head()?;
         let start = Self::first_at_or_after(head.clone(), range.start)?;
         let end = Self::last_at_or_before(head, range.end)?;
-        if start.timestamp.0 <= end.timestamp.0 {
-            Some(MsgLogSlice { start, end })
-        } else {
-            None
-        }
+        // By place and not by time: clients stamp messages themselves, so the
+        // last of a range can be older than its first.
+        let in_order = match Arc::ptr_eq(&start.node, &end.node) {
+            true => start.index <= end.index,
+            false => AtomicStackIter::new(ArcAtomic::from(end.node.clone()))
+                .any(|older| Arc::ptr_eq(&older, &start.node)),
+        };
+        in_order.then_some(MsgLogSlice { start, end })
     }
 
     fn first_at_or_after(
@@ -822,6 +825,26 @@ mod tests {
         assert!(log.get_range(Timestamp(0)..Timestamp(5)).is_none());
         assert!(log.get_range(Timestamp(25)..Timestamp(35)).is_none());
         assert!(log.get_range(Timestamp(60)..Timestamp(70)).is_none());
+    }
+
+    /// Clients stamp their messages themselves, so a log's last may be older than its first.
+    #[test]
+    fn the_whole_range_holds_messages_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = MsgLog::create(dir.path(), crate::background::test_background()).unwrap();
+        let node = |name: &str, times: &[i64]| {
+            let (node, mut writer) = MsgLogNode::create(dir.path().join(name)).unwrap();
+            for time in times {
+                writer.push(Timestamp(*time), b"m").unwrap();
+            }
+            log.list.push(node);
+        };
+        let whole = || log.get_range(Timestamp(i64::MIN)..Timestamp(i64::MAX));
+        assert!(whole().is_none());
+        node("1", &[20, 30, 10]);
+        assert_eq!(whole().unwrap().len(), 3);
+        node("2", &[5]);
+        assert_eq!(whole().unwrap().len(), 4);
     }
 
     #[test]
