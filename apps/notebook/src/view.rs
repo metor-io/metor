@@ -3,6 +3,7 @@
 mod blocks;
 mod complete;
 mod names;
+mod people;
 mod python;
 mod room;
 
@@ -40,6 +41,7 @@ use web_time::Instant;
 
 use self::blocks::{BlockDrag, Blocks};
 use self::complete::{Cause, Typing};
+use self::people::Company;
 use self::python::{Drawn, Runner};
 use self::room::Shared;
 use crate::chart::{self, Published};
@@ -88,6 +90,10 @@ struct Stored {
     /// `None` until it is given a name.
     place: Option<Place>,
     /// The text last read or written there; `None` while there is none.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "only files need it")
+    )]
     saved: Option<String>,
     state: SaveState,
 }
@@ -99,6 +105,10 @@ enum SaveState {
     /// Someone else changed the notebook, which stops saving over it.
     Conflict,
     /// The last write failed at this time, and is tried again.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "only files need it")
+    )]
     Failed(Instant),
 }
 
@@ -247,6 +257,7 @@ pub struct NotebookView {
     live: Live,
     /// The connection to the server that keeps notebooks.
     shared: Option<Shared>,
+    company: Company,
     stored: Stored,
     /// Set until the notebook is here; the error if it can't be opened.
     opening: Option<Result<(), SharedString>>,
@@ -322,6 +333,7 @@ impl NotebookView {
                     #[cfg(target_family = "wasm")]
                     crate::web::warn_before_closing(view.has_unsent());
                     view.repeat(cx);
+                    view.keep_company(cx);
                 });
                 if tick.is_err() {
                     break;
@@ -332,9 +344,17 @@ impl NotebookView {
         #[cfg(not(target_family = "wasm"))]
         cx.on_app_quit(|view, cx| {
             view.save(cx);
+            view.leave_room();
             async {}
         })
         .detach();
+        #[cfg(target_family = "wasm")]
+        {
+            let (this, app) = (cx.weak_entity(), cx.to_async());
+            crate::web::on_visibility(move || {
+                let _ = this.update(&mut app.clone(), |view, cx| view.say(cx));
+            });
+        }
         let mut view = Self {
             range: temporal::config(&session, cx).range.to_string(),
             session,
@@ -343,6 +363,7 @@ impl NotebookView {
             opened: false,
             live: room::copy(&Document::default()),
             shared: server.map(|addr| Shared::new(addr, cx)),
+            company: Company::default(),
             range_moved: false,
             lost: None,
             stored: Stored::default(),
@@ -1567,7 +1588,9 @@ impl NotebookView {
                 let waits = self.has_unsent() && self.is_offline();
                 waits.then_some(("Not sent yet", failure))
             }
+            #[cfg(not(target_family = "wasm"))]
             (_, SaveState::Fine) => None,
+            #[cfg(not(target_family = "wasm"))]
             _ => Some(("Not saved", failure)),
         };
         let unsaved = unsaved.map(|(label, color)| {
@@ -1603,6 +1626,9 @@ impl NotebookView {
         let mut header = PageHeader::new(title);
         if let Some(unsaved) = unsaved {
             header = header.after_title(unsaved);
+        }
+        if let Some(people) = self.render_people(theme, cx) {
+            header = header.action(people);
         }
         header
             .action(status)
@@ -1809,7 +1835,7 @@ impl NotebookView {
         let mut body = div()
             .id(("cell", id.as_u64()))
             .relative()
-            .opacity(self.block_opacity(id))
+            .opacity(self.block_opacity(id, theme))
             .child(self.measure_block(id))
             .flex()
             .flex_col()
@@ -2033,7 +2059,9 @@ impl Render for NotebookView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_cursor(cx);
         let theme = theme(cx);
-        let openings = self.follow_drag(window, cx);
+        let openings = self.follow_drag(&theme, window, cx);
+        self.show_people(&theme, cx);
+        self.say(cx);
         let rows = self.render_rows(&openings, &theme, window, cx);
         let empty = rows.is_empty();
         let page = div()

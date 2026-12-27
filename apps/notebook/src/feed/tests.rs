@@ -16,18 +16,30 @@ struct Reader {
     records: Vec<Vec<u8>>,
     gone: usize,
     caught: usize,
+    lost: usize,
 }
 
 impl Reader {
     fn new(addr: SocketAddr, hello: &str) -> Self {
         let (feed, heard) = Feed::new(addr);
         feed.follow(LOG, vec![hello.into()]);
+        Self::of(feed, heard)
+    }
+
+    fn listening(addr: SocketAddr) -> Self {
+        let (feed, heard) = Feed::new(addr);
+        feed.listen(LOG);
+        Self::of(feed, heard)
+    }
+
+    fn of(feed: Feed, heard: Receiver<Heard>) -> Self {
         Self {
             feed,
             heard,
             records: Vec::new(),
             gone: 0,
             caught: 0,
+            lost: 0,
         }
     }
 
@@ -51,7 +63,10 @@ impl Reader {
             }
             Heard::New(_, record) => self.records.push(record.body),
             Heard::Connected => {}
-            Heard::Lost(err) => println!("lost: {err}"),
+            Heard::Lost(err) => {
+                println!("lost: {err}");
+                self.lost += 1;
+            }
         }
     }
 
@@ -240,4 +255,55 @@ fn a_log_can_be_left_and_followed_again() {
     assert_eq!(whole.0, [b"a".to_vec(), b"again".to_vec()]);
     assert_eq!(whole.1, [b"start".to_vec(), b"join".to_vec()]);
     block_on(server.cancel()).unwrap();
+}
+
+#[test]
+fn a_listener_hears_only_what_is_new() {
+    let (_dir, db) = database(10);
+    let (addr, _server) = serve(db.clone());
+    let mut old = Reader::listening(addr);
+    old.feed.push(LOG, b"old".to_vec());
+    old.until(|reader| reader.caught == 1);
+    old.feed.push(LOG, b"older".to_vec());
+    old.until(|reader| reader.records.len() == 1);
+
+    let mut new = Reader::listening(addr);
+    new.feed.push(LOG, b"hello".to_vec());
+    new.until(|reader| reader.caught == 1);
+    old.until(|reader| reader.records.len() == 2);
+    old.feed.push(LOG, b"answer".to_vec());
+    new.until(|reader| reader.records.len() == 1);
+    assert_eq!(new.records, [b"answer"]);
+}
+
+#[test]
+fn what_a_listened_log_refuses_stops_nothing_else() {
+    let (_dir, db) = database(10);
+    let (addr, _server) = serve(db.clone());
+    let live: PacketId = [8; 8];
+    let mut reader = Reader::new(addr, "hello");
+    reader.until(|reader| reader.caught == 1);
+    reader.feed.listen(live);
+    reader.feed.push(live, vec![0]);
+    reader.until(|reader| reader.caught == 2);
+
+    // It asks for everything and reads none of it.
+    let mut hangs = TcpStream::connect(addr).unwrap();
+    std::io::Write::write_all(
+        &mut hangs,
+        &(&SyncMsgs::default()).with_request_id(SYNC).inner,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let pushed = 200;
+    for _ in 0..pushed {
+        reader.feed.push(live, vec![1; PART / 2]);
+    }
+    for number in 0..5 {
+        reader.feed.push(LOG, vec![2, number]);
+    }
+    reader.until(|reader| reader.records.contains(&vec![2, 4]));
+    let heard = reader.records.iter().filter(|r| r[0] == 1).count();
+    assert!(heard < pushed, "nothing was refused");
+    assert_eq!(reader.lost, 0);
 }

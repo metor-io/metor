@@ -6,6 +6,7 @@ use super::*;
 use crate::feed::{Heard, Record};
 use crate::live::{Batch, News, Op};
 use crate::log::{self, Catalog, Entry, Listing, Log, LogId, Notebook, Said};
+use crate::presence;
 use crate::store::CATALOG;
 
 /// A notebook goes on in a new log once its own is this long, or opening it would get slow.
@@ -109,6 +110,17 @@ impl Shared {
         }
     }
 
+    pub fn feed(&self) -> &Feed {
+        &self.feed
+    }
+
+    /// The log for the people in the notebook, once this page is one of them.
+    pub fn presence(&self) -> Option<LogId> {
+        let room = self.room.as_ref()?;
+        let here = self.up && room.caught && room.joined;
+        here.then(|| presence::log_of(room.id))
+    }
+
     fn list(&self, listing: &Listing) {
         self.feed.push(CATALOG, log::write(listing));
     }
@@ -206,6 +218,7 @@ impl NotebookView {
             Heard::Connected => shared.up = true,
             Heard::Lost(_) => {
                 (shared.up, shared.listed) = (false, false);
+                self.company.lose();
                 if let Some(room) = room {
                     room.caught = false;
                 }
@@ -244,6 +257,7 @@ impl NotebookView {
             }
             Heard::New(log, record) if Some(log) == here => self.read_log(vec![record], cx),
             Heard::Caught(log, _) => {
+                self.company.caught(log);
                 // A log to go on in is stored now, so this one can end.
                 if let Some(room) = room
                     && let Some((next, taken)) = room.next
@@ -253,7 +267,7 @@ impl NotebookView {
                     shared.feed.push(room.log, end);
                 }
             }
-            Heard::New(..) => {}
+            Heard::New(log, record) => self.company.hear(log, &record),
         }
         cx.notify();
     }
@@ -344,6 +358,7 @@ impl NotebookView {
         if let Some(shared) = &mut self.shared
             && shared.room.is_some()
         {
+            self.company.leave(&shared.feed);
             shared.leave();
             self.live = copy(self.live.document());
         }
@@ -410,6 +425,10 @@ impl NotebookView {
                     }
                 }
                 Some(Said::Batch(batch)) if room.joined => {
+                    let types = batch.ops.iter().any(|op| matches!(op, Op::Text { .. }));
+                    if types && batch.replica != self.live.replica() {
+                        self.company.typed(batch.replica);
+                    }
                     let news = self.live.receive(&batch);
                     self.take(news, cx);
                 }

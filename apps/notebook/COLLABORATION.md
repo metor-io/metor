@@ -58,8 +58,10 @@ host: every page reads the same log and applies the same rules.
 - **Joining** is a message. A person's replica number is its place among the joins, so nobody
   hands numbers out. The first edit waits for that one round trip.
 - **Reading** (`feed.rs`). `SyncMsgs` streams new messages without skipping any, on a connection
-  of the notebook's own. The first one of a log is stored by the time it is sent, so the history
-  that `GetMsgs` then gives reaches it. Each message says its connection and number, which tells
+  of the notebook's own. It asks for them from storage (`MsgSource::Storage`), and so does the
+  page's mirror, so a page that stops reading, as on a laptop that sleeps, holds up nobody. The
+  first one of a log is stored by the time it is sent, so the history that `GetMsgs` then gives
+  reaches it. Each message says its connection and number, which tells
   what is in both. `MsgStream` doesn't do: it skips messages under load.
 - **Refusing.** A batch out of turn, or one no client would make, is skipped by everyone alike,
   by the rules in `metor_notebook_doc::log`.
@@ -79,11 +81,13 @@ machine, and the log was whole after opening a copy of the files, taken without 
 What this gives up:
 
 - **Nothing is ever erased.** A deleted notebook is only marked so.
-- **Presence is stored too**, since every message is. Carets go to a log of their own, at most
-  ten times a second and only when they move: some 2 MB for each hour of constant movement.
+- **Presence is stored too**, since every message is: some 80 bytes each. That is
+  3 MB for each hour that someone's caret keeps moving, and half a MB for each day that a page is
+  open and seen.
 - **A page gets all message logs twice**, those of telemetry too: for its mirror and for notebooks.
-- **A reader that hangs** while a log takes in 1 MB makes the db refuse more until it is gone, as
-  with all its messages. Pages keep what was refused and send it again.
+- **A client that reads messages from the ring and hangs**, as metor-panel may, while a log takes in
+  1 MB makes the db refuse more until it is gone. Notebook pages read from storage and don't cause
+  this. They keep what was refused and send it again.
 - **A db that mirrors another** has only the messages since it connected, so notebooks are opened
   on the db they were made on.
 
@@ -99,15 +103,28 @@ known by their number and skipped.
 
 - **Carets and selections** in blocks being typed in, in their owner's color, with a name for three
   seconds after they type. `metor_gpui::Editor` draws these already.
-- **People** as colored markers in the header, beside the server's name.
+- **People** as colored markers in the header, beside the server's name, with this page's own last.
+  They show once there is someone else. A click scrolls to where someone is, or last was.
 - **Drags**: a block someone else drags is faint, with the gap where it would land.
 - **State**: "Offline" in the header while unconnected.
 
-Presence has a log of its own, and nobody reads its history.
+Presence (`metor_notebook_doc::presence`) has a log of its own, found from the notebook's. Every
+message says all there is to know of one person, so one that is lost doesn't matter, and nobody
+reads the history. A page greets the others when it comes, and they answer with what they do. It
+skips all that came before its greeting, since the log begins with a message of any age.
+
+Carets are anchors in the text and not offsets, so they stay right while others type. One that
+points into text that hasn't come yet waits for it.
+
+The db may refuse a message, as when a client that reads from the ring hangs. For presence that
+loses it and stops nothing else, as these are sent under a request number of their own.
 
 ## Filled in
 
-- Each change is sent as it is made, and someone silent for 45 s has left, as in circular.
+- Each change is sent as it is made, and a caret at most ten times a second. Who is there
+  says so every 15 s, and someone silent for 45 s has left, as in circular.
+- A page that is closed, or behind another tab, says that it left. It comes back when it is seen.
+- Of two people with one color, whoever came last takes another while there is one of the eight.
 - A panel's settings are shared as one value: if two people change one plot at once, the last wins.
 - Scrolling, selected blocks and folded menus are not shared.
 - Notebooks opened from a file in the desktop app stay single-user.
@@ -122,5 +139,5 @@ Presence has a log of its own, and nobody reads its history.
 3. Done: the log in place of the server: catalog, joins, new logs and reading, and removing what
    metor-db has for notebooks (`notebooks.rs`, its messages and feature bit).
 4. Done: the app on top of it, in place of saving the file itself, with reconnecting.
-5. Presence: carets, people, drags, and the messages about deleted blocks and notebooks.
+5. Done: presence: carets, people, drags, and the messages about deleted blocks and notebooks.
 6. Two pages side by side in the browser, with dropped connections and a restarted server.

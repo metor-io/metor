@@ -121,7 +121,7 @@ pub enum Edit {
 }
 
 /// Where moved cells go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Landing {
     /// On rows of their own, before the row that starts with this cell, or last.
     Row(Option<CellId>),

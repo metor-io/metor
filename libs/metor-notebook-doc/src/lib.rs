@@ -7,3 +7,4 @@ pub mod document;
 pub mod file;
 pub mod live;
 pub mod log;
+pub mod presence;

@@ -181,6 +181,21 @@ pub(crate) fn request_turn_if_idle() {
     });
 }
 
+/// Turns the thread's default executor now, until nothing is ready to run or it has had many
+/// turns. For a page that is about to close, which gets no turn from the event loop any more.
+pub fn turn_now() {
+    const TURNS: usize = 32;
+    if DRIVER.with(|d| d.in_turn.get()) {
+        return;
+    }
+    for _ in 0..TURNS {
+        turn();
+        if !DRIVER.with(|d| d.queued.get()) {
+            break;
+        }
+    }
+}
+
 fn turn() {
     DRIVER.with(|d| {
         d.queued.set(false);

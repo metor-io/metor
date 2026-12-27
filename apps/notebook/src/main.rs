@@ -8,6 +8,8 @@ use std::{net::SocketAddr, path::PathBuf};
 use metor_notebook::{store::Place, view};
 #[cfg(not(target_family = "wasm"))]
 use metor_panel::PanelApp;
+#[cfg(not(target_family = "wasm"))]
+use metor_proto_wkt::MsgSource;
 
 /// Notebooks over metor-db.
 #[cfg(not(target_family = "wasm"))]
@@ -41,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The copy the panel's views draw from is temporary: the notebook is what lasts.
     let app = PanelApp::temporary()?;
     let app = match args.connect {
-        Some(addr) => app.remote(addr),
+        Some(addr) => app.remote(addr).msg_source(MsgSource::Storage),
         None => app,
     };
     app.run_with(move |session, cx| view::open(session, args.connect, place, cx));
@@ -55,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod web {
     use metor_notebook::{store::Place, view};
     use metor_panel::{PanelApp, web_page};
+    use metor_proto_wkt::MsgSource;
     use wasm_bindgen::prelude::wasm_bindgen;
 
     /// Where `metor-db run` listens.
@@ -82,6 +85,7 @@ mod web {
         let place = web_page::query_param("notebook").map(|name| Place::Server(name));
         PanelApp::choose_session()
             .remote(addr)
+            .msg_source(MsgSource::Storage)
             .run_with(move |session, cx| view::open(session, Some(addr), place, cx));
     }
 }

@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use gpui::{Axis, KeyDownEvent, Modifiers, Subscription};
+use gpui::{Axis, Hsla, KeyDownEvent, Modifiers, Subscription};
 use metor_gpui::Fade;
 use metor_gpui::drag::EdgeScroll;
 
@@ -34,6 +34,10 @@ struct Drag {
 struct Gap {
     at: Landing,
     fade: Fade,
+    /// Whether something would land there now.
+    wanted: bool,
+    /// The color of whoever drags it, if it is someone else.
+    by: Option<Hsla>,
 }
 
 /// A gap to draw: how far open it is, and whether a drop would fill it.
@@ -41,6 +45,7 @@ pub(super) struct Opening {
     at: Landing,
     open: f32,
     lands: bool,
+    by: Option<Hsla>,
 }
 
 pub(super) struct Blocks {
@@ -95,6 +100,23 @@ impl Blocks {
     pub fn select(&mut self, id: CellId) {
         self.selected = vec![id];
         (self.anchor, self.head) = (Some(id), Some(id));
+    }
+
+    /// The block that keys act on.
+    pub fn head(&self) -> Option<CellId> {
+        self.head
+    }
+
+    /// What is dragged, and where it would land.
+    pub fn dragged(&self) -> Option<(&[CellId], Option<Landing>)> {
+        self.drag
+            .as_ref()
+            .map(|drag| (&drag.cells[..], drag.target))
+    }
+
+    /// Where the top of a block was last drawn, in the window.
+    pub fn top(&self, id: CellId) -> Option<Pixels> {
+        self.bounds.borrow().get(&id).map(|bounds| bounds.top())
     }
 
     fn end_drag(&mut self) {
@@ -462,7 +484,7 @@ impl NotebookView {
         let drag = self.blocks.drag.take();
         self.blocks.end_drag();
         // The blocks take the gap's place.
-        self.blocks.gaps.clear();
+        self.blocks.gaps.retain(|gap| gap.by.is_some());
         if let (Some(target), Some(drag)) = (target, drag) {
             let rows = self.live.document().moved(&drag.cells, target);
             self.arrange(&rows, &[], cx);
@@ -470,9 +492,10 @@ impl NotebookView {
         cx.notify();
     }
 
-    /// Follows the drag for this frame, and returns the gaps to draw.
+    /// Follows the drags for this frame, others' too, and returns the gaps to draw.
     pub(super) fn follow_drag(
         &mut self,
+        theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Opening> {
@@ -486,33 +509,47 @@ impl NotebookView {
             self.blocks.edge.scroll(&self.scroll, pointer, page, window);
         }
         let target = self.target(pointer);
+        let mut wanted: Vec<(Landing, Option<Hsla>)> = Vec::new();
+        wanted.extend(target.map(|at| (at, None)));
+        let others = self.company.drags(theme).into_iter();
+        wanted.extend(others.filter_map(|(color, _, to)| Some((to?, Some(color)))));
         let blocks = &mut self.blocks;
-        let before = blocks
-            .drag
-            .as_mut()
-            .and_then(|drag| std::mem::replace(&mut drag.target, target));
-        if before != target || blocks.drag.is_none() {
-            for gap in &mut blocks.gaps {
-                if Some(gap.at) == target {
-                    gap.fade.enter(OPENING);
-                } else if Some(gap.at) == before || blocks.drag.is_none() {
-                    gap.fade.exit(OPENING);
+        if let Some(drag) = &mut blocks.drag {
+            drag.target = target;
+        }
+        for gap in &mut blocks.gaps {
+            let by = wanted.iter().find(|(at, _)| *at == gap.at);
+            if by.is_some() != gap.wanted {
+                gap.wanted = by.is_some();
+                match gap.wanted {
+                    true => gap.fade.enter(OPENING),
+                    false => gap.fade.exit(OPENING),
                 }
             }
-            if let Some(at) = target
-                && !blocks.gaps.iter().any(|gap| gap.at == at)
-            {
-                let fade = Fade::entrance(OPENING);
-                blocks.gaps.push(Gap { at, fade });
+            if let Some((_, by)) = by {
+                gap.by = *by;
+            }
+        }
+        for (at, by) in wanted {
+            if !blocks.gaps.iter().any(|gap| gap.at == at) {
+                blocks.gaps.push(Gap {
+                    at,
+                    fade: Fade::entrance(OPENING),
+                    wanted: true,
+                    by,
+                });
             }
         }
         let mut openings = Vec::new();
         blocks.gaps.retain_mut(|gap| {
             let open = gap.fade.opacity(window, cx);
-            let lands = Some(gap.at) == target;
-            let at = gap.at;
-            openings.push(Opening { at, open, lands });
-            open > 0.0 || lands
+            openings.push(Opening {
+                at: gap.at,
+                open,
+                lands: gap.wanted,
+                by: gap.by,
+            });
+            open > 0.0 || gap.wanted
         });
         openings
     }
@@ -528,9 +565,11 @@ impl NotebookView {
         let gap = |at: Landing| openings.iter().find(|gap| gap.at == at);
         let card = |gap: &Opening| {
             div().rounded(px(6.0)).when(gap.lands, |card| {
-                card.border_1()
-                    .border_color(theme.drop_outline())
-                    .bg(theme.drop_fill())
+                let (outline, fill) = match gap.by {
+                    Some(color) => (color, color.opacity(0.1)),
+                    None => (theme.drop_outline(), theme.drop_fill()),
+                };
+                card.border_1().border_color(outline).bg(fill)
             })
         };
         // The space around a gap opens with it.
@@ -614,9 +653,11 @@ impl NotebookView {
     }
 
     /// How visible a block is: those being dragged are faint.
-    pub(super) fn block_opacity(&self, id: CellId) -> f32 {
-        let drag = self.blocks.drag.as_ref();
-        match drag.is_some_and(|drag| drag.cells.contains(&id)) {
+    pub(super) fn block_opacity(&self, id: CellId, theme: &Theme) -> f32 {
+        let own = self.blocks.dragged().map(|(cells, _)| cells);
+        let others = self.company.drags(theme).into_iter();
+        let mut dragged = own.into_iter().chain(others.map(|(_, cells, _)| cells));
+        match dragged.any(|cells| cells.contains(&id)) {
             true => LIFTED,
             false => 1.0,
         }

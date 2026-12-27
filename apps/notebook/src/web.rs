@@ -54,3 +54,23 @@ pub fn warn_before_closing(warn: bool) {
         }
     });
 }
+
+/// Whether nobody can see the page, as when another tab is in front.
+pub fn is_hidden() -> bool {
+    let document = web_sys::window().and_then(|window| window.document());
+    document.is_some_and(|document| document.hidden())
+}
+
+/// Calls `then` when the page is hidden, shown or closed, and sends what it has to say at once: a
+/// page that closes gets no other turn.
+pub fn on_visibility(then: impl Fn() + 'static) {
+    let then = move || {
+        then();
+        stellarator::web::turn_now();
+    };
+    let then = Closure::<dyn Fn()>::new(then).into_js_value();
+    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+        let then = then.unchecked_ref();
+        let _ = document.add_event_listener_with_callback("visibilitychange", then);
+    }
+}

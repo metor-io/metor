@@ -14,7 +14,9 @@ use async_channel::{Receiver, Sender};
 use futures_lite::future::or;
 use metor_proto::types::{IntoLenPacket, LenPacket, Msg, OwnedPacket, PacketId, Timestamp};
 use metor_proto_stellar::Client;
-use metor_proto_wkt::{ErrorResponse, FEATURE_MSG_SYNC, GetDbInfo, GetMsgs, MsgBatch, SyncMsgs};
+use metor_proto_wkt::{
+    ErrorResponse, FEATURE_MSG_SYNC, GetDbInfo, GetMsgs, MsgBatch, MsgSource, SyncMsgs,
+};
 use serde::{Deserialize, Serialize};
 use stellarator::struc_con;
 use web_time::Instant;
@@ -28,6 +30,9 @@ const PART: usize = 200 << 10;
 /// is read refuses the rest.
 const WINDOW: usize = 300 << 10;
 const SYNC: u8 = 1;
+/// The request number of messages to logs that are only listened to. The database refuses messages
+/// while someone's connection hangs, and says so under their number.
+const LIVE: u8 = 2;
 
 /// What each message holds.
 #[derive(Serialize, Deserialize)]
@@ -60,13 +65,14 @@ pub enum Heard {
     Lost(String),
     /// The server doesn't have what was heard before: it is another database now.
     Gone(PacketId),
-    /// All of a log that wasn't heard before. From here on, what is pushed will be heard.
+    /// All of a log that wasn't heard before, or nothing for one that is only listened to. From here on, what is pushed will be heard.
     Caught(PacketId, Vec<Record>),
     New(PacketId, Record),
 }
 
 enum Ask {
     Follow { log: PacketId, hello: Vec<Vec<u8>> },
+    Listen(PacketId),
     Leave(PacketId),
     Push(PacketId, Vec<u8>),
 }
@@ -94,6 +100,12 @@ impl Feed {
         let _ = self.asks.try_send(Ask::Follow { log, hello });
     }
 
+    /// Hears what others write to a log from now on, once something written here has come back.
+    /// What is written to it may be lost, and nothing waits for it.
+    pub fn listen(&self, log: PacketId) {
+        let _ = self.asks.try_send(Ask::Listen(log));
+    }
+
     pub fn leave(&self, log: PacketId) {
         let _ = self.asks.try_send(Ask::Leave(log));
     }
@@ -115,6 +127,8 @@ enum Stage {
 }
 
 struct Followed {
+    /// Whether only what is new matters.
+    live: bool,
     hello: Vec<Vec<u8>>,
     stage: Stage,
     /// The last message heard from each connection.
@@ -124,6 +138,16 @@ struct Followed {
 }
 
 impl Followed {
+    fn new(live: bool, hello: Vec<Vec<u8>>) -> Self {
+        Self {
+            live,
+            hello,
+            stage: Stage::Waiting,
+            seen: HashMap::new(),
+            parts: HashMap::new(),
+        }
+    }
+
     /// Reads a message. Returns the entry it completes, if it is new.
     fn take(&mut self, message: &[u8]) -> Option<Record> {
         let envelope: Envelope = postcard::from_bytes(message).ok()?;
@@ -181,13 +205,10 @@ async fn run(addr: SocketAddr, asks: Receiver<Ask>, tell: Sender<Heard>) {
 fn note(logs: &mut Logs, ask: &Ask) {
     match ask {
         Ask::Follow { log, hello } => {
-            let followed = Followed {
-                hello: hello.clone(),
-                stage: Stage::Waiting,
-                seen: HashMap::new(),
-                parts: HashMap::new(),
-            };
-            logs.insert(*log, followed);
+            logs.insert(*log, Followed::new(false, hello.clone()));
+        }
+        Ask::Listen(log) => {
+            logs.insert(*log, Followed::new(true, Vec::new()));
         }
         Ask::Leave(log) => drop(logs.remove(log)),
         Ask::Push(..) => {}
@@ -228,10 +249,15 @@ async fn connection(
         unheard: RefCell::default(),
         freed,
         asked: RefCell::default(),
-        requests: Cell::new(SYNC),
+        requests: Cell::new(LIVE),
         alive: Cell::new(Instant::now()),
     };
-    line.ask((&SyncMsgs::default()).with_request_id(SYNC));
+    line.ask(
+        (&SyncMsgs {
+            source: MsgSource::Storage,
+        })
+            .with_request_id(SYNC),
+    );
     let followed: Vec<PacketId> = line.logs.borrow().keys().copied().collect();
     followed.into_iter().for_each(|log| line.begin(log));
     let _ = tell.send(Heard::Connected).await;
@@ -253,6 +279,7 @@ async fn connection(
             note(&mut line.logs.borrow_mut(), &ask);
             match ask {
                 Ask::Follow { log, .. } => line.begin(log),
+                Ask::Listen(_) => {}
                 Ask::Push(log, body) => line.push(log, &body),
                 Ask::Leave(log) => line.asked.borrow_mut().retain(|_, asked| *asked != log),
             }
@@ -265,6 +292,10 @@ async fn connection(
             let packet = rx.next_grow(buf).await.map_err(said)?;
             if let OwnedPacket::Msg(message) = &packet {
                 let id = message.id;
+                if id == ErrorResponse::ID && message.req_id == LIVE {
+                    buf = packet.into_buf().into_inner();
+                    continue;
+                }
                 if id == ErrorResponse::ID {
                     let error = message.parse::<ErrorResponse>();
                     return Err(error.map_or_else(|err| err.to_string(), |err| err.to_string()));
@@ -361,9 +392,10 @@ impl Line<'_> {
     }
 
     fn push(&self, log: PacketId, body: &[u8]) {
-        if !self.logs.borrow().contains_key(&log) {
-            return;
-        }
+        let live = match self.logs.borrow().get(&log) {
+            Some(followed) => followed.live,
+            None => return,
+        };
         let mut sent = self.sent.borrow_mut();
         let sent = sent.entry(log).or_default();
         let bodies: Vec<&[u8]> = match body.is_empty() {
@@ -388,7 +420,10 @@ impl Line<'_> {
                 number: *sent,
                 size: bytes.len(),
             };
-            let _ = self.out.try_send((Some(sent), packet));
+            let _ = self.out.try_send(match live {
+                true => (None, packet.with_request_id(LIVE)),
+                false => (Some(sent), packet),
+            });
         }
     }
 
@@ -400,15 +435,21 @@ impl Line<'_> {
     fn message(&self, log: PacketId, message: &[u8]) -> Option<Heard> {
         let mut logs = self.logs.borrow_mut();
         let followed = logs.get_mut(&log)?;
-        if let Ok(envelope) = postcard::from_bytes::<Envelope>(message)
-            && envelope.writer == self.writer
-        {
-            self.returned(log, envelope.number);
+        let envelope = postcard::from_bytes::<Envelope>(message).ok();
+        let own = envelope.filter(|envelope| envelope.writer == self.writer);
+        if let Some(own) = &own {
+            self.returned(log, own.number);
         }
         match &mut followed.stage {
+            // The stream begins with the last message there was, however old.
+            Stage::Waiting if followed.live => {
+                own?;
+                followed.stage = Stage::Caught;
+                Some(Heard::Caught(log, Vec::new()))
+            }
             Stage::Waiting => {
                 followed.stage = Stage::Reading(vec![message.to_vec()]);
-                let request = self.requests.get().checked_add(1).unwrap_or(SYNC + 1);
+                let request = self.requests.get().checked_add(1).unwrap_or(LIVE + 1);
                 self.requests.set(request);
                 self.asked.borrow_mut().insert(request, log);
                 let get = GetMsgs {

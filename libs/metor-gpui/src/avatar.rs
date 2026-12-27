@@ -3,7 +3,7 @@
 //! rounded square, like the state badges, rather than a circle.
 
 use gpui::{
-    App, IntoElement, RenderOnce, SharedString, SharedUri, StyledImage, Window, div, img,
+    App, Hsla, IntoElement, RenderOnce, SharedString, SharedUri, StyledImage, Window, div, img,
     prelude::*, px,
 };
 
@@ -14,6 +14,7 @@ use crate::theme;
 pub struct Avatar {
     name: SharedString,
     url: Option<SharedUri>,
+    color: Option<Hsla>,
     size: f32,
 }
 
@@ -23,6 +24,7 @@ impl Avatar {
         Self {
             name: name.into(),
             url: None,
+            color: None,
             size: 20.0,
         }
     }
@@ -31,6 +33,13 @@ impl Avatar {
     #[must_use]
     pub fn url(mut self, url: impl Into<SharedUri>) -> Self {
         self.url = Some(url.into());
+        self
+    }
+
+    /// The color behind the initials, in place of the one `name` gets.
+    #[must_use]
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
         self
     }
 
@@ -75,6 +84,9 @@ impl RenderOnce for Avatar {
         let size = px(self.size);
         // The control radius on a 20px avatar, scaled with it.
         let radius = px(self.size * 0.2);
+        let color = self
+            .color
+            .unwrap_or_else(|| theme.line_colors[self.color_index()]);
         let initials = div()
             .absolute()
             .inset_0()
@@ -86,7 +98,7 @@ impl RenderOnce for Avatar {
             .pl(px(self.size * 0.05))
             .pt(px(self.size * 0.05))
             .rounded(radius)
-            .bg(theme.line_colors[self.color_index()])
+            .bg(color)
             .text_size(px((self.size * 0.42).max(8.0)))
             .text_color(theme.bg_primary)
             .child(self.initials());
