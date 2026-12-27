@@ -2,6 +2,7 @@
 
 mod blocks;
 mod complete;
+mod kept;
 mod names;
 mod people;
 mod python;
@@ -34,6 +35,7 @@ use metor_panel::inspector::{
     reflect::rows_for_any_entity,
 };
 use metor_panel::temporal::{TimeAction, model};
+use metor_panel::theme::PanelThemeExt;
 use metor_panel::views::dashboard::{WidgetKind, WidgetLive, WidgetRegistry};
 use metor_panel::{Session, temporal};
 use metor_text::Change;
@@ -41,6 +43,7 @@ use web_time::Instant;
 
 use self::blocks::{BlockDrag, Blocks};
 use self::complete::{Cause, Typing};
+use self::kept::{Kept, Run};
 use self::people::Company;
 use self::python::{Drawn, Runner};
 use self::room::Shared;
@@ -52,7 +55,7 @@ use crate::live::Live;
 use crate::log;
 use crate::python::{Checked, Python};
 use crate::query::{self, Queries};
-use crate::sql::{Rows, Source};
+use crate::sql::{Failure, Rows, Source};
 #[cfg(not(target_family = "wasm"))]
 use crate::store;
 use crate::store::Place;
@@ -167,11 +170,17 @@ pub fn open(session: Session, server: Option<SocketAddr>, place: Option<Place>, 
 }
 
 /// A query's rows, drawn by [`Table`].
-struct RowsTable(Arc<Rows>);
+struct RowsTable {
+    rows: Arc<Rows>,
+    /// How many rows the result has, of which `rows` may be the first.
+    total: usize,
+    /// Set once someone scrolls past `rows`.
+    more: Rc<std::cell::Cell<bool>>,
+}
 
 impl TableDelegate for RowsTable {
     fn columns(&self) -> Vec<Column> {
-        let Some(schema) = self.0.schema() else {
+        let Some(schema) = self.rows.schema() else {
             return Vec::new();
         };
         schema
@@ -182,7 +191,7 @@ impl TableDelegate for RowsTable {
     }
 
     fn rows_count(&self) -> usize {
-        self.0.count
+        self.total
     }
 
     fn row_height(&self) -> Pixels {
@@ -196,13 +205,20 @@ impl TableDelegate for RowsTable {
         _window: &mut Window,
         _cx: &mut Context<Table<Self>>,
     ) -> AnyElement {
+        let text = match row_ix < self.rows.count {
+            true => self.rows.text(row_ix, col_ix),
+            false => {
+                self.more.set(true);
+                "…".to_string()
+            }
+        };
         div()
             .flex()
             .items_center()
             .h_full()
             .px(px(CELL_PAD_X))
             .text_size(px(CELL_FONT_SIZE))
-            .child(div().truncate().child(self.0.text(row_ix, col_ix)))
+            .child(div().truncate().child(text))
             .into_any_element()
     }
 
@@ -218,12 +234,36 @@ const REFRESH: [(&str, Option<u32>); 4] = [
 ];
 
 struct Answer {
+    /// The rows that are here, from the first on.
     rows: Arc<Rows>,
+    /// How many there are.
+    total: usize,
+    /// Whether someone scrolled to those that aren't here.
+    more: Rc<std::cell::Cell<bool>>,
     /// How long the server took, for a query.
     took: Option<Duration>,
     table: Entity<Table<RowsTable>>,
     /// Made when the first plot shows the result.
     published: Option<Result<Rc<Published>, SharedString>>,
+}
+
+impl Answer {
+    fn new(rows: Arc<Rows>, total: usize, took: Option<Duration>, cx: &mut App) -> Self {
+        let more = Rc::default();
+        let table = RowsTable {
+            rows: rows.clone(),
+            total,
+            more: Rc::clone(&more),
+        };
+        Self {
+            rows,
+            total,
+            more,
+            took,
+            table: cx.new(|_| Table::new(table)),
+            published: None,
+        }
+    }
 }
 
 /// A query cell's last result, which stays while the next one runs.
@@ -248,6 +288,14 @@ struct CellView {
     bound: Option<Rc<Published>>,
     checked: Checked,
     drawn: Drawn,
+    /// The run whose result it shows.
+    run: Option<Run>,
+    /// Whether that was of something else than the cell is now.
+    outdated: bool,
+    /// Whether it ran here and is to be stored.
+    unstored: bool,
+    /// Whether it was to be, but the database couldn't be asked. It runs again once it can.
+    unreached: bool,
 }
 
 /// A notebook in a window.
@@ -258,6 +306,7 @@ pub struct NotebookView {
     /// The connection to the server that keeps notebooks.
     shared: Option<Shared>,
     company: Company,
+    kept: Kept,
     stored: Stored,
     /// Set until the notebook is here; the error if it can't be opened.
     opening: Option<Result<(), SharedString>>,
@@ -333,6 +382,7 @@ impl NotebookView {
                     #[cfg(target_family = "wasm")]
                     crate::web::warn_before_closing(view.has_unsent());
                     view.repeat(cx);
+                    view.tend_results(cx);
                     view.keep_company(cx);
                 });
                 if tick.is_err() {
@@ -364,6 +414,7 @@ impl NotebookView {
             live: room::copy(&Document::default()),
             shared: server.map(|addr| Shared::new(addr, cx)),
             company: Company::default(),
+            kept: Kept::default(),
             range_moved: false,
             lost: None,
             stored: Stored::default(),
@@ -467,7 +518,7 @@ impl NotebookView {
         crate::web::set_notebook(self.stored.place.as_ref().map(Place::label).as_deref());
     }
 
-    /// Runs every query once there is something to run them on.
+    /// Shows the results once there is something to run queries on.
     fn open_cells(&mut self, cx: &mut Context<Self>) {
         let connections = self.session.connections().read(cx);
         let mut active = connections.active().iter();
@@ -476,7 +527,10 @@ impl NotebookView {
         if ready && !self.opened && self.opening.is_none() {
             self.opened = true;
             self.fetch_catalog(cx);
-            self.run_all(cx);
+            match self.is_shared() {
+                true => self.open_results(cx),
+                false => self.run_all(cx),
+            }
         }
     }
 
@@ -488,6 +542,8 @@ impl NotebookView {
             self.range = range;
             // Dragging it changes it many times a second, so it is sent now and then.
             self.range_moved = true;
+            self.kept.moved = Some(Instant::now());
+            self.judge();
             self.run_ranged(cx);
         }
     }
@@ -495,7 +551,7 @@ impl NotebookView {
     /// Runs the queries that use the time range.
     fn run_ranged(&mut self, cx: &mut Context<Self>) {
         let queries = self.queries();
-        self.run_where(|_, text| query::uses(text, &queries).range, cx);
+        self.run_where(|_, text| query::uses(text, &queries).range, true, cx);
     }
 
     /// Runs the queries whose time to repeat has come.
@@ -522,7 +578,8 @@ impl NotebookView {
             .map(|cell| cell.id)
             .collect();
         for id in due {
-            self.run_with_users(id, cx);
+            // Each page repeats it for itself, and storing it every time would fill the server.
+            self.run_with_users(id, false, cx);
         }
     }
 
@@ -814,7 +871,7 @@ impl NotebookView {
         ids.sort_by_key(|id| self.live.document().position(*id));
         ids.dedup();
         for id in ids {
-            self.run(id, cx);
+            self.run(id, true, cx);
         }
         self.bind_all(None, cx);
     }
@@ -824,8 +881,8 @@ impl NotebookView {
         self.take_text(id);
         self.send();
         match self.live.document().cell(id).map(|cell| &cell.content) {
-            Some(Content::Python { .. }) => self.run_python(true, cx),
-            Some(Content::Sql { .. }) => self.run_with_users(id, cx),
+            Some(Content::Python { .. }) => self.run_python(true, true, cx),
+            Some(Content::Sql { .. }) => self.run_with_users(id, true, cx),
             _ => {}
         }
     }
@@ -850,14 +907,19 @@ impl NotebookView {
         self.add_below(Some(after), Cell::new(content), cx);
     }
 
-    fn run_with_users(&mut self, id: CellId, cx: &mut Context<Self>) {
+    fn run_with_users(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
         for id in std::iter::once(id).chain(self.users(id)) {
-            self.run(id, cx);
+            self.run(id, store, cx);
         }
     }
 
     /// Runs the query cells whose committed text `pick` takes.
-    fn run_where(&mut self, pick: impl Fn(CellId, &str) -> bool, cx: &mut Context<Self>) {
+    fn run_where(
+        &mut self,
+        pick: impl Fn(CellId, &str) -> bool,
+        store: bool,
+        cx: &mut Context<Self>,
+    ) {
         let cells = self.live.document().cells().iter();
         let ids: Vec<CellId> = cells
             .filter(|cell| matches!(cell.content, Content::Sql { .. }))
@@ -868,7 +930,7 @@ impl NotebookView {
             .map(|cell| cell.id)
             .collect();
         for id in ids {
-            self.run(id, cx);
+            self.run(id, store, cx);
         }
     }
 
@@ -880,8 +942,8 @@ impl NotebookView {
         }
     }
 
-    /// Runs a cell's committed query.
-    fn run(&mut self, id: CellId, cx: &mut Context<Self>) {
+    /// Runs a cell's committed query. `store` tells whether others get the result.
+    fn run(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
         let Some(Content::Sql { name, .. }) = self.live.document().cell(id).map(|c| &c.content)
         else {
             return;
@@ -894,15 +956,19 @@ impl NotebookView {
             .map(|name| (name, String::new()))
             .collect();
         let source = self.source();
+        let recipe = self.recipe(id).unwrap_or_default();
         let Some(cell) = self.cells.get_mut(&id) else {
             return;
         };
         if cell.committed.trim().is_empty() {
             cell.output = Output::default();
-            return self.answered(id, cx);
+            (cell.run, cell.unstored) = (None, false);
+            return self.answered(id, store, cx);
         }
         let range = temporal::snapshot(&self.session, cx).range;
         let range = range.map(|range| range.start.0..range.end.0);
+        let ranged = query::uses(&cell.committed, &queries).range;
+        let used = range.clone().filter(|_| ranged).map(|r| (r.start, r.end));
         let composed = match taken {
             true => Err(format!("Another query is already called {name}.")),
             false => match query::uses(&cell.committed, &replays).results.first() {
@@ -921,7 +987,8 @@ impl NotebookView {
                     ended: Some(Instant::now()),
                     running: None,
                 };
-                return self.answered(id, cx);
+                self.ran(id, recipe, used, Duration::ZERO, store);
+                return self.answered(id, store, cx);
             }
         };
         let started = Instant::now();
@@ -932,49 +999,74 @@ impl NotebookView {
                 let Some(cell) = view.cells.get_mut(&id) else {
                     return;
                 };
-                let took = Some(started.elapsed());
+                let took = started.elapsed();
+                let unreached = matches!(result, Err(Failure::Unreached(_)));
+                cell.unreached = unreached && (store || cell.unreached);
+                let store = store && !unreached;
                 cell.output.running = None;
                 cell.output.ended = Some(Instant::now());
                 match (result, &mut cell.output.result) {
                     // The same rows again: the plots of them stay as they are.
                     (Ok(rows), Some(Ok(old))) if rows.batches == old.rows.batches => {
-                        old.took = took;
+                        old.took = Some(took);
+                        view.ran(id, recipe, used, took, store);
+                        view.store_results();
                         cx.notify();
                         return;
                     }
                     (Ok(rows), result) => {
-                        let rows = Arc::new(rows);
-                        *result = Some(Ok(Answer {
-                            table: cx.new(|_| Table::new(RowsTable(rows.clone()))),
-                            rows,
-                            took,
-                            published: None,
-                        }));
+                        let total = rows.count;
+                        *result = Some(Ok(Answer::new(Arc::new(rows), total, Some(took), cx)));
                     }
-                    (Err(err), result) => *result = Some(Err(err.into())),
+                    (Err(err), result) => *result = Some(Err(String::from(err).into())),
                 }
-                view.answered(id, cx);
+                view.ran(id, recipe, used, took, store);
+                view.answered(id, store, cx);
+                view.store_results();
             });
         }));
         cx.notify();
+    }
+
+    /// Notes that a cell ran here.
+    fn ran(
+        &mut self,
+        id: CellId,
+        recipe: u64,
+        range: Option<(i64, i64)>,
+        took: Duration,
+        store: bool,
+    ) {
+        self.kept.ran(id);
+        let run = self.ran_here(recipe, range, took);
+        let now = self.recipe(id);
+        if let Some(cell) = self.cells.get_mut(&id) {
+            cell.run = Some(run);
+            cell.outdated = now != Some(recipe);
+            cell.unstored |= store;
+        }
     }
 
     fn run_all(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<CellId> = self.cells.keys().copied().collect();
         ids.into_iter().for_each(|id| self.take_text(id));
         self.send();
-        self.run_where(|_, _| true, cx);
-        self.run_python(true, cx);
+        self.run_where(|_, _| true, true, cx);
+        self.run_python(true, true, cx);
     }
 
-    /// Draws the plots of a cell's new result.
-    fn answered(&mut self, id: CellId, cx: &mut Context<Self>) {
+    /// Draws the plots of a cell's new result. If it ran here, the Python that uses it runs too,
+    /// and `store` tells whether others get what that leaves.
+    fn answered(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
         if let Some(Content::Sql { name, .. }) = self.live.document().cell(id).map(|c| &c.content) {
             let name = name.clone();
             self.bind_all(Some(&name), cx);
             // Its columns may be others now.
             self.check(cx);
-            self.run_python(false, cx);
+            let here = self.cells.get(&id).and_then(|cell| cell.run);
+            if here.is_none_or(|run| self.is_own(run)) || self.runner.waits() {
+                self.run_python(false, store, cx);
+            }
         }
         cx.notify();
     }
@@ -1002,6 +1094,8 @@ impl NotebookView {
         let db = self.session.db().clone();
         let answer = match self.named(name) {
             Some(id) => match self.cells.get_mut(&id)?.output.result.as_mut()? {
+                // The rest is on its way, as a plot needs all of it.
+                Ok(answer) if answer.rows.count < answer.total => return None,
                 Ok(answer) => Ok(answer),
                 Err(_) => Err(format!("{name} has an error.").into()),
             },
@@ -1810,6 +1904,17 @@ impl NotebookView {
             }
             tools = tools.child(run("Run the code (Shift+Enter)"));
         }
+        if let Some(label) = self.run_label(live) {
+            head = head.child(
+                div()
+                    .truncate()
+                    .text_color(match live.outdated {
+                        true => theme.alarm_color(1),
+                        false => theme.text_tertiary,
+                    })
+                    .child(label),
+            );
+        }
         tools = tools
             .child(
                 tool("add-below", Icon::Add, "Add a block below").on_click(cx.listener(
@@ -2025,16 +2130,16 @@ fn render_output(output: &Output, theme: &Theme) -> Option<AnyElement> {
 /// A table of a result, and how much there is.
 fn render_answer(answer: &Answer, running: bool, theme: &Theme) -> AnyElement {
     let rows = &answer.rows;
-    let mut count = match rows.count {
+    let mut count = match answer.total {
         1 => "1 row".to_string(),
         n => format!("{n} rows"),
     };
     if rows.truncated {
         count = format!("The first {count}; there are more");
     }
-    let table = (rows.count > 0).then(|| {
+    let table = (answer.total > 0).then(|| {
         // The rows, the header, and room for the horizontal scroll bar.
-        let height = rows.count.min(ROWS_SHOWN) as f32 * ROW_HEIGHT + HEADER_HEIGHT + 14.0;
+        let height = answer.total.min(ROWS_SHOWN) as f32 * ROW_HEIGHT + HEADER_HEIGHT + 14.0;
         div()
             .w_full()
             .h(px(height))

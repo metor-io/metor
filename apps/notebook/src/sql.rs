@@ -21,6 +21,32 @@ use stellarator::struc_con::{self, Joinable};
 pub const MAX_ROWS: usize = 200_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why a query has no rows.
+#[derive(Debug)]
+pub enum Failure {
+    /// The database refused it, and would again.
+    Refused(String),
+    /// The database couldn't be asked, which says nothing of the query.
+    Unreached(String),
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Refused(why) | Failure::Unreached(why) => why,
+        }
+    }
+}
+
+impl From<metor_proto_stellar::Error> for Failure {
+    fn from(err: metor_proto_stellar::Error) -> Self {
+        match err {
+            metor_proto_stellar::Error::Response(err) => Self::Refused(err.to_string()),
+            err => Self::Unreached(err.to_string()),
+        }
+    }
+}
+
 /// The database a notebook's queries run on.
 #[derive(Clone)]
 pub enum Source {
@@ -75,25 +101,27 @@ impl Rows {
 
 impl Source {
     /// Runs `query` on a thread of its own. Dropping the future stops waiting for it.
-    pub async fn run(self, query: String) -> Result<Rows, String> {
+    pub async fn run(self, query: String) -> Result<Rows, Failure> {
+        let stopped = |why: String| Failure::Unreached(why);
         match self {
             Self::Remote(addr) => struc_con::stellar(move || remote(addr, query))
                 .join()
                 .await
-                .map_err(|err| err.to_string())?
-                .unwrap_or_else(|| Err("the query was cancelled".into())),
+                .map_err(|err| stopped(err.to_string()))?
+                .unwrap_or_else(|| Err(stopped("the query was cancelled".into()))),
             #[cfg(target_family = "wasm")]
-            Self::Local(_) => Err("There is no server to run queries on.".into()),
+            Self::Local(_) => Err(stopped("There is no server to run queries on.".into())),
             #[cfg(not(target_family = "wasm"))]
             Self::Local(db) => struc_con::tokio(move |_| local(db, query))
                 .join()
                 .await
-                .map_err(|err| err.to_string())?,
+                .map_err(|err| stopped(err.to_string()))?
+                .map_err(Failure::Refused),
         }
     }
 }
 
-async fn remote(addr: SocketAddr, query: String) -> Result<Rows, String> {
+async fn remote(addr: SocketAddr, query: String) -> Result<Rows, Failure> {
     let connect = async { Client::connect(addr).await.map_err(|err| err.to_string()) };
     let timeout = async {
         stellarator::sleep(CONNECT_TIMEOUT).await;
@@ -101,17 +129,14 @@ async fn remote(addr: SocketAddr, query: String) -> Result<Rows, String> {
     };
     let mut client = futures_lite::future::or(connect, timeout)
         .await
-        .map_err(|err| format!("connecting to {addr}: {err}"))?;
-    let mut stream = client
-        .stream(&SQLQuery(query))
-        .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| Failure::Unreached(format!("connecting to {addr}: {err}")))?;
+    let unread = |err: arrow::error::ArrowError| Failure::Refused(err.to_string());
+    let mut stream = client.stream(&SQLQuery(query)).await?;
     let mut rows = Rows::default();
-    while let Some(bytes) = stream.next().await.map_err(|err| err.to_string())?.batch {
-        let reader =
-            StreamReader::try_new(Cursor::new(&bytes[..]), None).map_err(|err| err.to_string())?;
+    while let Some(bytes) = stream.next().await?.batch {
+        let reader = StreamReader::try_new(Cursor::new(&bytes[..]), None).map_err(unread)?;
         for batch in reader {
-            if !rows.push(batch.map_err(|err| err.to_string())?) {
+            if !rows.push(batch.map_err(unread)?) {
                 return Ok(rows);
             }
         }
@@ -211,7 +236,10 @@ pub(crate) mod tests {
         assert_eq!(there.batches, here.batches);
 
         let error = run(Source::Remote(addr), "select nope").unwrap_err();
-        assert!(error.contains("nope"), "{error}");
+        assert!(
+            matches!(&error, Failure::Refused(why) if why.contains("nope")),
+            "{error:?}"
+        );
         assert_eq!(
             run(Source::Remote(addr), "select 1 where false")
                 .unwrap()
@@ -228,5 +256,15 @@ pub(crate) mod tests {
         let rows = futures_lite::future::block_on(Source::Local(db).run(query)).unwrap();
         assert!(rows.truncated);
         assert_eq!(rows.count, MAX_ROWS);
+    }
+
+    #[test]
+    fn a_server_that_is_not_there_says_nothing_of_the_query() {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = nobody.local_addr().unwrap();
+        drop(nobody);
+        let run = Source::Remote(addr).run("select 1".into());
+        let error = futures_lite::future::block_on(run).unwrap_err();
+        assert!(matches!(error, Failure::Unreached(_)), "{error:?}");
     }
 }

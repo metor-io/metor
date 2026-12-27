@@ -64,6 +64,11 @@ impl Default for Company {
 }
 
 impl Company {
+    /// The number that this visitor's name comes from.
+    pub fn me(&self) -> u64 {
+        self.me
+    }
+
     /// Takes a message, if it is about people.
     pub fn hear(&mut self, log: LogId, record: &Record) {
         if self.log != Some(log) {

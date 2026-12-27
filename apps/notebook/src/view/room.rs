@@ -7,6 +7,7 @@ use crate::feed::{Heard, Record};
 use crate::live::{Batch, News, Op};
 use crate::log::{self, Catalog, Entry, Listing, Log, LogId, Notebook, Said};
 use crate::presence;
+use crate::results;
 use crate::store::CATALOG;
 
 /// A notebook goes on in a new log once its own is this long, or opening it would get slow.
@@ -121,6 +122,13 @@ impl Shared {
         here.then(|| presence::log_of(room.id))
     }
 
+    /// The notebook's id and its log, while what is sent there will be heard.
+    pub fn place(&self) -> Option<(LogId, LogId)> {
+        let room = self.room.as_ref()?;
+        let here = self.up && room.caught && room.joined;
+        here.then_some((room.id, room.log))
+    }
+
     fn list(&self, listing: &Listing) {
         self.feed.push(CATALOG, log::write(listing));
     }
@@ -132,12 +140,14 @@ impl Shared {
         let start = first.map(Entry::Start);
         let hello = start.iter().chain([&join]).map(log::write).collect();
         self.feed.follow(room.log, hello);
+        self.feed.gather(results::log_of(room.id));
         self.room = Some(room);
     }
 
     fn leave(&mut self) {
         if let Some(room) = self.room.take() {
             self.feed.leave(room.log);
+            self.feed.leave(results::log_of(room.id));
             if let Some((next, _)) = room.next {
                 self.feed.leave(next);
             }
@@ -153,7 +163,7 @@ impl NotebookView {
 
     /// Whether there are changes that would be lost if the page closed now.
     pub(super) fn has_unsent(&self) -> bool {
-        self.is_shared() && self.live.pending().next().is_some()
+        self.is_shared() && (self.live.pending().next().is_some() || self.kept.has_unsent())
     }
 
     pub(super) fn is_offline(&self) -> bool {
@@ -219,6 +229,7 @@ impl NotebookView {
             Heard::Lost(_) => {
                 (shared.up, shared.listed) = (false, false);
                 self.company.lose();
+                self.kept.lose();
                 if let Some(room) = room {
                     room.caught = false;
                 }
@@ -231,6 +242,8 @@ impl NotebookView {
                 );
             }
             Heard::Gone(_) => {}
+            Heard::Piece(_, at, bytes) => return self.take_piece(at, &bytes, cx),
+            Heard::Fetched { at, pieces, .. } => return self.take_pieces(at, pieces, cx),
             Heard::Caught(CATALOG, records) => {
                 shared.listed = true;
                 if let Some(room) = &shared.room
@@ -360,6 +373,7 @@ impl NotebookView {
         {
             self.company.leave(&shared.feed);
             shared.leave();
+            self.kept = Kept::default();
             self.live = copy(self.live.document());
         }
     }
@@ -389,6 +403,7 @@ impl NotebookView {
                 shared.feed.push(room.log, entry);
             }
         }
+        self.send_results();
     }
 
     /// Takes what is new in the notebook's log.
@@ -400,6 +415,7 @@ impl NotebookView {
         // Typing, which is most of it, changes nothing but texts.
         let types = |entry: &Entry| match entry {
             Entry::Batch(batch) => batch.ops.iter().all(|op| matches!(op, Op::Text { .. })),
+            Entry::Ran(_) => true,
             _ => false,
         };
         let before = (!entries.iter().all(|(_, entry)| types(entry))).then(|| {
@@ -438,6 +454,7 @@ impl NotebookView {
                     }
                 }
                 Some(Said::Next(log)) => next = Some(log),
+                Some(Said::Ran(ran)) => self.take_run(ran, cx),
                 _ => {}
             }
         }
@@ -488,6 +505,8 @@ impl NotebookView {
             shared.list(&Listing::Moved { id, log });
         }
         shared.leave();
+        // What was on its way went to the log that ended.
+        self.kept.lose();
         let room = Room {
             carries,
             ..Room::new(id, log)
@@ -504,8 +523,11 @@ impl NotebookView {
         let taken = room.read.taken();
         if taken > LONG && self.live.pending().next().is_none() {
             let next = log::new_log();
-            let start = Entry::Start(self.live.document().clone());
-            shared.feed.follow(next, vec![log::write(&start)]);
+            let document = self.live.document();
+            let start = Entry::Start(document.clone());
+            let runs = self.kept.runs(document);
+            let hello = std::iter::once(&start).chain(&runs).map(log::write);
+            shared.feed.follow(next, hello.collect());
             room.next = Some((next, taken));
         }
     }
@@ -603,9 +625,24 @@ impl NotebookView {
         }
         let now = self.before().recipes;
         let changed = |id: &CellId| now.get(id) != recipes.get(id);
-        let affected = now.keys().copied().filter(changed).collect();
-        self.settle(affected, cx);
-        self.run_python(true, cx);
+        let affected: Vec<CellId> = now.keys().copied().filter(changed).collect();
+        self.judge();
+        if here || !self.is_shared() {
+            self.settle(affected, cx);
+            return self.run_python(true, true, cx);
+        }
+        // Whoever changed them runs them.
+        for id in affected {
+            if let Some(cell) = self.cells.get_mut(&id) {
+                cell.output.running = None;
+                if cell.committed.trim().is_empty() {
+                    cell.output = Output::default();
+                    (cell.run, cell.unstored) = (None, false);
+                }
+            }
+        }
+        self.settle(Vec::new(), cx);
+        self.load(cx);
     }
 
     /// Shows the time range someone chose.
@@ -617,7 +654,10 @@ impl NotebookView {
             Ok(_) => {
                 self.range = temporal::config(&self.session, cx).range.to_string();
                 self.range_moved = false;
-                self.run_ranged(cx);
+                self.judge();
+                if !self.is_shared() {
+                    self.run_ranged(cx);
+                }
             }
             Err(err) => {
                 let said = format!("The time range `{range}` was not used: {err}");

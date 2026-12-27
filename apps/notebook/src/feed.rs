@@ -25,7 +25,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long the server may take to connect, or to stream back what was sent.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest body of one message: a log takes no more than 1 MiB at once.
-const PART: usize = 200 << 10;
+pub(crate) const PART: usize = 200 << 10;
+
+/// How far around its time to look for a piece, in microseconds, until it is found. Times count up
+/// by one, and are a little out of order where people stored pieces at once. If they did so as the
+/// log began, they counted from when each had connected, hence the last.
+pub(crate) const AROUND: [i64; 3] = [0, 64, 86_400_000_000];
 /// How much may be sent before it is heard back. A log that takes in more than 1 MiB faster than it
 /// is read refuses the rest.
 const WINDOW: usize = 300 << 10;
@@ -68,13 +73,35 @@ pub enum Heard {
     /// All of a log that wasn't heard before, or nothing for one that is only listened to. From here on, what is pushed will be heard.
     Caught(PacketId, Vec<Record>),
     New(PacketId, Record),
+    /// A message of a log of pieces: its body, and the time to find it by, if it is in order.
+    Piece(PacketId, Option<i64>, Vec<u8>),
+    /// What there was for [`Feed::fetch`], which was asked for `at`.
+    Fetched {
+        log: PacketId,
+        at: i64,
+        pieces: Vec<(i64, Vec<u8>)>,
+    },
 }
 
 enum Ask {
-    Follow { log: PacketId, hello: Vec<Vec<u8>> },
+    Follow {
+        log: PacketId,
+        hello: Vec<Vec<u8>>,
+    },
     Listen(PacketId),
     Leave(PacketId),
     Push(PacketId, Vec<u8>),
+    Gather(PacketId),
+    Put {
+        log: PacketId,
+        after: i64,
+        body: Vec<u8>,
+    },
+    Fetch {
+        log: PacketId,
+        at: i64,
+        around: i64,
+    },
 }
 
 /// A connection to a server, for as long as this lives.
@@ -106,6 +133,24 @@ impl Feed {
         let _ = self.asks.try_send(Ask::Listen(log));
     }
 
+    /// Hears the messages of a log of pieces, which each stand for themselves: what is there
+    /// already is only fetched, and some may come twice.
+    pub fn gather(&self, log: PacketId) {
+        let _ = self.asks.try_send(Ask::Gather(log));
+    }
+
+    /// Adds a piece of at most [`PART`] bytes to a log that is gathered. `after` is the latest
+    /// time known in it: messages are found by their times, so those have to be in order. One is
+    /// sent at a time, and again if someone else's came between.
+    pub fn put(&self, log: PacketId, after: i64, body: Vec<u8>) {
+        let _ = self.asks.try_send(Ask::Put { log, after, body });
+    }
+
+    /// Reads the pieces of a log whose times are within `around` microseconds of `at`.
+    pub fn fetch(&self, log: PacketId, at: i64, around: i64) {
+        let _ = self.asks.try_send(Ask::Fetch { log, at, around });
+    }
+
     pub fn leave(&self, log: PacketId) {
         let _ = self.asks.try_send(Ask::Leave(log));
     }
@@ -126,9 +171,18 @@ enum Stage {
     Caught,
 }
 
+/// What matters of a log.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    All,
+    /// Only what is new, and it may be lost.
+    New,
+    /// Each message by itself.
+    Pieces,
+}
+
 struct Followed {
-    /// Whether only what is new matters.
-    live: bool,
+    want: Want,
     hello: Vec<Vec<u8>>,
     stage: Stage,
     /// The last message heard from each connection.
@@ -138,9 +192,9 @@ struct Followed {
 }
 
 impl Followed {
-    fn new(live: bool, hello: Vec<Vec<u8>>) -> Self {
+    fn new(want: Want, hello: Vec<Vec<u8>>) -> Self {
         Self {
-            live,
+            want,
             hello,
             stage: Stage::Waiting,
             seen: HashMap::new(),
@@ -205,13 +259,16 @@ async fn run(addr: SocketAddr, asks: Receiver<Ask>, tell: Sender<Heard>) {
 fn note(logs: &mut Logs, ask: &Ask) {
     match ask {
         Ask::Follow { log, hello } => {
-            logs.insert(*log, Followed::new(false, hello.clone()));
+            logs.insert(*log, Followed::new(Want::All, hello.clone()));
         }
         Ask::Listen(log) => {
-            logs.insert(*log, Followed::new(true, Vec::new()));
+            logs.insert(*log, Followed::new(Want::New, Vec::new()));
+        }
+        Ask::Gather(log) => {
+            logs.insert(*log, Followed::new(Want::Pieces, Vec::new()));
         }
         Ask::Leave(log) => drop(logs.remove(log)),
-        Ask::Push(..) => {}
+        Ask::Push(..) | Ask::Put { .. } | Ask::Fetch { .. } => {}
     }
 }
 
@@ -247,6 +304,8 @@ async fn connection(
         logs: RefCell::new(logs),
         sent: RefCell::default(),
         unheard: RefCell::default(),
+        latest: RefCell::default(),
+        puts: RefCell::default(),
         freed,
         asked: RefCell::default(),
         requests: Cell::new(LIVE),
@@ -263,13 +322,17 @@ async fn connection(
     let _ = tell.send(Heard::Connected).await;
 
     let write = async {
-        while let Ok((sent, packet)) = outgoing.recv().await {
+        while let Ok((sent, message)) = outgoing.recv().await {
             if let Some(sent) = sent {
                 while line.unheard_size() > WINDOW {
                     let _ = room.recv().await;
                 }
                 line.mark(sent);
             }
+            let packet = match message {
+                Outgoing::Ready(packet) => packet,
+                Outgoing::Piece { log, after, bytes } => line.stamp(log, after, &bytes),
+            };
             tx.send(packet).await.0.map_err(|err| err.to_string())?;
         }
         Ok(())
@@ -279,9 +342,16 @@ async fn connection(
             note(&mut line.logs.borrow_mut(), &ask);
             match ask {
                 Ask::Follow { log, .. } => line.begin(log),
-                Ask::Listen(_) => {}
+                Ask::Listen(_) | Ask::Gather(_) => {}
+                Ask::Put { log, after, body } => line.put(log, after, body),
+                Ask::Fetch { log, at, around } => line.fetch(log, at, around),
                 Ask::Push(log, body) => line.push(log, &body),
-                Ask::Leave(log) => line.asked.borrow_mut().retain(|_, asked| *asked != log),
+                Ask::Leave(log) => {
+                    line.asked
+                        .borrow_mut()
+                        .retain(|_, asked| asked.log() != log);
+                    line.puts.borrow_mut().remove(&log);
+                }
             }
         }
         Ok(())
@@ -296,6 +366,19 @@ async fn connection(
                     buf = packet.into_buf().into_inner();
                     continue;
                 }
+                // There is no such log, so it has no pieces.
+                let asked = line.asked.borrow().get(&message.req_id).copied();
+                if id == ErrorResponse::ID
+                    && let Some(Asked::Pieces { log, at }) = asked
+                {
+                    line.asked.borrow_mut().remove(&message.req_id);
+                    let pieces = Vec::new();
+                    if tell.send(Heard::Fetched { log, at, pieces }).await.is_err() {
+                        return Ok(());
+                    }
+                    buf = packet.into_buf().into_inner();
+                    continue;
+                }
                 if id == ErrorResponse::ID {
                     let error = message.parse::<ErrorResponse>();
                     return Err(error.map_or_else(|err| err.to_string(), |err| err.to_string()));
@@ -305,7 +388,10 @@ async fn connection(
                         let batch: MsgBatch = message.parse().map_err(|err| err.to_string())?;
                         line.history(message.req_id, batch)
                     }
-                    false => line.message(id, &message.buf).into_iter().collect(),
+                    false => {
+                        let at = message.timestamp.map_or(0, |time| time.0);
+                        line.message(id, at, &message.buf).into_iter().collect()
+                    }
                 };
                 for heard in heard {
                     if tell.send(heard).await.is_err() {
@@ -334,20 +420,58 @@ struct Sent {
     size: usize,
 }
 
+/// Something to send.
+enum Outgoing {
+    Ready(LenPacket),
+    /// It gets its time as it is sent, so that those of a log are in order.
+    Piece {
+        log: PacketId,
+        after: i64,
+        bytes: Vec<u8>,
+    },
+}
+
+/// The pieces to send to a log.
+#[derive(Default)]
+struct Puts {
+    /// Each with the time it comes after. The first is on its way.
+    queue: VecDeque<(i64, Vec<u8>)>,
+    /// The number that the first was last sent with.
+    number: u32,
+}
+
+/// What a request was for.
+#[derive(Clone, Copy)]
+enum Asked {
+    History(PacketId),
+    Pieces { log: PacketId, at: i64 },
+}
+
+impl Asked {
+    fn log(self) -> PacketId {
+        match self {
+            Self::History(log) | Self::Pieces { log, .. } => log,
+        }
+    }
+}
+
 /// One connection's side of the logs. Nothing in it is borrowed while waiting.
 struct Line<'a> {
     writer: u64,
     time: Timestamp,
     /// What to send, and what is known of it if it goes to a log.
-    out: Sender<(Option<Sent>, LenPacket)>,
+    out: Sender<(Option<Sent>, Outgoing)>,
     logs: RefCell<&'a mut Logs>,
     /// How many messages went to each log.
     sent: RefCell<HashMap<PacketId, u32>>,
     unheard: RefCell<VecDeque<Sent>>,
+    /// The latest time known in each log of pieces.
+    latest: RefCell<HashMap<PacketId, i64>>,
+    puts: RefCell<HashMap<PacketId, Puts>>,
     /// Told when something sent was heard.
     freed: Sender<()>,
-    /// The logs whose history was asked for, by request.
-    asked: RefCell<HashMap<u8, PacketId>>,
+    /// What was asked for and hasn't come, by request.
+    asked: RefCell<HashMap<u8, Asked>>,
     /// The last request's number.
     requests: Cell<u8>,
     /// When something this connection sent was last heard, or sent when there was nothing out.
@@ -356,7 +480,84 @@ struct Line<'a> {
 
 impl Line<'_> {
     fn ask(&self, packet: LenPacket) {
-        let _ = self.out.try_send((None, packet));
+        let _ = self.out.try_send((None, Outgoing::Ready(packet)));
+    }
+
+    /// Asks for the messages of a log, and notes what for.
+    fn get(&self, asked: Asked, range: std::ops::Range<Timestamp>) {
+        let mut request = self.requests.get();
+        loop {
+            request = request.checked_add(1).unwrap_or(LIVE + 1);
+            if !self.asked.borrow().contains_key(&request) {
+                break;
+            }
+        }
+        self.requests.set(request);
+        self.asked.borrow_mut().insert(request, asked);
+        let get = GetMsgs {
+            msg_id: asked.log(),
+            range,
+            limit: None,
+        };
+        self.ask((&get).with_request_id(request));
+    }
+
+    fn fetch(&self, log: PacketId, at: i64, around: i64) {
+        let range = Timestamp(at.saturating_sub(around))..Timestamp(at.saturating_add(around));
+        self.get(Asked::Pieces { log, at }, range);
+    }
+
+    /// Wraps a body as this connection's next message to `log`.
+    fn wrap(&self, log: PacketId, body: &[u8], part: u16, parts: u16) -> (Sent, Vec<u8>) {
+        let mut sent = self.sent.borrow_mut();
+        let number = sent.entry(log).or_default();
+        *number += 1;
+        let envelope = Envelope {
+            writer: self.writer,
+            number: *number,
+            at: Timestamp::now().0,
+            part,
+            parts,
+            body,
+        };
+        let bytes = postcard::to_allocvec(&envelope).expect("envelopes are plain data");
+        let sent = Sent {
+            log,
+            number: *number,
+            size: bytes.len(),
+        };
+        (sent, bytes)
+    }
+
+    fn put(&self, log: PacketId, after: i64, body: Vec<u8>) {
+        if !self.logs.borrow().contains_key(&log) {
+            return;
+        }
+        let mut puts = self.puts.borrow_mut();
+        let puts = puts.entry(log).or_default();
+        puts.queue.push_back((after, body));
+        if puts.queue.len() == 1 {
+            self.put_first(log, puts);
+        }
+    }
+
+    fn put_first(&self, log: PacketId, puts: &mut Puts) {
+        if let Some((after, body)) = puts.queue.front() {
+            let (sent, bytes) = self.wrap(log, body, 0, 1);
+            puts.number = sent.number;
+            let after = *after;
+            let piece = Outgoing::Piece { log, after, bytes };
+            let _ = self.out.try_send((Some(sent), piece));
+        }
+    }
+
+    /// Gives a piece a time after those known in its log, near the database's own.
+    fn stamp(&self, log: PacketId, after: i64, bytes: &[u8]) -> LenPacket {
+        let latest = self.latest.borrow().get(&log).copied().unwrap_or(i64::MIN);
+        let time = self.time.0.max(after.max(latest).saturating_add(1));
+        let mut packet = LenPacket::msg_with_timestamp(log, Timestamp(time), bytes.len());
+        packet.extend_from_slice(bytes);
+        packet
     }
 
     fn unheard_size(&self) -> usize {
@@ -393,36 +594,20 @@ impl Line<'_> {
 
     fn push(&self, log: PacketId, body: &[u8]) {
         let live = match self.logs.borrow().get(&log) {
-            Some(followed) => followed.live,
+            Some(followed) => followed.want == Want::New,
             None => return,
         };
-        let mut sent = self.sent.borrow_mut();
-        let sent = sent.entry(log).or_default();
         let bodies: Vec<&[u8]> = match body.is_empty() {
             true => vec![body],
             false => body.chunks(PART).collect(),
         };
         for (part, chunk) in bodies.iter().enumerate() {
-            *sent += 1;
-            let envelope = Envelope {
-                writer: self.writer,
-                number: *sent,
-                at: Timestamp::now().0,
-                part: part as u16,
-                parts: bodies.len() as u16,
-                body: chunk,
-            };
-            let bytes = postcard::to_allocvec(&envelope).expect("envelopes are plain data");
+            let (sent, bytes) = self.wrap(log, chunk, part as u16, bodies.len() as u16);
             let mut packet = LenPacket::msg_with_timestamp(log, self.time, bytes.len());
             packet.extend_from_slice(&bytes);
-            let sent = Sent {
-                log,
-                number: *sent,
-                size: bytes.len(),
-            };
             let _ = self.out.try_send(match live {
-                true => (None, packet.with_request_id(LIVE)),
-                false => (Some(sent), packet),
+                true => (None, Outgoing::Ready(packet.with_request_id(LIVE))),
+                false => (Some(sent), Outgoing::Ready(packet)),
             });
         }
     }
@@ -432,32 +617,47 @@ impl Line<'_> {
     }
 
     /// Takes a message from the stream.
-    fn message(&self, log: PacketId, message: &[u8]) -> Option<Heard> {
+    fn message(&self, log: PacketId, at: i64, message: &[u8]) -> Option<Heard> {
         let mut logs = self.logs.borrow_mut();
         let followed = logs.get_mut(&log)?;
         let envelope = postcard::from_bytes::<Envelope>(message).ok();
-        let own = envelope.filter(|envelope| envelope.writer == self.writer);
-        if let Some(own) = &own {
+        let own = envelope
+            .as_ref()
+            .filter(|envelope| envelope.writer == self.writer);
+        if let Some(own) = own {
             self.returned(log, own.number);
+        }
+        if followed.want == Want::Pieces {
+            let before = self.latest.borrow_mut().insert(log, at);
+            let in_order = before.is_none_or(|before| at >= before);
+            if let Some(before) = before.filter(|_| !in_order) {
+                self.latest.borrow_mut().insert(log, before);
+            }
+            if let Some(puts) = self.puts.borrow_mut().get_mut(&log) {
+                let first = own.is_some_and(|own| own.number == puts.number);
+                if first && in_order {
+                    puts.queue.pop_front();
+                }
+                // A log is heard from its last message on, so if the first one heard is
+                // someone else's, what was sent before it never comes.
+                if first || (own.is_none() && before.is_none()) {
+                    self.put_first(log, puts);
+                }
+            }
+            let body = envelope?.body.to_vec();
+            return Some(Heard::Piece(log, in_order.then_some(at), body));
         }
         match &mut followed.stage {
             // The stream begins with the last message there was, however old.
-            Stage::Waiting if followed.live => {
+            Stage::Waiting if followed.want == Want::New => {
                 own?;
                 followed.stage = Stage::Caught;
                 Some(Heard::Caught(log, Vec::new()))
             }
             Stage::Waiting => {
                 followed.stage = Stage::Reading(vec![message.to_vec()]);
-                let request = self.requests.get().checked_add(1).unwrap_or(LIVE + 1);
-                self.requests.set(request);
-                self.asked.borrow_mut().insert(request, log);
-                let get = GetMsgs {
-                    msg_id: log,
-                    range: Timestamp(i64::MIN)..Timestamp(i64::MAX),
-                    limit: None,
-                };
-                self.ask((&get).with_request_id(request));
+                let all = Timestamp(i64::MIN)..Timestamp(i64::MAX);
+                self.get(Asked::History(log), all);
                 None
             }
             Stage::Reading(since) => {
@@ -470,8 +670,17 @@ impl Line<'_> {
 
     /// Takes the answer to a request for a history.
     fn history(&self, request: u8, batch: MsgBatch) -> Vec<Heard> {
-        let Some(log) = self.asked.borrow_mut().remove(&request) else {
-            return Vec::new();
+        let log = match self.asked.borrow_mut().remove(&request) {
+            None => return Vec::new(),
+            Some(Asked::History(log)) => log,
+            Some(Asked::Pieces { log, at }) => {
+                let pieces = batch.data.iter().filter_map(|(time, message)| {
+                    let envelope = postcard::from_bytes::<Envelope>(message).ok()?;
+                    Some((time.0, envelope.body.to_vec()))
+                });
+                let pieces = pieces.collect();
+                return vec![Heard::Fetched { log, at, pieces }];
+            }
         };
         let mut logs = self.logs.borrow_mut();
         let Some(followed) = logs.get_mut(&log) else {

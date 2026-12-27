@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use metor_panel::theme::PanelThemeExt;
 use metor_proto_wkt::LogLevel;
 
 use super::*;
@@ -18,6 +17,10 @@ pub(super) struct Runner {
     python: Option<Python>,
     /// Whether something changed since the last run began.
     stale: bool,
+    /// Whether others get what the next run leaves.
+    store: bool,
+    /// Whether it runs once the rows it needs are here.
+    waits: bool,
     /// Ends the current run early.
     stop: Arc<AtomicBool>,
     began: Instant,
@@ -28,18 +31,39 @@ impl Default for Runner {
         Self {
             python: Some(Python::default()),
             stale: false,
+            store: false,
+            waits: false,
             stop: Arc::default(),
             began: Instant::now(),
         }
     }
 }
 
+impl Runner {
+    pub fn waits(&self) -> bool {
+        self.waits
+    }
+}
+
 /// What a Python cell left, as it is drawn.
 #[derive(Default)]
 pub(super) struct Drawn {
+    /// Whether it ran.
+    known: bool,
     replays: Vec<Replay>,
     ran: Option<Arc<Ran>>,
     figures: Vec<(String, Result<WidgetLive, SharedString>)>,
+}
+
+impl Drawn {
+    /// What it was drawn from. `None` for a cell that never ran.
+    pub fn outcome(&self) -> Option<Outcome> {
+        let replays = self.replays.iter();
+        self.known.then(|| Outcome {
+            replays: replays.map(|r| (r.name.clone(), r.done.clone())).collect(),
+            ran: self.ran.clone(),
+        })
+    }
 }
 
 struct Replay {
@@ -105,11 +129,18 @@ impl NotebookView {
     }
 
     /// Runs what changed in the Python cells. `edited` ends a run of the old code; new data
-    /// waits for it, or a query that repeats could keep it from ever ending.
-    pub(super) fn run_python(&mut self, edited: bool, cx: &mut Context<Self>) {
+    /// waits for it, or a query that repeats could keep it from ever ending. `store` tells
+    /// whether others get what it leaves.
+    pub(super) fn run_python(&mut self, edited: bool, store: bool, cx: &mut Context<Self>) {
         if !self.opened || self.python_cells().next().is_none() {
             return;
         }
+        self.runner.store |= store;
+        self.runner.waits = !self.load_for_python(cx);
+        if self.runner.waits {
+            return;
+        }
+        let unreached = self.cells.values().any(|cell| cell.unreached);
         let runner = &mut self.runner;
         runner.stale = true;
         let Some(mut python) = runner.python.take() else {
@@ -119,7 +150,10 @@ impl NotebookView {
             return;
         };
         runner.stale = false;
+        // It runs again once the queries that failed did.
+        let store = std::mem::take(&mut runner.store) && !unreached;
         runner.began = Instant::now();
+        let began = runner.began;
         runner.stop = Arc::default();
         let stop = runner.stop.clone();
         let texts = self.python_cells();
@@ -127,6 +161,7 @@ impl NotebookView {
             .map(|(id, live)| (id, live.committed.clone()))
             .collect();
         let results = self.results();
+        let recipe = self.python_recipe();
         // A browser has one thread, which has to draw between turns.
         #[cfg(target_family = "wasm")]
         let work = {
@@ -150,11 +185,15 @@ impl NotebookView {
             let (python, outcomes) = work.await;
             let _ = this.update(cx, |view, cx| {
                 view.runner.python = Some(python);
+                // One that was stopped is made up for by the next.
+                view.runner.store |= store && outcomes.is_none() && view.runner.stale;
                 for (id, outcome) in outcomes.into_iter().flatten() {
                     view.show(id, outcome, cx);
+                    view.ran(id, recipe, None, began.elapsed(), store);
                 }
+                view.store_results();
                 if view.runner.stale {
-                    view.run_python(false, cx);
+                    view.run_python(false, false, cx);
                 }
                 cx.notify();
             });
@@ -173,7 +212,7 @@ impl NotebookView {
     }
 
     /// Takes what a cell left, and draws the parts that are new.
-    fn show(&mut self, id: CellId, outcome: Outcome, cx: &mut Context<Self>) {
+    pub(super) fn show(&mut self, id: CellId, outcome: Outcome, cx: &mut Context<Self>) {
         let Some(cell) = self.cells.get_mut(&id) else {
             return;
         };
@@ -186,12 +225,8 @@ impl NotebookView {
                 replays.push(old.replays.swap_remove(ix));
                 continue;
             }
-            let answer = done.rows.as_ref().ok().map(|rows| Answer {
-                rows: rows.clone(),
-                took: None,
-                table: cx.new(|_| Table::new(RowsTable(rows.clone()))),
-                published: None,
-            });
+            let rows = done.rows.as_ref().ok();
+            let answer = rows.map(|rows| Answer::new(rows.clone(), rows.count, None, cx));
             changed.push(name.clone());
             replays.push(Replay { name, done, answer });
         }
@@ -214,6 +249,7 @@ impl NotebookView {
         };
         if let Some(cell) = self.cells.get_mut(&id) {
             cell.drawn = Drawn {
+                known: true,
                 replays,
                 ran: outcome.ran,
                 figures,

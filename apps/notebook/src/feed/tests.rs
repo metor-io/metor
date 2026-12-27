@@ -62,7 +62,7 @@ impl Reader {
                 self.records.extend(records.into_iter().map(|r| r.body));
             }
             Heard::New(_, record) => self.records.push(record.body),
-            Heard::Connected => {}
+            Heard::Connected | Heard::Piece(..) | Heard::Fetched { .. } => {}
             Heard::Lost(err) => {
                 println!("lost: {err}");
                 self.lost += 1;
@@ -306,4 +306,65 @@ fn what_a_listened_log_refuses_stops_nothing_else() {
     let heard = reader.records.iter().filter(|r| r[0] == 1).count();
     assert!(heard < pushed, "nothing was refused");
     assert_eq!(reader.lost, 0);
+}
+
+#[test]
+fn a_piece_is_found_by_its_time() {
+    const PIECES: PacketId = [6; 8];
+    const EACH: usize = 40;
+    let (_dir, db) = database(10);
+    let (addr, _server) = serve(db);
+    let mut people: Vec<Reader> = (0..2).map(|n| Reader::new(addr, &n.to_string())).collect();
+    for reader in &mut people {
+        reader.until(|reader| reader.caught == 1);
+        reader.feed.gather(PIECES);
+    }
+    // Both write at once, some of it large.
+    let body = |who: usize, n: usize| {
+        let mut body = vec![who as u8; if n.is_multiple_of(5) { PART } else { 10 }];
+        body[1] = n as u8;
+        body
+    };
+    for n in 0..EACH {
+        for (who, reader) in people.iter().enumerate() {
+            reader.feed.put(PIECES, i64::MIN, body(who, n));
+        }
+    }
+    let mut at = HashMap::new();
+    // Each hears its own, though not all of the other's: a log is heard from its last message.
+    for (who, reader) in people.iter().enumerate() {
+        while at
+            .keys()
+            .filter(|body: &&Vec<u8>| body[0] == who as u8)
+            .count()
+            < EACH
+        {
+            if let Heard::Piece(PIECES, Some(time), body) = reader.next() {
+                at.insert(body, time);
+            }
+        }
+    }
+
+    // Someone who comes later reads just those they need.
+    let mut late = Reader::new(addr, "late");
+    late.until(|reader| reader.caught == 1);
+    late.feed.gather(PIECES);
+    let fetch = |log, at, around| {
+        late.feed.fetch(log, at, around);
+        loop {
+            if let Heard::Fetched { pieces, .. } = late.next() {
+                return pieces;
+            }
+        }
+    };
+    for (body, time) in &at {
+        let has = |around| {
+            fetch(PIECES, *time, around)
+                .iter()
+                .any(|(_, piece)| piece == body)
+        };
+        assert!(AROUND.into_iter().any(has), "it isn't near its time");
+    }
+    assert!(fetch(PIECES, 5, 0).is_empty());
+    assert!(fetch([5; 8], 5, 0).is_empty(), "there is no such log");
 }

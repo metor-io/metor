@@ -11,7 +11,9 @@ made while writing this and can still change.
 |---|---|
 | Who is who | Anonymous: a made-up name and a color per visit, nothing stored. Sign-in is later, larger work. |
 | Shared | Text, blocks, layout, names, settings and the time range. |
-| Results | Each page runs the cells itself. A cell runs for everyone when whoever edited it commits it. |
+| Results | Whoever commits a cell runs it, with those that use it, and stores the result. Everyone else shows that, with who ran it and when. |
+| Opening a notebook | Shows the stored results. Only cells that never ran are run. |
+| Repeating queries | Each page repeats them for itself, and stores nothing. |
 | Merging | A text CRDT per block. Changes to blocks are small operations the server orders; the last wins. |
 | The CRDT | Circular's, moved to `libs/metor-text`. Circular may switch to it later. |
 | Server | metor-db is unchanged and knows nothing of notebooks. Everything is messages in its log, and its order is the order of edits. |
@@ -30,8 +32,8 @@ A live notebook is a sequence of operations, in the order the log has them:
 
 - **`Edit`**: a change to blocks (insert, remove, move, name, refresh, config, source, range).
 - **`Text { cell, op }`**: a `metor_text::Op` in one block's text.
-- **`Commit { cell, version }`**: run the cell with its text as of `version`. Everyone runs the
-  same text, even if someone has typed more since.
+- **`Commit { cell, version }`**: the cell is its text as of `version` from now on. Whoever commits
+  it runs that text, even if someone has typed more since.
 
 **Blocks converge by order.** The server's order is the only one. A client shows the
 document the server has confirmed with its own unconfirmed operations made again on top, so its
@@ -78,9 +80,32 @@ Tried on 2026-12-27 on a real server: 8 connections wrote 2,400 messages at once
 readers and the history all had the same order. A small message took under a millisecond on one
 machine, and the log was whole after opening a copy of the files, taken without flushing.
 
+## Results (`metor_notebook_doc::results`, `kept.rs`, `view/kept.rs`)
+
+A result is up to 200,000 rows, so it is stored apart from the notebook's log:
+
+- **Pieces.** Its rows are split into Arrow batches of at most 200 KB, one message each, in a log
+  found from the notebook's id. A piece is known by a hash of its bytes, so rows that are the same
+  as before aren't stored again.
+- **`Ran`**, in the notebook's log, says which cell ran, who ran it, when, how long it took, and
+  which pieces the result is in. It is written once those have come back from the server, so what
+  it names is there. A cell's last `Ran` in the log is the one that counts. A new log starts with them.
+- **Loading.** A page asks for the first piece of each table, and for the rest when a plot or
+  Python needs them or someone scrolls there. Pieces are found by their times in the log, which
+  count up by one. People who store at once can get theirs a little out of order, which
+  metor-db's search by time doesn't allow for, so one that isn't found is looked for more widely.
+- **Out of date.** `Ran` has a hash of what the result depends on: the text, the queries it uses,
+  and the time range as it is written. If that is another now, the cell says so.
+- **Failures.** An error in a query is a result like any other. That the server couldn't be
+  reached is not: it isn't stored, and the query runs again once the server is back.
+- **The time range** has to rest for a second before what ran for it is stored.
+
 What this gives up:
 
 - **Nothing is ever erased.** A deleted notebook is only marked so.
+- **Every result stays**, at up to some 8 MB for the largest, unless its rows are ones stored before.
+- **Every page is sent every new piece**, needed or not, and its mirror keeps it in memory. A general
+  choice of which logs `SyncMsgs` sends would end that. Put off by the user.
 - **Presence is stored too**, since every message is: some 80 bytes each. That is
   3 MB for each hour that someone's caret keeps moving, and half a MB for each day that a page is
   open and seen.
@@ -129,7 +154,7 @@ loses it and stops nothing else, as these are sent under a request number of the
 - Scrolling, selected blocks and folded menus are not shared.
 - Notebooks opened from a file in the desktop app stay single-user.
 - Everyone who can reach the server can edit, as they can now.
-- Opening a notebook someone is in runs its committed text, not what is half typed.
+- Opening a notebook someone is in shows its committed cells' results, not those of half-typed text.
 
 ## Steps
 
@@ -140,4 +165,5 @@ loses it and stops nothing else, as these are sent under a request number of the
    metor-db has for notebooks (`notebooks.rs`, its messages and feature bit).
 4. Done: the app on top of it, in place of saving the file itself, with reconnecting.
 5. Done: presence: carets, people, drags, and the messages about deleted blocks and notebooks.
-6. Two pages side by side in the browser, with dropped connections and a restarted server.
+6. Done: stored results.
+7. Two pages side by side in the browser, with dropped connections and a restarted server.

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::Document;
 use crate::live::Batch;
+use crate::results::Ran;
 
 /// Names a log.
 pub type LogId = [u8; 8];
@@ -33,11 +34,13 @@ pub enum Entry {
     },
     Batch(Batch),
     /// The notebook goes on in another log, which starts with it as it was after `taken`
-    /// batches. It doesn't count if there have been others.
+    /// batches and runs. It doesn't count if there have been others.
     Next {
         log: LogId,
         taken: u32,
     },
+    /// Someone ran a cell. The last for a cell holds.
+    Ran(Ran),
 }
 
 /// What an entry that counts said.
@@ -47,12 +50,16 @@ pub enum Said {
     Joined { person: u64, replica: u16 },
     Batch(Batch),
     Next(LogId),
+    Ran(Ran),
 }
 
 /// Reads a notebook's log, and skips what doesn't count.
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     started: bool,
+    /// The connection that began it. The results it begins with are written there, before
+    /// anyone joins.
+    beginner: Option<u64>,
     replicas: HashMap<u64, u16>,
     /// Who writes on each connection.
     writers: HashMap<u64, u16>,
@@ -63,7 +70,7 @@ pub struct Log {
 }
 
 impl Log {
-    /// How many batches counted.
+    /// How many batches and runs counted.
     pub fn taken(&self) -> u32 {
         self.taken
     }
@@ -76,6 +83,7 @@ impl Log {
         Some(match entry {
             Entry::Start(document) => {
                 self.started = true;
+                self.beginner = Some(writer);
                 Said::Start(document)
             }
             Entry::Join { person } => {
@@ -104,6 +112,13 @@ impl Log {
                 }
                 self.ended = true;
                 Said::Next(log)
+            }
+            Entry::Ran(ran) => {
+                if !self.writers.contains_key(&writer) && self.beginner != Some(writer) {
+                    return None;
+                }
+                self.taken += 1;
+                Said::Ran(ran)
             }
         })
     }
@@ -226,6 +241,8 @@ pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::CellId;
+    use crate::results::Outcome;
 
     fn batch(replica: u16, number: u32) -> Entry {
         let ops = Vec::new();
@@ -268,6 +285,34 @@ mod tests {
         assert_eq!(log.read(20, end(1)), Some(Said::Next(next)));
         assert_eq!(log.read(10, batch(2, 2)), None);
         assert_eq!(log.read(20, end(1)), None);
+    }
+
+    #[test]
+    fn a_run_counts_from_whoever_joined_or_began_the_log() {
+        let ran = || {
+            Entry::Ran(Ran {
+                cell: CellId::random(),
+                recipe: 1,
+                range: None,
+                by: 1,
+                at: 0,
+                took: 0,
+                outcome: Outcome::Failed(String::new()),
+            })
+        };
+        let mut log = Log::default();
+        assert_eq!(log.read(10, ran()), None, "not begun");
+        log.read(10, Entry::Start(Document::default()));
+        assert!(log.read(10, ran()).is_some());
+        assert_eq!(log.read(20, ran()), None, "from nobody");
+        log.read(20, Entry::Join { person: 1 });
+        assert!(log.read(20, ran()).is_some());
+        let end = |taken| Entry::Next {
+            log: new_log(),
+            taken,
+        };
+        assert_eq!(log.read(20, end(1)), None, "it would lose a result");
+        assert!(log.read(20, end(2)).is_some());
     }
 
     #[test]
