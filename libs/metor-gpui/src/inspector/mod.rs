@@ -1610,6 +1610,9 @@ impl Render for Inspector {
                         .child(anchored_panel)
                         .into_any_element()
                 } else {
+                    // A completion list covers what is under it, and only that: a click on a
+                    // row must not land on the page too.
+                    let panel = panel.when(self.completion, |panel| panel.occlude());
                     anchored()
                         .position(position)
                         .anchor(Anchor::TopLeft)

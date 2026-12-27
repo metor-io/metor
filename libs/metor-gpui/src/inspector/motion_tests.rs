@@ -117,6 +117,42 @@ fn exiting_menu_releases_pointer_input_and_does_not_steal_new_focus(cx: &mut gpu
 }
 
 #[gpui::test]
+fn completion_list_covers_only_what_is_under_it(cx: &mut gpui::TestAppContext) {
+    let taken = Rc::new(Cell::new(0));
+    let clicks = Rc::new(Cell::new(0));
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        crate::set_theme(cx, Arc::new(crate::DARK.clone()));
+        let inspector = cx.new(|cx| {
+            let taken = taken.clone();
+            let row = rows::CommandRow::action(
+                "Take",
+                Arc::new(move |_, _| {
+                    taken.set(taken.get() + 1);
+                    RowAction::Handled
+                }),
+            );
+            let at = InspectorMode::Anchored(gpui::point(px(40.0), px(40.0)));
+            let mut inspector = Inspector::new(vec![Box::new(row)], at, cx);
+            inspector.set_completion();
+            inspector.fade.finish();
+            inspector
+        });
+        Host {
+            inspector,
+            focus: cx.focus_handle(),
+            clicks: clicks.clone(),
+        }
+    });
+    cx.refresh().unwrap();
+    let bounds = cx.update(|_, cx| host.read(cx).inspector.read(cx).panel_bounds.unwrap());
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    assert_eq!((taken.get(), clicks.get()), (1, 0), "the row takes the click, not the page");
+    let outside = gpui::point(bounds.right() + px(20.0), bounds.bottom() + px(20.0));
+    cx.simulate_click(outside, gpui::Modifiers::default());
+    assert_eq!((taken.get(), clicks.get()), (1, 1), "a click beside it is the page's");
+}
+
+#[gpui::test]
 fn command_executes_once_even_when_confirmed_during_entry(cx: &mut gpui::TestAppContext) {
     let count = Rc::new(Cell::new(0));
     let cx = cx.add_empty_window();
