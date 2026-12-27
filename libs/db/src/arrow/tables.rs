@@ -20,7 +20,7 @@ use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr as LogicalExpr, SortExpr, TableType};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::prelude::{DataFrame, SessionContext, col};
+use datafusion::prelude::{DataFrame, SQLOptions, SessionContext, col};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     Expr, Ident, ObjectName, Query, SelectItem, SetExpr, VisitMut, VisitorMut,
@@ -286,6 +286,12 @@ pub(super) async fn plan(
         let _ = statement.visit(&mut Names(tables));
     }
     let plan = state.statement_to_plan(statement).await?;
+    // Anyone who can reach the server can ask, so a query only reads: no `COPY` to a file.
+    let read_only = SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false);
+    read_only.verify_plan(&plan)?;
     context.execute_logical_plan(plan).await
 }
 
@@ -431,6 +437,36 @@ mod tests {
     }
 
     const EVEN: &[(i64, f64)] = &[(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0)];
+
+    #[tokio::test]
+    async fn queries_only_read() {
+        let (dir, db) = database(&[("rate", &[], &[(1, 1.0)])]);
+        let file = dir.path().join("out.csv");
+        let path = file.display();
+        std::fs::write(dir.path().join("in.csv"), "a\n1\n").unwrap();
+        for refused in [
+            format!("copy (select * from rate) to '{path}' stored as csv"),
+            format!("explain analyze copy (select * from rate) to '{path}' stored as csv"),
+            format!(
+                "create external table t stored as csv location '{}'",
+                dir.path().join("in.csv").display()
+            ),
+            "create table t as select * from rate".to_string(),
+            "insert into rate select * from rate".to_string(),
+            "drop table rate".to_string(),
+            "set datafusion.execution.batch_size = 1".to_string(),
+        ] {
+            assert!(query(&db, &refused).await.is_err(), "ran {refused}");
+        }
+        assert!(!file.exists());
+        for allowed in [
+            "with r as (select * from rate) select * from r",
+            "explain select * from rate",
+            "show tables",
+        ] {
+            query(&db, allowed).await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn components_of_a_frame_are_columns() {
