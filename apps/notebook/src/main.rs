@@ -1,50 +1,87 @@
-use std::net::SocketAddr;
-use std::path::PathBuf;
+// The browser build starts from `web::start` instead of `main`.
+#![cfg_attr(target_family = "wasm", no_main)]
 
-use clap::Parser;
-use metor_notebook::document::Document;
-use metor_notebook::{file, view};
+#[cfg(not(target_family = "wasm"))]
+use std::{net::SocketAddr, path::PathBuf};
+
+#[cfg(not(target_family = "wasm"))]
+use metor_notebook::{store::Place, view};
+#[cfg(not(target_family = "wasm"))]
 use metor_panel::PanelApp;
 
 /// Notebooks over metor-db.
-#[derive(Parser)]
+#[cfg(not(target_family = "wasm"))]
+#[derive(clap::Parser)]
 #[command(version, about)]
 struct Args {
     /// The metor-db server to query and show. Without one, the notebook has an empty database.
     #[arg(long, value_name = "ADDR")]
     connect: Option<SocketAddr>,
-    /// The notebook to open. It is created if it isn't there.
+    /// The notebook of that server to open. It is created if it isn't there.
+    #[arg(long, value_name = "NAME", requires = "connect")]
+    notebook: Option<String>,
+    /// The notebook file to open. It is created if it isn't there.
+    #[arg(conflicts_with = "notebook")]
     file: Option<PathBuf>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
-    let args = Args::parse();
-    let mut saved = None;
-    let mut document = Document::default();
-    if let Some(path) = &args.file
-        && path.exists()
-    {
-        let text = std::fs::read_to_string(path)?;
-        document = file::read(&text).map_err(|err| format!("{}: {err}", path.display()))?;
-        saved = Some(text);
-    }
-    // The copy the panel's views draw from is temporary: the notebook's file is what lasts.
+    let args = <Args as clap::Parser>::parse();
+    let place = match (args.file, args.connect, args.notebook) {
+        (Some(path), ..) => Some(Place::File(path)),
+        (None, Some(addr), Some(name)) => Some(Place::Server { addr, name }),
+        _ => None,
+    };
+    // The copy the panel's views draw from is temporary: the notebook is what lasts.
     let app = PanelApp::temporary()?;
     let app = match args.connect {
         Some(addr) => app.remote(addr),
         None => app,
     };
-    app.run_with(move |session, cx| {
-        let file = view::File {
-            path: args.file,
-            saved,
-        };
-        view::open(session, args.connect, document, file, cx);
-    });
+    app.run_with(move |session, cx| view::open(session, args.connect, place, cx));
     Ok(())
+}
+
+/// The browser entry point.
+///
+/// `?connect=ip:port` names the metor-db to use, and `?notebook=name` one of its notebooks.
+#[cfg(target_family = "wasm")]
+mod web {
+    use metor_notebook::{store::Place, view};
+    use metor_panel::{PanelApp, web_page};
+    use wasm_bindgen::prelude::wasm_bindgen;
+
+    /// Where `metor-db run` listens.
+    const DEFAULT_SERVER: &str = "127.0.0.1:2240";
+
+    unsafe extern "C" {
+        /// Made by the linker: runs the constructors that a native program runs before `main`.
+        safe fn __wasm_call_ctors();
+    }
+
+    #[wasm_bindgen(start)]
+    pub fn start() {
+        // metor-lang's compiler registers its queries in constructors, and a page runs none.
+        __wasm_call_ctors();
+        web_page::init("metor_notebook=warn,metor_panel=warn");
+        gpui_platform::web_init();
+        let addr = web_page::query_param("connect").unwrap_or_else(|| DEFAULT_SERVER.into());
+        let addr = match addr.parse() {
+            Ok(addr) => addr,
+            Err(err) => {
+                tracing::error!(%addr, %err, "?connect= takes an ip:port");
+                return;
+            }
+        };
+        let place = web_page::query_param("notebook").map(|name| Place::Server { addr, name });
+        PanelApp::choose_session()
+            .remote(addr)
+            .run_with(move |session, cx| view::open(session, Some(addr), place, cx));
+    }
 }

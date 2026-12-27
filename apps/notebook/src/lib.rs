@@ -1,12 +1,18 @@
 //! Notebooks over metor-db: text, SQL, metor-lang and panel graphics in one document.
 //!
-//! [`document`], [`file`], [`query`], [`sql`] and [`python`] know nothing of the UI. [`chart`]
-//! shows a query's result in a panel plot, and [`view`] draws the notebook.
+//! [`view`] draws the notebook, and [`chart`] shows results in panel plots. The rest know nothing
+//! of the UI: [`python`] runs the Python cells, with [`cells`] to take them apart and [`convert`] to
+//! hand them columns.
 
+pub mod cells;
 pub mod chart;
+pub mod convert;
 pub mod document;
 pub mod file;
 pub mod python;
 pub mod query;
 pub mod sql;
+pub mod store;
 pub mod view;
+#[cfg(target_family = "wasm")]
+mod web;

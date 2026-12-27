@@ -1,11 +1,12 @@
 //! Draws a notebook and edits it.
 
+mod python;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyEntity, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, Focusable,
@@ -14,8 +15,13 @@ use gpui::{
     size,
 };
 use metor_gpui::button::{icon_button, pressable};
-use metor_gpui::table::{Column, ColumnSort, Table, TableDelegate};
-use metor_gpui::{Editor, Icon, StateTone, TextField, TextFieldHost, Theme, Toasts, theme};
+use metor_gpui::table::{
+    CELL_FONT_SIZE, CELL_PAD_X, Column, ColumnSort, HEADER_HEIGHT, ROW_HEIGHT, Table, TableDelegate,
+};
+use metor_gpui::{
+    CONTROL_HEIGHT, CONTROL_RADIUS, Editor, Icon, PageHeader, StateTone, TextField, TextFieldHost,
+    Theme, Toasts, theme,
+};
 use metor_panel::connections::ConnectionStatus;
 use metor_panel::inspector::rows::{CommandRow, InspectorRow};
 use metor_panel::inspector::{
@@ -25,20 +31,28 @@ use metor_panel::inspector::{
 use metor_panel::temporal::{TimeAction, model};
 use metor_panel::views::dashboard::{WidgetKind, WidgetLive, WidgetRegistry};
 use metor_panel::{Session, temporal};
+use web_time::Instant;
 
+use self::python::{Drawn, Runner};
 use crate::chart::{self, Published};
 use crate::document::{Cell, CellId, Content, Document, Edit};
 use crate::file;
 use crate::python::{Checked, Python};
 use crate::query::{self, Queries};
 use crate::sql::{Rows, Source};
+use crate::store::{self, Place};
 
 const PAGE_WIDTH: f32 = 960.0;
 const PANEL_HEIGHT: f32 = 300.0;
-const ROW_HEIGHT: f32 = 24.0;
 /// The most rows a result shows without scrolling.
 const ROWS_SHOWN: usize = 12;
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// How long to wait before saving again after it failed.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Body text, as in Circular and metor-ci.
+const TEXT: f32 = 12.0;
+/// Secondary text: hints, counts and states.
+const SMALL: f32 = 11.0;
 /// Typing with no pause longer than this is undone in one step.
 const UNDO_PAUSE: Duration = Duration::from_millis(600);
 
@@ -54,23 +68,38 @@ const PANELS: [(&str, &str); 8] = [
     ("Meter", "meter"),
 ];
 
-/// Where a notebook is stored, and what is there.
+/// Where the notebook is stored, and what is there.
 #[derive(Default)]
-pub struct File {
-    pub path: Option<PathBuf>,
-    /// The file as last read or written; `None` while there is none.
-    pub saved: Option<String>,
+struct Stored {
+    /// `None` until it is given a name.
+    place: Option<Place>,
+    /// The text last read or written there; `None` while there is none.
+    saved: Option<String>,
+    /// The text being written.
+    saving: Option<(String, Task<()>)>,
+    state: SaveState,
 }
 
-/// Opens a window on `document`. Its queries run on `server`, or on the session's own
-/// database without one.
-pub fn open(
-    session: Session,
-    server: Option<SocketAddr>,
-    document: Document,
-    file: File,
-    cx: &mut App,
-) {
+#[derive(Default, PartialEq)]
+enum SaveState {
+    #[default]
+    Fine,
+    /// Someone else changed the notebook, which stops saving over it.
+    Conflict,
+    /// The last write failed at this time, and is tried again.
+    Failed(Instant),
+}
+
+/// What is being typed a name for.
+#[derive(Clone, Copy, PartialEq)]
+enum Named {
+    Result(CellId),
+    Notebook,
+}
+
+/// Opens a window on the notebook at `place`, or on a new one. Its queries run on `server`, or
+/// on the session's own database without one.
+pub fn open(session: Session, server: Option<SocketAddr>, place: Option<Place>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1200.0), px(860.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -88,7 +117,7 @@ pub fn open(
     })
     .detach();
     cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| NotebookView::new(session, server, document, file, cx));
+        let view = cx.new(|cx| NotebookView::new(session, server, place, cx));
         let host = view.downgrade();
         cx.set_global(OpenInspectorGlobal(Arc::new(move |request, window, cx| {
             // Asked for by views the notebook may be drawing.
@@ -99,7 +128,10 @@ pub fn open(
         })));
         let closing = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |view, cx| view.save(cx));
+            #[cfg(not(target_family = "wasm"))]
+            let _ = closing.update(cx, |view, cx| view.save_now(cx));
+            #[cfg(target_family = "wasm")]
+            let _ = (&closing, &cx);
             true
         });
         view.focus_handle(cx).focus(window, cx);
@@ -140,9 +172,12 @@ impl TableDelegate for RowsTable {
         _cx: &mut Context<Table<Self>>,
     ) -> AnyElement {
         div()
-            .px(px(8.0))
-            .truncate()
-            .child(self.0.text(row_ix, col_ix))
+            .flex()
+            .items_center()
+            .h_full()
+            .px(px(CELL_PAD_X))
+            .text_size(px(CELL_FONT_SIZE))
+            .child(div().truncate().child(self.0.text(row_ix, col_ix)))
             .into_any_element()
     }
 
@@ -159,7 +194,8 @@ const REFRESH: [(&str, Option<u32>); 4] = [
 
 struct Answer {
     rows: Arc<Rows>,
-    took: Duration,
+    /// How long the server took, for a query.
+    took: Option<Duration>,
     table: Entity<Table<RowsTable>>,
     /// Made when the first plot shows the result.
     published: Option<Result<Rc<Published>, SharedString>>,
@@ -213,13 +249,14 @@ impl History {
 struct CellView {
     editor: Option<Editor>,
     history: History,
-    /// The query as last run, which is what other cells use while this one is edited.
+    /// The text as last run, which is what other cells use while this one is edited.
     committed: String,
     output: Output,
     panel: Option<Result<WidgetLive, SharedString>>,
     /// The result `panel` was built on.
     bound: Option<Rc<Published>>,
     checked: Checked,
+    drawn: Drawn,
 }
 
 /// A notebook in a window.
@@ -227,14 +264,16 @@ pub struct NotebookView {
     session: Session,
     server: Option<SocketAddr>,
     document: Document,
-    file: File,
-    /// Whether the file was found changed by someone else, which stops saving over it.
-    conflict: bool,
+    stored: Stored,
+    /// Away while the notebook is being read; the error if that failed.
+    opening: Option<Result<Task<()>, SharedString>>,
+    /// The notebooks the server keeps, as last asked.
+    listed: Vec<String>,
     cells: HashMap<CellId, CellView>,
     /// The cell being typed in.
     active: Option<CellId>,
-    /// The query cell whose name is being typed, and the field for it.
-    naming: Option<(CellId, TextField)>,
+    /// The name being typed, and the field for it.
+    naming: Option<(Named, TextField)>,
     /// The time range as last seen.
     range: String,
     /// Whether the cells ran after opening.
@@ -243,6 +282,7 @@ pub struct NotebookView {
     python: Option<Python>,
     /// Whether the Python cells changed since the last check began.
     stale: bool,
+    runner: Runner,
     inspector: Option<Entity<Inspector>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -272,21 +312,12 @@ impl TextFieldHost for NotebookView {
 }
 
 impl NotebookView {
-    pub fn new(
+    fn new(
         session: Session,
         server: Option<SocketAddr>,
-        document: Document,
-        file: File,
+        place: Option<Place>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let range = document.range();
-        if let Some(range) = range
-            && let Err(err) = model::parse_range(range, &model::ParseContext::utc())
-                .and_then(|range| temporal::dispatch(&session, TimeAction::Range(range), cx))
-        {
-            let said = format!("The time range `{range}` was not used: {err}");
-            Toasts::push(StateTone::Failure, said, cx);
-        }
         cx.observe(session.connections(), |view, _, cx| {
             view.open_cells(cx);
             cx.notify();
@@ -307,8 +338,9 @@ impl NotebookView {
             }
         })
         .detach();
+        #[cfg(not(target_family = "wasm"))]
         cx.on_app_quit(|view, cx| {
-            view.save(cx);
+            view.save_now(cx);
             async {}
         })
         .detach();
@@ -319,26 +351,134 @@ impl NotebookView {
             naming: None,
             opened: false,
             document: Document::default(),
-            file,
-            conflict: false,
+            stored: Stored::default(),
+            opening: None,
+            listed: Vec::new(),
             cells: HashMap::new(),
             active: None,
             python: Some(Python::default()),
             stale: false,
+            runner: Runner::default(),
             inspector: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         };
-        view.document.apply(Edit::SetRange {
+        view.list(cx);
+        if let Some(place) = place {
+            view.open_place(place, cx);
+        }
+        view
+    }
+
+    /// Asks the server which notebooks it keeps.
+    fn list(&self, cx: &mut Context<Self>) {
+        let Some(addr) = self.server else { return };
+        cx.spawn(async move |this, cx| {
+            // A server that can't say keeps none, which saving then explains.
+            let names = store::list(addr).await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.listed = names;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the notebook at `place` in this window, which is a new one if none is there.
+    fn open_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.leave(cx);
+        self.save(cx);
+        // What was being written is let finish: it belongs to the notebook before.
+        if let Some((_, saving)) = self.stored.saving.take() {
+            saving.detach();
+        }
+        self.clear(cx);
+        self.stored = Stored {
+            place: Some(place.clone()),
+            ..Stored::default()
+        };
+        self.place_changed();
+        let read = place.clone().read();
+        self.opening = Some(Ok(cx.spawn(async move |this, cx| {
+            let read = read.await.and_then(|text| {
+                let document = match &text {
+                    Some(text) => file::read(text)?,
+                    None => Document::default(),
+                };
+                Ok((text, document))
+            });
+            let _ = this.update(cx, |view, cx| {
+                match read {
+                    Ok((text, document)) => {
+                        view.opening = None;
+                        view.stored.saved = text;
+                        view.fill(document, cx);
+                    }
+                    Err(err) => {
+                        let said = format!("{} could not be opened: {err}", place.label());
+                        view.opening = Some(Err(said.into()));
+                    }
+                }
+                cx.notify();
+            });
+        })));
+        cx.notify();
+    }
+
+    /// Starts a notebook with no name.
+    fn open_new(&mut self, cx: &mut Context<Self>) {
+        self.leave(cx);
+        self.save(cx);
+        if let Some((_, saving)) = self.stored.saving.take() {
+            saving.detach();
+        }
+        self.clear(cx);
+        self.stored = Stored::default();
+        self.opening = None;
+        self.place_changed();
+        self.list(cx);
+        cx.notify();
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.document = Document::default();
+        self.cells.clear();
+        self.active = None;
+        self.naming = None;
+        self.opened = false;
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.check(cx);
+    }
+
+    /// Shows a document just read in this empty notebook.
+    fn fill(&mut self, document: Document, cx: &mut Context<Self>) {
+        self.document.apply(Edit::SetRange {
             range: document.range().map(str::to_string),
         });
+        if let Some(range) = document.range() {
+            match model::parse_range(range, &model::ParseContext::utc())
+                .and_then(|range| temporal::dispatch(&self.session, TimeAction::Range(range), cx))
+            {
+                // The queries have yet to run, so they needn't follow it.
+                Ok(_) => self.range = temporal::config(&self.session, cx).range.to_string(),
+                Err(err) => {
+                    let said = format!("The time range `{range}` was not used: {err}");
+                    Toasts::push(StateTone::Failure, said, cx);
+                }
+            }
+        }
         let mut after = None;
         for cell in document.cells() {
-            view.insert(after, cell.clone(), cx);
+            self.insert(after, cell.clone(), cx);
             after = Some(cell.id);
         }
-        view.open_cells(cx);
-        view
+        self.open_cells(cx);
+    }
+
+    /// Keeps the browser's address on the notebook shown.
+    fn place_changed(&self) {
+        #[cfg(target_family = "wasm")]
+        crate::web::set_notebook(self.stored.place.as_ref().map(Place::label).as_deref());
     }
 
     /// Runs every query once there is something to run them on.
@@ -347,7 +487,7 @@ impl NotebookView {
         let mut active = connections.active().iter();
         let ready = self.server.is_none()
             || active.any(|active| active.status() == ConnectionStatus::Connected);
-        if ready && !self.opened {
+        if ready && !self.opened && self.opening.is_none() {
             self.opened = true;
             self.run_all(cx);
         }
@@ -505,11 +645,16 @@ impl NotebookView {
         if self.active == Some(id) {
             self.active = None;
         }
-        if self.naming.as_ref().is_some_and(|(cell, _)| *cell == id) {
+        if self
+            .naming
+            .as_ref()
+            .is_some_and(|(named, _)| *named == Named::Result(id))
+        {
             self.naming = None;
         }
         self.check(cx);
         self.settle(users, cx);
+        self.run_python(true, cx);
         cx.notify();
     }
 
@@ -543,11 +688,15 @@ impl NotebookView {
         cx.notify();
     }
 
-    /// Whether a query was edited since it last ran.
+    /// Whether a cell was edited since it last ran.
     fn changed(&self, id: CellId) -> bool {
         let content = self.document.cell(id).map(|cell| &cell.content);
         let committed = self.cells.get(&id).map(|cell| &cell.committed);
-        matches!(content, Some(Content::Sql { text, .. }) if Some(text) != committed)
+        let text = match content {
+            Some(Content::Sql { text, .. } | Content::Python { text }) => Some(text),
+            _ => return false,
+        };
+        text != committed
     }
 
     fn start_naming(&mut self, id: CellId, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,17 +704,21 @@ impl NotebookView {
         if let Some(Content::Sql { name, .. }) = self.document.cell(id).map(|c| &c.content) {
             let mut field = TextField::new("name", cx);
             field.set_text(name.clone());
-            self.naming = Some((id, field));
+            self.naming = Some((Named::Result(id), field));
             self.focus.focus(window, cx);
         }
     }
 
     /// Takes the typed name, if it can be one. Plots of the result follow it.
     fn finish_naming(&mut self, cx: &mut Context<Self>) {
-        let Some((id, field)) = self.naming.take() else {
+        let Some((named, field)) = self.naming.take() else {
             return;
         };
         let new = field.text.trim().to_string();
+        let id = match named {
+            Named::Result(id) => id,
+            Named::Notebook => return self.save_under(new, cx),
+        };
         let Some(Content::Sql { name: old, .. }) = self.document.cell(id).map(|c| &c.content)
         else {
             return;
@@ -576,6 +729,7 @@ impl NotebookView {
         let refused = match self.named(&new) {
             _ if !query::is_name(&new) => "A name is lowercase letters, digits and underscores.",
             Some(_) => "Another query has that name.",
+            None if self.replays().contains_key(&new) => "A replay has that name.",
             None => "",
         };
         if !refused.is_empty() {
@@ -687,9 +841,10 @@ impl NotebookView {
                 _ => None,
             })
             .collect();
+        let results = self.results();
         let check = cx.background_spawn(async move {
             let texts: Vec<_> = cells.iter().map(|(id, text)| (*id, &text[..])).collect();
-            let checked = python.check(&texts);
+            let checked = python.check(&texts, &results);
             (python, checked)
         });
         cx.spawn(async move |this, cx| {
@@ -740,13 +895,27 @@ impl NotebookView {
 
     /// Runs a cell as it is now, and those that use its result.
     fn commit(&mut self, id: CellId, cx: &mut Context<Self>) {
-        let Some(Content::Sql { text, .. }) = self.document.cell(id).map(|c| &c.content) else {
+        let content = self.document.cell(id).map(|cell| &cell.content);
+        let Some(Content::Sql { text, .. } | Content::Python { text }) = content else {
             return;
         };
         if let Some(cell) = self.cells.get_mut(&id) {
             cell.committed = text.clone();
         }
-        self.run_with_users(id, cx);
+        match content {
+            Some(Content::Python { .. }) => self.run_python(true, cx),
+            _ => self.run_with_users(id, cx),
+        }
+    }
+
+    /// Adds a plot of the result called `name` below a cell.
+    fn add_graph(&mut self, after: CellId, name: String, cx: &mut Context<Self>) {
+        let content = Content::Panel {
+            widget: "plot".to_string(),
+            config: String::new(),
+            source: Some(name),
+        };
+        self.insert(Some(after), Cell::new(content), cx);
     }
 
     fn run_with_users(&mut self, id: CellId, cx: &mut Context<Self>) {
@@ -778,6 +947,11 @@ impl NotebookView {
         };
         let taken = self.named(name) != Some(id);
         let queries = self.queries();
+        let replays: Queries = self
+            .replays()
+            .into_keys()
+            .map(|name| (name, String::new()))
+            .collect();
         let Some(cell) = self.cells.get_mut(&id) else {
             return;
         };
@@ -789,7 +963,13 @@ impl NotebookView {
         let range = range.map(|range| range.start.0..range.end.0);
         let composed = match taken {
             true => Err(format!("Another query is already called {name}.")),
-            false => query::compose(&cell.committed, &queries, range),
+            false => match query::uses(&cell.committed, &replays).results.first() {
+                Some(replay) => Err(format!(
+                    "{replay} is made here by a replay, and SQL runs on the server, which can't \
+                     see it. Python can use it."
+                )),
+                None => query::compose(&cell.committed, &queries, range),
+            },
         };
         let query = match composed {
             Ok(query) => query,
@@ -814,7 +994,7 @@ impl NotebookView {
                 let Some(cell) = view.cells.get_mut(&id) else {
                     return;
                 };
-                let took = started.elapsed();
+                let took = Some(started.elapsed());
                 cell.output.running = None;
                 cell.output.ended = Some(Instant::now());
                 match (result, &mut cell.output.result) {
@@ -843,11 +1023,13 @@ impl NotebookView {
 
     fn run_all(&mut self, cx: &mut Context<Self>) {
         for (id, cell) in &mut self.cells {
-            if let Some(Content::Sql { text, .. }) = self.document.cell(*id).map(|c| &c.content) {
+            let content = self.document.cell(*id).map(|cell| &cell.content);
+            if let Some(Content::Sql { text, .. } | Content::Python { text }) = content {
                 cell.committed = text.clone();
             }
         }
         self.run_where(|_, _| true, cx);
+        self.run_python(true, cx);
     }
 
     /// Draws the plots of a cell's new result.
@@ -855,6 +1037,9 @@ impl NotebookView {
         if let Some(Content::Sql { name, .. }) = self.document.cell(id).map(|c| &c.content) {
             let name = name.clone();
             self.bind_all(Some(&name), cx);
+            // Its columns may be others now.
+            self.check(cx);
+            self.run_python(false, cx);
         }
         cx.notify();
     }
@@ -879,20 +1064,22 @@ impl NotebookView {
 
     /// Writes the result called `name` where plots can draw it. `None` while it has none.
     fn publish(&mut self, name: &str) -> Option<Result<Rc<Published>, SharedString>> {
-        let Some(id) = self.named(name) else {
-            return Some(Err(format!("There is no query called {name}.").into()));
+        let db = self.session.db().clone();
+        let answer = match self.named(name) {
+            Some(id) => match self.cells.get_mut(&id)?.output.result.as_mut()? {
+                Ok(answer) => Ok(answer),
+                Err(_) => Err(format!("{name} has an error.").into()),
+            },
+            None if self.replays().contains_key(name) => self.replay_answer(name)?,
+            None => Err(format!("There is no result called {name}.").into()),
         };
-        match self.cells.get_mut(&id)?.output.result.as_mut()? {
-            Err(_) => Some(Err(format!("{name} has an error.").into())),
-            Ok(answer) => {
-                let publish = || {
-                    chart::publish(&answer.rows, self.session.db())
-                        .map(Rc::new)
-                        .map_err(SharedString::from)
-                };
-                Some(answer.published.get_or_insert_with(publish).clone())
-            }
-        }
+        Some(answer.and_then(|answer| {
+            let publish = || {
+                let published = chart::publish(&answer.rows, &db);
+                published.map(Rc::new).map_err(SharedString::from)
+            };
+            answer.published.get_or_insert_with(publish).clone()
+        }))
     }
 
     /// Builds a plot on the latest run of its result, if that is new to it.
@@ -997,56 +1184,182 @@ impl NotebookView {
         }
     }
 
-    /// Writes the notebook to its file if it changed.
+    /// Stores the notebook in the background if it changed.
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.read_panels(cx);
-        let Some(path) = self.file.path.clone() else {
-            return;
-        };
-        let text = file::write(&self.document);
-        if self.conflict || self.file.saved.as_ref() == Some(&text) {
+        if self.opening.is_some() || self.stored.saving.is_some() {
             return;
         }
-        let failed = match std::fs::read_to_string(&path) {
-            Ok(there) if self.file.saved.as_ref() != Some(&there) => {
-                self.conflict = true;
-                "it was changed by something else. Save it under another name to keep this one"
-                    .to_string()
-            }
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => err.to_string(),
-            _ => {
-                // Renamed into place, so that a crash leaves one whole file or the other.
-                let mut partial = path.clone().into_os_string();
-                partial.push(".partial");
-                let written =
-                    std::fs::write(&partial, &text).and_then(|()| std::fs::rename(&partial, &path));
-                match written {
-                    Ok(()) => {
-                        self.file.saved = Some(text);
-                        cx.notify();
-                        return;
-                    }
-                    Err(err) => err.to_string(),
+        let Some(place) = self.stored.place.clone() else {
+            return;
+        };
+        match self.stored.state {
+            SaveState::Conflict => return,
+            SaveState::Failed(at) if at.elapsed() < RETRY_AFTER => return,
+            _ => {}
+        }
+        self.read_panels(cx);
+        let text = file::write(&self.document);
+        if self.stored.saved.as_ref() == Some(&text) {
+            self.stored.state = SaveState::Fine;
+            return;
+        }
+        // Opening an empty notebook by name doesn't make one.
+        if self.stored.saved.is_none() && self.document.cells().is_empty() {
+            return;
+        }
+        let write = place.clone().write(text.clone(), self.stored.saved.clone());
+        let written = text.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.stored.place.as_ref() == Some(&place) {
+                    view.wrote(&place, written, result, cx);
                 }
+            });
+        });
+        self.stored.saving = Some((text, task));
+    }
+
+    fn wrote(
+        &mut self,
+        place: &Place,
+        text: String,
+        result: Result<bool, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stored.saving = None;
+        let label = place.label();
+        let (state, said) = match result {
+            Ok(true) => {
+                if self.stored.saved.is_none() {
+                    self.list(cx);
+                }
+                self.stored.saved = Some(text);
+                (SaveState::Fine, None)
+            }
+            Ok(false) if self.stored.saved.is_none() => {
+                // The name was taken, so the notebook still has none.
+                self.stored.place = None;
+                self.place_changed();
+                let said =
+                    format!("There is already a notebook called {label}. Pick another name.");
+                (SaveState::Fine, Some(said))
+            }
+            Ok(false) => {
+                let said = format!(
+                    "{label} was changed by someone else. Save it under another name to keep this one."
+                );
+                (SaveState::Conflict, Some(said))
+            }
+            Err(err) => {
+                // Said once, and tried until it works.
+                let first = !matches!(self.stored.state, SaveState::Failed(_));
+                let said = first.then(|| format!("{label} was not saved: {err}"));
+                (SaveState::Failed(Instant::now()), said)
             }
         };
-        // Tried again under another name, not every second.
-        self.conflict = true;
-        Toasts::push(
-            StateTone::Failure,
-            format!("{} was not saved: {failed}.", path.display()),
-            cx,
-        );
+        self.stored.state = state;
+        if let Some(said) = said {
+            Toasts::push(StateTone::Failure, said, cx);
+        }
         cx.notify();
     }
 
-    /// Asks where to store the notebook.
-    fn save_as(&mut self, cx: &mut Context<Self>) {
-        let directory = self
-            .file
-            .path
-            .as_ref()
-            .and_then(|path| path.parent().map(PathBuf::from))
+    /// Stores the notebook before the window goes, waiting for it.
+    #[cfg(not(target_family = "wasm"))]
+    fn save_now(&mut self, cx: &mut Context<Self>) {
+        let Some(place) = self.stored.place.clone() else {
+            return;
+        };
+        if self.opening.is_some() || self.stored.state == SaveState::Conflict {
+            return;
+        }
+        self.read_panels(cx);
+        let text = file::write(&self.document);
+        let mut there = vec![self.stored.saved.clone()];
+        // Its answer won't be heard, so either text may be there.
+        if let Some((saving, task)) = self.stored.saving.take() {
+            task.detach();
+            there.push(Some(saving));
+        } else if self.stored.saved.as_ref() == Some(&text)
+            || (self.stored.saved.is_none() && self.document.cells().is_empty())
+        {
+            return;
+        }
+        for replaces in there {
+            let write = place.clone().write(text.clone(), replaces);
+            match futures_lite::future::block_on(write) {
+                Ok(true) => {
+                    self.stored.saved = Some(text);
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("{} was not saved: {err}", place.label());
+                    return;
+                }
+            }
+        }
+        eprintln!("{} was not saved: it was changed", place.label());
+    }
+
+    /// Asks what to call the notebook, or where to put its file.
+    fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.server.is_none() || matches!(self.stored.place, Some(Place::File(_))) {
+            return self.save_as_file(cx);
+        }
+        self.leave(cx);
+        self.naming = Some((Named::Notebook, TextField::new("Name", cx)));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps the notebook on the server as `name`.
+    fn save_under(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(addr) = self.server.filter(|_| !name.is_empty()) else {
+            return;
+        };
+        if !metor_db::notebooks::is_name(&name) {
+            let said = "A name is letters, digits, spaces, `-` and `_`.";
+            Toasts::push(StateTone::Failure, said, cx);
+            return;
+        }
+        let place = Place::Server { addr, name };
+        if self.stored.place.as_ref() != Some(&place) {
+            self.move_to(place, None, cx);
+        }
+    }
+
+    /// Stores the notebook at `place` from here on, over `saved`.
+    fn move_to(&mut self, place: Place, saved: Option<String>, cx: &mut Context<Self>) {
+        self.save(cx);
+        if let Some((_, saving)) = self.stored.saving.take() {
+            saving.detach();
+        }
+        self.stored = Stored {
+            place: Some(place),
+            saved,
+            ..Stored::default()
+        };
+        self.opening = None;
+        // One that never had its time range changed keeps the range it was made with.
+        if self.document.range().is_none() {
+            let range = Some(self.range.clone());
+            self.document.apply(Edit::SetRange { range });
+        }
+        self.place_changed();
+        self.save(cx);
+        cx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_as_file(&mut self, cx: &mut Context<Self>) {
+        let directory = match &self.stored.place {
+            Some(Place::File(path)) => path.parent().map(std::path::PathBuf::from),
+            _ => None,
+        };
+        let directory = directory
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let chosen = cx.prompt_for_new_path(&directory, Some("notebook.py"));
@@ -1056,16 +1369,53 @@ impl NotebookView {
             };
             let _ = this.update(cx, |view, cx| {
                 // The dialog asked before giving a name that is taken.
-                view.file = File {
-                    saved: std::fs::read_to_string(&path).ok(),
-                    path: Some(path),
-                };
-                view.conflict = false;
-                view.save(cx);
-                cx.notify();
+                let saved = std::fs::read_to_string(&path).ok();
+                view.move_to(Place::File(path), saved, cx);
             });
         })
         .detach();
+    }
+
+    /// The other notebooks, and what to do with this one.
+    fn open_notebook_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut rows = vec![
+            Self::row("New notebook", cx, |view, _, cx| view.open_new(cx)),
+            Self::row("Save as…", cx, Self::save_as),
+        ];
+        #[cfg(target_family = "wasm")]
+        rows.push(Self::row("Download as Python", cx, |view, _, cx| {
+            view.read_panels(cx);
+            let place = view.stored.place.as_ref();
+            let name = place.map_or_else(|| "notebook".into(), Place::label);
+            let text = file::write(&view.document);
+            if let Err(err) = crate::web::download(&format!("{name}.py"), &text) {
+                Toasts::push(StateTone::Failure, format!("Not downloaded: {err:?}"), cx);
+            }
+        }));
+        let here = self.stored.place.as_ref();
+        if let Some(addr) = self.server {
+            for name in &self.listed {
+                let name = name.clone();
+                let place = Place::Server {
+                    addr,
+                    name: name.clone(),
+                };
+                if here != Some(&place) {
+                    rows.push(Self::row(format!("Open {name}"), cx, move |view, _, cx| {
+                        view.open_place(place.clone(), cx)
+                    }));
+                }
+            }
+        }
+        // For the next time it opens.
+        self.list(cx);
+        let mode = InspectorMode::Anchored(position);
+        self.inspect(InspectorRequest { rows, mode }, window, cx);
     }
 
     fn inspect(
@@ -1255,8 +1605,12 @@ impl NotebookView {
             return;
         }
         match keystroke.key.as_str() {
-            "s" if primary && (mods.shift || self.conflict || self.file.path.is_none()) => {
-                self.save_as(cx)
+            "s" if primary
+                && (mods.shift
+                    || self.stored.state == SaveState::Conflict
+                    || self.stored.place.is_none()) =>
+            {
+                self.save_as(window, cx)
             }
             "s" if primary => self.save(cx),
             "enter" if primary || mods.shift => match self.active {
@@ -1306,9 +1660,44 @@ impl NotebookView {
         });
     }
 
-    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.file.path.as_ref().and_then(|path| path.file_name());
-        let name = name.map_or("Not saved yet".into(), |name| name.to_string_lossy());
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> PageHeader {
+        let title = match &self.naming {
+            Some((Named::Notebook, field)) => div()
+                .w(px(240.0))
+                .child(field.input_element(&self.focus, cx.weak_entity()))
+                .into_any_element(),
+            _ => {
+                let place = self.stored.place.as_ref();
+                let label = place.map_or_else(|| "Untitled".into(), Place::label);
+                div()
+                    .id("title")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .child(label)
+                    .child(Icon::ChevronDown.svg(10.0, theme.text_tertiary))
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                        view.open_notebook_menu(event.position(), window, cx)
+                    }))
+                    .into_any_element()
+            }
+        };
+        let unsaved = match (&self.stored.place, &self.stored.state) {
+            (None, _) if self.document.cells().is_empty() => None,
+            (None, _) => Some(("Not saved", theme.text_tertiary)),
+            (_, SaveState::Fine) => None,
+            _ => Some(("Not saved", theme.state_color(StateTone::Failure))),
+        };
+        let unsaved = unsaved.map(|(label, color)| {
+            div()
+                .id("unsaved")
+                .cursor_pointer()
+                .text_size(px(SMALL))
+                .text_color(color)
+                .child(label)
+                .on_click(cx.listener(|view, _, window, cx| view.save_as(window, cx)))
+        });
         let connections = self.session.connections().read(cx);
         let status = connections.active().first().map(|active| active.status());
         let (tone, status) = match (self.server, status) {
@@ -1321,63 +1710,34 @@ impl NotebookView {
             }
             (Some(addr), _) => (StateTone::Queued, format!("Connecting to {addr}")),
         };
-        let range = temporal::config(&self.session, cx).range.to_string();
-        let button = |id: &'static str, icon: Icon, label: SharedString| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(metor_gpui::CONTROL_HEIGHT))
-                .px(px(10.0))
-                .rounded(px(metor_gpui::CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.border_primary)
-                .bg(theme.bg_elevated)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.selection_bg))
-                .child(icon.svg(12.0, theme.text_secondary))
-                .child(label)
-        };
-        div()
+        let status = div()
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(8.0))
-            .h(px(44.0))
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(theme.border_primary)
-            .child(div().truncate().child(name.to_string()))
-            .when(self.conflict, |bar| {
-                bar.child(
-                    div()
-                        .text_color(theme.state_color(StateTone::Failure))
-                        .child("not saved"),
-                )
-            })
-            .child(div().flex_1())
-            .child(Icon::Dot.svg(10.0, theme.state_color(tone)))
-            .child(
-                div()
-                    .truncate()
-                    .text_color(theme.text_secondary)
-                    .child(status),
-            )
-            .child(
-                button("range", Icon::Calendar, range.into()).on_click(cx.listener(
-                    |view, event: &gpui::ClickEvent, window, cx| {
+            .gap(px(6.0))
+            .text_size(px(SMALL))
+            .text_color(theme.text_secondary)
+            .child(Icon::Dot.svg(8.0, theme.state_color(tone)))
+            .child(status);
+        let range = temporal::config(&self.session, cx).range.to_string();
+        let mut header = PageHeader::new(title);
+        if let Some(unsaved) = unsaved {
+            header = header.after_title(unsaved);
+        }
+        header
+            .action(status)
+            .action(
+                button("range", Icon::Calendar, range, theme)
+                    .child(Icon::ChevronDown.svg(10.0, theme.text_tertiary))
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
                         let session = view.session.clone();
                         temporal::open_range_editor(&session, event.position(), window, cx);
-                    },
-                )),
+                    })),
             )
-            .child(
-                button("run-all", Icon::Play, "Run all".into())
+            .action(
+                button("run-all", Icon::Play, "Run all", theme)
                     .on_click(cx.listener(|view, _, _, cx| view.run_all(cx))),
             )
-            .child(button("add", Icon::Add, "Add".into()).on_click(cx.listener(
+            .action(button("add", Icon::Add, "Add", theme).on_click(cx.listener(
                 |view, event: &gpui::ClickEvent, window, cx| {
                     let after = view
                         .active
@@ -1385,6 +1745,50 @@ impl NotebookView {
                     view.open_add_menu(after, event.position(), window, cx);
                 },
             )))
+    }
+
+    /// What an empty page offers: the notebooks there are.
+    fn render_empty(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let text = match &self.opening {
+            Some(Ok(_)) => return message("Opening…".into(), StateTone::Idle, theme),
+            Some(Err(err)) => return message(err.clone(), StateTone::Failure, theme),
+            None => "This notebook is empty. Add text, a query, Python or a panel view.",
+        };
+        let listed = self.server.filter(|_| self.stored.place.is_none());
+        let names = listed.map(|addr| {
+            self.listed.iter().map(move |name| Place::Server {
+                addr,
+                name: name.clone(),
+            })
+        });
+        let names: Vec<Place> = names.into_iter().flatten().collect();
+        let hover = theme.selection_bg;
+        div()
+            .flex()
+            .flex_col()
+            .child(message(text.into(), StateTone::Idle, theme))
+            .when(!names.is_empty(), |list| {
+                list.child(message(
+                    "Or open one from the server:".into(),
+                    StateTone::Idle,
+                    theme,
+                ))
+            })
+            .children(names.into_iter().enumerate().map(|(ix, place)| {
+                div()
+                    .id(("open", ix))
+                    .flex()
+                    .items_center()
+                    .h(px(ROW_HEIGHT))
+                    .px(px(CELL_PAD_X))
+                    .rounded(px(CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .text_color(theme.text_primary)
+                    .child(place.label())
+                    .on_click(cx.listener(move |view, _, _, cx| view.open_place(place.clone(), cx)))
+            }))
+            .into_any_element()
     }
 
     fn render_cell(&self, cell: &Cell, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1404,7 +1808,7 @@ impl NotebookView {
                 .map_or(widget.as_str(), |(label, _)| label),
         };
         let name = match (&cell.content, &self.naming) {
-            (Content::Sql { .. }, Some((naming, field))) if *naming == id => Some(
+            (Content::Sql { .. }, Some((naming, field))) if *naming == Named::Result(id) => Some(
                 div()
                     .w(px(200.0))
                     .text_color(theme.text_primary)
@@ -1415,8 +1819,7 @@ impl NotebookView {
                 div()
                     .id(("name", id.as_u64()))
                     .cursor_pointer()
-                    .text_color(theme.text_secondary)
-                    .hover(|s| s.text_color(theme.text_primary))
+                    .text_color(theme.text_primary)
                     .child(name.clone())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.start_naming(id, window, cx);
@@ -1444,41 +1847,40 @@ impl NotebookView {
         let mut head = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .h(px(26.0))
-            .pl(px(10.0))
-            .pr(px(4.0))
-            .text_size(px(11.0))
-            .text_color(theme.text_tertiary)
+            .gap(px(8.0))
+            .h(px(HEADER_HEIGHT))
+            .pl(px(CELL_PAD_X))
+            .pr(px(6.0))
+            .text_size(px(TEXT))
+            .text_color(theme.text_secondary)
             .child(label.to_string())
             .children(name)
             .child(div().flex_1());
+        if self.changed(id) {
+            head = head.child("edited");
+        }
+        let run = |tooltip: &'static str| {
+            tool("run", Icon::Play, tooltip)
+                .on_click(cx.listener(move |view, _, _, cx| view.commit(id, cx)))
+        };
         if let Content::Sql { name, refresh, .. } = &cell.content {
-            if self.changed(id) {
-                head = head.child("edited");
-            }
             if let Some(seconds) = refresh {
                 head = head.child(format!("every {seconds} s"));
             }
-            let source = Some(name.clone());
+            let source = name.clone();
             head = head
                 .child(
-                    tool("graph", Icon::Chart, "Add a graph of the result").on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            let widget = "plot".to_string();
-                            let content = Content::Panel {
-                                widget,
-                                config: String::new(),
-                                source: source.clone(),
-                            };
-                            view.insert(Some(id), Cell::new(content), cx);
-                        },
-                    )),
+                    tool("graph", Icon::Chart, "Add a graph of the result").on_click(
+                        cx.listener(move |view, _, _, cx| view.add_graph(id, source.clone(), cx)),
+                    ),
                 )
-                .child(
-                    tool("run", Icon::Play, "Run the query (Shift+Enter)")
-                        .on_click(cx.listener(move |view, _, _, cx| view.commit(id, cx))),
-                );
+                .child(run("Run the query (Shift+Enter)"));
+        }
+        if let Content::Python { .. } = &cell.content {
+            if self.python_is_slow() {
+                head = head.child("Running…");
+            }
+            head = head.child(run("Run the code (Shift+Enter)"));
         }
         head = head
             .child(
@@ -1510,7 +1912,7 @@ impl NotebookView {
                 (false, true) => theme.border_primary,
                 (false, false) => clear,
             })
-            .when(framed, |body| body.bg(theme.bg_secondary))
+            .when(framed, |body| body.bg(theme.bg_primary))
             .child(head);
         if let Some(editor) = &live.editor {
             let text = match active {
@@ -1529,10 +1931,10 @@ impl NotebookView {
                         .into_any_element()
                 }
             };
-            body = body.child(div().w_full().px(px(10.0)).pb(px(10.0)).child(text));
+            body = body.child(div().w_full().px(px(CELL_PAD_X)).pb(px(10.0)).child(text));
         }
         match &cell.content {
-            Content::Python { .. } => body = body.child(render_checked(&live.checked, theme)),
+            Content::Python { .. } => body = body.child(self.render_python(id, live, theme, cx)),
             Content::Sql { .. } => body = body.children(render_output(&live.output, theme)),
             _ => {}
         }
@@ -1554,7 +1956,7 @@ impl NotebookView {
     }
 
     fn render_widget(&self, id: CellId, live: &WidgetLive, cx: &mut Context<Self>) -> AnyElement {
-        self.widget_frame(id, live, cx)
+        self.widget_frame(("widget", id.as_u64()).into(), live, cx)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
@@ -1569,7 +1971,7 @@ impl NotebookView {
     /// the view, which may zoom with it, while the primary modifier is held.
     fn widget_frame(
         &self,
-        id: CellId,
+        id: gpui::ElementId,
         live: &WidgetLive,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -1592,7 +1994,7 @@ impl NotebookView {
             },
         );
         div()
-            .id(("widget", id.as_u64()))
+            .id(id)
             .relative()
             .w_full()
             .h(px(PANEL_HEIGHT))
@@ -1614,6 +2016,34 @@ impl NotebookView {
     }
 }
 
+/// A header's button, as metor-ci draws them.
+fn button(
+    id: &'static str,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.selection_bg;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(CONTROL_HEIGHT - 4.0))
+        .px(px(10.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border_primary)
+        .bg(theme.bg_elevated)
+        .text_size(px(TEXT))
+        .text_color(theme.text_primary)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon.svg(12.0, theme.text_secondary))
+        .child(label.into())
+}
+
 fn scroll_by(handle: &ScrollHandle, by: Pixels) {
     let offset = handle.offset();
     let y = (offset.y + by).clamp(-handle.max_offset().y, px(0.0));
@@ -1622,9 +2052,9 @@ fn scroll_by(handle: &ScrollHandle, by: Pixels) {
 
 fn message(text: SharedString, tone: StateTone, theme: &Theme) -> AnyElement {
     div()
-        .px(px(10.0))
+        .px(px(CELL_PAD_X))
         .py(px(6.0))
-        .text_size(px(12.0))
+        .text_size(px(SMALL))
         .text_color(match tone {
             StateTone::Idle => theme.text_tertiary,
             tone => theme.state_color(tone),
@@ -1642,6 +2072,17 @@ fn render_output(output: &Output, theme: &Theme) -> Option<AnyElement> {
         Some(Err(err)) => return Some(message(err.clone(), StateTone::Failure, theme)),
         Some(Ok(answer)) => answer,
     };
+    Some(
+        div()
+            .border_t_1()
+            .border_color(theme.border_primary)
+            .child(render_answer(answer, running, theme))
+            .into_any_element(),
+    )
+}
+
+/// A table of a result, and how much there is.
+fn render_answer(answer: &Answer, running: bool, theme: &Theme) -> AnyElement {
     let rows = &answer.rows;
     let mut count = match rows.count {
         1 => "1 row".to_string(),
@@ -1652,46 +2093,24 @@ fn render_output(output: &Output, theme: &Theme) -> Option<AnyElement> {
     }
     let table = (rows.count > 0).then(|| {
         // The rows, the header, and room for the horizontal scroll bar.
-        let height = (rows.count.min(ROWS_SHOWN) as f32 + 2.0) * ROW_HEIGHT;
+        let height = rows.count.min(ROWS_SHOWN) as f32 * ROW_HEIGHT + HEADER_HEIGHT + 14.0;
         div()
             .w_full()
             .h(px(height))
             .overflow_hidden()
             .child(answer.table.clone())
     });
-    let mut took = format!("{count} in {:.0} ms", answer.took.as_secs_f64() * 1000.0);
-    if running {
-        took.push_str(", running again…");
+    if let Some(took) = answer.took {
+        count.push_str(&format!(" in {:.0} ms", took.as_secs_f64() * 1000.0));
     }
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .border_t_1()
-            .border_color(theme.border_primary)
-            .children(table)
-            .child(message(took.into(), StateTone::Idle, theme))
-            .into_any_element(),
-    )
-}
-
-/// The errors in a Python cell, or the systems it compiled to.
-fn render_checked(checked: &Checked, theme: &Theme) -> AnyElement {
-    let errors = checked.errors.iter().map(|error| {
-        let text = format!("{}:{}  {}", error.line, error.column, error.message);
-        message(text.into(), StateTone::Failure, theme)
-    });
-    let systems = checked.systems.iter().map(|system| {
-        message(
-            format!("Compiled {system}").into(),
-            StateTone::Success,
-            theme,
-        )
-    });
+    if running {
+        count.push_str(", running again…");
+    }
     div()
         .flex()
         .flex_col()
-        .children(errors.chain(systems))
+        .children(table)
+        .child(message(count.into(), StateTone::Idle, theme))
         .into_any_element()
 }
 
@@ -1726,13 +2145,7 @@ impl Render for NotebookView {
                     .gap(px(10.0))
                     .children(row)
             }))
-            .when(empty, |page| {
-                page.child(message(
-                    "This notebook is empty. Add text, a query, Python or a panel view.".into(),
-                    StateTone::Idle,
-                    &theme,
-                ))
-            });
+            .when(empty, |page| page.child(self.render_empty(&theme, cx)));
         div()
             .id("notebook")
             .key_context("Notebook")
@@ -1742,11 +2155,12 @@ impl Render for NotebookView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_primary)
-            .text_color(theme.text_primary)
-            .text_size(px(13.0))
+            // The base every surface sits on: the header and the cells are raised above it.
+            .bg(theme.bg_secondary)
+            .text_color(theme.text_secondary)
+            .text_size(px(TEXT))
             .font_family(metor_gpui::font_family(cx))
-            .child(self.render_toolbar(&theme, cx))
+            .child(self.render_header(&theme, cx))
             .child(
                 div()
                     .id("page")

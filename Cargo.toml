@@ -90,6 +90,15 @@ lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
+# To try a browser build: optimized enough for gpui to run smoothly, but rebuilt in seconds.
+[profile.wasm-dev]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+strip = "debuginfo"
+
 [profile.wasm-release.package]
 "*".opt-level = "z"
 gpui.opt-level = 3

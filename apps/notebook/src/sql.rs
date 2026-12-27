@@ -82,6 +82,9 @@ impl Source {
                 .await
                 .map_err(|err| err.to_string())?
                 .unwrap_or_else(|| Err("the query was cancelled".into())),
+            #[cfg(target_family = "wasm")]
+            Self::Local(_) => Err("There is no server to run queries on.".into()),
+            #[cfg(not(target_family = "wasm"))]
             Self::Local(db) => struc_con::tokio(move |_| local(db, query))
                 .join()
                 .await
@@ -116,6 +119,7 @@ async fn remote(addr: SocketAddr, query: String) -> Result<Rows, String> {
     Ok(rows)
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn local(db: Arc<DB>, query: String) -> Result<Rows, String> {
     let run = async {
         // One more than is kept, to know whether there were more.
@@ -171,6 +175,18 @@ pub(crate) mod tests {
         (dir, db)
     }
 
+    /// Serves `db` until the returned thread is cancelled.
+    pub(crate) fn serve(db: Arc<DB>) -> (SocketAddr, struc_con::Thread<Option<()>>) {
+        let any = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        let listener = stellarator::net::TcpListener::bind(any).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = metor_db::Server { listener, db };
+        let run = move || async move {
+            let _ = server.run().await;
+        };
+        (addr, struc_con::stellar(run))
+    }
+
     #[test]
     fn a_local_query_returns_its_rows() {
         let (_dir, db) = database(10);
@@ -184,22 +200,7 @@ pub(crate) mod tests {
     #[test]
     fn a_remote_query_matches_a_local_one() {
         let (_dir, db) = database(10);
-        let listener =
-            stellarator::net::TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let served = db.clone();
-        let server = struc_con::stellar(move || async move {
-            let listener = stellarator::net::TcpListener::bind(addr).unwrap();
-            let _ = metor_db::Server {
-                listener,
-                db: served,
-            }
-            .run()
-            .await;
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let (addr, server) = serve(db.clone());
         let query = "select * from adcs.rate order by time";
         let run = |source: Source, query: &str| {
             futures_lite::future::block_on(source.run(query.to_string()))

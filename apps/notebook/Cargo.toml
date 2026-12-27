@@ -8,22 +8,48 @@ publish = false
 
 [dependencies]
 arrow = { version = "54", features = ["ipc", "prettyprint"] }
-clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 futures-lite = "2"
 gpui.workspace = true
-metor-db = { path = "../../libs/db", features = ["sql"] }
+metor-db = { path = "../../libs/db", default-features = false }
+metor-fsw-3 = { path = "../../libs/metor-fsw-3", default-features = false, features = ["wasm"] }
 metor-gpui = { path = "../../libs/metor-gpui", features = ["syntax", "mermaid"] }
 metor-lang = { path = "../../libs/metor-lang" }
 metor-panel = { path = "../../libs/metor-panel" }
 metor-proto = { path = "../../libs/metor-proto" }
 metor-proto-stellar = { path = "../../libs/metor-proto/stellar" }
 metor-proto-wkt = { path = "../../libs/metor-proto/wkt" }
+# As metor-lang reads Python, whose crates promise no stability.
+ruff_python_ast = "=0.0.8"
+ruff_python_parser = "=0.0.8"
+ruff_text_size = "=0.0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlparser = { version = "0.54", features = ["visitor"] }
+stellarator = { path = "../../libs/stellarator" }
+web-time = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+clap = { version = "4", features = ["derive"] }
+# Queries on a database in this process. The browser can't build datafusion.
+metor-db = { path = "../../libs/db", features = ["sql"] }
 stellarator = { path = "../../libs/stellarator", features = ["tokio"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The browser entry point (src/web.rs).
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform.workspace = true
+js-sys = "0.3"
+tracing = "0.1"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "History",
+    "HtmlAnchorElement",
+    "Location",
+    "UrlSearchParams",
+    "Window",
+] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

@@ -55,7 +55,7 @@ impl Series {
 }
 
 /// The result ordered by its time column, with rows that have no time left out.
-fn by_time(rows: &Rows) -> Result<(Vec<Timestamp>, RecordBatch, usize), String> {
+pub(crate) fn by_time(rows: &Rows) -> Result<(Vec<Timestamp>, RecordBatch, usize), String> {
     let schema = rows.schema().ok_or("There are no rows to plot.")?;
     let batch = concat_batches(&schema, &rows.batches).map_err(|err| err.to_string())?;
     let time = schema
@@ -184,12 +184,16 @@ pub fn publish(rows: &Rows, db: &DB) -> Result<Published, String> {
     }
     Ok(Published {
         columns,
-        range: TimeRangeBehavior {
-            start: Offset::Fixed(*first),
-            // A lone sample still needs a range with some width.
-            end: Offset::Fixed(Timestamp(last.0.max(first.0 + 1))),
-        },
+        range: range(*first, *last),
     })
+}
+
+fn range(first: Timestamp, last: Timestamp) -> TimeRangeBehavior {
+    TimeRangeBehavior {
+        start: Offset::Fixed(first),
+        // A lone sample still needs a range with some width.
+        end: Offset::Fixed(Timestamp(last.0.max(first.0 + 1))),
+    }
 }
 
 /// A plot's config as the notebook stores it: empty for one that was never drawn.
@@ -224,6 +228,27 @@ pub fn all_lines(published: &Published, theme: &Theme) -> Result<String, String>
         traces: traces.map(|(ix, line)| trace(line, ix, theme)).collect(),
         ..PlotPanelConfig::default()
     })
+}
+
+/// The config of a plot that draws every line of each of `results`, which are written to `db`.
+pub fn figure(results: &[Rows], db: &DB, theme: &Theme) -> Result<String, String> {
+    let mut config = PlotPanelConfig::default();
+    for rows in results {
+        let published = publish(rows, db)?;
+        for line in published.lines() {
+            let columns = &mut published.columns.iter();
+            if let Some(column) = columns.find(|column| column.stored() == line.column) {
+                let mut trace = trace(&line, config.traces.len(), theme);
+                trace.component_id = column.component;
+                config.traces.push(trace);
+            }
+        }
+    }
+    config.traces.truncate(MAX_TRACES);
+    if let Some((first, last)) = crate::python::span(results) {
+        config.x_range = range(first, last).to_string();
+    }
+    print(&config)
 }
 
 /// The config that draws the stored `config` from this run.

@@ -46,6 +46,22 @@ panel-web:
 panel-web-serve *args: panel-web
   cargo run -p panel-tunnel -- --serve target/panel_web {{args}}
 
+# Build the notebook for the browser into target/notebook_web, as `panel-web` does the panel.
+# The `wasm-dev` profile builds much faster and makes a bigger, slower page. panel-tunnel sends
+# the gzipped module.
+notebook-web profile="wasm-release":
+  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" cargo build -p metor-notebook --bin metor-notebook --target wasm32-unknown-unknown --profile {{profile}}
+  wasm-bindgen --target web --out-dir target/notebook_web target/wasm32-unknown-unknown/{{profile}}/metor-notebook.wasm
+  cp apps/notebook/web/index.html target/notebook_web/
+  gzip -kf target/notebook_web/metor-notebook_bg.wasm
+
+# Serve the browser notebook and its TCP tunnel at http://127.0.0.1:2280/?connect=ip:port, where
+# the address is a metor-db's. To try it from another machine, forward the port with
+# `ssh -L 2280:127.0.0.1:2280 <this machine>`: plots need WebGPU, which browsers only offer on
+# localhost and over https.
+notebook-web-serve *args: (notebook-web "wasm-dev")
+  cargo run -p panel-tunnel -- --serve target/notebook_web {{args}}
+
 # Build the metor-gpui web gallery into target/web_gallery; serve that directory to try it.
 # Needs wasm-bindgen-cli at the version in Cargo.lock.
 gpui-gallery:

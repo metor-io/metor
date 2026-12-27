@@ -1,7 +1,8 @@
 //! A metor-db with a made-up satellite in it, to try the notebook on.
 //!
 //! `cargo run -p metor-notebook --example demo_server [ADDR]` serves ten minutes of history
-//! and then streams: `adcs.sensors` with `gyro_b` and `temp`, and `power.bus.voltage`.
+//! and then streams: `adcs.sensors` with `gyro_b` and `temp`, and `power.bus.voltage`. It also
+//! keeps a notebook called `example`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         live.push((component, value));
     }
+    let example = include_str!("example.py");
+    db.notebooks().put("example", example, None)?;
     println!("serving on {addr}");
     std::thread::spawn(move || {
         loop {
