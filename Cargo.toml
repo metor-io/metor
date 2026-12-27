@@ -41,6 +41,8 @@ members = [
     "libs/metor-gpui",
     "libs/metor-expr",
     "libs/metor-lang",
+    "libs/metor-notebook-doc",
+    "libs/metor-text",
     "examples/adcs-fsw3",
     "examples/adcs-fsw3/contracts",
     "examples/adcs-fsw3/systems/adcs",

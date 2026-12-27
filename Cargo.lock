@@ -9251,6 +9251,7 @@ dependencies = [
  "metor-fsw-3",
  "metor-gpui",
  "metor-lang",
+ "metor-notebook-doc",
  "metor-panel",
  "metor-proto",
  "metor-proto-stellar",
@@ -9268,6 +9269,13 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "web-time",
+]
+
+[[package]]
+name = "metor-notebook-doc"
+version = "0.14.2"
+dependencies = [
+ "fastrand",
 ]
 
 [[package]]
@@ -9458,6 +9466,16 @@ dependencies = [
  "rand_distr 0.5.1",
  "wgpu 30.0.1",
  "zerocopy",
+]
+
+[[package]]
+name = "metor-text"
+version = "0.14.2"
+dependencies = [
+ "postcard",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

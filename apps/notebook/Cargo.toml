@@ -15,6 +15,7 @@ metor-db = { path = "../../libs/db", default-features = false }
 metor-fsw-3 = { path = "../../libs/metor-fsw-3", default-features = false, features = ["wasm"] }
 metor-gpui = { path = "../../libs/metor-gpui", features = ["syntax", "mermaid"] }
 metor-lang = { path = "../../libs/metor-lang" }
+metor-notebook-doc = { path = "../../libs/metor-notebook-doc" }
 metor-panel = { path = "../../libs/metor-panel" }
 metor-proto = { path = "../../libs/metor-proto" }
 metor-proto-stellar = { path = "../../libs/metor-proto/stellar" }
