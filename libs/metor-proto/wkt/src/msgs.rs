@@ -1034,7 +1034,8 @@ pub const FEATURE_RANGE_FETCH: u64 = 1 << 2;
 pub const FEATURE_UNSEALED_HEAD: u64 = 1 << 3;
 
 /// [`DbInfoResp::features`] bit: the server keeps notebooks, and answers [`ListNotebooks`],
-/// [`GetNotebook`] and [`PutNotebook`]. A server without it would record them as telemetry.
+/// [`GetNotebook`], [`PutNotebook`] and [`MoveNotebook`]. A server without it would record them
+/// as telemetry.
 pub const FEATURE_NOTEBOOKS: u64 = 1 << 4;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
@@ -1323,6 +1324,39 @@ pub struct NotebookPut {
 
 impl Msg for NotebookPut {
     const ID: PacketId = short_id([224, 69]);
+}
+
+/// Renames or deletes a notebook, if nobody else changed it since the sender last read or wrote
+/// it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MoveNotebook {
+    pub name: String,
+    /// The new name; `None` deletes the notebook.
+    pub to: Option<String>,
+    /// The text the sender believes is there.
+    pub text: String,
+}
+
+impl Msg for MoveNotebook {
+    const ID: PacketId = short_id([224, 70]);
+}
+
+impl Request for MoveNotebook {
+    type Reply<B: IoBuf + Clone> = NotebookMoved;
+}
+
+/// The answer to [`MoveNotebook`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotebookMoved {
+    Done,
+    /// It has another text than the sender believes, and was left alone.
+    Changed,
+    /// There is already a notebook with the new name.
+    Taken,
+}
+
+impl Msg for NotebookMoved {
+    const ID: PacketId = short_id([224, 71]);
 }
 
 /// Durable summary of one sealed storage node. Defined here because it is
@@ -1620,6 +1654,8 @@ pub const NODE_PROTOCOL_MESSAGES: &[PacketId] = &[
     Notebook::ID,
     PutNotebook::ID,
     NotebookPut::ID,
+    MoveNotebook::ID,
+    NotebookMoved::ID,
 ];
 
 #[cfg(test)]

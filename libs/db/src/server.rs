@@ -594,6 +594,11 @@ pub(crate) async fn handle_packet<A: AsyncWrite + 'static>(
             let stored = db.notebooks().put(&name, &text, replaces.as_deref())?;
             tx.send_msg(&NotebookPut { stored }).await?;
         }
+        Packet::Msg(m) if m.id == MoveNotebook::ID => {
+            let MoveNotebook { name, to, text } = m.parse()?;
+            let moved = db.notebooks().rename(&name, to.as_deref(), &text)?;
+            tx.send_msg(&moved).await?;
+        }
         #[cfg(feature = "sql")]
         Packet::Msg(m) if m.id == SaveArchive::ID => {
             let SaveArchive { path, format } = m.parse()?;
