@@ -505,31 +505,36 @@ impl Cells {
         cells: &[usize],
         results: &BTreeSet<String>,
     ) -> Result<Vec<Read>, (usize, Fault)> {
-        let mut columns = Vec::new();
-        for cell in cells {
-            for item in self.statements(*cell) {
-                for (at, name) in &item.names {
-                    let of =
-                        |(range, ..): &&(Range<usize>, String, String)| range.start == at.start;
-                    if !results.contains(name) {
-                        continue;
-                    }
-                    match item.attributes.iter().find(of) {
-                        Some((_, _, column)) => columns.push(Read {
-                            cell: *cell,
-                            at: at.start,
-                            result: name.clone(),
-                            column: column.clone(),
-                        }),
-                        None => {
-                            let message = format!("use one of its columns, as in `{name}.time`");
-                            return Err((*cell, fault(at.start, message)));
-                        }
+        self.reads(cells, results).collect()
+    }
+
+    /// Each place where the statements of `cells` use one of `results`.
+    pub fn reads(
+        &self,
+        cells: &[usize],
+        results: &BTreeSet<String>,
+    ) -> impl Iterator<Item = Result<Read, (usize, Fault)>> {
+        let items = cells
+            .iter()
+            .flat_map(|cell| self.statements(*cell).map(move |item| (*cell, item)));
+        items.flat_map(move |(cell, item)| {
+            let names = item.names.iter().filter(|(_, name)| results.contains(name));
+            names.map(move |(at, name)| {
+                let mut attributes = item.attributes.iter();
+                match attributes.find(|(range, ..)| range.start == at.start) {
+                    Some((_, _, column)) => Ok(Read {
+                        cell,
+                        at: at.start,
+                        result: name.clone(),
+                        column: column.clone(),
+                    }),
+                    None => {
+                        let message = format!("use one of its columns, as in `{name}.time`");
+                        Err((cell, fault(at.start, message)))
                     }
                 }
-            }
-        }
-        Ok(columns)
+            })
+        })
     }
 
     /// The text of the definitions that `names` use, directly or through others.
@@ -734,6 +739,11 @@ pub fn joined(result: &str, column: &str) -> String {
 /// The function that runs a cell.
 pub fn entry(cell: usize) -> String {
     format!("_run{JOINT}{cell}")
+}
+
+/// The name as written, and what it belongs to, if `name` was changed for the module.
+pub fn owner(name: &str) -> Option<(&str, &str)> {
+    name.split_once(JOINT)
 }
 
 /// Puts the names in a compiler's message back as they were written.

@@ -1,5 +1,6 @@
 //! Draws a notebook and edits it.
 
+mod complete;
 mod python;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use metor_panel::views::dashboard::{WidgetKind, WidgetLive, WidgetRegistry};
 use metor_panel::{Session, temporal};
 use web_time::Instant;
 
+use self::complete::{Cause, Typing};
 use self::python::{Drawn, Runner};
 use crate::chart::{self, Published};
 use crate::document::{Cell, CellId, Content, Document, Edit};
@@ -283,6 +285,7 @@ pub struct NotebookView {
     /// Whether the Python cells changed since the last check began.
     stale: bool,
     runner: Runner,
+    typing: Typing,
     inspector: Option<Entity<Inspector>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -359,6 +362,7 @@ impl NotebookView {
             python: Some(Python::default()),
             stale: false,
             runner: Runner::default(),
+            typing: Typing::default(),
             inspector: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -489,6 +493,7 @@ impl NotebookView {
             || active.any(|active| active.status() == ConnectionStatus::Connected);
         if ready && !self.opened && self.opening.is_none() {
             self.opened = true;
+            self.fetch_catalog(cx);
             self.run_all(cx);
         }
     }
@@ -786,15 +791,21 @@ impl NotebookView {
         };
         let edits = editor.field.take_edits();
         let before = self.document.cell(id).and_then(|c| c.content.text());
+        let mut cause = Cause::Moved;
         if let Some(before) = before
             && before != editor.field.text
         {
+            let last = editor.field.text[..editor.field.cursor].chars().next_back();
+            if last.is_some_and(|c| editor.field.text.len() == before.len() + c.len_utf8()) {
+                cause = Cause::Typed;
+            }
             let cursor = edits.first().map_or(before.len(), |edit| edit.range.end);
             cell.history
                 .record(before, cursor.min(before.len()), Instant::now());
             let text = editor.field.text.clone();
             self.set_text(id, text, cx);
         }
+        self.suggest(cause, cx);
         cx.notify();
     }
 
@@ -850,6 +861,7 @@ impl NotebookView {
         cx.spawn(async move |this, cx| {
             let (python, checked) = check.await;
             let _ = this.update(cx, |view, cx| {
+                view.typing.replays = python.replays.clone();
                 view.python = Some(python);
                 for (id, checked) in checked {
                     if let Some(cell) = view.cells.get_mut(&id) {
@@ -940,6 +952,14 @@ impl NotebookView {
         }
     }
 
+    /// The database that queries run on.
+    fn source(&self) -> Source {
+        match self.server {
+            Some(addr) => Source::Remote(addr),
+            None => Source::Local(self.session.db().clone()),
+        }
+    }
+
     /// Runs a cell's committed query.
     fn run(&mut self, id: CellId, cx: &mut Context<Self>) {
         let Some(Content::Sql { name, .. }) = self.document.cell(id).map(|c| &c.content) else {
@@ -952,6 +972,7 @@ impl NotebookView {
             .into_keys()
             .map(|name| (name, String::new()))
             .collect();
+        let source = self.source();
         let Some(cell) = self.cells.get_mut(&id) else {
             return;
         };
@@ -981,10 +1002,6 @@ impl NotebookView {
                 };
                 return self.answered(id, cx);
             }
-        };
-        let source = match self.server {
-            Some(addr) => Source::Remote(addr),
-            None => Source::Local(self.session.db().clone()),
         };
         let started = Instant::now();
         let query = source.run(query);
@@ -1604,6 +1621,11 @@ impl NotebookView {
             cx.notify();
             return;
         }
+        if self.completion_key(event, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         match keystroke.key.as_str() {
             "s" if primary
                 && (mods.shift
@@ -1614,7 +1636,10 @@ impl NotebookView {
             }
             "s" if primary => self.save(cx),
             "enter" if primary || mods.shift => match self.active {
-                Some(id) => self.commit(id, cx),
+                Some(id) => {
+                    self.typing.close();
+                    self.commit(id, cx);
+                }
                 None => return,
             },
             "z" if primary => self.undo(!mods.shift, cx),
@@ -1791,7 +1816,13 @@ impl NotebookView {
             .into_any_element()
     }
 
-    fn render_cell(&self, cell: &Cell, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_cell(
+        &self,
+        cell: &Cell,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = cell.id;
         let Some(live) = self.cells.get(&id) else {
             return div().into_any_element();
@@ -1931,6 +1962,10 @@ impl NotebookView {
                         .into_any_element()
                 }
             };
+            let mut text = div().relative().child(text);
+            if active {
+                text = text.children(self.render_typing(editor, window, cx));
+            }
             body = body.child(div().w_full().px(px(CELL_PAD_X)).pb(px(10.0)).child(text));
         }
         match &cell.content {
@@ -2116,11 +2151,12 @@ fn render_answer(answer: &Answer, running: bool, theme: &Theme) -> AnyElement {
 
 impl Render for NotebookView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_cursor(cx);
         let theme = theme(cx);
         let document = self.document.clone();
         let mut rows: Vec<Vec<AnyElement>> = Vec::new();
         for cell in document.cells() {
-            let drawn = self.render_cell(cell, &theme, cx);
+            let drawn = self.render_cell(cell, &theme, window, cx);
             match rows.last_mut() {
                 Some(row) if cell.beside => row.push(drawn),
                 _ => rows.push(vec![drawn]),

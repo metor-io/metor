@@ -27,7 +27,7 @@ use crate::convert;
 use crate::document::CellId;
 use crate::sql::Rows;
 
-const MODULE: &str = "notebook";
+pub(crate) const MODULE: &str = "notebook";
 /// What a cell can use. It takes a few seconds, more in a browser.
 const FUEL: u64 = 1_000_000_000;
 /// The most log lines a cell or a replay keeps.
@@ -37,10 +37,10 @@ const TURN: Duration = Duration::from_millis(30);
 
 /// What cells can use beside metor-lang. `_begin` marks where a cell's own statements start,
 /// after those of the cells it uses.
-const PLOT: &str = "@message
+pub(crate) const PLOT: &str = "@message
 def plot[T](x: Slice[Timestamp], y: Slice[T], /, *, label: str = \"\", chart: str = \"\") -> None: ...
 ";
-const BEGIN: &str = "_begin";
+pub(crate) const BEGIN: &str = "_begin";
 
 /// A result that isn't from Python: its rows, or why there are none.
 pub type Results = BTreeMap<String, Result<Arc<Rows>, String>>;
@@ -145,10 +145,12 @@ pub struct Python {
     compiler: Compiler,
     replayed: Ranked<String, (Key, Arc<Replayed>)>,
     ran: Ranked<CellId, (Key, Arc<Ran>)>,
+    /// The columns of each replay's result, as last known.
+    pub replays: Schemas,
 }
 
 /// A result by the types of its columns.
-type Schemas = BTreeMap<String, SchemaRef>;
+pub type Schemas = BTreeMap<String, SchemaRef>;
 
 /// The cells, read and compiled as far as they could be.
 struct Compiled<'a> {
@@ -206,6 +208,9 @@ impl Python {
     ) -> HashMap<CellId, Checked> {
         let mut compiled = self.define(cells, results);
         if compiled.defined.is_some() {
+            let replays = compiled.replays.iter().map(|(_, plan)| &plan.call.name);
+            let schemas = replays.map(|name| (name.clone(), compiled.schemas[name].clone()));
+            self.replays = schemas.collect();
             let errors = self.assemble(&compiled, &BTreeSet::new()).errors;
             compiled.blame(errors);
         }
