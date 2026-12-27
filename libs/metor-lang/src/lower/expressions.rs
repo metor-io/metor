@@ -2,7 +2,7 @@
 
 use super::arrays::{element_of, place};
 use super::*;
-use crate::db::{MATH_CONSTANTS, Project, defs};
+use crate::db::MATH_CONSTANTS;
 use crate::mir::{Arg, Callee};
 use crate::types::{MAX_LEN, count, is_quat};
 
@@ -41,6 +41,7 @@ impl<'db> Lower<'db> {
         match &e.kind {
             ExprKind::Error => Value::error(),
             ExprKind::None => Value::none(),
+            ExprKind::Bytes(bytes) => self.byte_literal(bytes, want, to, e.span),
             ExprKind::Str(_) => self.error(e.span, "text can only be logged"),
             ExprKind::Bool(value) => Value::scalar(Ty::Bool, bool_(*value)),
             ExprKind::Int(value) => self.int_literal(*value, want, e.span),
@@ -512,9 +513,7 @@ impl<'db> Lower<'db> {
             }
             _ => return None,
         };
-        let prelude = Project::get(self.db).prelude(self.db);
-        let mut defs = defs(self.db, prelude).iter();
-        let def = *defs.find(|def| def.name(self.db) == name)?;
+        let def = self.prelude(name);
         let to = self.target(&right.ty, to);
         self.out.push(Stmt::Call {
             to: Some(to.clone()),
@@ -604,10 +603,23 @@ impl<'db> Lower<'db> {
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return Value::error();
         }
+        let ordered = !matches!(op, CompareOp::Eq | CompareOp::Ne);
+        // Arrays have to be of one length, so they compare as any others do.
+        let is_array = |ty: &Ty<'db>| matches!(ty, Ty::Array(..));
+        if !ordered
+            && !(is_array(&left.ty) && is_array(&right.ty))
+            && self.is_bytes(&left.ty)
+            && self.is_bytes(&right.ty)
+        {
+            let Some(same) = self.same_bytes(left, right, [a.span, b.span]) else {
+                return Value::error();
+            };
+            let same = if op == CompareOp::Eq { same } else { not(same) };
+            return Value::scalar(Ty::Bool, same);
+        }
         if left.ty != right.ty {
             return self.mismatch(span, &left.ty, &right.ty);
         }
-        let ordered = !matches!(op, CompareOp::Eq | CompareOp::Ne);
         let numeric = matches!(left.ty, Ty::Int(_) | Ty::Float(_) | Ty::Timestamp);
         match (left.kind, right.kind) {
             (Kind::Scalar(a), Kind::Scalar(b)) if numeric || !ordered => {

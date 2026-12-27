@@ -32,3 +32,6 @@ class Iterator[T](Protocol):
 
 class Iterable[T](Protocol):
     def __iter__(self) -> Iterator[T]: ...
+
+class Sequence[T](Array[Any, *tuple[Any, ...]], FixedList[Any, Any]):
+    """What ty lets a literal `b".."` be, besides `bytes`."""

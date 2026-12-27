@@ -139,7 +139,13 @@ def extern[F: Callable[..., object]](name: str, /) -> Callable[[F], F]: ...
 
 # Sequences
 
-class Slice[T]:
+class _Searched:
+    def startswith(self: _Bytes, prefix: _Bytes, /) -> bool: ...
+    def endswith(self: _Bytes, suffix: _Bytes, /) -> bool: ...
+    def find(self: _Bytes, part: _Bytes, /) -> usize | None: ...
+    def strip(self: _Bytes, chars: _Bytes = ..., /) -> Slice[u8]: ...
+
+class Slice[T](_Searched):
     """A borrowed view of contiguous `T`s. Cannot be stored."""
 
     @overload
@@ -151,7 +157,9 @@ class Slice[T]:
 
 class slice[A, B, C]: ...
 
-class Array[T, *S]:
+type _Bytes = Slice[u8] | Array[u8, Any]
+
+class Array[T, *S](_Searched):
     """Elements of one type, stored row by row, with a size for each dimension.
 
     `+ - * /` work on each element, and repeat a side whose size is 1 or
@@ -242,7 +250,8 @@ class dict[K, V]: ...
 class str:
     def split(self, sep: str, /) -> list[str]: ...
 
-class bytes(Slice[u8]): ...
+class bytes(Array[u8, Any], FixedList[u8, Any]):
+    """What a `b".."` that is not in place of another type is to ty."""
 
 class range:
     def __new__(cls, n: usize, /) -> Self: ...

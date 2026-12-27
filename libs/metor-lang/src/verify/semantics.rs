@@ -121,6 +121,8 @@ pub(super) trait Machine<'db>: Sized {
     ) -> Eval<'db, Self>;
 
     fn site(&mut self, site: &Site) -> Self::Value;
+    /// The address of bytes that nothing changes.
+    fn data(&mut self, bytes: &[u8]) -> Self::Value;
     /// The log's address.
     fn log(&mut self) -> Self::Value;
     fn call(
@@ -327,6 +329,7 @@ pub(super) fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
             }
         }
         ExprKind::Address(place) => address(m, place)?,
+        ExprKind::Data(bytes) => m.data(bytes),
         ExprKind::NotNull(local) => {
             let (at, null) = (base(m, *local)?, m.constant(ADDRESS, 0));
             let is_null = m.prim(Prim::Eq, &[at, null]);

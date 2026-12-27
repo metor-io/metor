@@ -96,6 +96,8 @@ pub(super) struct Module {
     pub functions: Vec<Function>,
     /// Those without a body.
     pub declared: HashSet<String>,
+    /// Private constants, which nothing else can name or change.
+    pub constants: HashMap<String, Vec<u8>>,
 }
 
 pub(super) fn parse(text: &str) -> Result<Module, String> {
@@ -119,7 +121,11 @@ pub(super) fn parse(text: &str) -> Result<Module, String> {
         let word = text.split(' ').next().unwrap_or_default();
         match word {
             "" | ";" | "source_filename" | "target" | "attributes" => {}
-            _ if text.starts_with('@') => {}
+            _ if text.starts_with('@') => {
+                if let Some((name, bytes)) = constant(text)? {
+                    module.constants.insert(name, bytes);
+                }
+            }
             "declare" => {
                 let mut line = Line::new(text)?;
                 while !line.peek().starts_with('@') {
@@ -145,6 +151,45 @@ pub(super) fn parse(text: &str) -> Result<Module, String> {
         }
     }
     Ok(module)
+}
+
+/// Reads `@name = private constant [N x i8] c"..", align 1`, or skips a global
+/// that is not private.
+fn constant(text: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+    let bad = || format!("the constant `{text}` is not known");
+    let Some((name, rest)) = text.split_once(" = private constant [") else {
+        return Ok(None);
+    };
+    let name = Line::new(name)?.name('@')?;
+    let (len, rest) = rest.split_once(" x i8] ").ok_or_else(bad)?;
+    let len: usize = len.parse().map_err(|_| bad())?;
+    let value = rest.strip_suffix(", align 1").ok_or_else(bad)?;
+    if value == "zeroinitializer" {
+        return Ok(Some((name, vec![0; len])));
+    }
+    let value = value.strip_prefix("c\"").and_then(|s| s.strip_suffix('"'));
+    let mut left = value.ok_or_else(bad)?.as_bytes();
+    let mut bytes = Vec::with_capacity(len);
+    while let [first, rest @ ..] = left {
+        left = rest;
+        if *first != b'\\' {
+            bytes.push(*first);
+            continue;
+        }
+        if let [b'\\', rest @ ..] = left {
+            bytes.push(b'\\');
+            left = rest;
+            continue;
+        }
+        let (digits, rest) = left.split_at_checked(2).ok_or_else(bad)?;
+        let digits = std::str::from_utf8(digits).map_err(|_| bad())?;
+        bytes.push(u8::from_str_radix(digits, 16).map_err(|_| bad())?);
+        left = rest;
+    }
+    if bytes.len() != len {
+        return Err(bad());
+    }
+    Ok(Some((name, bytes)))
 }
 
 type Groups = HashMap<String, Vec<String>>;

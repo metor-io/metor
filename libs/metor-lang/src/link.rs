@@ -98,6 +98,9 @@ struct Linker<'db> {
     /// Libraries' data by library and index there, and where it goes.
     data: Vec<(u32, u32, u32)>,
     addresses: HashMap<(u32, u32), u32>,
+    /// Constants in functions, and where they go.
+    constants: Vec<(&'db [u8], u32)>,
+    constant_addresses: HashMap<&'db [u8], u32>,
     /// Where the next data can go.
     end: u32,
 }
@@ -116,6 +119,8 @@ impl Default for Linker<'_> {
             pointers: Vec::new(),
             data: Vec::new(),
             addresses: HashMap::new(),
+            constants: Vec::new(),
+            constant_addresses: HashMap::new(),
             end: FIRST_ADDRESS,
         }
     }
@@ -221,6 +226,20 @@ impl<'db> Linker<'db> {
         address
     }
 
+    fn constant(&mut self, bytes: &'db [u8]) -> u32 {
+        if let Some(address) = self.constant_addresses.get(bytes) {
+            return *address;
+        }
+        let address = self.end;
+        self.end = u32::try_from(bytes.len())
+            .ok()
+            .and_then(|len| address.checked_add(len))
+            .expect("constant address overflow");
+        self.constant_addresses.insert(bytes, address);
+        self.constants.push((bytes, address));
+        address
+    }
+
     /// Describes a system, and exports what a host needs to run a system: `NAME.init(state)`,
     /// `NAME.params(params)`, and `NAME.step`.
     fn system(&mut self, db: &'db dyn Database, def: Def<'db>) {
@@ -295,6 +314,9 @@ impl<'db> Linker<'db> {
                         fill(&mut bytes, *gap, Form::Signed, self.sites.len() as u32);
                         self.sites.push(log_site(db, def, site));
                     }
+                    for (gap, constant) in &code.data {
+                        fill(&mut bytes, *gap, Form::Signed, self.constant(constant));
+                    }
                     let mut function = Function::new_with_locals_types(locals);
                     function.raw(bytes);
                     section.function(&function);
@@ -302,7 +324,12 @@ impl<'db> Linker<'db> {
             }
             next += 1;
         }
-        let heap = if self.sites.is_empty() && self.data.is_empty() {
+        for (bytes, address) in &self.constants {
+            let at = ConstExpr::i32_const(address.cast_signed());
+            data.active(0, &at, bytes.iter().copied());
+        }
+        let no_data = self.data.is_empty() && self.constants.is_empty();
+        let heap = if self.sites.is_empty() && no_data {
             STACK
         } else {
             self.end.next_multiple_of(16)

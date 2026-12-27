@@ -85,6 +85,9 @@ pub(crate) enum ExprKind {
     Bool(bool),
     Load(Place),
     Address(Place),
+    /// The address of these bytes, which nothing can change. There is at least
+    /// one.
+    Data(Vec<u8>),
     /// Whether a pointer local is not null.
     NotNull(u32),
     Neg(Expr),

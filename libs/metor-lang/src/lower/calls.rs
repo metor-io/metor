@@ -1,5 +1,6 @@
 //! Lowers calls, and what they build.
 
+use super::text::BYTES_METHODS;
 use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, Instance, math_name, resolve};
@@ -228,6 +229,17 @@ impl<'db> Lower<'db> {
         let before = self.events.len();
         let receiver = self.loc(base);
         match &receiver.value.ty {
+            ty if BYTES_METHODS.contains(&name) && self.is_bytes(ty) => {
+                let def = self.prelude(&format!("_Bytes.{name}"));
+                self.invoke(
+                    def,
+                    Some((receiver, base.span, before)),
+                    args,
+                    span,
+                    want,
+                    to,
+                )
+            }
             Ty::Struct(class) => {
                 let method = format!("{}.{name}", class.name(self.db));
                 match resolve(self.db, class.file(self.db), method) {
@@ -286,7 +298,13 @@ impl<'db> Lower<'db> {
             && let Some((this, rest)) = params.split_first()
         {
             params = rest;
-            self.pass_place(&mut call, receiver, this, at, before);
+            if let Ty::Slice(_) = this.ty {
+                if let Some(view) = self.coerce_at(receiver.value, &this.ty, at, before) {
+                    self.pass_view(&mut call, view);
+                }
+            } else {
+                self.pass_place(&mut call, receiver, this, at, before);
+            }
         }
         self.pass_all(&mut call, def, params, args, span);
         self.finish_args(&mut call, span);
@@ -452,11 +470,8 @@ impl<'db> Lower<'db> {
             return;
         }
         if let Ty::Slice(_) = ty {
-            if let Some(View { at, len, root }) = self.view(arg, ty) {
-                let at = Arg::Value(expr(Scalar::Address, M::Address(at)));
-                call.passed.push((at, self.mark(), None));
-                call.passed.push((Arg::Value(len), self.mark(), None));
-                call.holders.push(root);
+            if let Some(view) = self.view(arg, ty) {
+                self.pass_view(call, view);
             }
             return;
         }
@@ -475,6 +490,13 @@ impl<'db> Lower<'db> {
             self.pass_borrowed(call, value, ty, arg.span, before);
         }
         self.destination = outer;
+    }
+
+    fn pass_view(&mut self, call: &mut Call<'db>, view: View) {
+        let at = Arg::Value(expr(Scalar::Address, M::Address(view.at)));
+        call.passed.push((at, self.mark(), None));
+        call.passed.push((Arg::Value(view.len), self.mark(), None));
+        call.holders.push(view.root);
     }
 
     /// Passes a place to a `Mut` parameter, or to any `self`.

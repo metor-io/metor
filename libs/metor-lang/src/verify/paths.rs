@@ -323,6 +323,11 @@ impl<'db> Walk<'_, 'db> {
     }
 }
 
+/// The address of a constant, which its bytes identify.
+pub(super) fn data(terms: &mut Terms, bytes: &[u8]) -> Term {
+    terms.symbol(format!("data{bytes:?}"), Sort::Bits(ADDRESS))
+}
+
 impl<'db> Machine<'db> for Walk<'_, 'db> {
     type Value = Term;
     type Halt = Dead;
@@ -434,6 +439,10 @@ impl<'db> Machine<'db> for Walk<'_, 'db> {
     fn site(&mut self, site: &Site) -> Term {
         let number = self.sites[&std::ptr::from_ref(site)];
         self.terms.constant(32, number)
+    }
+
+    fn data(&mut self, bytes: &[u8]) -> Term {
+        data(self.terms, bytes)
     }
 
     fn log(&mut self) -> Term {

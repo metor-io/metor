@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ir::{Block, Function, Instruction, Module, Operand, Passed, Type};
-use super::paths::{Behavior, End, Exit, Read, State, merge, slot, start, stored};
+use super::paths::{self, Behavior, End, Exit, Read, State, merge, slot, start, stored};
 use super::semantics::{ADDRESS, Prim, width};
 use super::terms::{Effect, Function as F, Node, Sort, Term, Terms};
 use crate::llvm::LOOP;
@@ -240,7 +240,10 @@ impl Walk<'_, '_> {
     fn operand(&mut self, state: &State, operand: &Operand) -> Result<Term, String> {
         match operand {
             Operand::Constant { bits, value } => Ok(self.terms.constant(*bits, *value)),
-            Operand::Global(name) => Err(format!("`{name}` is used as a value")),
+            Operand::Global(name) => match self.context.module.constants.get(name) {
+                Some(bytes) => Ok(paths::data(self.terms, bytes)),
+                None => Err(format!("`{name}` is used as a value")),
+            },
             Operand::Poison => Err("it uses poison".into()),
             Operand::Register(name) => {
                 if let Some(value) = self.fixed.get(name) {

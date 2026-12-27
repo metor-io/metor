@@ -58,6 +58,7 @@ pub(crate) enum ExprKind {
     Bool(bool),
     /// Text, which can only be logged.
     Str(String),
+    Bytes(Vec<u8>),
     None,
     Name(String),
     Attr(Box<Expr>, String),
@@ -989,6 +990,7 @@ impl Lower {
             },
             ast::Expr::BooleanLiteral(b) => ExprKind::Bool(b.value),
             ast::Expr::StringLiteral(s) => ExprKind::Str(s.value.to_str().into()),
+            ast::Expr::BytesLiteral(b) => ExprKind::Bytes(b.value.bytes().collect()),
             ast::Expr::FString(_) => {
                 let message = "text is not formatted here; log values by name, as in \
                                `log.info(\"spinning\", rate=rate)`";

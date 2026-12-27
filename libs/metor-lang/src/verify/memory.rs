@@ -6,7 +6,7 @@
 //! Tree Borrows: borrows form a tree, and conflicting accesses invalidate
 //! sibling borrows unless a live call holds a protector on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What a sound program never does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +74,8 @@ struct Value {
     origins: BTreeMap<u64, Origin>,
     borrows: Vec<Borrow>,
     live: bool,
+    /// Nothing can change it.
+    constant: bool,
 }
 
 /// Every value there is or was.
@@ -83,6 +85,8 @@ pub(super) struct Memory {
     borrows: u32,
     /// Where the next value goes.
     next: u64,
+    /// Values that nothing can change, by what they hold.
+    constants: HashMap<Vec<u8>, Address>,
 }
 
 /// The bytes around a value that belong to nothing.
@@ -102,6 +106,7 @@ impl Memory {
             origins: BTreeMap::new(),
             borrows: Vec::new(),
             live: true,
+            constant: false,
         });
         Address {
             at: base,
@@ -139,6 +144,9 @@ impl Memory {
         let name = &value.name;
         if !value.live {
             return fault(format!("{name} is used after its call ended"));
+        }
+        if value.constant && kind == Access::Exclusive {
+            return fault(format!("{name} is changed"));
         }
         let start = address.at.wrapping_sub(value.base);
         let end = start.checked_add(size);
@@ -293,6 +301,20 @@ impl Memory {
         value.written[at..at + bytes.len()].fill(true);
         value.drop_origins(at as u64, size);
         Ok(())
+    }
+
+    /// Where a value that holds `bytes` and never changes is.
+    pub(super) fn constant(&mut self, bytes: &[u8]) -> Address {
+        if let Some(address) = self.constants.get(bytes) {
+            return *address;
+        }
+        let address = self.make("a constant", bytes.len() as u32);
+        self.fill(address, bytes).expect("newly allocated block");
+        if let Some(origin) = address.origin {
+            self.values[origin.value as usize].constant = true;
+        }
+        self.constants.insert(bytes.into(), address);
+        address
     }
 
     /// Bytes as a host sees them, or `None` for each byte that was never written.

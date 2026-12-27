@@ -76,6 +76,8 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 ```
 
 - An element can be any type that can be stored. An array of number arrays is an error that names the flat type, such as `Mat3` for three `Vec3`s.
+- `b"$GPGGA"` is an `Array[u8, Literal[6]]`, a `FixedList[u8, ..]`, or a `Slice[u8]`, whichever is wanted. As a `Slice` it borrows nothing, so a function can return it.
+- Anything that a `Slice[u8]` can view has `startswith`, `endswith`, `find`, and `strip`, and `==` compares two of them. `find` gives `usize | None`, where Python gives -1. `strip()` removes ASCII spaces, and `strip(b"*\r")` any of those bytes.
 - A list takes its type from where it is used, or else from the values in it. It must fill an `Array`. It may leave room in a `FixedList`.
 - With neither, literals are `i64`, or `f64` if one of them is a float: `x = [1, 2, 3]` is an `Array[i64, Literal[3]]`, and `y = 1` an `i64`. That is only a default, so in `[1, k]` an `f32` `k` makes both `f32`. Nothing converts later: passing `y` as an `i32` is an error. An empty list, `eye()`, and `zeros()` always need a type.
 - `[x] * n` repeats one `Copy` value a constant number of times.

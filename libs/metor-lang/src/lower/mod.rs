@@ -19,6 +19,7 @@ mod patterns;
 mod repl;
 mod sequences;
 mod statements;
+mod text;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -670,7 +671,7 @@ impl<'db> Lower<'db> {
     /// Whether a call could change what `value` is.
     fn reads_memory(&self, value: &mir::Expr) -> bool {
         match &*value.kind {
-            M::Int(_) | M::Float(_) | M::Bool(_) | M::NotNull(_) => false,
+            M::Int(_) | M::Float(_) | M::Bool(_) | M::Data(_) | M::NotNull(_) => false,
             M::Load(place) | M::Address(place) => {
                 !matches!(self.locals[place.local as usize], Local::Scalar(_))
             }

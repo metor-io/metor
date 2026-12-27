@@ -196,7 +196,7 @@ impl<'db> Lower<'db> {
         self.coerce_at(value, ty, span, before)
     }
 
-    fn coerce_at(
+    pub(super) fn coerce_at(
         &mut self,
         value: Value<'db>,
         ty: &Ty<'db>,

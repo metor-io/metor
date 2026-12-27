@@ -360,6 +360,7 @@ struct Backend<'ctx, 'db> {
     /// A name that two libraries export, which cannot be linked.
     clash: Option<String>,
     sites: Vec<LogSite>,
+    constants: HashMap<Vec<u8>, PointerValue<'ctx>>,
 }
 
 impl<'ctx, 'db> Backend<'ctx, 'db> {
@@ -391,6 +392,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             kernels: Vec::new(),
             clash: None,
             sites: Vec::new(),
+            constants: HashMap::new(),
         }
     }
 
@@ -431,6 +433,23 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
                 extends: self.extends,
             },
         })
+    }
+
+    /// The address of `bytes`, which the module has once.
+    fn constant(&mut self, bytes: &[u8]) -> PointerValue<'ctx> {
+        if let Some(address) = self.constants.get(bytes) {
+            return *address;
+        }
+        let value = self.context.const_string(bytes, false);
+        let name = format!("data.{}", self.constants.len());
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        global.set_alignment(1);
+        let address = global.as_pointer_value();
+        self.constants.insert(bytes.into(), address);
+        address
     }
 
     /// A scalar's type in a register.
@@ -1148,6 +1167,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
                 self.load(e.ty, at)?
             }
             ExprKind::Address(place) => self.address(place)?.into(),
+            ExprKind::Data(bytes) => self.backend.constant(bytes).into(),
             ExprKind::NotNull(local) => {
                 let address = self.base(*local)?;
                 self.builder.build_is_not_null(address, "")?.into()

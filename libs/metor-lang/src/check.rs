@@ -375,6 +375,7 @@ impl<'db> Checker<'_, 'db> {
                 self.place(place, 0)?;
                 is(e.ty == Scalar::Address)
             }
+            ExprKind::Data(bytes) => is(e.ty == Scalar::Address && !bytes.is_empty()),
             ExprKind::NotNull(local) => {
                 if self.local(*local)? != Local::Pointer {
                     return Err(format!("local {local} is no pointer"));

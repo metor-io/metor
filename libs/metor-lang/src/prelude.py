@@ -174,3 +174,55 @@ def _compose(a: Quat, b: Quat, /) -> Quat:
 def _rotate(q: Quat, v: Vec3, /) -> Vec3:
     turned = q * Quat(x=v[0], y=v[1], z=v[2], w=0.0) * q.inverse()
     return vec3(turned.x, turned.y, turned.z)
+
+
+@dataclass
+class _Bytes:
+    """The compiler calls these for `==` and for methods on bytes."""
+
+    @staticmethod
+    def same(a: Slice[u8], b: Slice[u8], /) -> bool:
+        if len(a) != len(b):
+            return False
+        for i in range(len(a)):
+            if a[i] != b[i]:
+                return False
+        return True
+
+    @staticmethod
+    def startswith(s: Slice[u8], prefix: Slice[u8], /) -> bool:
+        if len(prefix) > len(s):
+            return False
+        return _Bytes.same(s[: len(prefix)], prefix)
+
+    @staticmethod
+    def endswith(s: Slice[u8], suffix: Slice[u8], /) -> bool:
+        if len(suffix) > len(s):
+            return False
+        return _Bytes.same(s[len(s) - len(suffix) :], suffix)
+
+    @staticmethod
+    def find(s: Slice[u8], part: Slice[u8], /) -> usize | None:
+        if len(part) > len(s):
+            return None
+        for i in range(len(s) - len(part) + 1):
+            if _Bytes.same(s[i : i + len(part)], part):
+                return i
+        return None
+
+    @staticmethod
+    def has(chars: Slice[u8], c: u8, /) -> bool:
+        for other in chars:
+            if other == c:
+                return True
+        return False
+
+    @staticmethod
+    def strip(s: Slice[u8], chars: Slice[u8] = b" \t\n\r\x0b\x0c", /) -> Slice[u8]:
+        start: usize = 0
+        end = len(s)
+        while start < end and _Bytes.has(chars, s[start]):
+            start += 1
+        while start < end and _Bytes.has(chars, s[end - 1]):
+            end -= 1
+        return s[start:end]

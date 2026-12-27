@@ -531,6 +531,10 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
         Value::new(32, index.expect("the manifest has every site") as u64)
     }
 
+    fn data(&mut self, bytes: &[u8]) -> Value {
+        Value::address(self.memory.constant(bytes))
+    }
+
     fn log(&mut self) -> Value {
         Value::address(self.log)
     }

@@ -45,9 +45,11 @@ pub(crate) struct Code<'db> {
     pub calls: Vec<(usize, Callee<'db>)>,
     /// Where the gap for each log site's index is.
     pub sites: Vec<(usize, Site)>,
+    /// Where the gap for each constant's address is.
+    pub data: Vec<(usize, Vec<u8>)>,
 }
 
-/// The longest a function's or a log site's index can be.
+/// The longest a function's or a log site's index, or an address, can be.
 pub(crate) const CALL_GAP: usize = 5;
 
 /// A WASM value type.
@@ -128,6 +130,7 @@ struct Emitter<'a, 'db> {
     bytes: Vec<u8>,
     calls: Vec<(usize, Callee<'db>)>,
     sites: Vec<(usize, Site)>,
+    data: Vec<(usize, Vec<u8>)>,
     /// How many blocks are open.
     depth: u32,
     /// The depth inside each enclosing loop.
@@ -172,6 +175,7 @@ pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         bytes: Vec::new(),
         calls: Vec::new(),
         sites: Vec::new(),
+        data: Vec::new(),
         depth: 0,
         loops: Vec::new(),
     };
@@ -197,6 +201,7 @@ pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         bytes: emitter.bytes,
         calls: emitter.calls,
         sites: emitter.sites,
+        data: emitter.data,
     }
 }
 
@@ -587,6 +592,10 @@ impl<'db> Emitter<'_, 'db> {
                 }
             },
             ExprKind::Address(place) => self.push_address(place),
+            ExprKind::Data(bytes) => {
+                let gap = self.gap(I::I32Const(0));
+                self.data.push((gap, bytes.clone()));
+            }
             ExprKind::NotNull(local) => {
                 self.pointer(*local);
                 self.op(I::I32Const(0));
