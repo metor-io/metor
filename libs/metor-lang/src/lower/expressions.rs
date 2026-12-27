@@ -4,7 +4,7 @@ use super::arrays::{element_of, place};
 use super::*;
 use crate::db::{MATH_CONSTANTS, Project, defs};
 use crate::mir::{Arg, Callee};
-use crate::types::{count, is_quat};
+use crate::types::{MAX_LEN, count, is_quat};
 
 /// Expressions.
 impl<'db> Lower<'db> {
@@ -35,6 +35,9 @@ impl<'db> Lower<'db> {
         want: Option<&Ty<'db>>,
         to: Option<&Place>,
     ) -> Value<'db> {
+        if want.is_none() && is_list(e) {
+            return self.bare_list(e);
+        }
         match &e.kind {
             ExprKind::Error => Value::error(),
             ExprKind::None => Value::none(),
@@ -102,10 +105,10 @@ impl<'db> Lower<'db> {
                 let message = format!("expected `{}`, found an integer", ty.display(self.db));
                 self.error(span, message)
             }
-            None => self.error(
-                span,
-                "an integer needs a type here, as in `x: i32 = 0` or `i32(0)`",
-            ),
+            None => {
+                self.defaulted = true;
+                self.int_literal(value, Some(&Ty::Int(Int::I64)), span)
+            }
         }
     }
 
@@ -276,23 +279,41 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers both sides, letting a literal take the type of the other side's
-    /// elements, and `eye()` its whole type.
+    /// elements, and `eye()` its whole type. The sides of a product need not
+    /// have one shape, so there a list keeps its own.
     pub(super) fn sides(
         &mut self,
         a: &syntax::Expr,
         b: &syntax::Expr,
         want: Option<&Ty<'db>>,
+        product: bool,
     ) -> (Value<'db>, Value<'db>) {
         let element = |ty: &Ty<'db>| element_of(ty).clone();
         let (a_fills, b_fills) = (self.is_filler(a), self.is_filler(b));
         // Such as `2 * pi`, where neither side says which float it is.
         let numeral = self.is_literal(a) && self.is_literal(b);
+        let bare = |l: &Self, e| l.is_literal(e) || is_list(e);
+        if !numeral && bare(self, a) && bare(self, b) && (product || want.is_none()) {
+            let wanted = want.map(element).filter(Ty::is_number);
+            let element = wanted.unwrap_or_else(|| self.default_element(&[a, b]));
+            let hints = [a, b].map(|e| self.bare_type(e, &element));
+            let mut a = self.value(a, hints[0].as_ref(), None);
+            let mark = self.mark();
+            let b = self.value(b, hints[1].as_ref(), None);
+            self.settle(mark, &mut a);
+            return (a, b);
+        }
         let has_float = numeral && (self.has_float(a) || self.has_float(b));
-        let hint = |fills: bool, other: Option<&Ty<'db>>| match other {
-            _ if fills => {
-                let shaped = other.filter(|ty| matches!(ty, Ty::Array(..) | Ty::FixedList(..)));
-                shaped.or(want).cloned()
+        let hint = |l: &mut Self, e, fills: bool, other: Option<&Ty<'db>>| match other {
+            Some(other) if fills => {
+                let shaped = matches!(other, Ty::Array(..) | Ty::FixedList(..));
+                if shaped && !(product && is_list(e)) {
+                    return Some(other.clone());
+                }
+                let want = want.filter(|_| !product).cloned();
+                want.or_else(|| l.bare_type(e, element_of(other)))
             }
+            None if fills => want.filter(|_| !product).cloned(),
             Some(other) => Some(element(other)),
             None if b_fills => want.map(element),
             // In `k * v`, wanting an array says nothing about the scalar, unless
@@ -304,16 +325,112 @@ impl<'db> Lower<'db> {
             },
         };
         if (self.is_literal(a) || a_fills) && !self.is_literal(b) && !b_fills {
-            let b = self.value(b, hint(false, None).as_ref(), None);
-            let a = self.value(a, hint(a_fills, Some(&b.ty)).as_ref(), None);
+            let wanted = hint(self, b, false, None);
+            let b = self.value(b, wanted.as_ref(), None);
+            let wanted = hint(self, a, a_fills, Some(&b.ty));
+            let a = self.value(a, wanted.as_ref(), None);
             (a, b)
         } else {
-            let mut a = self.value(a, hint(a_fills, None).as_ref(), None);
+            let wanted = hint(self, a, a_fills, None);
+            let mut a = self.value(a, wanted.as_ref(), None);
             let mark = self.mark();
-            let b = self.value(b, hint(b_fills, Some(&a.ty)).as_ref(), None);
+            let wanted = hint(self, b, b_fills, Some(&a.ty));
+            let b = self.value(b, wanted.as_ref(), None);
             self.settle(mark, &mut a);
             (a, b)
         }
+    }
+
+    /// The type of literals that nothing else gives one: that of the first
+    /// value beside them that has its own, or else `f64` if there is a float
+    /// among them, or else `i64`.
+    pub(super) fn default_element(&mut self, all: &[&syntax::Expr]) -> Ty<'db> {
+        fn leaves<'a>(e: &'a syntax::Expr, all: &mut Vec<&'a syntax::Expr>) {
+            match &e.kind {
+                ExprKind::List(parts) => parts.iter().for_each(|part| leaves(part, all)),
+                ExprKind::Binary(BinaryOp::Mul, list, _) if is_list(list) => leaves(list, all),
+                ExprKind::Neg(inner) if is_list(inner) => leaves(inner, all),
+                _ => all.push(e),
+            }
+        }
+        let mut found = Vec::new();
+        all.iter().for_each(|e| leaves(e, &mut found));
+        let mut defaulted = None;
+        for e in &found {
+            if self.is_literal(e) || self.is_filler(e) {
+                continue;
+            }
+            match self.probe_all(e) {
+                (Ty::Error | Ty::None, _) => {}
+                (ty, false) => return element_of(&ty).clone(),
+                (ty, true) => defaulted = defaulted.or(Some(element_of(&ty).clone())),
+            }
+        }
+        self.defaulted = true;
+        let has_float = found.iter().any(|e| self.has_float(e));
+        match defaulted {
+            _ if has_float => F64,
+            Some(ty) => ty,
+            None => Ty::Int(Int::I64),
+        }
+    }
+
+    /// The type of `e`, a literal or a list, if its literals are `element`s.
+    pub(super) fn bare_type(&mut self, e: &syntax::Expr, element: &Ty<'db>) -> Option<Ty<'db>> {
+        let (part, len) = match &e.kind {
+            _ if self.is_literal(e) => return Some(element.clone()),
+            ExprKind::Neg(inner) if is_list(inner) => return self.bare_type(inner, element),
+            ExprKind::List(parts) => (parts.first()?, u32::try_from(parts.len()).ok()?),
+            ExprKind::Binary(BinaryOp::Mul, list, times) if is_list(list) => {
+                let ExprKind::List(parts) = &list.kind else {
+                    return None;
+                };
+                let usize_ = Ty::Int(Int::Usize);
+                let times = self.attempt(|l| l.scalar(times, &usize_));
+                let M::Int(times @ 1..) = *times.kind else {
+                    return None;
+                };
+                (parts.first()?, u32::try_from(times).ok()?)
+            }
+            _ => {
+                let ty = self.probe(e);
+                let stored = ty.is_scalar()
+                    || matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::FixedList(..));
+                return stored.then_some(ty);
+            }
+        };
+        let len = Dim::Known(len);
+        Some(match self.bare_type(part, element)? {
+            Ty::Array(element, dims) => Ty::Array(element, [vec![len], dims].concat()),
+            part => Ty::Array(Box::new(part), vec![len]),
+        })
+    }
+
+    /// Lowers a list that nothing gives a type.
+    fn bare_list(&mut self, e: &syntax::Expr) -> Value<'db> {
+        let element = self.default_element(&[e]);
+        let Some(ty) = self.bare_type(e, &element) else {
+            let before = self.errors.len();
+            // What is wrong with a part says more than that there is no type.
+            if let ExprKind::List(parts) = &e.kind {
+                for part in parts {
+                    self.value(part, None, None);
+                }
+            }
+            if self.errors.len() > before {
+                return Value::error();
+            }
+            return self.error(
+                e.span,
+                "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
+            );
+        };
+        if let Ty::Array(_, dims) = &ty
+            && count(dims).is_some_and(|n| n > MAX_LEN)
+        {
+            return self.error(e.span, format!("an array holds at most {MAX_LEN} elements"));
+        }
+        self.value(e, Some(&ty), None)
     }
 
     pub(super) fn binary(
@@ -328,7 +445,7 @@ impl<'db> Lower<'db> {
         if let (BinaryOp::Mul, ExprKind::List(parts)) = (op, &a.kind) {
             return self.repeat(parts, b, want, to, span);
         }
-        let (left, right) = self.sides(a, b, want);
+        let (left, right) = self.sides(a, b, want, op == BinaryOp::MatMul);
         self.binary_values(op, left, right, span, want, to)
     }
 
@@ -483,7 +600,7 @@ impl<'db> Lower<'db> {
         b: &syntax::Expr,
         span: Span,
     ) -> Value<'db> {
-        let (left, right) = self.sides(a, b, None);
+        let (left, right) = self.sides(a, b, None, false);
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return Value::error();
         }
@@ -629,6 +746,20 @@ impl<'db> Lower<'db> {
         }
         let cond = self.condition(test);
         let before = self.flow.clone();
+        let bare = |l: &Self, e| l.is_literal(e) || is_list(e);
+        let mut settled = None;
+        if want.is_none() && bare(self, then) {
+            self.assume(test, false);
+            settled = match bare(self, orelse) {
+                true => {
+                    let element = self.default_element(&[then, orelse]);
+                    self.bare_type(then, &element)
+                }
+                false => Some(self.probe(orelse)).filter(|ty| !matches!(ty, Ty::Error | Ty::None)),
+            };
+            self.flow = before.clone();
+        }
+        let want = want.or(settled.as_ref());
         self.assume(test, true);
         let (a, mut a_stmts) = self.aside(|l| l.value(then, want, None));
         self.flow = before.clone();
@@ -705,5 +836,15 @@ fn fold_int(op: Op, a: i128, b: i128) -> Option<i128> {
         Op::Or => Some(a | b),
         Op::Xor => Some(a ^ b),
         Op::Div | Op::Min | Op::Max => None,
+    }
+}
+
+/// Whether `e` is written as a list, such as `[1, 2]`, `[0] * 4`, or `-[1, 2]`.
+pub(super) fn is_list(e: &syntax::Expr) -> bool {
+    match &e.kind {
+        ExprKind::List(_) => true,
+        ExprKind::Binary(BinaryOp::Mul, list, _) => matches!(list.kind, ExprKind::List(_)),
+        ExprKind::Neg(inner) => is_list(inner),
+        _ => false,
     }
 }

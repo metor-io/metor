@@ -250,10 +250,7 @@ fn bad_calls_are_refused() {
         ("norm(v, v)", "too many arguments"),
         ("norm(missing)", "nothing is named `missing`"),
         ("made()", "nothing here says what `N` is in `made`"),
-        (
-            "twice(1)",
-            "an integer needs a type here, as in `x: i32 = 0` or `i32(0)`",
-        ),
+        ("twice(1)", "`twice` works on `i32` or `f64`, not on `i64`"),
         (
             "twice(True)",
             "`twice` works on `i32` or `f64`, not on `bool`",

@@ -17,13 +17,8 @@ impl<'db> Lower<'db> {
             ("_repl_mark", _) => return Some(self.log_call("debug", args, span)),
             _ => return None,
         };
-        // A literal has no type of its own.
-        let want = self.is_literal(value).then(|| match self.has_float(value) {
-            true => F64,
-            false => Ty::Int(Int::I64),
-        });
         let at = value.span;
-        let value = self.value(value, want.as_ref(), None);
+        let value = self.value(value, None, None);
         if let Some(path) = &value.path {
             self.events.push(Event::Read(path.clone(), at));
         }

@@ -50,9 +50,7 @@ impl<'db> Lower<'db> {
                 names.push((name.clone(), Some(text.clone())));
                 continue;
             }
-            // An integer literal has no type of its own.
-            let want = self.is_literal(&arg.value).then_some(Ty::Int(Int::I64));
-            let mut value = self.value(&arg.value, want.as_ref(), None);
+            let mut value = self.value(&arg.value, None, None);
             let short = match &value.ty {
                 Ty::Struct(def) => is_quat(self.db, *def),
                 ty => ty.numbers().is_some_and(|(_, dims)| {

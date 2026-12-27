@@ -459,7 +459,9 @@ struct Lower<'db> {
     #[cfg(feature = "repl")]
     shown: Option<Ty<'db>>,
     /// What `probe` found, by where the expression is in memory.
-    probed: HashMap<(usize, Span), Ty<'db>>,
+    probed: HashMap<(usize, Span), (Ty<'db>, bool)>,
+    /// Whether a literal just got a type that nothing asked for.
+    defaulted: bool,
     /// Canonical dummy local per symbolic size parameter name (`N`), so
     /// `a[len(a)]` compares equal during generic body checking.
     symbolic_dims: HashMap<String, u32>,
@@ -498,6 +500,7 @@ impl<'db> Lower<'db> {
             #[cfg(feature = "repl")]
             shown: None,
             probed: HashMap::new(),
+            defaulted: false,
             symbolic_dims: HashMap::new(),
         };
         if !matches!(returns, Ty::None | Ty::Error) && lower.scalar_of(&returns).is_none() {

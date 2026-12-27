@@ -76,7 +76,8 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 ```
 
 - An element can be any type that can be stored. An array of number arrays is an error that names the flat type, such as `Mat3` for three `Vec3`s.
-- A list takes its type from where it is used, and is an error where there is none. It must fill an `Array`. It may leave room in a `FixedList`.
+- A list takes its type from where it is used, or else from the values in it. It must fill an `Array`. It may leave room in a `FixedList`.
+- With neither, literals are `i64`, or `f64` if one of them is a float: `x = [1, 2, 3]` is an `Array[i64, Literal[3]]`, and `y = 1` an `i64`. That is only a default, so in `[1, k]` an `f32` `k` makes both `f32`. Nothing converts later: passing `y` as an `i32` is an error. An empty list, `eye()`, and `zeros()` always need a type.
 - `[x] * n` repeats one `Copy` value a constant number of times.
 - `m[0, 1]` is an element and `m[0]` a row. Both can be assigned, and trap outside the array. `for row in m` goes through the rows, and `m[1:]` is a `Slice` of them.
 - `+ - * /` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
@@ -130,7 +131,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 
 - `N: int` is a size, such as `Literal[3]`. `T: (f32, f64)` is one of the types listed. A bare `T` is any type, so a body can only borrow, move, and `copy` it.
 - Each set of types and sizes compiles to its own version, and only the versions used are compiled.
-- A call never names them. They come from the arguments, then from the type the result is used as, then from literals.
+- A call never names them. They come from the arguments, then from the type the result is used as, then from literals and their defaults.
 - A body is checked where it is written, even if nothing calls it: once for each listed type, with stand-ins for sizes and for a bare `T`. What only one version gets wrong, such as `v[2]` when `N` is 2, is reported with that version's name.
 - `N` is a type, not a value, because ty treats it so. Read a size with `len(v)`, `m.rows`, or `m.cols`.
 - Functions and methods can be generic. Classes, `type` aliases, and systems cannot yet.

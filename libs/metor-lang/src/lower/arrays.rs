@@ -4,6 +4,7 @@
 //! prelude has the rest. All of it gives the bits that nox does when a
 //! Rust pack is built for WASM.
 
+use super::expressions::is_list;
 use super::sequences::{advance, usize_};
 use super::*;
 use crate::mir::Arg;
@@ -403,10 +404,7 @@ impl<'db> Lower<'db> {
                 let ty = ty.display(self.db);
                 self.error(span, format!("expected `{ty}`, found a list"))
             }
-            None => self.error(
-                span,
-                "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
-            ),
+            None => unreachable!("a list with no type is given one"),
         }
     }
 
@@ -538,40 +536,19 @@ impl<'db> Lower<'db> {
     ) -> Option<Value<'db>> {
         Some(match name {
             "eye" | "zeros" => self.filled(name, args, span, want, to),
-            "dot" => match self.operands(name, args, span) {
-                Some(operands) => self.dot_of(operands, args),
-                None => Value::error(),
+            "dot" => match args {
+                [left, right] if left.name.is_none() && right.name.is_none() => {
+                    let want = want.filter(|ty| ty.is_number());
+                    let (a, b) = self.sides(&left.value, &right.value, want, true);
+                    if a.ty == Ty::Error || b.ty == Ty::Error {
+                        return Some(Value::error());
+                    }
+                    self.dot_of([a, b], args)
+                }
+                _ => self.error(span, "`dot` takes 2 unnamed arguments"),
             },
             _ => return None,
         })
-    }
-
-    /// Lowers `N` unnamed arguments, or reports what is wrong.
-    fn operands<const N: usize>(
-        &mut self,
-        name: &str,
-        args: &[syntax::Arg],
-        span: Span,
-    ) -> Option<[Value<'db>; N]> {
-        if args.len() != N || args.iter().any(|arg| arg.name.is_some()) {
-            let plural = if N == 1 { "" } else { "s" };
-            self.error(span, format!("`{name}` takes {N} unnamed argument{plural}"));
-            return None;
-        }
-        let values = self.settled(args.iter().map(|arg| &arg.value));
-        let ok = values.iter().all(|value| value.ty != Ty::Error);
-        values.try_into().ok().filter(|_| ok)
-    }
-
-    /// Lowers `all` from left to right, each safe from what a later one does.
-    fn settled<'a>(&mut self, all: impl Iterator<Item = &'a syntax::Expr>) -> Vec<Value<'db>> {
-        let mut values: Vec<_> = all
-            .map(|e| (self.value(e, None, None), self.mark()))
-            .collect();
-        for (value, mark) in values.iter_mut().rev() {
-            self.settle(*mark, value);
-        }
-        values.into_iter().map(|(value, _)| value).collect()
     }
 
     fn dot_of(&mut self, [left, right]: [Value<'db>; 2], args: &[syntax::Arg]) -> Value<'db> {
@@ -656,8 +633,7 @@ impl<'db> Lower<'db> {
     /// elsewhere.
     pub(super) fn is_filler(&self, e: &syntax::Expr) -> bool {
         match &e.kind {
-            ExprKind::List(_) => true,
-            ExprKind::Binary(BinaryOp::Mul, list, _) => matches!(list.kind, ExprKind::List(_)),
+            _ if is_list(e) => true,
             ExprKind::Neg(inner) => self.is_filler(inner),
             ExprKind::Call(func, _) => {
                 matches!(&func.kind, ExprKind::Name(name)

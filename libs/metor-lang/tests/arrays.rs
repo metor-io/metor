@@ -346,6 +346,158 @@ def chained(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
     }
 }
 
+/// Each function's result says what type the literals got, since nothing
+/// converts by itself.
+#[test]
+fn literals_have_a_type_when_nothing_gives_them_one() {
+    let source = "
+from math import sqrt
+
+def product() -> i64:
+    return [1, 2, 3] @ [2, 3, 4]
+def one_float() -> f64:
+    return [1, 2, 3] @ [2.5, 3, 4]
+def beside_a_value(k: f32) -> f32:
+    return [1, k] @ [2, 3]
+def wanted() -> f32:
+    return [1, 2] @ [3, 4]
+def names() -> i64:
+    x = [1, 2, 3]
+    n = 1
+    n += x @ x
+    return n
+def rows() -> Array[i64, Literal[2]]:
+    m = [[1, 2], [3, 4]]
+    return m @ [1, 1]
+def matrix_and_list(m: Mat3) -> Vec3:
+    return m @ [1, 2.0, 3]
+def list_and_matrix(m: Mat3) -> Array[f64, Literal[1], Literal[3]]:
+    return [[1, 2, 3]] @ m
+def variables(v: Vec3) -> Mat3:
+    return [[1, 2, 3], v, -[1, 1, 1]]
+def repeated() -> Array[f64, Literal[2], Literal[3]]:
+    m = [[0.5] * 3] * 2
+    return m
+def loop() -> i64:
+    n = 0
+    for x in [1, 2, 3]:
+        n = n * 10 + x
+    return n
+def both(c: bool) -> f64:
+    x = 1 if c else 2.5
+    return x
+def one_has_a_type(c: bool, k: f32) -> f32:
+    x = 1 if c else k
+    return x
+def small() -> i64:
+    x = min(3, 2)
+    return x + abs(-4)
+def root() -> f64:
+    x = sqrt(16)
+    return x
+def length() -> f32:
+    return norm([3.0, 4.0])
+
+def twice[T: (i32, i64, f64)](x: T) -> T:
+    return x + x
+def larger[T: (i32, i64, f64)](x: T, y: T) -> T:
+    return max(x, y)
+def result_decides() -> i32:
+    return twice(twice(1))
+def argument_decides(c: bool, k: i32) -> i32:
+    x = larger(1 if c else 2, k)
+    y = max(1 if c else 2, k)
+    return x + y
+def nothing_decides() -> i64:
+    x = twice(twice(3))
+    return x
+";
+    let mut host = compile(&[("test", source)], "test");
+    let mut run = |name: &str, args: &[Val]| match host.call(name, args).expect("no trap") {
+        Some(Val::I32(x)) => f64::from(x),
+        Some(Val::I64(x)) => x as f64,
+        Some(Val::F32(x)) => f32::from(x).into(),
+        Some(Val::F64(x)) => x.into(),
+        other => panic!("`{name}` gives {other:?}"),
+    };
+    assert_eq!(run("product", &[]), 20.0);
+    assert_eq!(run("one_float", &[]), 20.5);
+    assert_eq!(run("beside_a_value", &[Val::F32(2.0.into())]), 8.0);
+    assert_eq!(run("wanted", &[]), 11.0);
+    assert_eq!(run("names", &[]), 15.0);
+    assert_eq!(run("loop", &[]), 123.0);
+    assert_eq!(run("both", &[Val::I32(1)]), 1.0);
+    assert_eq!(run("both", &[Val::I32(0)]), 2.5);
+    let args = [Val::I32(1), Val::F32(0.5.into())];
+    assert_eq!(run("one_has_a_type", &args), 1.0);
+    assert_eq!(run("small", &[]), 6.0);
+    assert_eq!(run("root", &[]), 4.0);
+    assert_eq!(run("length", &[]), 5.0);
+    assert_eq!(run("result_decides", &[]), 4.0);
+    assert_eq!(run("argument_decides", &[Val::I32(0), Val::I32(1)]), 4.0);
+    assert_eq!(run("nothing_decides", &[]), 12.0);
+
+    let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    let v = [4.0, 5.0, 6.0];
+    host.rounds();
+    let ours = floats(&call(&mut host, "matrix_and_list", &[&m], 3, 0));
+    assert_near(&ours, &[14.0, 32.0, 50.0], "matrix_and_list");
+    let ours = floats(&call(&mut host, "list_and_matrix", &[&m], 3, 0));
+    assert_near(&ours, &[30.0, 36.0, 42.0], "list_and_matrix");
+    let ours = floats(&call(&mut host, "variables", &[&v], 9, 0));
+    assert_same(&ours, &[1., 2., 3., 4., 5., 6., -1., -1., -1.], "variables");
+    let ours = floats(&call(&mut host, "repeated", &[], 6, 0));
+    assert_same(&ours, &[0.5; 6], "repeated");
+    let rows = call(&mut host, "rows", &[], 2, 0);
+    let (rows, _) = rows.as_chunks();
+    assert_eq!(
+        rows.iter()
+            .map(|x| i64::from_le_bytes(*x))
+            .collect::<Vec<_>>(),
+        [3, 7]
+    );
+}
+
+#[test]
+fn bad_untyped_lists_are_refused() {
+    for (line, message) in [
+        (
+            "x = []",
+            "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
+        ),
+        (
+            "x = [0] * n",
+            "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
+        ),
+        ("x = [0] * 100000", "an array holds at most 65536 elements"),
+        ("x = [missing, 1]", "nothing is named `missing`"),
+        ("x = [1, True]", "expected `bool`, found an integer"),
+        (
+            "x = [[1, 2], [3]]",
+            "a `Array[i64, Literal[2]]` holds 2, and this has 1",
+        ),
+        (
+            "x = [1, 2] @ m",
+            "`@` does not work on `Array[f64, Literal[2]]` and `Mat3`",
+        ),
+        (
+            "x = m @ [1, 2]",
+            "`@` does not work on `Mat3` and `Array[f64, Literal[2]]`",
+        ),
+        (
+            "x = [1, 2] @ [1, 2, 3]",
+            "`@` does not work on `Array[i64, Literal[2]]` and `Array[i64, Literal[3]]`",
+        ),
+        (
+            "x: Vec3 = [1, 2, 3] @ [1, 2, 3]",
+            "expected `Vec3`, found `f64`",
+        ),
+    ] {
+        let source = format!("def f(m: Mat3, n: usize) -> None:\n    {line}\n");
+        assert_eq!(errors(&source), [format!("2: {message}")], "{line}");
+    }
+}
+
 /// Integers wrap at the width of their elements, as they do in nox.
 #[test]
 fn products_of_integers_match_nox() {
@@ -765,10 +917,6 @@ def flags() -> bool:
 #[test]
 fn bad_literals_are_refused() {
     for (line, message) in [
-        (
-            "x = [1.0, 2.0]",
-            "a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
-        ),
         ("x: Vec3 = [1.0, 2.0]", "a `Vec3` holds 3, and this has 2"),
         ("x: Mat3 = [v, v]", "a `Mat3` holds 3, and this has 2"),
         (

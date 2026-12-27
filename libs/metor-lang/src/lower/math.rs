@@ -4,6 +4,7 @@
 //! native code give the same bits.
 
 use super::arrays::element_of;
+use super::expressions::is_list;
 use super::*;
 use crate::db::{MATH_CONSTANTS, MATH_FUNCTIONS, math_name};
 use crate::mir::Arg;
@@ -101,7 +102,7 @@ impl<'db> Lower<'db> {
             let message = format!("`{called}` takes {least}{more} unnamed argument{s}");
             return Some(self.error(span, message));
         }
-        let Some(values) = self.numbers(args, want) else {
+        let Some(values) = self.numbers(args, want, domain == Domain::Numbers) else {
             return Some(Value::error());
         };
         let element = element_of(&values[0].ty).clone();
@@ -152,13 +153,21 @@ impl<'db> Lower<'db> {
 
     /// Lowers arguments that share a type of number, from left to right. That
     /// is the type of the first that has one of its own, or else the one
-    /// wanted, or else `f64`.
-    fn numbers(&mut self, args: &[syntax::Arg], want: Option<&Ty<'db>>) -> Option<Vec<Value<'db>>> {
+    /// wanted, or else `f64`, or `i64` if it takes `integers` and all are.
+    fn numbers(
+        &mut self,
+        args: &[syntax::Arg],
+        want: Option<&Ty<'db>>,
+        integers: bool,
+    ) -> Option<Vec<Value<'db>>> {
         let own = |l: &Self, e| !l.is_literal(e) && !l.is_filler(e);
         let mut found: Option<Ty<'db>> = None;
         for arg in args {
             if own(self, &arg.value) {
-                let ty = self.probe(&arg.value);
+                let (ty, defaulted) = self.probe_all(&arg.value);
+                if defaulted {
+                    continue;
+                }
                 // An array says more than a scalar does.
                 let better = ty.numbers().is_some()
                     && found.as_ref().is_none_or(|ty| ty.numbers().is_none());
@@ -168,13 +177,23 @@ impl<'db> Lower<'db> {
             }
         }
         let wanted = want.filter(|ty| element_of(ty).is_number());
-        let ty = found.or(wanted.cloned()).unwrap_or(F64);
+        let ty = found.or(wanted.cloned()).unwrap_or_else(|| {
+            let all: Vec<_> = args.iter().map(|arg| &arg.value).collect();
+            if integers {
+                self.default_element(&all)
+            } else {
+                F64
+            }
+        });
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            let hint = if self.is_filler(&arg.value) {
-                &ty
-            } else {
-                element_of(&ty)
+            let bare = (is_list(&arg.value) && ty.numbers().is_none())
+                .then(|| self.bare_type(&arg.value, &ty))
+                .flatten();
+            let hint = match &bare {
+                Some(ty) => ty,
+                None if self.is_filler(&arg.value) => &ty,
+                None => element_of(&ty),
             };
             values.push((self.value(&arg.value, Some(hint), None), self.mark()));
         }

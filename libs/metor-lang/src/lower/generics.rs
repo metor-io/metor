@@ -47,16 +47,21 @@ impl<'db> Lower<'db> {
         };
         // A literal takes the type the others settle on.
         for (arg, ty) in pairs() {
-            if !self.is_literal(arg) && matcher.needs(ty) {
-                matcher.ty(ty, &self.probe(arg));
+            if !self.is_literal(arg)
+                && matcher.needs(ty)
+                && let (found, false) = self.probe_all(arg)
+            {
+                matcher.ty(ty, &found);
             }
         }
         if let (Some(returns), Some(want)) = (&head.returns, want) {
             matcher.ty(returns, payload(want));
         }
         for (arg, ty) in pairs() {
-            if self.is_literal(arg) && matcher.needs(ty) {
-                matcher.ty(ty, &self.probe(arg));
+            if matcher.needs(ty) {
+                let (found, defaulted) = self.probe_all(arg);
+                self.defaulted |= defaulted || self.is_literal(arg);
+                matcher.ty(ty, &found);
             }
         }
         let known = matcher.known.iter();
@@ -140,16 +145,31 @@ impl<'db> Lower<'db> {
     /// The type `e` would have with nothing wanted, or an error's stand-in.
     /// Lowers nothing.
     pub(super) fn probe(&mut self, e: &syntax::Expr) -> Ty<'db> {
+        self.probe_all(e).0
+    }
+
+    /// As `probe`, with whether that is only the default for a literal, which
+    /// gives way to any other type.
+    pub(super) fn probe_all(&mut self, e: &syntax::Expr) -> (Ty<'db>, bool) {
         let key = (std::ptr::from_ref(e).addr(), e.span);
-        if let Some(ty) = self.probed.get(&key) {
-            return ty.clone();
+        if let Some(found) = self.probed.get(&key) {
+            return found.clone();
         }
+        let before = std::mem::take(&mut self.defaulted);
+        let ty = self.attempt(|l| l.value(e, None, None).ty);
+        let found = (ty, std::mem::replace(&mut self.defaulted, before));
+        self.probed.insert(key, found.clone());
+        found
+    }
+
+    /// Runs `f`, then forgets all that it lowered.
+    pub(super) fn attempt<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let (errors, locals) = (self.errors.len(), self.locals.len());
         let (roots, instances) = (self.roots.len(), self.instances.len());
         let (effects, circular, hid) = (self.effects, self.circular, self.hid);
         let flow = self.flow.clone();
         let symbolic_dims = self.symbolic_dims.clone();
-        let (value, _) = self.aside(|l| l.value(e, None, None));
+        let (value, _) = self.aside(f);
         self.symbolic_dims = symbolic_dims;
         self.flow = flow;
         (self.effects, self.circular, self.hid) = (effects, circular, hid);
@@ -157,8 +177,7 @@ impl<'db> Lower<'db> {
         self.instances.truncate(instances);
         self.locals.truncate(locals);
         self.errors.truncate(errors);
-        self.probed.insert(key, value.ty.clone());
-        value.ty
+        value
     }
 }
 
