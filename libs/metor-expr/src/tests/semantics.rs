@@ -250,7 +250,7 @@ fn an_iterative_program_agrees_with_nox() {
             let mut x = nox_scalar(a[0]);
             let k = nox_scalar(a[1]);
             for _ in 0..(a[2] as i64) {
-                x = x * k;
+                x *= k;
             }
             nox_value(x)
         },

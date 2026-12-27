@@ -115,18 +115,18 @@ pub fn raan_for_ltan(epoch: Epoch, ltan_hours: f64) -> f64 {
 /// true umbra cone, and the penumbra lasts about 8 s of a 35 minute eclipse.
 pub fn in_earth_shadow(pos_eci: &V3, sun_eci: &V3) -> bool {
     let s = sun_eci.normalize();
-    let along: f64 = pos_eci.dot(&s).into_buf();
+    let along: f64 = pos_eci.dot(&s);
     if along >= 0.0 {
         return false; // sunward side
     }
     let perp = *pos_eci - s * along;
-    let perp: f64 = perp.norm().into_buf();
+    let perp: f64 = perp.norm();
     perp < EARTH_RADIUS
 }
 
 #[cfg(test)]
 mod tests {
-    use nox::tensor;
+    use nox::array;
 
     use super::*;
     use crate::ALTITUDE;
@@ -139,12 +139,12 @@ mod tests {
         let radius = EARTH_RADIUS + ALTITUDE;
         // Several latitudes.
         for pos in [
-            tensor![radius, 0.0, 0.0],
-            tensor![0.0, radius, 0.0],
-            (tensor![1.0, 1.0, 1.0] as V3).normalize() * radius,
+            array![radius, 0.0, 0.0],
+            array![0.0, radius, 0.0],
+            (array![1.0, 1.0, 1.0] as V3).normalize() * radius,
         ] {
             let b = mag_field_eci(&mut model, target_epoch(), &pos);
-            let mag = b.norm().into_buf();
+            let mag = b.norm();
             assert!(
                 (1.0e-5..6.0e-5).contains(&mag),
                 "WMM field magnitude at 400 km should be tens of µT, got {mag} T"
@@ -156,14 +156,14 @@ mod tests {
     /// shadow cylinder's edge classify correctly.
     #[test]
     fn earth_shadow_geometry() {
-        let sun: V3 = (tensor![0.2, -0.9, -0.4] as V3).normalize();
+        let sun: V3 = (array![0.2, -0.9, -0.4] as V3).normalize();
         let r = EARTH_RADIUS + ALTITUDE;
         assert!(!in_earth_shadow(&(sun * r), &sun), "sub-solar point is lit");
         assert!(
             in_earth_shadow(&(sun * -r), &sun),
             "anti-solar point is shadowed"
         );
-        let perp = sun.cross(&tensor![0.0, 0.0, 1.0]).normalize();
+        let perp = sun.cross(&array![0.0, 0.0, 1.0]).normalize();
         assert!(
             !in_earth_shadow(&(perp * r), &sun),
             "terminator point is lit"
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn geodetic_recovers_equatorial_altitude() {
         let radius = EARTH_RADIUS + ALTITUDE;
-        let (lat, _lon, alt) = ecef_to_geodetic(&tensor![radius, 0.0, 0.0]);
+        let (lat, _lon, alt) = ecef_to_geodetic(&array![radius, 0.0, 0.0]);
         assert!(
             lat.abs() < 1e-9,
             "equatorial point has ~zero latitude, got {lat}"
@@ -220,6 +220,6 @@ mod tests {
     }
 
     fn norm(v: V3) -> f64 {
-        v.norm().into_buf()
+        v.norm()
     }
 }

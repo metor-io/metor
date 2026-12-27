@@ -224,7 +224,7 @@ fn a_runaway_generated_function_burns_its_grant() {
 /// Elementwise kernels agree with native nox at the shapes nox is correct at.
 #[test]
 fn kernels_agree_with_native_nox() {
-    use nox::{ArrayRepr, Const, ReprMonad, Tensor};
+    use nox::{Array, Const};
 
     let a = [1.5f64, -2.25, 3.75];
     let b = [0.5f64, 4.0, -1.25];
@@ -264,9 +264,9 @@ fn kernels_agree_with_native_nox() {
     splice.export("expr_eval", index);
     let wasm = splice.finish();
 
-    let ta: Tensor<f64, Const<3>, ArrayRepr> = a.into();
-    let tb: Tensor<f64, Const<3>, ArrayRepr> = b.into();
-    let want = (ta * tb).dot(&tb).into_inner().view().buf()[0];
+    let ta: Array<f64, Const<3>> = a.into();
+    let tb: Array<f64, Const<3>> = b.into();
+    let want = (ta * tb).dot(&tb);
 
     assert_eq!(call_f64(&wasm, "expr_eval", &[]), want);
 }

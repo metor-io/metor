@@ -1,76 +1,65 @@
+//! Modified Rodrigues Parameters (MRP).
 use core::ops::Add;
 
-use crate::{Const, Field, Matrix, OwnedRepr, Quaternion, RealField, Scalar, Vector};
+use crate::{Const, Elem, Field, Matrix3, Quaternion, RealField, Storage, Vector};
 
-/// Modified Rodrigues Parameters
-pub struct MRP<T: Field, R: OwnedRepr>(pub Vector<T, 3, R>);
+/// Modified Rodrigues Parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(transparent)]
+pub struct MRP<T: Elem>(pub Vector<T, 3>);
 
-impl<T: Field, R: OwnedRepr> Default for MRP<T, R> {
+impl<T: Field> Default for MRP<T> {
     fn default() -> Self {
         MRP(Vector::zeros())
     }
 }
 
-impl<'a, T: Field, R: OwnedRepr> From<&'a Quaternion<T, R>> for MRP<T, R> {
-    fn from(quat: &'a Quaternion<T, R>) -> Self {
-        let w = quat.0.get(3);
-        let vec: Vector<T, 3, R> = quat.0.fixed_slice(&[0]);
-        let inner = vec / (w + T::one());
-        MRP(inner)
+impl<T: Field> From<&Quaternion<T>> for MRP<T> {
+    fn from(quat: &Quaternion<T>) -> Self {
+        let [x, y, z, w] = quat.0.parts();
+        let denom = w + T::ONE;
+        MRP(Vector::from_buf([x / denom, y / denom, z / denom]))
     }
 }
 
-impl<T: Field, R: OwnedRepr> From<Quaternion<T, R>> for MRP<T, R> {
-    fn from(quat: Quaternion<T, R>) -> Self {
+impl<T: Field> From<Quaternion<T>> for MRP<T> {
+    fn from(quat: Quaternion<T>) -> Self {
         MRP::from(&quat)
     }
 }
 
-impl<T: RealField, R: OwnedRepr> From<MRP<T, R>> for Quaternion<T, R> {
-    fn from(mrp: MRP<T, R>) -> Self {
-        let mag_squared = mrp.0.norm_squared();
-        let w = T::one::<R>() - &mag_squared;
-        let p = T::two::<R>() * mrp.0;
-        let q = p.concat(w.broadcast::<Const<1>>()) / (mag_squared + T::one::<R>());
-        Quaternion(q)
+impl<T: RealField> From<MRP<T>> for Quaternion<T> {
+    fn from(mrp: MRP<T>) -> Self {
+        Quaternion::from(&mrp)
     }
 }
 
-impl<T: RealField, R: OwnedRepr> MRP<T, R> {
-    /// Constructs a new MRP from individual scalar components.
-    pub fn new(
-        x: impl Into<Scalar<T, R>>,
-        y: impl Into<Scalar<T, R>>,
-        z: impl Into<Scalar<T, R>>,
-    ) -> Self {
-        let x = x.into();
-        let y = y.into();
-        let z = z.into();
-        let inner = Vector::from_arr([x, y, z]);
-        MRP(inner)
+impl<T: RealField> MRP<T> {
+    #[inline]
+    pub const fn new(x: T, y: T, z: T) -> Self {
+        MRP(Vector::from_buf([x, y, z]))
     }
 
-    /// Returns the four parts (components) of the quaternion as scalars.
-    pub fn parts(&self) -> [Scalar<T, R>; 3] {
+    #[inline]
+    pub fn parts(&self) -> [T; 3] {
         self.0.parts()
     }
 
-    pub fn from_rot_matrix(mat: Matrix<T, 3, 3, R>) -> Self {
-        // source: Analytical Mechanics of Space Systems, Fourth Edition, Hanspeter Schaub, John L. Junkins
-        // eq (3.154)
+    pub fn from_rot_matrix<S: Storage<T, (Const<3>, Const<3>)>>(mat: Matrix3<T, S>) -> Self {
+        // Source: Analytical Mechanics of Space Systems, 4th Ed., Schaub & Junkins, eq (3.154)
         let trace = mat.get([0, 0]) + mat.get([1, 1]) + mat.get([2, 2]);
-        let zeta = (T::one() + trace).sqrt();
-        let vec = Vector::from_scalars([
+        let zeta = (T::ONE + trace).sqrt();
+        let vec = Vector::from_buf([
             mat.get([1, 2]) - mat.get([2, 1]),
             mat.get([2, 0]) - mat.get([0, 2]),
             mat.get([0, 1]) - mat.get([1, 0]),
         ]);
-        let inner = -vec / (&zeta * (&zeta + T::two()));
+        let inner = -vec / (zeta * (zeta + T::TWO));
         MRP(inner)
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Add for MRP<T, R> {
+impl<T: RealField> Add for MRP<T> {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
@@ -78,19 +67,19 @@ impl<T: RealField, R: OwnedRepr> Add for MRP<T, R> {
     }
 }
 
-impl<T: RealField, R: OwnedRepr> Add<MRP<T, R>> for &MRP<T, R> {
-    type Output = MRP<T, R>;
+impl<T: RealField> Add<MRP<T>> for &MRP<T> {
+    type Output = MRP<T>;
 
-    fn add(self, rhs: MRP<T, R>) -> Self::Output {
-        MRP(&self.0 + rhs.0)
+    fn add(self, rhs: MRP<T>) -> Self::Output {
+        MRP(self.0 + rhs.0)
     }
 }
 
-impl<'a, T: RealField, R: OwnedRepr> Add<&'a MRP<T, R>> for MRP<T, R> {
-    type Output = MRP<T, R>;
+impl<T: RealField> Add<&MRP<T>> for MRP<T> {
+    type Output = MRP<T>;
 
-    fn add(self, rhs: &'a MRP<T, R>) -> Self::Output {
-        MRP(self.0 + &rhs.0)
+    fn add(self, rhs: &MRP<T>) -> Self::Output {
+        MRP(self.0 + rhs.0)
     }
 }
 
@@ -98,35 +87,32 @@ impl<'a, T: RealField, R: OwnedRepr> Add<&'a MRP<T, R>> for MRP<T, R> {
 mod tests {
     use approx::assert_relative_eq;
 
-    use crate::{ArrayRepr, Vector3, array, tensor};
+    use crate::{Vector3, array};
 
     use super::*;
 
     #[test]
     fn test_mrp_from_rot() {
-        // value from mrp2rot.m - https://github.com/mlourakis/MRPs/blob/master/mrp2rot.m
-        let rot = tensor![
+        let rot = array![
             [-0.3061, 0.4898, 0.8163],
             [0.8163, -0.3061, 0.4898],
             [0.4898, 0.8163, -0.3061]
         ];
-        let mrp: MRP<f64, ArrayRepr> = MRP::from_rot_matrix(rot);
-        assert_relative_eq!(mrp.0.inner(), &array![0.5, 0.5, 0.5], epsilon = 1e-3);
-        // value from mrp2rot.m
-        let rot = tensor![
+        let mrp = MRP::from_rot_matrix(rot);
+        assert_relative_eq!(mrp.0, array![0.5, 0.5, 0.5], epsilon = 1e-3);
+
+        let rot = array![
             [1.0, 0.0, 0.0],
             [0.0, -0.7041, 0.7101],
             [0.0, -0.7101, -0.7041],
         ];
-        let mrp: MRP<f64, ArrayRepr> = MRP::from_rot_matrix(rot);
-        assert_relative_eq!(mrp.0.inner(), &array![-0.6666, 0.0, 0.0], epsilon = 1e-4);
-        // value from rot2mrp
+        let mrp = MRP::from_rot_matrix(rot);
+        assert_relative_eq!(mrp.0, array![-0.6666, 0.0, 0.0], epsilon = 1e-4);
     }
 
     #[test]
     fn mrp_from_quat() {
-        let q: Quaternion<f64, ArrayRepr> =
-            Quaternion::from_axis_angle(Vector3::x_axis(), 90.0f64.to_radians());
+        let q = Quaternion::from_axis_angle(Vector3::x_axis(), 90.0f64.to_radians());
         let mrp = q.mrp();
         let back_again = Quaternion::from(mrp);
         assert_relative_eq!(q.0, back_again.0)

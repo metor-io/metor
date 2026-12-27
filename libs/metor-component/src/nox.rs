@@ -208,10 +208,10 @@ impl_prim_component!(u32);
 impl_prim_component!(u64);
 impl_prim_component!(bool);
 
-impl<T: Field, D: Dim> Metadatatize for nox::Tensor<T, D> {}
+impl<T: Field, D: Dim> Metadatatize for nox::Array<T, D> {}
 impl<T: Field> Metadatatize for nox::Quaternion<T> {}
 
-impl<T: Field + PrimTypeElem, D: ConstDim + Dim> AsVTable for nox::Tensor<T, D> {
+impl<T: Field + PrimTypeElem, D: ConstDim + Dim> AsVTable for nox::Array<T, D> {
     fn vtable_fields(path: impl ComponentPath) -> impl Iterator<Item = FieldBuilder> {
         let component = if path.is_empty() {
             builder::component("tensor")

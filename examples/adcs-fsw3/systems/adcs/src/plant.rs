@@ -18,8 +18,8 @@ use adcs_contracts::{
 };
 use metor_fsw_3::{Input, Output, Timestamp, system};
 use nox::{
-    Body, Quaternion, SpatialForce, SpatialInertia, SpatialMotion, SpatialTransform, six_dof_rk4,
-    tensor,
+    Body, Quaternion, SpatialForce, SpatialInertia, SpatialMotion, SpatialTransform, array,
+    six_dof_rk4,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
@@ -45,7 +45,7 @@ const CSS_NORMALS: [[f64; 3]; 6] = [
 pub fn css_readings(sun_b: &V3, illuminated: bool) -> [f64; 6] {
     let lit = if illuminated { 1.0 } else { 0.0 };
     CSS_NORMALS.map(|n| {
-        let cos: f64 = V3::from_buf(n).dot(sun_b).into_buf();
+        let cos: f64 = V3::from_buf(n).dot(sun_b);
         cos.max(0.0) * lit
     })
 }
@@ -83,11 +83,11 @@ impl WheelDynamics for ReactionWheel {
     }
 
     fn update(&mut self, dt: f64) {
-        let s: f64 = self.axis.dot(&self.ang_momentum).into_buf();
+        let s: f64 = self.axis.dot(&self.ang_momentum);
         let omega = s / RW_MOI;
 
         let motor = if self.armed() {
-            let u: f64 = self.axis.dot(&self.torque_set_point).into_buf();
+            let u: f64 = self.axis.dot(&self.torque_set_point);
             (-u).clamp(-RW_TORQUE_MAX, RW_TORQUE_MAX)
         } else {
             0.0
@@ -157,11 +157,11 @@ impl DisturbanceTorques {
         let q_eci_b = s.q_b_eci.inverse();
         let cp_offset_b = V3::from_buf(p.cp_offset_b);
 
-        let r_mag: f64 = s.pos_eci.norm().into_buf();
+        let r_mag: f64 = s.pos_eci.norm();
         let r_hat_b = q_eci_b * (s.pos_eci.normalize());
         let gg_b = r_hat_b.cross(&(inertia_diag() * r_hat_b)) * (3.0 * MU / r_mag.powi(3));
 
-        let v_mag: f64 = s.vel_eci.norm().into_buf();
+        let v_mag: f64 = s.vel_eci.norm();
         let aero_force_eci = s.vel_eci * (-0.5 * p.rho * p.cd * p.area_aero * v_mag);
         let aero_b = cp_offset_b.cross(&(q_eci_b * aero_force_eci));
 
@@ -243,7 +243,7 @@ struct Held {
 /// Returns point-mass gravity on `body`, `-MU·m / |r|³ · r`.
 fn gravity(body: &Body) -> V3 {
     let r = body.pos.linear();
-    let r_mag = r.norm().into_buf();
+    let r_mag = r.norm();
     r * (-MU * MASS / r_mag.powi(3))
 }
 
@@ -271,14 +271,14 @@ impl PlantState {
         let raan = raan_for_ltan(target_epoch(), p.ltan_hours);
         let (pos0, vel0) = orbit_pos_vel(radius, p.inclination, raan, p.init_orbit_phase);
 
-        let axis: V3 = tensor![1.0, 1.0, 1.0];
+        let axis: V3 = array![1.0, 1.0, 1.0];
         let q0 = Quaternion::from_axis_angle(axis, p.init_angle);
         let omega0_world = axis.normalize() * p.init_rate;
         let body = Body {
             pos: SpatialTransform::new(q0, pos0),
             vel: SpatialMotion::new(omega0_world, vel0),
             accel: SpatialMotion::zero(),
-            inertia: SpatialInertia::new(inertia_diag(), tensor![0.0, 0.0, 0.0], MASS),
+            inertia: SpatialInertia::new(inertia_diag(), array![0.0, 0.0, 0.0], MASS),
             force: SpatialForce::zero(),
         };
         let arm = !p.disarmed;
@@ -291,9 +291,9 @@ impl PlantState {
         PlantState {
             body,
             wheels: [
-                ReactionWheel::new(tensor![1.0, 0.0, 0.0], arm).with_momentum(p.init_wheel_h),
-                ReactionWheel::new(tensor![0.0, 1.0, 0.0], arm).with_momentum(p.init_wheel_h),
-                ReactionWheel::new(tensor![0.0, 0.0, 1.0], arm).with_momentum(p.init_wheel_h),
+                ReactionWheel::new(array![1.0, 0.0, 0.0], arm).with_momentum(p.init_wheel_h),
+                ReactionWheel::new(array![0.0, 1.0, 0.0], arm).with_momentum(p.init_wheel_h),
+                ReactionWheel::new(array![0.0, 0.0, 1.0], arm).with_momentum(p.init_wheel_h),
             ],
             bias: V3::zeros(),
             rng: StdRng::seed_from_u64(p.seed),
@@ -370,7 +370,8 @@ impl PlantState {
     /// Returns the true body rate plus the bias and white noise.
     fn gyro(&mut self, omega_b_true: V3) -> V3 {
         let sigma = self.params.meas_sigma;
-        self.bias = self.bias + self.noise(sigma * 1e-2);
+        let walk = self.noise(sigma * 1e-2);
+        self.bias += walk;
         omega_b_true + self.bias + self.noise(sigma)
     }
 
@@ -491,13 +492,13 @@ impl PlantState {
         } = self.held;
         let tau_body = rw_torque_b + disturbance_b + mtq_b;
         let h_w_mid = h_w_b + rw_torque_b * (dt / 2.0);
-        self.body = propagate(dt, self.body.clone(), tau_body, h_w_mid, drag_eci);
+        self.body = propagate(dt, self.body, tau_body, h_w_mid, drag_eci);
         self.t_sim += dt;
     }
 
     fn noise(&mut self, sigma: f64) -> V3 {
         let (x, y, z) = (self.noise1(sigma), self.noise1(sigma), self.noise1(sigma));
-        tensor![x, y, z]
+        array![x, y, z]
     }
 
     /// Draws zero-mean noise with deviation `sigma`.
@@ -558,15 +559,15 @@ mod tests {
     fn orbit_body(incline: f64, omega0: V3) -> Body {
         let radius = EARTH_RADIUS + ALTITUDE;
         let v_orbit = (MU / radius).sqrt();
-        let vel: V3 = tensor![0.0, incline.cos(), incline.sin()] * v_orbit;
+        let vel: V3 = array![0.0, incline.cos(), incline.sin()] * v_orbit;
         Body {
             pos: SpatialTransform::new(
-                Quaternion::from_axis_angle(tensor![1.0, 1.0, 1.0], 0.5),
-                tensor![1.0, 0.0, 0.0] * radius,
+                Quaternion::from_axis_angle(array![1.0, 1.0, 1.0], 0.5),
+                array![1.0, 0.0, 0.0] * radius,
             ),
             vel: SpatialMotion::new(omega0, vel),
             accel: SpatialMotion::zero(),
-            inertia: SpatialInertia::new(inertia_diag(), tensor![0.0, 0.0, 0.0], MASS),
+            inertia: SpatialInertia::new(inertia_diag(), array![0.0, 0.0, 0.0], MASS),
             force: SpatialForce::zero(),
         }
     }
@@ -576,11 +577,11 @@ mod tests {
     /// only integrator error moves it.
     #[test]
     fn total_angular_momentum_conserved_without_external_torque() {
-        let mut body = orbit_body(0.0, tensor![0.05, -0.08, 0.06]);
+        let mut body = orbit_body(0.0, array![0.05, -0.08, 0.06]);
         let mut wheels = [
-            ReactionWheel::new(tensor![1.0, 0.0, 0.0], true),
-            ReactionWheel::new(tensor![0.0, 1.0, 0.0], true),
-            ReactionWheel::new(tensor![0.0, 0.0, 1.0], true),
+            ReactionWheel::new(array![1.0, 0.0, 0.0], true),
+            ReactionWheel::new(array![0.0, 1.0, 0.0], true),
+            ReactionWheel::new(array![0.0, 0.0, 1.0], true),
         ];
         let l_eci = |body: &Body, wheels: &[ReactionWheel; 3]| -> V3 {
             let q = body.pos.angular();
@@ -607,8 +608,8 @@ mod tests {
             body = propagate(STEP, body, rw_torque, h_w_mid, V3::zeros());
         }
         let l = l_eci(&body, &wheels);
-        let drift: f64 = (l - l0).norm().into_buf();
-        let l_mag: f64 = l0.norm().into_buf();
+        let drift: f64 = (l - l0).norm();
+        let l_mag: f64 = l0.norm();
         // Truncation drifts about 1e-5 relative over this run, like a 4e-10 N·m
         // parasitic torque. Bookkeeping mistakes drift at the percent level.
         assert!(drift / l_mag < 5e-5, "L_eci drifted: {}", drift / l_mag);
@@ -618,9 +619,9 @@ mod tests {
     /// unloads on the next step once the command reverses.
     #[test]
     fn rw_saturation_clamps_at_limit_and_allows_unloading() {
-        let mut w = ReactionWheel::new(tensor![1.0, 0.0, 0.0], true);
+        let mut w = ReactionWheel::new(array![1.0, 0.0, 0.0], true);
         // A −X body torque spins the wheel up along +X.
-        w.torque_set_point = tensor![-RW_TORQUE_MAX, 0.0, 0.0];
+        w.torque_set_point = array![-RW_TORQUE_MAX, 0.0, 0.0];
         let mut pinned = 0;
         for _ in 0..5000 {
             w.update(STEP);
@@ -636,7 +637,7 @@ mod tests {
         assert!(pinned > 0, "wheel never reached the momentum limit");
         let t: f64 = w.torque.into_buf()[0];
         assert!(t.abs() < 1e-12, "pinned wheel still delivered torque: {t}");
-        w.torque_set_point = tensor![RW_TORQUE_MAX, 0.0, 0.0];
+        w.torque_set_point = array![RW_TORQUE_MAX, 0.0, 0.0];
         w.update(STEP);
         let t: f64 = w.torque.into_buf()[0];
         assert!(
@@ -651,7 +652,7 @@ mod tests {
     /// holds it inside the stiction deadband.
     #[test]
     fn rw_friction_decays_signed_speed() {
-        let mut w = ReactionWheel::new(tensor![0.0, 1.0, 0.0], true).with_momentum(0.001);
+        let mut w = ReactionWheel::new(array![0.0, 1.0, 0.0], true).with_momentum(0.001);
         let mut prev = w.speed;
         assert!(prev > 0.0);
         let mut frozen = 0;
@@ -719,11 +720,11 @@ mod tests {
     fn disturbance_torques_sane_at_400km() {
         let p = params();
         let radius = EARTH_RADIUS + ALTITUDE;
-        let pos: V3 = tensor![radius, 0.0, 0.0];
+        let pos: V3 = array![radius, 0.0, 0.0];
         let v_orbit = (MU / radius).sqrt();
-        let vel: V3 = tensor![0.0, v_orbit, 0.0];
+        let vel: V3 = array![0.0, v_orbit, 0.0];
         // Off every principal axis and not parallel to the field.
-        let q = Quat::from_axis_angle(tensor![1.0, 1.0, 1.0], 0.5);
+        let q = Quat::from_axis_angle(array![1.0, 1.0, 1.0], 0.5);
         let epoch = adcs_contracts::target_epoch();
         let mut model = MagneticModel::default();
         let mag = mag_field_eci(&mut model, epoch, &pos);
@@ -737,7 +738,7 @@ mod tests {
         };
         let d = DisturbanceTorques::at(&p, &lit);
 
-        let mag_of = |v: &V3| -> f64 { v.norm().into_buf() };
+        let mag_of = |v: &V3| -> f64 { v.norm() };
         let gg = mag_of(&d.gg_b);
         assert!(
             (1e-10..1e-6).contains(&gg),
@@ -758,7 +759,7 @@ mod tests {
             (1e-11..1e-7).contains(&srp),
             "SRP torque out of band: {srp}"
         );
-        let drag_along_v: f64 = d.aero_force_eci.dot(&vel).into_buf();
+        let drag_along_v: f64 = d.aero_force_eci.dot(&vel);
         assert!(drag_along_v < 0.0, "drag force does not oppose velocity");
         let sum = d.gg_b + d.aero_b + d.mag_b + d.srp_b;
         assert!(mag_of(&(d.total_b() - sum)) == 0.0);
@@ -779,7 +780,7 @@ mod tests {
     /// reads its direction cosines, and eclipse darkens every head.
     #[test]
     fn css_heads_read_cosine_fov_and_eclipse() {
-        let sun_x: V3 = tensor![1.0, 0.0, 0.0];
+        let sun_x: V3 = array![1.0, 0.0, 0.0];
         let r = css_readings(&sun_x, true);
         assert!(
             (r[0] - 1.0).abs() < 1e-12,
@@ -793,7 +794,7 @@ mod tests {
             "perpendicular heads read zero"
         );
 
-        let sun: V3 = (tensor![1.0, 1.0, 1.0] as V3).normalize();
+        let sun: V3 = (array![1.0, 1.0, 1.0] as V3).normalize();
         let r = css_readings(&sun, true);
         let c = 1.0 / 3f64.sqrt();
         for (i, reading) in r.iter().enumerate().take(3) {
@@ -811,7 +812,7 @@ mod tests {
     /// this window, so the test checks only the perpendicular one.
     #[test]
     fn detumble_law_damps_tumble() {
-        let omega0: V3 = (tensor![1.0, 1.0, 1.0] as V3).normalize() * 0.1;
+        let omega0: V3 = (array![1.0, 1.0, 1.0] as V3).normalize() * 0.1;
         let mut body = orbit_body(0.9, omega0);
         let mut mag_model = MagneticModel::default();
         let k_detumble = 5e-4; // ten times the default
@@ -821,8 +822,8 @@ mod tests {
             let q = body.pos.angular();
             let omega_b = q.inverse() * body.vel.angular();
             let b_hat = mag_b.normalize();
-            let along: f64 = omega_b.dot(&b_hat).into_buf();
-            (omega_b - b_hat * along).norm().into_buf()
+            let along: f64 = omega_b.dot(&b_hat);
+            (omega_b - b_hat * along).norm()
         };
         let mut perp0 = None;
         let mut perp = f64::MAX;

@@ -9652,12 +9652,12 @@ dependencies = [
  "faer",
  "inplace_it",
  "libm",
+ "nalgebra",
  "nox-array",
  "seq-macro",
  "serde",
  "smallvec 1.16.0",
  "thiserror 2.0.21",
- "typenum",
  "zerocopy",
 ]
 

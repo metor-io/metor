@@ -8,7 +8,7 @@ use crate::V3;
 /// perpendicular to the field. The parallel part stays out of reach until the
 /// orbit turns the field.
 fn cross_dipole(k: f64, x_b: &V3, mag_b: &V3) -> V3 {
-    let b2: f64 = mag_b.dot(mag_b).into_buf();
+    let b2: f64 = mag_b.dot(mag_b);
     if b2 < 1e-18 {
         return V3::zeros();
     }
@@ -35,7 +35,7 @@ pub fn clamp_dipole(m: V3, max: f64) -> V3 {
 
 #[cfg(test)]
 mod tests {
-    use nox::tensor;
+    use nox::array;
 
     use super::*;
 
@@ -43,27 +43,27 @@ mod tests {
     /// along the field, and return zero when the field vanishes.
     #[test]
     fn dipole_laws_oppose_momentum_and_rate() {
-        let b: V3 = tensor![2e-5, -1e-5, 3e-5];
+        let b: V3 = array![2e-5, -1e-5, 3e-5];
         for x in [
-            tensor![0.01, 0.02, -0.005] as V3,
-            tensor![-1.0, 0.5, 0.25] as V3,
-            tensor![0.0, 3e-2, 0.0] as V3,
+            array![0.01, 0.02, -0.005] as V3,
+            array![-1.0, 0.5, 0.25] as V3,
+            array![0.0, 3e-2, 0.0] as V3,
         ] {
             let tau = desat_dipole(0.1, &x, &b).cross(&b);
-            let along: f64 = tau.dot(&x).into_buf();
+            let along: f64 = tau.dot(&x);
             assert!(
                 along < 0.0,
                 "desat torque does not oppose momentum: {along}"
             );
             let tau = detumble_dipole(0.1, &x, &b).cross(&b);
-            let along: f64 = tau.dot(&x).into_buf();
+            let along: f64 = tau.dot(&x);
             assert!(along < 0.0, "detumble torque does not oppose rate: {along}");
         }
         let parallel = b * 2.0e3;
         let tau = desat_dipole(0.1, &parallel, &b).cross(&b);
-        let t: f64 = tau.norm().into_buf();
+        let t: f64 = tau.norm();
         assert!(t < 1e-12, "cross law claimed authority along B: {t}");
-        let zero: f64 = desat_dipole(0.1, &parallel, &V3::zeros()).norm().into_buf();
+        let zero: f64 = desat_dipole(0.1, &parallel, &V3::zeros()).norm();
         assert_eq!(zero, 0.0);
     }
 }

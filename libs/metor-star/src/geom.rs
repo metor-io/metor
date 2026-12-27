@@ -102,12 +102,12 @@ pub fn inv_sym(m: M3) -> Option<M3> {
 ///
 /// ```
 /// use metor_star::geom::Quat;
-/// use nox::{ArrayRepr, Quaternion, Vector, tensor};
+/// use nox::{Quaternion, Vector, array};
 ///
 /// let q = Quat([0.1, -0.5, 0.3, 0.8]).normalized().unwrap();
 /// let r = [0.6, 0.0, 0.8];
-/// let q_b_eci: Quaternion<f64, ArrayRepr> = Quaternion(tensor![q.0[0], q.0[1], q.0[2], q.0[3]]);
-/// let b: Vector<f64, 3, ArrayRepr> = q_b_eci.inverse() * tensor![r[0], r[1], r[2]];
+/// let q_b_eci: Quaternion<f64> = Quaternion(array![q.0[0], q.0[1], q.0[2], q.0[3]]);
+/// let b: Vector<f64, 3> = q_b_eci.inverse() * array![r[0], r[1], r[2]];
 /// let [bx, by, bz] = b.into_buf();
 /// let ours = q.rotate(r);
 /// assert!((ours[0] - bx).abs() < 1e-15);

@@ -2,7 +2,7 @@
 //! tracker's own attitude solution, which nav resets to while lost.
 
 use metor_fsw_3::{FrameArray, Timestamp};
-use nox::{ArrayRepr, Matrix, Matrix3, Vector};
+use nox::{Matrix, Matrix3, Vector};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{Quat, UnknownCode, V3};
@@ -24,11 +24,11 @@ pub struct StarVectors {
     pub frame_id: u64,
     pub count: u64,
     /// Measured unit vectors in the body frame, one per row.
-    pub b_body: Matrix<f64, MAX_STARS, 3, ArrayRepr>,
+    pub b_body: Matrix<f64, MAX_STARS, 3>,
     /// Their catalog unit vectors in ECI, one per row.
-    pub r_eci: Matrix<f64, MAX_STARS, 3, ArrayRepr>,
+    pub r_eci: Matrix<f64, MAX_STARS, 3>,
     /// Per-star 1σ (rad).
-    pub sigma: Vector<f64, MAX_STARS, ArrayRepr>,
+    pub sigma: Vector<f64, MAX_STARS>,
     /// Hipparcos numbers, or [`UNIDENTIFIED`].
     pub cat_id: FrameArray<u32, MAX_STARS>,
 }
@@ -50,9 +50,9 @@ impl StarVectors {
     /// The first `count.min(MAX_STARS)` rows as `(b_body, r_eci, σ)`.
     pub fn obs(&self) -> impl Iterator<Item = (V3, V3, f64)> + '_ {
         let n = (self.count as usize).min(MAX_STARS);
-        let b = self.b_body.inner().buf;
-        let r = self.r_eci.inner().buf;
-        let sigma = self.sigma.inner().buf;
+        let b = self.b_body.buf;
+        let r = self.r_eci.buf;
+        let sigma = self.sigma.buf;
         (0..n).map(move |i| (V3::from_buf(b[i]), V3::from_buf(r[i]), sigma[i]))
     }
 
@@ -62,9 +62,9 @@ impl StarVectors {
         if i >= MAX_STARS {
             return false;
         }
-        self.b_body.inner_mut().buf[i] = b_body;
-        self.r_eci.inner_mut().buf[i] = r_eci;
-        self.sigma.inner_mut().buf[i] = sigma;
+        self.b_body.buf[i] = b_body;
+        self.r_eci.buf[i] = r_eci;
+        self.sigma.buf[i] = sigma;
         self.cat_id.0[i] = cat_id;
         self.count += 1;
         true
@@ -181,7 +181,7 @@ pub struct StarSolution {
     /// Attitude, body←ECI.
     pub q_b_eci: Quat,
     /// Attitude error covariance in the body frame (rad²).
-    pub p_theta: Matrix3<f64, ArrayRepr>,
+    pub p_theta: Matrix3<f64>,
     /// RMS of the matched stars' residuals (rad).
     pub residual_rms: f64,
     /// Probability that the match is false.

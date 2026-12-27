@@ -137,14 +137,14 @@ fn sets_ten_hertz_and_fixes_match_truth() {
     let err = |(at, fix): &(Timestamp, Gps)| {
         let off = |k: i64| -> f64 {
             let then = body(Timestamp(at.0 - k * DT));
-            (fix.pos_eci - then.pos_eci).norm().into_buf()
+            (fix.pos_eci - then.pos_eci).norm()
         };
         (0..5).map(off).fold(f64::MAX, f64::min)
     };
     let worst = fixes.iter().map(err).fold(0.0, f64::max);
     assert!(worst < 0.01, "{worst} m");
     let (at, first) = fixes[0];
-    let vel: f64 = (first.vel_eci - body(at).vel_eci).norm().into_buf();
+    let vel: f64 = (first.vel_eci - body(at).vel_eci).norm();
     assert!(vel < 1e-3, "{vel} m/s");
 }
 

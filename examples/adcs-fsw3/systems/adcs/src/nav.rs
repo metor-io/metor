@@ -15,7 +15,7 @@ use adcs_contracts::{
 };
 use metor_adcs::mekf::{UpdateCounts, VectorObs};
 use metor_fsw_3::{Input, Output, Timestamp, system};
-use nox::{Quaternion, tensor};
+use nox::{Quaternion, array};
 
 /// The oldest star frame (s) nav fuses.
 const MAX_STAR_AGE: f64 = 1.0;
@@ -34,27 +34,27 @@ pub fn sun_from_css(css: &[f64; 6]) -> Option<V3> {
     if css.iter().all(|r| *r < CSS_THRESHOLD) {
         return None;
     }
-    let v: V3 = tensor![css[0] - css[3], css[1] - css[4], css[2] - css[5]];
+    let v: V3 = array![css[0] - css[3], css[1] - css[4], css[2] - css[5]];
     Some(v.normalize())
 }
 
 /// `v` turned by `−ω·dt` (Rodrigues): a fixed inertial direction seen from a
 /// body turning at `omega` for `dt` seconds.
 pub fn rotate_back(v: V3, omega: V3, dt: f64) -> V3 {
-    let rate: f64 = omega.norm().into_buf();
+    let rate: f64 = omega.norm();
     let angle = rate * dt;
     if angle == 0.0 {
         return v;
     }
     let k = omega * (1.0 / rate);
-    let k_dot_v: f64 = k.dot(&v).into_buf();
+    let k_dot_v: f64 = k.dot(&v);
     v * angle.cos() - k.cross(&v) * angle.sin() + k * (k_dot_v * (1.0 - angle.cos()))
 }
 
 /// `q` carried `dt` seconds on at body rate `omega`: the attitude that sees
 /// [`rotate_back`]'s vectors.
 pub fn rotate_on(q: Quat, omega: V3, dt: f64) -> Quat {
-    let angle: f64 = omega.norm().into_buf() * dt;
+    let angle: f64 = omega.norm() * dt;
     if angle == 0.0 {
         return q;
     }
@@ -114,8 +114,8 @@ pub struct NavState {
 /// The filter for a step of `dt` seconds: the gyro's noise and bias walk,
 /// and the process noise they give over the step.
 fn mekf_for(gyro: Gyro, dt: f64) -> metor_adcs::mekf::State {
-    let noise: V3 = tensor![gyro.noise, gyro.noise, gyro.noise];
-    let walk: V3 = tensor![gyro.walk, gyro.walk, gyro.walk];
+    let noise: V3 = array![gyro.noise, gyro.noise, gyro.noise];
+    let walk: V3 = array![gyro.walk, gyro.walk, gyro.walk];
     metor_adcs::mekf::State::new(noise, walk, dt)
 }
 
@@ -378,7 +378,7 @@ mod tests {
                 0.14 * ((i as f64 + 0.5) / MAX_STARS as f64).sqrt(),
                 i as f64 * 2.4,
             );
-            let b: V3 = (tensor![r * az.cos(), r * az.sin(), 1.0] as V3).normalize();
+            let b: V3 = (array![r * az.cos(), r * az.sin(), 1.0] as V3).normalize();
             sv.push(b.into_buf(), (q * b).into_buf(), 34e-6, i as u32);
         }
         let mut solution = StarSolution::new(t, id, StarMode::Tracking, StarStatus::Valid);
@@ -396,10 +396,10 @@ mod tests {
     #[test]
     fn star_obs_turns_by_the_rate_over_the_age() {
         let sv = frame(0, 1, &[([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]);
-        let omega: V3 = tensor![0.0, 0.0, 0.2];
+        let omega: V3 = array![0.0, 0.0, 0.2];
         let o = star_obs(&sv, omega, 0.5, 0.01).next().expect("one row");
-        let expected: V3 = tensor![0.1f64.cos(), -0.1f64.sin(), 0.0];
-        let err: f64 = (o.body - expected).norm().into_buf();
+        let expected: V3 = array![0.1f64.cos(), -0.1f64.sin(), 0.0];
+        let err: f64 = (o.body - expected).norm();
         assert!(err < 1e-15, "{err}");
         let grown = (34e-6f64.powi(2) + 0.01f64.powi(2) * 0.5).sqrt();
         assert!((o.sigma - grown).abs() < 1e-18);
@@ -409,7 +409,7 @@ mod tests {
     fn star_obs_at_zero_age_is_the_frame() {
         let b = [0.6, 0.0, 0.8];
         let sv = frame(0, 1, &[(b, [0.0, 0.0, 1.0])]);
-        let o = star_obs(&sv, tensor![0.1, -0.2, 0.3], 0.0, 0.01)
+        let o = star_obs(&sv, array![0.1, -0.2, 0.3], 0.0, 0.01)
             .next()
             .expect("one row");
         assert_eq!(o.body.into_buf(), b);
@@ -471,8 +471,8 @@ mod tests {
     #[test]
     fn a_lost_filter_resets_to_the_solution() {
         let truth: Quat =
-            nox::Quaternion::from_axis_angle(tensor![1.0, 1.0, 1.0], 170f64.to_radians());
-        let omega: V3 = tensor![0.05, -0.1, 0.08];
+            nox::Quaternion::from_axis_angle(array![1.0, 1.0, 1.0], 170f64.to_radians());
+        let omega: V3 = array![0.05, -0.1, 0.08];
         let mut nav = NavState::new(NavParams {
             sun_mag: false,
             ..params()
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(nav.stats.stars_used, MAX_STARS as u64);
         for (b, r, _) in sv.obs() {
             let seen = rotate_back(b, omega, 0.1);
-            let err: f64 = (nav.mekf.q_hat.inverse() * r - seen).norm().into_buf();
+            let err: f64 = (nav.mekf.q_hat.inverse() * r - seen).norm();
             assert!(err < 1e-6, "{err}");
         }
         assert!(nav.mekf.attitude_variance() < 1e-7);
@@ -509,13 +509,13 @@ mod tests {
     #[test]
     fn css_reconstruction_recovers_sun_direction() {
         for sun in [
-            (tensor![0.3, -0.5, 0.8] as V3).normalize(),
-            (tensor![-1.0, 0.1, 0.0] as V3).normalize(),
-            (tensor![0.0, 0.0, -1.0] as V3).normalize(),
-            (tensor![1.0, 1.0, 1.0] as V3).normalize(),
+            (array![0.3, -0.5, 0.8] as V3).normalize(),
+            (array![-1.0, 0.1, 0.0] as V3).normalize(),
+            (array![0.0, 0.0, -1.0] as V3).normalize(),
+            (array![1.0, 1.0, 1.0] as V3).normalize(),
         ] {
             let s = sun_from_css(&readings_for(&sun)).expect("lit readings reconstruct");
-            let err: f64 = (s - sun).norm().into_buf();
+            let err: f64 = (s - sun).norm();
             assert!(
                 err < 1e-12,
                 "reconstruction error {err} for {:?}",
@@ -575,7 +575,7 @@ mod tests {
 
     impl Bench {
         fn new(sun_mag: bool) -> Bench {
-            let truth: Quat = nox::Quaternion::from_axis_angle(tensor![0.2, -1.0, 0.4], 1.1);
+            let truth: Quat = nox::Quaternion::from_axis_angle(array![0.2, -1.0, 0.4], 1.1);
             let mut nav = NavState::new(NavParams {
                 sun_mag,
                 ..params()
@@ -591,7 +591,7 @@ mod tests {
             self.nav.mekf.omega = V3::zeros();
             self.nav.mekf.propagate();
             if let Some(bias) = coarse {
-                let refs: [V3; 2] = [tensor![0.3, 0.9, -0.2], tensor![-0.8, 0.1, 0.6]];
+                let refs: [V3; 2] = [array![0.3, 0.9, -0.2], array![-0.8, 0.1, 0.6]];
                 let obs = refs.map(|r| {
                     let r = r.normalize();
                     VectorObs {
@@ -620,7 +620,7 @@ mod tests {
     /// to the solution, and the coarse sensors do not pull it back.
     #[test]
     fn stars_override_biased_coarse_sensors() {
-        let bias = nox::Quaternion::from_axis_angle(tensor![0.0, 0.6, 0.8], 2f64.to_radians());
+        let bias = nox::Quaternion::from_axis_angle(array![0.0, 0.6, 0.8], 2f64.to_radians());
         let mut b = Bench::new(true);
         for _ in 0..120 * 10 {
             b.step(Some(bias), false);
