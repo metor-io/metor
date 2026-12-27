@@ -1023,6 +1023,13 @@ impl Timestamp {
 
     #[cfg(feature = "std")]
     pub fn now() -> Self {
+        // std's clock panics in the browser; web-time's reads `Date.now()`.
+        #[cfg(all(target_family = "wasm", feature = "web-time"))]
+        return match web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH) {
+            Ok(dur) => Self(dur.as_micros() as i64),
+            Err(err) => Self(-(err.duration().as_micros() as i64)),
+        };
+        #[cfg(not(all(target_family = "wasm", feature = "web-time")))]
         std::time::SystemTime::now().into()
     }
 

@@ -40,7 +40,8 @@
 //!   history this way and fetches it again when shown.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gpui::{App, AsyncApp};
 use metor_db::DB;

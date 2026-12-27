@@ -4,7 +4,8 @@
 use crate::{DB, Error, append_log::FrozenLog, manifest::SpanState};
 use metor_proto::types::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryGap {

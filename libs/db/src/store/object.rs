@@ -269,7 +269,7 @@ mod tests {
     async fn object_store_adapter_conforms() {
         let dir = tempfile::tempdir().unwrap();
         let backing = dir.path().join("objects");
-        std::fs::create_dir_all(&backing).unwrap();
+        crate::fs::create_dir_all(&backing).unwrap();
         let store = ObjectStoreAdapter::new(Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(&backing).unwrap(),
         ));

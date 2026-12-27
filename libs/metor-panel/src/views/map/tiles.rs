@@ -1,3 +1,5 @@
+// TODO(web): drop once tiles are fetched in the browser.
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 //! Shared tile fetcher and cache behind every map view.
 //!
 //! One [`TileStore`] entity serves the whole app: map views ask it for tiles
@@ -20,7 +22,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crossbeam_channel::{Sender, unbounded};
 use gpui::{App, AppContext as _, Context, Entity, RenderImage};
@@ -168,10 +171,15 @@ impl TileStore {
     pub fn init(cx: &mut App) {
         let (job_tx, job_rx) = mpsc::channel::<TileJob>(QUEUE_CAP);
         let (done_tx, done_rx) = unbounded::<TileResult>();
+        #[cfg(not(target_family = "wasm"))]
         std::thread::Builder::new()
             .name("tile-fetch".into())
             .spawn(move || run_fetcher(job_rx, done_tx))
             .expect("spawn tile fetcher");
+        // TODO(web): fetch tiles with the browser's fetch; until then every
+        // request is shed and maps draw without a basemap.
+        #[cfg(target_family = "wasm")]
+        drop((job_rx, done_tx));
 
         let store = cx.new(|_| TileStore {
             tiles: HashMap::new(),
@@ -342,6 +350,7 @@ fn cache_path(id: TileId, bucket: u64) -> Option<PathBuf> {
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The fetcher thread: a current-thread tokio runtime dispatching every
 /// job as its own task, so downloads overlap over one HTTP/2 connection
 /// per host while decode and cache IO run on the blocking pool.
@@ -398,6 +407,7 @@ fn run_fetcher(mut job_rx: mpsc::Receiver<TileJob>, done_tx: Sender<TileResult>)
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Fetch one tile: disk cache, then network.
 ///
 /// Decoding runs on tokio's blocking pool, never inline: a hi-dpi PNG
@@ -437,6 +447,7 @@ async fn fetch_tile(client: &reqwest::Client, job: &TileJob) -> Option<Arc<Rende
     .flatten()
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Persist tile bytes via temp-file-and-rename so a crash mid-write can
 /// never leave a torn file behind for a later launch to decode.
 fn write_cached(path: &std::path::Path, bytes: &[u8]) {
@@ -450,6 +461,7 @@ fn write_cached(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Decode tile bytes into the BGRA frame gpui's atlas expects — the same
 /// swizzle gpui's own image loader performs.
 fn decode_tile(bytes: &[u8]) -> Option<Arc<RenderImage>> {

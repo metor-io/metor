@@ -43,10 +43,34 @@ pub(crate) fn panel_windows(cx: &App) -> Vec<WindowHandle<AppRoot>> {
     let mut windows: Vec<_> = cx
         .windows()
         .into_iter()
-        .filter_map(|w| w.downcast::<AppRoot>())
+        .filter_map(|w| as_panel_window(w, cx))
         .collect();
     windows.sort_by_key(|w| w.window_id());
     windows
+}
+
+/// `window` as a panel window, if it is one. In the browser a panel window
+/// is the startup window with its root swapped, and gpui keeps the handle
+/// typed as it opened: there, a window is a panel window when it has
+/// registered tiles.
+pub(crate) fn as_panel_window(
+    window: gpui::AnyWindowHandle,
+    cx: &App,
+) -> Option<WindowHandle<AppRoot>> {
+    #[cfg(target_family = "wasm")]
+    {
+        let map = cx.try_global::<WindowTiles>()?;
+        let id = window.window_id();
+        map.0
+            .iter()
+            .any(|(wid, weak)| *wid == id && weak.upgrade().is_some())
+            .then(|| WindowHandle::new(id))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = cx;
+        window.downcast::<AppRoot>()
+    }
 }
 
 /// Window-id-keyed tile trees, maintained by [`open_panel_window`].
@@ -64,7 +88,8 @@ impl gpui::Global for WindowTiles {}
 
 fn register_window_tiles(id: WindowId, tiles: &Entity<TileGroup>, cx: &mut App) {
     let map = cx.default_global::<WindowTiles>();
-    map.0.retain(|(_, weak)| weak.upgrade().is_some());
+    map.0
+        .retain(|(wid, weak)| *wid != id && weak.upgrade().is_some());
     map.0.push((id, tiles.downgrade()));
     cx.refresh_windows();
 }
@@ -129,6 +154,21 @@ pub(crate) fn open_panel_window(
     show_picker_if_disconnected: bool,
     cx: &mut App,
 ) -> Task<Option<WindowHandle<AppRoot>>> {
+    // The browser has one window for good, so all but the first take it over.
+    #[cfg(target_family = "wasm")]
+    if let Some(window) = cx.windows().into_iter().next() {
+        return take_over_window(window, session, tiles, show_picker_if_disconnected, cx);
+    }
+    open_new_window(session, bounds, tiles, show_picker_if_disconnected, cx)
+}
+
+fn open_new_window(
+    session: crate::Session,
+    bounds: Option<Bounds<Pixels>>,
+    tiles: Option<Entity<TileGroup>>,
+    show_picker_if_disconnected: bool,
+    cx: &mut App,
+) -> Task<Option<WindowHandle<AppRoot>>> {
     let bounds = bounds
         .filter(|b| bounds_visible(b, &display_bounds(cx)))
         .unwrap_or_else(|| Bounds::centered(None, size(px(1024.), px(600.)), cx));
@@ -175,31 +215,8 @@ pub(crate) fn open_panel_window(
             ..Default::default()
         },
         move |window, cx| {
-            // Snapshot the layout while the closing window still counts:
-            // this is the only hook that runs before gpui drops it, and it
-            // is what lets closing the last window behave like quitting.
-            window.on_window_should_close(cx, |window, cx| {
-                crate::connections::flush_layout_including(window, cx);
-                crate::session::save_workspace(window_in_hand(window, cx).as_ref(), cx);
-                true
-            });
             let root = cx.new(|cx| AppRoot::new(session, tiles, show_picker_if_disconnected, cx));
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
-                    tracing::warn!(%error, "could not install the tab sidebar's backdrop");
-                }
-                root.update(cx, |_, cx| {
-                    cx.observe_global_in::<metor_gpui::ActiveTheme>(window, |_, window, cx| {
-                        crate::backdrop::retheme(window, &metor_gpui::theme(cx))
-                    })
-                    .detach()
-                });
-            }
-            cx.observe_release(&root, |_, cx| cx.refresh_windows())
-                .detach();
-            let tiles = root.read(cx).tiles().clone();
-            register_window_tiles(window.window_handle().window_id(), &tiles, cx);
+            install_panel_root(&root, window, cx);
             root
         },
     );
@@ -213,6 +230,59 @@ pub(crate) fn open_panel_window(
         }
         Some(handle)
     })
+}
+
+/// Makes `window` a panel window by swapping its root.
+#[cfg(target_family = "wasm")]
+fn take_over_window(
+    window: gpui::AnyWindowHandle,
+    session: crate::Session,
+    tiles: Option<Entity<TileGroup>>,
+    show_picker_if_disconnected: bool,
+    cx: &mut App,
+) -> Task<Option<WindowHandle<AppRoot>>> {
+    // Callers are often inside that window's own update (the startup
+    // screen starting a session), which leases it: swap once that ends.
+    cx.spawn(async move |cx| {
+        cx.update_window(window, |_, window, cx| {
+            let root = window.replace_root(cx, |_, cx| {
+                AppRoot::new(session, tiles, show_picker_if_disconnected, cx)
+            });
+            install_panel_root(&root, window, cx);
+        })
+        .inspect_err(|err| tracing::error!(%err, "open panel window failed"))
+        .ok()
+        .map(|()| WindowHandle::new(window.window_id()))
+    })
+}
+
+/// Wire a freshly built panel root into its window: the should-close
+/// snapshot, the macOS backdrop, and the window's tile registration.
+fn install_panel_root(root: &Entity<AppRoot>, window: &mut Window, cx: &mut App) {
+    // Snapshot the layout while the closing window still counts:
+    // this is the only hook that runs before gpui drops it, and it
+    // is what lets closing the last window behave like quitting.
+    window.on_window_should_close(cx, |window, cx| {
+        crate::connections::flush_layout_including(window, cx);
+        crate::session::save_workspace(window_in_hand(window, cx).as_ref(), cx);
+        true
+    });
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(error) = crate::backdrop::install(window, &metor_gpui::theme(cx)) {
+            tracing::warn!(%error, "could not install the tab sidebar's backdrop");
+        }
+        root.update(cx, |_, cx| {
+            cx.observe_global_in::<metor_gpui::ActiveTheme>(window, |_, window, cx| {
+                crate::backdrop::retheme(window, &metor_gpui::theme(cx))
+            })
+            .detach()
+        });
+    }
+    cx.observe_release(root, |_, cx| cx.refresh_windows())
+        .detach();
+    let tiles = root.read(cx).tiles().clone();
+    register_window_tiles(window.window_handle().window_id(), &tiles, cx);
 }
 
 /// A panel window a caller holds, which gpui can't reach through its

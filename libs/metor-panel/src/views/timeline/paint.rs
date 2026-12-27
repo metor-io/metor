@@ -416,7 +416,7 @@ fn paint_table_label(
     let font_size = px(CELL_FONT_SIZE * ui_scale(window));
     let run = gpui::TextRun {
         len: text.len(),
-        font: window.text_style().font(),
+        font: crate::views::plot_common::ui_font(window, cx),
         color,
         background_color: None,
         underline: None,

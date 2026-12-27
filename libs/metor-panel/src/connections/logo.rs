@@ -1,7 +1,7 @@
 //! The Unicode logo from `examples/ascii_logo.py`, with a breathing gradient stop.
 use crate::theme::PanelThemeExt;
 use std::sync::OnceLock;
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui::{
     Context, IntoElement, Render, SharedString, TextAlign, TextRun, Window, canvas, point,

@@ -1,14 +1,9 @@
-use memmap2::MmapRaw;
 use zerocopy::{Immutable, IntoBytes};
 
 use crate::Error;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(target_os = "windows")]
-use std::os::windows::io::AsRawHandle;
+use crate::fs::Storage;
 use std::{
-    fs::OpenOptions,
-    io::{self, Seek, SeekFrom, Write as _},
+    io,
     marker::PhantomData,
     mem::offset_of,
     ops::Deref,
@@ -20,41 +15,6 @@ use std::{
     },
 };
 
-/// Mark the file sparse so extending it far past EOF leaves a hole instead of
-/// allocating the full mapped size on disk. Unix filesystems do this
-/// implicitly; NTFS allocates every cluster up to EOF unless the file carries
-/// the sparse attribute, so this must run before the file is extended.
-#[cfg(windows)]
-fn set_sparse(file: &std::fs::File) -> std::io::Result<()> {
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-
-    let mut bytes_returned = 0u32;
-    // No input buffer: FILE_SET_SPARSE_BUFFER defaults to SetSparse = TRUE.
-    let ok = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as _,
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn set_sparse(_file: &std::fs::File) -> std::io::Result<()> {
-    Ok(())
-}
-
 /// Read-only view of a memory-mapped append-only data file.
 ///
 /// The file begins with a fixed-size header containing `committed_len` and a
@@ -63,7 +23,7 @@ fn set_sparse(_file: &std::fs::File) -> std::io::Result<()> {
 /// with release ordering after copying new bytes; readers observe only the
 /// committed prefix.
 pub struct AppendLog<E> {
-    map: Arc<memmap2::MmapRaw>,
+    map: Arc<Storage>,
     header_extra: PhantomData<E>,
 }
 
@@ -117,19 +77,10 @@ struct Header<E> {
     pub extra: E,
 }
 
-fn map_file(file: &std::fs::File) -> io::Result<Arc<MmapRaw>> {
-    #[cfg(unix)]
-    let map = MmapRaw::map_raw(file.as_raw_fd())?;
-    #[cfg(target_os = "windows")]
-    let map = MmapRaw::map_raw(file.as_raw_handle())?;
-    Ok(Arc::new(map))
-}
-
 impl<E: IntoBytes + Immutable> AppendLog<E> {
     /// Opens an existing append log for reading and validates its header bounds.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = OpenOptions::new().write(true).read(true).open(path)?;
-        let map = map_file(&file)?;
+        let map = Arc::new(Storage::open(path)?);
         let header_size = size_of::<Header<E>>();
         if map.len() < header_size {
             return Err(io::Error::new(
@@ -202,7 +153,7 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
         unsafe { slice::from_raw_parts(self.map.as_ptr().add(header_size), end - header_size) }
     }
 
-    pub(crate) fn raw_mmap(&self) -> &Arc<MmapRaw> {
+    pub(crate) fn storage(&self) -> &Arc<Storage> {
         &self.map
     }
 
@@ -238,9 +189,14 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
 }
 
 impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
-    /// Creates a new sparse append log with the default 8 GiB mapping size.
+    /// Creates a new append log with the default capacity: a sparse 8 GiB
+    /// natively, 64 KiB in the browser, where every byte is real heap and
+    /// message logs roll into new nodes when full.
     pub fn create(path: impl AsRef<Path>, extra: E) -> Result<Self, Error> {
-        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8; // 8 GiB
+        #[cfg(not(target_family = "wasm"))]
+        const FILE_SIZE: u64 = 1024 * 1024 * 1024 * 8;
+        #[cfg(target_family = "wasm")]
+        const FILE_SIZE: u64 = 64 * 1024;
         Self::with_size(FILE_SIZE, path, extra)
     }
 
@@ -250,20 +206,7 @@ impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
         if size < header_size {
             return Err(Error::MapOverflow);
         }
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .open(path)?;
-        // Sparseness is an efficiency, not a correctness requirement: on a
-        // filesystem without it (exFAT, SMB) the log still works, it just
-        // pre-allocates its full size, so warn rather than fail.
-        if let Err(e) = set_sparse(&file) {
-            tracing::warn!(%e, "failed to mark append log sparse; file will pre-allocate its full size");
-        }
-        file.seek(SeekFrom::Start(size))?;
-        file.write_all(&[0])?;
-        let map = map_file(&file)?;
+        let map = Arc::new(Storage::create(path, size)?);
         let log = AppendLog {
             map,
             header_extra: PhantomData,
@@ -324,7 +267,7 @@ impl<E: IntoBytes + Immutable> AppendLogWriter<E> {
 /// Pins the mapping even if its node is purged or its filename is reused.
 /// The header is copied; the body is an immutable committed prefix.
 pub(crate) struct FrozenLog {
-    map: Arc<MmapRaw>,
+    map: Arc<Storage>,
     offset: usize,
     len: usize,
     header: Vec<u8>,
@@ -349,20 +292,20 @@ mod tests {
 
         // Smaller than header.
         let tiny = dir.path().join("tiny");
-        std::fs::write(&tiny, [0u8; 8]).unwrap();
+        crate::fs::write(&tiny, [0u8; 8]).unwrap();
         assert!(AppendLog::<u64>::open(&tiny).is_err());
 
         // Committed length smaller than header size.
         let underflow = dir.path().join("underflow");
         let mut buf = vec![0u8; 64];
         buf[..8].copy_from_slice(&4u64.to_le_bytes());
-        std::fs::write(&underflow, &buf).unwrap();
+        crate::fs::write(&underflow, &buf).unwrap();
         assert!(AppendLog::<u64>::open(&underflow).is_err());
 
         // Committed length past EOF.
         let overflow = dir.path().join("overflow");
         buf[..8].copy_from_slice(&9999u64.to_le_bytes());
-        std::fs::write(&overflow, &buf).unwrap();
+        crate::fs::write(&overflow, &buf).unwrap();
         assert!(AppendLog::<u64>::open(&overflow).is_err());
     }
 }

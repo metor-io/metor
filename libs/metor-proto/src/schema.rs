@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{buf::Buf, error::Error, types::PrimType};
 
@@ -42,8 +41,7 @@ impl<D: Buf<u64>> Schema<D> {
     }
 
     pub fn shape(&self) -> &[usize] {
-        let bytes = self.shape.as_slice().as_bytes();
-        <[usize]>::ref_from_bytes(bytes).unwrap()
+        usize_dims(self.shape.as_slice())
     }
 
     pub fn size(&self) -> usize {
@@ -71,4 +69,38 @@ impl<T: DimElem + Copy> DimElem for &'_ T {
     fn into_u64(self) -> u64 {
         (*self).into_u64()
     }
+}
+
+/// `dim` as `usize`s. On a 64-bit target those are the same bytes. A
+/// 32-bit target can't view a `u64` as one `usize` (each would read as two),
+/// so there each distinct shape is copied once and kept for the life of the
+/// process; a program sees few distinct shapes.
+#[cfg(target_pointer_width = "64")]
+pub fn usize_dims(dim: &[u64]) -> &[usize] {
+    use zerocopy::{FromBytes, IntoBytes};
+    <[usize]>::ref_from_bytes(dim.as_bytes()).expect("u64 and usize share a layout")
+}
+
+/// `dim` as `usize`s. On a 64-bit target those are the same bytes. A
+/// 32-bit target can't view a `u64` as one `usize` (each would read as two),
+/// so there each distinct shape is copied once and kept for the life of the
+/// process; a program sees few distinct shapes.
+#[cfg(all(not(target_pointer_width = "64"), feature = "std"))]
+pub fn usize_dims(dim: &[u64]) -> &'static [usize] {
+    use std::{collections::BTreeMap, sync::Mutex, vec::Vec};
+    static SHAPES: Mutex<BTreeMap<Vec<u64>, &'static [usize]>> = Mutex::new(BTreeMap::new());
+    let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shape) = shapes.get(dim) {
+        return shape;
+    }
+    let shape: &'static [usize] = Vec::leak(dim.iter().map(|&d| d as usize).collect());
+    shapes.insert(dim.to_vec(), shape);
+    shape
+}
+
+/// `dim` as `usize`s. Without `std` a 32-bit target has nowhere to keep a
+/// converted copy, and a `u64` reads as two `usize`s.
+#[cfg(all(not(target_pointer_width = "64"), not(feature = "std")))]
+pub fn usize_dims(_dim: &[u64]) -> &[usize] {
+    unimplemented!("tensor shapes on a 32-bit target need metor-proto's `std` feature")
 }

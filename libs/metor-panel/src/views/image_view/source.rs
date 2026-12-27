@@ -225,6 +225,7 @@ pub(crate) mod tests {
         cx.update(|cx| dispatch(&session, TimeAction::Live, cx).unwrap());
         let mut writer = component.time_series.writer().unwrap();
         writer.push_buf(Timestamp(120), &frame_bytes(120)).unwrap();
+        metor_db::AtomicTimestampExt::update_max(&db.last_sample, Timestamp(120));
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();

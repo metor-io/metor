@@ -12,8 +12,9 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentView, Timestamp};
 use metor_proto_wkt::UnsealedHead;
@@ -159,20 +160,62 @@ impl Debug for TimeSeriesNode {
 
 /// Capacity of each node's index and data files. Sealed nodes are sparse
 /// up to this size; only the committed prefix ever travels over a store.
+#[cfg(not(target_family = "wasm"))]
 pub const NODE_SIZE: u64 = 1024 * 1024 * 32;
+/// The largest a node's index and data files get in the browser, where they
+/// are heap, allocated in full. See [`next_node_size`].
+#[cfg(target_family = "wasm")]
+pub const NODE_SIZE: u64 = 16 * 1024;
 /// Samples a node's data file holds at least, whatever the element size.
+#[cfg(not(target_family = "wasm"))]
 const NODE_MIN_ELEMENTS: u64 = 64;
+/// In the browser, fewer: 64 images would be hundreds of MB of heap.
+#[cfg(target_family = "wasm")]
+const NODE_MIN_ELEMENTS: u64 = 8;
 /// Room for the append log's header.
 const NODE_HEADER_SLACK: u64 = 64;
 
 /// Size of a new node's data file: `NODE_SIZE`, or enough for
 /// `NODE_MIN_ELEMENTS` samples of `element_size` bytes.
 pub fn node_data_size(element_size: u64) -> u64 {
-    NODE_SIZE.max(
+    node_data_size_for(NODE_SIZE, element_size)
+}
+
+fn node_data_size_for(capacity: u64, element_size: u64) -> u64 {
+    capacity.max(
         element_size
             .saturating_mul(NODE_MIN_ELEMENTS)
             .saturating_add(NODE_HEADER_SLACK),
     )
+}
+
+/// Capacity of the node a series rolls into, given the capacity of the node
+/// it filled and the data time that took (`None` for its first node).
+fn next_node_size(filled: Option<(u64, Duration)>) -> u64 {
+    if cfg!(target_family = "wasm") {
+        heap_node_size(filled)
+    } else {
+        NODE_SIZE
+    }
+}
+
+/// [`next_node_size`] for nodes held in heap.
+///
+/// Every series keeps its live head resident, full or not, so with one size
+/// for all, tens of thousands of slow series hold hundreds of MB that is
+/// mostly empty and that no eviction can touch. Instead a node starts with
+/// room for a minute of samples at 1 Hz, and grows only while the series
+/// fills it within [`NODE_FILL`]: a head's size follows its series' rate,
+/// and a series seals every few minutes rather than constantly.
+fn heap_node_size(filled: Option<(u64, Duration)>) -> u64 {
+    const START: u64 = 512;
+    const MAX: u64 = 16 * 1024;
+    const NODE_FILL: Duration = Duration::from_secs(240);
+    match filled {
+        None => START,
+        Some((size, took)) if took < NODE_FILL => size.saturating_mul(4).clamp(START, MAX),
+        Some((size, _)) => size.clamp(START, MAX),
+    }
 }
 
 /// Exclusive writer handle for a [`TimeSeriesNode`].
@@ -193,7 +236,7 @@ impl TimeSeriesNodeWriter {
     }
 
     fn matches(&self, node: &TimeSeriesNode) -> bool {
-        Arc::ptr_eq(self.index.raw_mmap(), node.index.raw_mmap())
+        Arc::ptr_eq(self.index.storage(), node.index.storage())
     }
 }
 
@@ -203,11 +246,21 @@ impl TimeSeriesNode {
         start_timestamp: Timestamp,
         element_size: u64,
     ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
+        Self::create_with_capacity(path, start_timestamp, element_size, NODE_SIZE)
+    }
+
+    /// [`Self::create`] with an index file of `capacity` bytes.
+    pub fn create_with_capacity(
+        path: impl AsRef<Path>,
+        start_timestamp: Timestamp,
+        element_size: u64,
+        capacity: u64,
+    ) -> Result<(Self, TimeSeriesNodeWriter), Error> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path)?;
-        let index = AppendLogWriter::with_size(NODE_SIZE, path.join("index"), start_timestamp)?;
+        crate::fs::create_dir_all(path)?;
+        let index = AppendLogWriter::with_size(capacity, path.join("index"), start_timestamp)?;
         let data = AppendLogWriter::with_size(
-            node_data_size(element_size),
+            node_data_size_for(capacity, element_size),
             path.join("data"),
             element_size,
         )?;
@@ -272,7 +325,7 @@ impl Superseded {
     /// still holding slices keep the unlinked mappings alive.
     fn delete(&self) {
         for dir in &self.dirs {
-            if let Err(err) = std::fs::remove_dir_all(dir) {
+            if let Err(err) = crate::fs::remove_dir_all(dir) {
                 warn!(?dir, ?err, "failed to delete a replaced fragment");
             }
         }
@@ -329,7 +382,7 @@ const SOURCE_TAGS: [(&str, SpanSource); 2] = [
 
 fn tag_source(node_dir: &Path, source: SpanSource) -> Result<(), Error> {
     if let Some((name, _)) = SOURCE_TAGS.iter().find(|(_, s)| *s == source) {
-        std::fs::File::create(node_dir.join(name))?.sync_all()?;
+        crate::fs::File::create(node_dir.join(name))?.sync_all()?;
     }
     Ok(())
 }
@@ -338,7 +391,7 @@ fn tag_source(node_dir: &Path, source: SpanSource) -> Result<(), Error> {
 fn tagged_source(node_dir: &Path) -> Option<SpanSource> {
     SOURCE_TAGS
         .iter()
-        .find(|(name, _)| node_dir.join(name).exists())
+        .find(|(name, _)| crate::fs::path_exists(node_dir.join(name)))
         .map(|(_, source)| *source)
 }
 
@@ -433,9 +486,9 @@ fn reconcile_manifest(path: &Path, list: &AtomicStack<TimeSeriesNode>) -> Compon
 /// without advancing its timestamp) and ignores staging/fragment directories.
 pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut dirs: Vec<((i64, u64), PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    for entry in crate::fs::read_dir(path)? {
         let node_path = entry?.path();
-        if !node_path.is_dir() {
+        if !crate::fs::is_dir(&node_path) {
             continue;
         }
         let Some(name) = node_path.file_name().and_then(|name| name.to_str()) else {
@@ -458,16 +511,16 @@ pub(crate) fn node_dirs_oldest_first(path: &Path) -> Result<Vec<PathBuf>, Error>
 /// that lasts one run. Runs at open, before any fetch task exists, so every
 /// `.fetching` directory is guaranteed orphaned.
 fn remove_stale_staging_dirs(path: &Path) {
-    let Ok(entries) = std::fs::read_dir(path) else {
+    let Ok(entries) = crate::fs::read_dir(path) else {
         return;
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if dir.is_dir()
+        if crate::fs::is_dir(&dir)
             && dir
                 .extension()
                 .is_some_and(|ext| ext == "fetching" || ext == "fragment")
-            && let Err(e) = std::fs::remove_dir_all(&dir)
+            && let Err(e) = crate::fs::remove_dir_all(&dir)
         {
             warn!(?dir, ?e, "failed to remove stale staging directory");
         }
@@ -639,7 +692,7 @@ impl TimeSeries {
         let list = AtomicStack::new();
         let mut head_writer = None;
 
-        if path.exists() {
+        if crate::fs::path_exists(path) {
             remove_stale_staging_dirs(path);
             let dirs = node_dirs_oldest_first(path)?;
             let last_idx = dirs.len().saturating_sub(1);
@@ -1130,7 +1183,7 @@ impl TimeSeries {
     fn unlink_nodes(&self, gone: &Superseded, start_ts: Timestamp) -> Result<(), Error> {
         self.link(Vec::new(), &gone.nodes)?;
         gone.delete();
-        std::fs::remove_dir_all(self.inner.path.join(start_ts.0.to_string()))?;
+        crate::fs::remove_dir_all(self.inner.path.join(start_ts.0.to_string()))?;
         sync_dir(&self.inner.path)?;
         Ok(())
     }
@@ -1303,7 +1356,7 @@ impl TimeSeries {
         }
         if let Err(err) = self.link(nodes, &[]) {
             for dir in fragments.iter().filter_map(|f| f.dir.as_ref()) {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = crate::fs::remove_dir_all(dir);
             }
             return Err(err);
         }
@@ -1627,7 +1680,7 @@ impl TimeSeries {
             for (_, piece_seal) in &landed {
                 if let Some(piece_seal) = piece_seal {
                     let dir = self.inner.path.join(piece_seal.start_ts.0.to_string());
-                    let _ = std::fs::remove_dir_all(dir);
+                    let _ = crate::fs::remove_dir_all(dir);
                 }
             }
             return Err(err);
@@ -2297,7 +2350,20 @@ impl TimeSeriesWriter {
             .roll_pending
             .store(false, Ordering::Release);
         let node_dir = self.time_series.inner.path.join(timestamp.0.to_string());
-        let (node, mut writer) = TimeSeriesNode::create(&node_dir, timestamp, buf.len() as u64)?;
+        let filled = self.time_series.inner.list.head().map(|head| {
+            let took = head
+                .timestamps()
+                .first()
+                .map_or(0, |first| timestamp.0.saturating_sub(first.0));
+            let took = Duration::from_micros(took.max(0) as u64);
+            (head.index.storage().len() as u64, took)
+        });
+        let (node, mut writer) = TimeSeriesNode::create_with_capacity(
+            &node_dir,
+            timestamp,
+            buf.len() as u64,
+            next_node_size(filled),
+        )?;
         if self.time_series.inner.mirror_run.load(Ordering::Acquire) != 0 {
             tag_source(&node_dir, SpanSource::Mirrored)?;
         }
@@ -3018,7 +3084,7 @@ mod tests {
         drop(series);
 
         // Simulate a purge: the node dir is gone but the manifest remembers.
-        std::fs::remove_dir_all(dir.path().join("10")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("10")).unwrap();
         let series = TimeSeries::open(dir.path()).unwrap();
         let manifest = series.manifest();
         assert_eq!(manifest.spans.len(), 1);
@@ -3094,10 +3160,10 @@ mod tests {
         let series = TimeSeries::open(dir.path()).unwrap();
         series.seal_rolled_nodes().unwrap();
         drop(series);
-        std::fs::remove_dir_all(dir.path().join("10")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("10")).unwrap();
         // Drop the resident node too so only remote data overlaps the
         // queried range.
-        std::fs::remove_dir_all(dir.path().join("200")).unwrap();
+        crate::fs::remove_dir_all(dir.path().join("200")).unwrap();
 
         let series = TimeSeries::open(dir.path()).unwrap();
         let mut gaps = GapVec::new();
@@ -3157,7 +3223,7 @@ mod tests {
     }
 
     fn staging_dirs(dir: &Path) -> usize {
-        std::fs::read_dir(dir)
+        crate::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .filter(|entry| {
@@ -3336,9 +3402,24 @@ mod tests {
     }
 
     fn data_file_len(dir: &Path, start: i64) -> u64 {
-        std::fs::metadata(dir.join(start.to_string()).join("data"))
+        crate::fs::metadata(dir.join(start.to_string()).join("data"))
             .unwrap()
             .len()
+    }
+
+    #[test]
+    fn heap_nodes_grow_with_the_series_rate() {
+        let settle = |hz: u64| {
+            let mut filled = None;
+            for _ in 0..8 {
+                let size = heap_node_size(filled);
+                filled = Some((size, Duration::from_micros(size / 8 * 1_000_000 / hz)));
+            }
+            heap_node_size(filled)
+        };
+        assert_eq!(settle(1), 2 * 1024);
+        assert_eq!(settle(10), 16 * 1024);
+        assert_eq!(settle(1000), 16 * 1024);
     }
 
     #[test]
@@ -3367,7 +3448,7 @@ mod tests {
     fn node_sized_before_scaling_opens_and_appends() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("0");
-        std::fs::create_dir_all(&node_dir).unwrap();
+        crate::fs::create_dir_all(&node_dir).unwrap();
         let mut old_index =
             AppendLogWriter::with_size(NODE_SIZE, node_dir.join("index"), Timestamp(0)).unwrap();
         let mut old_data =
@@ -3399,7 +3480,7 @@ mod tests {
     fn full_index_rolls_before_data() {
         let dir = tempfile::tempdir().unwrap();
         let node_dir = dir.path().join("0");
-        std::fs::create_dir_all(&node_dir).unwrap();
+        crate::fs::create_dir_all(&node_dir).unwrap();
         // A 24-byte header plus room for four timestamps.
         let mut index =
             AppendLogWriter::with_size(24 + 4 * 8, node_dir.join("index"), Timestamp(0)).unwrap();

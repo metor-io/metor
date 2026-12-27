@@ -17,8 +17,9 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, Timestamp};
 use metor_proto_wkt::{GetTimeSeries, SeriesEnd};
@@ -488,9 +489,10 @@ fn land(db: &DB, sent: &Sent, reply: &SeriesReply) -> Result<Range<Timestamp>, F
         .install_fragment(covered.clone(), size, timestamps, data)
         .map_err(|err| failed(&err))?;
     if !claimed.is_empty()
-        && let Some(first) = timestamps.first()
+        && let (Some(first), Some(last)) = (timestamps.first(), timestamps.last())
     {
         db.earliest_timestamp.update_min(*first);
+        db.last_sample.update_max(*last);
     }
     let after = held(series, &query.range, query.from);
     if answers(series, query, &after) {

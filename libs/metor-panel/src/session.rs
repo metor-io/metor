@@ -3,12 +3,13 @@
 //! plus the per-peer cache a single-peer mirror reopens next time.
 use gpui::App;
 use metor_db::DB;
-use metor_db::scratch::{self, ScratchDir};
+use metor_db::scratch::ScratchDir;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod archive;
 mod commands;
 mod handle;
@@ -37,14 +38,17 @@ pub(crate) struct SessionStorage {
 /// The temp-dir prefix of a session's own database.
 const SESSION_PREFIX: &str = "metor-panel-";
 /// The temp-dir prefix of an opened recording's working copy.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const IMPORT_PREFIX: &str = "metor-open-";
 
 /// Removes the temporary session directories that crashed or killed panels
 /// left behind, on a background thread so startup doesn't wait for it.
 pub(crate) fn sweep_stale() {
+    // The browser's in-memory tree starts empty: nothing to sweep.
+    #[cfg(not(target_family = "wasm"))]
     std::thread::spawn(|| {
-        scratch::sweep(SESSION_PREFIX);
-        scratch::sweep(IMPORT_PREFIX);
+        metor_db::scratch::sweep(SESSION_PREFIX);
+        metor_db::scratch::sweep(IMPORT_PREFIX);
     });
 }
 
@@ -119,8 +123,8 @@ impl SessionStorage {
             let manifest = RecordingManifest {
                 format: "metor-recording".into(),
                 version: 1,
-                created_unix_micros: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                created_unix_micros: web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros(),
             };
@@ -173,6 +177,7 @@ impl SessionStorage {
         )
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn import(
         path: PathBuf,
         cancel: &AtomicBool,

@@ -125,6 +125,11 @@ pub(crate) fn open(mut app: PanelApp, path: Option<PathBuf>, cx: &mut App) {
 /// Close the startup window once the session's own is open. Where the app quits with its last
 /// window, closing it any sooner could end the app.
 fn close_once(started: gpui::Task<()>, window: &Window, cx: &mut App) {
+    // In the browser the session's window is this one, its root swapped.
+    if cfg!(target_family = "wasm") {
+        started.detach();
+        return;
+    }
     let this = window.window_handle();
     cx.spawn(async move |cx| {
         started.await;
@@ -260,6 +265,16 @@ impl SessionStartup {
         .detach();
     }
 
+    #[cfg(target_family = "wasm")]
+    fn open_path(&mut self, _path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !matches!(self.launch, Some(Launch::App(_))) {
+            return;
+        }
+        self.error = Some("Opening local recordings is not supported in the browser".into());
+        cx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !matches!(self.launch, Some(Launch::App(_))) {
             return;
@@ -332,7 +347,7 @@ impl SessionStartup {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(metor_db::fs::temp_dir);
         let receiver = cx.prompt_for_new_path(&parent, Some("recording.metor"));
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
@@ -466,11 +481,16 @@ fn open_session_with(id: &crate::connections::TargetId, cx: &App) -> Option<crat
 /// thread, since that can mean stopping a DB's executor.
 fn discard(selected: super::peer::Selected) {
     if let Ok((storage, db)) = selected {
-        std::thread::spawn(move || {
+        let release = move || {
             if let Err(error) = storage.finish(&db, Ok(())) {
                 tracing::warn!(error = %error.error, "could not release a cancelled session's db");
             }
-        });
+        };
+        // In the browser a temporary db is in memory: releasing it is quick.
+        #[cfg(target_family = "wasm")]
+        release();
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::spawn(release);
     }
 }
 

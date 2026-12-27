@@ -332,7 +332,7 @@ impl Readout {
     /// Set each line at its slot around the hub, sized to the dial and shrunk
     /// to the readout box when it would spill past it.
     fn paint(&self, dial: &Dial, color: Hsla, dim: Hsla, window: &mut Window, cx: &mut App) {
-        let mut font = window.text_style().font();
+        let mut font = crate::views::plot_common::ui_font(window, cx);
         font.weight = gpui::FontWeight::LIGHT;
         let min_size = MIN_TEXT * ui_scale(window);
         let lines = [

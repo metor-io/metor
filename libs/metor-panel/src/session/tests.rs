@@ -88,7 +88,7 @@ fn live_and_recovered_temporary_sessions_survive_a_sweep() {
     failed
         .finish(&failed_db, Err(io::Error::other("worker failed")))
         .unwrap_err();
-    scratch::sweep(SESSION_PREFIX);
+    metor_db::scratch::sweep(SESSION_PREFIX);
     assert!(db.path.join("db_state").exists());
     assert!(failed_db.path.join("db_state").exists());
     session.finish(&db, Ok(())).unwrap();

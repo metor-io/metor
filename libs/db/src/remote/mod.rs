@@ -331,7 +331,7 @@ mod tests {
     async fn offload_purge_rehydrate_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let series_dir = dir.path().join("component");
-        std::fs::create_dir_all(&series_dir).unwrap();
+        crate::fs::create_dir_all(&series_dir).unwrap();
         let series = series_with_history(&series_dir);
         let store = LocalDirStore::new(dir.path().join("store"));
         let schema = schema();
@@ -405,7 +405,7 @@ mod tests {
     async fn purged_span_hydrates_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let series_dir = dir.path().join("component");
-        std::fs::create_dir_all(&series_dir).unwrap();
+        crate::fs::create_dir_all(&series_dir).unwrap();
         let store = LocalDirStore::new(dir.path().join("store"));
         let schema = schema();
 

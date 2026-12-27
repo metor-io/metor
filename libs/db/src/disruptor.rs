@@ -17,16 +17,33 @@ pub struct Disruptor {
 impl std::fmt::Debug for Disruptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Disruptor")
-            .field("capacity", &self.core.ringbuf.len())
+            .field("capacity", &self.core.max_capacity)
             .finish_non_exhaustive()
     }
 }
 
 impl Disruptor {
+    /// A ring of a fixed `capacity` bytes.
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0, "disruptor capacity must be non-zero");
+        Self::growable(capacity, capacity, 1)
+    }
+
+    /// A ring that starts at `initial` bytes and grows, up to `capacity`,
+    /// when a reader falls too far behind for a write to fit. A db holds a
+    /// ring per component, and nearly all of them only ever need room for a
+    /// few entries. Both sizes are multiples of `entry`, the size of every
+    /// write, so that no entry straddles a lap whatever the ring's size.
+    pub fn growable(initial: usize, capacity: usize, entry: usize) -> Self {
+        assert!(initial > 0, "disruptor capacity must be non-zero");
+        assert!(initial <= capacity, "a ring starts no bigger than it grows");
+        assert!(
+            initial.is_multiple_of(entry) && capacity.is_multiple_of(entry),
+            "a ring holds whole entries"
+        );
         let core = Arc::new(DisruptorCore {
-            ringbuf: (0..capacity).map(|_| UnsafeCell::new(0)).collect(),
+            ring: AtomicPtr::new(Ring::alloc(initial, ptr::null_mut())),
+            max_capacity: capacity,
+            entry,
             write_head: WriteHead {
                 committed: AtomicU64::new(0),
                 // `u64::MAX` means "no pending wrap gap"; only a real wrap sets a
@@ -42,8 +59,7 @@ impl Disruptor {
 
     pub fn try_grant(&self, len: usize) -> Result<WriteGrant<'_>, DisruptorError> {
         let Disruptor { core } = self;
-        let cap = core.ringbuf.len() as u64;
-        if len as u64 > cap {
+        if len > core.max_capacity {
             return Err(DisruptorError::InsufficientCapacity);
         }
         let _lock_guard = core.write_head.write_lock.lock().expect("poisoned");
@@ -51,16 +67,6 @@ impl Disruptor {
         // All cursors are absolute, monotonically increasing byte counts; the
         // physical ring offset of an absolute position `a` is `a % cap`.
         let committed = core.write_head.committed.load(Ordering::Acquire);
-        let phys = committed % cap;
-        // If the write would not fit contiguously in the tail, wrap to offset 0
-        // and leave a gap spanning the rest of this lap.
-        let gap = if phys + len as u64 > cap {
-            cap - phys
-        } else {
-            0
-        };
-        let need = gap + len as u64;
-
         // Backpressure: the slowest reader must not be overwritten. With every
         // cursor absolute, in-flight bytes = committed - slowest_cursor; a reader
         // advancing concurrently only frees space, so a stale (older) cursor is
@@ -68,18 +74,35 @@ impl Disruptor {
         // so a wrap to offset 0 of any `len <= cap` cannot overwrite live data.
         let slowest = core.slowest_cursor().unwrap_or(committed);
         let in_use = committed - slowest;
-        if in_use > 0 && in_use + need > cap {
-            return Err(DisruptorError::WouldBlock);
-        }
+
+        let mut ring = core.ring();
+        let gap = loop {
+            let cap = ring.len() as u64;
+            let phys = committed % cap;
+            // If the write would not fit contiguously in the tail, wrap to
+            // offset 0 and leave a gap spanning the rest of this lap.
+            let gap = if phys + len as u64 > cap {
+                cap - phys
+            } else {
+                0
+            };
+            if len as u64 <= cap && (in_use == 0 || in_use + gap + len as u64 <= cap) {
+                break gap;
+            }
+            ring = core
+                .grow(ring, slowest..committed)
+                .ok_or(DisruptorError::WouldBlock)?;
+        };
 
         let start_abs = committed + gap;
-        let start = (start_abs % cap) as usize;
+        let start = (start_abs % ring.len() as u64) as usize;
         Ok(WriteGrant {
             range: start..start + len,
             gap,
             prev_committed: committed,
             end_abs: start_abs + len as u64,
             cancelled: false,
+            ring,
             disruptor: self.core.as_ref(),
             _lock_guard,
         })
@@ -103,36 +126,126 @@ impl Disruptor {
         self.core.readers.reader_count()
     }
 
+    /// The most bytes the ring grows to hold.
     pub fn capacity(&self) -> usize {
-        self.core.ringbuf.len()
+        self.core.max_capacity
     }
 }
 
-struct DisruptorCore {
-    ringbuf: Box<[UnsafeCell<u8>]>,
-    write_head: WriteHead,
-    readers: Readers,
-    new_data_queue: WaitQueue,
+/// One allocation of the ring's bytes. Growing links the outgrown ring behind
+/// its replacement instead of freeing it: a [`ReadGrant`] may still borrow from
+/// it, and growth is geometric, so all of them together stay a fraction of the
+/// newest.
+struct Ring {
+    bytes: Box<[UnsafeCell<u8>]>,
+    outgrown: *mut Ring,
 }
 
-// SAFETY: `ringbuf` is interior-mutable byte storage. Writes are serialized by
-// `write_head.write_lock` (single writer at a time); readers only touch byte
-// ranges below `committed`, published via the `committed` Release/Acquire
-// handshake, and backpressure (`slowest_cursor`) guarantees the writer never
-// overwrites a region a reader is still reading. So no two threads ever access
-// the same byte without a happens-before edge between them.
-unsafe impl Sync for DisruptorCore {}
+impl Ring {
+    fn alloc(capacity: usize, outgrown: *mut Ring) -> *mut Ring {
+        // Zeroed by the allocator, so a big ring costs only the pages it uses.
+        let zeroed = Box::into_raw(vec![0u8; capacity].into_boxed_slice());
+        // SAFETY: `UnsafeCell<u8>` has the same layout as `u8`.
+        let bytes = unsafe { Box::from_raw(zeroed as *mut [UnsafeCell<u8>]) };
+        Box::into_raw(Box::new(Ring { bytes, outgrown }))
+    }
 
-impl DisruptorCore {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Raw pointer to byte `offset` of the ring, carrying whole-buffer
     /// provenance. Deriving from the slice base (not an indexed `UnsafeCell`)
     /// keeps the provenance wide enough to form multi-byte grant slices, and the
     /// `UnsafeCell`s make it `SharedReadWrite` so writing through it is sound.
     fn byte_ptr(&self, offset: usize) -> *mut u8 {
-        let base = self.ringbuf.as_ptr() as *mut u8;
+        let base = self.bytes.as_ptr() as *mut u8;
         // SAFETY: callers only pass offsets within the reserved range, which is
         // within the buffer.
         unsafe { base.add(offset) }
+    }
+}
+
+// SAFETY: see `DisruptorCore`, whose write lock and cursors decide who may
+// touch which bytes.
+unsafe impl Send for Ring {}
+unsafe impl Sync for Ring {}
+
+struct DisruptorCore {
+    /// The current ring; replaced only under `write_lock`, never null.
+    ring: AtomicPtr<Ring>,
+    max_capacity: usize,
+    entry: usize,
+    write_head: WriteHead,
+    readers: Readers,
+    new_data_queue: WaitQueue,
+}
+
+// SAFETY: a ring is interior-mutable byte storage. Writes are serialized by
+// `write_head.write_lock` (single writer at a time); readers only touch byte
+// ranges below `committed`, published via the `committed` Release/Acquire
+// handshake, and backpressure (`slowest_cursor`) guarantees the writer never
+// overwrites a region a reader is still reading. So no two threads ever access
+// the same byte without a happens-before edge between them. Rings are freed
+// only with the core.
+unsafe impl Send for DisruptorCore {}
+unsafe impl Sync for DisruptorCore {}
+
+impl Drop for DisruptorCore {
+    fn drop(&mut self) {
+        let mut next = *self.ring.get_mut();
+        while !next.is_null() {
+            // SAFETY: every ring came from `Ring::alloc`, is linked once, and
+            // nothing borrows from the core any more.
+            let ring = unsafe { Box::from_raw(next) };
+            next = ring.outgrown;
+        }
+    }
+}
+
+impl DisruptorCore {
+    fn ring(&self) -> &Ring {
+        // SAFETY: never null, and rings live as long as the core.
+        unsafe { &*self.ring.load(Ordering::Acquire) }
+    }
+
+    /// Replaces `ring` with one four times its size, or `None` at the limit.
+    /// `live` is the absolute range some reader has yet to read, which moves
+    /// to its place in the new ring. Caller holds `write_lock`.
+    fn grow(&self, ring: &Ring, live: Range<u64>) -> Option<&Ring> {
+        let new_len = ring
+            .len()
+            .saturating_mul(4)
+            .min(self.max_capacity / self.entry * self.entry);
+        // A pending wrap gap is measured in the old ring's laps, so the ring
+        // can't change until every reader is past it.
+        let hwm = self.write_head.high_water_mark.load(Ordering::Acquire);
+        let gap_pending = hwm != u64::MAX && hwm >= live.start;
+        if new_len <= ring.len() || gap_pending {
+            return None;
+        }
+        let new = Ring::alloc(new_len, self.ring.load(Ordering::Relaxed));
+        // SAFETY: just allocated, and not yet shared.
+        let grown = unsafe { &*new };
+        let (old_cap, new_cap) = (ring.len() as u64, new_len as u64);
+        let mut at = live.start;
+        while at < live.end {
+            let (from, to) = (at % old_cap, at % new_cap);
+            let len = (live.end - at).min(old_cap - from).min(new_cap - to);
+            // SAFETY: both runs stay within a lap of their ring. The old bytes
+            // are committed, the write lock keeps them from changing, and the
+            // new ring isn't published yet.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ring.byte_ptr(from as usize),
+                    grown.byte_ptr(to as usize),
+                    len as usize,
+                );
+            }
+            at += len;
+        }
+        self.ring.store(new, Ordering::Release);
+        Some(grown)
     }
 
     /// The smallest (oldest) absolute cursor across all live readers, or `None`
@@ -158,7 +271,7 @@ struct WriteHead {
 }
 
 pub struct WriteGrant<'a> {
-    /// Physical byte range within `ringbuf` (already offset by any wrap gap).
+    /// Physical byte range within `ring` (already offset by any wrap gap).
     range: Range<usize>,
     /// Wrap gap skipped before this grant, if any.
     gap: u64,
@@ -168,6 +281,7 @@ pub struct WriteGrant<'a> {
     end_abs: u64,
     /// When true, `Drop` releases the lock without publishing any bytes.
     cancelled: bool,
+    ring: &'a Ring,
     disruptor: &'a DisruptorCore,
     _lock_guard: std::sync::MutexGuard<'a, ()>,
 }
@@ -185,7 +299,7 @@ impl Deref for WriteGrant<'_> {
     fn deref(&self) -> &Self::Target {
         // SAFETY: `range` is the physical span reserved for this grant; the
         // write lock gives us exclusive access to it.
-        let p = self.disruptor.byte_ptr(self.range.start);
+        let p = self.ring.byte_ptr(self.range.start);
         unsafe { std::slice::from_raw_parts(p as *const u8, self.range.len()) }
     }
 }
@@ -194,7 +308,7 @@ impl DerefMut for WriteGrant<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: the write lock makes our access to `range` exclusive, and
         // `byte_ptr` has whole-buffer write provenance.
-        let p = self.disruptor.byte_ptr(self.range.start);
+        let p = self.ring.byte_ptr(self.range.start);
         unsafe { std::slice::from_raw_parts_mut(p, self.range.len()) }
     }
 }
@@ -236,12 +350,11 @@ impl std::fmt::Debug for Reader {
 
 impl Reader {
     /// Compute the next readable physical range, or `None` if no data is
-    /// available. Returns `(physical_range, absolute_end)`. May advance this
+    /// available. Returns `(ring, physical_range, absolute_end)`. May advance this
     /// reader's own cursor to skip a wrap gap (it owns its `ReadNode`, and the
     /// writer only ever *reads* the cursor, for backpressure).
-    fn poll_grant(&self) -> Option<(Range<usize>, u64)> {
+    fn poll_grant(&self) -> Option<(&Ring, Range<usize>, u64)> {
         let node = self.node.as_ref();
-        let cap = self.core.ringbuf.len() as u64;
         loop {
             let read = node.cursor.load(Ordering::Acquire);
             let write = self.core.write_head.committed.load(Ordering::Acquire);
@@ -249,6 +362,10 @@ impl Reader {
                 return None; // caught up (absolute counters → unambiguous)
             }
             let hwm = self.core.write_head.high_water_mark.load(Ordering::Acquire);
+            // Loaded after `committed`, so it is the ring that `read..write`
+            // was committed to or one grown from it since, which has a copy.
+            let ring = self.core.ring();
+            let cap = ring.len() as u64;
             let lap_end = (read / cap + 1) * cap;
 
             // `hwm` marks the end of valid data before a pending wrap gap. When
@@ -268,27 +385,30 @@ impl Reader {
             };
             let len = (run_end - read) as usize;
             let start = (read % cap) as usize;
-            return Some((start..start + len, read + len as u64));
+            return Some((ring, start..start + len, read + len as u64));
         }
     }
 
     pub async fn next(&mut self) -> ReadGrant<'_> {
-        let (range, end_abs) = self
+        let this: &Self = self;
+        let (ring, range, end_abs) = this
             .core
             .new_data_queue
-            .wait_for_value(|| self.poll_grant())
+            .wait_for_value(|| this.poll_grant())
             .await
             .expect("queue closed");
         ReadGrant {
+            ring,
             range,
             end_abs,
-            reader: self,
+            reader: this,
         }
     }
 
     pub fn try_next(&mut self) -> Option<ReadGrant<'_>> {
-        let (range, end_abs) = self.poll_grant()?;
+        let (ring, range, end_abs) = self.poll_grant()?;
         Some(ReadGrant {
+            ring,
             range,
             end_abs,
             reader: self,
@@ -306,11 +426,13 @@ impl Drop for Reader {
 }
 
 pub struct ReadGrant<'a> {
-    /// Physical byte range within `ringbuf`.
+    ring: &'a Ring,
+    /// Physical byte range within `ring`.
     range: Range<usize>,
     /// Absolute cursor position once this grant is dropped.
     end_abs: u64,
-    reader: &'a mut Reader,
+    /// Taken from a `&mut Reader`, so a reader has one grant out at a time.
+    reader: &'a Reader,
 }
 
 impl Deref for ReadGrant<'_> {
@@ -320,7 +442,7 @@ impl Deref for ReadGrant<'_> {
         // SAFETY: `range` is below `committed`, which we loaded with Acquire, so
         // the writer has finished these bytes and (by backpressure) will not
         // overwrite them while this grant is alive.
-        let p = self.reader.core.byte_ptr(self.range.start);
+        let p = self.ring.byte_ptr(self.range.start);
         unsafe { std::slice::from_raw_parts(p as *const u8, self.range.len()) }
     }
 }
@@ -1009,5 +1131,91 @@ mod tests {
     #[should_panic(expected = "non-zero")]
     fn zero_capacity_panics() {
         let _ = Disruptor::new(0);
+    }
+
+    /// The bytes of entry `n`, sixteen of them.
+    fn entry(n: u64) -> [u8; 16] {
+        let mut entry = [0; 16];
+        entry[..8].copy_from_slice(&n.to_le_bytes());
+        entry[8..].copy_from_slice(&(!n).to_le_bytes());
+        entry
+    }
+
+    fn drain_entries(reader: &mut Reader, next: &mut u64) {
+        while let Some(grant) = reader.try_next() {
+            assert_eq!(grant.len() % 16, 0, "whole entries");
+            for got in grant.as_chunks::<16>().0 {
+                assert_eq!(*got, entry(*next));
+                *next += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn grows_only_for_a_reader_that_falls_behind() {
+        let disruptor = Disruptor::growable(4 * 16, 100 * 16, 16);
+        let mut reader = disruptor.reader();
+        let mut next = 0;
+        // Off a lap boundary, so growing moves a wrapped backlog.
+        for n in 0..7 {
+            disruptor.try_grant(16).unwrap().copy_from_slice(&entry(n));
+            drain_entries(&mut reader, &mut next);
+        }
+        assert_eq!(disruptor.core.ring().len(), 4 * 16, "kept up, never grew");
+        for n in 7..107 {
+            disruptor.try_grant(16).unwrap().copy_from_slice(&entry(n));
+        }
+        assert_eq!(disruptor.capacity(), 100 * 16);
+        assert!(matches!(
+            disruptor.try_grant(16),
+            Err(DisruptorError::WouldBlock)
+        ));
+        drain_entries(&mut reader, &mut next);
+        assert_eq!(next, 107);
+    }
+
+    #[test]
+    fn a_grant_outlives_the_ring_it_reads() {
+        let disruptor = Disruptor::growable(2 * 16, 64 * 16, 16);
+        let mut reader = disruptor.reader();
+        for n in 0..2 {
+            disruptor.try_grant(16).unwrap().copy_from_slice(&entry(n));
+        }
+        let held = reader.try_next().unwrap();
+        for n in 2..40 {
+            disruptor.try_grant(16).unwrap().copy_from_slice(&entry(n));
+        }
+        assert_eq!(&held[..16], entry(0));
+        assert_eq!(&held[16..], entry(1));
+        drop(held);
+        let mut next = 2;
+        drain_entries(&mut reader, &mut next);
+        assert_eq!(next, 40);
+    }
+
+    #[test]
+    fn readers_see_every_entry_while_the_ring_grows() {
+        const ENTRIES: u64 = if cfg!(miri) { 200 } else { 100_000 };
+        let disruptor = Disruptor::growable(16, 512 * 16, 16);
+        let readers: Vec<_> = (0..2).map(|_| disruptor.reader()).collect();
+        std::thread::scope(|s| {
+            for mut reader in readers {
+                s.spawn(move || {
+                    let mut next = 0;
+                    while next < ENTRIES {
+                        drain_entries(&mut reader, &mut next);
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            for n in 0..ENTRIES {
+                loop {
+                    match disruptor.try_grant(16) {
+                        Ok(mut grant) => break grant.copy_from_slice(&entry(n)),
+                        Err(_) => std::thread::yield_now(),
+                    }
+                }
+            }
+        });
     }
 }

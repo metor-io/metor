@@ -1,9 +1,5 @@
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use web_time::Instant;
 
 use metor_proto::types::{ComponentId, Timestamp};
 use stellarator::sync::WaitQueue;

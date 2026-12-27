@@ -12,13 +12,18 @@
 
 pub mod conformance;
 mod local_dir;
+mod node_file;
 #[cfg(feature = "store-object")]
 mod object;
+#[cfg(target_family = "wasm")]
+mod opfs;
 pub(crate) mod peer;
 
 pub use local_dir::LocalDirStore;
 #[cfg(feature = "store-object")]
 pub use object::ObjectStoreAdapter;
+#[cfg(target_family = "wasm")]
+pub use opfs::OpfsStore;
 pub use peer::{MAX_BATCH, PeerStore};
 
 use std::{future::Future, path::PathBuf, pin::Pin};
@@ -31,7 +36,7 @@ use crate::{
     Error,
     append_log::AppendLogWriter,
     seal::{SealRecord, SealRecordExt, sync_dir},
-    time_series::{NODE_SIZE, TimeSeriesNode},
+    time_series::TimeSeriesNode,
 };
 
 /// Store futures run on background tasks of a local executor; they do not
@@ -192,12 +197,19 @@ impl NodeStaging {
         static NEXT_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let attempt = NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = component_dir.join(format!("{}.{attempt}.fetching", start_ts.0));
-        std::fs::create_dir_all(&dir)?;
-        let size = NODE_SIZE
-            .max(index_len.saturating_add(64))
-            .max(data_len.saturating_add(64));
-        let index = AppendLogWriter::with_size(size, dir.join("index"), start_ts)?;
-        let data = AppendLogWriter::with_size(size, dir.join("data"), element_size)?;
+        crate::fs::create_dir_all(&dir)?;
+        // Natively the files are sparse, so staging allocates a full node
+        // for free. In the browser every byte is real, and a view over
+        // thousands of series backfills thousands of nodes at once: stage
+        // exactly what the span needs (a live head that fills rolls anew).
+        #[cfg(not(target_family = "wasm"))]
+        let floor = crate::time_series::NODE_SIZE;
+        #[cfg(target_family = "wasm")]
+        let floor = 0;
+        let index_size = floor.max(index_len.saturating_add(64));
+        let data_size = floor.max(data_len.saturating_add(64));
+        let index = AppendLogWriter::with_size(index_size, dir.join("index"), start_ts)?;
+        let data = AppendLogWriter::with_size(data_size, dir.join("data"), element_size)?;
         Ok(Self {
             dir,
             logs: Some(StagingLogs { index, data }),
@@ -340,7 +352,7 @@ impl NodeStaging {
         node.index.flush()?;
         node.data.flush()?;
         seal.write(&self.dir)?;
-        if final_dir.exists() {
+        if crate::fs::path_exists(&final_dir) {
             return Err(StoreError::Other(format!(
                 "node {} was committed by a concurrent fetch",
                 seal.start_ts.0
@@ -352,12 +364,12 @@ impl NodeStaging {
         #[cfg(windows)]
         let node = {
             drop(node);
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::open(&final_dir)?
         };
         #[cfg(not(windows))]
         {
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
         }
         if let Some(parent) = final_dir.parent() {
             sync_dir(parent)?;
@@ -380,12 +392,12 @@ impl NodeStaging {
         #[cfg(windows)]
         let mut node = {
             drop(logs);
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::open(&final_dir)?
         };
         #[cfg(not(windows))]
         let mut node = {
-            std::fs::rename(&self.dir, &final_dir)?;
+            crate::fs::rename(&self.dir, &final_dir)?;
             TimeSeriesNode::from_logs(logs.index.into_log(), logs.data.into_log())
         };
         self.committed = true;
@@ -399,7 +411,7 @@ impl Drop for NodeStaging {
         if !self.committed {
             // Drop open mmaps before removing the directory so cleanup works on Windows.
             self.logs.take();
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = crate::fs::remove_dir_all(&self.dir);
         }
     }
 }

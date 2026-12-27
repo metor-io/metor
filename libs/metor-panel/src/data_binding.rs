@@ -451,7 +451,7 @@ pub(crate) fn hydrate(
 ) {
     component
         .time_series
-        .touch(range.clone(), std::time::Instant::now());
+        .touch(range.clone(), web_time::Instant::now());
     if let Some(hydrator) = hydrators.connected() {
         let mut gaps = metor_db::manifest::GapVec::new();
         component.time_series.coverage(range, &mut gaps);

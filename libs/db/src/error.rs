@@ -23,8 +23,10 @@ pub enum Error {
     InvalidComponentId,
     #[error("timestamp precedes latest entry")]
     TimeTravel,
+    #[cfg(feature = "sql")]
     #[error("datafusion {0}")]
     DataFusion(#[from] datafusion::error::DataFusionError),
+    #[cfg(feature = "sql")]
     #[error("arrow {0}")]
     Arrow(#[from] arrow::error::ArrowError),
     #[error("stream not found {0}")]

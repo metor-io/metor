@@ -29,7 +29,10 @@ pub fn sim_set(micros: u64) {
 impl Clock {
     pub(crate) fn maitake(self) -> maitake::time::Clock {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             Self::Os => crate::os::os_clock(),
+            #[cfg(target_family = "wasm")]
+            Self::Os => crate::web::os_clock(),
             Self::Sim => maitake::time::Clock::new(Duration::from_micros(1), sim_now).named("sim"),
         }
     }

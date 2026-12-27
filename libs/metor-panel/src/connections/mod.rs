@@ -14,6 +14,7 @@
 //! threads upsert targets through; the store drains it on the gpui thread
 //! and repaints observers.
 
+#[cfg(not(target_family = "wasm"))]
 pub mod discovery;
 pub(crate) mod logo;
 pub mod options;
@@ -21,6 +22,7 @@ pub mod persist;
 mod picker;
 mod target;
 
+#[cfg(not(target_family = "wasm"))]
 pub use discovery::mdns_source;
 use options::OptionValues;
 pub use options::{ConnectionOption, ConnectionOptions, OptionKind, OptionSpec, OptionValue};
@@ -691,8 +693,8 @@ impl ConnectionsStore {
         if connected.local_authority {
             connections.update(cx, |connections, _| connections.spawn_lod_once(&tasks));
         }
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now_unix = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or_default();
         self.state.record_connected(&target, now_unix);

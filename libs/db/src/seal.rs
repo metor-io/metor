@@ -1,8 +1,5 @@
-use std::{
-    fs::{self, File},
-    io::Write as _,
-    path::Path,
-};
+use crate::fs::{self, File};
+use std::{io::Write as _, path::Path};
 
 use metor_proto::types::Timestamp;
 use zerocopy::FromBytes;
@@ -93,9 +90,13 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// fsync the directory. Readers see either the old contents or the new,
 /// never a torn write.
 pub(crate) fn atomic_write(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), Error> {
+    // A write in memory is one step already, and nothing outlives the page.
+    if cfg!(target_family = "wasm") {
+        return Ok(fs::write(dir.join(file_name), bytes)?);
+    }
     let tmp = dir.join(format!(
         "{file_name}.{}.{:08x}.tmp",
-        std::process::id(),
+        crate::fs::process_id(),
         fastrand::u32(..)
     ));
     let mut file = File::create(&tmp)?;

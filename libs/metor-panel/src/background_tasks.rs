@@ -5,7 +5,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use gpui::Global;
-use stellarator::struc_con::{Joinable, Thread, ThreadBuilder};
+#[cfg(not(target_family = "wasm"))]
+use stellarator::struc_con::Joinable;
+use stellarator::struc_con::{Thread, ThreadBuilder};
 use stellarator::util::CancelToken;
 
 #[derive(Clone, Default)]
@@ -47,12 +49,22 @@ impl BackgroundTasks {
             }
             std::mem::take(&mut state.threads)
         };
+        // In the browser these are tasks on the page's executor, which can't
+        // turn while this blocks; cancelled, they end on its next turn.
+        #[cfg(target_family = "wasm")]
+        return {
+            drop(threads);
+            Ok(())
+        };
+        #[cfg(not(target_family = "wasm"))]
         let mut result = Ok(());
+        #[cfg(not(target_family = "wasm"))]
         for (_, thread) in threads {
             if let Err(err) = futures_lite::future::block_on(thread.join()) {
                 result = Err(err);
             }
         }
+        #[cfg(not(target_family = "wasm"))]
         result
     }
 }

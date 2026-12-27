@@ -1,10 +1,23 @@
-mod startup_args;
+// The browser build starts from `web::start` instead of `main`.
+#![cfg_attr(target_family = "wasm", no_main)]
 
+#[cfg(not(target_family = "wasm"))]
+mod startup_args;
+#[cfg(target_family = "wasm")]
+mod web;
+#[cfg(target_family = "wasm")]
+mod web_alloc;
+
+#[cfg(not(target_family = "wasm"))]
 use metor_db::Server;
+#[cfg(not(target_family = "wasm"))]
 use metor_panel::{ConnectContext, Connected, ConnectionTarget};
+#[cfg(not(target_family = "wasm"))]
 use startup_args::{Startup, USAGE, startup_args};
+#[cfg(not(target_family = "wasm"))]
 use stellarator::net::TcpListener;
 
+#[cfg(not(target_family = "wasm"))]
 fn main() {
     // GPU init failures render as blank views, not crashes; the tracing
     // output is the only way to diagnose them, so surface warnings by
@@ -94,6 +107,7 @@ fn main() {
         .run();
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn exit(what: &str, error: &dyn std::fmt::Display) -> ! {
     eprintln!("{what}: {error}");
     std::process::exit(1);

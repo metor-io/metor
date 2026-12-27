@@ -25,7 +25,8 @@ pub use config::{CameraConfig, ModelConfig, Viewer3dPanelConfig};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use bevy::asset::AssetServer;
 use bevy::camera::RenderTarget;

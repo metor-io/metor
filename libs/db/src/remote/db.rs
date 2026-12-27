@@ -131,7 +131,7 @@ impl RemoteDb {
             const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
             let mut backoff = INITIAL_BACKOFF;
             loop {
-                let connected_at = std::time::Instant::now();
+                let connected_at = web_time::Instant::now();
                 emit(MirrorEvent::Connecting);
                 let emit = |event| {
                     // The peer may have restarted, or run on while this side
@@ -326,6 +326,7 @@ async fn seed_manifests(
                 if let Some((min, max)) = bounds {
                     db.earliest_timestamp.update_min(Timestamp(min));
                     db.last_updated.update_max(Timestamp(max));
+                    db.last_sample.update_max(Timestamp(max));
                 }
                 if added > 0 {
                     components += 1;
