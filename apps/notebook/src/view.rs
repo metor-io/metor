@@ -1,6 +1,8 @@
 //! Draws a notebook and edits it.
 
+mod blocks;
 mod complete;
+mod names;
 mod python;
 
 use std::collections::HashMap;
@@ -34,6 +36,7 @@ use metor_panel::views::dashboard::{WidgetKind, WidgetLive, WidgetRegistry};
 use metor_panel::{Session, temporal};
 use web_time::Instant;
 
+use self::blocks::{BlockDrag, Blocks};
 use self::complete::{Cause, Typing};
 use self::python::{Drawn, Runner};
 use crate::chart::{self, Published};
@@ -79,6 +82,8 @@ struct Stored {
     saved: Option<String>,
     /// The text being written.
     saving: Option<(String, Task<()>)>,
+    /// Whether it is being renamed or deleted, which stops saving meanwhile.
+    moving: bool,
     state: SaveState,
 }
 
@@ -96,7 +101,10 @@ enum SaveState {
 #[derive(Clone, Copy, PartialEq)]
 enum Named {
     Result(CellId),
+    /// A notebook to save under that name.
     Notebook,
+    /// The stored notebook, to call it something else.
+    Renamed,
 }
 
 /// Opens a window on the notebook at `place`, or on a new one. Its queries run on `server`, or
@@ -286,6 +294,9 @@ pub struct NotebookView {
     stale: bool,
     runner: Runner,
     typing: Typing,
+    blocks: Blocks,
+    /// Whether deleting the notebook is being confirmed.
+    confirming: bool,
     inspector: Option<Entity<Inspector>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -363,6 +374,8 @@ impl NotebookView {
             stale: false,
             runner: Runner::default(),
             typing: Typing::default(),
+            blocks: Blocks::default(),
+            confirming: false,
             inspector: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -449,6 +462,8 @@ impl NotebookView {
         self.cells.clear();
         self.active = None;
         self.naming = None;
+        self.blocks = Blocks::default();
+        self.confirming = false;
         self.opened = false;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
         self.check(cx);
@@ -633,7 +648,7 @@ impl NotebookView {
         let types = content.text().is_some();
         let cell = Cell::new(content);
         let id = cell.id;
-        self.insert(after, cell, cx);
+        self.add_below(after, cell, cx);
         if types {
             self.activate(id, 0, window, cx);
         } else if let Some(Ok(live)) = &self.cells[&id].panel {
@@ -641,45 +656,6 @@ impl NotebookView {
             let mode = InspectorMode::Centered;
             self.inspect(InspectorRequest { rows, mode }, window, cx);
         }
-    }
-
-    fn remove(&mut self, id: CellId, cx: &mut Context<Self>) {
-        let users = self.users(id);
-        self.document.apply(Edit::Remove { id });
-        self.cells.remove(&id);
-        if self.active == Some(id) {
-            self.active = None;
-        }
-        if self
-            .naming
-            .as_ref()
-            .is_some_and(|(named, _)| *named == Named::Result(id))
-        {
-            self.naming = None;
-        }
-        self.check(cx);
-        self.settle(users, cx);
-        self.run_python(true, cx);
-        cx.notify();
-    }
-
-    /// Moves a cell one place up or down.
-    fn shift(&mut self, id: CellId, down: bool, cx: &mut Context<Self>) {
-        let cells = self.document.cells();
-        let Some(ix) = self.document.position(id) else {
-            return;
-        };
-        let after = match down {
-            true => match cells.get(ix + 1) {
-                Some(next) => Some(next.id),
-                None => return,
-            },
-            false if ix == 0 => return,
-            false => ix.checked_sub(2).map(|before| cells[before].id),
-        };
-        self.document.apply(Edit::Move { id, after });
-        self.check(cx);
-        cx.notify();
     }
 
     /// Stops typing, and runs what was typed if it changed.
@@ -723,6 +699,7 @@ impl NotebookView {
         let id = match named {
             Named::Result(id) => id,
             Named::Notebook => return self.save_under(new, cx),
+            Named::Renamed => return self.move_notebook(Some(new), cx),
         };
         let Some(Content::Sql { name: old, .. }) = self.document.cell(id).map(|c| &c.content)
         else {
@@ -735,13 +712,15 @@ impl NotebookView {
             _ if !query::is_name(&new) => "A name is lowercase letters, digits and underscores.",
             Some(_) => "Another query has that name.",
             None if self.replays().contains_key(&new) => "A replay has that name.",
+            None if self.python_has(&new) => "A Python cell has that name.",
             None => "",
         };
         if !refused.is_empty() {
             Toasts::push(StateTone::Failure, refused, cx);
             return;
         }
-        // Of two cells with the old name, plots show the first one's result.
+        // Of two cells with the old name, others use the first one's result.
+        let old = &old.clone();
         let owner = self.named(old) == Some(id);
         let mut edits = vec![Edit::SetName {
             id,
@@ -762,15 +741,21 @@ impl NotebookView {
         for edit in edits {
             self.document.apply(edit);
         }
+        if owner {
+            self.rename_uses(old, &new, cx);
+        }
         affected.extend(self.users(id));
         affected.push(id);
+        self.check(cx);
         self.settle(affected, cx);
+        self.run_python(true, cx);
     }
 
     fn activate(&mut self, id: CellId, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.active != Some(id) || self.naming.is_some() {
             self.leave(cx);
         }
+        self.blocks.deselect();
         self.active = Some(id);
         if let Some(field) = self.text_field() {
             field.press(offset.min(field.text.len()), 1, false);
@@ -927,7 +912,7 @@ impl NotebookView {
             config: String::new(),
             source: Some(name),
         };
-        self.insert(Some(after), Cell::new(content), cx);
+        self.add_below(Some(after), Cell::new(content), cx);
     }
 
     fn run_with_users(&mut self, id: CellId, cx: &mut Context<Self>) {
@@ -1203,7 +1188,7 @@ impl NotebookView {
 
     /// Stores the notebook in the background if it changed.
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.opening.is_some() || self.stored.saving.is_some() {
+        if self.opening.is_some() || self.stored.saving.is_some() || self.stored.moving {
             return;
         }
         let Some(place) = self.stored.place.clone() else {
@@ -1288,7 +1273,8 @@ impl NotebookView {
         let Some(place) = self.stored.place.clone() else {
             return;
         };
-        if self.opening.is_some() || self.stored.state == SaveState::Conflict {
+        let kept = self.stored.moving || self.stored.state == SaveState::Conflict;
+        if self.opening.is_some() || kept {
             return;
         }
         self.read_panels(cx);
@@ -1404,6 +1390,15 @@ impl NotebookView {
             Self::row("New notebook", cx, |view, _, cx| view.open_new(cx)),
             Self::row("Save as…", cx, Self::save_as),
         ];
+        if self.stored.place.is_some() {
+            rows.push(Self::row("Rename…", cx, Self::start_renaming));
+            rows.push(Self::row("Delete notebook…", cx, |view, window, cx| {
+                view.leave(cx);
+                view.confirming = true;
+                view.focus.focus(window, cx);
+                cx.notify();
+            }));
+        }
         #[cfg(target_family = "wasm")]
         rows.push(Self::row("Download as Python", cx, |view, _, cx| {
             view.read_panels(cx);
@@ -1578,25 +1573,14 @@ impl NotebookView {
                 }));
             }
         }
-        if self.document.position(id) != Some(0) {
-            let beside = !cell.beside;
-            let label = match beside {
-                true => "Place beside the block above",
-                false => "Place on its own row",
-            };
-            rows.push(Self::row(label, cx, move |view, _, cx| {
-                view.document.apply(Edit::SetBeside { id, beside });
-                cx.notify();
-            }));
-        }
         rows.push(Self::row("Move up", cx, move |view, _, cx| {
-            view.shift(id, false, cx)
+            view.move_blocks(&[id], false, cx)
         }));
         rows.push(Self::row("Move down", cx, move |view, _, cx| {
-            view.shift(id, true, cx)
+            view.move_blocks(&[id], true, cx)
         }));
         rows.push(Self::row("Delete block", cx, move |view, _, cx| {
-            view.remove(id, cx)
+            view.delete_blocks(&[id], cx)
         }));
         let mode = InspectorMode::Anchored(position);
         self.inspect(InspectorRequest { rows, mode }, window, cx);
@@ -1610,6 +1594,12 @@ impl NotebookView {
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
         let primary = metor_gpui::primary_modifier(mods);
+        if self.confirming {
+            self.confirming = keystroke.key != "escape";
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if let Some((_, field)) = &mut self.naming {
             match keystroke.key.as_str() {
                 "enter" => self.finish_naming(cx),
@@ -1621,7 +1611,11 @@ impl NotebookView {
             cx.notify();
             return;
         }
-        if self.completion_key(event, cx) {
+        let used = match self.active {
+            Some(_) => self.completion_key(event, cx),
+            None => self.block_key(event, window, cx),
+        };
+        if used {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1643,7 +1637,7 @@ impl NotebookView {
                 None => return,
             },
             "z" if primary => self.undo(!mods.shift, cx),
-            "escape" if self.active.is_some() => self.leave(cx),
+            "escape" if self.active.is_some() => self.leave_selecting(cx),
             _ => {
                 let Some(id) = self.active else { return };
                 let Some(editor) = self.cells.get_mut(&id).and_then(|c| c.editor.as_mut()) else {
@@ -1687,7 +1681,7 @@ impl NotebookView {
 
     fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> PageHeader {
         let title = match &self.naming {
-            Some((Named::Notebook, field)) => div()
+            Some((Named::Notebook | Named::Renamed, field)) => div()
                 .w(px(240.0))
                 .child(field.input_element(&self.focus, cx.weak_entity()))
                 .into_any_element(),
@@ -1828,6 +1822,7 @@ impl NotebookView {
             return div().into_any_element();
         };
         let active = self.active == Some(id);
+        let selected = self.blocks.is_selected(id);
         let framed = !matches!(cell.content, Content::Markdown { .. });
         let label = match &cell.content {
             Content::Markdown { .. } => "Text",
@@ -1867,6 +1862,14 @@ impl NotebookView {
             ) => Some(format!("of {source}").into_any_element()),
             _ => None,
         };
+        let title = match &cell.content {
+            Content::Sql { name, .. } => format!("{label} {name}"),
+            Content::Panel {
+                source: Some(source),
+                ..
+            } => format!("{label} of {source}"),
+            _ => label.to_string(),
+        };
         let clear = gpui::transparent_black();
         let tool = |name: &'static str, icon: Icon, tooltip: &'static str| {
             let key = (name, id.as_u64());
@@ -1890,6 +1893,15 @@ impl NotebookView {
         if self.changed(id) {
             head = head.child("edited");
         }
+        // Its buttons neither select the block nor drag it.
+        let mut tools = div()
+            .id(("tools", id.as_u64()))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_default()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
         let run = |tooltip: &'static str| {
             tool("run", Icon::Play, tooltip)
                 .on_click(cx.listener(move |view, _, _, cx| view.commit(id, cx)))
@@ -1899,7 +1911,7 @@ impl NotebookView {
                 head = head.child(format!("every {seconds} s"));
             }
             let source = name.clone();
-            head = head
+            tools = tools
                 .child(
                     tool("graph", Icon::Chart, "Add a graph of the result").on_click(
                         cx.listener(move |view, _, _, cx| view.add_graph(id, source.clone(), cx)),
@@ -1911,9 +1923,9 @@ impl NotebookView {
             if self.python_is_slow() {
                 head = head.child("Running…");
             }
-            head = head.child(run("Run the code (Shift+Enter)"));
+            tools = tools.child(run("Run the code (Shift+Enter)"));
         }
-        head = head
+        tools = tools
             .child(
                 tool("add-below", Icon::Add, "Add a block below").on_click(cx.listener(
                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1929,8 +1941,17 @@ impl NotebookView {
                 )),
             );
 
+        let head = head
+            .rounded_t(px(6.0))
+            .when(selected, |head| head.bg(theme.selection_bg))
+            .child(tools);
+        let head = self.handle(id, title.into(), head, cx);
+
         let mut body = div()
             .id(("cell", id.as_u64()))
+            .relative()
+            .opacity(self.block_opacity(id))
+            .child(self.measure_block(id))
             .flex()
             .flex_col()
             .flex_1()
@@ -1938,7 +1959,7 @@ impl NotebookView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .rounded(px(6.0))
             .border_1()
-            .border_color(match (active, framed) {
+            .border_color(match (active || selected, framed) {
                 (true, _) => theme.focus_ring(),
                 (false, true) => theme.border_primary,
                 (false, false) => clear,
@@ -2153,15 +2174,8 @@ impl Render for NotebookView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_cursor(cx);
         let theme = theme(cx);
-        let document = self.document.clone();
-        let mut rows: Vec<Vec<AnyElement>> = Vec::new();
-        for cell in document.cells() {
-            let drawn = self.render_cell(cell, &theme, window, cx);
-            match rows.last_mut() {
-                Some(row) if cell.beside => row.push(drawn),
-                _ => rows.push(vec![drawn]),
-            }
-        }
+        let openings = self.follow_drag(window, cx);
+        let rows = self.render_rows(&openings, &theme, window, cx);
         let empty = rows.is_empty();
         let page = div()
             .flex()
@@ -2173,17 +2187,13 @@ impl Render for NotebookView {
             .pt(px(20.0))
             .pb(px(200.0))
             .px(px(16.0))
-            .children(rows.into_iter().map(|row| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_start()
-                    .gap(px(10.0))
-                    .children(row)
-            }))
+            .children(rows)
             .when(empty, |page| page.child(self.render_empty(&theme, cx)));
         div()
             .id("notebook")
+            .relative()
+            .on_drag_move(cx.listener(|_, _: &gpui::DragMoveEvent<BlockDrag>, _, cx| cx.notify()))
+            .on_drop(cx.listener(|view, _: &BlockDrag, window, cx| view.drop_blocks(window, cx)))
             .key_context("Notebook")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -2210,11 +2220,15 @@ impl Render for NotebookView {
                     .track_scroll(&self.scroll)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, _, _, cx| view.leave(cx)),
+                        cx.listener(|view, _, _, cx| {
+                            view.leave(cx);
+                            view.blocks.deselect();
+                        }),
                     )
                     .child(page),
             )
             .children(self.inspector.clone())
+            .children(self.render_confirm(cx))
             .children(Toasts::render(window, cx))
     }
 }

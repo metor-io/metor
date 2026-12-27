@@ -741,6 +741,17 @@ pub fn entry(cell: usize) -> String {
     format!("_run{JOINT}{cell}")
 }
 
+/// The places in a cell's `text` that name `name`. `None` if it can't be read.
+pub fn places(text: &str, name: &str) -> Option<Vec<Range<usize>>> {
+    let cell = Cell::parse(text).ok()?;
+    let names = cell.items.into_iter().flat_map(|item| item.names);
+    let places = names.filter(|(_, other)| other == name);
+    let mut places: Vec<_> = places.map(|(range, _)| range).collect();
+    places.sort_by_key(|place| place.start);
+    places.dedup();
+    Some(places)
+}
+
 /// The name as written, and what it belongs to, if `name` was changed for the module.
 pub fn owner(name: &str) -> Option<(&str, &str)> {
     name.split_once(JOINT)
@@ -765,6 +776,15 @@ pub fn plain(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_places_of_a_name() {
+        let text = "s = replay(f, rates=rates)\nplot(rates.time, s.rates)\n\ndef f(rates: f64) -> f64:\n    return rates\n";
+        let places = places(text, "rates").unwrap();
+        let starts: Vec<usize> = places.iter().map(|place| place.start).collect();
+        assert_eq!(starts, [20, 32]);
+        assert_eq!(super::places("x = (", "x"), None);
+    }
 
     fn cells(texts: &[&str], results: &[&str]) -> (Cells, Vec<(usize, Fault)>) {
         let parsed = texts

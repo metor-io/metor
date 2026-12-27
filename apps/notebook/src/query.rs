@@ -6,9 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{ControlFlow, Range};
 
-use sqlparser::ast::{Expr, ObjectName, Query, Statement, Value, VisitMut, VisitorMut, With};
+use sqlparser::ast::{
+    Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
+    VisitMut, VisitorMut, With,
+};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Location;
 
 /// The queries of a notebook by the name of their result.
 pub type Queries = BTreeMap<String, String>;
@@ -205,9 +209,221 @@ impl VisitorMut for Scan<'_> {
     }
 }
 
+/// The places in `text` that name the result `old`, to name it `new` there. `None` if `text`
+/// can't be read, or can't be changed, as when a `with` clause of its own has the new name.
+pub fn rename(text: &str, old: &str, new: &str) -> Option<Vec<Range<usize>>> {
+    let known = |name: &str| Queries::from([(name.to_string(), String::new())]);
+    let mut query = parse(text).ok()?;
+    if !uses(text, &known(old)).results.contains(old) {
+        return Some(Vec::new());
+    }
+    let mut places = Places {
+        old,
+        scopes: Vec::new(),
+        found: Vec::new(),
+    };
+    let _ = query.visit(&mut places);
+    let places = places.found.into_iter();
+    let mut places = places
+        .map(|(start, end)| Some(offset(text, start)?..offset(text, end)?))
+        .collect::<Option<Vec<_>>>()?;
+    places.sort_by_key(|place| place.start);
+    places.dedup();
+    let renamed = replaced(text, &places, new);
+    let after = uses(&renamed, &known(new)).results.contains(new);
+    let left = uses(&renamed, &known(old)).results.contains(old);
+    (after && !left).then_some(places)
+}
+
+/// `text` with `new` at each of `places`, which are in order.
+pub fn replaced(text: &str, places: &[Range<usize>], new: &str) -> String {
+    let mut text = text.to_string();
+    for place in places.iter().rev() {
+        text.replace_range(place.clone(), new);
+    }
+    text
+}
+
+fn offset(text: &str, at: Location) -> Option<usize> {
+    let line = usize::try_from(at.line).ok()?.checked_sub(1)?;
+    let column = usize::try_from(at.column).ok()?.checked_sub(1)?;
+    let start = match line.checked_sub(1) {
+        None => 0,
+        Some(before) => text.match_indices('\n').nth(before)?.0 + 1,
+    };
+    let rest = &text[start..];
+    let within = rest.char_indices().map(|(at, _)| at).chain([rest.len()]);
+    Some(start + within.into_iter().nth(column)?)
+}
+
+/// What a name before a dot stands for in one query.
+struct Scope {
+    /// The names of its `WITH` clauses.
+    clauses: Vec<String>,
+    /// Whether something it selects from goes by the name, and if so whether that is the
+    /// result itself.
+    named: Option<bool>,
+}
+
+/// Finds where a query names a result.
+struct Places<'a> {
+    old: &'a str,
+    scopes: Vec<Scope>,
+    found: Vec<(Location, Location)>,
+}
+
+impl Places<'_> {
+    fn is_old(&self, ident: &Ident) -> bool {
+        match ident.quote_style {
+            Some(_) => ident.value == self.old,
+            None => ident.value.eq_ignore_ascii_case(self.old),
+        }
+    }
+
+    fn is_hidden(&self) -> bool {
+        let mut clauses = self.scopes.iter().flat_map(|scope| &scope.clauses);
+        clauses.any(|name| name == self.old)
+    }
+
+    fn found(&mut self, ident: &Ident) {
+        self.found.push((ident.span.start, ident.span.end));
+    }
+
+    /// Whether `old.` means the result here.
+    fn is_result(&self) -> bool {
+        let mut named = self.scopes.iter().rev().filter_map(|scope| scope.named);
+        named.next().unwrap_or(false)
+    }
+
+    fn look(&self, select: &Select) -> Option<bool> {
+        let tables = select.from.iter().flat_map(|from| {
+            let joined = from.joins.iter().map(|join| &join.relation);
+            std::iter::once(&from.relation).chain(joined)
+        });
+        let named = tables.filter_map(|table| match table {
+            TableFactor::Table { name, alias, .. } => match (alias, &name.0[..]) {
+                (Some(alias), _) => self.is_old(&alias.name).then_some(false),
+                (None, [name]) => self.is_old(name).then(|| !self.is_hidden()),
+                _ => None,
+            },
+            TableFactor::Derived {
+                alias: Some(alias), ..
+            } => self.is_old(&alias.name).then_some(false),
+            _ => None,
+        });
+        named.into_iter().next()
+    }
+}
+
+fn selects<'q>(body: &'q SetExpr, found: &mut Vec<&'q Select>) {
+    match body {
+        SetExpr::Select(select) => found.push(select),
+        SetExpr::SetOperation { left, right, .. } => {
+            selects(left, found);
+            selects(right, found);
+        }
+        // One in brackets is a query of its own.
+        _ => {}
+    }
+}
+
+impl VisitorMut for Places<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.push(Scope {
+            clauses: clauses(query).collect(),
+            named: None,
+        });
+        let mut all = Vec::new();
+        selects(&query.body, &mut all);
+        let named = all.iter().filter_map(|select| self.look(select)).next();
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.named = named;
+        }
+        if self.is_result() {
+            for item in all.iter().flat_map(|select| &select.projection) {
+                if let SelectItem::QualifiedWildcard(ObjectName(parts), _) = item
+                    && let [part] = &parts[..]
+                    && self.is_old(part)
+                {
+                    self.found(part);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, ObjectName(parts): &mut ObjectName) -> ControlFlow<()> {
+        if let [part] = &parts[..]
+            && self.is_old(part)
+            && !self.is_hidden()
+        {
+            self.found(part);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let [first, _, ..] = &parts[..]
+            && self.is_old(first)
+            && self.is_result()
+        {
+            self.found(first);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_is_renamed_where_it_is_meant() {
+        let renamed = |text: &str| {
+            let places = rename(text, "rates", "gyro")?;
+            Some(replaced(text, &places, "gyro"))
+        };
+        for (text, expected) in [
+            ("select * from rates", "select * from gyro"),
+            (
+                "-- é rates\nselect Rates.x, rates.*,\n 'rates' as rates\nfrom rates join b on rates.x = b.rates",
+                "-- é rates\nselect gyro.x, gyro.*,\n 'rates' as rates\nfrom gyro join b on gyro.x = b.rates",
+            ),
+            (
+                "select r.x from \"rates\" r, adcs.rates",
+                "select r.x from gyro r, adcs.rates",
+            ),
+            // The name is something else here.
+            (
+                "select rates.x, (select max(x) from rates) from b as rates",
+                "select rates.x, (select max(x) from gyro) from b as rates",
+            ),
+            (
+                "select x from rates where exists (select 1 from b where b.x = rates.x)",
+                "select x from gyro where exists (select 1 from b where b.x = gyro.x)",
+            ),
+            (
+                "with rates as (select 1) select rates.x from rates",
+                "with rates as (select 1) select rates.x from rates",
+            ),
+            ("select rates from b", "select rates from b"),
+        ] {
+            assert_eq!(renamed(text).as_deref(), Some(expected), "{text}");
+        }
+        // It would be hidden by the clause.
+        assert_eq!(
+            renamed("with gyro as (select 1) select * from rates, gyro"),
+            None
+        );
+    }
 
     fn queries(all: &[(&str, &str)]) -> Queries {
         all.iter()

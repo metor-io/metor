@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use metor_proto_stellar::Client;
-use metor_proto_wkt::{FEATURE_NOTEBOOKS, GetDbInfo, GetNotebook, ListNotebooks, PutNotebook};
+use metor_proto_wkt::{
+    FEATURE_NOTEBOOKS, GetDbInfo, GetNotebook, ListNotebooks, MoveNotebook, NotebookMoved,
+    PutNotebook,
+};
 use stellarator::struc_con::{self, Joinable};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +67,54 @@ impl Place {
             Self::File(path) => write_file(&path, &text, replaces.as_deref()),
         }
     }
+
+    /// The place beside this one that is called `name`.
+    pub fn renamed(&self, name: &str) -> Self {
+        match self {
+            Self::Server { addr, .. } => Self::Server {
+                addr: *addr,
+                name: name.into(),
+            },
+            #[cfg(not(target_family = "wasm"))]
+            Self::File(path) => Self::File(path.with_file_name(name)),
+        }
+    }
+
+    /// Calls the notebook `to`, or deletes it when that is `None`, if its text is `text`.
+    pub async fn rename(self, to: Option<String>, text: String) -> Result<NotebookMoved, String> {
+        match self {
+            Self::Server { addr, name } => {
+                on_server(addr, async move |client| {
+                    client.request(&MoveNotebook { name, to, text }).await
+                })
+                .await
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Self::File(path) => move_file(&path, to.as_deref(), &text),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn move_file(path: &Path, to: Option<&str>, text: &str) -> Result<NotebookMoved, String> {
+    if read_file(path)?.as_deref() != Some(text) {
+        return Ok(NotebookMoved::Changed);
+    }
+    let done = match to {
+        None => std::fs::remove_file(path),
+        Some(to) => {
+            let to = path.with_file_name(to);
+            // Unlike a rename, this fails if the new name is taken.
+            match std::fs::hard_link(path, &to) {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(NotebookMoved::Taken);
+                }
+                linked => linked.and_then(|()| std::fs::remove_file(path)),
+            }
+        }
+    };
+    done.map_err(|err| err.to_string())?;
+    Ok(NotebookMoved::Done)
 }
 
 /// The names of the notebooks that `addr` keeps.
@@ -151,6 +202,25 @@ mod tests {
         assert!(write("one", None));
         assert!(write("two", Some("one")));
         assert!(!write("three", Some("one")));
+        assert_eq!(
+            block_on(place.clone().read()).unwrap().as_deref(),
+            Some("two")
+        );
+        let other = place.renamed("other");
+        let rename = |place: &Place, to: Option<&str>, text: &str| {
+            let to = to.map(str::to_string);
+            block_on(place.clone().rename(to, text.into())).unwrap()
+        };
+        assert!(block_on(other.clone().write("two".into(), None)).unwrap());
+        assert_eq!(rename(&place, Some("other"), "two"), NotebookMoved::Taken);
+        assert_eq!(rename(&other, None, "one"), NotebookMoved::Changed);
+        assert_eq!(rename(&other, None, "two"), NotebookMoved::Done);
+        assert_eq!(rename(&place, Some("other"), "two"), NotebookMoved::Done);
+        assert_eq!(block_on(place.clone().read()).unwrap(), None);
+        assert_eq!(
+            rename(&other, Some(&place.label()), "two"),
+            NotebookMoved::Done
+        );
         assert_eq!(block_on(place.read()).unwrap().as_deref(), Some("two"));
     }
 

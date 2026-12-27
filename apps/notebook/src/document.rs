@@ -120,6 +120,18 @@ pub enum Edit {
     },
 }
 
+/// Where moved cells go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// On rows of their own, before the row that starts with this cell, or last.
+    Row(Option<CellId>),
+    /// In the row that starts with `row`, before `before`, or last in it.
+    Beside { row: CellId, before: Option<CellId> },
+}
+
+/// The cells of a document, row by row.
+pub type Layout = Vec<Vec<CellId>>;
+
 /// A notebook.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
@@ -143,6 +155,97 @@ impl Document {
 
     pub fn position(&self, id: CellId) -> Option<usize> {
         self.cells.iter().position(|cell| cell.id == id)
+    }
+
+    /// The cells by the rows they are drawn in.
+    pub fn layout(&self) -> Layout {
+        let mut rows = Layout::new();
+        for cell in &self.cells {
+            match rows.last_mut() {
+                Some(row) if cell.beside => row.push(cell.id),
+                _ => rows.push(vec![cell.id]),
+            }
+        }
+        rows
+    }
+
+    /// The layout once `moved` are at `to`. Those in one row stay side by side on it.
+    pub fn moved(&self, moved: &[CellId], to: Landing) -> Layout {
+        let is_moved = |id: &CellId| moved.contains(id);
+        let old = self.layout();
+        let at = |id: CellId| old.iter().position(|row| row.contains(&id));
+        let target = match to {
+            Landing::Row(before) => before.and_then(at),
+            Landing::Beside { row, .. } => at(row),
+        };
+        let mut rows = Layout::new();
+        let mut taken = Layout::new();
+        let mut landing = None;
+        for (ix, row) in old.iter().enumerate() {
+            let (out, mut left): (Vec<_>, Vec<_>) = row.iter().copied().partition(is_moved);
+            if !out.is_empty() {
+                taken.push(out);
+            }
+            if target == Some(ix) {
+                landing = Some(rows.len());
+                if let Landing::Beside { before, .. } = to {
+                    let ahead = row.iter().take_while(|id| Some(**id) != before);
+                    let slot = ahead.filter(|id| !is_moved(id)).count();
+                    let all = old.iter().flatten().copied().filter(is_moved);
+                    left.splice(slot..slot, all);
+                }
+            }
+            if !left.is_empty() {
+                rows.push(left);
+            }
+        }
+        if let Landing::Row(_) = to {
+            let landing = landing.unwrap_or(rows.len());
+            rows.splice(landing..landing, taken);
+        }
+        rows
+    }
+
+    /// The edits that give the document the layout `rows`: cells that are not in it go, and
+    /// those of `new` that are come.
+    pub fn arrange(&self, rows: &Layout, new: &[Cell]) -> Vec<Edit> {
+        let mut document = self.clone();
+        let mut edits = Vec::new();
+        let mut apply = |document: &mut Self, edit: Edit| {
+            document.apply(edit.clone());
+            edits.push(edit);
+        };
+        for cell in &self.cells {
+            if !rows.iter().any(|row| row.contains(&cell.id)) {
+                apply(&mut document, Edit::Remove { id: cell.id });
+            }
+        }
+        let mut after = None;
+        let mut ix = 0;
+        for row in rows {
+            for (column, id) in row.iter().copied().enumerate() {
+                let beside = column > 0;
+                if document.cells.get(ix).map(|cell| cell.id) != Some(id) {
+                    if document.position(id).is_some() {
+                        apply(&mut document, Edit::Move { id, after });
+                    } else if let Some(cell) = new.iter().find(|cell| cell.id == id) {
+                        let cell = Cell {
+                            beside,
+                            ..cell.clone()
+                        };
+                        apply(&mut document, Edit::Insert { after, cell });
+                    } else {
+                        continue;
+                    }
+                }
+                if document.cells[ix].beside != beside {
+                    apply(&mut document, Edit::SetBeside { id, beside });
+                }
+                after = Some(id);
+                ix += 1;
+            }
+        }
+        edits
     }
 
     pub fn apply(&mut self, edit: Edit) {
@@ -266,6 +369,71 @@ mod tests {
             ["c", "b", "a"],
             "after itself is nowhere new"
         );
+    }
+
+    /// The layout of `document` in words, such as `a b|c`, once `edits` are made.
+    fn drawn(document: &Document, edits: Vec<Edit>) -> String {
+        let mut document = document.clone();
+        edits.into_iter().for_each(|edit| document.apply(edit));
+        let rows = document.layout().into_iter().map(|row| {
+            let texts = row
+                .iter()
+                .filter_map(|id| document.cell(*id)?.content.text());
+            texts.collect::<Vec<_>>().join(" ")
+        });
+        rows.collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn cells_move_to_rows_and_beside_others() {
+        let (mut document, [a, b, c]) = three();
+        let d = text("d");
+        let (after, id) = (Some(c), d.id);
+        document.apply(Edit::Insert { after, cell: d });
+        document.apply(Edit::SetBeside {
+            id: b,
+            beside: true,
+        });
+        let moved = |cells: &[CellId], to| {
+            let rows = document.moved(cells, to);
+            drawn(&document, document.arrange(&rows, &[]))
+        };
+        let beside = |row, before| Landing::Beside { row, before };
+        assert_eq!(drawn(&document, Vec::new()), "a b|c|d");
+        // Taking the first of a row leaves the rest on a row of their own.
+        assert_eq!(moved(&[a], Landing::Row(None)), "b|c|d|a");
+        assert_eq!(moved(&[a], Landing::Row(Some(a))), "a|b|c|d");
+        assert_eq!(moved(&[a, b], Landing::Row(Some(id))), "c|a b|d");
+        assert_eq!(moved(&[id, a], Landing::Row(Some(c))), "b|a|d|c");
+        assert_eq!(moved(&[id], beside(a, Some(b))), "a d b|c");
+        assert_eq!(moved(&[c, id], beside(a, None)), "a b c d");
+        assert_eq!(moved(&[a], beside(a, None)), "b a|c|d");
+        assert_eq!(moved(&[a, c], beside(c, None)), "b|a c|d");
+        // Where they are already, there is nothing to do.
+        for to in [Landing::Row(Some(c)), Landing::Row(Some(id))] {
+            assert_eq!(document.moved(&[c], to), document.layout());
+        }
+        assert_eq!(document.arrange(&document.layout(), &[]), []);
+    }
+
+    #[test]
+    fn a_layout_brings_removed_cells_back() {
+        let (mut document, [a, b, c]) = three();
+        document.apply(Edit::SetBeside {
+            id: c,
+            beside: true,
+        });
+        let before = document.clone();
+        let rows = vec![vec![a], vec![c]];
+        for edit in document.arrange(&rows, &[]) {
+            document.apply(edit);
+        }
+        assert_eq!(document.layout(), rows);
+        let gone = [before.cell(b).unwrap().clone()];
+        for edit in document.arrange(&before.layout(), &gone) {
+            document.apply(edit);
+        }
+        assert_eq!(document, before);
     }
 
     #[test]
