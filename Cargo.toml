@@ -36,6 +36,8 @@ members = [
     "examples/adcs-fsw3/systems/startracker-sim",
     "examples/sysstats-fsw3",
     "examples/sysstats-fsw3/systems/stats",
+    "examples/k8s-fsw3",
+    "examples/k8s-fsw3/systems/k8s",
     "libs/metor-fsw-3",
     "libs/metor-fsw-3/ring",
     "libs/metor-fsw-3/macros",

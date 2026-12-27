@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: metor-k8s-example
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: metor-k8s-example
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - telemetry.yaml
+  - panel.yaml
+  - network-policy.yaml

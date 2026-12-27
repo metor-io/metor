@@ -1,0 +1,18 @@
+# The tailnet decides who may use the panel, so other pods can't go around it.
+# `kubectl port-forward` still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8s-panel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: k8s-panel
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - port: http

@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
 
-use super::run::{Run, RunError, dev_packs, dir_of, interrupted, target_file, watch_sigint};
+use super::run::{Run, RunError, dev_packs, dir_of, interrupted, target_file, watch_signals};
 use super::ui::Ui;
 use super::ui::event::{Event, LogLine, Source};
 use metor_proto_wkt::LogLevel;
@@ -43,7 +43,7 @@ pub fn watch(args: Watch, ui: &Ui) -> Result<(), RunError> {
             warn(ui, &format!("cannot watch {}: {error}", root.display()));
         }
     }
-    watch_sigint();
+    watch_signals();
     let argv = run_argv(std::env::args_os().skip(1));
     loop {
         let child = start(&argv)?;

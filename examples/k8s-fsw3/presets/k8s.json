@@ -1,0 +1,325 @@
+{
+  "version": 6,
+  "global_time_range": "",
+  "tabs": [
+    {
+      "root": {
+        "Split": {
+          "axis": "Vertical",
+          "flexes": [
+            1.0,
+            2.2,
+            2.0
+          ],
+          "children": [
+            {
+              "Split": {
+                "axis": "Horizontal",
+                "flexes": [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "children": [
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.nodes.nodes.ready\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.nodes.nodes.not_ready\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.pods.pods.total\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.pods.pods.running\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.pods.pods.pending\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.pods.pods.crash_looping\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.workloads.workloads.degraded\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "monitor",
+                        "state": "{\"component\": \"cluster.services.services.without_endpoints\", \"unit\": null, \"show_sparkline\": true, \"align\": \"Left\", \"value_size\": 0.0}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "Split": {
+                "axis": "Horizontal",
+                "flexes": [
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "children": [
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "time_series_plot",
+                        "state": "{\"label\": \"Cluster CPU\", \"traces\": [{\"component_id\": 14101878555096100229, \"element_index\": 0, \"color\": \"#4aa0e0ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"used\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 3347166308919800098, \"element_index\": 0, \"color\": \"#ff7c1fff\", \"style\": \"Line\", \"visible\": true, \"label\": \"requested\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 4347791471105886494, \"element_index\": 0, \"color\": \"#40b060ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"allocatable\", \"stroke_width\": 1.5, \"axis_index\": 0}], \"axes\": [{\"label\": \"cores\"}]}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "time_series_plot",
+                        "state": "{\"label\": \"Cluster memory\", \"traces\": [{\"component_id\": 1909106043467101482, \"element_index\": 0, \"color\": \"#4aa0e0ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"used\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 9495102057740497713, \"element_index\": 0, \"color\": \"#ff7c1fff\", \"style\": \"Line\", \"visible\": true, \"label\": \"requested\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 15634786509119725393, \"element_index\": 0, \"color\": \"#40b060ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"allocatable\", \"stroke_width\": 1.5, \"axis_index\": 0}], \"axes\": [{\"label\": \"bytes\"}]}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "time_series_plot",
+                        "state": "{\"label\": \"Pods\", \"traces\": [{\"component_id\": 1406476476048445496, \"element_index\": 0, \"color\": \"#4aa0e0ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"running\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 8478244613417101192, \"element_index\": 0, \"color\": \"#ff7c1fff\", \"style\": \"Line\", \"visible\": true, \"label\": \"pending\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 7701443613215649841, \"element_index\": 0, \"color\": \"#40b060ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"crash looping\", \"stroke_width\": 1.5, \"axis_index\": 0}, {\"component_id\": 368727659248889808, \"element_index\": 0, \"color\": \"#e04040ff\", \"style\": \"Line\", \"visible\": true, \"label\": \"failed\", \"stroke_width\": 1.5, \"axis_index\": 0}], \"axes\": [{\"label\": \"pods\"}]}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "Split": {
+                "axis": "Horizontal",
+                "flexes": [
+                  1.0,
+                  1.6
+                ],
+                "children": [
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "alarm",
+                        "state": "{\"mode\": \"Active\"}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "logs",
+                        "state": "{\"min_level\": \"Info\", \"source\": \"\", \"follow\": true}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "root": {
+        "Split": {
+          "axis": "Horizontal",
+          "flexes": [
+            1.0,
+            1.0
+          ],
+          "children": [
+            {
+              "Split": {
+                "axis": "Vertical",
+                "flexes": [
+                  1.6,
+                  1.0,
+                  1.0
+                ],
+                "children": [
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "pivot_table",
+                        "state": "{\"title\": \"Deployments\", \"pattern\": \"cluster.workloads.workloads.namespaces.{namespace}.deployments.{deployment}\", \"fields\": [\"status\", \"ready\", \"desired\", \"updated\", \"available\", \"missing\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {}}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "pivot_table",
+                        "state": "{\"title\": \"StatefulSets\", \"pattern\": \"cluster.workloads.workloads.namespaces.{namespace}.statefulsets.{statefulset}\", \"fields\": [\"status\", \"ready\", \"desired\", \"updated\", \"available\", \"missing\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {}}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "pivot_table",
+                        "state": "{\"title\": \"DaemonSets\", \"pattern\": \"cluster.workloads.workloads.namespaces.{namespace}.daemonsets.{daemonset}\", \"fields\": [\"status\", \"ready\", \"desired\", \"updated\", \"available\", \"missing\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {}}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "Split": {
+                "axis": "Vertical",
+                "flexes": [
+                  1.0,
+                  1.0
+                ],
+                "children": [
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "pivot_table",
+                        "state": "{\"title\": \"Jobs\", \"pattern\": \"cluster.jobs.jobs.namespaces.{namespace}.jobs.{job}\", \"fields\": [\"status\", \"active\", \"succeeded\", \"failed\", \"duration_s\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {}}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  },
+                  {
+                    "Pane": {
+                      "item": {
+                        "kind": "pivot_table",
+                        "state": "{\"title\": \"CronJobs\", \"pattern\": \"cluster.jobs.jobs.namespaces.{namespace}.cronjobs.{cronjob}\", \"fields\": [\"status\", \"schedule\", \"active\", \"since_last_s\", \"suspended\"], \"hidden\": [], \"gradients\": {}}"
+                      },
+                      "hide_header": false,
+                      "locked_size": null
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "root": {
+        "Pane": {
+          "item": {
+            "kind": "pivot_table",
+            "state": "{\"title\": \"Pods\", \"pattern\": \"cluster.pods.pods.namespaces.{namespace}.pods.{pod}\", \"fields\": [\"status\", \"ready\", \"containers\", \"restarts\", \"cpu\", \"mem\", \"cpu_request\", \"cpu_limit\", \"mem_request\", \"mem_limit\", \"owner\", \"node\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {\"cpu\": \"auto\", \"mem\": \"auto\"}}"
+          },
+          "hide_header": false,
+          "locked_size": null
+        }
+      }
+    },
+    {
+      "root": {
+        "Pane": {
+          "item": {
+            "kind": "pivot_table",
+            "state": "{\"title\": \"Services\", \"pattern\": \"cluster.services.services.namespaces.{namespace}.services.{service}\", \"fields\": [\"status\", \"kind\", \"cluster_ip\", \"external_ip\", \"ports\", \"endpoints_ready\", \"endpoints\", \"age_s\"], \"hidden\": [], \"gradients\": {}}"
+          },
+          "hide_header": false,
+          "locked_size": null
+        }
+      }
+    },
+    {
+      "root": {
+        "Pane": {
+          "item": {
+            "kind": "pivot_table",
+            "state": "{\"title\": \"Nodes\", \"pattern\": \"cluster.nodes.nodes.nodes.{node}\", \"fields\": [\"status\", \"cpu_pct\", \"mem_pct\", \"pods\", \"pods_max\", \"cpu\", \"cpu_requested\", \"cpu_allocatable\", \"mem\", \"mem_requested\", \"mem_allocatable\", \"schedulable\", \"taints\", \"kubelet\", \"age_s\"], \"hidden\": [\"status_code\"], \"gradients\": {\"cpu_pct\": \"0..100\", \"mem_pct\": \"0..100\"}}"
+          },
+          "hide_header": false,
+          "locked_size": null
+        }
+      }
+    },
+    {
+      "root": {
+        "Pane": {
+          "item": {
+            "kind": "component_outline",
+            "state": "{\"root\": \"cluster\", \"filter_bar\": true}"
+          },
+          "hide_header": false,
+          "locked_size": null
+        }
+      }
+    }
+  ],
+  "active_tab": 0
+}

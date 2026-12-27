@@ -1,0 +1,19 @@
+# Runs the images that `just k8s-example-load` put on the node.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: metor-k8s-telemetry
+    newName: docker.io/library/metor-k8s-telemetry
+    newTag: dev
+  - name: metor-k8s-panel
+    newName: docker.io/library/metor-k8s-panel
+    newTag: dev
+patches:
+  - target:
+      kind: Deployment
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never

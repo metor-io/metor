@@ -1,0 +1,26 @@
+# The k8s pack as a Python distribution. `uv sync` runs the build backend,
+# which writes the typed module and the host library to `.metor/k8s_pack/`
+# and adds it to the venv.
+
+[project]
+name = "k8s-pack"
+version = "0.1.0"
+description = "The pods, workloads, jobs, services, nodes, events, and health systems of the k8s-fsw3 example"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["metor-build"]
+build-backend = "metor_build"
+
+[tool.metor.pack]
+id = "k8s"
+
+[tool.uv.sources]
+metor-build = { path = "../../../../libs/metor-fsw-3/python/metor-build" }
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+]

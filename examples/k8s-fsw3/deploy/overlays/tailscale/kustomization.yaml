@@ -1,0 +1,9 @@
+# The dev overlay, with the panel served on a tailnet. Needs the Tailscale
+# operator; see "On a tailnet" in the README.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: metor-k8s-example
+resources:
+  - ../dev
+  - ingress.yaml
+  - network-policy.yaml
