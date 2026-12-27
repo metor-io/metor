@@ -20,6 +20,7 @@ pub struct PageHeader {
     leading: Option<AnyElement>,
     title: AnyElement,
     after_title: Vec<AnyElement>,
+    fill: Option<AnyElement>,
     actions: Vec<AnyElement>,
     meta: Option<AnyElement>,
     tabs: Option<AnyElement>,
@@ -32,6 +33,7 @@ impl PageHeader {
             leading: None,
             title: title.into_any_element(),
             after_title: Vec::new(),
+            fill: None,
             actions: Vec::new(),
             meta: None,
             tabs: None,
@@ -47,6 +49,13 @@ impl PageHeader {
     /// Add `el` after the title, such as a state pill.
     pub fn after_title(mut self, el: impl IntoElement) -> Self {
         self.after_title.push(el.into_any_element());
+        self
+    }
+
+    /// Put `el` in the room between the title and the actions, such as a search field. It shrinks
+    /// before the title does.
+    pub fn fill(mut self, el: Option<impl IntoElement>) -> Self {
+        self.fill = el.map(IntoElement::into_any_element);
         self
     }
 
@@ -110,6 +119,10 @@ impl RenderOnce for PageHeader {
                         self.after_title
                             .into_iter()
                             .map(|el| div().flex_none().child(el)),
+                    )
+                    .children(
+                        self.fill
+                            .map(|el| div().flex_1().min_w(ui_px(120.0)).child(el)),
                     ),
             )
             .when(!self.actions.is_empty(), |row| {
