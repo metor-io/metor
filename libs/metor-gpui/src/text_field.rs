@@ -617,20 +617,20 @@ impl TextField {
                     self.move_line(1, mods.shift);
                     return true;
                 }
-                (true, "up") => {
+                (true, "up" | "home") => {
                     self.move_to_start(mods.shift);
                     return true;
                 }
-                (true, "down") => {
+                (true, "down" | "end") => {
                     self.move_to_end(mods.shift);
                     return true;
                 }
-                (true, "left") => {
+                (true, "left") | (false, "home") => {
                     let start = self.line_bounds(self.line_of(self.cursor)).start;
                     self.move_cursor(start, mods.shift);
                     return true;
                 }
-                (true, "right") => {
+                (true, "right") | (false, "end") => {
                     let end = self.line_bounds(self.line_of(self.cursor)).end;
                     self.move_cursor(end, mods.shift);
                     return true;
@@ -663,11 +663,11 @@ impl TextField {
                     self.paste(cx);
                     return true;
                 }
-                "left" => {
+                "left" | "home" => {
                     self.move_to_start(mods.shift);
                     return true;
                 }
-                "right" => {
+                "right" | "end" => {
                     self.move_to_end(mods.shift);
                     return true;
                 }
@@ -759,6 +759,14 @@ impl TextField {
                     let next = self.next_char_boundary(self.cursor);
                     self.splice(self.cursor..next, "");
                 }
+                true
+            }
+            "home" => {
+                self.move_to_start(mods.shift);
+                true
+            }
+            "end" => {
+                self.move_to_end(mods.shift);
                 true
             }
             "left" => {
@@ -1729,6 +1737,40 @@ mod input_tests {
             assert_eq!(field.text, "a仮名b");
             assert_eq!(field.marked_text_range(), None);
             assert_eq!(field.selected_text_range().range, 3..3);
+        });
+    }
+
+    #[gpui::test]
+    fn home_and_end_go_to_the_ends_of_the_line_then_of_the_text(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::install_themes(cx, Vec::new(), None);
+            let (to_start, to_end) = match crate::is_mac() {
+                true => ("cmd-home", "cmd-end"),
+                false => ("ctrl-home", "ctrl-end"),
+            };
+            let mut field = TextField::new("", cx);
+            let mut press = |field: &mut TextField, keys: &'static str| {
+                let event = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(keys).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                assert!(field.handle_key_down(&event, cx), "{keys}");
+                field.cursor
+            };
+            field.multiline = true;
+            field.set_text("one\ntwo\nsix");
+            field.press(5, 1, false);
+            field.release();
+            assert_eq!(press(&mut field, "end"), 7);
+            assert_eq!(press(&mut field, "shift-home"), 4);
+            assert_eq!(field.selection_range(), 4..7);
+            assert_eq!(press(&mut field, to_end), 11);
+            assert_eq!(press(&mut field, to_start), 0);
+            field.multiline = false;
+            field.set_text("name");
+            assert_eq!(press(&mut field, "home"), 0);
+            assert_eq!(press(&mut field, "end"), 4);
         });
     }
 
