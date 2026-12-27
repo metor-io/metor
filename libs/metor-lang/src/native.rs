@@ -159,6 +159,10 @@ fn kernel(name: &str) -> Option<*const ()> {
     Some(match name {
         "matmul_f32" => kernels::matmul_f32 as *const (),
         "matmul_f64" => kernels::matmul_f64 as *const (),
+        "matmul_u8" => kernels::matmul_u8 as *const (),
+        "matmul_u16" => kernels::matmul_u16 as *const (),
+        "matmul_u32" => kernels::matmul_u32 as *const (),
+        "matmul_u64" => kernels::matmul_u64 as *const (),
         "transpose_f32" => kernels::transpose_f32 as *const (),
         "transpose_f64" => kernels::transpose_f64 as *const (),
         "inverse_f32" => kernels::inverse_f32 as *const (),

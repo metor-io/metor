@@ -272,12 +272,16 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         if let Some(result) = kernels::call_math(name, &bits) {
             return Ok(Some(Value::new(args[0].bits, result)));
         }
-        let Some((what, float)) = name.rsplit_once('_') else {
+        let Some((what, number)) = name.rsplit_once('_') else {
             return Err(Stop::Extern(name.into()));
         };
-        let stride: u32 = match float {
-            "f32" => 4,
-            "f64" => 8,
+        let stride: u32 = match (what, number) {
+            (_, "f32") => 4,
+            (_, "f64") => 8,
+            ("matmul", "u8") => 1,
+            ("matmul", "u16") => 2,
+            ("matmul", "u32") => 4,
+            ("matmul", "u64") => 8,
             _ => return Err(Stop::Extern(name.into())),
         };
         let min_args = match what {
@@ -378,24 +382,48 @@ impl<'a, 'db> Interpreter<'a, 'db> {
                 (found, result.collect::<Vec<u8>>())
             }};
         }
-        let (found, result) = if float == "f32" {
-            run!(
+        macro_rules! run_integers {
+            ($int:ty, $matmul:ident) => {{
+                let ints =
+                    |words: &Vec<u64>| words.iter().map(|word| *word as $int).collect::<Vec<_>>();
+                let (left, right) = (ints(&words[0]), ints(&words[1]));
+                let mut result = vec![0; out];
+                // SAFETY: as for floats, and only `matmul` gets here.
+                unsafe {
+                    kernels::$matmul(
+                        result.as_mut_ptr(),
+                        left.as_ptr(),
+                        right.as_ptr(),
+                        sizes[0],
+                        sizes[1],
+                        sizes[2],
+                    );
+                }
+                let result = result.iter().flat_map(|x: &$int| x.to_le_bytes());
+                (None, result.collect::<Vec<u8>>())
+            }};
+        }
+        let (found, result) = match number {
+            "u8" => run_integers!(u8, matmul_u8),
+            "u16" => run_integers!(u16, matmul_u16),
+            "u32" => run_integers!(u32, matmul_u32),
+            "u64" => run_integers!(u64, matmul_u64),
+            "f32" => run!(
                 f32,
                 u32,
                 matmul_f32,
                 transpose_f32,
                 inverse_f32,
                 cholesky_f32
-            )
-        } else {
-            run!(
+            ),
+            _ => run!(
                 f64,
                 u64,
                 matmul_f64,
                 transpose_f64,
                 inverse_f64,
                 cholesky_f64
-            )
+            ),
         };
         let fill_res = self.memory.fill(to, &result);
         self.memory.release(to);

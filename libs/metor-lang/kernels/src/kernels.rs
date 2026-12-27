@@ -13,9 +13,8 @@ use faer::linalg::cholesky::llt::factor::{
     LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
 };
 use faer::linalg::lu::partial_pivoting::{factor, inverse};
-use faer::linalg::matmul::matmul;
-use faer::{Accum, MatMut, MatRef, Par};
-use nox::{Matrix, RealField};
+use faer::{MatMut, MatRef, Par};
+use nox::{DotElem, Matrix, RealField};
 
 /// Runs `f` and catches panics on native targets so a kernel failure never
 /// unwinds across an `extern "C"` boundary and aborts the host process.
@@ -66,7 +65,7 @@ unsafe fn with_output<T: Copy + Default, R>(
         return f(&mut []);
     }
     if dst.is_aligned() {
-        // SAFETY: Zero-initializing `dst` establishes validity for `f32`/`f64`
+        // SAFETY: Zero-initializing `dst` establishes validity for a number
         // before creating `&mut [T]`, preventing UB on uninitialized stack slots.
         unsafe {
             ptr::write_bytes(dst, 0, len);
@@ -89,8 +88,10 @@ unsafe fn with_output<T: Copy + Default, R>(
     })
 }
 
-macro_rules! kernels {
-    ($float:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {
+/// Exports nox's matrix product. Integers wrap, so a signed one is the same as
+/// an unsigned one.
+macro_rules! products {
+    ($($number:ty, $matmul:ident;)*) => {$(
         /// Computes `out = left * right` for `(rows x inner) * (inner x cols)`.
         ///
         /// # Safety
@@ -100,9 +101,9 @@ macro_rules! kernels {
         /// must not overlap `left` or `right`.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $matmul(
-            out: *mut $float,
-            left: *const $float,
-            right: *const $float,
+            out: *mut $number,
+            left: *const $number,
+            right: *const $number,
             rows: usize,
             inner: usize,
             cols: usize,
@@ -120,17 +121,27 @@ macro_rules! kernels {
                     with_input(left, left_len, |left| {
                         with_input(right, right_len, |right| {
                             with_output(out, out_len, |out| {
-                                let out = MatMut::from_row_major_slice_mut(out, rows, cols);
-                                let left = MatRef::from_row_major_slice(left, rows, inner);
-                                let right = MatRef::from_row_major_slice(right, inner, cols);
-                                matmul(out, Accum::Replace, left, right, 1.0, Par::Seq);
+                                <$number>::matmul(out, left, right, rows, inner, cols);
                             });
                         });
                     });
                 }
             });
         }
+    )*};
+}
 
+products! {
+    f32, matmul_f32;
+    f64, matmul_f64;
+    u8, matmul_u8;
+    u16, matmul_u16;
+    u32, matmul_u32;
+    u64, matmul_u64;
+}
+
+macro_rules! kernels {
+    ($float:ty, $transpose:ident, $inverse:ident, $cholesky:ident) => {
         /// Computes `out = from^T` where `from` is `rows x cols`.
         ///
         /// # Safety
@@ -249,8 +260,8 @@ macro_rules! kernels {
     };
 }
 
-kernels!(f64, matmul_f64, transpose_f64, inverse_f64, cholesky_f64);
-kernels!(f32, matmul_f32, transpose_f32, inverse_f32, cholesky_f32);
+kernels!(f64, transpose_f64, inverse_f64, cholesky_f64);
+kernels!(f32, transpose_f32, inverse_f32, cholesky_f32);
 
 /// Exports functions of `libm`, so that WASM and native code give the same
 /// bits. Whatever they return for a NaN is a NaN, though not always the same.
@@ -464,6 +475,15 @@ mod tests {
                 assert!(!cholesky_f32(out.as_mut_ptr(), zeros.as_ptr(), n), "{n}");
             }
         }
+    }
+
+    #[test]
+    fn integers_wrap() {
+        let mut out = [0_u8; 2];
+        let (left, right) = ([100, 100, 255, 1], [2, 1]);
+        // SAFETY: the matrices are 2 x 2 and 2 x 1, and do not overlap.
+        unsafe { matmul_u8(out.as_mut_ptr(), left.as_ptr(), right.as_ptr(), 2, 2, 1) };
+        assert_eq!(out, [44, 255]);
     }
 
     #[test]

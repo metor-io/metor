@@ -12,19 +12,12 @@ use crate::types::{MAX_LEN, count};
 /// Loops over up to this many elements are unrolled.
 const MAX_UNROLLED: u32 = 16;
 
-fn load(float: Float, place: Place) -> mir::Expr {
-    expr(Scalar::Float(float), M::Load(place))
+fn load(scalar: Scalar, place: Place) -> mir::Expr {
+    expr(scalar, M::Load(place))
 }
 
 fn binary(op: Op, a: mir::Expr, b: mir::Expr) -> mir::Expr {
     expr(a.ty, M::Binary(op, a, b))
-}
-
-fn stride(float: Float) -> u32 {
-    match float {
-        Float::F32 => 4,
-        Float::F64 => 8,
-    }
 }
 
 /// A number of `ty`, which is a number's type.
@@ -245,20 +238,18 @@ impl<'db> Lower<'db> {
         span: Span,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
-        if let Some((Ty::Float(float), [len])) = left.ty.numbers()
+        if let Some((element, [len])) = left.ty.numbers()
             && left.ty == right.ty
         {
-            let (float, len) = (*float, len.known().unwrap_or(1));
-            let sum = self.dot(float, len, left, right);
-            return Value::scalar(Ty::Float(float), sum);
+            return self.dot(element, len, left, right);
         }
         let element = element_of(&left.ty);
         let shapes = (shape(&left.ty), shape(&right.ty));
-        let (float, [rows, inner], cols) = match (element, shapes) {
-            (Ty::Float(float), ([rows, inner], [inner_, cols @ ..]))
+        let ([rows, inner], cols) = match (element, shapes) {
+            (Ty::Int(_) | Ty::Float(_), ([rows, inner], [inner_, cols @ ..]))
                 if inner == inner_ && cols.len() < 2 && element == element_of(&right.ty) =>
             {
-                (*float, [rows, inner], cols)
+                ([rows, inner], cols)
             }
             _ => {
                 let (a, b) = (left.ty.display(self.db), right.ty.display(self.db));
@@ -272,12 +263,11 @@ impl<'db> Lower<'db> {
         let size = |dim: &Dim| dim.known().unwrap_or(1);
         let sizes = [size(rows), size(inner), cols.first().map_or(1, size)];
         let ty = Ty::Array(Box::new(element.clone()), dims);
-        self.product(float, left, right, sizes, ty, to)
+        self.product(left, right, sizes, ty, to)
     }
 
     fn product(
         &mut self,
-        float: Float,
         left: &Value<'db>,
         right: &Value<'db>,
         [rows, inner, cols]: [u32; 3],
@@ -287,9 +277,17 @@ impl<'db> Lower<'db> {
         let to = self.target(&ty, to);
         let args = [&to, &place(left), &place(right)].map(|place| Arg::Address(place.clone()));
         let sizes = [rows, inner, cols].map(|size| Arg::Value(usize_(size)));
-        let callee = self.nox(match float {
-            Float::F32 => "matmul_f32",
-            Float::F64 => "matmul_f64",
+        let callee = self.nox(match element_of(&ty) {
+            Ty::Float(Float::F32) => "matmul_f32",
+            Ty::Float(Float::F64) => "matmul_f64",
+            // Integers wrap, so their sign does not matter.
+            Ty::Int(int) => match int.bits() {
+                8 => "matmul_u8",
+                16 => "matmul_u16",
+                32 => "matmul_u32",
+                _ => "matmul_u64",
+            },
+            _ => unreachable!("only numbers are multiplied"),
         });
         self.out.push(Stmt::Call {
             to: None,
@@ -577,27 +575,36 @@ impl<'db> Lower<'db> {
     }
 
     fn dot_of(&mut self, [left, right]: [Value<'db>; 2], args: &[syntax::Arg]) -> Value<'db> {
-        let Some((Ty::Float(float), [len])) = left.ty.numbers() else {
+        let Some((element, [len])) = left.ty.numbers() else {
             return self.no_operator("dot", &left.ty, args[0].value.span);
         };
-        let (float, len) = (*float, len.known().unwrap_or(1));
         if left.ty != right.ty {
             return self.mismatch(args[1].value.span, &left.ty, &right.ty);
         }
-        Value::scalar(Ty::Float(float), self.dot(float, len, &left, &right))
+        self.dot(element, len, &left, &right)
     }
 
     /// The products of `len` pairs of elements, added in order.
-    fn dot(&mut self, float: Float, len: u32, left: &Value<'db>, right: &Value<'db>) -> mir::Expr {
+    fn dot(
+        &mut self,
+        element: &Ty<'db>,
+        len: &Dim,
+        left: &Value<'db>,
+        right: &Value<'db>,
+    ) -> Value<'db> {
+        let scalar = element.scalar(self.db).expect("a number is a scalar");
+        let len = len.known().unwrap_or(1);
         if len > MAX_UNROLLED {
-            let ty = Ty::Array(Box::new(Ty::Float(float)), vec![Dim::Known(1)]);
-            let sum = self.product(float, left, right, [1, len, 1], ty, None);
-            return load(float, place(&sum));
+            let ty = Ty::Array(Box::new(element.clone()), vec![Dim::Known(1)]);
+            let sum = self.product(left, right, [1, len, 1], ty, None);
+            return Value::scalar(element.clone(), load(scalar, place(&sum)));
         }
         let (left, right) = (place(left), place(right));
-        let at = |place: &Place, i| load(float, place.at(i * stride(float)));
+        let stride = self.size(element).size;
+        let at = |place: &Place, i| load(scalar, place.at(i * stride));
         let product = |i| binary(Op::Mul, at(&left, i), at(&right, i));
-        (1..len).fold(product(0), |sum, i| binary(Op::Add, sum, product(i)))
+        let sum = (1..len).fold(product(0), |sum, i| binary(Op::Add, sum, product(i)));
+        Value::scalar(element.clone(), sum)
     }
 
     fn fill(&mut self, to: &Place, element: &Ty<'db>, len: u32, apart: u32, value: u8) {

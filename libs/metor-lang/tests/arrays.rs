@@ -346,6 +346,74 @@ def chained(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
     }
 }
 
+/// Integers wrap at the width of their elements, as they do in nox.
+#[test]
+fn products_of_integers_match_nox() {
+    use zerocopy::{Immutable, IntoBytes};
+
+    fn check<T>(name: &str, from: fn(u64) -> T)
+    where
+        T: nox::DotElem + nox::Primitive + PartialEq + std::fmt::Debug + IntoBytes + Immutable,
+    {
+        let source = format!(
+            "
+type Left = Array[{name}, Literal[2], Literal[3]]
+type Right = Array[{name}, Literal[3], Literal[4]]
+type Short = Array[{name}, Literal[3]]
+type Long = Array[{name}, Literal[20]]
+
+def matrices(a: Left, b: Right) -> Array[{name}, Literal[2], Literal[4]]:
+    return a @ b
+def vector(a: Left, b: Short) -> Array[{name}, Literal[2]]:
+    return a @ b
+def short(a: Short, b: Short) -> Array[{name}, Literal[2]]:
+    return [a @ b, dot(a, b)]
+def long(a: Long, b: Long) -> Array[{name}, Literal[2]]:
+    return [a @ b, dot(a, b)]
+"
+        );
+        let mut host = compile(&[("test", &source)], "test");
+        let random = &mut Random(0xA076_1D64_78BD_642F);
+        for _ in 0..10 {
+            let mut next = || {
+                random.next();
+                from(random.0)
+            };
+            let a: [[T; 3]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| next()));
+            let b: [[T; 4]; 3] = std::array::from_fn(|_| std::array::from_fn(|_| next()));
+            let v: [T; 3] = std::array::from_fn(|_| next());
+            let (x, y): ([T; 20], [T; 20]) = (
+                std::array::from_fn(|_| next()),
+                std::array::from_fn(|_| next()),
+            );
+            let mut run = |name: &str, a: &[u8], b: &[u8], want: &[u8]| {
+                let out = host.alloc(want.len());
+                let (a, b) = (host.put(a), host.put(b));
+                let args = [out, a, b].map(|at| Val::I32(at as i32));
+                host.call(name, &args).expect("no trap");
+                assert_eq!(host.read(out, want.len()), want, "{name}");
+            };
+            let want = Matrix::from(a).dot(&Matrix::from(b)).into_buf();
+            run("matrices", a.as_bytes(), b.as_bytes(), want.as_bytes());
+            let want = Matrix::from(a).dot(&Vector::from(v)).into_buf();
+            run("vector", a.as_bytes(), v.as_bytes(), want.as_bytes());
+            let want = [Vector::from(v).dot(&Vector::from(a[0])); 2];
+            run("short", v.as_bytes(), a[0].as_bytes(), want.as_bytes());
+            let want = [Vector::from(x).dot(&Vector::from(y)); 2];
+            run("long", x.as_bytes(), y.as_bytes(), want.as_bytes());
+        }
+    }
+    check("i8", |x| x as i8);
+    check("u8", |x| x as u8);
+    check("i16", |x| x as i16);
+    check("u16", |x| x as u16);
+    check("i32", |x| x as i32);
+    check("u32", |x| x as u32);
+    check("usize", |x| x as u32);
+    check("i64", |x| x as i64);
+    check("u64", |x| x);
+}
+
 #[test]
 fn only_the_kernels_a_program_calls_are_linked() {
     let size = |source: &str| {
@@ -739,8 +807,12 @@ fn bad_literals_are_refused() {
             "`+` does not work on `Array[i32, Literal[2]]` and `Vec3`",
         ),
         (
-            "x = xs @ xs",
-            "`@` does not work on `Array[i32, Literal[2]]` and `Array[i32, Literal[2]]`",
+            "x = xs @ v",
+            "`@` does not work on `Array[i32, Literal[2]]` and `Vec3`",
+        ),
+        (
+            "x: Array[bool, Literal[2]] = [True, False]; y = x @ x",
+            "`@` does not work on `Array[bool, Literal[2]]` and `Array[bool, Literal[2]]`",
         ),
     ] {
         let source =

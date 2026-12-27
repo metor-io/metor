@@ -80,7 +80,7 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 - `[x] * n` repeats one `Copy` value a constant number of times.
 - `m[0, 1]` is an element and `m[0]` a row. Both can be assigned, and trap outside the array. `for row in m` goes through the rows, and `m[1:]` is a `Slice` of them.
 - `+ - * /` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
-- `@`, `inverse`, and `cholesky` are for floats, and for at most two dimensions.
+- `@` and `dot` are for floats and integers, and integers wrap at the width of their elements: `[100, 100] @ [1, 1]` is -56 for `i8`. `inverse` and `cholesky` are for floats only. All take at most two dimensions.
 - `v @ w` is `dot(v, w)`, for two vectors of one length. `v @ m` is an error, though NumPy allows it: for a square `m`, a mistyped `m @ v` would use the transpose without a word. Write `transpose(m) @ v`.
 - There are no blocks yet, such as `p[0:3, 3:6]`.
 
@@ -323,7 +323,7 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 **WASM.** No linker and no toolchain. Output stays within what wasmi is configured to accept: 32-bit memory, and one table. Only libraries use SIMD; the compiler emits none itself.
 
-**nox does the matrix work.** Products, transposes, inverses, and Cholesky factors are nox functions, which the prelude names with `@extern`. They are compiled once into `src/kernels.wasm` by `scripts/regen-kernels.sh`. The linker copies in only what a program reaches. The kernels make the same calls to faer as nox does, at sizes known when they run. faer always uses SIMD on WASM, so wasmi is built with its `simd` feature. A program that multiplies matrices grows by about 45 KB, and reserves 1 MiB of memory that faer needs for products larger than 16×16. Work on each element is emitted directly.
+**nox does the matrix work.** Products, transposes, inverses, and Cholesky factors are nox functions, which the prelude names with `@extern`. They are compiled once into `src/kernels.wasm` by `scripts/regen-kernels.sh`. The linker copies in only what a program reaches. The kernels make the same calls to faer as nox does, at sizes known when they run. faer has no integers, so nox multiplies those with a plain loop, which the kernels call too. faer always uses SIMD on WASM, so wasmi is built with its `simd` feature. A program that multiplies matrices grows by about 45 KB, and reserves 1 MiB of memory that faer needs for products larger than 16×16. Work on each element is emitted directly.
 
 **LLVM.** Behind a `native` feature, so the panel never builds it. It needs LLVM 21, which `nix develop .#native` has. `Compiler::compile_native` gives an object file for x86-64 or aarch64, and `Compiler::jit` loads the code into the process. It builds a whole module each time, with no Salsa queries of its own. An optimized build of `detumble.py` takes 9 ms and an unoptimized one 1.3 ms, against 0.2 ms for WASM.
 
