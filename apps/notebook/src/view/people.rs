@@ -7,7 +7,7 @@ use metor_text::{Anchor, Bias, Doc};
 use super::*;
 use crate::document::Landing;
 use crate::peer::now;
-use crate::presence::{self, Doing, Person};
+use crate::presence::{Doing, Person};
 
 /// How long a caret has its name after its owner types, in milliseconds.
 const NAMED: u64 = 3_000;
@@ -128,7 +128,7 @@ impl NotebookView {
                 range: tail.min(head)..tail.max(head),
                 caret: head,
                 color: color(person.color, theme),
-                name: presence::name(person.me).into(),
+                name: self.peer.name_of(person.me).into(),
                 flag: typed.is_some_and(|at| now.saturating_sub(*at) < NAMED),
             });
         }
@@ -171,7 +171,7 @@ impl NotebookView {
                     gpui::transparent_black()
                 })
                 .tooltip(move |_, cx| TooltipText::build(tip.clone(), cx))
-                .child(Avatar::new(presence::name(me)).color(color).size(18.0))
+                .child(Avatar::new(self.peer.name_of(me)).color(color).size(18.0))
         };
         let more = people.len().saturating_sub(SHOWN);
         let others = people.iter().take(SHOWN).map(|person| -> Stateful<Div> {
@@ -181,7 +181,7 @@ impl NotebookView {
                 Doing::Reading(_) | Doing::Away => ("viewing", false),
             };
             let me = person.me;
-            let tip = format!("{}, {does}", presence::name(me));
+            let tip = format!("{}, {does}", self.peer.name_of(me));
             let mark = mark(me, person.color, busy, tip);
             mark.when(person.doing.cell().is_some(), |mark| {
                 mark.cursor_pointer()
@@ -190,7 +190,7 @@ impl NotebookView {
         });
         let others: Vec<_> = others.collect();
         let me = self.peer.company.me();
-        let own = format!("{} (you)", presence::name(me));
+        let own = format!("{} (you)", self.peer.name_of(me));
         let own = mark(me, self.peer.company.color().unwrap_or(0), false, own);
         Some(
             div()
@@ -218,7 +218,7 @@ impl NotebookView {
             return;
         };
         let editor = self.cells.get(&cell).and_then(|c| c.editor.as_ref());
-        let name = presence::name(me);
+        let name = self.peer.name_of(me);
         let caret = editor.and_then(|editor| {
             let remote = editor.remote.iter().find(|remote| remote.name == name)?;
             editor.point_of(remote.caret)

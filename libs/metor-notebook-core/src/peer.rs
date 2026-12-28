@@ -27,6 +27,10 @@ pub struct Peer {
     pub company: Company,
     /// The texts that cells were last committed with.
     committed: HashMap<CellId, String>,
+    /// What this agent is called, if it is one.
+    name: Option<String>,
+    /// What the agents that were here are called.
+    names: HashMap<u64, String>,
     server: Option<Server>,
 }
 
@@ -61,6 +65,8 @@ struct Room {
     caught: bool,
     /// The last batch sent on this connection.
     sent: u32,
+    /// Whether the log has this agent's name, or was sent it on this connection.
+    named: bool,
     /// The log to go on in, once it is stored, and the batches it covers.
     next: Option<(LogId, u32)>,
 }
@@ -126,6 +132,7 @@ impl Room {
             held: None,
             caught: false,
             sent: 0,
+            named: false,
             next: None,
         }
     }
@@ -193,7 +200,33 @@ impl Peer {
             shelf: Shelf::default(),
             company: Company::new(me),
             committed: HashMap::new(),
+            name: None,
+            names: HashMap::new(),
             server,
+        }
+    }
+
+    /// Has everyone call this agent `name`.
+    pub fn call_me(&mut self, name: String) {
+        self.name = Some(name);
+    }
+
+    /// What the visitor `me` is called. Of agents with one name who are here at once, those who
+    /// came later have a number.
+    pub fn name_of(&self, me: u64) -> String {
+        let base = |me: u64| self.names.get(&me).cloned();
+        let name = base(me).unwrap_or_else(|| presence::name(me));
+        if !presence::is_agent(me) {
+            return name;
+        }
+        let others = self.company.people().iter();
+        let mut here: Vec<(u16, u64)> = others.map(|person| (person.replica, person.me)).collect();
+        here.push((self.live.replica(), self.company.me()));
+        here.retain(|(_, other)| self.names.contains_key(other) && base(*other) == base(me));
+        here.sort_unstable();
+        match here.iter().position(|(_, other)| *other == me) {
+            Some(before @ 1..) => format!("{name} {} (agent)", before + 1),
+            _ => format!("{name} (agent)"),
         }
     }
 
@@ -469,6 +502,12 @@ impl Peer {
             return;
         }
         let Some(room) = &mut server.room else { return };
+        if let Some(name) = self.name.clone().filter(|_| !room.named) {
+            room.named = true;
+            let me = self.company.me();
+            let entry = log::write(&Entry::Named { me, name });
+            server.feed.push(room.log, entry);
+        }
         for batch in self.live.pending() {
             if batch.number > room.sent {
                 room.sent = batch.number;
@@ -485,6 +524,7 @@ impl Peer {
     pub fn read(&mut self, Entries { entries, all }: Entries) -> Read {
         let mut read = Read::default();
         let mut next = None;
+        let mut named = false;
         for (writer, entry) in entries {
             let room = self.server.as_mut().and_then(|s| s.room.as_mut());
             let Some(room) = room else { return read };
@@ -518,6 +558,10 @@ impl Peer {
                     }
                 }
                 Some(Said::Next(log)) => next = Some(log),
+                Some(Said::Named { me, name }) => {
+                    named |= me == self.company.me();
+                    self.names.insert(me, name);
+                }
                 Some(Said::Ran(ran)) => {
                     let id = ran.cell;
                     if self.shelf.take_run(ran) {
@@ -532,6 +576,7 @@ impl Peer {
         {
             room.caught = true;
             room.sent = 0;
+            room.named = named;
         }
         if let Some(next) = next {
             self.go_on(next);
@@ -576,7 +621,16 @@ impl Peer {
             let document = self.live.document();
             let start = Entry::Start(document.clone());
             let runs = self.shelf.runs(document);
-            let hello = std::iter::once(&start).chain(&runs).map(log::write);
+            // Those who are here say theirs there themselves.
+            let mut names = self.names.clone();
+            names.retain(|me, _| {
+                let by = |entry: &Entry| matches!(entry, Entry::Ran(ran) if ran.by == *me);
+                runs.iter().any(by)
+            });
+            let names = names.into_iter();
+            let names: Vec<_> = names.map(|(me, name)| Entry::Named { me, name }).collect();
+            let hello = std::iter::once(&start).chain(&names).chain(&runs);
+            let hello = hello.map(log::write);
             server.feed.follow(next, hello.collect());
             room.next = Some((next, taken));
         }

@@ -139,8 +139,13 @@ there. The page draws what comes of that. A `Guest` has a `Peer` too, and a thre
   doesn't compile.
 - Its time range ends where the telemetry does. It asks for the first and last sample of each
   component, since the time the server was last updated counts messages, and so the notebook's own.
-- An agent's visitor number begins with `a6e7`, which puts "(agent)" after its name wherever that
-  is shown. Its caret goes ten seconds after it last typed.
+- An agent's visitor number begins with `a6e7`. What it is called is an entry in the notebook's log
+  (`Named`), so that what it ran still says so once it is gone. A new log starts with the names of
+  those whose results it has. "(agent)" is added wherever the name is shown, and a number if two
+  with one name are there at once. Its caret goes ten seconds after it last typed.
+
+People's own agents get there through `apps/notebook-mcp`, an MCP server that has a `Guest` in each
+notebook its agent uses.
 
 The time ranges that people write are read by `libs/metor-time`, which came out of metor-panel.
 
@@ -186,5 +191,5 @@ loses it and stops nothing else, as these are sent under a request number of the
 4. Done: the app on top of it, in place of saving the file itself, with reconnecting.
 5. Done: presence: carets, people, drags, and the messages about deleted blocks and notebooks.
 6. Done: stored results.
-7. Done: a guest without a window. Next is the MCP server for people's own agents.
+7. Done: a guest without a window, and the MCP server for people's own agents.
 8. Two pages side by side in the browser, with dropped connections and a restarted server.

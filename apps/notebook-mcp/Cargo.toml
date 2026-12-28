@@ -1,0 +1,27 @@
+[package]
+name = "metor-notebook-mcp"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Lets an agent take part in metor notebooks, over MCP"
+publish = false
+
+[dependencies]
+arrow = "54"
+clap = { version = "4", features = ["derive"] }
+metor-notebook-core = { path = "../../libs/metor-notebook-core" }
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+futures-lite = "2"
+metor-notebook-core = { path = "../../libs/metor-notebook-core", features = ["test-support"] }
+rmcp = { version = "3.17", default-features = false, features = ["client"] }
+serde_json = "1"
+stellarator = { path = "../../libs/stellarator" }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -14,6 +14,7 @@ use metor_text::Bias;
 use metor_time::{ParseContext, TimeContext, TimeRangeSpec, parse_range};
 use web_time::Instant;
 
+use super::Visitor;
 use crate::document::{Cell, CellId, Content, Document, Edit, Landing};
 use crate::extent;
 use crate::feed::{Feed, Heard};
@@ -51,6 +52,18 @@ pub enum Answer {
     Rows(Arc<Rows>),
     Failed(String),
     Python(python::Outcome),
+}
+
+/// How a cell stands, without its rows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Never,
+    Running,
+    /// How many rows it has, and whether there were more.
+    Rows(usize, bool),
+    Failed(String),
+    /// How many plots it drew, and what went wrong in it.
+    Python(usize, Vec<String>),
 }
 
 /// Why a text couldn't be replaced.
@@ -141,14 +154,18 @@ impl Desk {
         addr: SocketAddr,
         feed: Feed,
         name: String,
-        me: u64,
+        who: Visitor,
         first: Option<Document>,
         tell: Sender<Done>,
     ) -> Self {
+        let mut peer = Peer::new(who.me, Some(feed));
+        if let Some(name) = who.name {
+            peer.call_me(name);
+        }
         Self {
             addr,
             name,
-            peer: Peer::new(me, Some(feed)),
+            peer,
             state: State::Opening,
             first,
             waiters: Vec::new(),
@@ -207,6 +224,41 @@ impl Desk {
                 text != self.peer.committed(id)
             }
             _ => false,
+        }
+    }
+
+    /// How a cell stands. This asks for nothing.
+    pub fn status(&self, id: CellId) -> Status {
+        if self.busy.contains_key(&id) {
+            return Status::Running;
+        }
+        match self.results.get(&id).map(|(_, answer)| answer) {
+            Some(Answer::Rows(rows)) => return Status::Rows(rows.count, rows.truncated),
+            Some(Answer::Failed(why)) => return Status::Failed(why.clone()),
+            Some(Answer::Python(outcome)) => {
+                let replays = outcome.replays.iter();
+                let mut wrong: Vec<String> = replays
+                    .filter_map(|(name, done)| failed(name, done.rows.as_ref().err()?))
+                    .collect();
+                let ran = outcome.ran.iter();
+                wrong.extend(ran.clone().flat_map(|ran| ran.errors.clone()));
+                return Status::Python(ran.map(|ran| ran.charts.len()).sum(), wrong);
+            }
+            _ => {}
+        }
+        match self.peer.shelf.latest(id).map(|ran| &ran.outcome) {
+            None => Status::Never,
+            Some(Outcome::Rows(rows)) => Status::Rows(rows.count as usize, rows.truncated),
+            Some(Outcome::Failed(why)) => Status::Failed(why.clone()),
+            Some(Outcome::Python { replays, ran }) => {
+                let replays = replays.iter();
+                let mut wrong: Vec<String> = replays
+                    .filter_map(|replay| failed(&replay.name, replay.rows.as_ref().err()?))
+                    .collect();
+                let ran = ran.iter();
+                wrong.extend(ran.clone().flat_map(|ran| ran.errors.clone()));
+                Status::Python(ran.map(|ran| ran.charts.len()).sum(), wrong)
+            }
         }
     }
 
@@ -347,8 +399,11 @@ impl Desk {
         self.acted = Instant::now();
     }
 
-    /// Shows the others that this looks at a cell.
+    /// Shows the others that this looks at a cell. If it just typed there, the caret stays.
     pub fn look_at(&mut self, id: CellId) {
+        if matches!(self.doing, Doing::Typing { cell, .. } if cell == id) {
+            return;
+        }
         self.point_at(Doing::Reading(Some(id)));
     }
 
@@ -451,11 +506,12 @@ impl Desk {
         Ok(id)
     }
 
-    /// Deletes a block. Returns whether it was there.
-    pub fn remove(&mut self, id: CellId) -> bool {
+    /// Deletes blocks, as one step to undo. Returns whether any was there.
+    pub fn remove(&mut self, ids: &[CellId]) -> bool {
         self.rearrange(|document| {
             let layout = document.layout().into_iter();
-            let rows = layout.map(|row| row.into_iter().filter(|cell| *cell != id).collect());
+            let rows =
+                layout.map(|row| row.into_iter().filter(|cell| !ids.contains(cell)).collect());
             rows.filter(|row: &Vec<CellId>| !row.is_empty()).collect()
         })
     }
@@ -820,4 +876,8 @@ impl Desk {
     pub fn program<'a>(&'a self, range: &'a str) -> Program<'a> {
         self.peer.program(range)
     }
+}
+
+fn failed(replay: &str, why: &str) -> Option<String> {
+    Some(format!("{replay}: {why}"))
 }

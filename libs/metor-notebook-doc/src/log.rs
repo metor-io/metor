@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::Document;
 use crate::live::Batch;
+use crate::presence::is_agent;
 use crate::results::Ran;
 
 /// Names a log.
@@ -41,6 +42,11 @@ pub enum Entry {
     },
     /// Someone ran a cell. The last for a cell holds.
     Ran(Ran),
+    /// What an agent is called, by the number of its visit. It stays with what the agent ran.
+    Named {
+        me: u64,
+        name: String,
+    },
 }
 
 /// What an entry that counts said.
@@ -51,6 +57,7 @@ pub enum Said {
     Batch(Batch),
     Next(LogId),
     Ran(Ran),
+    Named { me: u64, name: String },
 }
 
 /// Reads a notebook's log, and skips what doesn't count.
@@ -119,6 +126,14 @@ impl Log {
                 }
                 self.taken += 1;
                 Said::Ran(ran)
+            }
+            // It is written again in every log, so one that ends early loses nothing.
+            Entry::Named { me, name } => {
+                let known = self.writers.contains_key(&writer) || self.beginner == Some(writer);
+                if !known || !is_agent(me) || !is_name(&name) {
+                    return None;
+                }
+                Said::Named { me, name }
             }
         })
     }
@@ -313,6 +328,28 @@ mod tests {
         };
         assert_eq!(log.read(20, end(1)), None, "it would lose a result");
         assert!(log.read(20, end(2)).is_some());
+    }
+
+    #[test]
+    fn only_agents_are_named() {
+        let named = |me, name: &str| Entry::Named {
+            me,
+            name: name.into(),
+        };
+        let agent = crate::presence::agent();
+        let mut log = Log::default();
+        log.read(10, Entry::Start(Document::default()));
+        assert_eq!(
+            log.read(20, named(agent, "Claude Code")),
+            None,
+            "from nobody"
+        );
+        log.read(20, Entry::Join { person: 1 });
+        assert!(log.read(20, named(agent, "Claude Code")).is_some());
+        assert_eq!(log.read(20, named(agent, "")), None);
+        let person = crate::presence::visitor();
+        assert_eq!(log.read(20, named(person, "Someone")), None);
+        assert_eq!(log.taken(), 0);
     }
 
     #[test]

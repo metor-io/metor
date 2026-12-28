@@ -34,6 +34,7 @@ members = [
     "libs/postcard-c/codegen",
     "apps/inscriber",
     "apps/notebook",
+    "apps/notebook-mcp",
     "apps/panel-tunnel",
     "fsw/video-streamer",
     "fsw/gstreamer",

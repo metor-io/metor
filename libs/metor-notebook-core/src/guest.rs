@@ -16,13 +16,15 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use futures_lite::future::or;
-use stellarator::struc_con;
+use stellarator::struc_con::{self, Joinable};
 use web_time::Instant;
 
-pub use self::desk::{Answer, Desk, Miss, Undone};
+pub use self::desk::{Answer, Desk, Miss, Status, Undone};
 use self::desk::{Done, State};
 use crate::document::Document;
 use crate::feed::{Feed, Heard};
+use crate::peer::Peer;
+use crate::presence;
 
 /// How often to look for what is due.
 const TICK: Duration = Duration::from_millis(200);
@@ -34,6 +36,43 @@ const LEAVING: Duration = Duration::from_secs(5);
 const GOODBYE: Duration = Duration::from_millis(100);
 
 type Ask = Box<dyn FnOnce(&mut Desk) + Send>;
+
+/// Who a guest is to the others.
+#[derive(Clone, Debug)]
+pub struct Visitor {
+    /// The number of the visit; see [`crate::presence`].
+    pub me: u64,
+    /// What an agent is called. It has a made-up name without one.
+    pub name: Option<String>,
+}
+
+impl Visitor {
+    pub fn agent(name: Option<String>) -> Self {
+        let me = presence::agent();
+        Self { me, name }
+    }
+}
+
+/// The names of the notebooks on a server.
+pub async fn names(addr: SocketAddr) -> Result<Vec<String>, String> {
+    let (feed, heard) = Feed::new(addr);
+    let look = struc_con::stellar(move || async move {
+        let mut peer = Peer::new(presence::visitor(), Some(feed));
+        let listed = async {
+            while !peer.is_listed() {
+                peer.hear(heard.recv().await.ok()?);
+            }
+            Some(peer.names())
+        };
+        let late = async {
+            stellarator::sleep(OPENING).await;
+            None
+        };
+        or(listed, late).await
+    });
+    let names = look.join().await.ok().flatten().flatten();
+    names.ok_or_else(|| format!("{addr} didn't answer."))
+}
 
 /// Someone in a notebook, for as long as this lives.
 pub struct Guest {
@@ -61,26 +100,25 @@ enum Event {
 }
 
 impl Guest {
-    /// Goes into the notebook called `name` as the visitor `me`, for whom see
-    /// [`crate::presence`].
-    pub async fn open(addr: SocketAddr, name: &str, me: u64) -> Result<Self, String> {
-        Self::enter(addr, name, me, None).await
+    /// Goes into the notebook called `name`.
+    pub async fn open(addr: SocketAddr, name: &str, who: Visitor) -> Result<Self, String> {
+        Self::enter(addr, name, who, None).await
     }
 
     /// Makes a notebook called `name`, and runs what is in it.
     pub async fn create(
         addr: SocketAddr,
         name: &str,
-        me: u64,
+        who: Visitor,
         document: Document,
     ) -> Result<Self, String> {
-        Self::enter(addr, name, me, Some(document)).await
+        Self::enter(addr, name, who, Some(document)).await
     }
 
     async fn enter(
         addr: SocketAddr,
         name: &str,
-        me: u64,
+        who: Visitor,
         first: Option<Document>,
     ) -> Result<Self, String> {
         let (asks, asked) = async_channel::unbounded();
@@ -89,7 +127,7 @@ impl Guest {
         drop(struc_con::stellar(move || async move {
             let (feed, heard) = Feed::new(addr);
             let (tell, done) = async_channel::unbounded();
-            let desk = Desk::new(addr, feed, name, me, first, tell);
+            let desk = Desk::new(addr, feed, name, who, first, tell);
             sit(desk, asked, heard, done).await;
         }));
         let guest = Self { asks };
@@ -146,7 +184,7 @@ impl Guest {
     }
 
     /// Leaves, once all that was changed is stored. Returns whether it was.
-    pub async fn close(self) -> bool {
+    pub async fn leave(&self) -> bool {
         let sent = self.until(LEAVING, |desk| (!desk.has_unsent()).then_some(()));
         let sent = matches!(sent.await, Ok(Some(())));
         let _ = self.with(Desk::leave).await;

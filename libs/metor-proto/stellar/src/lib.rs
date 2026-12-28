@@ -116,7 +116,7 @@ impl Client {
             let buf = self.resp_buf.take().unwrap_or(vec![0u8; 256]);
             let pkt = self.rx.next_grow(buf).await?;
             if pkt.req_id() != req_id {
-                println!("skipping msg because of mismatched req_id");
+                eprintln!("skipping msg because of mismatched req_id");
                 self.resp_buf = Some(pkt.into_buf().into_inner());
                 continue;
             }

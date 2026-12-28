@@ -39,14 +39,22 @@ fn notebook(contents: impl IntoIterator<Item = Content>) -> (Document, Vec<CellI
 }
 
 fn create(addr: SocketAddr, document: Document) -> Guest {
-    let guest = Guest::create(addr, "test", presence::visitor(), document);
+    let guest = Guest::create(
+        addr,
+        "test",
+        Visitor {
+            me: presence::visitor(),
+            name: None,
+        },
+        document,
+    );
     let guest = block_on(guest).unwrap();
     settle(&guest);
     guest
 }
 
 fn open(addr: SocketAddr) -> Guest {
-    block_on(Guest::open(addr, "test", presence::agent())).unwrap()
+    block_on(Guest::open(addr, "test", Visitor::agent(None))).unwrap()
 }
 
 fn settle(guest: &Guest) {
@@ -130,7 +138,7 @@ fn a_guest_edits_and_runs_beside_someone() {
     assert_eq!(by, caret.0);
 
     // Whoever leaves is gone at once.
-    assert!(block_on(guest.close()));
+    assert!(block_on(guest.leave()));
     until(&host, |desk| {
         let mut people = desk.peer().company.people().iter();
         people.next().is_none().then_some(())
@@ -178,7 +186,7 @@ fn a_guest_takes_back_only_its_own() {
     };
     assert!(with(&guest, move |desk| desk
         .move_to(&[two], Landing::Row(Some(one)))));
-    assert!(with(&guest, move |desk| desk.remove(one)));
+    assert!(with(&guest, move |desk| desk.remove(&[one])));
     until(&host, move |desk| (order(desk) == [two]).then_some(()));
 
     let undo = || with(&guest, |desk| desk.undo());
@@ -297,14 +305,59 @@ fn a_new_query_runs_in_the_time_range_of_the_telemetry() {
 fn a_notebook_that_is_not_there_is_not_opened() {
     let (_dir, db) = database(1);
     let (addr, server) = serve(db);
-    let missing = |name| match block_on(Guest::open(addr, name, presence::agent())) {
+    let missing = |name| match block_on(Guest::open(addr, name, Visitor::agent(None))) {
         Ok(_) => panic!("it opened"),
         Err(why) => why,
     };
     assert!(missing("other").contains("There are none"));
     let _host = create(addr, notebook([markdown("hello")]).0);
     assert!(missing("other").contains("There are: test."));
-    let again = Guest::create(addr, "test", presence::agent(), Document::default());
+    let again = Guest::create(addr, "test", Visitor::agent(None), Document::default());
     assert!(block_on(again).is_err());
+    block_on(server.cancel()).unwrap();
+}
+
+#[test]
+fn an_agent_has_the_name_it_was_given() {
+    let (_dir, db) = database(3);
+    let (addr, server) = serve(db);
+    assert_eq!(block_on(names(addr)), Ok(Vec::new()));
+    let (document, ids) = notebook([sql("rates", "select time from adcs.rate")]);
+    let rates = ids[0];
+    let host = create(addr, document);
+    assert_eq!(block_on(names(addr)), Ok(vec!["test".into()]));
+    let agent = || {
+        let who = Visitor::agent(Some("Claude Code".into()));
+        block_on(Guest::open(addr, "test", who)).unwrap()
+    };
+    let called = |guest: &Guest, names: &'static [&'static str]| {
+        until(guest, move |desk| {
+            let people = desk.peer().company.people().iter();
+            let there: Vec<_> = people.map(|p| desk.peer().name_of(p.me)).collect();
+            (there == names).then_some(())
+        });
+    };
+    let first = agent();
+    called(&host, &["Claude Code (agent)"]);
+    let second = agent();
+    called(&host, &["Claude Code (agent)", "Claude Code 2 (agent)"]);
+    let own = until(&second, |desk| {
+        let name = desk.peer().name_of(desk.peer().company.me());
+        name.contains('2').then_some(name)
+    });
+    assert_eq!(own, "Claude Code 2 (agent)");
+
+    // What it ran still says so once it is gone.
+    with(&first, move |desk| desk.run(rates));
+    settle(&first);
+    block_on(first.leave());
+    block_on(second.leave());
+    called(&host, &[]);
+    let late = open(addr);
+    let by = with(&late, move |desk| {
+        let by = desk.peer().shelf.latest(rates).unwrap().by;
+        (desk.peer().name_of(by), desk.status(rates))
+    });
+    assert_eq!(by, ("Claude Code (agent)".into(), Status::Rows(3, false)));
     block_on(server.cancel()).unwrap();
 }

@@ -60,11 +60,10 @@ pub fn is_agent(me: u64) -> bool {
     me & TOP == AGENT
 }
 
-/// The name of the visitor `me`, which says so if it is an agent.
+/// A made-up name for the visitor `me`.
 pub fn name(me: u64) -> String {
     let pick = |words: [&'static str; 32], by: u64| words[(by % 32) as usize];
-    let agent = if is_agent(me) { " (agent)" } else { "" };
-    format!("{} {}{agent}", pick(MANNERS, me), pick(ANIMALS, me / 32))
+    format!("{} {}", pick(MANNERS, me), pick(ANIMALS, me / 32))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -260,7 +259,6 @@ mod tests {
     fn names_and_logs_are_their_own() {
         assert_eq!(name(0), "Able Badger");
         assert_eq!(name(u64::MAX), "Witty Wren");
-        assert_eq!(name(AGENT), "Able Badger (agent)");
         assert!(is_agent(agent()) && !is_agent(visitor()));
         let id = crate::log::new_log();
         assert_ne!(log_of(id), id);

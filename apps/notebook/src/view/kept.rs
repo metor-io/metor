@@ -259,7 +259,7 @@ impl NotebookView {
         let run = live.run.filter(|_| self.peer.is_shared())?;
         let when = match self.is_own(run) {
             true => format!("ran {}", ago(run.at)),
-            false => format!("{} ran it {}", crate::presence::name(run.by), ago(run.at)),
+            false => format!("{} ran it {}", self.peer.name_of(run.by), ago(run.at)),
         };
         Some(match live.outdated {
             true => format!("Out of date: {when}").into(),
