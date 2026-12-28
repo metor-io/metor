@@ -10,6 +10,7 @@
 
 mod arrays;
 mod calls;
+mod convert;
 mod expressions;
 mod format;
 mod generics;

@@ -34,6 +34,17 @@ impl Int {
         matches!(self, Int::I8 | Int::I16 | Int::I32 | Int::I64)
     }
 
+    /// The unsigned integer of the same width.
+    pub(crate) fn unsigned(self) -> Int {
+        match self {
+            Int::I8 => Int::U8,
+            Int::I16 => Int::U16,
+            Int::I32 => Int::U32,
+            Int::I64 => Int::U64,
+            int => int,
+        }
+    }
+
     pub fn contains(self, value: i128) -> bool {
         let bits = self.bits();
         let (min, max) = if self.signed() {
@@ -94,7 +105,10 @@ pub(crate) enum Ty<'db> {
     Int(Int),
     Float(Float),
     Bool,
+    /// Microseconds since the epoch.
     Timestamp,
+    /// Microseconds.
+    Duration,
     /// The type of `None`, and of a function that returns nothing.
     None,
     /// Elements, and at least one dimension, stored in row-major order.
@@ -127,8 +141,11 @@ pub(crate) const F64: Ty<'static> = Ty::Float(Float::F64);
 impl<'db> Ty<'db> {
     /// Whether a value fits a machine register, rather than living in memory.
     pub(crate) fn is_scalar(&self) -> bool {
-        use Ty::{Bool, Enum, Float, Int, Timestamp};
-        matches!(self, Int(_) | Float(_) | Bool | Timestamp | Enum(_))
+        use Ty::{Bool, Duration, Enum, Float, Int, Timestamp};
+        matches!(
+            self,
+            Int(_) | Float(_) | Bool | Timestamp | Duration | Enum(_)
+        )
     }
 
     /// How a machine holds it, if it is a scalar.
@@ -137,7 +154,7 @@ impl<'db> Ty<'db> {
             Ty::Int(int) => Scalar::Int(*int),
             Ty::Float(float) => Scalar::Float(*float),
             Ty::Bool => Scalar::Bool,
-            Ty::Timestamp => Scalar::I64,
+            Ty::Timestamp | Ty::Duration => Scalar::I64,
             Ty::Enum(def) => Scalar::Int(class(db, *def).repr()),
             _ => return None,
         })
@@ -193,6 +210,7 @@ impl<'db> Ty<'db> {
             Ty::Float(f) => float(f).into(),
             Ty::Bool => "bool".into(),
             Ty::Timestamp => "Timestamp".into(),
+            Ty::Duration => "Duration".into(),
             Ty::None => "None".into(),
             Ty::Array(element, dims) => match (&**element, &dims[..]) {
                 (Ty::Float(Float::F64), [Dim::Known(3)]) => "Vec3".into(),
@@ -496,6 +514,7 @@ impl<'db> Reader<'_, 'db> {
             "bool" => Ty::Bool,
             "str" => Ty::Str,
             "Timestamp" => Ty::Timestamp,
+            "Duration" => Ty::Duration,
             "int" => self.error(
                 span,
                 "`int` exists only at compile time; pick a width, as in `i32`",
@@ -937,15 +956,27 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
             if class.members.iter().any(|(name, _)| name == &member.name) {
                 reader.error(member.span, format!("`{}` is declared twice", member.name));
             }
-            match member.default.as_ref().map(|value| &value.kind) {
-                Some(ExprKind::Int(value)) if Int::U64.contains(*value) => {
-                    if class.members.iter().any(|(_, v)| v == value) {
+            let value = match member.default.as_ref().map(|value| &value.kind) {
+                Some(ExprKind::Int(value)) => Some(*value),
+                // One more than the highest so far, as in Python.
+                Some(ExprKind::Call(func, args)) if is_name(func, "auto") && args.is_empty() => {
+                    let highest = class.members.iter().map(|(_, value)| *value).max();
+                    Some(highest.unwrap_or(0) + 1)
+                }
+                _ => None,
+            };
+            match value {
+                Some(value) if Int::U64.contains(value) => {
+                    if class.members.iter().any(|(_, other)| *other == value) {
                         reader.error(member.span, "two members have this value");
                     }
-                    class.members.push((member.name.clone(), *value));
+                    class.members.push((member.name.clone(), value));
                 }
                 _ => {
-                    reader.error(member.span, "a member's value is an unsigned integer");
+                    reader.error(
+                        member.span,
+                        "a member's value is an unsigned integer or `auto()`",
+                    );
                 }
             }
         }
@@ -1199,7 +1230,7 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
     Ok(match ty {
         Ty::Int(int) => Size::scalar(int.bits() / 8),
         Ty::Float(Float::F32) => Size::scalar(4),
-        Ty::Float(Float::F64) | Ty::Timestamp => Size::scalar(8),
+        Ty::Float(Float::F64) | Ty::Timestamp | Ty::Duration => Size::scalar(8),
         Ty::Bool => Size::scalar(1),
         Ty::None | Ty::Error => Size { size: 0, align: 1 },
         Ty::Param(_) => Size::scalar(8),

@@ -14,6 +14,7 @@ impl<'db> Lower<'db> {
     pub(super) fn stmt(&mut self, stmt: &syntax::Stmt) {
         match &stmt.kind {
             StmtKind::Assign { target, ty, value } => self.assign(target, ty.as_ref(), value),
+            StmtKind::Declare { target, ty } => self.declare_empty(target, ty),
             StmtKind::AugAssign { target, op, value } => {
                 self.aug_assign(target, *op, value, stmt.span);
             }
@@ -429,6 +430,50 @@ impl<'db> Lower<'db> {
             let var = self.vars.len() - 1;
             self.flow.present.insert(var);
         }
+    }
+
+    /// Lowers `name: ty`, which gives it no value yet.
+    fn declare_empty(&mut self, target: &syntax::Expr, ty: &syntax::Expr) {
+        let ExprKind::Name(name) = &target.kind else {
+            self.error(target.span, "only a local can be given a type here");
+            return;
+        };
+        let span = ty.span;
+        let ty = read_type(self.db, self.file, &self.generics, ty, &mut self.errors);
+        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
+            self.error(target.span, format!("`{name}` cannot be assigned"));
+            return;
+        }
+        if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
+            // As in Python, this changes nothing.
+            let known = self.vars[var].ty.clone();
+            if known != ty && ![&known, &ty].contains(&&Ty::Error) {
+                let message = format!("`{name}` is already a `{}`", known.display(self.db));
+                self.error(target.span, message);
+            }
+            return;
+        }
+        if ty == Ty::None {
+            self.error(span, format!("`{name}` needs a type, as in `T | None`"));
+        }
+        let (kind, local) = match ty {
+            Ty::None | Ty::Error => (RootKind::Owned, 0),
+            _ if ty.is_view() => {
+                let local = self.local(Local::Pointer);
+                self.local(Local::Scalar(USIZE));
+                (RootKind::View, local)
+            }
+            _ => (RootKind::Owned, self.temp(&ty).local),
+        };
+        let ty = if ty == Ty::None { Ty::Error } else { ty };
+        let root = self.root(Label::Var(name.clone()), &ty, kind);
+        self.vars.push(Var {
+            name: name.clone(),
+            ty,
+            local,
+            root,
+            param: None,
+        });
     }
 
     pub(super) fn declare(&mut self, name: &str, span: Span, ty: Ty<'db>, place: Place) {

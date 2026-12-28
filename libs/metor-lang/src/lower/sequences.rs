@@ -1,6 +1,5 @@
 //! Lowers slices, `FixedList`, indexing, and `for`.
 
-use super::calls::conversion;
 use super::{
     Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, bool_, expr, is_const, payload,
 };
@@ -15,7 +14,7 @@ pub(super) fn usize_(value: u32) -> mir::Expr {
     expr(USIZE, M::Int(value.into()))
 }
 
-fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
+pub(super) fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
     if let (M::Int(a), M::Int(b)) = (&*a.kind, &*b.kind) {
         return bool_(match op {
             CompareOp::Eq => a == b,
@@ -271,6 +270,18 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// How far before the end `index` is, if it is a negative constant.
+    fn distance_from_end(&mut self, index: &syntax::Expr) -> Option<u32> {
+        if !self.is_literal(index) || self.has_float(index) {
+            return None;
+        }
+        let value = self.attempt(|l| l.scalar(index, &Ty::Int(Int::I64)));
+        match *value.kind {
+            M::Int(at) if at < 0 => u32::try_from(-at).ok(),
+            _ => None,
+        }
+    }
+
     /// Lowers `base[from:to]`.
     pub(super) fn slice(
         &mut self,
@@ -290,20 +301,39 @@ impl<'db> Lower<'db> {
         };
         let stride = self.stride(&ty);
         let mark = self.mark();
+        // Counted from the start, or else from the end.
         let mut bound = |bound: Option<&syntax::Expr>| {
-            bound.map(|bound| {
-                let bound = self.scalar(bound, &USIZE_TY);
-                self.once(bound)
+            bound.map(|bound| match self.distance_from_end(bound) {
+                Some(back) => Err(back),
+                None => {
+                    let bound = self.scalar(bound, &USIZE_TY);
+                    Ok(self.once(bound))
+                }
             })
         };
         let (from, to) = (bound(from), bound(to));
-        let ends = [from.clone(), to.clone()];
         for index in &mut view.at.indices {
             self.settle_expr(mark, &mut index.index);
         }
         self.settle_expr(mark, &mut view.len);
-        let from = from.unwrap_or_else(|| usize_(0));
         let len = self.once(view.len.clone());
+        let mut bound = |bound: Option<Result<mir::Expr, u32>>| {
+            bound.map(|bound| {
+                // Before the start this wraps, to a bound past the end.
+                bound.unwrap_or_else(|back| {
+                    let bound = match *len.kind {
+                        M::Int(len) if len < back.into() => {
+                            expr(USIZE, M::Int(i128::from(u32::MAX)))
+                        }
+                        _ => arithmetic(Op::Sub, &len, &usize_(back)),
+                    };
+                    self.once(bound)
+                })
+            })
+        };
+        let (from, to) = (bound(from), bound(to));
+        let ends = [from.clone(), to.clone()];
+        let from = from.unwrap_or_else(|| usize_(0));
         let end = to.clone().unwrap_or_else(|| len.clone());
         let ordered = compare(CompareOp::Le, &from, &end);
         let inside = to.map(|to| compare(CompareOp::Le, &to, &len));
@@ -363,7 +393,9 @@ impl<'db> Lower<'db> {
         if let (Ty::Tuple(parts), Kind::Memory { place, .. }) = (&base.value.ty, &base.value.kind) {
             let at = match index.kind {
                 ExprKind::Int(at) => usize::try_from(at).ok().filter(|at| *at < parts.len()),
-                _ => None,
+                _ => self
+                    .distance_from_end(index)
+                    .and_then(|back| parts.len().checked_sub(back as usize)),
             };
             let value = match at {
                 Some(at) => {
@@ -372,7 +404,10 @@ impl<'db> Lower<'db> {
                     Value::memory(parts[at].clone(), place.at(offset), path)
                 }
                 None => {
-                    let message = format!("a tuple's index is a literal below {}", parts.len());
+                    let message = format!(
+                        "a tuple's index is a literal, and this one has {} parts",
+                        parts.len()
+                    );
                     self.error(index.span, message)
                 }
             };
@@ -408,7 +443,11 @@ impl<'db> Lower<'db> {
         stride: u32,
     ) {
         let mark = self.mark();
-        let at = self.scalar(index, &USIZE_TY);
+        let from_end = self.distance_from_end(index);
+        let mut at = match from_end {
+            Some(_) => usize_(0),
+            None => self.scalar(index, &USIZE_TY),
+        };
         // A list has its length beside its elements, and the index could have
         // called something that changed it. Any other length stays what it was.
         let list = match *len.kind {
@@ -429,6 +468,17 @@ impl<'db> Lower<'db> {
                 len = expr(USIZE, M::Load(at));
             }
             None => self.settle_expr(mark, &mut len),
+        }
+        if let Some(back) = from_end {
+            if let M::Int(len) = *len.kind
+                && i128::from(back) > len
+            {
+                let message = format!("index -{back} is before the start, and there are {len}");
+                self.error(index.span, message);
+                return;
+            }
+            // Before the start this wraps, to an index past the end.
+            at = arithmetic(Op::Sub, &len, &usize_(back));
         }
         match (&*at.kind, &*len.kind) {
             (M::Int(at_val), M::Int(len_val)) if at_val < len_val => {
@@ -714,48 +764,6 @@ impl<'db> Lower<'db> {
         }
         Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Load(result)))
     }
-
-    /// Lowers `u16.from_le_bytes(x)`, which traps unless `x` is the right size.
-    pub(super) fn int_from_bytes(
-        &mut self,
-        ty: &str,
-        name: &str,
-        args: &[syntax::Arg],
-        span: Span,
-    ) -> Value<'db> {
-        if let ("parse", Some(number)) = (name, conversion(ty)) {
-            return self.parse(number, args, span);
-        }
-        let Some(int @ Ty::Int(_)) = conversion(ty).filter(|_| name == "from_le_bytes") else {
-            return self.error(span, format!("`{ty}` has no `{name}`"));
-        };
-        let Some(arg) = self.only(name, args, span) else {
-            return Value::error();
-        };
-        let byte_slice = Ty::Slice(Box::new(Ty::Int(Int::U8)));
-        let Some(view) = self.view(arg, &byte_slice) else {
-            return Value::error();
-        };
-        self.events
-            .push(Event::Read(Path::root(view.root), arg.span));
-        let size = self.size(&int).size;
-        let right = compare(CompareOp::Eq, &view.len, &usize_(size));
-        match *right.kind {
-            M::Bool(true) => {}
-            M::Bool(false) => {
-                return self.error(arg.span, format!("a `{ty}` is {size} bytes"));
-            }
-            _ => self.out.push(Stmt::Assert(right)),
-        }
-        // Copied, because the bytes may not be aligned.
-        let to = Place::local(self.local(Local::Memory { size, align: size }));
-        self.out.push(Stmt::Copy {
-            to: to.clone(),
-            from: view.at,
-            size,
-        });
-        self.read(int, to, None)
-    }
 }
 
 fn bytes(count: &mir::Expr, stride: u32) -> mir::Expr {
@@ -777,83 +785,259 @@ impl<'db> Lower<'db> {
         iter: &syntax::Expr,
         body: &[syntax::Stmt],
     ) {
-        let ExprKind::Name(name) = &target.kind else {
-            self.error(target.span, "a loop assigns to one name");
-            return;
-        };
         if let ExprKind::Call(func, args) = &iter.kind
             && let ExprKind::Attr(text, method) = &func.kind
             && method == "split"
         {
+            let ExprKind::Name(name) = &target.kind else {
+                self.error(target.span, "`split` gives one part at a time");
+                return;
+            };
             return self.for_split((name, target.span), text, args, iter.span, body);
         }
-        let range = match &iter.kind {
-            ExprKind::Call(func, args) => match &func.kind {
-                ExprKind::Name(name) if name == "range" => Some(args),
-                _ => None,
-            },
-            _ => None,
+        if let Some(args) = self.loops_over("range", iter) {
+            return self.for_range(target, args, iter.span, body);
+        }
+        let (mut counter, mut target, mut iter) = (None, target, iter);
+        if let Some(args) = self.loops_over("enumerate", iter) {
+            let Some(inner) = self.only("enumerate", args, iter.span) else {
+                return;
+            };
+            let ExprKind::Tuple(targets) = &target.kind else {
+                self.error(target.span, "write `for i, x in enumerate(..)`");
+                return;
+            };
+            let [i, x] = &targets[..] else {
+                self.error(target.span, "`enumerate` gives an index and an element");
+                return;
+            };
+            (counter, target, iter) = (Some(i), x, inner);
+        }
+        let single = std::slice::from_ref(target);
+        let (targets, iters) = match (self.loops_over("zip", iter), &target.kind) {
+            (Some(args), ExprKind::Tuple(targets)) if args.len() == targets.len() => {
+                if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
+                    self.error(arg.value.span, "`zip` takes unnamed arguments");
+                    return;
+                }
+                (&targets[..], args.iter().map(|arg| &arg.value).collect())
+            }
+            (Some(args), _) => {
+                let message = format!("this `zip` needs {} names", args.len());
+                self.error(target.span, message);
+                return;
+            }
+            (None, _) => (single, vec![iter]),
         };
-        // The length, and each element's place if this is not a range.
-        let (len, items) = if let Some(args) = range {
-            let Some(end) = self.only("range", args, iter.span) else {
+        let mut names = Vec::with_capacity(targets.len());
+        for target in counter.into_iter().chain(targets) {
+            let ExprKind::Name(name) = &target.kind else {
+                self.error(target.span, "a loop assigns to a name");
                 return;
             };
-            let end = self.scalar(end, &USIZE_TY);
-            (self.constant_or_local(end), None)
-        } else {
-            let before = self.events.len();
-            let value = self.loc(iter).value;
-            if value.ty == Ty::Error {
-                return;
-            }
-            if value.ty.is_text() {
-                let message = "loop over `s.split(\",\")` or `s.as_bytes()`";
-                self.error(iter.span, message);
-                return;
-            }
-            let ty = value.ty.display(self.db);
-            let Some((view_ty, view)) = self.view_all(value, iter.span, before) else {
-                self.error(iter.span, format!("a `{ty}` cannot be looped over"));
+            names.push((name, target.span));
+        }
+        let mut items = Vec::with_capacity(iters.len());
+        let mut len: Option<mir::Expr> = None;
+        for iter in iters {
+            let Some((view, element)) = self.looped(iter) else {
                 return;
             };
-            let Ty::Slice(element) = &view_ty else { return };
-            if !element.is_copy(self.db) {
-                let message = format!(
-                    "`{}` is not Copy; loop over `range(len(..))` instead",
-                    element.display(self.db)
-                );
-                self.error(iter.span, message);
-                return;
-            }
-            let all = self.new_view(Label::Loop, &view_ty);
-            self.set_view(all.at.local, all.root, view);
-            (all.len, Some((all.at, all.root, (**element).clone())))
+            len = Some(match len {
+                None => view.len.clone(),
+                // `zip` ends with the shortest.
+                Some(len) => {
+                    let less = compare(CompareOp::Lt, &view.len, &len);
+                    let least = M::If(less, view.len.clone(), len);
+                    self.once(expr(USIZE, least))
+                }
+            });
+            items.push((view, element, iter.span));
+        }
+        let Some(len) = len else {
+            return;
         };
         let next = Place::local(self.local(Local::Scalar(USIZE)));
         self.out.push(Stmt::Assign(next.clone(), usize_(0)));
         let at = expr(USIZE, M::Load(next.clone()));
+        let test = compare(CompareOp::Lt, &at, &len);
+        let after = arithmetic(Op::Add, &at, &usize_(1));
+        self.count_loop(test, |l| {
+            for (view, _, span) in &items {
+                l.events.push(Event::Read(Path::root(view.root), *span));
+            }
+            let mut names = names.into_iter();
+            if counter.is_some()
+                && let Some((name, span)) = names.next()
+            {
+                l.set(name, span, None, Value::scalar(USIZE_TY, at.clone()), span);
+            }
+            for ((name, name_span), (view, element, span)) in names.zip(items) {
+                let stride = l.size(&element).size;
+                let value = l.read(element, advance(&view.at, &at, stride), None);
+                l.set(name, name_span, None, value, span);
+            }
+            l.out.push(Stmt::Assign(next, after));
+            l.block(body);
+        });
+    }
+
+    /// Lowers a loop that runs `body` while `test` holds.
+    fn count_loop(&mut self, test: mir::Expr, body: impl FnOnce(&mut Self)) {
         self.stmt_loop(|l| {
             let end = l.flow.clone();
             let broken = l.loops.pop().expect("`stmt_loop` pushed it");
             l.loops.push(broken.join(end));
-            if let Some((_, root, _)) = &items {
-                let path = Path::root(*root);
-                l.events.push(Event::Read(path, iter.span));
+            l.break_unless(test);
+            body(l);
+        });
+    }
+
+    /// The arguments of `iter`, if it calls the builtin `name`.
+    fn loops_over<'a>(&self, name: &str, iter: &'a syntax::Expr) -> Option<&'a [syntax::Arg]> {
+        let ExprKind::Call(func, args) = &iter.kind else {
+            return None;
+        };
+        let is_builtin = matches!(&func.kind, ExprKind::Name(found) if found == name)
+            && crate::db::resolve(self.db, self.file, name.into()).is_none();
+        is_builtin.then_some(&args[..])
+    }
+
+    /// Views what a loop goes over, and gives the type of its elements.
+    fn looped(&mut self, iter: &syntax::Expr) -> Option<(View, Ty<'db>)> {
+        let before = self.events.len();
+        let value = self.loc(iter).value;
+        if value.ty == Ty::Error {
+            return None;
+        }
+        if value.ty.is_text() {
+            let message = "loop over `s.split(\",\")` or `s.as_bytes()`";
+            self.error(iter.span, message);
+            return None;
+        }
+        let ty = value.ty.display(self.db);
+        let Some((view_ty, view)) = self.view_all(value, iter.span, before) else {
+            self.error(iter.span, format!("a `{ty}` cannot be looped over"));
+            return None;
+        };
+        let Ty::Slice(element) = &view_ty else {
+            return None;
+        };
+        if !element.is_copy(self.db) {
+            let message = format!(
+                "`{}` is not Copy; loop over `range(len(..))` instead",
+                element.display(self.db)
+            );
+            self.error(iter.span, message);
+            return None;
+        }
+        let all = self.new_view(Label::Loop, &view_ty);
+        self.set_view(all.at.local, all.root, view);
+        Some((all, (**element).clone()))
+    }
+
+    /// The type that a `range` counts in: that of its first bound that has one,
+    /// or else `usize`, unless a bound is negative.
+    fn range_type(&mut self, bounds: &[&syntax::Expr]) -> Int {
+        let mut found = None;
+        for bound in bounds {
+            if self.is_literal(bound) {
+                if found.is_none() && self.distance_from_end(bound).is_some() {
+                    found = Some(Int::I64);
+                }
+            } else if let Ty::Int(int) = self.probe(bound) {
+                return int;
             }
-            l.break_unless(compare(CompareOp::Lt, &at, &len));
-            let value = match items {
-                None => {
-                    // The body may change its variable, but not the count.
-                    Value::scalar(USIZE_TY, at.clone())
+        }
+        found.unwrap_or(Int::Usize)
+    }
+
+    /// Lowers `for i in range(start, stop, step)`.
+    fn for_range(
+        &mut self,
+        target: &syntax::Expr,
+        args: &[syntax::Arg],
+        span: Span,
+        body: &[syntax::Stmt],
+    ) {
+        let ExprKind::Name(name) = &target.kind else {
+            self.error(target.span, "a `range` gives one number at a time");
+            return;
+        };
+        if args.is_empty() || args.len() > 3 || args.iter().any(|arg| arg.name.is_some()) {
+            self.error(span, "`range` takes 1 to 3 unnamed arguments");
+            return;
+        }
+        let bounds: Vec<_> = args.iter().take(2).map(|arg| &arg.value).collect();
+        let int = self.range_type(&bounds);
+        let (ty, scalar) = (Ty::Int(int), Scalar::Int(int));
+        let mut ends = Vec::with_capacity(2);
+        for bound in &bounds {
+            let end = self.scalar(bound, &ty);
+            ends.push(self.constant_or_local(end));
+        }
+        let number = |value: i128| expr(scalar, M::Int(value));
+        let (start, stop) = match &ends[..] {
+            [start, stop] => (start.clone(), stop.clone()),
+            _ => (number(0), ends[0].clone()),
+        };
+        let step = match args.get(2) {
+            None => 1,
+            Some(arg) => match *self.scalar(&arg.value, &Ty::Int(Int::I64)).kind {
+                M::Int(0) => {
+                    self.error(arg.value.span, "a step cannot be 0");
+                    return;
                 }
-                Some((items, _, element)) => {
-                    let stride = l.size(&element).size;
-                    l.read(element, advance(&items, &at, stride), None)
+                M::Int(step) => step,
+                _ => {
+                    self.error(arg.value.span, "a step has to be a constant");
+                    return;
                 }
+            },
+        };
+        let next = Place::local(self.local(Local::Scalar(scalar)));
+        self.out.push(Stmt::Assign(next.clone(), start));
+        let at = expr(scalar, M::Load(next.clone()));
+        let (test, op) = if step > 0 {
+            (CompareOp::Lt, Op::Add)
+        } else {
+            (CompareOp::Gt, Op::Sub)
+        };
+        let test = expr(Scalar::Bool, M::Compare(test, at.clone(), stop.clone()));
+        let by = step.abs();
+        let after = if by == 1 {
+            // This cannot pass `stop`, so it cannot wrap.
+            expr(scalar, M::Binary(op, at.clone(), number(1)))
+        } else {
+            // A larger step could wrap, so it stops short at `stop`. How far
+            // that is fits the unsigned type, whatever the bounds are.
+            let unsigned = Scalar::Int(int.unsigned());
+            let most = i128::from(u64::MAX >> (64 - int.bits()));
+            let (high, low) = if step > 0 { (&stop, &at) } else { (&at, &stop) };
+            let left = expr(scalar, M::Binary(Op::Sub, high.clone(), low.clone()));
+            let left = if unsigned == scalar {
+                left
+            } else {
+                expr(unsigned, M::Convert(left))
             };
-            l.set(name, target.span, None, value, iter.span);
-            let after = arithmetic(Op::Add, &at, &usize_(1));
+            if by > most {
+                stop.clone()
+            } else {
+                let step = expr(unsigned, M::Int(by));
+                let more = expr(Scalar::Bool, M::Compare(CompareOp::Gt, left, step.clone()));
+                let step = if unsigned == scalar {
+                    step
+                } else {
+                    expr(scalar, M::Convert(step))
+                };
+                let after = expr(scalar, M::Binary(op, at.clone(), step));
+                expr(scalar, M::If(more, after, stop.clone()))
+            }
+        };
+        self.count_loop(test, |l| {
+            // The body may change its variable, but not the count.
+            let value = Value::scalar(ty, at);
+            l.set(name, target.span, None, value, span);
             l.out.push(Stmt::Assign(next, after));
             l.block(body);
         });

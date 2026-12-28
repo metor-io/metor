@@ -288,12 +288,41 @@ impl<'db> Lower<'db> {
             (Scalar::Float(_), M::Float(x)) => {
                 Value::scalar(value.ty, expr(inner.ty, M::Float(Real(-x.0))))
             }
-            (Scalar::Int(int), _) if !int.signed() || !matches!(value.ty, Ty::Int(_)) => {
+            (Scalar::Int(int), _)
+                if !int.signed() || !matches!(value.ty, Ty::Int(_) | Ty::Duration) =>
+            {
                 self.no_operator("-", &value.ty, span)
             }
             (Scalar::Bool, _) => self.no_operator("-", &value.ty, span),
             _ => Value::scalar(value.ty, expr(inner.ty, M::Neg(inner))),
         }
+    }
+
+    /// Lowers `+` or `-` on times. Returns `None` if there is no such sum.
+    fn add_time(
+        &mut self,
+        op: BinaryOp,
+        left: &Value<'db>,
+        right: &Value<'db>,
+        span: Span,
+    ) -> Option<Value<'db>> {
+        use Ty::{Duration, Timestamp};
+        let ty = match (op, &left.ty, &right.ty) {
+            (BinaryOp::Sub, Timestamp, Timestamp)
+            | (BinaryOp::Add | BinaryOp::Sub, Duration, Duration) => Duration,
+            (BinaryOp::Add | BinaryOp::Sub, Timestamp, Duration)
+            | (BinaryOp::Add, Duration, Timestamp) => Timestamp,
+            _ => return None,
+        };
+        let (Kind::Scalar(a), Kind::Scalar(b)) = (&left.kind, &right.kind) else {
+            return None;
+        };
+        let micros = Ty::Int(Int::I64);
+        let sum = self.arithmetic(op, micros, a.clone(), b.clone(), span);
+        Some(match sum.ty {
+            Ty::Error => sum,
+            _ => Value { ty, ..sum },
+        })
     }
 
     /// Lowers `~x`.
@@ -683,6 +712,9 @@ impl<'db> Lower<'db> {
             let message = format!("`{}` does not work on `{a}` and `{b}`", op.symbol());
             return self.error(span, message);
         }
+        if let Some(value) = self.add_time(op, &left, &right, span) {
+            return value;
+        }
         match (op, &left.ty, &right.ty) {
             _ if left.ty != right.ty => {
                 let (left, right) = (left.ty.display(self.db), right.ty.display(self.db));
@@ -923,7 +955,10 @@ impl<'db> Lower<'db> {
         if left.ty != right.ty {
             return self.mismatch(span, &left.ty, &right.ty);
         }
-        let numeric = matches!(left.ty, Ty::Int(_) | Ty::Float(_) | Ty::Timestamp);
+        let numeric = matches!(
+            left.ty,
+            Ty::Int(_) | Ty::Float(_) | Ty::Timestamp | Ty::Duration
+        );
         match (left.kind, right.kind) {
             (Kind::Scalar(a), Kind::Scalar(b)) if numeric || !ordered => {
                 Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Compare(op, a, b)))

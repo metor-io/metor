@@ -477,6 +477,10 @@ fn scalar(name: &str, memory: &[u8], at: u32) -> (String, u32) {
             let [value] = read(memory, at);
             (if value == 0 { "False" } else { "True" }.into(), 1)
         }
+        "Duration" => {
+            let micros = i64::from_le_bytes(read(memory, at));
+            (format!("seconds({:?})", micros as f64 / 1e6), 8)
+        }
         "Timestamp" => {
             let (value, size) = number!(i64);
             (format!("Timestamp({value})"), size)
@@ -549,7 +553,7 @@ impl<'db> View<'_, 'db> {
         };
         match ty {
             Ty::None => "None".into(),
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Timestamp => {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Timestamp | Ty::Duration => {
                 scalar(&ty.display(db), self.memory, at).0
             }
             Ty::Enum(def) => {

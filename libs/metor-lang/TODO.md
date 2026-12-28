@@ -8,17 +8,13 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ## 1. Gaps that block ordinary systems
 
-- [ ] ✓ **Time arithmetic.** A `Timestamp` can be compared and stored, but not subtracted, converted, or built from a number. A system cannot compute `dt` or a timeout.
 - [ ] ✓ **Several outputs from one system.** The design says a dataclass of frames; the compiler refuses it. The `step` ABI already has an output table and a written mask, but the manifest holds one `output`, and the host allocates one.
-- [ ] ✓ **Conversions:** enum to and from integer, `bool` to integer, and `f64` to `f32` for a whole array.
-- [ ] ✓ **Bytes:** `from_be_bytes`, `to_le_bytes`, `to_be_bytes`, and floats from bytes or bits. Only `from_le_bytes` on integers exists, so a driver can parse some protocols but not write them.
 
 ## 2. Language
 
 ### Loops and sequences
 
-- [ ] ✓ `range(start, stop)`, a step, and a counter that is not `usize`.
-- [ ] ✓ Loop over elements that are not `Copy`. `enumerate` and `zip`.
+- [ ] ✓ Loop over elements that are not `Copy`.
 - [ ] ✓ `FixedList`: `pop` and `insert`.
 - [ ] ✓ `==` and `in` on slices of anything but bytes, which have both.
 - [ ] ✓ `Mut[Slice[T]]`, to fill part of a buffer.
@@ -26,7 +22,6 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 ### Optionals, unions, and `match`
 
 - [ ] ✓ Narrow a field: `if a.x is not None: return a.x` is refused, and needs a local first.
-- [ ] ✓ `case x` after `case None` still has the optional type.
 - [ ] ✓ Move a value out of a `match` on a variable.
 - [ ] ✓ Tuple patterns, and names inside a `|` pattern.
 - [ ] ✓ `Slice[T] | None` as a result, and slices inside a returned tuple.
@@ -48,11 +43,10 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ### Small conveniences
 
-- [ ] ✓ Negative constant indices.
-- [ ] ✓ Declaring a local without a value, `a = b = 1.0`, and `while .. else`.
-- [ ] ✓ `auto()` and negative values in enums.
+- [ ] ✓ `a = b = 1.0`, and `while .. else`.
+- [ ] ✓ Negative values in enums. The manifest and the host take only unsigned ones.
 - [ ] ✓ Logging a dataclass or an optional.
-- [ ] ✓ Text from bytes: a `Slice[u8]` does not become a `str` yet. **decide:** what to do with bytes that are not UTF-8.
+- [ ] ✓ Text from bytes: a `Slice[u8]` does not become a `str` yet. Decided: `str.from_utf8(b)` gives `str | None`. It needs an optional view, as `Slice[T] | None` does.
 - [ ] Give each refusal of valid Python a message that says what to write instead. Several only say "not supported yet".
 
 ## 3. Systems and packs

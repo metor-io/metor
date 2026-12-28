@@ -178,6 +178,11 @@ pub(crate) enum StmtKind {
         ty: Option<Expr>,
         value: Expr,
     },
+    /// `target: ty`, which gives no value yet.
+    Declare {
+        target: Expr,
+        ty: Expr,
+    },
     /// `target op= value` (evaluates `target` once).
     AugAssign {
         target: Expr,
@@ -846,7 +851,10 @@ impl Lower {
                     ty: Some(self.expr(&a.annotation)),
                     value: self.expr(value),
                 },
-                None => return self.refuse(stmt, "a local needs a value"),
+                None => StmtKind::Declare {
+                    target: self.expr(&a.target),
+                    ty: self.expr(&a.annotation),
+                },
             },
             ast::Stmt::AugAssign(a) => {
                 let target = self.expr(&a.target);

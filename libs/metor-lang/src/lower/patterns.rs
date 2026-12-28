@@ -107,6 +107,14 @@ impl<'db> Lower<'db> {
             self.flow.reachable = false;
             return;
         };
+        // Once a case took `None`, the others see what is there.
+        let inner;
+        let value = if matches!(value.ty, Ty::Option(_)) && !left.contains(&Shape::None) {
+            inner = self.inside(value);
+            &inner
+        } else {
+            value
+        };
         let mut asked = Asked::default();
         let errors = self.errors.len();
         let covered = self.ask(&case.pattern, value, &mut asked);

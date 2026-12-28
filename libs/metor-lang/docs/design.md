@@ -58,15 +58,34 @@ class MessageId:
 - `x << n` and `x >> n` take the type of `x`, and `n` can be any integer type. They use `n` modulo the width, as Rust's `wrapping_shl` does, so `x << 9` on a `u8` would be `x << 1`. A constant `n` outside the width is therefore a compile error. `>>` keeps the sign of a signed integer. `~`, `&`, `|`, and `^` are for integers, and `^` also for `bool`.
 - `x ** y` on floats is `pow(x, y)`. If `y` is a constant integer it multiplies instead, which also works on integers and wraps. An integer has no negative power, and a power that varies has to be a float.
 - `0.0 < x < 1.0` works out `x` once, and what follows only if the first comparison holds. It is for scalars.
-- `Enum` is stored as the smallest unsigned integer that fits.
+- `Enum` is stored as the smallest unsigned integer that fits. `auto()` is one more than the highest member so far. `u8(mode)` gives the number, and `Mode(x)` gives `Mode | None`, which is `None` if no member has that number. ty believes that calling an enum always gives a member, so it calls a check for `None` redundant.
+- `u8(flag)` is 0 or 1. `f32(v)` converts each element of an array.
+- `x.to_le_bytes()` and `x.to_be_bytes()` give an array of bytes, and `u16.from_be_bytes(b)` reads one back, trapping if `b` has the wrong length. `f32.from_bits(n)` and `x.to_bits()` keep the bits of a float.
 - A union of structs is a tagged union, taken apart with `match`. `T | None` is the optional type.
 - A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
 - `Slice[T]` views any number of elements, `FixedList[T, Literal[N]]` holds up to `N` inline, and `xs[a:b]` is a slice. A range that is out of order or past the end traps, where Python would clamp it.
+- `xs[-1]` is the last element, and `xs[-4:]` the last four. Only a constant can count from the end. Any other index is a `usize`, so a sum that went wrong cannot quietly read the wrong end.
+- `range(start, stop, step)` counts in the type of its bounds. Literals alone count in `usize`, so that they can index, or in `i64` if a bound is negative. The step is a constant other than 0. The bounds are worked out once, and a count never wraps.
+- `for i, x in enumerate(xs)` and `for x, y in zip(xs, ys)` work in a `for` only. `zip` ends with the shortest.
 - `type Name = ...` names a type or a size.
 - `==` compares dataclasses, tuples, and arrays part by part, up to 16 elements.
 - A plain class has an `__init__`, which must set every field before it reads one or uses `self`.
 - `@staticmethod` makes a function of a class, called as `Quat.identity()`. Calling one on a value is an error.
-- Locals may be reassigned but not change type.
+- Locals may be reassigned but not change type. `x: f64` alone declares one that gets its value later, on every path that reads it.
+
+### Time
+
+`Timestamp` and `Duration` both hold microseconds, in an `i64`.
+
+```python
+elapsed = ctx.now - ctx.state.last
+if elapsed > seconds(0.5):
+    rate = change / elapsed.seconds()
+```
+
+- `seconds(x)` takes an `f64` and rounds to the microsecond. `millis(n)` and `micros(n)` take an `i64`. `d.seconds()` is an `f64`, and `d.millis()`, which rounds down, and `d.micros()` are `i64`s.
+- Two timestamps subtract to a `Duration`, which can be added to either type or subtracted from it. Durations also negate and compare. For anything else, use `d.seconds()`.
+- A `Duration` can be a frame's field, a system's parameter, or in a log. Rust and telemetry see an `i64` of microseconds there.
 
 ### Arrays
 

@@ -178,7 +178,7 @@ fn unsound_programs_are_refused() {
         "def f(xs: Array[u8, Literal[4]]) -> usize:\n    return len(xs[3:2])  # ERR out of order or past the end",
         "def f(xs: Array[u8, Literal[4]]) -> usize:\n    return len(xs[0:5])  # ERR out of order or past the end",
         "def f(xs: Array[u8, Literal[4]]) -> u16:\n    return u16.from_le_bytes(xs)  # ERR a `u16` is 2 bytes",
-        "def f(t: tuple[i32, i32]) -> i32:\n    return t[2]  # ERR a literal below 2",
+        "def f(t: tuple[i32, i32]) -> i32:\n    return t[2]  # ERR this one has 2 parts",
         "def f() -> i32:\n    a, b = Point(1, 2)  # ERR does not unpack into 2 parts\n    return 0",
         "def f(b: Mut[Box], xs: Mut[Array[i32, Literal[2]]]) -> None:\n    xs[usize(b.bump())] += 1  # ERR call this first",
     ];

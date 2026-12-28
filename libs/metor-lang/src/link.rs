@@ -540,6 +540,8 @@ pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType 
             size: layout(db, *def).size.size,
             fields: fields(db, class(db, *def), &layout(db, *def).offsets),
         },
+        // Rust and telemetry see the microseconds.
+        Ty::Duration => FieldType::Scalar("i64".into()),
         ty => FieldType::Scalar(ty.display(db)),
     }
 }

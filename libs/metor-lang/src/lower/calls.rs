@@ -1,12 +1,13 @@
 //! Lowers calls, and what they build.
 
+use super::convert::conversion;
 use super::text::BYTES_METHODS;
 use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
-use crate::types::{Dim, F64, Float, Int, Mode, Param, Ty, class, is_quat, layout, signature};
+use crate::types::{Dim, F64, Int, Mode, Param, Ty, class, is_quat, layout, signature};
 
 /// What a call binds arguments to: a parameter or a field.
 struct Slot<'a> {
@@ -75,7 +76,7 @@ impl<'db> Lower<'db> {
             ),
             Head::Function(_) => self.invoke(def, None, args, span, want, to),
             Head::Class(head) if head.kind == ClassKind::Enum => {
-                self.error(span, format!("use a member of `{name}`"))
+                self.member_from(def, args, span, to)
             }
             Head::Class(_) => {
                 let ty = Ty::Struct(def);
@@ -195,7 +196,7 @@ impl<'db> Lower<'db> {
         {
             match resolve(self.db, self.file, ty.clone()) {
                 None if conversion(ty).is_some() => {
-                    return self.int_from_bytes(ty, name, args, span);
+                    return self.number_from(ty, name, args, span);
                 }
                 None if math_name(self.db, self.file, ty.clone()).is_some() => {
                     let message = match ty.as_str() {
@@ -267,6 +268,14 @@ impl<'db> Lower<'db> {
                 }
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
+            Ty::Int(_) | Ty::Float(_)
+                if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_bits") =>
+            {
+                self.number_to_bytes(receiver.value, name, args, span, to)
+            }
+            Ty::Duration if matches!(name, "seconds" | "millis" | "micros") => {
+                self.time_in(receiver.value, name, args, span)
+            }
             ty => self.no_attribute(&ty.clone(), name, span),
         }
     }
@@ -793,6 +802,8 @@ impl<'db> Lower<'db> {
             "FixedList" => self.empty_list(args, span, want, to),
             "range" => self.error(span, "`range` only works in a `for`"),
             "vec3" => self.vec3(args, span, to),
+            "seconds" | "millis" | "micros" => self.time_of(name, args, span),
+            "enumerate" | "zip" => self.error(span, format!("`{name}` only works in a `for`")),
             _ => self.error(span, format!("no function is named `{name}`")),
         }
     }
@@ -821,45 +832,4 @@ impl<'db> Lower<'db> {
         }
         Value::owned(ty, to)
     }
-
-    /// Lowers `u16(x)`.
-    fn convert(&mut self, arg: &syntax::Expr, ty: Ty<'db>, span: Span) -> Value<'db> {
-        let can_type_directly =
-            self.is_literal(arg) && (matches!(ty, Ty::Float(_)) || !self.has_float(arg));
-        if can_type_directly {
-            return Value::scalar(ty.clone(), self.scalar(arg, &ty));
-        }
-        let value = self.value(arg, None, None);
-        let (Kind::Scalar(inner), Ty::Int(_) | Ty::Float(_)) = (value.kind, &value.ty) else {
-            if value.ty == Ty::Error {
-                return Value::error();
-            }
-            let (from, to) = (value.ty.display(self.db), ty.display(self.db));
-            return self.error(span, format!("a `{from}` does not convert to `{to}`"));
-        };
-        let Some(scalar) = self.scalar_of(&ty) else {
-            return Value::error();
-        };
-        if scalar == inner.ty {
-            return Value::scalar(ty, inner);
-        }
-        Value::scalar(ty, expr(scalar, M::Convert(inner)))
-    }
-}
-
-pub(super) fn conversion(name: &str) -> Option<Ty<'static>> {
-    Some(match name {
-        "i8" => Ty::Int(Int::I8),
-        "i16" => Ty::Int(Int::I16),
-        "i32" => Ty::Int(Int::I32),
-        "i64" => Ty::Int(Int::I64),
-        "u8" => Ty::Int(Int::U8),
-        "u16" => Ty::Int(Int::U16),
-        "u32" => Ty::Int(Int::U32),
-        "u64" => Ty::Int(Int::U64),
-        "usize" => Ty::Int(Int::Usize),
-        "f32" => Ty::Float(Float::F32),
-        "f64" => F64,
-        _ => return None,
-    })
 }
