@@ -353,6 +353,11 @@ impl<'db> Lower<'db> {
             self.error(span, message);
             return;
         }
+        if self.lends_element(var) {
+            let message = format!("`{name}` borrows an element; assign to a new name");
+            self.error(span, message);
+            return;
+        }
         let ty = self.vars[var].ty.clone();
         if let Some(declared) = declared
             && declared != ty
@@ -379,6 +384,53 @@ impl<'db> Lower<'db> {
         } else {
             self.flow.present.remove(&var);
         }
+    }
+
+    /// Makes `name` a borrow of the `ty` at `place`, which `from` looks at.
+    pub(super) fn set_element(
+        &mut self,
+        name: &str,
+        span: Span,
+        ty: Ty<'db>,
+        place: Place,
+        from: u32,
+    ) {
+        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
+            self.error(span, format!("`{name}` cannot be assigned"));
+            return;
+        }
+        let (local, root) = match self.vars.iter().position(|var| var.name == *name) {
+            Some(var) if self.lends_element(var) && self.vars[var].ty == ty => {
+                self.flow.assigned.insert(var);
+                self.flow.present.remove(&var);
+                (self.vars[var].local, self.vars[var].root)
+            }
+            Some(var) => {
+                let known = self.vars[var].ty.display(self.db);
+                let message = format!("`{name}` is already a `{known}`; use another name");
+                self.error(span, message);
+                return;
+            }
+            None => {
+                let local = self.local(Local::Pointer);
+                let root = self.root(Label::Var(name.into()), &ty, RootKind::View);
+                self.flow.assigned.insert(self.vars.len());
+                self.vars.push(Var {
+                    name: name.into(),
+                    ty,
+                    local,
+                    root,
+                    param: None,
+                });
+                (local, root)
+            }
+        };
+        self.events.push(Event::View(root));
+        self.events.push(Event::Join { holder: root, from });
+        self.out.push(Stmt::Point {
+            to: local,
+            address: expr(Scalar::Address, M::Address(place)),
+        });
     }
 
     /// Makes a variable at its first assignment.

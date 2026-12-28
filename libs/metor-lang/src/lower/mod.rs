@@ -166,7 +166,10 @@ pub fn initial_state<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db>
 pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'db>>, Layout) {
     let params = signature(db, Instance::plain(db, def)).params.iter();
     let params: Vec<_> = params
-        .filter(|param| !types::is_frame(db, &param.ty) && !matches!(param.ty, Ty::Output(..)))
+        .filter(|param| {
+            let is_port = matches!(param.ty, Ty::Output(..) | Ty::Input(_));
+            !is_port && !types::is_frame(db, &param.ty)
+        })
         .cloned()
         .collect();
     let layout = struct_layout(db, params.iter().map(|param| &param.ty));
@@ -390,6 +393,8 @@ enum Access {
     Ctx,
     /// It is seen through a `Slice`.
     View,
+    /// It is in this variable, which a loop lends an element at a time.
+    Element(usize),
     /// It is `ctx.now` or an enum's member.
     Attribute(String),
     /// It is a value that nothing names.
@@ -918,6 +923,10 @@ impl<'db> Lower<'db> {
                 format!("`{name}` is a read-only borrow; declare it `Mut[Ctx[..]]`")
             }
             Access::View => "a `Slice` is read-only".into(),
+            Access::Element(var) => {
+                let name = &self.vars[*var].name;
+                format!("`{name}` is a read-only borrow of an element; change a `copy({name})`")
+            }
             Access::Attribute(name) => format!("`{name}` cannot be assigned"),
             Access::Temp => "this cannot be assigned".into(),
         })
@@ -1026,6 +1035,12 @@ impl<'db> Lower<'db> {
         Loc { value, ..base }
     }
 
+    /// Whether a variable is only a borrow, which a loop made.
+    fn lends_element(&self, var: usize) -> bool {
+        let Var { ty, root, .. } = &self.vars[var];
+        self.roots[*root as usize].kind == RootKind::View && !ty.is_view()
+    }
+
     fn variable(&mut self, var: usize, span: Span) -> Loc<'db> {
         let Var {
             name,
@@ -1035,6 +1050,7 @@ impl<'db> Lower<'db> {
             param,
         } = &self.vars[var];
         let access = match param {
+            None if self.lends_element(var) => Access::Element(var),
             None | Some(Mode::Mut | Mode::Own | Mode::Init) => Access::Write,
             Some(Mode::Read | Mode::Borrow) => Access::Param(var),
         };

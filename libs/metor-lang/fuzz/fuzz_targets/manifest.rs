@@ -45,6 +45,7 @@ def run(
     *,
     imu: Imu,
     last: Imu | None,
+    all: Mut[Input[Imu]],
     gain: f64 = 2.0,
 ) -> None:
     ctx.state.n += 1

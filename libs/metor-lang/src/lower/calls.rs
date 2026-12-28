@@ -269,6 +269,7 @@ impl<'db> Lower<'db> {
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
             Ty::Output(..) => self.output_method(receiver, base.span, name, args, span),
+            Ty::Input(_) => self.input_method(receiver, base.span, name, args, span),
             Ty::Int(_) | Ty::Float(_)
                 if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_bits") =>
             {

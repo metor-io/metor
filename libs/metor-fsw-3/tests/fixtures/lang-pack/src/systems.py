@@ -127,3 +127,28 @@ def split(
                 name="split",
             )
         )
+
+
+class Steps(State):
+    n: i32 = 0
+
+
+@system
+def digits(
+    ctx: Mut[Ctx[Steps]],
+    *,
+    imu: Mut[Input[Imu]],
+    mixed: Mut[Input[Mixed]],
+    every: i32 = 2,
+    base: f64 = 10.0,
+) -> Imu | None:
+    """Joins all samples since it last did, as the digits of a number."""
+    ctx.state.n += 1
+    if ctx.state.n % every != 0:
+        return None
+    all = 0.0
+    for one in imu.drain():
+        all = all * base + one.sample
+    for one_mixed in mixed.drain():
+        all = all * base + f64(one_mixed.count)
+    return Imu(sample=all)

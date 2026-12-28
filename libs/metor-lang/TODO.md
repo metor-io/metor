@@ -8,13 +8,12 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ## 1. Gaps that block ordinary systems
 
-- [ ] **decide: Every sample of an input.** A system sees only the newest one. Rust can `drain()` all that came since the last step.
+None that are known.
 
 ## 2. Language
 
 ### Loops and sequences
 
-- [ ] ✓ Loop over elements that are not `Copy`.
 - [ ] ✓ `FixedList`: `pop` and `insert`.
 - [ ] ✓ `==` and `in` on slices of anything but bytes, which have both.
 - [ ] ✓ `Mut[Slice[T]]`, to fill part of a buffer.

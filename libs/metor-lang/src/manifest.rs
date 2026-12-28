@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "metor.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// What `step` returns when it ran.
 pub const RAN: i32 = 0;
@@ -117,8 +117,21 @@ pub struct Input {
     pub name: String,
     /// The system does not run until this has a sample.
     pub required: bool,
+    /// The system reads every sample, so `step` takes the address of a
+    /// [`QUEUE_SIZE`] block instead of a sample's.
+    pub queue: bool,
     pub frame: Frame,
 }
+
+/// Bytes of what `step` takes for an input that reads every sample: the address
+/// of the first unread one, and two `u32`s.
+///
+/// The first, at [`QUEUE_COUNT`], is how many there are, oldest first. The
+/// second, at [`QUEUE_READ`], is how many of them the system has read. The host
+/// sets that to 0, and keeps the rest for the next step.
+pub const QUEUE_SIZE: u32 = 16;
+pub const QUEUE_COUNT: u32 = 8;
+pub const QUEUE_READ: u32 = 12;
 
 /// Frames that a step leaves for the host to publish.
 ///

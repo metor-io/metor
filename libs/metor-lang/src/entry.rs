@@ -36,8 +36,8 @@ fn load(ty: Scalar, place: Place) -> Expr {
 /// Writes a system's `step`, which unpacks the host's pointers for its body.
 ///
 /// `step(state, now, params, inputs, outputs) -> status`, on a machine whose
-/// pointers have this many bytes. [`Output`](crate::manifest::Output) says what
-/// `outputs` points to.
+/// pointers have this many bytes. [`Input`](crate::manifest::Input) and
+/// [`Output`](crate::manifest::Output) say what the last two point to.
 pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function<'db> {
     let [state, now, params, inputs, outputs] = [0, 1, 2, 3, 4];
     let mut locals = vec![Local::Pointer; 5];
@@ -81,6 +81,16 @@ pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> F
     for param in &sig.params {
         if let Ty::Output(..) = param.ty {
             args.extend(queues.next().map(Arg::Pointer));
+            continue;
+        }
+        if let Ty::Input(_) = param.ty {
+            let queue = local(Local::Pointer);
+            body.push(Stmt::Point {
+                to: queue,
+                address: load(Scalar::Address, Place::local(inputs).at(slot * pointer)),
+            });
+            slot += 1;
+            args.push(Arg::Pointer(queue));
             continue;
         }
         if is_frame(db, &param.ty) {

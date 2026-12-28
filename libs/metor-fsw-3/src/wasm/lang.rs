@@ -1,8 +1,8 @@
 //! Packs compiled from Python source by `metor-lang`.
 //!
 //! A pack is a WASM module or a shared library. Neither knows anything of rings.
-//! The host latches each input, copies it in, runs the system, and publishes the
-//! frame it returns.
+//! The host latches each input, or queues its samples, copies them in, runs the
+//! system, and publishes the frames it wrote.
 
 mod frame;
 mod logs;
@@ -30,7 +30,7 @@ use crate::system::{PortDef, SystemDef};
 use self::frame::PortFrame;
 use self::logs::Logs;
 use self::native::Native;
-use self::step::{Failure, LangStep, StepArgs};
+use self::step::{Failure, LangStep, StepArgs, queue_blocks};
 use super::guest::{Guest, GuestMemory, Module, PAGE, WasmError, call};
 use super::pack::Limits;
 use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL};
@@ -136,9 +136,10 @@ impl LangPack {
                 describe(LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?, system)
             }
             // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
-            Code::Library(library) => {
-                describe(unsafe { Native::new(library, &manifest, system)? }, system)
-            }
+            Code::Library(library) => describe(
+                unsafe { Native::new(library, &manifest, system, &[])? },
+                system,
+            ),
         });
         let def = PackDef {
             systems: defs.collect::<Result<_, _>>()?,
@@ -188,8 +189,10 @@ impl LangPack {
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
             Code::Library(library) => {
+                let queues = queue_blocks(system, &rings)
+                    .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
                 // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
-                let guest = unsafe { Native::new(library, &self.manifest, system) };
+                let guest = unsafe { Native::new(library, &self.manifest, system, &queues) };
                 let guest = guest.map_err(PackError::from)?;
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }

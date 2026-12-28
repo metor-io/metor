@@ -5,7 +5,7 @@ type so that `x: u8 = 3` checks; the compiler itself rejects stored `int`s.
 """
 
 from enum import Enum
-from typing import Annotated, Any, Callable, Concatenate, Iterator, Literal, Self, dataclass_transform, overload
+from typing import Annotated, Any, Callable, Concatenate, Iterator, Literal, Self, dataclass_transform, overload, Protocol
 
 class object:
     def __init__(self) -> None: ...
@@ -429,6 +429,14 @@ class Frame:
 
     timestamp: Timestamp = ...
 
+    # These are `Input`'s. In `target.py`, ty sees a port as its frame, and this
+    # lets it connect to an `Input` of that frame. The compiler refuses them on
+    # a frame. They keep ty from accepting fields with these names.
+    @mut
+    def drain(self) -> Slice[Self]: ...
+    @mut
+    def latest(self) -> Self | None: ...
+
 @dataclass_transform(kw_only_default=True)
 class State:
     """What a system keeps between steps."""
@@ -443,6 +451,21 @@ class System[S, **P, Port, R]:
     """A system. Calling it builds a node; `metor.testing.run` steps it."""
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Port: ...
+
+class Input[T](Protocol):
+    """Every sample of an input that the system has not read, oldest first.
+
+    A system takes these as `Mut[Input[..]]`, after the `*`.
+    """
+
+    @mut
+    def drain(self) -> Slice[T]:
+        """Reads all of them."""
+
+    @mut
+    def latest(self) -> T | None:
+        """Returns a copy of the newest, and skips the others. It stays unread,
+        so this returns it again until a newer one arrives."""
 
 class Output[T, N = Literal[1]]:
     """Frames that a system publishes, at most `N` in each step.

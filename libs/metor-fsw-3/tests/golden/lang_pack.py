@@ -251,3 +251,18 @@ class Split(System):
     mixed: MixedPort
     log: OutPort[LogEvent]
     status: SystemStatusPort
+
+
+class Digits(System):
+    "Joins all samples since it last did, as the digits of a number."
+
+    _pack = PACK
+    _ty = "digits"
+    _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, *, imu: Sources[Imu] = (), mixed: Sources[Mixed] = (), base: float = 10.0, every: int = 2) -> None:
+        super().__init__({"imu": imu, "mixed": mixed}, {"base": base, "every": every})
+
+    imu: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort

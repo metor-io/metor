@@ -581,6 +581,7 @@ impl<'db> View<'_, 'db> {
             }
             // Only a system's caller can make one.
             Ty::Output(..) => "Output(..)".into(),
+            Ty::Input(_) => "Input(..)".into(),
             Ty::Slice(element) => {
                 let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
                 items(element, len, start)

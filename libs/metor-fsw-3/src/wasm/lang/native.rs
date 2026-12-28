@@ -72,7 +72,7 @@ pub(super) struct Native {
 }
 
 impl Native {
-    /// Reserves all that `system` needs.
+    /// Reserves all that `system` needs, and these blocks for its queues.
     ///
     /// # Safety
     ///
@@ -82,6 +82,7 @@ impl Native {
         library: &Arc<Library>,
         manifest: &Manifest,
         system: &System,
+        queues: &[u32],
     ) -> Result<Self, WasmError> {
         let too_large = || WasmError::TooLarge(usize::MAX);
         let log = match &manifest.log {
@@ -92,7 +93,8 @@ impl Native {
         let input_table = ADDRESS.checked_mul(input_count).ok_or_else(too_large)?;
         let output_count = u32::try_from(system.outputs.len()).map_err(|_| too_large())?;
         let output_table = ADDRESS.checked_mul(output_count).ok_or_else(too_large)?;
-        let inputs = system.inputs.iter().map(|input| input.frame.size);
+        let latches = system.inputs.iter().filter(|input| !input.queue);
+        let inputs = latches.map(|input| input.frame.size);
         let outputs = system.outputs.iter().map(|output| output.size());
         let outputs = outputs.collect::<Option<Vec<_>>>().ok_or_else(too_large)?;
         let blocks = [
@@ -105,6 +107,7 @@ impl Native {
         let total = inputs
             .chain(outputs)
             .chain(blocks)
+            .chain(queues.iter().copied())
             .try_fold(0_u64, |acc, size| {
                 acc.checked_add(u64::from(size).checked_add(u64::from(BLOCK_ALIGN))?)
             })

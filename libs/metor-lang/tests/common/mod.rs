@@ -11,7 +11,11 @@ pub mod native;
 pub mod oracle;
 
 use metor_lang::Compiler;
-use metor_lang::manifest::{FieldType, Frame, Manifest, RAN, System, WAITING};
+use std::cell::RefCell;
+
+use metor_lang::manifest::{
+    FieldType, Frame, Manifest, QUEUE_COUNT, QUEUE_READ, RAN, System, WAITING,
+};
 use wasmi::{Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val};
 
 pub struct Host {
@@ -308,6 +312,8 @@ pub struct Running {
     /// The input pointers and a slot per input, then the same for outputs.
     inputs: u32,
     slots: Vec<u32>,
+    /// The samples of each input that reads all of them.
+    unread: RefCell<Vec<Vec<Vec<u8>>>>,
     outputs: u32,
     queues: Vec<u32>,
 }
@@ -338,7 +344,11 @@ impl Running {
         let slots = system
             .inputs
             .iter()
-            .map(|i| host.alloc(i.frame.size as usize))
+            .map(|i| match i.queue {
+                // It takes 16 bytes, of which the first 8 are an address.
+                true => host.table(1),
+                false => host.alloc(i.frame.size as usize),
+            })
             .collect();
         let queues: Vec<u32> = system
             .outputs
@@ -353,6 +363,7 @@ impl Running {
             state,
             params,
             inputs: host.table(system.inputs.len()),
+            unread: RefCell::new(vec![Vec::new(); system.inputs.len()]),
             slots,
             outputs,
             queues,
@@ -370,6 +381,12 @@ impl Running {
     pub fn step(&self, host: &mut Host, now: i64, samples: &[Option<&[u8]>]) -> Step {
         assert_eq!(samples.len(), self.slots.len());
         for (i, sample) in samples.iter().enumerate() {
+            if self.system.inputs[i].queue {
+                let more = sample.iter().map(|sample| sample.to_vec());
+                self.unread.borrow_mut()[i].extend(more);
+                self.put_queue(host, i);
+                continue;
+            }
             let mut pointer = 0;
             if let Some(sample) = sample {
                 let frame = &self.system.inputs[i].frame;
@@ -394,6 +411,12 @@ impl Running {
         let Ok(status) = host.call(&name, &args) else {
             return Step::Trapped;
         };
+        for (i, unread) in self.unread.borrow_mut().iter_mut().enumerate() {
+            if self.system.inputs[i].queue {
+                let read = count(host, self.slots[i] + QUEUE_READ);
+                unread.drain(..read as usize);
+            }
+        }
         match status.and_then(|v| v.i32()) {
             Some(WAITING) => return Step::Waiting,
             Some(RAN) => {}
@@ -421,6 +444,28 @@ impl Running {
             Some(frame) => Step::Wrote(frame),
             None => Step::Silent,
         }
+    }
+
+    /// Adds a sample for the `i`th input, which reads all of them.
+    pub fn send(&self, i: usize, sample: &[u8]) {
+        assert!(self.system.inputs[i].queue);
+        self.unread.borrow_mut()[i].push(sample.to_vec());
+    }
+
+    /// How many samples of the `i`th input are left for the next step.
+    pub fn unread(&self, i: usize) -> usize {
+        self.unread.borrow()[i].len()
+    }
+
+    fn put_queue(&self, host: &mut Host, i: usize) {
+        let unread = &self.unread.borrow()[i];
+        let samples = host.put(&unread.concat());
+        let block = self.slots[i];
+        host.write_pointer(block, 0, samples);
+        let count = u32::try_from(unread.len()).expect("few samples");
+        host.write(block + QUEUE_COUNT, &count.to_le_bytes());
+        host.write(block + QUEUE_READ, &[0; 4]);
+        host.write_pointer(self.inputs, i as u32, block);
     }
 
     /// How many frames did not fit each output in the last step.

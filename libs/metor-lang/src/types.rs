@@ -3,6 +3,7 @@
 use salsa::{Database, SalsaValue};
 
 use crate::db::{Def, GenericArg, Instance, Project, SourceFile, resolve};
+use crate::manifest::QUEUE_SIZE;
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -120,6 +121,9 @@ pub(crate) enum Ty<'db> {
     /// Room for the frames that a system publishes in one step: how many there
     /// are, how many did not fit, and then up to `Dim` of them.
     Output(Box<Ty<'db>>, Dim),
+    /// The samples of an input that a system has not read: the address of the
+    /// first, how many there are, and how many of those it has read since.
+    Input(Box<Ty<'db>>),
     /// One of several classes.
     Union(Vec<Ty<'db>>),
     /// A borrowed view of any number of elements. It can only be a parameter,
@@ -198,7 +202,7 @@ impl<'db> Ty<'db> {
             Ty::Struct(def) => class(db, *def).copy,
             Ty::Array(element, _) | Ty::Option(element) => element.is_copy(db),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| ty.is_copy(db)),
-            Ty::FixedList(..) | Ty::Output(..) | Ty::Param(_) => false,
+            Ty::FixedList(..) | Ty::Output(..) | Ty::Input(_) | Ty::Param(_) => false,
             _ => true,
         }
     }
@@ -229,6 +233,7 @@ impl<'db> Ty<'db> {
             }
             Ty::Output(frame, Dim::Known(1)) => format!("Output[{}]", frame.display(db)),
             Ty::Output(frame, n) => format!("Output[{}, {}]", frame.display(db), n.display()),
+            Ty::Input(frame) => format!("Input[{}]", frame.display(db)),
             Ty::Slice(element) => format!("Slice[{}]", element.display(db)),
             Ty::Str => "str".into(),
             Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
@@ -557,6 +562,10 @@ impl<'db> Reader<'_, 'db> {
                     (ty, Some(depth)) => Ty::Output(Box::new(ty), depth),
                 }
             }
+            ("Input", [frame]) => match self.stored(frame) {
+                Ty::Error => Ty::Error,
+                ty => Ty::Input(Box::new(ty)),
+            },
             ("FrameStr", [len]) => self.len(len).map_or(Ty::Error, Ty::FrameStr),
             ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
             // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
@@ -800,17 +809,19 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
         }
-        let is_input = is_frame(db, &ty);
+        let is_queue = matches!(ty, Ty::Input(_));
+        let is_input = is_queue || is_frame(db, &ty);
         let output = match &ty {
             Ty::Output(frame, _) => Some(&**frame),
             _ => None,
         };
-        if let Some(frame) = output
-            && !matches!(frame, Ty::Param(_))
-            && (!is_frame(db, frame) || matches!(frame, Ty::Option(_)))
+        if let Ty::Output(frame, _) | Ty::Input(frame) = &ty
+            && !matches!(**frame, Ty::Param(_))
+            && (!is_frame(db, frame) || matches!(**frame, Ty::Option(_)))
         {
             let frame = frame.display(db);
-            let message = format!("an `Output` holds a `Frame`, and `{frame}` is not one");
+            let port = if is_queue { "Input" } else { "Output" };
+            let message = format!("an `{port}` holds a `Frame`, and `{frame}` is not one");
             reader.error(param.span, message);
         }
         if head.system && output.is_some() {
@@ -837,7 +848,13 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
                 reader.error(param.span, field);
             }
         }
-        if head.system && is_input && mode != Mode::Read {
+        if head.system && is_queue && mode != Mode::Mut {
+            let ty = ty.display(db);
+            reader.error(
+                param.span,
+                format!("an input that is read is a `Mut[{ty}]`"),
+            );
+        } else if head.system && is_input && !is_queue && mode != Mode::Read {
             reader.error(param.span, "a system's inputs are read-only");
         } else if head.system && is_input && param.default.is_some() {
             reader.error(param.span, "an input has no default");
@@ -997,6 +1014,7 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
         Ty::Union(_)
         | Ty::FixedList(..)
         | Ty::Output(..)
+        | Ty::Input(_)
         | Ty::Tuple(_)
         | Ty::Slice(_)
         | Ty::Str => Some(format!("a frame cannot hold a `{}` yet", ty.display(db))),
@@ -1384,6 +1402,10 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         }
         // Address (8 bytes on all targets) + u32 length + 4 bytes padding.
         Ty::Slice(_) | Ty::Str => Size { size: 16, align: 8 },
+        Ty::Input(_) => Size {
+            size: QUEUE_SIZE,
+            align: 8,
+        },
         Ty::FrameStr(len) => Size {
             size: len.known().unwrap_or(1),
             align: 1,
@@ -1572,6 +1594,7 @@ impl<'db> Matcher<'_, 'db> {
                         self.ty(frame, f);
                         self.size(depth, n);
                     }
+                    ("Input", [frame], Ty::Input(f)) => self.ty(frame, f),
                     ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
                     ("Slice", [element], Ty::Array(e, dims)) => {
                         self.ty(element, &Ty::row(e, dims));
@@ -1611,6 +1634,7 @@ pub(crate) fn weight(arg: &GenericArg<'_>) -> usize {
             | Ty::Option(inner)
             | Ty::FixedList(inner, _)
             | Ty::Output(inner, _)
+            | Ty::Input(inner)
             | Ty::Slice(inner) => of(inner),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().map(of).sum(),
             _ => 0,

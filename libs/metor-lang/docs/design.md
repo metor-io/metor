@@ -52,6 +52,7 @@ class MessageId:
 
 - A class is a struct with C layout, fields in declaration order. There is no inherited data and no dynamic attribute.
 - `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are.
+- `for x in xs` copies each element if it is `Copy`, and otherwise borrows it, read-only. `copy(x)` makes one to change or keep.
 - Scalars: `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`, `bool`. Nothing converts implicitly except a literal that fits: `u8 + u16` is an error, and `u16(x)` converts as Rust's `as` does. An integer keeps its low bits; a float clamps to the limits, with NaN becoming 0. A constant literal that does not fit is a compile error.
 - `+ - *`, negation and `//` wrap on overflow, as Rust's release builds do. A constant that overflows is a compile error. `/` is for floats only.
 - `//` and `%` round down, as in Python. On integers they trap if the divisor is zero. On floats nothing traps: `x // 0.0` is what `x / 0.0` is, and `x % 0.0` is NaN.
@@ -266,7 +267,19 @@ def detumble(
 ) -> MtqCmd | None: ...
 ```
 
-- **Inputs** are the arguments whose type is a `Frame`. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
+- **Inputs** are the arguments whose type is a `Frame`, and hold its newest sample. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
+
+  `Mut[Input[T]]` gives every sample instead, as Rust's `Input` does, and never keeps the system from running:
+
+  ```python
+  @system
+  def filter(ctx: Mut[Ctx[FilterState]], *, imu: Mut[Input[Imu]]) -> Rate:
+      for sample in imu.drain():
+          ctx.state.add(sample)
+      ...
+  ```
+
+  `drain()` reads all the unread samples, as a `Slice[T]` that borrows the input. `latest()` returns a copy of the newest unread one, or `None`, and skips those before it. As in Rust, it leaves that one unread, so it returns it again until a newer one arrives. What a step does not read stays for the next. If the system falls so far behind that the rings fill, its producers drop new frames, and log that. Unlike Rust's `drain()`, samples of several producers come ordered by their timestamps, and on a tie by which producer was connected first.
 - **Parameters** are the other arguments. Their defaults are written once, here.
 - **State** is `ctx.state`, statically sized. `ctx.now` is the cycle's time.
 - **Outputs** are parameters before the `*`, or else the returned frame. `-> T | None` publishes nothing when it returns `None`.
@@ -298,6 +311,8 @@ out = s.add("ctrl", ctrl(estimate=estimate, gps=gps, mode=cmd, ...))
 ```
 
 `@system` takes the outputs out of the signature, as it does `ctx`, so a call passes inputs and parameters only. A system with several outputs gives a tuple of them, in order: `estimate, health = s.add("nav", nav(sensors=sensors))`. ty knows their types but not their names, so it cannot tell when two of one type are swapped. The stubs need an overload for each number of outputs, so a system has at most 16.
+
+An `Input[T]` connects to the same ports as a `T`. ty sees a port as its frame, so in the stubs a `Frame` has `Input`'s methods too, which only our compiler refuses. For the same reason ty rejects a frame with a field named `drain` or `latest`.
 
 This is close to today's `target.py`, and it makes wiring ordinary typed calls. In ty's language server, passing `gps` as `sensors` is an error, and `estimate.` completes to the frame's fields. Neither needs generated stubs for systems written in the dialect. Rust packs appear as a stub derived from their manifest ([`samples/adcs_pack.pyi`](samples/adcs_pack.pyi)).
 
@@ -458,11 +473,13 @@ This does not prove everything:
 ```c
 /* 0: ran. 1: a required input has no sample. */
 uint32_t NAME.step(void *state, int64_t now_us, const void *params,
-                   const void *const *inputs,   /* null: no sample */
+                   void *const *inputs,         /* a sample, null, or a queue */
                    void *const *outputs);       /* one block for each */
 void NAME.init(void *state);       /* writes the default state */
 void NAME.params(void *params);    /* writes the default parameters */
 ```
+
+An `Input`'s queue is 16 bytes: the address of its unread samples, how many there are at byte 8, and how many of them the system read at byte 12. The host sets the last to 0 before each step, and keeps what is left after it.
 
 Each output's block is a count of frames written, a count of those that did not fit, both `uint32_t`, and then the frames, from byte 8 or their alignment, whichever is more. `step` sets both counts to 0 first.
 
@@ -522,7 +539,7 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 
 - **Ports.** An input is named after its parameter, and so is an output, unless the system returns it. Then it has the name of its frame's class in snake case. Every system also has a `log` output.
 - **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: an array of numbers is one component with a shape, any other array is one per element, and a `bool` is a `u8`. So the Rust side of an array is a nox array or a `FrameArray`, not `[f64; N]`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
-- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
+- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls `step`, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
@@ -543,7 +560,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 ## Milestones
 
 1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: trap locations.
-2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, looping over elements that are not `Copy`, methods on enums, and names inside a `|` pattern.
+2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, methods on enums, and names inside a `|` pattern.
 3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
    **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.
    **Generic functions, `@extern`, and the prelude. Done.** Matrix functions are ordinary declarations now, with the same bits as before. Not included: generic classes, and inlining small functions such as `cross`.

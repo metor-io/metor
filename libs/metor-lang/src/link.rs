@@ -442,7 +442,10 @@ pub(crate) fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -
 /// Describes a system.
 pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
     let sig = signature(db, Instance::plain(db, def));
-    let inputs = sig.params.iter().filter(|param| is_frame(db, &param.ty));
+    let inputs = sig
+        .params
+        .iter()
+        .filter(|param| is_frame(db, &param.ty) || matches!(param.ty, Ty::Input(_)));
     let state = sig.ctx.as_ref().and_then(|ctx| ctx.state);
     let (params, params_layout) = system_params(db, def);
     let fields = params.iter().zip(&params_layout.offsets);
@@ -452,7 +455,8 @@ pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
         inputs: inputs
             .map(|param| Input {
                 name: param.name.clone(),
-                required: !matches!(param.ty, Ty::Option(_)),
+                required: !matches!(param.ty, Ty::Option(_) | Ty::Input(_)),
+                queue: matches!(param.ty, Ty::Input(_)),
                 frame: frame(db, &param.ty),
             })
             .collect(),
@@ -477,10 +481,10 @@ pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
     }
 }
 
-/// Describes the frame in `ty`, a frame or an optional one.
+/// Describes the frame in `ty`: a frame, an optional one, or an input's.
 fn frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Frame {
     match ty {
-        Ty::Option(inner) => frame(db, inner),
+        Ty::Option(inner) | Ty::Input(inner) => frame(db, inner),
         Ty::Struct(def) => {
             let layout = layout(db, *def);
             Frame {

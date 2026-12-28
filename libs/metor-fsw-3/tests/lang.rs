@@ -280,6 +280,56 @@ fn test_several_outputs() {
 }
 
 #[test]
+fn test_every_sample_is_read_by_time() {
+    each_pack(|pack| {
+        // Each reads the samples of two cycles. The ones of `stale` are stamped
+        // a cycle early, so its second ties with the first of `source`.
+        for (from, want) in [
+            (["source", "stale"], [102_102.0, 304_304.0]),
+            (["stale", "source"], [120_012.0, 340_034.0]),
+        ] {
+            let from = from.map(|system| (system, "imu"));
+            let config = pipeline("digits", &from, json!({}));
+            let (coordinator, seen) = record(config, pack(), 5);
+            assert_eq!(samples(&seen), want);
+            assert_eq!(panicked(&coordinator).len(), 0);
+            assert_eq!(kinds(&seen), [""; 0]);
+        }
+    });
+}
+
+#[test]
+fn test_invalid_samples_are_skipped() {
+    each_pack(|pack| {
+        let mut bad = mixed(2);
+        bad.phase = 3;
+        let seen = Shared::default();
+        let table = table(pack(), vec![mixed(1), bad, mixed(3), mixed(4)], &seen);
+        let config = pipeline("digits", &[("script", "mixed")], json!({ "every": 4 }));
+        let mut coordinator = config.build(&table).expect("the config builds");
+        run(&mut coordinator, 8);
+        assert_eq!(samples(&seen), [134.0, 0.0]);
+        assert_eq!(kinds(&seen), ["sample"]);
+    });
+}
+
+#[test]
+fn test_unread_samples_wait() {
+    each_pack(|pack| {
+        let params = json!({ "every": 100, "base": 1.0 });
+        let config = pipeline("digits", &[("source", "imu")], params);
+        let (coordinator, seen) = record(config, pack(), 200);
+        assert_eq!(panicked(&coordinator).len(), 0);
+        assert_eq!(kinds(&seen), [""; 0]);
+        // The first are kept, and the producer drops what has no room.
+        let seen = samples(&seen);
+        let kept = (1..100).find(|n| f64::from(n * (n + 1) / 2) == seen[0]);
+        assert!(kept.is_some_and(|kept| kept >= 8), "{seen:?}");
+        assert!(seen.len() == 2 && seen[1] > 0.0, "{seen:?}");
+    });
+}
+
+#[test]
 fn test_every_field_kind_passes_through() {
     each_pack(|pack| {
         let seen = Shared::default();
@@ -415,7 +465,8 @@ fn test_descriptor_describes_params() {
                 "divide",
                 "spin",
                 "chatty",
-                "split"
+                "split",
+                "digits"
             ]
         );
         assert_eq!(

@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use metor_fsw_3_ring::NoWake;
-use metor_lang::manifest::{RAN, System, WAITING};
+use metor_fsw_3_ring::{NoWake, RingBuffer, frame_len};
+use metor_lang::manifest::{QUEUE_COUNT, QUEUE_READ, QUEUE_SIZE, RAN, System, WAITING};
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::LogEvent;
 
@@ -27,10 +27,11 @@ pub(super) type StepArgs = (u32, i64, u32, u32, u32);
 
 /// Schedule step running a single system.
 ///
-/// Each cycle copies the newest valid sample of every input into the guest,
-/// calls the system, and publishes the frames it wrote.
+/// Each cycle copies the newest valid sample of every input into the guest, or
+/// all of them if the system reads all, calls the system, and publishes the
+/// frames it wrote.
 pub(super) struct LangStep<M: Machine> {
-    inputs: Vec<Latch>,
+    inputs: Vec<Port>,
     outputs: Vec<Publish>,
     dropped: Arc<AtomicU32>,
     log: LogPort,
@@ -40,17 +41,54 @@ pub(super) struct LangStep<M: Machine> {
     step: M::Step,
     state: u32,
     params: u32,
-    /// The address of each input's sample, or zero before its first.
+    /// The address of each input's queue, or of its sample, which is zero
+    /// before its first.
     input_table: u32,
     output_table: u32,
     end: Option<EndReason>,
 }
 
-/// An input and the guest's copy of its newest valid sample.
-struct Latch {
+enum Port {
+    Latch(Latch),
+    Queue(Queue),
+}
+
+/// An input and what its samples have to be.
+struct Source {
     input: Input<Stamped>,
     checks: Vec<Check>,
     size: usize,
+}
+
+/// An input whose samples the guest reads one by one, and those it has not read
+/// yet, in a block laid out as [`QUEUE_SIZE`] says.
+struct Queue {
+    source: Source,
+    block: u32,
+    /// The guest's copies.
+    samples: u32,
+    /// How many of them fit.
+    room: u32,
+    /// Which sample each of the guest's copies is.
+    order: Vec<Arrival>,
+    /// The bytes of the unread samples, in the order they came. Kept so that a
+    /// step allocates nothing.
+    unread: Vec<u8>,
+}
+
+/// What a [`Queue`] sorts its samples by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Arrival {
+    stamp: Timestamp,
+    /// The index of the producer, which breaks a tie as in [`Input::latest`].
+    producer: usize,
+    /// Where it is in [`Queue::unread`].
+    index: usize,
+}
+
+/// An input and the guest's copy of its newest valid sample.
+struct Latch {
+    source: Source,
     /// The guest's copy.
     at: u32,
     /// The input's entry in the input table.
@@ -109,19 +147,26 @@ impl<M: Machine> LangStep<M> {
         let input_table = alloc_table(&mut guest, system.inputs.len())?;
         let mut inputs = Vec::with_capacity(system.inputs.len());
         for (index, (port, rings)) in system.inputs.iter().zip(rings.inputs).enumerate() {
-            inputs.push(Latch {
+            let views = rings.iter().map(|ring| {
                 // PANIC Safety: the build pass counts one reader slot per edge.
-                input: Input::new(
-                    rings
-                        .iter()
-                        .map(|ring| ring.view(NoWake).expect("a counted reader slot"))
-                        .collect(),
-                ),
+                ring.view(NoWake).expect("a counted reader slot")
+            });
+            let source = Source {
+                input: Input::new(views.collect()),
                 checks: Check::all(&port.frame.fields),
                 size: port.frame.size as usize,
-                at: guest.alloc(port.frame.size).map_err(PackError::from)?,
-                entry: input_table + M::ADDRESS * index as u32,
-                last_fault: None,
+            };
+            let entry = input_table + M::ADDRESS * index as u32;
+            inputs.push(if port.queue {
+                let queue = Queue::new(&mut guest, source, rings, entry);
+                Port::Queue(queue.map_err(PackError::from)?)
+            } else {
+                Port::Latch(Latch {
+                    source,
+                    at: guest.alloc(port.frame.size).map_err(PackError::from)?,
+                    entry,
+                    last_fault: None,
+                })
             });
         }
         let dropped = Arc::<AtomicU32>::default();
@@ -176,8 +221,11 @@ impl<M: Machine> LangStep<M> {
 
     /// Runs the system, returning whether it had the inputs it needs.
     fn run(&mut self, now: Timestamp) -> Result<bool, Failure> {
-        for latch in &mut self.inputs {
-            latch.refresh(&mut self.guest, &mut self.log, now)?;
+        for port in &mut self.inputs {
+            match port {
+                Port::Latch(latch) => latch.refresh(&mut self.guest, &mut self.log, now)?,
+                Port::Queue(queue) => queue.refresh(&mut self.guest, &mut self.log, now)?,
+            }
         }
         let args = (
             self.state,
@@ -204,12 +252,8 @@ impl<M: Machine> LangStep<M> {
     /// Publishes the frames that the guest left.
     fn publish(&mut self) -> Result<(), Failure> {
         for publish in &mut self.outputs {
-            let word = |at| -> Result<u32, WasmError> {
-                let bytes = self.guest.bytes(at, size_of::<u32>())?;
-                // PANIC Safety: `bytes` returns as many as it was asked for.
-                Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
-            };
-            let (count, dropped) = (word(publish.at)?, word(publish.at + 4)?);
+            let count = word(&self.guest, publish.at)?;
+            let dropped = word(&self.guest, publish.at + 4)?;
             if count > publish.depth {
                 return Err(WasmError::OutOfBounds {
                     offset: publish.at,
@@ -237,6 +281,31 @@ impl<M: Machine> LangStep<M> {
     }
 }
 
+fn word(guest: &impl Machine, at: u32) -> Result<u32, WasmError> {
+    let bytes = guest.bytes(at, size_of::<u32>())?;
+    // PANIC Safety: `bytes` returns as many as it was asked for.
+    Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+}
+
+/// How many samples of `size` bytes `rings` hold at most.
+fn room(rings: &[&RingBuffer], size: u32) -> Option<u32> {
+    let rings = rings.iter();
+    let room = rings.map(|ring| ring.config().capacity / frame_len(size as usize));
+    u32::try_from(room.sum::<usize>()).ok()
+}
+
+/// Bytes of each block that [`Queue::new`] reserves for `system`, or `None` if
+/// one is too large.
+pub(super) fn queue_blocks(system: &System, rings: &InstanceRings<'_>) -> Option<Vec<u32>> {
+    let inputs = system.inputs.iter().zip(rings.inputs);
+    let queues = inputs.filter(|(input, _)| input.queue);
+    let blocks = queues.flat_map(|(input, rings)| {
+        let samples = room(rings, input.frame.size).and_then(|n| n.checked_mul(input.frame.size));
+        [Some(QUEUE_SIZE), samples]
+    });
+    blocks.collect()
+}
+
 /// Reserves a table of `count` addresses.
 fn alloc_table<M: Machine>(guest: &mut M, count: usize) -> Result<u32, PackError> {
     let bytes = u32::try_from(count)
@@ -258,6 +327,114 @@ fn set_params(
     Ok(guest.write(at, &bytes).map_err(PackError::from)?)
 }
 
+impl Source {
+    /// Why `sample` is not one that the guest can have.
+    fn refusal(checks: &[Check], size: usize, sample: &[u8]) -> Option<&'static str> {
+        if sample.len() != size {
+            Some("sample length does not match frame layout")
+        } else if !checks.iter().all(|check| check.accepts(sample)) {
+            Some("a field holds a value its type does not have")
+        } else {
+            None
+        }
+    }
+}
+
+impl Queue {
+    fn new(
+        guest: &mut impl Machine,
+        source: Source,
+        rings: &[&RingBuffer],
+        entry: u32,
+    ) -> Result<Self, WasmError> {
+        let size = source.size;
+        let too_large = || WasmError::TooLarge(usize::MAX);
+        let room = room(rings, size as u32).ok_or_else(too_large)?;
+        let bytes = room.checked_mul(size as u32).ok_or_else(too_large)?;
+        let block = guest.alloc(QUEUE_SIZE)?;
+        let samples = guest.alloc(bytes)?;
+        guest.write_address(block, samples)?;
+        guest.write_address(entry, block)?;
+        Ok(Self {
+            source,
+            block,
+            samples,
+            room,
+            unread: Vec::with_capacity(bytes as usize),
+            order: Vec::with_capacity(room as usize),
+        })
+    }
+
+    /// Drops the samples that the guest has read, and adds the new ones. Any
+    /// that do not fit wait in their rings.
+    fn refresh(
+        &mut self,
+        guest: &mut impl Machine,
+        log: &mut LogPort,
+        now: Timestamp,
+    ) -> Result<(), WasmError> {
+        let count = word(guest, self.block + QUEUE_COUNT)?;
+        let read = word(guest, self.block + QUEUE_READ)?;
+        // Compiled code changes only how many it read, and up to `count`.
+        if read > count || count as usize != self.order.len() {
+            return Err(WasmError::OutOfBounds {
+                offset: self.block,
+                len: count as usize,
+            });
+        }
+        let Source {
+            input,
+            checks,
+            size,
+        } = &mut self.source;
+        let size = *size;
+        let (left, room) = ((count - read) as usize, self.room as usize);
+        let kept = guest.bytes(self.samples + read * size as u32, left * size)?;
+        self.unread.clear();
+        self.unread.extend_from_slice(kept);
+        self.order.drain(..read as usize);
+        for (index, arrival) in self.order.iter_mut().enumerate() {
+            arrival.index = index;
+        }
+        for (producer, sample) in input.drain_each().take(room - left) {
+            let sample = match sample {
+                Ok(sample) => zerocopy::IntoBytes::as_bytes(sample),
+                Err(error) => {
+                    log.fault(now, "sample", error.to_string());
+                    continue;
+                }
+            };
+            if let Some(reason) = Source::refusal(checks, size, sample) {
+                log.fault(now, "sample", reason);
+                continue;
+            }
+            self.order.push(Arrival {
+                stamp: stamp(sample),
+                producer,
+                index: self.order.len(),
+            });
+            self.unread.extend_from_slice(sample);
+        }
+        if read == 0 && self.order.len() == left {
+            return Ok(());
+        }
+        self.order.sort_unstable();
+        for (to, arrival) in (0_u32..).zip(&self.order) {
+            let sample = &self.unread[arrival.index * size..][..size];
+            guest.write(self.samples + to * size as u32, sample)?;
+        }
+        let count = self.order.len() as u32;
+        guest.write(self.block + QUEUE_COUNT, &count.to_le_bytes())?;
+        guest.write(self.block + QUEUE_READ, &0_u32.to_le_bytes())
+    }
+}
+
+/// The timestamp that starts a frame.
+fn stamp(sample: &[u8]) -> Timestamp {
+    let bytes = sample.first_chunk().copied();
+    Timestamp(i64::from_le_bytes(bytes.unwrap_or_default()))
+}
+
 impl Latch {
     /// Copies in the newest sample. A sample that cannot be read leaves the
     /// one before it, as [`Sample`](crate::Sample) does.
@@ -267,7 +444,7 @@ impl Latch {
         log: &mut LogPort,
         now: Timestamp,
     ) -> Result<(), WasmError> {
-        let sample = match self.input.latest() {
+        let sample = match self.source.input.latest() {
             Ok(Some(sample)) => sample,
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -277,14 +454,7 @@ impl Latch {
         };
         let stamp = crate::record::Payload::timestamp(sample).unwrap_or(Timestamp(0));
         let bytes = zerocopy::IntoBytes::as_bytes(sample);
-        let fault = if bytes.len() != self.size {
-            Some("sample length does not match frame layout")
-        } else if !self.checks.iter().all(|check| check.accepts(bytes)) {
-            Some("a field holds a value its type does not have")
-        } else {
-            None
-        };
-        if let Some(reason) = fault {
+        if let Some(reason) = Source::refusal(&self.source.checks, self.source.size, bytes) {
             let key = (stamp, bytes.len());
             if self.last_fault != Some(key) {
                 self.last_fault = Some(key);
