@@ -10,8 +10,8 @@ use salsa::{Database, SalsaValue};
 use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, ValType};
 
 use crate::db::{Def, Instance};
-use crate::entry::{record, step};
-use crate::lower::{default_params, initial_state, lower};
+use crate::entry::record;
+use crate::lower::{default_fields, default_params, lower};
 use crate::mir::{Arg, Callee, Expr, ExprKind, Function, Local, Op, Place, Scalar, Site, Stmt};
 use crate::syntax::CompareOp;
 use crate::types::{Float, Int};
@@ -92,18 +92,13 @@ pub fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Code<'db> {
 }
 
 #[salsa::tracked]
-pub fn initial_state_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
-    emit(initial_state(db, def))
+pub fn default_fields_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
+    emit(default_fields(db, def))
 }
 
 #[salsa::tracked]
 pub fn default_params_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
     emit(default_params(db, def))
-}
-
-#[salsa::tracked]
-pub fn step_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
-    emit(&step(db, def, 4))
 }
 
 pub(crate) fn record_code<'db>() -> Code<'db> {

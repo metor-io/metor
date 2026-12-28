@@ -54,7 +54,6 @@ impl<'db> Lower<'db> {
     /// The value of `name`, if it is a constant from `math`.
     pub(super) fn math_constant(&self, name: &str) -> Option<f64> {
         if self.vars.iter().any(|var| var.name == name)
-            || self.ctx.as_ref().is_some_and(|ctx| ctx.name == name)
             || resolve(self.db, self.file, name.into()).is_some()
         {
             return None;

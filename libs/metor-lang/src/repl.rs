@@ -18,7 +18,7 @@ use wasmi::{Config, Engine, Instance, Linker, Memory, MemoryType, Module, Store,
 
 use crate::compiler::deep;
 use crate::db::{Instance as Function, defs};
-use crate::manifest::{FieldType, Level, LogField, LogSite, LogValue, Manifest};
+use crate::manifest::{Level, LogField, LogSite, LogValue, Manifest, Type};
 use crate::types::{Ty, class, layout, list_items, size, struct_layout, union_tag};
 use crate::{Compiler, Diagnostic, lower};
 
@@ -163,7 +163,7 @@ impl Session {
         for (_, item) in &kept.items {
             let _ = writeln!(source, "{item}");
         }
-        let _ = writeln!(source, "def {ENTRY}(){returns}:");
+        let _ = writeln!(source, "@export\ndef {ENTRY}(){returns}:");
         for line in run.iter().flat_map(|stmt| stmt.lines()) {
             let _ = writeln!(source, "    {line}");
         }
@@ -312,7 +312,7 @@ fn point_at(text: &str, at: usize, message: &str) -> String {
     let returned = line_code.strip_prefix("return ").and_then(shown);
     let code = returned.or_else(|| shown(line_code)).unwrap_or(line_code);
     let skipped = line.find(code).unwrap_or(0);
-    if code.starts_with(&format!("def {ENTRY}")) {
+    if code.starts_with(&format!("def {ENTRY}")) || code == "@export" {
         return format!("error: {message}");
     }
     let column = text[start..at]
@@ -416,9 +416,7 @@ fn log_line(site: &LogSite, memory: &[u8], at: u32) -> String {
     let message = match &site.message {
         LogValue::Text(text) => text.clone(),
         LogValue::At(offset, ty) => match ty {
-            FieldType::Text { len } => {
-                text(&memory[(at + offset) as usize..][..*len as usize]).into()
-            }
+            Type::Text { len } => text(&memory[(at + offset) as usize..][..*len as usize]).into(),
             ty => logged(ty, memory, at + offset),
         },
     };
@@ -434,23 +432,23 @@ fn log_line(site: &LogSite, memory: &[u8], at: u32) -> String {
 }
 
 /// Formats a value of one of the types that can be logged.
-fn logged(ty: &FieldType, memory: &[u8], at: u32) -> String {
+fn logged(ty: &Type, memory: &[u8], at: u32) -> String {
     match ty {
-        FieldType::Scalar(name) => scalar(name, memory, at).0,
-        FieldType::Bool => scalar("bool", memory, at).0,
-        FieldType::Enum { size, members } => {
+        Type::Scalar(name) => scalar(name, memory, at).0,
+        Type::Bool => scalar("bool", memory, at).0,
+        Type::Enum { size, members } => {
             let bytes: [u8; 8] = read(memory, at);
             let value = u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * size));
             let member = members.iter().find(|(_, other)| *other == value);
             member.map_or(value.to_string(), |(name, _)| name.clone())
         }
-        FieldType::Tensor { element, shape } => {
+        Type::Tensor { element, shape } => {
             let shape: Vec<_> = shape.iter().map(|len| *len as usize).collect();
             let item = |at| scalar(element, memory, at);
             nested(&shape, at, None, &item).0
         }
-        FieldType::Text { len } => quoted(&memory[at as usize..][..*len as usize]),
-        FieldType::Array { .. } | FieldType::Struct { .. } => "?".into(),
+        Type::Text { len } => quoted(&memory[at as usize..][..*len as usize]),
+        _ => "?".into(),
     }
 }
 

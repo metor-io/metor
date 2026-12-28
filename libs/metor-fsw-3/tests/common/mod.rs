@@ -226,12 +226,13 @@ pub fn lang_module() -> &'static [u8] {
     static BUILT: OnceLock<Vec<u8>> = OnceLock::new();
     BUILT.get_or_init(|| {
         let mut compiler = metor_lang::Compiler::default();
+        compiler.set_file("metor.fsw", include_str!("../../src/wasm/lang/fsw.py"));
         for name in ["frames", "systems"] {
             let path = lang_fixture_dir().join("src").join(name);
             let text = std::fs::read_to_string(path.with_extension("py")).expect("reads");
             compiler.set_file(name, text);
         }
-        let module = compiler.compile_systems();
+        let module = compiler.compile_project();
         module.expect("the fixture compiles").wasm.to_vec()
     })
 }

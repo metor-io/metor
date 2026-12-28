@@ -7,13 +7,13 @@ mod common;
 use std::process::Command;
 
 use common::sample;
-use metor_lang::manifest::RAN;
+use metor_lang::native::RAN;
 use metor_lang::native::{Context, DIVIDED_BY_ZERO, OUT_OF_RANGE, STACK_OVERFLOW};
 use metor_lang::{Compiler, Jit, Machine, NativeError, Object};
 
 fn compiler(source: &str) -> Compiler {
     let mut compiler = Compiler::default();
-    compiler.set_file("test", source);
+    compiler.set_file("test", common::exported(source));
     compiler
 }
 
@@ -75,11 +75,11 @@ fn object(compiler: &Compiler, triple: &str) -> Result<Object, NativeError> {
         triple: triple.into(),
         optimize: true,
     };
-    compiler.compile_systems_native(&machine)
+    compiler.compile_project_native(&machine)
 }
 
 fn mode() -> Compiler {
-    let mut compiler = Compiler::default();
+    let mut compiler = common::compiler();
     for name in ["contracts", "mode"] {
         compiler.set_file(name, sample(name));
     }
@@ -105,16 +105,18 @@ fn an_object_becomes_a_library() {
     assert!(cc.status().expect("cc runs").success());
 
     type Params = unsafe extern "C" fn(*mut Context, *mut u8) -> i32;
-    let system = &object.manifest.systems[0];
-    let mut params = vec![0xFF_u8; system.params_size as usize];
+    let system = &object.manifest.functions[0];
+    let mut params = vec![0xFF_u8; system.defaults_size as usize];
     // SAFETY: loading it runs nothing, and this is the function's type.
     unsafe {
         let library = libloading::Library::new(&to).expect("loads");
-        let function = library.get::<Params>(b"mode.params").expect("an export");
+        let function = library
+            .get::<Params>(b"mode.defaults.call")
+            .expect("an export");
         let context = Context::new(&object.manifest, std::ptr::null_mut());
         let mut context = context.expect("nox has them");
         assert_eq!(function(context.enter(), params.as_mut_ptr()), RAN);
-        assert!(library.get::<Params>(b"mode.step").is_ok());
+        assert!(library.get::<Params>(b"mode.invoke").is_ok());
         assert!(library.get::<Params>(b"mode").is_err());
     }
     assert!(params.iter().any(|byte| *byte != 0xFF));

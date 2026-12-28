@@ -15,7 +15,19 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"))
 }
 
-/// The sample's `Deframer`, driven through its exported methods.
+/// Exports the methods of the sample's `Deframer`.
+const EXPORTS: &str = "
+def push(d: Mut[Deframer], data: Slice[u8]) -> bool:
+    return d.push(data)
+
+def advance(d: Mut[Deframer]) -> MessageId | None:
+    return d.advance()
+
+def payload(d: Deframer) -> Slice[u8]:
+    return d.payload()
+";
+
+/// The sample's `Deframer`, driven through functions that a host can call.
 struct Port {
     host: Host,
     this: u32,
@@ -26,7 +38,7 @@ struct Port {
 
 impl Port {
     fn new() -> Port {
-        let mut host = compile(&[("ubx", &sample("ubx"))], "ubx");
+        let mut host = compile(&[("ubx", &(sample("ubx") + EXPORTS))], "ubx");
         let this = host.alloc(4096);
         let input = host.alloc(4096);
         let result = host.alloc(128);
@@ -45,27 +57,27 @@ impl Port {
     fn reset(&mut self) {
         let this = pointer(self.this);
         self.host
-            .call("Deframer.__init__", &[this])
+            .call("ubx.Deframer.__init__", &[this])
             .expect("no trap");
     }
 
     fn push(&mut self, bytes: &[u8]) -> bool {
         self.host.write(self.input, bytes);
         let args = [self.this, self.input, bytes.len() as u32].map(pointer);
-        let result = self.host.call("Deframer.push", &args).expect("no trap");
+        let result = self.host.call("push", &args).expect("no trap");
         result.and_then(|v| v.i32()) == Some(1)
     }
 
     fn next(&mut self) -> Option<(MessageId, Vec<u8>)> {
         let args = [self.result, self.this].map(pointer);
-        self.host.call("Deframer.advance", &args).expect("no trap");
+        self.host.call("advance", &args).expect("no trap");
         let id = self.host.read(self.result, 3);
         if id[2] == 0 {
             return None;
         }
         // An address in machine code differs from one in WASM.
         let args = [self.view, self.this].map(pointer);
-        self.host.call("Deframer.payload", &args).expect("no trap");
+        self.host.call("payload", &args).expect("no trap");
         let view = self.host.read(self.view, 12);
         let payload = self.host.read(word(&view), word(&view[8..]) as usize);
         Some((MessageId::new(id[0], id[1]), payload))

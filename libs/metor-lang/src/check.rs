@@ -15,12 +15,13 @@
 use salsa::Database;
 
 use crate::db::{Def, Instance};
-use crate::entry::{record, step};
-use crate::lower::{default_params, initial_state, lower};
+use crate::describe;
+use crate::entry::{invoke, record};
+use crate::lower::{default_fields, default_params, lower};
 use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind, Function, Local, Note, Op, Place, Scalar, Stmt,
 };
-use crate::types::{Float, signature};
+use crate::types::{Float, Ty, init, signature};
 
 /// What is wrong with a function's MIR, which is a bug in the compiler.
 #[salsa::tracked]
@@ -35,19 +36,27 @@ pub fn fault<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Stri
 /// Only what has no errors is checked, so nothing reported the hidden one.
 const HID: &str = "an error in a constant or a default was not reported";
 
-/// The same for the functions that the compiler writes for a system.
+/// The same for the functions that the compiler writes for one that is exported,
+/// and to make the classes it takes.
 #[salsa::tracked]
-pub fn system_fault<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<String> {
-    let ctx = signature(db, Instance::plain(db, def)).ctx.as_ref();
+pub fn export_fault<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<String> {
+    let instance = Instance::plain(db, def);
     let all = || {
         check(db, default_params(db, def))?;
-        if let Some(state) = ctx.and_then(|ctx| ctx.state) {
-            check(db, initial_state(db, state))?;
+        for param in &signature(db, instance).params {
+            if let Ty::Struct(class) = param.ty
+                && describe::constructor(db, class).is_some()
+            {
+                match init(db, class) {
+                    Some(init) => check(db, default_params(db, init))?,
+                    None => check(db, default_fields(db, class))?,
+                }
+            }
         }
         check(db, &record())?;
         // For each size of pointer.
-        check(db, &step(db, def, 4))?;
-        check(db, &step(db, def, 8))
+        check(db, &invoke(db, instance, 4))?;
+        check(db, &invoke(db, instance, 8))
     };
     all().err()
 }

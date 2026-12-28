@@ -116,6 +116,12 @@ class SystemStatusPort(OutPort[SystemStatus]):
 SystemStatus._port = SystemStatusPort
 
 
+class Gain:
+    def __init__(self, *, gain: float = 2.0, runs: int = 0) -> None:
+        self._params: Mapping[str, object] = {"gain": gain, "runs": runs}
+
+
+
 class Scale(System):
     "Scales each sample.\n\nWaits for the first one."
 
@@ -264,5 +270,35 @@ class Digits(System):
         super().__init__({"imu": imu, "mixed": mixed}, {"base": base, "every": every})
 
     imu: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort
+
+
+class Amplify(System):
+    "Scales each sample by its state's gain, and counts its runs."
+
+    _pack = PACK
+    _ty = "amplify"
+    _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, state: Gain = Gain(), /, *, imu: Sources[Imu] = (), offset: float = 0.0) -> None:
+        super().__init__({"imu": imu}, {**state._params, "offset": offset})
+
+    imu: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort
+
+
+class Stamps(System):
+    "Stamps only one of its frames."
+
+    _pack = PACK
+    _ty = "stamps"
+    _ports = {"a": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, *, imu: Sources[Imu] = ()) -> None:
+        super().__init__({"imu": imu}, {})
+
+    a: ImuPort
     log: OutPort[LogEvent]
     status: SystemStatusPort

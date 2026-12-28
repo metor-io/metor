@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use salsa::{Database, SalsaValue};
 
 use crate::library::Library;
-use crate::syntax::{self, Error, Head, Import, Span, Stmt};
+use crate::syntax::{self, Arg, Decorator, Error, ExprKind, Head, Import, Span, Stmt};
 use crate::types::{Dim, Ty};
 
 /// One module's source.
@@ -238,6 +238,85 @@ pub fn resolve<'db>(db: &'db dyn Database, file: SourceFile, name: String) -> Op
             .copied();
     }
     resolve_local(db, file, name)
+}
+
+/// The tag in `name = export("tag")`, by which a host's module names its own
+/// `@export`.
+pub(crate) fn decorator_tag(head: &Head) -> Option<&str> {
+    let Head::Const { value, .. } = head else {
+        return None;
+    };
+    match &value.kind {
+        ExprKind::Call(func, args) if func.kind == ExprKind::Name("export".into()) => {
+            match &args[..] {
+                [Arg { name: None, value }] => match &value.kind {
+                    ExprKind::Str(tag) => Some(tag),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What a decorator exports a function with, or `None` if it does not.
+fn exported_with(
+    db: &dyn Database,
+    file: SourceFile,
+    decorator: &Decorator,
+) -> Option<Option<String>> {
+    match resolve(db, file, decorator.name.clone()) {
+        Some(def) => decorator_tag(def.head(db)).map(|tag| Some(tag.into())),
+        None => (decorator.name == "export").then(|| decorator.tag.clone()),
+    }
+}
+
+/// Whether a host can call `def`, and what its decorator calls that.
+#[salsa::tracked]
+pub fn export<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Option<String>> {
+    let Head::Function(head) = def.head(db) else {
+        return None;
+    };
+    let mut decorators = head.decorators.iter();
+    decorators.find_map(|decorator| exported_with(db, def.file(db), decorator))
+}
+
+pub(crate) fn is_exported<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
+    export(db, def).is_some()
+}
+
+/// What is wrong with how a function is exported.
+pub(crate) fn export_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
+    let Head::Function(head) = def.head(db) else {
+        return Vec::new();
+    };
+    let mut errors = Vec::new();
+    let mut error = |span, message: &str| {
+        let message = message.into();
+        errors.push(Error { span, message });
+    };
+    for (i, decorator) in head.decorators.iter().enumerate() {
+        if exported_with(db, def.file(db), decorator).is_none() {
+            error(decorator.span, "unknown decorator");
+        } else if i > 0 {
+            error(decorator.span, "this is exported already");
+        }
+    }
+    if !is_exported(db, def) {
+        return errors;
+    }
+    let name = def.name_span(db);
+    if !head.generics.is_empty() {
+        error(name, "a generic function cannot be exported");
+    }
+    if head.external.is_some() {
+        error(name, "an extern function cannot be exported");
+    }
+    if def.name(db) == "heap_base" {
+        error(name, "`heap_base` is a reserved export name");
+    }
+    errors
 }
 
 fn find_file(db: &dyn Database, module: &str) -> Option<SourceFile> {

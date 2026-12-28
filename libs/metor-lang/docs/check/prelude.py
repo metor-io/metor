@@ -86,30 +86,41 @@ class Frame:
         dataclass(kw_only=True)(cls)
 
 
-class Ctx[S = None]:
-    def __init__(self, state=None):
-        self.state = state
-        self.now = 0
+class State:
+    def __init_subclass__(cls):
+        if "__init__" not in vars(cls):
+            dataclass(kw_only=True)(cls)
+
+
+def export(what):
+    return what if callable(what) else export
 
 
 class System:
     def __init__(self, body):
         self.body = body
 
-    def __call__(self, **_):
+    def __call__(self, *_, **__):
         raise TypeError("calling a system builds a node; use `run` to step it")
 
 
-class Run(Ctx):
+class Run:
     def __init__(self, system):
         self.body = system.body
-        kind = next(iter(annotationlib.get_annotations(self.body).values()))
-        while kind is not Ctx and get_origin(kind) is not Ctx:
-            (kind,) = get_args(kind)  # unwraps `Mut[...]`
-        super().__init__(*(state() for state in get_args(kind)))
+        self.now = NAMES["Timestamp"](0)
+        self.state = None
+        self.given = {}
+        for name, kind in annotationlib.get_annotations(self.body).items():
+            while (args_of := get_args(kind)) and get_origin(kind) in (Mut, Own):
+                (kind,) = args_of
+            if kind is NAMES["Timestamp"]:
+                self.given[name] = lambda: self.now
+            elif isinstance(kind, type) and issubclass(kind, State):
+                self.state = kind()
+                self.given[name] = lambda: self.state
 
     def __call__(self, **inputs):
-        return self.body(self, **inputs)
+        return self.body(**{name: get() for name, get in self.given.items()}, **inputs)
 
 
 @dataclass(kw_only=True)
@@ -155,9 +166,9 @@ NAMES = {
     "cross": cross,
     "clamp": lambda x, lo, hi: min(max(x, lo), hi),
     "Frame": Frame,
-    "State": Frame,
-    "Ctx": Ctx,
-    "system": System,
+    "State": State,
+    "Timestamp": _int("Timestamp", -(2**63), 2**63 - 1),
+    "export": export,
 }
 for _name, _value in NAMES.items():
     setattr(builtins, _name, _value)
@@ -165,6 +176,8 @@ for _name, _value in NAMES.items():
 sys.modules["metor"] = types.ModuleType("metor")
 sys.modules["metor.testing"] = types.ModuleType("metor.testing")
 sys.modules["metor.testing"].run = Run
+sys.modules["metor.fsw"] = types.ModuleType("metor.fsw")
+sys.modules["metor.fsw"].system = System
 
 
 class _Coerce(ast.NodeTransformer):

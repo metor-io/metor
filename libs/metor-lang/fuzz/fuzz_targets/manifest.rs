@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+from metor.fsw import system
+
 class Mode(Enum):
     OFF = 0
     ON = 1
@@ -39,7 +41,7 @@ class Count(State):
 
 @system
 def run(
-    ctx: Mut[Ctx[Count]],
+    state: Mut[Count], now: Timestamp,
     out: Mut[Output[Imu, Literal[4]]],
     more: Mut[Output[Imu]],
     *,
@@ -48,20 +50,32 @@ def run(
     all: Mut[Input[Imu]],
     gain: f64 = 2.0,
 ) -> None:
-    ctx.state.n += 1
-    log.info(\"ran\", n=ctx.state.n, gain=gain)
+    state.n += 1
+    log.info(\"ran\", n=state.n, gain=gain)
     out.write(imu)
 
+class Scale(State):
+    by: f64
+
+    def __init__(self, by: f64, *, mode: Mode = Mode.ON) -> None:
+        self.by = by
+
 @system
-def one(ctx: Ctx, *, imu: Imu) -> Imu | None:
+def scale(state: Mut[Scale], *, imu: Imu) -> None:
+    pass
+
+@system
+def one(now: Timestamp, *, imu: Imu) -> Imu | None:
     return copy(imu)
 ";
 
 /// A module without its manifest, and the manifest.
 static PACK: LazyLock<(Vec<u8>, Value)> = LazyLock::new(|| {
     let mut compiler = Compiler::default();
+    let module = include_str!("../../../metor-fsw-3/src/wasm/lang/fsw.py");
+    compiler.set_file("metor.fsw", module);
     compiler.set_file("test", SOURCE);
-    let module = compiler.compile_systems().unwrap_or_else(|errors| panic!("{errors:?}"));
+    let module = compiler.compile_project().unwrap_or_else(|errors| panic!("{errors:?}"));
     let mut bytes = module.wasm[..8].to_vec();
     for payload in wasmparser::Parser::new(0).parse_all(module.wasm) {
         let payload = payload.expect("a module");

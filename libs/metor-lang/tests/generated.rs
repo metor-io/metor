@@ -852,7 +852,7 @@ fn refused_programs_often_break_one() {
     each(400, |seed| {
         let source = generate(seed);
         let mut compiler = Compiler::default();
-        compiler.set_file("test", format!("{PRELUDE}{source}\n"));
+        compiler.set_file("test", common::exported(&(format!("{PRELUDE}{source}\n"))));
         if compiler.check().is_empty() {
             return;
         }
@@ -899,13 +899,13 @@ fn edits_give_what_a_new_compiler_does() {
                 }
             }
             source = lines.join("\n") + "\n";
-            kept.set_file("test", &*source);
+            kept.set_file("test", common::exported(&source));
             // An editor asks for errors alone, which must change nothing.
             if random.chance(30) {
                 kept.check();
             }
             let mut new = Compiler::default();
-            new.set_file("test", &*source);
+            new.set_file("test", common::exported(&source));
             let show = |compiler: &Compiler| match compiler.compile("test") {
                 Ok(module) => Ok((module.wasm.to_vec(), format!("{:?}", module.manifest))),
                 Err(errors) => Err(errors),

@@ -1,14 +1,18 @@
 # TODO
 
-What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what exists.
+What `metor-lang` is missing, as of 2026-12-28. `docs/design.md` describes what exists.
 
 - Items marked **✓** were confirmed by compiling a small program. The rest come from reading the code and docs.
 - Items marked **decide** need a language decision before any code.
 - Sections 1 to 3 are in suggested order.
 
-## 1. Gaps that block ordinary systems
+## 1. metor out of the compiler
 
-None that are known.
+The compiler no longer knows what a system is. It still knows four of metor's classes, and these move to `metor.fsw`, which systems then import them from:
+
+- [ ] `Output`: needs generic classes, whose type arguments are inferred or written, and names with a leading `_` that are private to their module.
+- [ ] `Frame` and `State`: need base classes, with fields and methods.
+- [ ] `Input`: needs classes that hold a borrow, which behave as a `Slice` does.
 
 ## 2. Language
 
@@ -29,7 +33,7 @@ None that are known.
 
 ### Classes and functions
 
-- [ ] ✓ Generic classes and generic `type` aliases.
+- [ ] ✓ Generic `type` aliases.
 - [ ] ✓ Methods on enums.
 - [ ] ✓ Operators on user classes (`__add__` and so on). **decide**
 - [ ] ✓ `assert`. The design's own test sample needs it. **decide:** whether it traps in flight.
@@ -52,7 +56,6 @@ None that are known.
 
 - [ ] **Say where a trap happened.** MIR records no locations, so an index out of range gives no line on either backend. This matters most for debugging in flight.
 - [ ] **Testing.** `metor.testing` and `run` exist only as stubs, ✓ so `test_systems.py` does not compile. It needs an implementation and a command that finds and runs tests.
-- [ ] **Read every sample, not only the newest.** The host latches one per input, so a fast producer loses samples. **decide:** the syntax.
 - [ ] Sequences and async systems. The host runs every dialect system as cyclic.
 - [ ] Device access: capabilities and I/O. Dialect systems declare no `grants`.
 - [ ] Alarms, and message records other than `log`.

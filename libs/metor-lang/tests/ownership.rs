@@ -631,8 +631,8 @@ class Out(Frame):
     n: i32
 
 @system
-def keeps(ctx: Mut[Ctx[Kept]]) -> Out:
-    return Out(n=ctx.state.counter.next())
+def keeps(state: Mut[Kept], now: Timestamp) -> Out:
+    return Out(n=state.counter.next())
 ");
     assert_eq!(int(&mut host, "counted", &[]), Some(7));
     assert_eq!(int(&mut host, "started", &[]), Some(13));

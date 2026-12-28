@@ -2,13 +2,15 @@
 //!
 //! Each compiled function takes a `*mut Context`, an optional output pointer
 //! (for non-void return values), and its arguments, returning
-//! [`RAN`](crate::manifest::RAN) on success or a non-zero trap status code.
-//! Compiled functions never unwind. A top-level function `f` is exported as
-//! `f.call`.
+//! [`RAN`] on success or a non-zero trap status code. Compiled functions never
+//! unwind.
 //!
-//! System entry points `NAME.init`, `NAME.params`, and `NAME.step` take a
-//! `*mut Context` followed by the same parameters as their WebAssembly
-//! counterparts.
+//! Whatever a WebAssembly module exports as `NAME` is `NAME.call` here. For a
+//! host that does not know a function's type when it is built, each one in
+//! [`Manifest::functions`](crate::manifest::Manifest::functions), and each in
+//! [`constructors`](crate::manifest::Manifest::constructors) that has parameters,
+//! is also exported as an [`Invoke`], called `NAME.invoke`. A constructor without
+//! any only takes the memory to fill.
 
 #[cfg(feature = "run")]
 use crate::manifest::Manifest;
@@ -25,6 +27,8 @@ pub const MANIFEST: &str = crate::manifest::SECTION;
 /// for host frames and any Rust/kernel functions reached by the call.
 pub const STACK: usize = 256 * 1024;
 
+/// What a function returns when it ran.
+pub const RAN: i32 = 0;
 /// Trap status: an index or slice length was out of range.
 pub const OUT_OF_RANGE: i32 = 2;
 /// Trap status: integer division or modulo by zero.
@@ -33,8 +37,7 @@ pub const DIVIDED_BY_ZERO: i32 = 3;
 pub const STACK_OVERFLOW: i32 = 4;
 
 /// Returns a human-readable description for a native trap status code, or
-/// `None` for non-trap statuses (such as [`RAN`](crate::manifest::RAN) or
-/// [`WAITING`](crate::manifest::WAITING)).
+/// `None` for any other, such as [`RAN`].
 pub fn describe(status: i32) -> Option<&'static str> {
     match status {
         OUT_OF_RANGE => Some("index or length out of range"),
@@ -43,6 +46,16 @@ pub fn describe(status: i32) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Calls a function, given where to leave its result, and a list with the address
+/// of each argument.
+///
+/// The address of a `Slice` or a `str` is that of its 16 bytes: the address of
+/// its first element, and a `usize` that says how many there are. For the `None`
+/// of an optional argument it is null, and otherwise that of the value. A
+/// constructor's first argument is the memory to fill.
+#[cfg(feature = "run")]
+pub type Invoke = unsafe extern "C" fn(*mut Context, *mut u8, *const *const u8) -> i32;
 
 /// Per-call runtime context shared between host and natively compiled code.
 ///

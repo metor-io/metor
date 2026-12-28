@@ -28,7 +28,7 @@ use std::collections::{BTreeSet, HashMap};
 use salsa::{Database, SalsaValue};
 
 use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
-use crate::db::{Def, GenericArg, Instance, SourceFile, resolve};
+use crate::db::{Def, GenericArg, Instance, SourceFile, decorator_tag, resolve};
 use crate::mir::{Borrow, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{
     self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
@@ -63,29 +63,6 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     let sig = signature(db, instance);
     let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
     lower.generics = instance.names(db);
-    if let Some(ctx) = &sig.ctx {
-        let state = ctx.state.map(|state| (lower.local(Local::Pointer), state));
-        if let Some((_, state)) = state {
-            let size = lower.size(&Ty::Struct(state)).size;
-            lower.borrows.push(if ctx.mutable {
-                Borrow::Exclusive(size)
-            } else {
-                Borrow::Shared(size)
-            });
-        }
-        lower.borrows.push(Borrow::None);
-        let now = lower.local(Local::Scalar(Scalar::I64));
-        lower.ctx = Some(Ctx {
-            name: ctx.name.clone(),
-            state,
-            now,
-            mutable: ctx.mutable,
-            root: ctx.state.map_or(0, |state| {
-                let label = Label::Var(format!("{}.state", ctx.name));
-                lower.root(label, &Ty::Struct(state), RootKind::Borrowed)
-            }),
-        });
-    }
     for param in &sig.params {
         let kind = match lower.scalar_of(&param.ty) {
             Some(scalar) => Local::Scalar(scalar),
@@ -153,34 +130,32 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     lower.finish(params)
 }
 
-/// Lowers a function that writes a `State`'s defaults to its one argument.
+/// Lowers a function that writes the defaults of a class's fields to its one
+/// argument.
 #[salsa::tracked]
-pub fn initial_state<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
+pub fn default_fields<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
     let mut lower = Lower::new(db, def.file(db), Ty::Struct(def));
     lower.construct(def, &[], Span::default(), &Place::local(0));
     lower.finish(1).function
 }
 
-/// The parameters of a system that are not inputs, laid out as a C struct.
+/// Lays the parameters that have defaults out as a C struct. Also gives where
+/// each parameter is in that, if it is there.
 #[salsa::tracked]
-pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'db>>, Layout) {
-    let params = signature(db, Instance::plain(db, def)).params.iter();
-    let params: Vec<_> = params
-        .filter(|param| {
-            let is_port = matches!(param.ty, Ty::Output(..) | Ty::Input(_));
-            !is_port && !types::is_frame(db, &param.ty)
-        })
-        .cloned()
-        .collect();
-    let layout = struct_layout(db, params.iter().map(|param| &param.ty));
-    (params, layout)
+pub fn default_layout<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Option<u32>>, Layout) {
+    let params = &signature(db, Instance::plain(db, def)).params;
+    let there = params.iter().filter(|param| param.default.is_some());
+    let layout = struct_layout(db, there.map(|param| &param.ty));
+    let mut offsets = layout.offsets.iter().copied();
+    let place = |param: &Param<'db>| param.default.as_ref().and_then(|_| offsets.next());
+    (params.iter().map(place).collect(), layout)
 }
 
-/// Lowers a function that writes a system's default parameters to its one
-/// argument.
+/// Lowers a function that writes the defaults of another's parameters to its
+/// one argument.
 #[salsa::tracked]
 pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
-    let (params, layout) = system_params(db, def);
+    let (offsets, layout) = default_layout(db, def);
     // Any type that lives in memory makes local 0 the address to write to.
     let mut lower = Lower::new(
         db,
@@ -188,8 +163,9 @@ pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db
         Ty::Array(Box::new(F64), vec![Dim::Known(1)]),
     );
     lower.borrows = vec![Borrow::Out(layout.size.size)];
-    for (param, offset) in params.iter().zip(&layout.offsets) {
-        if let Some(default) = &param.default {
+    let params = &signature(db, Instance::plain(db, def)).params;
+    for (param, offset) in params.iter().zip(offsets) {
+        if let (Some(default), Some(offset)) = (&param.default, offset) {
             lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
         }
     }
@@ -210,6 +186,7 @@ pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db
 pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
     let mut lower = Lower::new(db, def.file(db), Ty::None);
     match def.head(db) {
+        head if decorator_tag(head).is_some() => return lower.finish(0),
         Head::Const { .. } => {
             lower.constant(def, None, true);
             if lower.circular {
@@ -251,15 +228,6 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
 /// be inside one.
 const MAX_NESTED: usize = 256;
 const MAX_EXPANSIONS: u32 = 4_096;
-
-struct Ctx<'db> {
-    name: String,
-    state: Option<(u32, Def<'db>)>,
-    now: u32,
-    mutable: bool,
-    /// Stands for the state.
-    root: u32,
-}
 
 struct Var<'db> {
     name: String,
@@ -389,13 +357,11 @@ enum Access {
     Write,
     /// It is in this parameter, which is read-only.
     Param(usize),
-    /// It is in the state of a read-only `Ctx`.
-    Ctx,
     /// It is seen through a `Slice`.
     View,
     /// It is in this variable, which a loop lends an element at a time.
     Element(usize),
-    /// It is `ctx.now` or an enum's member.
+    /// It is an enum's member, or `Timestamp.MIN`.
     Attribute(String),
     /// It is a value that nothing names.
     Temp,
@@ -425,7 +391,7 @@ impl Aside<'_> {
 
 const USIZE: Scalar = Scalar::Int(Int::Usize);
 /// Where a view in memory has its length. Its address comes first.
-const VIEW_LEN: u32 = 8;
+pub(crate) const VIEW_LEN: u32 = 8;
 
 struct Lower<'db> {
     db: &'db dyn Database,
@@ -434,7 +400,6 @@ struct Lower<'db> {
     locals: Vec<Local>,
     borrows: Vec<Borrow>,
     vars: Vec<Var<'db>>,
-    ctx: Option<Ctx<'db>>,
     returns: Ty<'db>,
     out: Vec<Stmt<'db>>,
     roots: Vec<Root<'db>>,
@@ -483,7 +448,6 @@ impl<'db> Lower<'db> {
             locals: Vec::new(),
             borrows: Vec::new(),
             vars: Vec::new(),
-            ctx: None,
             returns: returns.clone(),
             out: Vec::new(),
             roots: Vec::new(),
@@ -732,14 +696,12 @@ impl<'db> Lower<'db> {
         let outer = std::mem::replace(&mut self.file, file);
         let vars = std::mem::take(&mut self.vars);
         let generics = std::mem::take(&mut self.generics);
-        let ctx = self.ctx.take();
         let flow = self.flow.clone();
         let errors = self.errors.len();
         let result = f(self);
         self.hid |= self.errors.len() > errors;
         self.errors.truncate(errors);
         self.flow = flow;
-        self.ctx = ctx;
         self.vars = vars;
         self.generics = generics;
         self.file = outer;
@@ -918,10 +880,6 @@ impl<'db> Lower<'db> {
                     }
                 }
             }
-            Access::Ctx => {
-                let name = self.ctx.as_ref().map_or("ctx", |ctx| &ctx.name);
-                format!("`{name}` is a read-only borrow; declare it `Mut[Ctx[..]]`")
-            }
             Access::View => "a `Slice` is read-only".into(),
             Access::Element(var) => {
                 let name = &self.vars[*var].name;
@@ -946,22 +904,6 @@ impl<'db> Lower<'db> {
                 if let Some(value) = self.attribute(base, name, e.span) {
                     let access = Access::Attribute(name.clone());
                     return Loc { value, access };
-                }
-                if let ExprKind::Name(ctx) = &base.kind
-                    && let Some(ctx) = self.ctx.as_ref().filter(|c| c.name == *ctx)
-                    && let Some((state, def)) = ctx.state
-                    && name == "state"
-                {
-                    let path = Some(Path::root(ctx.root));
-                    let place = Place::local(state);
-                    return Loc {
-                        value: Value::memory(Ty::Struct(def), place, path),
-                        access: if ctx.mutable {
-                            Access::Write
-                        } else {
-                            Access::Ctx
-                        },
-                    };
                 }
                 let base = match self.init_field(e) {
                     Some(field) if self.flow.reachable && !self.flow.fields.contains(&field) => {
@@ -1087,28 +1029,21 @@ impl<'db> Lower<'db> {
         Loc { value, access }
     }
 
-    /// Lowers an attribute that is not a field: `ctx.now`, or an enum member.
+    /// Lowers an attribute that is not a field: an enum member, or `Timestamp.MIN`.
     fn attribute(&mut self, base: &syntax::Expr, name: &str, span: Span) -> Option<Value<'db>> {
         let ExprKind::Name(base) = &base.kind else {
             return None;
         };
-        if let Some(ctx) = &self.ctx
-            && ctx.name == *base
-        {
-            return match name {
-                "now" => {
-                    let now = expr(Scalar::I64, M::Load(Place::local(ctx.now)));
-                    Some(Value::scalar(Ty::Timestamp, now))
-                }
-                "state" if ctx.state.is_some() => None,
-                "state" => Some(self.error(span, "this system declares no state")),
-                _ => Some(self.error(span, format!("a `Ctx` has no `{name}`"))),
-            };
-        }
         if self.vars.iter().any(|var| var.name == *base) {
             return None;
         }
-        let def = resolve(self.db, self.file, base.clone())?;
+        let Some(def) = resolve(self.db, self.file, base.clone()) else {
+            let is_min = base == "Timestamp" && name == "MIN";
+            return is_min.then(|| {
+                let min = expr(Scalar::I64, M::Int(i64::MIN.into()));
+                Value::scalar(Ty::Timestamp, min)
+            });
+        };
         if !matches!(def.head(self.db), Head::Class(head) if head.kind == ClassKind::Enum) {
             return None;
         }

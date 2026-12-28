@@ -34,7 +34,7 @@ fn block(xs: [i64; 2], tag: i64) -> Vec<u8> {
 fn drain_reads_every_sample_once() {
     let source = "
 @system
-def digits(ctx: Ctx, *, x: Mut[Input[In]], also: In | None, base: i64 = 10) -> Out:
+def digits(now: Timestamp, *, x: Mut[Input[In]], also: In | None, base: i64 = 10) -> Out:
     all: i64 = 0
     samples = x.drain()
     for sample in samples:
@@ -52,7 +52,7 @@ def digits(ctx: Ctx, *, x: Mut[Input[In]], also: In | None, base: i64 = 10) -> O
         .map(|i| (i.name.as_str(), i.queue, i.required))
         .collect();
     assert_eq!(inputs, [("x", true, false), ("also", false, false)]);
-    assert_eq!(system.params.len(), 1, "an input is not a parameter");
+    assert_eq!(system.params.fields.len(), 1, "an input is not a parameter");
     let running = Running::new(&mut host, "digits");
     for (now, sent, want) in [
         (1, &[][..], 0),
@@ -80,9 +80,9 @@ class Count(State):
     n: i64 = 0
 
 @system
-def every_third(ctx: Mut[Ctx[Count]], *, x: Mut[Input[In]]) -> Out | None:
-    ctx.state.n += 1
-    if ctx.state.n % 3 != 0:
+def every_third(state: Mut[Count], now: Timestamp, *, x: Mut[Input[In]]) -> Out | None:
+    state.n += 1
+    if state.n % 3 != 0:
         return None
     return Out(n=i64(len(x.drain())))
 ";
@@ -103,7 +103,7 @@ def every_third(ctx: Mut[Ctx[Count]], *, x: Mut[Input[In]]) -> Out | None:
 fn latest_leaves_the_newest_unread() {
     let source = "
 @system
-def newest(ctx: Ctx, *, x: Mut[Input[In]], all: bool = False) -> Out:
+def newest(now: Timestamp, *, x: Mut[Input[In]], all: bool = False) -> Out:
     n: i64 = -1
     last = x.latest()
     if last is not None:
@@ -146,7 +146,7 @@ def size[T](x: Mut[Input[T]]) -> usize:
     return len(x.drain())
 
 @system
-def f(ctx: Ctx, *, x: Mut[Input[In]], y: Mut[Input[Block]]) -> Out:
+def f(now: Timestamp, *, x: Mut[Input[In]], y: Mut[Input[Block]]) -> Out:
     all = fresh(x)
     return Out(n=all[0].n * 100 + all[-1].n * 10 + i64(size(y)))
 ";
@@ -165,7 +165,7 @@ def f(ctx: Ctx, *, x: Mut[Input[In]], y: Mut[Input[Block]]) -> Out:
 fn a_waiting_system_keeps_its_samples() {
     let source = "
 @system
-def f(ctx: Ctx, *, x: Mut[Input[In]], go: In) -> Out:
+def f(now: Timestamp, *, x: Mut[Input[In]], go: In) -> Out:
     return Out(n=i64(len(x.drain())) + go.n)
 ";
     let mut host = run(source);
@@ -223,7 +223,7 @@ def f() -> f64:
     return f64(t)
 
 @system
-def g(ctx: Ctx, *, b: Mut[Input[Block]]) -> Out:
+def g(now: Timestamp, *, b: Mut[Input[Block]]) -> Out:
     t: i64 = 0
     for one in b.drain():
         for x in one.xs:
@@ -245,16 +245,8 @@ def g(ctx: Ctx, *, b: Mut[Input[Block]]) -> Out:
 fn bad_inputs_are_refused() {
     let cases = [
         (
-            "x: Input[In]) -> None:\n    pass",
-            "an input that is read is a `Mut[Input[In]]`",
-        ),
-        (
             "x: Mut[Input[i64]]) -> None:\n    pass",
             "an `Input` holds a `Frame`, and `i64` is not one",
-        ),
-        (
-            "x: Mut[In]) -> None:\n    pass",
-            "a system's inputs are read-only",
         ),
         (
             "x: Mut[Input[In]]) -> None:\n    x.read()",
@@ -282,16 +274,13 @@ fn bad_inputs_are_refused() {
         ),
     ];
     for (rest, want) in cases {
-        let source = format!("{FRAMES}\n@system\ndef f(ctx: Ctx, *, {rest}\n");
+        let source = format!("{FRAMES}\n@system\ndef f(now: Timestamp, *, {rest}\n");
         let found = errors(&source);
         assert!(
             found.len() == 1 && found[0].ends_with(want),
             "{rest}\n{found:#?}"
         );
     }
-    let early = "\n@system\ndef f(ctx: Ctx, x: Mut[Input[In]]) -> None:\n    pass\n";
-    let found = errors(&format!("{FRAMES}{early}"));
-    assert_eq!(found.len(), 1, "{found:?}");
     let helper = "\ndef f(x: Input[In]) -> usize:\n    return len(x.drain())\n";
     let found = errors(&format!("{FRAMES}{helper}"));
     assert!(

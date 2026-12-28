@@ -20,7 +20,7 @@ fn main() {
         triple: triple.clone(),
         optimize: true,
     };
-    match compiler.compile_systems_native(&machine) {
+    match compiler.compile_project_native(&machine) {
         Ok(object) => std::fs::write(out, object.bytes).expect("writes"),
         Err(error) => {
             eprintln!("{error}");

@@ -10,19 +10,16 @@ use wasm_encoder::{
 };
 
 use crate::compiler::{Diagnostic, locate};
-use crate::db::{Def, Instance, Project, SourceFile, defs};
-use crate::entry::{LOG_HEADER, LOG_SIZE};
+use crate::db::{Def, Project, SourceFile};
+use crate::describe::log_site;
+use crate::entry::{EntryCode, LOG_HEADER, LOG_SIZE, entries};
 use crate::library::{self, Form, Target};
-use crate::lower::system_params;
-use crate::manifest::{
-    Field, FieldType, Frame, Input, Log, LogSite, Manifest, Output, SECTION, System, VERSION,
-};
-use crate::mir::{Callee, Site};
-use crate::syntax::{ClassKind, Error, Head};
-use crate::types::{Class, Ty, class, is_frame, is_quat, layout, outputs, signature};
+use crate::manifest::{self, Log, LogSite, Manifest, SECTION, VERSION};
+use crate::mir::Callee;
+use crate::syntax::Error;
 use crate::wasm::{
-    CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_params_code, initial_state_code,
-    record_code, step_code,
+    CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_fields_code, default_params_code,
+    record_code,
 };
 
 /// Where libraries' data starts, after the log.
@@ -39,34 +36,33 @@ pub struct Linked {
     pub cramped: Vec<Diagnostic>,
 }
 
-/// Links every function in `file`, and all they call. The project must have
+/// Links what `@export` marks in `file`, and all that calls. The project must have
 /// no errors.
 #[salsa::tracked]
 pub fn link(db: &dyn Database, file: SourceFile) -> Linked {
-    let mut linker = Linker::default();
-    for def in defs(db, file) {
-        if is_system(db, *def) {
-            linker.system(db, *def);
-        } else if let Head::Function(head) = def.head(db)
-            && head.generics.is_empty()
-            && head.external.is_none()
-        {
-            let body = linker.function(db, *def);
-            linker.exports.export(def.name(db), ExportKind::Func, body);
-        }
-    }
-    linker.finish(db)
+    link_files(db, &[file])
 }
 
-/// Links every system in the project, in the order of its files.
+/// Links what `@export` marks in the whole project, in the order of its files.
 #[salsa::tracked]
-pub fn link_systems(db: &dyn Database, project: Project) -> Linked {
+pub fn link_project(db: &dyn Database, project: Project) -> Linked {
+    link_files(db, project.files(db))
+}
+
+fn link_files(db: &dyn Database, files: &[SourceFile]) -> Linked {
     let mut linker = Linker::default();
-    for file in project.files(db) {
-        for def in defs(db, *file).iter().filter(|def| is_system(db, **def)) {
-            linker.system(db, *def);
-        }
+    let entries = entries(db, files);
+    for entry in entries.all {
+        let index = match entry.code {
+            EntryCode::Function(instance) => linker.callee(db, Callee::Def(instance)),
+            EntryCode::Defaults(def) => linker.code(default_params_code(db, def), def),
+            EntryCode::Fields(def) => linker.code(default_fields_code(db, def), def),
+        };
+        let exports = &mut linker.exports;
+        exports.export(&entry.name, ExportKind::Func, index);
     }
+    linker.functions_described = entries.functions;
+    linker.constructors = entries.constructors;
     linker.finish(db)
 }
 
@@ -79,10 +75,6 @@ pub(crate) fn link_body<'db>(db: &'db dyn Database, code: &'db Code<'db>, def: D
     linker.finish(db)
 }
 
-pub(crate) fn is_system<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
-    matches!(def.head(db), Head::Function(head) if head.system)
-}
-
 struct Linker<'db> {
     types: TypeSection,
     type_ids: HashMap<(Vec<Type>, Option<Type>), u32>,
@@ -91,7 +83,8 @@ struct Linker<'db> {
     /// Function bodies by index. Those with code still have gaps to fill.
     bodies: Vec<Body<'db>>,
     placed: HashMap<Callee<'db>, u32>,
-    systems: Vec<System>,
+    functions_described: Vec<manifest::Function>,
+    constructors: Vec<manifest::Function>,
     sites: Vec<LogSite>,
     /// Functions that a pointer can call, in the order of the table. Null is 0.
     pointers: Vec<u32>,
@@ -114,7 +107,8 @@ impl Default for Linker<'_> {
             exports: ExportSection::new(),
             bodies: Vec::new(),
             placed: HashMap::new(),
-            systems: Vec::new(),
+            functions_described: Vec::new(),
+            constructors: Vec::new(),
             sites: Vec::new(),
             pointers: Vec::new(),
             data: Vec::new(),
@@ -157,10 +151,6 @@ impl<'db> Linker<'db> {
 
     fn code(&mut self, code: &'db Code<'db>, def: Def<'db>) -> u32 {
         self.place(code.params.clone(), code.result, Body::Code(code, def))
-    }
-
-    fn function(&mut self, db: &'db dyn Database, def: Def<'db>) -> u32 {
-        self.callee(db, Callee::Def(Instance::plain(db, def)))
     }
 
     fn callee(&mut self, db: &'db dyn Database, callee: Callee<'db>) -> u32 {
@@ -238,31 +228,6 @@ impl<'db> Linker<'db> {
         self.constant_addresses.insert(bytes, address);
         self.constants.push((bytes, address));
         address
-    }
-
-    /// Describes a system, and exports what a host needs to run a system: `NAME.init(state)`,
-    /// `NAME.params(params)`, and `NAME.step`.
-    fn system(&mut self, db: &'db dyn Database, def: Def<'db>) {
-        self.systems.push(system(db, def));
-        let name = def.name(db);
-        let export = |linker: &mut Self, what: &str, index| {
-            let name = format!("{name}.{what}");
-            linker.exports.export(&name, ExportKind::Func, index);
-        };
-        let params = self.code(default_params_code(db, def), def);
-        export(self, "params", params);
-        let state = signature(db, Instance::plain(db, def))
-            .ctx
-            .as_ref()
-            .and_then(|ctx| ctx.state);
-        if let Some(state) = state
-            && layout(db, state).size.size > 0
-        {
-            let init = self.code(initial_state_code(db, state), state);
-            export(self, "init", init);
-        }
-        let step = self.code(step_code(db, def), def);
-        export(self, "step", step);
     }
 
     fn finish(mut self, db: &'db dyn Database) -> Linked {
@@ -390,7 +355,8 @@ impl<'db> Linker<'db> {
         };
         let manifest = Manifest {
             version: VERSION,
-            systems: self.systems,
+            functions: self.functions_described,
+            constructors: self.constructors,
             log: (!log.sites.is_empty()).then_some(log),
             kernels: Vec::new(),
         };
@@ -423,136 +389,4 @@ fn too_large<'db>(db: &'db dyn Database, def: Def<'db>, frame: u32) -> Diagnosti
 
 fn fill(bytes: &mut [u8], gap: usize, form: Form, index: u32) {
     form.write(&mut bytes[gap..gap + CALL_GAP], index);
-}
-
-pub(crate) fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -> LogSite {
-    let file = def.file(db);
-    let at = (def.start(db) + site.span.start) as usize;
-    let before = file.text(db).get(..at).unwrap_or_default();
-    LogSite {
-        level: site.level,
-        message: site.message.clone(),
-        file: format!("{}.py", file.name(db)),
-        line: before.matches('\n').count() as u32 + 1,
-        size: site.size,
-        fields: site.fields.clone(),
-    }
-}
-
-/// Describes a system.
-pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
-    let sig = signature(db, Instance::plain(db, def));
-    let inputs = sig
-        .params
-        .iter()
-        .filter(|param| is_frame(db, &param.ty) || matches!(param.ty, Ty::Input(_)));
-    let state = sig.ctx.as_ref().and_then(|ctx| ctx.state);
-    let (params, params_layout) = system_params(db, def);
-    let fields = params.iter().zip(&params_layout.offsets);
-    System {
-        name: def.name(db).into(),
-        doc: def.doc(db).into(),
-        inputs: inputs
-            .map(|param| Input {
-                name: param.name.clone(),
-                required: !matches!(param.ty, Ty::Option(_) | Ty::Input(_)),
-                queue: matches!(param.ty, Ty::Input(_)),
-                frame: frame(db, &param.ty),
-            })
-            .collect(),
-        outputs: outputs(db, sig)
-            .into_iter()
-            .map(|output| Output {
-                name: output.name.map(String::from),
-                depth: output.depth,
-                frame: frame(db, output.frame),
-            })
-            .collect(),
-        state_size: state.map_or(0, |state| layout(db, state).size.size),
-        params_size: params_layout.size.size,
-        params: fields
-            .map(|(param, offset)| Field {
-                name: param.name.clone(),
-                offset: *offset,
-                ty: field_type(db, &param.ty),
-                required: param.default.is_none(),
-            })
-            .collect(),
-    }
-}
-
-/// Describes the frame in `ty`: a frame, an optional one, or an input's.
-fn frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Frame {
-    match ty {
-        Ty::Option(inner) | Ty::Input(inner) => frame(db, inner),
-        Ty::Struct(def) => {
-            let layout = layout(db, *def);
-            Frame {
-                name: def.name(db).into(),
-                size: layout.size.size,
-                align: layout.size.align,
-                fields: fields(db, class(db, *def), &layout.offsets),
-            }
-        }
-        _ => Frame::default(),
-    }
-}
-
-fn fields<'db>(db: &'db dyn Database, class: &Class<'db>, offsets: &[u32]) -> Vec<Field> {
-    let fields = class.fields.iter().zip(offsets);
-    fields
-        .map(|(field, offset)| Field {
-            name: field.name.clone(),
-            offset: *offset,
-            ty: field_type(db, &field.ty),
-            required: field.default.is_none() && class.kind != ClassKind::Frame,
-        })
-        .collect()
-}
-
-pub(crate) fn field_type<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> FieldType {
-    match ty {
-        Ty::Bool => FieldType::Bool,
-        Ty::Array(element, dims) => {
-            let shape = dims.iter().map(|dim| dim.known().unwrap_or(1));
-            if element.is_number() {
-                return FieldType::Tensor {
-                    element: element.display(db),
-                    shape: shape.collect(),
-                };
-            }
-            shape
-                .rev()
-                .fold(field_type(db, element), |element, len| FieldType::Array {
-                    element: Box::new(element),
-                    len,
-                })
-        }
-        Ty::FrameStr(len) => FieldType::Text {
-            len: len.known().unwrap_or(1),
-        },
-        // One component, as nox's `Quaternion` is in a Rust frame.
-        Ty::Struct(def) if is_quat(db, *def) => FieldType::Tensor {
-            element: "f64".into(),
-            shape: vec![4],
-        },
-        Ty::Enum(def) => {
-            let class = class(db, *def);
-            FieldType::Enum {
-                size: class.repr().bits() / 8,
-                members: class
-                    .members
-                    .iter()
-                    .map(|(name, value)| (name.clone(), *value as u64))
-                    .collect(),
-            }
-        }
-        Ty::Struct(def) => FieldType::Struct {
-            size: layout(db, *def).size.size,
-            fields: fields(db, class(db, *def), &layout(db, *def).offsets),
-        },
-        // Rust and telemetry see the microseconds.
-        Ty::Duration => FieldType::Scalar("i64".into()),
-        ty => FieldType::Scalar(ty.display(db)),
-    }
 }

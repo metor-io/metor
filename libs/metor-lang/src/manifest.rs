@@ -3,24 +3,23 @@
 use serde::{Deserialize, Serialize};
 
 /// The custom section that holds a module's [`Manifest`] as JSON.
-pub const SECTION: &str = "metor.manifest";
+pub const SECTION: &str = "lang.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
-/// What `step` returns when it ran.
-pub const RAN: i32 = 0;
-/// What `step` returns when a required input has no sample yet.
-pub const WAITING: i32 = 1;
-
-/// Metadata embedded in a compiled module describing its systems, log buffer,
-/// and required native kernels.
+/// Metadata embedded in a compiled module describing what a host can call, the
+/// log buffer, and required native kernels.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct Manifest {
     /// Format version matching [`VERSION`].
     pub version: u32,
-    pub systems: Vec<System>,
+    /// What `@export` marks, in the order of the files and then of the source.
+    pub functions: Vec<Function>,
+    /// How to make each class that one of the `functions` takes, unless one of
+    /// its fields has no default and it has no `__init__`.
+    pub constructors: Vec<Function>,
     /// Absent if nothing in the module logs.
     pub log: Option<Log>,
     /// Built-in `nox` kernel names required by native machine code via
@@ -34,7 +33,8 @@ impl Default for Manifest {
     fn default() -> Self {
         Self {
             version: VERSION,
-            systems: Vec::new(),
+            functions: Vec::new(),
+            constructors: Vec::new(),
             log: None,
             kernels: Vec::new(),
         }
@@ -81,7 +81,7 @@ pub enum LogValue {
     /// The same in every record.
     Text(String),
     /// A `ty` this many bytes into the record.
-    At(u32, FieldType),
+    At(u32, Type),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,92 +93,111 @@ pub enum Level {
     Error,
 }
 
-/// A system, whose entry points are exported as `NAME.init`, `NAME.params`,
-/// and `NAME.step`.
+/// A function that a host can call.
+///
+/// Its parameters are passed directly. A number, a `bool`, an enum, a
+/// `Timestamp`, and a `Duration` are passed by value. A [`Slice`](Type::Slice)
+/// and a [`Str`](Type::Str) are two arguments, the address of the first element
+/// and a `usize` that says how many there are. All else is one address, which is
+/// null for the `None` of an [`Option`](Type::Option). A result that is not
+/// passed by value goes to an address that comes before the parameters.
+///
+/// A WebAssembly module exports a function as its `name`. Machine code exports
+/// it as `NAME.call`, and [`native`](crate::native) says what else is passed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
-pub struct System {
+pub struct Function {
+    /// A constructor is called `module.Class.__init__`, and takes the address
+    /// of the memory to fill before its parameters.
     pub name: String,
+    /// What the host's own decorator says, as in `system = export("system")`.
+    pub tag: Option<String>,
     /// Its docstring, or empty.
     pub doc: String,
-    /// In the order `step` takes their addresses.
-    pub inputs: Vec<Input>,
-    /// In the order `step` takes their addresses.
-    pub outputs: Vec<Output>,
-    /// Zero if the system has no state, and then there is no `NAME.init`.
-    pub state_size: u32,
-    pub params_size: u32,
-    pub params: Vec<Field>,
+    pub at: Location,
+    pub params: Vec<Param>,
+    /// Bytes that `NAME.defaults` fills with the parameters' defaults, given
+    /// their address. There is no such function if this is 0.
+    pub defaults_size: u32,
+    pub returns: Type,
+    /// Bytes of the result.
+    pub returns_size: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Where something is in the source, for messages about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
-pub struct Input {
-    pub name: String,
-    /// The system does not run until this has a sample.
-    pub required: bool,
-    /// The system reads every sample, so `step` takes the address of a
-    /// [`QUEUE_SIZE`] block instead of a sample's.
-    pub queue: bool,
-    pub frame: Frame,
+pub struct Location {
+    /// With its extension.
+    pub file: String,
+    /// From 1.
+    pub line: u32,
+    /// From 1, in bytes.
+    pub column: u32,
 }
 
-/// Bytes of what `step` takes for an input that reads every sample: the address
-/// of the first unread one, and two `u32`s.
-///
-/// The first, at [`QUEUE_COUNT`], is how many there are, oldest first. The
-/// second, at [`QUEUE_READ`], is how many of them the system has read. The host
-/// sets that to 0, and keeps the rest for the next step.
-pub const QUEUE_SIZE: u32 = 16;
-pub const QUEUE_COUNT: u32 = 8;
-pub const QUEUE_READ: u32 = 12;
-
-/// Frames that a step leaves for the host to publish.
-///
-/// `step` takes the address of two `u32`s, how many frames it wrote and how
-/// many did not fit, and then space for `depth` frames, starting
-/// [`frames_at`](Output::frames_at) bytes in. It sets both counts to 0 first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
-pub struct Output {
-    /// Absent if the system returns the frame. The port is then named after it.
-    pub name: Option<String>,
-    /// How many frames one step can write.
-    pub depth: u32,
-    pub frame: Frame,
-}
-
-impl Output {
-    /// Bytes before the first frame.
-    pub fn frames_at(&self) -> u32 {
-        self.frame.align.max(8)
-    }
-
-    /// Bytes that `step` needs for this, unless that is too many.
-    pub fn size(&self) -> Option<u32> {
-        let frames = self.frame.size.checked_mul(self.depth)?;
-        frames.checked_add(self.frames_at())
+impl std::fmt::Display for Location {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.file, self.line, self.column)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
-pub struct Frame {
+pub struct Param {
     pub name: String,
+    pub at: Location,
+    pub mode: Mode,
+    /// Whether it comes before a `/`.
+    pub positional_only: bool,
+    /// Whether it comes after a `*`.
+    pub keyword_only: bool,
+    pub ty: Type,
+    /// Bytes of its value.
+    pub size: u32,
+    pub align: u32,
+    /// Where its default is in what `NAME.defaults` fills, if it has one.
+    pub default: Option<u32>,
+}
+
+/// What a function may do with an argument that is passed as an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum Mode {
+    /// Only read it.
+    Read,
+    /// `Mut[T]`: change it.
+    Mut,
+    /// `Own[T]`: leave anything there, so nothing can use it again.
+    Own,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Class {
+    /// With its module, as in `frames.Imu`.
+    pub name: String,
+    /// What each of its type parameters is.
+    pub args: Vec<ClassArg>,
+    /// The names of the class it extends, of the one that extends, and so on.
+    pub bases: Vec<String>,
     pub size: u32,
     pub align: u32,
     pub fields: Vec<Field>,
 }
 
-impl Default for Frame {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            size: 0,
-            align: 1,
-            fields: Vec::new(),
-        }
+impl Class {
+    /// Its name without the module.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit('.').next().unwrap_or_default()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum ClassArg {
+    Type(Type),
+    Size(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,25 +205,28 @@ impl Default for Frame {
 pub struct Field {
     pub name: String,
     pub offset: u32,
-    pub ty: FieldType,
-    /// Has no default, so the host must write it.
+    pub ty: Type,
+    /// Has no default, so whoever makes one must write it.
     pub required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
-pub enum FieldType {
-    /// A number or a `Timestamp`, by name.
+pub enum Type {
+    /// Only what a function returns can be this.
+    None,
+    /// A number or a `Timestamp`, by name. A `Duration` is the `i64` of its
+    /// microseconds.
     Scalar(String),
     Bool,
-    /// Numbers that telemetry shows as one value. `element` names the
-    /// type of number.
+    /// Numbers that belong together. `element` names the type of number. A
+    /// `Quat` is one too.
     Tensor {
         element: String,
         shape: Vec<u32>,
     },
     Array {
-        element: Box<FieldType>,
+        element: Box<Type>,
         len: u32,
     },
     /// UTF-8 in `len` bytes, the last of which is a NUL, and so is all after
@@ -218,8 +240,41 @@ pub enum FieldType {
         size: u32,
         members: Vec<(String, u64)>,
     },
-    Struct {
+    Class(Class),
+    /// The value, and then a byte that is 1 if it is there.
+    Option(Box<Type>),
+    /// The value, and then at `tag` a byte with the index of its type.
+    Union {
+        members: Vec<Type>,
+        tag: u32,
         size: u32,
-        fields: Vec<Field>,
     },
+    /// A `u32` that says how many elements there are, and then room for `len`
+    /// of them.
+    List {
+        element: Box<Type>,
+        len: u32,
+        size: u32,
+    },
+    /// Its items, and where each is.
+    Tuple {
+        items: Vec<(u32, Type)>,
+        size: u32,
+    },
+    /// The address of elements that something else holds, and at 8 how many.
+    Slice(Box<Type>),
+    /// The same for the bytes of UTF-8 text.
+    Str,
+    /// A class inside its own description, which a [`Slice`](Type::Slice) of it
+    /// leads to.
+    Named(String),
 }
+
+/// Bytes of an `Input`: the address of the first sample, and two `u32`s, how
+/// many there are and how many of them were read.
+#[doc(hidden)]
+pub const QUEUE_SIZE: u32 = 16;
+#[doc(hidden)]
+pub const QUEUE_COUNT: u32 = 8;
+#[doc(hidden)]
+pub const QUEUE_READ: u32 = 12;

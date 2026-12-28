@@ -8,30 +8,30 @@ mod frame;
 mod logs;
 mod native;
 mod step;
+pub(crate) mod system;
 #[cfg(test)]
 mod tests;
 mod value;
 
 use libloading::Library;
-use metor_lang::manifest::{Manifest, SECTION, System, VERSION};
+use metor_lang::manifest::{Manifest, SECTION, VERSION};
 use std::sync::Arc;
-use wasmi::{
-    Instance as WasmInstance, Memory, Store, StoreLimits, TypedFunc, WasmParams, WasmResults,
-};
+use wasmi::{Func, Instance as WasmInstance, Memory, Store, StoreLimits, Val, ValType};
 
 use crate::coordinator::{MakeError, Step, SystemKind};
 use crate::def::{DefCx, DefError};
 use crate::dl::{InstanceRings, PackError};
 use crate::fn_system::LOG_PORT;
-use crate::pack::def::{Instance, PackDef, PackSystemDef};
+use crate::pack::def::{Instance, PackDef, PackStateDef, PackSystemDef};
 use crate::port::Output;
 use crate::system::{PortDef, SystemDef};
 
 use self::frame::PortFrame;
 use self::logs::Logs;
 use self::native::Native;
-use self::step::{Failure, LangStep, StepArgs, queue_blocks};
-use super::guest::{Guest, GuestMemory, Module, PAGE, WasmError, call};
+use self::step::{By, Call, Failure, LangStep, Passed, alloc_params, blocks, check_functions};
+use self::system::System;
+use super::guest::{Guest, GuestMemory, Module, PAGE, WasmError, call, call_any};
 use super::pack::Limits;
 use super::{DEFAULT_FUEL, DEFAULT_MEMORY, DEFAULT_SETUP_FUEL};
 
@@ -45,6 +45,7 @@ const BLOCK_ALIGN: u32 = 16;
 pub struct LangPack {
     code: Code,
     manifest: Manifest,
+    systems: Vec<System>,
     logs: Option<Logs>,
     def: PackDef,
 }
@@ -119,6 +120,8 @@ impl LangPack {
                 expected: VERSION,
             });
         }
+        let systems = system::systems(&manifest);
+        let systems = systems.map_err(|refusal| WasmError::Manifest(refusal.to_string()))?;
         // Validate the log section before executing any guest setup code.
         let logs = manifest
             .log
@@ -131,13 +134,13 @@ impl LangPack {
                 Code::Library(_) => Logs::at_start(log),
             })
             .transpose()?;
-        let defs = manifest.systems.iter().map(|system| match &code {
+        let defs = systems.iter().map(|system| match &code {
             Code::Module { module, memory, .. } => {
                 describe(LangGuest::new(module, *memory, DEFAULT_SETUP_FUEL)?, system)
             }
             // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
             Code::Library(library) => describe(
-                unsafe { Native::new(library, &manifest, system, &[])? },
+                unsafe { Native::new(library, &manifest, blocks(system, None, Native::SLOT))? },
                 system,
             ),
         });
@@ -148,6 +151,7 @@ impl LangPack {
             logs,
             code,
             manifest,
+            systems,
             def,
         })
     }
@@ -189,10 +193,9 @@ impl LangPack {
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
             Code::Library(library) => {
-                let queues = queue_blocks(system, &rings)
-                    .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
+                let blocks = blocks(system, Some(&rings), Native::SLOT);
                 // SAFETY: `Code::Library` is only constructed in `unsafe fn from_library`.
-                let guest = unsafe { Native::new(library, &self.manifest, system, &queues) };
+                let guest = unsafe { Native::new(library, &self.manifest, blocks) };
                 let guest = guest.map_err(PackError::from)?;
                 Box::new(LangStep::new(system, params, instance, rings, guest, logs)?)
             }
@@ -200,10 +203,7 @@ impl LangPack {
     }
 
     fn system(&self, ty: &str) -> Option<&System> {
-        self.manifest
-            .systems
-            .iter()
-            .find(|system| system.name == ty)
+        self.systems.iter().find(|system| system.name == ty)
     }
 }
 
@@ -222,13 +222,12 @@ fn system_def(system: &System, cx: &DefCx<'_>) -> Result<SystemDef, WasmError> {
     for output in &system.outputs {
         let frame = PortFrame::new(&output.frame)?;
         let name = output.name.as_deref().unwrap_or(frame.record());
-        let taken = outputs.iter().any(|port| port.name == name);
-        if taken || matches!(name, "" | "log" | "status") {
-            let message = format!("output `{name}` has an invalid, reserved, or repeated name");
+        if outputs.iter().any(|port| port.name == name) {
+            let message = format!("two outputs are named `{name}`");
             return Err(WasmError::Manifest(message));
         }
-        if output.depth == 0 {
-            let message = format!("output `{name}` has no room for a frame");
+        if !output.fits() {
+            let message = format!("output `{name}` has no room for its frames");
             return Err(WasmError::Manifest(message));
         }
         outputs.push(PortDef {
@@ -251,39 +250,47 @@ fn system_def(system: &System, cx: &DefCx<'_>) -> Result<SystemDef, WasmError> {
 ///
 /// Addresses are offsets into that memory.
 trait Machine {
-    type Step: Copy;
+    /// A function that a [`Call`] runs.
+    type Func;
 
-    /// Bytes of an address in a table.
-    const ADDRESS: u32;
+    /// Bytes that a [`Call`] needs for each of its arguments.
+    const SLOT: u32;
 
     /// Reserves `len` zeroed bytes.
     fn alloc(&mut self, len: u32) -> Result<u32, WasmError>;
     fn write(&mut self, at: u32, bytes: &[u8]) -> Result<(), WasmError>;
     fn bytes(&self, at: u32, len: usize) -> Result<&[u8], WasmError>;
-    /// Writes the address of `to` to `slot` in a pointer table.
+    /// Writes the address of `to` to `slot`.
     fn write_address(&mut self, slot: u32, to: u32) -> Result<(), WasmError>;
-    /// Invokes entry point `what` to initialize the block at `at`.
-    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError>;
-    fn step(&self, system: &System) -> Result<Self::Step, WasmError>;
-    /// Runs a step, and returns its status.
-    fn run(&mut self, step: Self::Step, args: StepArgs) -> Result<i32, Failure>;
-
-    /// Reserves `len` bytes and invokes entry point `what` to initialize them.
-    fn alloc_initialized(
-        &mut self,
-        system: &System,
-        what: &str,
-        len: u32,
-    ) -> Result<u32, PackError> {
-        let at = self.alloc(len)?;
-        self.call_initializer(system, what, at)?;
-        Ok(at)
-    }
+    /// Has `name`, which writes defaults or makes a class from no parameters, fill
+    /// the block at `at`.
+    fn fill(&mut self, name: &str, at: u32) -> Result<(), PackError>;
+    /// Finds the function `name`, which takes these arguments.
+    fn func(&mut self, name: &str, returns: bool, args: &[Passed])
+    -> Result<Self::Func, WasmError>;
+    /// Calls a function. One that is part of setting up can take longer.
+    fn run(&mut self, call: &Call<Self::Func>, setup: bool) -> Result<(), Failure>;
 }
 
 fn describe(mut machine: impl Machine, system: &System) -> Result<PackSystemDef, PackError> {
-    let at = machine.alloc_initialized(system, "params", system.params_size)?;
-    let defaults = machine.bytes(at, system.params_size as usize)?;
+    check_functions(&mut machine, system)?;
+    let mut schemas = Vec::new();
+    let state = system.state.as_ref();
+    let state_params = state.map(|state| (&state.constructor, &state.params));
+    for (name, params) in state_params
+        .into_iter()
+        .chain([(&system.name, &system.params)])
+    {
+        // Before anything is laid out by it.
+        if !value::fits(&params.fields, params.size) {
+            let message = format!("the parameters of `{name}` have a bad layout");
+            return Err(WasmError::Manifest(message).into());
+        }
+        let at = alloc_params(&mut machine, name, params)?;
+        let defaults = machine.bytes(at, params.size as usize)?;
+        schemas.push((&params.fields[..], defaults.to_vec()));
+    }
+    let state = state.filter(|state| !state.params.fields.is_empty());
     Ok(PackSystemDef {
         ty: system.name.clone(),
         kind: SystemKind::Cyclic,
@@ -291,7 +298,11 @@ fn describe(mut machine: impl Machine, system: &System) -> Result<PackSystemDef,
         takes_inputs: false,
         takes_outputs: false,
         doc: system.doc.clone().into(),
-        params: value::schema(&system.params, defaults)?,
+        params: value::schema(&schemas)?,
+        state: state.map(|state| PackStateDef {
+            ty: state.name.clone(),
+            params: state.params.fields.iter().map(|f| f.name.clone()).collect(),
+        }),
     })
 }
 
@@ -305,6 +316,8 @@ struct LangGuest {
     next: u32,
     /// What each step can use.
     fuel: u64,
+    /// The arguments of the last call, kept so that a step allocates nothing.
+    vals: Vec<Val>,
     _backing: GuestMemory,
 }
 
@@ -327,27 +340,43 @@ impl LangGuest {
             memory: inst.memory,
             instance: inst.instance,
             fuel,
+            vals: Vec::new(),
             _backing: inst.backing,
         })
     }
 
-    /// Resolves the entry point `what` of `system`.
-    fn entry<P: WasmParams, R: WasmResults>(
-        &self,
-        system: &System,
-        what: &str,
-    ) -> Result<TypedFunc<P, R>, WasmError> {
-        let name = format!("{}.{what}", system.name);
-        let func = self.instance.get_func(&self.store, &name);
-        func.and_then(|func| func.typed(&self.store).ok())
-            .ok_or_else(|| WasmError::Manifest(format!("the module has no `{name}` to match")))
+    /// Reads the number at `at` as WebAssembly passes it.
+    fn val(&self, Passed { at, by }: Passed) -> Result<Val, WasmError> {
+        let Some(at) = at else {
+            return Ok(Val::I32(0));
+        };
+        let low = |len: u32| {
+            let mut bits = [0; 8];
+            bits[..len as usize].copy_from_slice(self.bytes(at, len as usize)?);
+            Ok::<_, WasmError>(u64::from_le_bytes(bits))
+        };
+        Ok(match by {
+            By::Address => Val::I32(at.cast_signed()),
+            By::Unsigned(len) => Val::I32(low(len)? as i32),
+            By::Signed(len) => {
+                let unused = 32 - 8 * len;
+                Val::I32(((low(len)? as i32) << unused) >> unused)
+            }
+            By::I64 => Val::I64(low(8)?.cast_signed()),
+            By::F32 => Val::F32(f32::from_bits(low(4)? as u32).into()),
+            By::F64 => Val::F64(f64::from_bits(low(8)?).into()),
+        })
     }
 }
 
-impl Machine for LangGuest {
-    type Step = TypedFunc<StepArgs, i32>;
+fn no_match(name: &str) -> WasmError {
+    WasmError::Manifest(format!("the module has no `{name}` to match"))
+}
 
-    const ADDRESS: u32 = 4;
+impl Machine for LangGuest {
+    type Func = Func;
+
+    const SLOT: u32 = 0;
 
     /// Grows the memory if needed.
     fn alloc(&mut self, len: u32) -> Result<u32, WasmError> {
@@ -396,16 +425,39 @@ impl Machine for LangGuest {
         self.write(slot, &to.to_le_bytes())
     }
 
-    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
-        let fill: TypedFunc<u32, ()> = self.entry(system, what)?;
+    fn fill(&mut self, name: &str, at: u32) -> Result<(), PackError> {
+        let fill = self.instance.get_func(&self.store, name);
+        let fill = fill.and_then(|func| func.typed::<u32, ()>(&self.store).ok());
+        let fill = fill.ok_or_else(|| no_match(name))?;
         Ok(call(&mut self.store, fill, at, DEFAULT_SETUP_FUEL)?)
     }
 
-    fn step(&self, system: &System) -> Result<Self::Step, WasmError> {
-        self.entry(system, "step")
+    fn func(&mut self, name: &str, returns: bool, args: &[Passed]) -> Result<Func, WasmError> {
+        self.vals.reserve(1 + args.len());
+        let found = self.instance.get_func(&self.store, name);
+        let found = found.ok_or_else(|| no_match(name))?;
+        let args = args.iter().map(|arg| match arg.by {
+            By::Address | By::Unsigned(_) | By::Signed(_) => ValType::I32,
+            By::I64 => ValType::I64,
+            By::F32 => ValType::F32,
+            By::F64 => ValType::F64,
+        });
+        let wanted = returns.then_some(ValType::I32).into_iter().chain(args);
+        let ty = found.ty(&self.store);
+        let same = ty.params().iter().copied().eq(wanted) && ty.results().is_empty();
+        same.then_some(found).ok_or_else(|| no_match(name))
     }
 
-    fn run(&mut self, step: Self::Step, args: StepArgs) -> Result<i32, Failure> {
-        Ok(call(&mut self.store, step, args, self.fuel)?)
+    fn run(&mut self, call: &Call<Func>, setup: bool) -> Result<(), Failure> {
+        let mut vals = core::mem::take(&mut self.vals);
+        vals.clear();
+        vals.extend(call.result.map(|at| Val::I32(at.cast_signed())));
+        for arg in &call.args {
+            vals.push(self.val(*arg)?);
+        }
+        let fuel = if setup { DEFAULT_SETUP_FUEL } else { self.fuel };
+        let ran = call_any(&mut self.store, call.func, &vals, fuel);
+        self.vals = vals;
+        Ok(ran?)
     }
 }

@@ -161,10 +161,6 @@ impl<'db> Lower<'db> {
                 );
             }
         };
-        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
-            self.error(target.span, format!("`{name}` cannot be assigned"));
-            return;
-        }
         let declared =
             ty.map(|ty| read_type(self.db, self.file, &self.generics, ty, &mut self.errors));
         let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
@@ -341,10 +337,6 @@ impl<'db> Lower<'db> {
         value: Value<'db>,
         value_span: Span,
     ) {
-        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
-            self.error(span, format!("`{name}` cannot be assigned"));
-            return;
-        }
         let Some(var) = self.vars.iter().position(|var| var.name == *name) else {
             return self.declare_value(name, span, declared, value, value_span);
         };
@@ -395,10 +387,6 @@ impl<'db> Lower<'db> {
         place: Place,
         from: u32,
     ) {
-        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
-            self.error(span, format!("`{name}` cannot be assigned"));
-            return;
-        }
         let (local, root) = match self.vars.iter().position(|var| var.name == *name) {
             Some(var) if self.lends_element(var) && self.vars[var].ty == ty => {
                 self.flow.assigned.insert(var);
@@ -492,10 +480,6 @@ impl<'db> Lower<'db> {
         };
         let span = ty.span;
         let ty = read_type(self.db, self.file, &self.generics, ty, &mut self.errors);
-        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == *name) {
-            self.error(target.span, format!("`{name}` cannot be assigned"));
-            return;
-        }
         if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
             // As in Python, this changes nothing.
             let known = self.vars[var].ty.clone();

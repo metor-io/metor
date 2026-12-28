@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use salsa::{Durability, SalsaValue, Setter};
 
-use crate::db::{Def, Instance, Project, SourceFile, defs, import_errors, items};
+use crate::db::{
+    Def, Instance, Project, SourceFile, defs, export_errors, import_errors, is_exported, items,
+};
 use crate::library::{Library, NOX};
 use crate::link::{self, Linked};
 #[cfg(feature = "native")]
@@ -334,8 +336,8 @@ impl Compiler {
                     && head.external.is_none()
                 {
                     faults.push((*def, check::fault(db, Instance::plain(db, *def))));
-                    if link::is_system(db, *def) {
-                        faults.push((*def, check::system_fault(db, *def)));
+                    if is_exported(db, *def) {
+                        faults.push((*def, check::export_fault(db, *def)));
                     }
                 }
             }
@@ -393,10 +395,10 @@ impl Compiler {
         Ok(file)
     }
 
-    fn check_systems(&self) -> Result<(), Vec<Diagnostic>> {
+    fn check_project(&self) -> Result<(), Vec<Diagnostic>> {
         let mut errors = self.check();
         if errors.is_empty() {
-            errors = self.repeated_systems();
+            errors = self.repeated_exports();
         }
         if !errors.is_empty() {
             return Err(errors);
@@ -404,7 +406,7 @@ impl Compiler {
         Ok(())
     }
 
-    /// Compiles the module `name` and everything it calls to WebAssembly.
+    /// Compiles what `@export` marks in the module `name`, and all that calls, to WebAssembly.
     ///
     /// # Errors
     ///
@@ -415,19 +417,19 @@ impl Compiler {
         fits(deep(|| link::link(&self.db, file)))
     }
 
-    /// Compiles every system in the project into one WebAssembly module.
+    /// Compiles what `@export` marks in every module into one WebAssembly module.
     ///
     /// # Errors
     ///
-    /// Returns diagnostics for any project error or duplicate system names.
-    pub fn compile_systems(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
-        self.check_systems()?;
+    /// Returns diagnostics for any project error or repeated names.
+    pub fn compile_project(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
+        self.check_project()?;
         fits(deep(|| {
-            link::link_systems(&self.db, Project::get(&self.db))
+            link::link_project(&self.db, Project::get(&self.db))
         }))
     }
 
-    /// Compiles the module `name` and everything it calls to native machine code.
+    /// Compiles what `@export` marks in the module `name`, and all that calls, to native machine code.
     /// See [`native`](crate::native) for the calling convention.
     ///
     /// # Errors
@@ -439,14 +441,14 @@ impl Compiler {
         deep(|| llvm::object(&self.db, Some(file), machine, |_| Ok(()))).map_err(NativeError::Llvm)
     }
 
-    /// Compiles every system in the project to native machine code.
+    /// Compiles what `@export` marks in every module to native machine code.
     ///
     /// # Errors
     ///
-    /// Returns source diagnostics, duplicate system errors, or an LLVM error.
+    /// Returns source diagnostics, repeated names, or an LLVM error.
     #[cfg(feature = "native")]
-    pub fn compile_systems_native(&self, machine: &Machine) -> Result<Object, NativeError> {
-        self.check_systems()?;
+    pub fn compile_project_native(&self, machine: &Machine) -> Result<Object, NativeError> {
+        self.check_project()?;
         deep(|| llvm::object(&self.db, None, machine, |_| Ok(()))).map_err(NativeError::Llvm)
     }
 
@@ -466,19 +468,19 @@ impl Compiler {
         self.compile_and_prove(Some(file), machine)
     }
 
-    /// Compiles every system in the project to native machine code and verifies
+    /// Compiles what `@export` marks in every module to native machine code and verifies
     /// the emitted LLVM IR against MIR before optimization.
     ///
     /// # Errors
     ///
-    /// Returns source diagnostics, duplicate system errors, proof failures, or
+    /// Returns source diagnostics, repeated names, proof failures, or
     /// an LLVM error.
     #[cfg(all(feature = "native", feature = "verify"))]
-    pub fn compile_systems_proven(
+    pub fn compile_project_proven(
         &self,
         machine: &Machine,
     ) -> Result<(Object, Proof), NativeError> {
-        self.check_systems()?;
+        self.check_project()?;
         self.compile_and_prove(None, machine)
     }
 
@@ -516,22 +518,20 @@ impl Compiler {
         deep(|| llvm::jit(&self.db, Some(file), optimize, externs)).map_err(NativeError::Llvm)
     }
 
-    fn repeated_systems(&self) -> Vec<Diagnostic> {
+    /// Finds functions that would be exported by the same name.
+    fn repeated_exports(&self) -> Vec<Diagnostic> {
         let db = &self.db;
-        let files = Project::get(db).files(db).to_vec();
         let mut names = HashMap::new();
         let mut errors = Vec::new();
-        for file in files {
-            for def in defs(db, file)
-                .iter()
-                .filter(|def| link::is_system(db, **def))
-            {
-                let first = *names.entry(def.name(db)).or_insert(file);
-                if first != file {
+        for file in Project::get(db).files(db) {
+            let defs = defs(db, *file).iter();
+            for def in defs.filter(|def| is_exported(db, **def)) {
+                let first = *names.entry(def.name(db)).or_insert(*file);
+                if first != *file {
                     let (name, first) = (def.name(db), first.name(db));
                     let error = Error {
                         span: def.name_span(db),
-                        message: format!("`{first}` already has a system named `{name}`"),
+                        message: format!("`{first}` already exports `{name}`"),
                     };
                     errors.push(locate(file.name(db), file.text(db), def.start(db), &error));
                 }
@@ -548,13 +548,8 @@ fn is_extern(db: &Db, def: Def<'_>) -> bool {
 fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
     let mut errors = def.syntax_errors(db).to_vec();
     match def.head(db) {
-        Head::Function(head) => {
-            if !head.system && head.receiver.is_none() && def.name(db) == "heap_base" {
-                errors.push(Error {
-                    span: def.name_span(db),
-                    message: "`heap_base` is a reserved export name".into(),
-                });
-            }
+        Head::Function(_) => {
+            errors.extend(export_errors(db, def));
             errors.extend(types::generics_errors(db, def));
             for instance in types::checked_as(db, def) {
                 let mut found = types::signature(db, *instance).errors.clone();

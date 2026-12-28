@@ -11,7 +11,7 @@ use wasmi::Val;
 /// The WASM for `source`, from a compiler that has seen nothing else.
 fn clean(source: &str) -> Vec<u8> {
     let mut compiler = Compiler::default();
-    compiler.set_file("test", source);
+    compiler.set_file("test", common::exported(source));
     compiler.compile("test").expect("no errors").wasm.to_vec()
 }
 
@@ -43,7 +43,7 @@ fn an_edit_to_any_float_compiles_again() {
     for from in values {
         for to in values {
             for value in [from, to] {
-                edited.set_file("test", source(value));
+                edited.set_file("test", common::exported(&(source(value))));
                 let wasm = edited.compile("test").expect("no errors").wasm;
                 assert!(wasm == clean(&source(value)), "{from} to {to}");
             }
@@ -100,7 +100,7 @@ fn a_long_condition_compiles_and_runs() {
 fn the_longest_chains_run_in_wasm() {
     for source in [cases(3_900), elifs(3_900)] {
         let mut compiler = Compiler::default();
-        compiler.set_file("test", source);
+        compiler.set_file("test", common::exported(&source));
         let module = compiler.compile("test").expect("no errors");
         let mut host = common::Host::new(module.wasm, module.manifest.clone());
         let result = host.call("f", &[Val::I32(3_899)]).expect("no trap");
@@ -213,9 +213,9 @@ fn values_too_large_for_the_stack_are_refused() {
         )
     };
     let mut compiler = Compiler::default();
-    compiler.set_file("test", source(60));
+    compiler.set_file("test", common::exported(&(source(60))));
     assert!(compiler.compile("test").is_ok());
-    compiler.set_file("test", source(100));
+    compiler.set_file("test", common::exported(&(source(100))));
     let errors = compiler.compile("test").expect_err("no room");
     let message = &errors[0].message;
     assert!(message.contains("KiB of stack"), "{message}");

@@ -407,6 +407,50 @@ fn test_params_override_defaults() {
     });
 }
 
+/// A state's `__init__` takes some of a system's parameters.
+#[test]
+fn test_params_build_the_state() {
+    each_pack(|pack| {
+        let from = [("source", "imu")];
+        let run = |params: Value| {
+            let (_, seen) = record(pipeline("amplify", &from, params), pack(), 3);
+            samples(&seen)
+        };
+        assert_eq!(run(json!({})), [102.0, 204.0, 306.0]);
+        let given = json!({ "gain": 10, "runs": 1, "offset": 0.5 });
+        assert_eq!(run(given), [210.5, 320.5, 430.5]);
+
+        let table = table(pack(), Vec::new(), &Shared::default());
+        for (params, want) in [
+            (json!({ "gain": "x" }), "`gain` takes a number"),
+            (json!({ "gian": 1.0 }), "gian"),
+        ] {
+            let error = pipeline("amplify", &from, params).build(&table);
+            let error = report(&error.map(drop).expect_err("bad params"));
+            assert!(error.contains(want), "{error}");
+        }
+
+        let pack = pack();
+        let mut systems = pack.descriptor().systems.iter();
+        let amplify = systems.find(|s| s.ty == "amplify").expect("a system");
+        let state = amplify.state.as_ref().expect("its state takes some");
+        assert_eq!((&*state.ty, state.params.len()), ("systems.Gain", 2));
+    });
+}
+
+/// The host stamps a frame that the system did not.
+#[test]
+fn test_unstamped_frames_get_the_time() {
+    each_pack(|pack| {
+        let mut config = pipeline("stamps", &[("source", "imu")], json!({}));
+        config.systems.last_mut().expect("the sink").inputs[0] =
+            InputConfig::new("imu", "middle", "a");
+        let (_, seen) = record(config, pack(), 2);
+        let want = [(1, 1.0), (-999, -1.0), (2, 2.0), (-998, -2.0)];
+        assert_eq!(seen.borrow().samples, want);
+    });
+}
+
 #[test]
 fn test_bad_params_are_refused() {
     each_pack(|pack| {
@@ -466,7 +510,9 @@ fn test_descriptor_describes_params() {
                 "spin",
                 "chatty",
                 "split",
-                "digits"
+                "digits",
+                "amplify",
+                "stamps"
             ]
         );
         assert_eq!(
@@ -657,28 +703,25 @@ fn test_bad_manifests_are_refused() {
         matches!(error, PackError::ManifestMismatch { found: 99, .. }),
         "{error}"
     );
-    let error = open(|m| m["systems"] = json!(1)).expect_err("not a list");
+    let error = open(|m| m["functions"] = json!(1)).expect_err("not a list");
     assert!(matches!(error, PackError::Decode), "{error}");
-    let edits: [fn(&mut Value); 16] = [
+    let edits: [fn(&mut Value); 15] = [
         |m| m["log"]["at"] = json!(100_000),
         |m| m["log"]["size"] = json!(u32::MAX),
         |m| m["log"]["sites"][0]["size"] = json!(0),
         |m| m["log"]["sites"][0]["size"] = json!(12),
         |m| m["log"]["sites"][0]["size"] = json!(8),
-        |m| m["systems"][0]["name"] = json!("absent"),
-        |m| m["systems"][1]["outputs"][0]["frame"]["size"] = json!(8),
-        |m| m["systems"][1]["outputs"][0]["frame"]["size"] = json!(17),
-        |m| m["systems"][1]["outputs"][0]["frame"]["align"] = json!(4),
-        |m| m["systems"][1]["outputs"][0]["name"] = json!(""),
-        |m| m["systems"][1]["outputs"][0]["name"] = json!("log"),
-        |m| {
-            let outputs = &mut m["systems"][1]["outputs"];
-            *outputs = json!([outputs[0], outputs[0]]);
-        },
-        |m| m["systems"][1]["outputs"][0]["depth"] = json!(0),
-        |m| m["systems"][1]["outputs"][0]["name"] = json!("status"),
-        |m| m["systems"][1]["inputs"][0]["frame"]["fields"] = json!([]),
-        |m| m["systems"][2]["params_size"] = json!(4),
+        |m| m["functions"][0]["name"] = json!("absent"),
+        |m| m["constructors"][0]["name"] = json!("absent"),
+        |m| m["functions"][0]["returns"]["Class"]["size"] = json!(8),
+        |m| m["functions"][0]["returns"]["Class"]["size"] = json!(17),
+        |m| m["functions"][0]["returns"]["Class"]["align"] = json!(4),
+        |m| m["functions"][0]["returns_size"] = json!(8),
+        |m| m["functions"][8]["params"][2]["size"] = json!(39),
+        |m| m["functions"][0]["params"][1]["ty"]["Class"]["fields"] = json!([]),
+        |m| m["functions"][2]["defaults_size"] = json!(4),
+        // Its type no longer matches.
+        |m| m["functions"][2]["params"][1]["ty"] = json!({ "Scalar": "f32" }),
     ];
     for (i, edit) in edits.into_iter().enumerate() {
         let error = open(edit).expect_err("a wrong manifest");
@@ -806,13 +849,15 @@ fn build_and_run(project: &tempfile::TempDir) {
     std::fs::create_dir(&app).expect("creates");
     let sources = "[tool.uv.sources]\nlang-pack = { path = \"..\" }\n";
     std::fs::write(app.join("pyproject.toml"), sources).expect("writes");
-    let target = "from lang_pack import Configured, Scale, Split, Total\n\
+    let target = "from lang_pack import Amplify, Configured, Gain, Scale, Split, Total\n\
                   from metor_config import Target\n\n\
                   fsw = Target(cycle_rate=1000.0)\n\
                   first = fsw.add(\"first\", Configured(count=2, phase=\"IDLE\"))\n\
                   scale = fsw.add(\"scale\", Scale(imu=first.imu, gain=3.0))\n\
                   split = fsw.add(\"split\", Split(source=scale.imu))\n\
-                  fsw.add(\"total\", Total(imu=split.same))\n";
+                  loud = fsw.add(\"loud\", Amplify(Gain(gain=4.0), imu=split.same))\n\
+                  quiet = fsw.add(\"quiet\", Amplify(imu=loud.imu, offset=1.0))\n\
+                  fsw.add(\"total\", Total(imu=quiet.imu))\n";
     std::fs::write(app.join("target.py"), target).expect("writes");
     let run = |args: &[&str]| {
         let output = metor().args(args).current_dir(&app).output();
@@ -838,6 +883,14 @@ fn test_pack_dev_reports_errors() {
         "{text}"
     );
     assert!(!project.path().join(".metor/lang_pack/_libs").exists());
+
+    let input = "from metor.fsw import system\n\n@system\ndef f(x: f64) -> None:\n    pass\n";
+    std::fs::write(source.join("bad.py"), input).expect("writes");
+    let text = stderr(&pack_dev(project.path()));
+    assert!(
+        text.contains("bad.py:4:7") && text.contains("follow a `*`"),
+        "{text}"
+    );
 
     for name in ["bad.py", "systems.py"] {
         std::fs::remove_file(source.join(name)).expect("removes");
@@ -869,10 +922,11 @@ fn test_pack_dev_links_libraries() {
     let project = project();
     let root = project.path();
     configure(root, "[tool.metor.pack.libraries]\nmine = \"mine.wasm\"\n");
-    let source = "@extern(\"mine.half\")\n\
+    let source = "from metor.fsw import system\n\
+                  @extern(\"mine.half\")\n\
                   def half(x: f64) -> f64: ...\n\n\
                   @system\n\
-                  def halves(ctx: Ctx, *, x: f64 = 1.0) -> None:\n    log.info(\"half\", x=half(x))\n";
+                  def halves(now: Timestamp, *, x: f64 = 1.0) -> None:\n    log.info(\"half\", x=half(x))\n";
     std::fs::write(root.join("src/halves.py"), source).expect("writes");
 
     let text = stderr(&pack_dev(root));
@@ -996,6 +1050,7 @@ mod native {
         let source = "
 from typing import Literal
 from frames import Imu
+from metor.fsw import system
 
 @extern(\"one.root\")
 def root(x: f64) -> f64: ...
@@ -1004,7 +1059,7 @@ def root(x: f64) -> f64: ...
 def middle(xs: Slice[f64]) -> f64: ...
 
 @system
-def mixes(ctx: Ctx, *, imu: Imu) -> Imu | None:
+def mixes(now: Timestamp, *, imu: Imu) -> Imu | None:
     xs: FixedList[f64, Literal[8]] = FixedList()
     xs.append(imu.sample)
     xs.append(9.0)
@@ -1050,10 +1105,11 @@ def mixes(ctx: Ctx, *, imu: Imu) -> Imu | None:
         );
         let symbols = "(@custom \"linking\" \"\\02\\08\\01\\00\")";
         std::fs::write(root.join("mine.wasm"), half_library(symbols)).expect("writes");
-        let source = "@extern(\"mine.half\")\n\
+        let source = "from metor.fsw import system\n\
+                  @extern(\"mine.half\")\n\
                       def half(x: f64) -> f64: ...\n\n\
                       @system\n\
-                      def halves(ctx: Ctx, *, x: f64 = 1.0) -> None:\n    log.info(\"half\", x=half(x))\n";
+                      def halves(now: Timestamp, *, x: f64 = 1.0) -> None:\n    log.info(\"half\", x=half(x))\n";
         std::fs::write(root.join("src/halves.py"), source).expect("writes");
         let text = stderr(&pack_dev(root));
         assert!(text.contains("M0417") && text.contains("crate ="), "{text}");

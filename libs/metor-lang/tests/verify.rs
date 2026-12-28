@@ -2,6 +2,8 @@
 
 #![cfg(feature = "verify")]
 
+mod common;
+
 use metor_lang::Compiler;
 use metor_lang::verify::{Program, Stop};
 
@@ -58,7 +60,7 @@ def swap(a: Mut[Box], b: Mut[Box]) -> None:
 /// Runs `test` even if the project has errors, which it must if `refused`.
 fn run(source: &str, refused: bool) -> Result<Option<u64>, Stop> {
     let mut compiler = Compiler::default();
-    compiler.set_file("test", format!("{PRELUDE}\n{source}"));
+    compiler.set_file("test", common::exported(&(format!("{PRELUDE}\n{source}"))));
     let errors = compiler.check();
     assert_eq!(errors.is_empty(), !refused, "{source}\n{errors:#?}");
     let mut program = Program::new(&compiler, "test", 0).expect("it is there");

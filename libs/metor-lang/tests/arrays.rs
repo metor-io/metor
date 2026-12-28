@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Host, compile, errors, sample};
-use metor_lang::manifest::FieldType;
+use metor_lang::manifest::Type;
 use nox::{Matrix, Vector};
 use wasmi::Val;
 
@@ -570,7 +570,7 @@ def long(a: Long, b: Long) -> Array[{name}, Literal[2]]:
 fn only_the_kernels_a_program_calls_are_linked() {
     let size = |source: &str| {
         let mut compiler = metor_lang::Compiler::default();
-        compiler.set_file("test", source);
+        compiler.set_file("test", common::exported(source));
         compiler.compile("test").expect("no errors").wasm.len()
     };
     let plain = size("def f(a: Mat3) -> Mat3:\n    return a + a\n");
@@ -992,13 +992,13 @@ class Out(Frame):
     points: Array[Point, Literal[2], Literal[3]]
 
 @system
-def f(ctx: Mut[Ctx[Nothing]], *, out: Out) -> Out | None:
+def f(state: Mut[Nothing], now: Timestamp, *, out: Out) -> Out | None:
     return copy(out)
 ";
     let host = compile(&[("test", source)], "test");
     let system = host.system("f");
     let fields = &system.inputs[0].frame.fields;
-    let tensor = |element: &str, shape: &[u32]| FieldType::Tensor {
+    let tensor = |element: &str, shape: &[u32]| Type::Tensor {
         element: element.into(),
         shape: shape.to_vec(),
     };
@@ -1011,8 +1011,8 @@ def f(ctx: Mut[Ctx[Nothing]], *, out: Out) -> Out | None:
     assert_eq!(found("cube"), tensor("i32", &[2, 3, 4]));
     assert_eq!(found("raw"), tensor("u8", &[8]));
     assert_eq!(found("q"), tensor("f64", &[4]));
-    let FieldType::Array { element, len: 2 } = found("points") else {
+    let Type::Array { element, len: 2 } = found("points") else {
         panic!("not two rows: {:?}", found("points"));
     };
-    assert!(matches!(*element, FieldType::Array { len: 3, .. }));
+    assert!(matches!(*element, Type::Array { len: 3, .. }));
 }

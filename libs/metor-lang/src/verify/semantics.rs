@@ -5,8 +5,8 @@
 //! what values and memory are. The order of its calls is the order in which
 //! things happen.
 
-use crate::manifest::RAN;
 use crate::mir::{Arg, Callee, Expr, ExprKind, Local, Note, Op, Place, Scalar, Site, Stmt};
+use crate::native::RAN;
 use crate::native::{DIVIDED_BY_ZERO, OUT_OF_RANGE};
 use crate::syntax::CompareOp;
 use crate::types::Float;

@@ -112,7 +112,7 @@ fn main() {
         RUNS,
         &files,
         "mode=mode)",
-        "mode=mode, timestamp=ctx.now)",
+        "mode=mode, timestamp=Timestamp(0))",
     );
     let files = [
         ("contracts", &*contracts),

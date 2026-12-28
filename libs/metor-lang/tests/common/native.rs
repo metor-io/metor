@@ -38,7 +38,8 @@ impl Native {
         let one = |optimize, shipped| {
             let jit = compiler.jit(name, optimize, externs);
             let jit = jit.expect("LLVM compiles it");
-            assert_eq!(jit.manifest.systems, manifest.systems);
+            assert_eq!(jit.manifest.functions, manifest.functions);
+            assert_eq!(jit.manifest.constructors, manifest.constructors);
             let sites = |manifest: &Manifest| manifest.log.clone().map(|log| log.sites);
             assert_eq!(sites(&jit.manifest), sites(manifest));
             let mut memory = vec![0_u128; size / 16];
@@ -99,11 +100,7 @@ impl Native {
 
     /// Calls `name`, and checks that it does what WASM did.
     pub fn check(&mut self, name: &str, expected: &Expected<'_>) {
-        // Only `jit` says which it is: a library also finds libc's `div`.
-        let plain = match self.jit.address(name) {
-            Some(_) => name.to_owned(),
-            None => format!("{name}.call"),
-        };
+        let plain = format!("{name}.call");
         let export = self.address(&plain).expect("the same exports");
         let signature = self.jit.signature(&plain).expect("a function");
         let params = signature.split_once('(').expect("a list").1;
@@ -134,14 +131,15 @@ impl Native {
         // few in registers. So this passes any mix of up to 6 and 8, and then
         // more integers on the stack.
         let status = unsafe {
-            assert!(cfg!(target_arch = "x86_64") && ints.len() <= 10 && floats.len() <= 8);
-            ints.resize(10, 0);
+            assert!(cfg!(target_arch = "x86_64") && ints.len() <= 22 && floats.len() <= 8);
+            ints.resize(22, 0);
             floats.resize(8, 0.0);
             let (i, f) = (&ints, &floats);
             let function: Call = std::mem::transmute(export);
             function(
                 i[0], i[1], i[2], i[3], i[4], i[5], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
-                i[6], i[7], i[8], i[9],
+                i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], i[16], i[17],
+                i[18], i[19], i[20], i[21],
             )
         };
         match &expected.result {
@@ -227,6 +225,18 @@ type Call = unsafe extern "C" fn(
     f64,
     f64,
     f64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
     u64,
     u64,
     u64,

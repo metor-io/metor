@@ -24,63 +24,24 @@ mod terms;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 
-use std::borrow::Cow;
-
 use salsa::Database;
 
 use crate::Compiler;
 use crate::compiler::deep;
-use crate::db::{Def, Instance, SourceFile, defs};
-use crate::entry::step;
-use crate::link::is_system;
-use crate::lower::{default_params, initial_state, lower};
+use crate::db::SourceFile;
+use crate::entry::{Entry, entries};
 use crate::manifest::Manifest;
-use crate::mir::{Function, Local};
-use crate::syntax::Head;
-use crate::types::signature;
+use crate::mir::Local;
 pub use interpret::Stop;
 use interpret::{Bodies, Interpreter, LOG_BYTES, Value};
 use memory::{Address, Memory};
 #[cfg(feature = "native")]
 pub use prove::Proof;
 
-/// A function that a host can call.
-struct Entry<'db> {
-    /// What WASM exports it as.
-    name: String,
-    def: Def<'db>,
-    body: Cow<'db, Function<'db>>,
-}
-
-/// Every function that a module exports, for a machine whose addresses take 8
-/// bytes.
-fn entries<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Entry<'db>> {
-    let mut entries = Vec::new();
-    for def in defs(db, file).iter().copied() {
-        let Head::Function(head) = def.head(db) else {
-            continue;
-        };
-        let name = def.name(db);
-        let mut add = |name, body| entries.push(Entry { name, def, body });
-        let plain = Instance::plain(db, def);
-        if is_system(db, def) {
-            add(
-                format!("{name}.params"),
-                Cow::Borrowed(default_params(db, def)),
-            );
-            let ctx = signature(db, plain).ctx.as_ref();
-            if let Some(state) = ctx.and_then(|ctx| ctx.state) {
-                add(
-                    format!("{name}.init"),
-                    Cow::Borrowed(initial_state(db, state)),
-                );
-            }
-            add(format!("{name}.step"), Cow::Owned(step(db, def, 8)));
-        } else if head.generics.is_empty() && head.external.is_none() {
-            add(name.into(), Cow::Borrowed(&lower(db, plain).function));
-        }
-    }
-    entries
+/// All that a host can call in `file`.
+#[salsa::tracked(returns(ref))]
+fn exports<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Entry<'db>> {
+    entries(db, &[file]).all
 }
 
 /// A compiled module executed by the MIR interpreter over host-shared memory.
@@ -196,10 +157,11 @@ impl Program {
     ///
     /// If there is no such export, or it takes other arguments.
     pub fn call(&mut self, name: &str, args: &[u64]) -> Result<Option<u64>, Stop> {
-        let entries = entries(&self.compiler.db, self.file);
-        let entry = entries.into_iter().find(|entry| entry.name == name);
+        let entries = exports(&self.compiler.db, self.file);
+        let entry = entries.iter().find(|entry| entry.name == name);
         let entry = entry.unwrap_or_else(|| panic!("no export is named `{name}`"));
-        let locals = entry.body.locals.iter().zip(args);
+        let body = entry.code.body(&self.compiler.db);
+        let locals = body.locals.iter().zip(args);
         let args: Vec<_> = locals
             .map(|(local, arg)| match local {
                 Local::Scalar(scalar) => Value::new(semantics::width(*scalar), *arg),
@@ -214,7 +176,7 @@ impl Program {
             &self.manifest,
             &bodies,
         );
-        let result = deep(|| interpreter.run(&entry.body, entry.def, &args));
+        let result = deep(|| interpreter.run(body, entry.def, &args));
         if result.is_err() {
             self.memory.abandon();
         }

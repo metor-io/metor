@@ -10,8 +10,8 @@ use metor_fsw_3_ring::PAYLOAD_ALIGNMENT;
 use super::DEFAULT_SETUP_FUEL;
 use crate::dl::PackError;
 use wasmi::{
-    CompilationMode, Config, Engine, ExternType, Linker, Memory, MemoryType, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc, WasmParams, WasmResults,
+    CompilationMode, Config, Engine, ExternType, Func, Linker, Memory, MemoryType, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, Val, WasmParams, WasmResults,
 };
 
 /// The arguments `metor_fsw_create` takes: guest addresses.
@@ -422,6 +422,18 @@ pub(super) fn call<P: WasmParams, R: WasmResults>(
     // `Module::compile` always enables fuel metering, so this cannot fail.
     store.set_fuel(fuel).map_err(|_| Trap::Other)?;
     func.call(store, params).map_err(Trap::from)
+}
+
+/// Calls `func`, whose type is only known now and which returns nothing, with a
+/// fresh fuel budget of `fuel`.
+pub(super) fn call_any(
+    store: &mut Store<StoreLimits>,
+    func: Func,
+    params: &[Val],
+    fuel: u64,
+) -> Result<(), Trap> {
+    store.set_fuel(fuel).map_err(|_| Trap::Other)?;
+    func.call(store, params, &mut []).map_err(Trap::from)
 }
 
 /// The page-aligned, zeroed allocation that backs a guest's memory.

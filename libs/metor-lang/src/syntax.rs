@@ -266,7 +266,8 @@ pub(crate) enum Receiver {
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct FunctionHead {
-    pub system: bool,
+    /// Those that only [`export`](crate::db::export) can make sense of.
+    pub decorators: Vec<Decorator>,
     /// Set for a method, whose name is `Class.method` and whose first
     /// parameter is `self`.
     pub receiver: Option<Receiver>,
@@ -275,6 +276,14 @@ pub(crate) struct FunctionHead {
     pub external: Option<String>,
     pub params: Vec<Param>,
     pub returns: Option<Expr>,
+}
+
+/// `@export`, `@export("tag")`, or a name that a module gives to the latter.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub(crate) struct Decorator {
+    pub name: String,
+    pub tag: Option<String>,
+    pub span: Span,
 }
 
 /// What a generic function is generic over.
@@ -574,7 +583,7 @@ impl Lower {
     }
 
     fn function_head(&mut self, f: &ast::StmtFunctionDef, method: bool) -> FunctionHead {
-        let mut system = false;
+        let mut decorators = Vec::new();
         let mut external = None;
         let is_init = method && f.name.as_str() == "__init__";
         let mut receiver = if is_init {
@@ -599,13 +608,27 @@ impl Lower {
                 }
                 continue;
             }
-            match (name_of(&decorator.expression).as_str(), method) {
-                ("system", false) => {
-                    if system {
-                        self.error(decorator, "duplicate `@system` decorator");
+            if let ast::Expr::Call(call) = &decorator.expression
+                && name_of(&call.func) == "export"
+                && !method
+            {
+                let tag = match &call.arguments.args[..] {
+                    [ast::Expr::StringLiteral(tag)] if call.arguments.keywords.is_empty() => {
+                        Some(tag.value.to_str().into())
                     }
-                    system = true;
-                }
+                    _ => {
+                        self.error(call, "say what this is, as in `@export(\"task\")`");
+                        continue;
+                    }
+                };
+                decorators.push(Decorator {
+                    name: "export".into(),
+                    tag,
+                    span: self.span(decorator),
+                });
+                continue;
+            }
+            match (name_of(&decorator.expression).as_str(), method) {
                 ("mut", true) => {
                     if receiver_marked {
                         self.error(decorator, "conflicting receiver decorator on method");
@@ -630,6 +653,12 @@ impl Lower {
                 ("mut" | "own", false) => {
                     self.error(decorator, "only a method has a `self` to mark");
                 }
+                ("export", true) => self.error(decorator, "a method cannot be exported"),
+                (name, false) if !name.is_empty() => decorators.push(Decorator {
+                    name: name.into(),
+                    tag: None,
+                    span: self.span(decorator),
+                }),
                 _ => self.error(decorator, "unknown decorator"),
             }
         }
@@ -637,16 +666,13 @@ impl Lower {
             self.error(&f.name, "`async` is not supported");
         }
         let generics = match &f.type_params {
-            Some(params) if system || receiver == Some(Receiver::Init) => {
-                self.error(&**params, "a system or an `__init__` cannot be generic");
+            Some(params) if receiver == Some(Receiver::Init) => {
+                self.error(&**params, "an `__init__` cannot be generic");
                 Vec::new()
             }
             Some(params) => params.iter().filter_map(|p| self.type_param(p)).collect(),
             None => Vec::new(),
         };
-        if system && external.is_some() {
-            self.error(&f.name, "a system cannot be extern");
-        }
         let p = &f.parameters;
         for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
             self.error(&**extra, "`*args` and `**kwargs` are not supported");
@@ -667,7 +693,7 @@ impl Lower {
             })
             .collect();
         FunctionHead {
-            system,
+            decorators,
             receiver,
             generics,
             external,
@@ -739,6 +765,9 @@ impl Lower {
                         && matches!(&call.arguments.args[..], [a] if name_of(a) == "Copy") =>
                 {
                     copy = Some(self.span(decorator));
+                }
+                ast::Expr::Name(n) if n.id == "export" => {
+                    self.error(decorator, "only a function can be exported");
                 }
                 _ => self.error(decorator, "unknown decorator"),
             }
@@ -816,7 +845,7 @@ impl Lower {
                 "a class needs `@dataclass`, an `__init__`, or a base of `Frame`, `State`, or \
                  `Enum`",
             ),
-            (ClassKind::Plain, Some(_)) | (_, None) => {}
+            (ClassKind::Plain | ClassKind::State, Some(_)) | (_, None) => {}
             (_, Some(init)) => self.error(init, "this class already has an `__init__`"),
         }
         ClassHead { kind, copy, fields }

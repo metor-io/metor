@@ -1,7 +1,7 @@
 //! Record schemas for frames declared in Python.
 
 use convert_case::{Case, Casing};
-use metor_lang::manifest::{Field, FieldType, Frame};
+use metor_lang::manifest::{Class, Field, Type};
 use metor_proto::types::{ComponentId, PrimType, Timestamp};
 use metor_proto::vtable::builder::{self, FieldBuilder, raw_field, raw_table};
 use metor_proto_wkt::ComponentMetadata;
@@ -47,20 +47,21 @@ impl Payload for Stamped {
 
 /// Frame checked to have a timestamp and fields that lie within it.
 pub(super) struct PortFrame<'a> {
-    frame: &'a Frame,
+    frame: &'a Class,
     record: String,
 }
 
 impl<'a> PortFrame<'a> {
-    pub(super) fn new(frame: &'a Frame) -> Result<Self, WasmError> {
-        let record = frame.name.to_case(Case::Snake);
-        if record.is_empty() || matches!(record.as_str(), "log" | "status") {
-            let message = format!("frame `{}` has an invalid or reserved name", frame.name);
+    pub(super) fn new(frame: &'a Class) -> Result<Self, WasmError> {
+        let record = frame.short_name().to_case(Case::Snake);
+        if record.is_empty() {
+            let message = format!("frame `{}` has an invalid name", frame.name);
             return Err(WasmError::Manifest(message));
         }
-        let stamp = frame.fields.first().is_some_and(|field| {
-            field.offset == 0 && field.ty == FieldType::Scalar("Timestamp".into())
-        });
+        let stamp = frame
+            .fields
+            .first()
+            .is_some_and(|field| field.offset == 0 && field.ty == Type::Scalar("Timestamp".into()));
         let aligned = (frame.align == 8 || frame.align == 16)
             && frame.size <= MAX_FRAME_SIZE
             && frame.size.is_multiple_of(frame.align);
@@ -159,7 +160,7 @@ fn field_leaves<'a>(field: &'a Field, path: &str, base: u32, leaves: &mut Vec<Le
     type_leaves(&field.ty, path, base + field.offset, leaves);
 }
 
-fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Vec<Leaf<'a>>) {
+fn type_leaves<'a>(ty: &'a Type, path: String, offset: u32, leaves: &mut Vec<Leaf<'a>>) {
     let mut leaf = |prim, shape, members| {
         leaves.push(Leaf {
             path: path.clone(),
@@ -168,20 +169,20 @@ fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Ve
             prim,
             shape,
             members,
-            is_text: matches!(ty, FieldType::Text { .. }),
+            is_text: matches!(ty, Type::Text { .. }),
         });
     };
     match ty {
         // Rust frames hold flags as `u8`, since a `bool` cannot be read from
         // arbitrary bytes.
-        FieldType::Bool => leaf(PrimType::U8, Vec::new(), &[]),
-        FieldType::Scalar(name) => leaf(prim(name), Vec::new(), &[]),
-        FieldType::Tensor { element, shape } => {
+        Type::Bool => leaf(PrimType::U8, Vec::new(), &[]),
+        Type::Scalar(name) => leaf(prim(name), Vec::new(), &[]),
+        Type::Tensor { element, shape } => {
             let shape = shape.iter().map(|n| u64::from(*n)).collect();
             leaf(prim(element), shape, &[]);
         }
-        FieldType::Text { len } => leaf(PrimType::U8, vec![u64::from(*len)], &[]),
-        FieldType::Enum { size, members } => {
+        Type::Text { len } => leaf(PrimType::U8, vec![u64::from(*len)], &[]),
+        Type::Enum { size, members } => {
             let prim = match size {
                 1 => PrimType::U8,
                 2 => PrimType::U16,
@@ -190,17 +191,19 @@ fn type_leaves<'a>(ty: &'a FieldType, path: String, offset: u32, leaves: &mut Ve
             };
             leaf(prim, Vec::new(), members);
         }
-        FieldType::Array { element, len } => {
+        Type::Array { element, len } => {
             for i in 0..*len {
                 let offset = offset + i * byte_len(element);
                 type_leaves(element, format!("{path}.{i}"), offset, leaves);
             }
         }
-        FieldType::Struct { fields, .. } => {
-            for field in fields {
+        Type::Class(class) => {
+            for field in &class.fields {
                 field_leaves(field, &path, offset, leaves);
             }
         }
+        // `fits` refuses a frame with any of these.
+        _ => {}
     }
 }
 

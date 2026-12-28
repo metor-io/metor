@@ -2,6 +2,7 @@
 `systems/adcs/src/ctrl.rs`."""
 
 from contracts import AttitudeEstimate, Mode, ModeCmd, MtqCmd, Sensors
+from metor.fsw import system
 
 MTQ_MAX_DIPOLE: f64 = 0.2
 
@@ -28,7 +29,7 @@ class DetumbleState(State):
 
 @system
 def detumble(
-    ctx: Mut[Ctx[DetumbleState]],
+    state: Mut[DetumbleState],
     *,
     estimate: AttitudeEstimate,
     mode: ModeCmd | None,
@@ -40,10 +41,10 @@ def detumble(
     `estimate` has no `None`, so the system does not run until one arrives.
     """
     if mode is not None:
-        if mode.mode != ctx.state.mode:
+        if mode.mode != state.mode:
             log.info("mode changed", to=mode.mode)
-        ctx.state.mode = mode.mode
-    if ctx.state.mode != Mode.DETUMBLE:
+        state.mode = mode.mode
+    if state.mode != Mode.DETUMBLE:
         return None
     if sensors is None:
         return MtqCmd(dipole_b=vec3(0.0, 0.0, 0.0))

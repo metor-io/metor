@@ -10,8 +10,8 @@ use super::paths::{self, Behavior, End, Exit, Read, State, merge, slot, start, s
 use super::semantics::{ADDRESS, Prim, width};
 use super::terms::{Effect, Function as F, Node, Sort, Term, Terms};
 use crate::llvm::LOOP;
-use crate::manifest::RAN;
 use crate::mir::{self, Local, Scalar};
+use crate::native::RAN;
 use crate::native::STACK_OVERFLOW;
 use crate::types::Float;
 
@@ -22,7 +22,6 @@ pub(super) struct Context<'a, 'db> {
     pub module: &'a Module,
     /// The MIR it came from.
     pub from: &'a mir::Function<'db>,
-    pub is_step: bool,
     /// Whether this target's C ABI extends narrow integer parameters.
     pub extends: bool,
     /// Every function that has a body.
@@ -193,7 +192,7 @@ impl Walk<'_, '_> {
             ));
         }
         let mut expected = vec![("host".to_owned(), Type::Pointer, None)];
-        if from.result.is_some() && !self.context.is_step {
+        if from.result.is_some() {
             expected.push(("out".into(), Type::Pointer, None));
         }
         for (i, local) in from.locals[..from.params].iter().enumerate() {

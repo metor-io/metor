@@ -1,6 +1,7 @@
 from typing import Literal
 
 from frames import Imu, Mixed, Phase, Point
+from metor.fsw import system
 
 
 class Total(State):
@@ -8,7 +9,7 @@ class Total(State):
 
 
 @system
-def scale(ctx: Ctx, *, imu: Imu, gain: f64 = 2.0) -> Imu:
+def scale(now: Timestamp, *, imu: Imu, gain: f64 = 2.0) -> Imu:
     """Scales each sample.
 
     Waits for the first one.
@@ -17,18 +18,18 @@ def scale(ctx: Ctx, *, imu: Imu, gain: f64 = 2.0) -> Imu:
 
 
 @system
-def total(ctx: Mut[Ctx[Total]], *, imu: Imu | None) -> Imu | None:
+def total(state: Mut[Total], now: Timestamp, *, imu: Imu | None) -> Imu | None:
     """Adds up its input, and publishes the odd sums."""
     if imu is not None:
-        ctx.state.sum += imu.sample
-    if i32(ctx.state.sum) % 2 == 0:
+        state.sum += imu.sample
+    if i32(state.sum) % 2 == 0:
         return None
-    return Imu(sample=ctx.state.sum)
+    return Imu(sample=state.sum)
 
 
 @system
 def configured(
-    ctx: Ctx,
+    now: Timestamp,
     *,
     count: i32,
     phase: Phase = Phase.SAFE,
@@ -46,13 +47,13 @@ def configured(
 
 
 @system
-def relay(ctx: Ctx, *, mixed: Mixed) -> Imu:
+def relay(now: Timestamp, *, mixed: Mixed) -> Imu:
     """Reads the count of its input's newest valid sample."""
     return Imu(sample=f64(mixed.count))
 
 
 @system
-def echo(ctx: Ctx, *, mixed: Mixed) -> Mixed:
+def echo(now: Timestamp, *, mixed: Mixed) -> Mixed:
     """Copies every kind of field."""
     return Mixed(
         phase=mixed.phase,
@@ -65,13 +66,13 @@ def echo(ctx: Ctx, *, mixed: Mixed) -> Mixed:
 
 
 @system
-def divide(ctx: Ctx, *, imu: Imu) -> Imu:
+def divide(now: Timestamp, *, imu: Imu) -> Imu:
     """Divides by zero once its input reaches 3."""
     return Imu(sample=f64(6 // (3 - i32(imu.sample))))
 
 
 @system
-def spin(ctx: Ctx, *, imu: Imu) -> Imu:
+def spin(now: Timestamp, *, imu: Imu) -> Imu:
     """Never returns once its input reaches 3."""
     n: i32 = 0
     while imu.sample >= 3.0:
@@ -84,7 +85,7 @@ def label(n: i32) -> str:
 
 
 @system
-def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
+def chatty(now: Timestamp, *, imu: Imu) -> Imu:
     """Logs as its input goes up, and then divides by zero."""
     n = i32(imu.sample)
     if n == 1:
@@ -105,7 +106,7 @@ def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
 
 @system
 def split(
-    ctx: Ctx,
+    now: Timestamp,
     same: Mut[Output[Imu]],
     imu: Mut[Output[Imu, Literal[2]]],
     mixed: Mut[Output[Mixed]],
@@ -135,7 +136,7 @@ class Steps(State):
 
 @system
 def digits(
-    ctx: Mut[Ctx[Steps]],
+    state: Mut[Steps],
     *,
     imu: Mut[Input[Imu]],
     mixed: Mut[Input[Mixed]],
@@ -143,8 +144,8 @@ def digits(
     base: f64 = 10.0,
 ) -> Imu | None:
     """Joins all samples since it last did, as the digits of a number."""
-    ctx.state.n += 1
-    if ctx.state.n % every != 0:
+    state.n += 1
+    if state.n % every != 0:
         return None
     all = 0.0
     for one in imu.drain():
@@ -152,3 +153,26 @@ def digits(
     for one_mixed in mixed.drain():
         all = all * base + f64(one_mixed.count)
     return Imu(sample=all)
+
+
+class Gain(State):
+    gain: f64
+    runs: i32
+
+    def __init__(self, gain: f64 = 2.0, *, runs: i32 = 0) -> None:
+        self.gain = gain
+        self.runs = runs
+
+
+@system
+def amplify(state: Mut[Gain], *, imu: Imu, offset: f64 = 0.0) -> Imu:
+    """Scales each sample by its state's gain, and counts its runs."""
+    state.runs += 1
+    return Imu(sample=imu.sample * state.gain + offset + 100.0 * f64(state.runs))
+
+
+@system
+def stamps(now: Timestamp, a: Mut[Output[Imu, Literal[2]]], *, imu: Imu) -> None:
+    """Stamps only one of its frames."""
+    a.write(Imu(sample=imu.sample))
+    a.write(Imu(timestamp=now - seconds(0.001), sample=-imu.sample))

@@ -5,7 +5,7 @@ type so that `x: u8 = 3` checks; the compiler itself rejects stored `int`s.
 """
 
 from enum import Enum
-from typing import Annotated, Any, Callable, Concatenate, Iterator, Literal, Self, dataclass_transform, overload, Protocol
+from typing import Annotated, Any, Callable, Final, Iterator, Literal, Self, dataclass_transform, overload, Protocol
 
 class object:
     def __init__(self) -> None: ...
@@ -392,6 +392,9 @@ log: _Log
 class Timestamp:
     """Microseconds since the epoch."""
 
+    MIN: Final[Timestamp]
+    """The earliest there is, which a frame has until it is given another."""
+
     @overload
     def __sub__(self, o: Timestamp, /) -> Duration: ...
     @overload
@@ -423,11 +426,16 @@ def seconds(x: f64, /) -> Duration: ...
 def millis(x: i64, /) -> Duration: ...
 def micros(x: i64, /) -> Duration: ...
 
+# Its subclasses take their fields by name. It takes none of its own, so
+# `timestamp` cannot be here.
 @dataclass_transform(kw_only_default=True)
-class Frame:
+class _Record: ...
+
+class Frame(_Record):
     """A C-layout record with a timestamp, copied through the rings."""
 
     timestamp: Timestamp = ...
+    """When it was published, unless the system says otherwise."""
 
     # These are `Input`'s. In `target.py`, ty sees a port as its frame, and this
     # lets it connect to an `Input` of that frame. The compiler refuses them on
@@ -437,20 +445,8 @@ class Frame:
     @mut
     def latest(self) -> Self | None: ...
 
-@dataclass_transform(kw_only_default=True)
-class State:
+class State(_Record):
     """What a system keeps between steps."""
-
-class Ctx[S = None]:
-    """What the runtime hands a system: the cycle's time and its state."""
-
-    now: Timestamp
-    state: S
-
-class System[S, **P, Port, R]:
-    """A system. Calling it builds a node; `metor.testing.run` steps it."""
-
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Port: ...
 
 class Input[T](Protocol):
     """Every sample of an input that the system has not read, oldest first.
@@ -478,46 +474,9 @@ class Output[T, N = Literal[1]]:
         """Publishes a frame once the step ends. If there is no room, drops it
         and returns `False`."""
 
-# Calling a system gives its ports, whose type is their frame's. A system that
-# takes outputs has a tuple of them, in order, and is called without them. ty
-# has no way to say that for any number of outputs, so there is one overload for
-# each. After those, a system that may return `None` has the same port as one
-# that does not, and the last overload is for no outputs.
+# Marks a function that a host can call, or gives such a mark a name of its own,
+# as in `task = export("task")`.
 @overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame, A12: Frame, A13: Frame, A14: Frame, A15: Frame, A16: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], Output[A12, Any], Output[A13, Any], Output[A14, Any], Output[A15, Any], Output[A16, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15, A16], None]: ...
+def export[F: Callable[..., Any]](f: F, /) -> F: ...
 @overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame, A12: Frame, A13: Frame, A14: Frame, A15: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], Output[A12, Any], Output[A13, Any], Output[A14, Any], Output[A15, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame, A12: Frame, A13: Frame, A14: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], Output[A12, Any], Output[A13, Any], Output[A14, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame, A12: Frame, A13: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], Output[A12, Any], Output[A13, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame, A12: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], Output[A12, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame, A11: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], Output[A11, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame, A10: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], Output[A10, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9, A10], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame, A9: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], Output[A9, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8, A9], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame, A8: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], Output[A8, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7, A8], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame, A7: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], Output[A7, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6, A7], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame, A6: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], Output[A6, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5, A6], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame, A5: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], Output[A5, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4, A5], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame, A4: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], Output[A4, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3, A4], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame, A3: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], Output[A3, Any], P], None], /) -> System[S, P, tuple[A1, A2, A3], None]: ...
-@overload
-def system[S, **P, A1: Frame, A2: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], Output[A2, Any], P], None], /) -> System[S, P, tuple[A1, A2], None]: ...
-@overload
-def system[S, **P, A1: Frame](f: Callable[Concatenate[Ctx[S], Output[A1, Any], P], None], /) -> System[S, P, A1, None]: ...
-@overload
-def system[S, **P, R: Frame](f: Callable[Concatenate[Ctx[S], P], R], /) -> System[S, P, R, R]: ...
-@overload
-def system[S, **P, T: Frame](f: Callable[Concatenate[Ctx[S], P], T | None], /) -> System[S, P, T, T | None]: ...
-@overload
-def system[S, **P, R](f: Callable[Concatenate[Ctx[S], P], R], /) -> System[S, P, R, R]: ...
+def export[F: Callable[..., Any]](tag: str, /) -> Callable[[F], F]: ...

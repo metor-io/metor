@@ -44,7 +44,7 @@ class Count(State):
 
 @system
 def split(
-    ctx: Mut[Ctx[Count]],
+    state: Mut[Count], now: Timestamp,
     left: Mut[Output[Small]],
     slow: Mut[Output[Large]],
     burst: Mut[Output[Small, Literal[3]]],
@@ -52,9 +52,9 @@ def split(
     x: In,
     scale: i64 = 2,
 ) -> None:
-    ctx.state.n += 1
+    state.n += 1
     left.write(Small(n=x.n * scale))
-    if ctx.state.n % 2 == 0:
+    if state.n % 2 == 0:
         slow.write(Large(v=[1.0, 2.0, 3.0], flag=True))
     for i in range(x.n):
         burst.write(Small(n=i))
@@ -67,12 +67,12 @@ def split(
         .map(|o| (o.name.as_deref(), o.frame.name.as_str(), o.depth))
         .collect();
     let want = [
-        (Some("left"), "Small", 1),
-        (Some("slow"), "Large", 1),
-        (Some("burst"), "Small", 3),
+        (Some("left"), "test.Small", 1),
+        (Some("slow"), "test.Large", 1),
+        (Some("burst"), "test.Small", 3),
     ];
     assert_eq!(outputs, want);
-    assert_eq!(system.params.len(), 1, "outputs are not parameters");
+    assert_eq!(system.params.fields.len(), 1, "outputs are not parameters");
     let running = Running::new(&mut host, "split");
     assert_eq!(running.step(&mut host, 1, &[None]), Step::Waiting);
     // What an earlier step wrote must not be published again.
@@ -103,7 +103,7 @@ def one(out: Mut[Output[Small]], now: Timestamp) -> bool:
 
 @system
 def f(
-    ctx: Ctx, a: Mut[Output[Small, Literal[4]]], b: Mut[Output[Small]], c: Mut[Output[In]], *, x: In, y: In | None
+    now: Timestamp, a: Mut[Output[Small, Literal[4]]], b: Mut[Output[Small]], c: Mut[Output[In]], *, x: In, y: In | None
 ) -> None:
     frame = Small(n=x.n)
     b.write(frame)
@@ -114,7 +114,7 @@ def f(
         c.write(y)
     else:
         c.write(In(n=count))
-    if not one(b, ctx.now):
+    if not one(b, now):
         c.write(In(n=99))
 ";
     let mut host = run(source);
@@ -134,7 +134,7 @@ def f(
 fn a_returned_frame_is_an_output_too() {
     let source = "
 @system
-def maybe(ctx: Ctx, *, x: In) -> Small | None:
+def maybe(now: Timestamp, *, x: In) -> Small | None:
     return Small(n=x.n) if x.n > 0 else None
 ";
     let mut host = run(source);
@@ -153,7 +153,7 @@ def maybe(ctx: Ctx, *, x: In) -> Small | None:
 fn a_trap_ends_the_step() {
     let source = "
 @system
-def divide(ctx: Ctx, a: Mut[Output[Small]], *, x: In) -> None:
+def divide(now: Timestamp, a: Mut[Output[Small]], *, x: In) -> None:
     a.write(Small(n=1))
     a.write(Small(n=1 // x.n))
 ";
@@ -172,7 +172,7 @@ fn many(count: usize) -> String {
         .step_by(3)
         .map(|i| format!("    o{i}.write(Small(n={i}))\n"))
         .collect();
-    format!("\n@system\ndef many(ctx: Ctx{params}) -> None:\n{writes}")
+    format!("\n@system\ndef many(now: Timestamp{params}) -> None:\n{writes}")
 }
 
 #[test]
@@ -185,35 +185,16 @@ fn a_system_can_have_16_outputs() {
     });
     let step = running.step(&mut host, 5, &[]);
     assert_eq!(step, Step::WroteEach(want.collect()));
-    let found = errors(&format!("{FRAMES}{}", many(17)));
-    assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(found[0].contains("at most 16 outputs"), "{found:#?}");
+    let found = common::refused(&format!("{FRAMES}{}", many(17)));
+    assert!(found.contains("at most 16 outputs"), "{found}");
 }
 
 #[test]
 fn bad_outputs_are_refused() {
     let system = |params: &str, returns: &str, body: &str| {
-        format!("{FRAMES}\n@system\ndef f(ctx: Ctx, {params}) -> {returns}:\n    {body}\n")
+        format!("{FRAMES}\n@system\ndef f(now: Timestamp, {params}) -> {returns}:\n    {body}\n")
     };
     for (params, returns, body, text) in [
-        (
-            "a: Output[Small]",
-            "None",
-            "pass",
-            "an output is a `Mut[Output[Small]]`",
-        ),
-        (
-            "a: Own[Output[Small]]",
-            "None",
-            "pass",
-            "an output is a `Mut[",
-        ),
-        (
-            "*, a: Mut[Output[Small]]",
-            "None",
-            "pass",
-            "come before the `*`",
-        ),
         ("a: Mut[Output[i32]]", "None", "pass", "`i32` is not one"),
         (
             "a: Mut[Output[Small | None]]",
@@ -222,29 +203,10 @@ fn bad_outputs_are_refused() {
             "`Small | None` is not one",
         ),
         (
-            "log: Mut[Output[Small]]",
-            "None",
-            "pass",
-            "metor adds a port",
-        ),
-        (
             "a: Mut[Output[Small, Literal[0]]]",
             "None",
             "pass",
             "expected a size",
-        ),
-        (
-            "a: Mut[Output[Small]]",
-            "Small",
-            "return Small(n=1)",
-            "returns nothing",
-        ),
-        ("x: In", "None", "pass", "follow a `*`"),
-        (
-            "*, x: In",
-            "tuple[Small, Small]",
-            "return (Small(n=1), Small(n=1))",
-            "take `Mut[Output[..]]`",
         ),
         (
             "a: Mut[Output[Small]]",

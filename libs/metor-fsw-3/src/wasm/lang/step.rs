@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use metor_fsw_3_ring::{NoWake, RingBuffer, frame_len};
-use metor_lang::manifest::{QUEUE_COUNT, QUEUE_READ, QUEUE_SIZE, RAN, System, WAITING};
+use metor_lang::manifest::{Field, Type};
 use metor_proto::types::Timestamp;
 use metor_proto_wkt::LogEvent;
 
@@ -20,10 +20,79 @@ use crate::wasm::guest::{Trap, WasmError};
 use super::Machine;
 use super::frame::Stamped;
 use super::logs::Logs;
-use super::value::{Check, encode_params};
+use super::system::{self, Arg, Block, QUEUE_COUNT, QUEUE_READ, QUEUE_SIZE, System};
+use super::value::{self, Check, encode_params};
 
-/// Addresses passed to `step`: `(state, now, params, inputs, outputs)`.
-pub(super) type StepArgs = (u32, i64, u32, u32, u32);
+/// Bytes of the time that a system is given.
+const NOW_SIZE: u32 = size_of::<Timestamp>() as u32;
+
+/// A function in a guest, and what to call it with.
+///
+/// Arguments stay where they are in the guest's memory, so that a step only
+/// changes that. A machine passes each as its functions take it.
+pub(super) struct Call<F> {
+    pub func: F,
+    /// Where the function leaves what it returns, if that is not nothing.
+    pub result: Option<u32>,
+    pub args: Vec<Passed>,
+    /// The block of [`Machine::SLOT`] bytes for each argument.
+    pub slots: u32,
+}
+
+/// An argument.
+#[derive(Clone, Copy)]
+pub(super) struct Passed {
+    /// Where its value is, or nothing for the `None` of an optional argument.
+    pub at: Option<u32>,
+    pub by: By,
+}
+
+/// How WebAssembly takes an argument: a number, or the address of anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    Address,
+    /// An `i32`, from this many bytes.
+    Unsigned(u32),
+    Signed(u32),
+    I64,
+    F32,
+    F64,
+}
+
+impl By {
+    fn of(ty: &Type) -> Self {
+        match ty {
+            Type::Bool => Self::Unsigned(1),
+            Type::Enum { size: 8, .. } => Self::I64,
+            Type::Enum { size, .. } => Self::Unsigned(*size),
+            Type::Scalar(name) => match name.as_str() {
+                "f32" => Self::F32,
+                "f64" => Self::F64,
+                "i8" | "i16" => Self::Signed(value::byte_len(ty)),
+                "i64" | "u64" | "Timestamp" => Self::I64,
+                _ => Self::Unsigned(value::byte_len(ty)),
+            },
+            _ => Self::Address,
+        }
+    }
+}
+
+impl Passed {
+    fn address(at: u32) -> Self {
+        Self {
+            at: Some(at),
+            by: By::Address,
+        }
+    }
+
+    /// The parameter `field` of the block at `at`.
+    fn field(at: u32, field: &Field) -> Self {
+        Self {
+            at: Some(at + field.offset),
+            by: By::of(&field.ty),
+        }
+    }
+}
 
 /// Schedule step running a single system.
 ///
@@ -38,13 +107,9 @@ pub(super) struct LangStep<M: Machine> {
     /// Absent if the pack never logs.
     logs: Option<Logs>,
     guest: M,
-    step: M::Step,
-    state: u32,
-    params: u32,
-    /// The address of each input's queue, or of its sample, which is zero
-    /// before its first.
-    input_table: u32,
-    output_table: u32,
+    call: Call<M::Func>,
+    /// Where the guest reads the time, if it does.
+    now: Option<u32>,
     end: Option<EndReason>,
 }
 
@@ -91,15 +156,17 @@ struct Latch {
     source: Source,
     /// The guest's copy.
     at: u32,
-    /// The input's entry in the input table.
-    entry: u32,
+    /// Which of the system's arguments it is.
+    arg: usize,
+    /// The system does not run before the first sample.
+    required: bool,
     /// Timestamp and byte length of the last rejected sample, to avoid logging
     /// duplicate faults every cycle while the same invalid sample remains head.
     last_fault: Option<(Timestamp, usize)>,
 }
 
 /// An output and the frames the guest leaves for it, laid out as
-/// [`metor_lang::manifest::Output`] says.
+/// [`system::Output`] says.
 struct Publish {
     output: Output<Bytes>,
     at: u32,
@@ -108,6 +175,18 @@ struct Publish {
     depth: u32,
     /// Bytes of a frame.
     size: u32,
+    count: Count,
+}
+
+/// What says how many frames there are.
+#[derive(Clone, Copy)]
+enum Count {
+    /// The two counts that an `Output` starts with.
+    Counts,
+    /// The byte after an optional frame.
+    Flag,
+    /// It always returns one.
+    One,
 }
 
 impl<M: Machine> core::fmt::Debug for LangStep<M> {
@@ -137,15 +216,22 @@ impl<M: Machine> LangStep<M> {
                 rings.inputs.len()
             )));
         }
-        let step = guest.step(system).map_err(PackError::from)?;
-        let state = match system.state_size {
-            0 => 0,
-            size => guest.alloc_initialized(system, "init", size)?,
-        };
-        let params = guest.alloc_initialized(system, "params", system.params_size)?;
-        set_params(&mut guest, system, given, params)?;
-        let input_table = alloc_table(&mut guest, system.inputs.len())?;
+        let (for_state, for_system) = split(system, given);
+        let mut state = 0;
+        if let Some(found) = &system.state {
+            state = guest.alloc(found.size).map_err(PackError::from)?;
+            let name = &found.constructor;
+            if found.params.fields.is_empty() {
+                guest.fill(name, state)?;
+            } else {
+                construct(&mut guest, state, found, &for_state)?;
+            }
+        }
+        let params = alloc_params(&mut guest, &system.name, &system.params)?;
+        set_params(&mut guest, &system.params, &for_system, params)?;
+        let arg_of = |arg: Arg| system.args.iter().position(|a| *a == arg);
         let mut inputs = Vec::with_capacity(system.inputs.len());
+        let mut blocks = Vec::with_capacity(system.inputs.len());
         for (index, (port, rings)) in system.inputs.iter().zip(rings.inputs).enumerate() {
             let views = rings.iter().map(|ring| {
                 // PANIC Safety: the build pass counts one reader slot per edge.
@@ -156,15 +242,19 @@ impl<M: Machine> LangStep<M> {
                 checks: Check::all(&port.frame.fields),
                 size: port.frame.size as usize,
             };
-            let entry = input_table + M::ADDRESS * index as u32;
             inputs.push(if port.queue {
-                let queue = Queue::new(&mut guest, source, rings, entry);
-                Port::Queue(queue.map_err(PackError::from)?)
+                let queue = Queue::new(&mut guest, source, rings).map_err(PackError::from)?;
+                blocks.push(Some(queue.block));
+                Port::Queue(queue)
             } else {
+                blocks.push(None);
                 Port::Latch(Latch {
                     source,
                     at: guest.alloc(port.frame.size).map_err(PackError::from)?,
-                    entry,
+                    // PANIC Safety: `system::systems` lists each input it finds
+                    // as an argument.
+                    arg: arg_of(Arg::Input(index)).expect("an argument"),
+                    required: port.required,
                     last_fault: None,
                 })
             });
@@ -179,15 +269,9 @@ impl<M: Machine> LangStep<M> {
                 rings.outputs.len()
             )));
         }
-        let output_table = alloc_table(&mut guest, system.outputs.len())?;
         let mut outputs = Vec::with_capacity(system.outputs.len());
-        for (index, (port, ring)) in system.outputs.iter().zip(rings.outputs).enumerate() {
-            let too_large = || PackError::from(WasmError::TooLarge(usize::MAX));
-            let len = port.size().ok_or_else(too_large)?;
-            let at = guest.alloc(len).map_err(PackError::from)?;
-            guest
-                .write_address(output_table + M::ADDRESS * index as u32, at)
-                .map_err(PackError::from)?;
+        for (port, ring) in system.outputs.iter().zip(rings.outputs) {
+            let at = guest.alloc(port.size).map_err(PackError::from)?;
             let size = port.frame.size;
             // PANIC Safety: build allocates one ring per output.
             let writer = ring.writer(NoWake).expect("one writer per output ring");
@@ -197,8 +281,35 @@ impl<M: Machine> LangStep<M> {
                 frames: at + port.frames_at(),
                 depth: port.depth,
                 size,
+                count: match port {
+                    system::Output { name: Some(_), .. } => Count::Counts,
+                    system::Output { optional: true, .. } => Count::Flag,
+                    _ => Count::One,
+                },
             });
         }
+        let mut now = None;
+        if system.args.contains(&Arg::Now) {
+            now = Some(guest.alloc(NOW_SIZE).map_err(PackError::from)?);
+        }
+        let args = system.args.iter().map(|arg| match arg {
+            Arg::State => Passed::address(state),
+            Arg::Now => Passed {
+                at: now,
+                by: By::I64,
+            },
+            Arg::Input(i) => Passed {
+                at: blocks[*i],
+                by: By::Address,
+            },
+            Arg::Output(i) => Passed::address(outputs[*i].at),
+            Arg::Param(i) => Passed::field(params, &system.params.fields[*i]),
+        });
+        let mut returned = outputs.iter();
+        let returned = returned.find(|output| !matches!(output.count, Count::Counts));
+        let returned = returned.map(|output| output.at);
+        let call = prepare(&mut guest, &system.name, returned, args.collect());
+        let call = call.map_err(PackError::from)?;
         let log = instance.def.log.and_then(|log| rings.outputs.get(log));
         let log = log.ok_or_else(|| MakeError::Pack("the system has no `log` port".into()))?;
         // PANIC Safety: build allocates one ring per output.
@@ -209,11 +320,8 @@ impl<M: Machine> LangStep<M> {
             dropped,
             log: LogPort::new(Output::<LogEvent>::new(log)),
             logs,
-            step,
-            state,
-            params,
-            input_table,
-            output_table,
+            call,
+            now,
             guest,
             end: None,
         })
@@ -221,24 +329,30 @@ impl<M: Machine> LangStep<M> {
 
     /// Runs the system, returning whether it had the inputs it needs.
     fn run(&mut self, now: Timestamp) -> Result<bool, Failure> {
+        let mut waits = false;
         for port in &mut self.inputs {
             match port {
-                Port::Latch(latch) => latch.refresh(&mut self.guest, &mut self.log, now)?,
+                Port::Latch(latch) => {
+                    let at = &mut self.call.args[latch.arg].at;
+                    latch.refresh(&mut self.guest, &mut self.log, now, at)?;
+                    waits |= latch.required && at.is_none();
+                }
                 Port::Queue(queue) => queue.refresh(&mut self.guest, &mut self.log, now)?,
             }
         }
-        let args = (
-            self.state,
-            now.0,
-            self.params,
-            self.input_table,
-            self.output_table,
-        );
-        match self.guest.run(self.step, args)? {
-            RAN => Ok(true),
-            WAITING => Ok(false),
-            _ => Err(Failure::Status),
+        if waits {
+            return Ok(false);
         }
+        for publish in &self.outputs {
+            if matches!(publish.count, Count::Counts) {
+                self.guest.write(publish.at, &[0; 2 * size_of::<u32>()])?;
+            }
+        }
+        if let Some(at) = self.now {
+            self.guest.write(at, &now.0.to_le_bytes())?;
+        }
+        self.guest.run(&self.call, false)?;
+        Ok(true)
     }
 
     /// Forwards what the guest logged, however its run went.
@@ -249,11 +363,18 @@ impl<M: Machine> LangStep<M> {
         }
     }
 
-    /// Publishes the frames that the guest left.
-    fn publish(&mut self) -> Result<(), Failure> {
+    /// Publishes the frames that the guest left. Those it gave no timestamp get
+    /// `now`.
+    fn publish(&mut self, now: Timestamp) -> Result<(), Failure> {
         for publish in &mut self.outputs {
-            let count = word(&self.guest, publish.at)?;
-            let dropped = word(&self.guest, publish.at + 4)?;
+            let (count, dropped) = match publish.count {
+                Count::Counts => (
+                    word(&self.guest, publish.at)?,
+                    word(&self.guest, publish.at + 4)?,
+                ),
+                Count::Flag => (self.guest.bytes(publish.at + publish.size, 1)?[0].into(), 0),
+                Count::One => (1, 0),
+            };
             if count > publish.depth {
                 return Err(WasmError::OutOfBounds {
                     offset: publish.at,
@@ -264,6 +385,9 @@ impl<M: Machine> LangStep<M> {
             self.dropped.fetch_add(dropped, Ordering::Relaxed);
             for i in 0..count {
                 let at = publish.frames + i * publish.size;
+                if stamp(self.guest.bytes(at, NOW_SIZE as usize)?) == UNSTAMPED {
+                    self.guest.write(at, &now.0.to_le_bytes())?;
+                }
                 let frame = self.guest.bytes(at, publish.size as usize)?;
                 // `dropped` counts a frame that does not fit.
                 let _ = publish.output.write(frame);
@@ -294,36 +418,123 @@ fn room(rings: &[&RingBuffer], size: u32) -> Option<u32> {
     u32::try_from(room.sum::<usize>()).ok()
 }
 
-/// Bytes of each block that [`Queue::new`] reserves for `system`, or `None` if
-/// one is too large.
-pub(super) fn queue_blocks(system: &System, rings: &InstanceRings<'_>) -> Option<Vec<u32>> {
-    let inputs = system.inputs.iter().zip(rings.inputs);
-    let queues = inputs.filter(|(input, _)| input.queue);
-    let blocks = queues.flat_map(|(input, rings)| {
-        let samples = room(rings, input.frame.size).and_then(|n| n.checked_mul(input.frame.size));
-        [Some(QUEUE_SIZE), samples]
-    });
-    blocks.collect()
+/// Bytes of each block that `system` needs, given the bytes of a slot, or
+/// `None` if one is too large. Without `rings` it leaves out those of queues.
+pub(super) fn blocks(
+    system: &System,
+    rings: Option<&InstanceRings<'_>>,
+    slot: u32,
+) -> Option<Vec<u32>> {
+    let slots = |args: usize| slot.checked_mul(u32::try_from(args).ok()?);
+    let mut blocks = vec![system.params.size, NOW_SIZE, slots(system.args.len())?];
+    if let Some(state) = &system.state {
+        let args = 1 + state.params.fields.len();
+        blocks.extend([state.size, state.params.size, slots(args)?]);
+    }
+    for (i, input) in system.inputs.iter().enumerate() {
+        if !input.queue {
+            blocks.push(input.frame.size);
+        } else if let Some(rings) = rings.and_then(|rings| rings.inputs.get(i)) {
+            blocks.push(QUEUE_SIZE);
+            blocks.push(room(rings, input.frame.size)?.checked_mul(input.frame.size)?);
+        }
+    }
+    blocks.extend(system.outputs.iter().map(|output| output.size));
+    Some(blocks)
 }
 
-/// Reserves a table of `count` addresses.
-fn alloc_table<M: Machine>(guest: &mut M, count: usize) -> Result<u32, PackError> {
-    let bytes = u32::try_from(count)
-        .ok()
-        .and_then(|count| M::ADDRESS.checked_mul(count))
-        .ok_or(WasmError::TooLarge(usize::MAX))?;
-    Ok(guest.alloc(bytes)?)
+/// Reserves a block of parameters, with the defaults of the function `name`.
+pub(super) fn alloc_params(
+    guest: &mut impl Machine,
+    name: &str,
+    params: &Block,
+) -> Result<u32, PackError> {
+    let at = guest.alloc(params.size)?;
+    if params.defaults > 0 {
+        guest.fill(&format!("{name}.defaults"), at)?;
+    }
+    Ok(at)
+}
+
+/// Checks that `guest` has the functions of `system`, with the types that its
+/// manifest says.
+pub(super) fn check_functions(guest: &mut impl Machine, system: &System) -> Result<(), WasmError> {
+    // `By` alone decides a type.
+    let passed = |by| Passed { at: None, by };
+    let field = |field: &Field| passed(By::of(&field.ty));
+    if let Some(state) = &system.state
+        && !state.params.fields.is_empty()
+    {
+        let fields = state.params.fields.iter().map(field);
+        let args: Vec<_> = [passed(By::Address)].into_iter().chain(fields).collect();
+        guest.func(&state.constructor, false, &args)?;
+    }
+    let args = system.args.iter().map(|arg| match arg {
+        Arg::State | Arg::Input(_) | Arg::Output(_) => passed(By::Address),
+        Arg::Now => passed(By::I64),
+        Arg::Param(i) => field(&system.params.fields[*i]),
+    });
+    let returns = system.outputs.iter().any(|output| output.name.is_none());
+    guest.func(&system.name, returns, &args.collect::<Vec<_>>())?;
+    Ok(())
+}
+
+fn prepare<M: Machine>(
+    guest: &mut M,
+    name: &str,
+    result: Option<u32>,
+    args: Vec<Passed>,
+) -> Result<Call<M::Func>, WasmError> {
+    let too_large = || WasmError::TooLarge(usize::MAX);
+    let count = u32::try_from(args.len()).map_err(|_| too_large())?;
+    let slots = guest.alloc(M::SLOT.checked_mul(count).ok_or_else(too_large)?)?;
+    Ok(Call {
+        func: guest.func(name, result.is_some(), &args)?,
+        result,
+        args,
+        slots,
+    })
+}
+
+/// Makes a state at `at` from the parameters `given`.
+fn construct(
+    guest: &mut impl Machine,
+    at: u32,
+    state: &system::State,
+    given: &serde_json::Value,
+) -> Result<(), MakeError> {
+    let name = &state.constructor;
+    let params = alloc_params(guest, name, &state.params)?;
+    set_params(guest, &state.params, given, params)?;
+    let fields = state.params.fields.iter();
+    let fields = fields.map(|field| Passed::field(params, field));
+    let args = [Passed::address(at)].into_iter().chain(fields).collect();
+    let call = prepare(guest, name, None, args).map_err(PackError::from)?;
+    let made = guest.run(&call, true);
+    made.map_err(|failure| MakeError::Pack(format!("`{name}`: {}", failure.describe().1)))
+}
+
+/// Splits a system's configuration into the parameters of its state, and the rest.
+fn split(system: &System, given: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    let mut rest = given.clone();
+    let mut state = serde_json::Map::new();
+    if let (Some(found), Some(rest)) = (&system.state, rest.as_object_mut()) {
+        for field in &found.params.fields {
+            state.extend(rest.remove_entry(&field.name));
+        }
+    }
+    (state.into(), rest)
 }
 
 fn set_params(
     guest: &mut impl Machine,
-    system: &System,
+    params: &Block,
     given: &serde_json::Value,
     at: u32,
 ) -> Result<(), MakeError> {
-    let len = system.params_size as usize;
+    let len = params.size as usize;
     let mut bytes = guest.bytes(at, len).map_err(PackError::from)?.to_vec();
-    encode_params(&system.params, Params(given), &mut bytes)?;
+    encode_params(&params.fields, Params(given), &mut bytes)?;
     Ok(guest.write(at, &bytes).map_err(PackError::from)?)
 }
 
@@ -345,7 +556,6 @@ impl Queue {
         guest: &mut impl Machine,
         source: Source,
         rings: &[&RingBuffer],
-        entry: u32,
     ) -> Result<Self, WasmError> {
         let size = source.size;
         let too_large = || WasmError::TooLarge(usize::MAX);
@@ -354,7 +564,6 @@ impl Queue {
         let block = guest.alloc(QUEUE_SIZE)?;
         let samples = guest.alloc(bytes)?;
         guest.write_address(block, samples)?;
-        guest.write_address(entry, block)?;
         Ok(Self {
             source,
             block,
@@ -429,6 +638,9 @@ impl Queue {
     }
 }
 
+/// The timestamp of a frame that was given none.
+const UNSTAMPED: Timestamp = Timestamp(i64::MIN);
+
 /// The timestamp that starts a frame.
 fn stamp(sample: &[u8]) -> Timestamp {
     let bytes = sample.first_chunk().copied();
@@ -436,13 +648,14 @@ fn stamp(sample: &[u8]) -> Timestamp {
 }
 
 impl Latch {
-    /// Copies in the newest sample. A sample that cannot be read leaves the
+    /// Copies in the newest sample, and says where in `at`. A sample that cannot be read leaves the
     /// one before it, as [`Sample`](crate::Sample) does.
     fn refresh(
         &mut self,
         guest: &mut impl Machine,
         log: &mut LogPort,
         now: Timestamp,
+        at: &mut Option<u32>,
     ) -> Result<(), WasmError> {
         let sample = match self.source.input.latest() {
             Ok(Some(sample)) => sample,
@@ -464,7 +677,8 @@ impl Latch {
         }
         self.last_fault = None;
         guest.write(self.at, bytes)?;
-        guest.write_address(self.entry, self.at)
+        *at = Some(self.at);
+        Ok(())
     }
 }
 
@@ -520,7 +734,7 @@ impl<M: Machine> Step for LangStep<M> {
         let drained = self.drain_logs(now);
         let done = ran.and_then(|ran| {
             drained?;
-            if ran { self.publish() } else { Ok(()) }
+            if ran { self.publish(now) } else { Ok(()) }
         });
         if let Err(failure) = done {
             self.fail(now, failure);

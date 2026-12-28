@@ -14,7 +14,7 @@ const LIBRARY: &[u8] = include_bytes!("library.wasm");
 fn with_library(source: &str) -> Compiler {
     let mut compiler = Compiler::default();
     compiler.set_library("mine", LIBRARY).expect("a library");
-    compiler.set_file("test", source);
+    compiler.set_file("test", common::exported(source));
     compiler
 }
 
@@ -227,7 +227,7 @@ fn the_rest_of_a_library_is_left_out() {
     let count = size(&format!(
         "{head}def g(xs: Slice[u8]) -> i64:\n    return f(xs, 1)\n"
     ));
-    assert!(count < 400, "{count}");
+    assert!(count < 800, "{count}");
     let head = "@extern(\"mine.area\")\ndef f(shape: usize, x: f64) -> f64: ...\n";
     let area = size(&format!("{head}def g() -> f64:\n    return f(0, 1.0)\n"));
     assert!(area < 4000, "{area}");

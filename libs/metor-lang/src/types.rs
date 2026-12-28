@@ -253,15 +253,6 @@ impl<'db> Ty<'db> {
     }
 }
 
-/// What a system's first parameter declares.
-#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
-pub(crate) struct Ctx<'db> {
-    pub name: String,
-    pub state: Option<Def<'db>>,
-    /// Declared `Mut[Ctx[..]]`.
-    pub mutable: bool,
-}
-
 /// How a function takes a parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) enum Mode {
@@ -299,7 +290,6 @@ impl<'db> Param<'db> {
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Signature<'db> {
-    pub ctx: Option<Ctx<'db>>,
     pub params: Vec<Param<'db>>,
     pub returns: Ty<'db>,
     pub errors: Vec<Error>,
@@ -530,7 +520,6 @@ impl<'db> Reader<'_, 'db> {
                 "`int` exists only at compile time; pick a width, as in `i32`",
             ),
             "float" => self.error(span, "`float` is not a type; use `f64` or `f32`"),
-            "Ctx" => self.error(span, "only a system's first parameter can be a `Ctx`"),
             _ => self.error(span, format!("no type is named `{name}`")),
         }
     }
@@ -662,36 +651,6 @@ impl<'db> Reader<'_, 'db> {
         };
         (ty, mode)
     }
-
-    /// Reads `Ctx`, `Ctx[S]`, or either inside `Mut[..]`.
-    fn ctx(&mut self, name: &str, expr: &Expr) -> Option<Ctx<'db>> {
-        let (inner, mutable) = match &expr.kind {
-            ExprKind::Index(base, inner) if is_name(base, "Mut") => (&**inner, true),
-            _ => (expr, false),
-        };
-        let state = match &inner.kind {
-            ExprKind::Name(name) if name == "Ctx" => {
-                if mutable {
-                    self.error(expr.span, "`Mut[Ctx]` requires a state type");
-                }
-                None
-            }
-            ExprKind::Index(base, state) if is_name(base, "Ctx") => match self.ty(state) {
-                Ty::Struct(def) if class(self.db, def).kind == ClassKind::State => Some(def),
-                Ty::Error => None,
-                _ => {
-                    self.error(state.span, "a system's state extends `State`");
-                    None
-                }
-            },
-            _ => return None,
-        };
-        Some(Ctx {
-            name: name.into(),
-            state,
-            mutable,
-        })
-    }
 }
 
 /// Whether `expr` denotes a size (`Literal[n]` or a chain of size aliases).
@@ -739,7 +698,6 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         generics: &generics,
     };
     let mut signature = Signature {
-        ctx: None,
         params: Vec::new(),
         returns: Ty::None,
         errors: Vec::new(),
@@ -756,28 +714,6 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         }
     }
     let mut params = head.params.iter();
-    if head.system {
-        if let Some(first) = params.next() {
-            if first.keyword_only {
-                reader.error(
-                    first.span,
-                    "a system's `Ctx` parameter cannot be keyword-only",
-                );
-            }
-            if first.default.is_some() {
-                reader.error(
-                    first.span,
-                    "a system's `Ctx` parameter cannot have a default",
-                );
-            }
-            signature.ctx = first.ty.as_ref().and_then(|ty| reader.ctx(&first.name, ty));
-            if signature.ctx.is_none() {
-                reader.error(first.span, "a system's first parameter is a `Ctx`");
-            }
-        } else {
-            reader.error(Span::default(), "a system needs a `Ctx` parameter");
-        }
-    }
     if let Some(receiver) = head.receiver {
         signature
             .params
@@ -797,24 +733,11 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         if matches!(checked_size(db, &ty), Err(SizeError::TooLarge)) {
             reader.error(param.span, "type exceeds maximum allowed size");
         }
-        let dup_ctx = signature
-            .ctx
-            .as_ref()
-            .is_some_and(|ctx| ctx.name == param.name);
-        if dup_ctx
-            || signature
-                .params
-                .iter()
-                .any(|p: &Param| p.name == param.name)
-        {
+        let mut others = signature.params.iter();
+        if others.any(|p: &Param| p.name == param.name) {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
         }
         let is_queue = matches!(ty, Ty::Input(_));
-        let is_input = is_queue || is_frame(db, &ty);
-        let output = match &ty {
-            Ty::Output(frame, _) => Some(&**frame),
-            _ => None,
-        };
         if let Ty::Output(frame, _) | Ty::Input(frame) = &ty
             && !matches!(**frame, Ty::Param(_))
             && (!is_frame(db, frame) || matches!(**frame, Ty::Option(_)))
@@ -823,41 +746,6 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             let port = if is_queue { "Input" } else { "Output" };
             let message = format!("an `{port}` holds a `Frame`, and `{frame}` is not one");
             reader.error(param.span, message);
-        }
-        if head.system && output.is_some() {
-            if param.keyword_only {
-                reader.error(param.span, "a system's outputs come before the `*`");
-            } else if mode != Mode::Mut {
-                let ty = ty.display(db);
-                reader.error(param.span, format!("an output is a `Mut[{ty}]`"));
-            } else if param.default.is_some() {
-                reader.error(param.span, "an output has no default");
-            } else if matches!(param.name.as_str(), "log" | "status") {
-                let message = format!("metor adds a port named `{}`", param.name);
-                reader.error(param.span, message);
-            }
-        } else if head.system && !param.keyword_only && ty != Ty::Error {
-            reader.error(param.span, "a system's inputs and parameters follow a `*`");
-        }
-        if head.system && !is_input && output.is_none() && ty != Ty::Error {
-            if matches!(ty, Ty::Option(_)) {
-                reader.error(param.span, "only an input can be optional");
-            } else if mode != Mode::Read {
-                reader.error(param.span, "a system's parameters are read-only");
-            } else if let Some(field) = unshareable(db, &ty) {
-                reader.error(param.span, field);
-            }
-        }
-        if head.system && is_queue && mode != Mode::Mut {
-            let ty = ty.display(db);
-            reader.error(
-                param.span,
-                format!("an input that is read is a `Mut[{ty}]`"),
-            );
-        } else if head.system && is_input && !is_queue && mode != Mode::Read {
-            reader.error(param.span, "a system's inputs are read-only");
-        } else if head.system && is_input && param.default.is_some() {
-            reader.error(param.span, "an input has no default");
         }
         signature.params.push(Param {
             name: param.name.clone(),
@@ -883,21 +771,6 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             reader.error(returns.span, "`__init__` returns nothing");
             signature.returns = Ty::Error;
         }
-        let nothing = matches!(signature.returns, Ty::None | Ty::Error);
-        if head.system && !nothing {
-            if !is_frame(db, &signature.returns) {
-                let message = "a system returns a `Frame`, a `Frame | None`, or nothing; for \
-                               several outputs, take `Mut[Output[..]]` parameters";
-                reader.error(returns.span, message);
-            } else if outputs(db, &signature).len() > 1 {
-                let message = "a system that takes an `Output` returns nothing";
-                reader.error(returns.span, message);
-            }
-        }
-    }
-    if head.system && outputs(db, &signature).len() > MAX_OUTPUTS {
-        let message = format!("a system has at most {MAX_OUTPUTS} outputs");
-        reader.error(Span::default(), message);
     }
     signature.errors = reader.errors;
     signature
@@ -967,44 +840,6 @@ pub(crate) fn is_frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
     }
 }
 
-/// The most outputs a system can have, which is how many the stubs know of.
-pub(crate) const MAX_OUTPUTS: usize = 16;
-
-/// A frame that a system publishes.
-pub(crate) struct Output<'a, 'db> {
-    /// The parameter for it, unless the system returns it.
-    pub name: Option<&'a str>,
-    pub frame: &'a Ty<'db>,
-    /// How many of them one step can write.
-    pub depth: u32,
-}
-
-/// What the system `signature` publishes, in order.
-pub(crate) fn outputs<'a, 'db>(
-    db: &'db dyn Database,
-    signature: &'a Signature<'db>,
-) -> Vec<Output<'a, 'db>> {
-    let params = signature.params.iter().filter_map(|param| {
-        let Ty::Output(frame, depth) = &param.ty else {
-            return None;
-        };
-        Some(Output {
-            name: Some(&param.name),
-            frame,
-            depth: depth.known()?,
-        })
-    });
-    let returned = is_frame(db, &signature.returns).then_some(Output {
-        name: None,
-        frame: match &signature.returns {
-            Ty::Option(inner) => inner,
-            ty => ty,
-        },
-        depth: 1,
-    });
-    params.chain(returned).collect()
-}
-
 /// Why a frame, a parameter, or other memory Rust reads cannot hold a `ty`.
 fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
     match ty {
@@ -1032,6 +867,11 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A class's own `__init__`, if it has one.
+pub(crate) fn init<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Def<'db>> {
+    resolve(db, def.file(db), format!("{}.__init__", def.name(db)))
 }
 
 /// Reads a class. A definition of another kind gives an empty one.
@@ -1095,9 +935,10 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
                 name: "timestamp".into(),
                 span: Span::default(),
                 ty: Ty::Timestamp,
-                default: None,
+                default: Some(unstamped()),
             });
         }
+        let makes_itself = init(db, def).is_some();
         for field in &head.fields {
             let ty = field.ty.as_ref().map_or(Ty::Error, |ty| reader.ty(ty));
             if ty == Ty::None {
@@ -1106,7 +947,7 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
             if ty.is_view() {
                 reader.error(field.span, "a struct cannot store a borrow");
             }
-            if head.kind == ClassKind::Plain && field.default.is_some() {
+            if makes_itself && field.default.is_some() {
                 reader.error(field.span, "set this in `__init__`");
             }
             if class.field(&field.name).is_some() {
@@ -1124,22 +965,21 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
     class
 }
 
+/// `Timestamp.MIN`, which a frame has until something says when it is from.
+fn unstamped() -> Expr {
+    let expr = |kind| Expr {
+        span: Span::default(),
+        kind,
+    };
+    let base = Box::new(expr(ExprKind::Name("Timestamp".into())));
+    expr(ExprKind::Attr(base, "MIN".into()))
+}
+
 /// Errors that need the classes a class's fields name.
 pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let class = class(db, def);
     let mut errors = class.errors.clone();
     let mut error = |span, message| errors.push(Error { span, message });
-    if class.kind == ClassKind::Frame
-        && matches!(def.name(db).to_ascii_lowercase().as_str(), "log" | "status")
-    {
-        error(
-            Span::default(),
-            format!(
-                "`{}` is a reserved frame/port name; choose another name",
-                def.name(db)
-            ),
-        );
-    }
     let class_layout = layout(db, def);
     if class_layout.recursive {
         error(
@@ -1168,7 +1008,7 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
         {
             error(field.span, message);
         }
-        if class.kind == ClassKind::State && field.default.is_none() {
+        if class.kind == ClassKind::State && init(db, def).is_none() && field.default.is_none() {
             let message = format!("`{}` needs a default, for the first step", field.name);
             error(field.span, message);
         }

@@ -6,7 +6,7 @@
 use super::format::Room;
 use super::sequences::usize_;
 use super::*;
-use crate::link::field_type;
+use crate::describe;
 use crate::manifest::{Level, LogField, LogValue};
 use crate::mir::{Arg, Callee, Site};
 use crate::types::is_quat;
@@ -96,7 +96,7 @@ impl<'db> Lower<'db> {
         let mut next = typed.clone();
         let mut held = || {
             let (ty, offset) = next.next()?;
-            Some(LogValue::At(*offset, field_type(self.db, ty)))
+            Some(LogValue::At(*offset, describe::ty(self.db, ty)))
         };
         let message = match message {
             Some(text) => LogValue::Text(text),

@@ -81,6 +81,8 @@ struct Module {
     records: Vec<RecordClass>,
     /// One dataclass per nested params object, sorted by name.
     dataclasses: Vec<Class>,
+    /// One class per state that takes parameters.
+    states: Vec<StateClass>,
     systems: Vec<Entry>,
     /// Whether any system takes a port list from its config.
     takes_ports: bool,
@@ -92,6 +94,25 @@ struct Module {
     takes_caps: bool,
     /// Whether any system `__init__` has a mutable default needing `_UNSET`.
     has_mutable_defaults: bool,
+}
+
+/// The class a target builds to configure the state of a system.
+#[derive(Serialize)]
+struct StateClass {
+    name: String,
+    /// Its full name in the pack.
+    #[serde(skip)]
+    ty: String,
+    params: Vec<Field>,
+}
+
+/// A system's first argument, which takes a [`StateClass`].
+#[derive(Serialize)]
+struct StateArg {
+    name: &'static str,
+    class: String,
+    /// Empty if one of the class's params has no default.
+    default: String,
 }
 
 /// A record class in the generated module.
@@ -214,6 +235,8 @@ struct Entry {
     /// Every wired input with its record class, when any is in a list or
     /// group.
     input_ports: Vec<Leaf>,
+    state: Option<StateArg>,
+    /// The params that `state` does not take.
     params: Vec<Field>,
     /// The name of each `Cap` parameter.
     caps: Vec<String>,
@@ -347,11 +370,22 @@ fn view(pack: &PackRef, def: &PackDef, native: bool) -> Result<Module, PackDevEr
     for schema in &schemas {
         collect_defs(schema, &mut defs);
     }
+    let records = records(def);
+    let mut states = Vec::new();
+    for (system, schema) in def.systems.iter().zip(&schemas) {
+        add_state(
+            def,
+            &records,
+            system,
+            fields(schema, &defs, false),
+            &mut states,
+        );
+    }
     let systems: Vec<Entry> = def
         .systems
         .iter()
         .zip(&schemas)
-        .map(|(system, schema)| entry(system, schema, &defs))
+        .map(|(system, schema)| entry(system, schema, &defs, &states))
         .collect::<Result<_, _>>()?;
     Ok(Module {
         takes_ports: systems
@@ -360,20 +394,59 @@ fn view(pack: &PackRef, def: &PackDef, native: bool) -> Result<Module, PackDevEr
         takes_caps: systems.iter().any(|entry| !entry.caps.is_empty()),
         has_mutable_defaults: systems
             .iter()
-            .any(|entry| entry.params.iter().any(|f| f.mutable_default.is_some())),
+            .map(|entry| &entry.params)
+            .chain(states.iter().map(|state| &state.params))
+            .any(|params| params.iter().any(|f| f.mutable_default.is_some())),
         takes_sequences: systems.iter().any(Entry::names_sequence),
         takes_groups: systems.iter().any(|entry| !entry.groups.is_empty()),
         pack_id: pack.id.clone(),
         lib: pack.lib.clone(),
         wasm: matches!(pack.kind, PackKind::Wasm(_)),
         native,
-        records: records(def),
+        records,
+        states,
         dataclasses: defs
             .iter()
             .map(|(name, object)| dataclass(name, object, &defs))
             .collect(),
         systems,
     })
+}
+
+/// Adds the class of `system`'s state, whose params are among `params`. It has
+/// the name it has in the pack, unless something else in the module does.
+fn add_state(
+    def: &PackDef,
+    records: &[RecordClass],
+    system: &PackSystemDef,
+    params: Vec<Field>,
+    states: &mut Vec<StateClass>,
+) {
+    let Some(state) = &system.state else {
+        return;
+    };
+    if states.iter().any(|known| known.ty == state.ty) {
+        return;
+    }
+    let short = state.ty.rsplit('.').next().unwrap_or(&state.ty);
+    let is_taken = |name: &String| {
+        let known = ["Pack", "Record", "Sources", "System", "Field"].contains(&name.as_str());
+        let systems = def.systems.iter().any(|system| pascal(&system.ty) == *name);
+        let records = records.iter().any(|record| record.class == *name);
+        known || systems || records || states.iter().any(|state| state.name == *name)
+    };
+    let names = [
+        short.to_string(),
+        format!("{short}State"),
+        pascal(&state.ty),
+    ];
+    let name = names.iter().find(|name| !is_taken(name));
+    let is_ours = |field: &Field| state.params.contains(&field.name);
+    states.push(StateClass {
+        name: name.unwrap_or(&names[2]).clone(),
+        ty: state.ty.clone(),
+        params: params.into_iter().filter(is_ours).collect(),
+    });
 }
 
 fn records(def: &PackDef) -> Vec<RecordClass> {
@@ -536,8 +609,14 @@ fn entry(
     system: &PackSystemDef,
     schema: &Value,
     defs: &BTreeMap<String, Value>,
+    states: &[StateClass],
 ) -> Result<Entry, PackDevError> {
-    let params = fields(schema, defs, false);
+    let mut params = fields(schema, defs, false);
+    let state = system.state.as_ref();
+    let state = state.and_then(|state| states.iter().find(|class| class.ty == state.ty));
+    if let Some(state) = state {
+        params.retain(|param| state.params.iter().all(|other| other.name != param.name));
+    }
     let caps: Vec<String> = system
         .def
         .grants
@@ -574,8 +653,23 @@ fn entry(
             name: name.clone(),
         });
     }
+    let state = state.map(|state| StateArg {
+        // Only a position gives it, so its name must not be a keyword's.
+        name: if input("state") || param("state") {
+            "state_"
+        } else {
+            "state"
+        },
+        class: state.name.clone(),
+        default: if state.params.iter().all(|param| !param.default.is_empty()) {
+            format!(" = {}()", state.name)
+        } else {
+            String::new()
+        },
+    });
     Ok(Entry {
         name: pascal(&system.ty),
+        state,
         ty: system.ty.to_string(),
         doc: system.doc.to_string(),
         args_doc: args_doc(&params),
@@ -839,6 +933,7 @@ mod tests {
             },
             doc: "".into(),
             params: params.map(|text| RawValue::from_string(text.into()).expect("json")),
+            state: None,
         }
     }
 

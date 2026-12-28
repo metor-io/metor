@@ -4,27 +4,19 @@ use core::ptr::NonNull;
 use std::sync::Arc;
 
 use libloading::Library;
-use metor_lang::manifest::{Log, Manifest, RAN, System, WAITING};
-use metor_lang::native::{Context, MANIFEST, describe};
+use metor_lang::manifest::{Log, Manifest};
+use metor_lang::native::{Context, Invoke, MANIFEST, RAN, describe};
 
 use crate::dl::PackError;
 use crate::wasm::guest::WasmError;
 
 use super::logs::HEADER;
-use super::step::{Failure, StepArgs};
+use super::step::{Call, Failure, Passed};
 use super::{BLOCK_ALIGN, Machine};
 
 type FillFn = unsafe extern "C" fn(*mut Context, *mut u8) -> i32;
-type StepFn = unsafe extern "C" fn(
-    *mut Context,
-    *mut u8,
-    i64,
-    *const u8,
-    *const *const u8,
-    *const *mut u8,
-) -> i32;
 
-/// Bytes of an address in a table.
+/// Bytes of an address.
 const ADDRESS: u32 = size_of::<*const u8>() as u32;
 /// Upper bound on an embedded manifest section (16 MiB).
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -72,42 +64,26 @@ pub(super) struct Native {
 }
 
 impl Native {
-    /// Reserves all that `system` needs, and these blocks for its queues.
+    /// Makes room for these blocks.
     ///
     /// # Safety
     ///
     /// `library` must be a trusted shared library compiled by `metor-lang`
-    /// matching `manifest` and `system`.
+    /// matching `manifest`.
     pub(super) unsafe fn new(
         library: &Arc<Library>,
         manifest: &Manifest,
-        system: &System,
-        queues: &[u32],
+        blocks: Option<Vec<u32>>,
     ) -> Result<Self, WasmError> {
         let too_large = || WasmError::TooLarge(usize::MAX);
         let log = match &manifest.log {
             Some(log) => log_end(log).ok_or_else(too_large)?,
             None => 0,
         };
-        let input_count = u32::try_from(system.inputs.len()).map_err(|_| too_large())?;
-        let input_table = ADDRESS.checked_mul(input_count).ok_or_else(too_large)?;
-        let output_count = u32::try_from(system.outputs.len()).map_err(|_| too_large())?;
-        let output_table = ADDRESS.checked_mul(output_count).ok_or_else(too_large)?;
-        let latches = system.inputs.iter().filter(|input| !input.queue);
-        let inputs = latches.map(|input| input.frame.size);
-        let outputs = system.outputs.iter().map(|output| output.size());
-        let outputs = outputs.collect::<Option<Vec<_>>>().ok_or_else(too_large)?;
-        let blocks = [
-            log,
-            system.state_size,
-            system.params_size,
-            input_table,
-            output_table,
-        ];
-        let total = inputs
-            .chain(outputs)
-            .chain(blocks)
-            .chain(queues.iter().copied())
+        let blocks = blocks.ok_or_else(too_large)?;
+        let total = blocks
+            .into_iter()
+            .chain([log])
             .try_fold(0_u64, |acc, size| {
                 acc.checked_add(u64::from(size).checked_add(u64::from(BLOCK_ALIGN))?)
             })
@@ -134,13 +110,16 @@ impl Native {
         })
     }
 
-    fn entry<T: Copy>(&self, system: &System, what: &str) -> Result<T, WasmError> {
-        let name = format!("{}.{what}", system.name);
-        // SAFETY: the manifest's version fixes the type of each entry point.
+    fn entry<T: Copy>(&self, name: &str) -> Result<T, WasmError> {
+        // SAFETY: the manifest's version fixes the type of each name.
         let found = unsafe { self.library.get::<T>(name.as_bytes()) };
         found
             .map(|symbol| *symbol)
             .map_err(|_| WasmError::Manifest(format!("the library has no `{name}` to match")))
+    }
+
+    fn address(&self, at: Option<u32>) -> *mut u8 {
+        at.map_or(core::ptr::null_mut(), |at| self.at(at))
     }
 
     fn at(&self, at: u32) -> *mut u8 {
@@ -182,9 +161,9 @@ impl Drop for Memory {
 }
 
 impl Machine for Native {
-    type Step = StepFn;
+    type Func = Invoke;
 
-    const ADDRESS: u32 = ADDRESS;
+    const SLOT: u32 = ADDRESS;
 
     fn alloc(&mut self, len: u32) -> Result<u32, WasmError> {
         let at = self
@@ -221,44 +200,33 @@ impl Machine for Native {
         self.write(slot, &address.to_ne_bytes())
     }
 
-    fn call_initializer(&mut self, system: &System, what: &str, at: u32) -> Result<(), PackError> {
-        let fill: FillFn = self.entry(system, what)?;
+    fn fill(&mut self, name: &str, at: u32) -> Result<(), PackError> {
+        let fill: FillFn = self.entry(&format!("{name}.call"))?;
         let to = self.at(at);
         // SAFETY: the caller reserved what the manifest says it fills.
         match unsafe { fill(self.context.enter(), to) } {
             RAN => Ok(()),
             status => {
                 let reason = describe(status).unwrap_or("it returned an unknown status");
-                Err(WasmError::Manifest(format!("`{}.{what}`: {reason}", system.name)).into())
+                Err(WasmError::Manifest(format!("`{name}`: {reason}")).into())
             }
         }
     }
 
-    fn step(&self, system: &System) -> Result<StepFn, WasmError> {
-        self.entry(system, "step")
+    fn func(&mut self, name: &str, _: bool, _: &[Passed]) -> Result<Invoke, WasmError> {
+        self.entry(&format!("{name}.invoke"))
     }
 
-    fn run(&mut self, step: StepFn, args: StepArgs) -> Result<i32, Failure> {
-        let (state, now, params, inputs, outputs) = args;
-        let state_ptr = if state == 0 {
-            core::ptr::null_mut()
-        } else {
-            self.at(state)
-        };
-        // SAFETY: these are blocks of the sizes in the manifest, and the
-        // tables hold addresses of more.
-        let status = unsafe {
-            step(
-                self.context.enter(),
-                state_ptr,
-                now,
-                self.at(params),
-                self.at(inputs).cast(),
-                self.at(outputs).cast(),
-            )
-        };
+    fn run(&mut self, call: &Call<Invoke>, _: bool) -> Result<(), Failure> {
+        for (slot, arg) in (call.slots..).step_by(ADDRESS as usize).zip(&call.args) {
+            let address = self.address(arg.at).expose_provenance();
+            self.write(slot, &address.to_ne_bytes())?;
+        }
+        let (result, args) = (self.address(call.result), self.at(call.slots).cast());
+        // SAFETY: these are blocks of the sizes and alignments in the manifest.
+        let status = unsafe { (call.func)(self.context.enter(), result, args) };
         match describe(status) {
-            None if status == RAN || status == WAITING => Ok(status),
+            None if status == RAN => Ok(()),
             None => Err(Failure::Status),
             Some(reason) => Err(Failure::Stopped(reason)),
         }

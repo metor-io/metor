@@ -55,6 +55,7 @@ mod lang {
     use super::super::pack_dev::check_wasm32;
     use super::{PackConfig, PackDevError, PackRef, Path, PathBuf, Watch};
     use crate::dl::store::write_atomic;
+    use crate::wasm::system::{Refusal, systems};
 
     pub(super) fn compile(
         config: &PackConfig,
@@ -64,6 +65,7 @@ mod lang {
         watch: &mut Watch<'_>,
     ) -> Result<Vec<PathBuf>, PackDevError> {
         let mut compiler = Compiler::default();
+        compiler.set_file("metor.fsw", include_str!("../wasm/lang/fsw.py"));
         for (name, library) in &config.libraries {
             let path = match library {
                 ExternLibrary::Module(path) => path.clone(),
@@ -93,9 +95,16 @@ mod lang {
             compiler.set_file(&name, text);
         }
         let compiled = compiler
-            .compile_systems()
+            .compile_project()
             .map_err(|errors| format_python_errors(source, &errors))?;
-        if compiled.manifest.systems.is_empty() {
+        let systems = systems(compiled.manifest).map_err(|refusal| {
+            let Refusal { at, message } = refusal;
+            let output = error_text(source, &at.file, (at.line, at.column), &message);
+            PackDevError::Python {
+                output: output.into_bytes(),
+            }
+        })?;
+        if systems.is_empty() {
             return Err(PackDevError::NoSystems(source.to_path_buf()));
         }
         let mut staged = vec![module.artifact()];
@@ -120,11 +129,19 @@ mod lang {
         write_atomic(to, bytes).map_err(PackDevError::write(to))
     }
 
+    fn error_text(source: &Path, file: &str, place: (u32, u32), message: &str) -> String {
+        let path = source.join(file);
+        let (line, column) = place;
+        format!(
+            "error: {message}\n  --> {}:{line}:{column}\n",
+            path.display()
+        )
+    }
+
     fn format_python_errors(source: &Path, errors: &[Diagnostic]) -> PackDevError {
         let lines = errors.iter().map(|error| {
-            let path = source.join(format!("{}.py", error.file));
-            let place = format!("{}:{}:{}", path.display(), error.line, error.column);
-            format!("error: {}\n  --> {place}\n", error.message)
+            let place = (error.line, error.column);
+            error_text(source, &format!("{}.py", error.file), place, &error.message)
         });
         PackDevError::Python {
             output: lines.collect::<String>().into_bytes(),
@@ -170,7 +187,7 @@ mod lang {
                 triple: triple(),
                 optimize: true,
             };
-            let proven = compiler.compile_systems_proven(&machine);
+            let proven = compiler.compile_project_proven(&machine);
             let (object, proof) = proven.map_err(|error| match error {
                 NativeError::Source(errors) => {
                     format_python_errors(config.source.as_deref().unwrap_or(to), &errors)

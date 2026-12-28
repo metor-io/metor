@@ -30,8 +30,8 @@ use super::semantics::{ADDRESS, Prim};
 use super::solver::{Answer, Solver};
 use super::terms::{Term, Terms};
 use crate::db::{Def, Project};
+use crate::describe::log_site;
 use crate::library::NOX;
-use crate::link::log_site;
 use crate::llvm::Built;
 use crate::manifest::Manifest;
 use crate::mir::{Arg, Callee, Function, Scalar, Site, Stmt};
@@ -44,7 +44,6 @@ pub(crate) struct Unit<'db> {
     pub body: Cow<'db, Function<'db>>,
     pub def: Def<'db>,
     /// It returns its result as its status.
-    pub is_step: bool,
     /// The number of its first log site.
     pub first_site: usize,
 }
@@ -67,7 +66,6 @@ impl<'db> Origin<'db> {
             name: name(&unit.value),
             body: unit.body.clone(),
             def: unit.def,
-            is_step: unit.is_step,
             first_site: unit.first_site,
         });
         let functions = built.origin.functions.iter();
@@ -169,8 +167,7 @@ fn prove_unit(
         external: &external,
         first_site: unit.first_site as u64,
     };
-    let ours =
-        paths::walk(&mut terms, &unit.body, &names, unit.is_step).map_err(Failure::Unknown)?;
+    let ours = paths::walk(&mut terms, &unit.body, &names).map_err(Failure::Unknown)?;
     if missing_kernel.get() {
         return Err(Failure::Differs(
             "manifest is missing a required `nox` kernel".into(),
@@ -180,14 +177,13 @@ fn prove_unit(
         .units
         .iter()
         .map(|unit| {
-            let result = unit.body.result.filter(|_| !unit.is_step);
+            let result = unit.body.result;
             (unit.name.clone(), result)
         })
         .collect();
     let context = Context {
         module,
         from: &unit.body,
-        is_step: unit.is_step,
         extends: origin.extends,
         results: &results,
         kernels,

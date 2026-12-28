@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Host, compile, errors};
-use metor_lang::manifest::{FieldType, Level, LogValue};
+use metor_lang::manifest::{Level, LogValue, Type};
 use wasmi::Val;
 
 const SOURCE: &str = "
@@ -81,7 +81,7 @@ fn a_record_holds_every_value() {
     };
     assert!(matches!(
         &site.fields[0].value,
-        LogValue::At(_, FieldType::Enum { .. })
+        LogValue::At(_, Type::Enum { .. })
     ));
     assert_eq!(value(0, 1), [1]);
     assert_eq!(site.fields[1].value, LogValue::Text("test".into()));
@@ -226,7 +226,7 @@ fn a_record_holds_the_start_of_text() {
         let (records, _) = drain(&mut host);
         let site = &host.manifest.log.as_ref().expect("it logs").sites[0];
         let found = site.fields.iter().map(|field| match &field.value {
-            LogValue::At(at, FieldType::Text { len }) => {
+            LogValue::At(at, Type::Text { len }) => {
                 let bytes = &records[0].1[*at as usize..][..*len as usize];
                 let text = bytes.split(|byte| *byte == 0).next().expect("a NUL");
                 (*len, String::from_utf8(text.to_vec()).expect("text"))
@@ -273,7 +273,7 @@ fn formatted_text_is_in_the_record() {
         let (records, _) = drain(&mut host);
         let sites = &host.manifest.log.as_ref().expect("it logs").sites;
         let text = |i: usize, value: &LogValue| match value {
-            LogValue::At(at, FieldType::Text { len }) => {
+            LogValue::At(at, Type::Text { len }) => {
                 let bytes = &records[i].1[*at as usize..][..*len as usize];
                 let text = bytes.split(|byte| *byte == 0).next().expect("a NUL");
                 String::from_utf8(text.to_vec()).expect("text")

@@ -7,7 +7,7 @@ use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
-use crate::types::{Dim, F64, Int, Mode, Param, Ty, class, is_quat, layout, signature};
+use crate::types::{Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, signature};
 
 /// What a call binds arguments to: a parameter or a field.
 struct Slot<'a> {
@@ -70,10 +70,6 @@ impl<'db> Lower<'db> {
             return self.builtin(name, args, span, want, to);
         };
         match def.head(self.db) {
-            Head::Function(head) if head.system => self.error(
-                span,
-                "calling a system builds a node, which only a config can do",
-            ),
             Head::Function(_) => self.invoke(def, None, args, span, want, to),
             Head::Class(head) if head.kind == ClassKind::Enum => {
                 self.member_from(def, args, span, to)
@@ -192,7 +188,6 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         if let ExprKind::Name(ty) = &base.kind
             && self.vars.iter().all(|var| var.name != *ty)
-            && self.ctx.as_ref().is_none_or(|ctx| ctx.name != *ty)
         {
             match resolve(self.db, self.file, ty.clone()) {
                 None if conversion(ty).is_some() => {
@@ -688,23 +683,17 @@ impl<'db> Lower<'db> {
         if layout.recursive {
             return;
         }
-        if class.kind == ClassKind::Plain {
+        if init(self.db, def).is_some() {
             return self.construct_plain(def, args, span, to);
         }
         // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.
         let keyword_only = class.kind != ClassKind::Dataclass || is_quat(self.db, def);
-        // `Ctx.now` is a default no expression in the class can name.
-        let now = ExprKind::Error;
-        let now = syntax::Expr { span, kind: now };
         let slots: Vec<_> = class
             .fields
             .iter()
             .map(|field| Slot {
                 name: &field.name,
-                default: match &field.default {
-                    None if field.ty == Ty::Timestamp && self.ctx.is_some() => Some(&now),
-                    default => default.as_ref(),
-                },
+                default: field.default.as_ref(),
                 positional_only: false,
                 keyword_only,
             })
@@ -720,19 +709,10 @@ impl<'db> Lower<'db> {
                 continue;
             }
             let to = to.at(*offset);
-            match slot.default {
-                Some(default) if *default == now => {
-                    if let Some(ctx) = &self.ctx {
-                        let now = expr(Scalar::I64, M::Load(Place::local(ctx.now)));
-                        self.out.push(Stmt::Assign(to, now));
-                    }
-                }
-                Some(default) => {
-                    self.expand(def, |l| {
-                        l.elsewhere(def.file(l.db), |l| l.lower_into(default, &field.ty, &to))
-                    });
-                }
-                None => {}
+            if let Some(default) = slot.default {
+                self.expand(def, |l| {
+                    l.elsewhere(def.file(l.db), |l| l.lower_into(default, &field.ty, &to))
+                });
             }
         }
         for &(offset, size) in &layout.padding {
@@ -745,8 +725,7 @@ impl<'db> Lower<'db> {
 
     /// Builds a class by calling its `__init__`.
     fn construct_plain(&mut self, class: Def<'db>, args: &[syntax::Arg], span: Span, to: &Place) {
-        let init = format!("{}.__init__", class.name(self.db));
-        let Some(init) = resolve(self.db, class.file(self.db), init) else {
+        let Some(init) = init(self.db, class) else {
             return;
         };
         let sig = signature(self.db, Instance::plain(self.db, init));
@@ -806,6 +785,11 @@ impl<'db> Lower<'db> {
             "vec3" => self.vec3(args, span, to),
             "seconds" | "millis" | "micros" => self.time_of(name, args, span),
             "enumerate" | "zip" => self.error(span, format!("`{name}` only works in a `for`")),
+            "export" => self.error(
+                span,
+                "`export` names a decorator at the top of a module, as in \
+                 `task = export(\"task\")`",
+            ),
             _ => self.error(span, format!("no function is named `{name}`")),
         }
     }

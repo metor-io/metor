@@ -1,16 +1,19 @@
 //! Functions the compiler writes itself, in MIR so that both backends share
 //! them.
 
-use salsa::Database;
+use salsa::{Database, SalsaValue};
 
-use crate::db::{Def, Instance};
-use crate::lower::system_params;
-use crate::manifest::{RAN, WAITING};
+use crate::db::{Def, Instance, SourceFile, defs, is_exported};
+use crate::describe;
+use crate::lower::{VIEW_LEN, default_layout};
+#[cfg(any(feature = "native", feature = "verify"))]
+use crate::lower::{default_fields, default_params, lower};
+use crate::manifest;
 use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt,
 };
 use crate::syntax::CompareOp;
-use crate::types::{self, Int, Size, Ty, is_frame, output_frames, signature, size};
+use crate::types::{Int, Ty, init, signature};
 
 /// Bytes of the log before its records: how many are used, and how many
 /// records did not fit.
@@ -33,131 +36,158 @@ fn load(ty: Scalar, place: Place) -> Expr {
     expr(ty, M::Load(place))
 }
 
-/// Writes a system's `step`, which unpacks the host's pointers for its body.
-///
-/// `step(state, now, params, inputs, outputs) -> status`, on a machine whose
-/// pointers have this many bytes. [`Input`](crate::manifest::Input) and
-/// [`Output`](crate::manifest::Output) say what the last two point to.
-pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function<'db> {
-    let [state, now, params, inputs, outputs] = [0, 1, 2, 3, 4];
-    let mut locals = vec![Local::Pointer; 5];
-    locals[now as usize] = Local::Scalar(Scalar::I64);
-    let count = locals.len();
-    let mut local = |kind| {
-        locals.push(kind);
-        locals.len() as u32 - 1
-    };
-    let status = |status: i32| Stmt::Return(Some(int(Scalar::Int(Int::I32), status.into())));
+/// A function that a host can call.
+#[derive(Clone, PartialEq, SalsaValue)]
+pub(crate) struct Entry<'db> {
+    /// What WebAssembly exports it as.
+    pub name: String,
+    pub code: EntryCode<'db>,
+    /// Where errors about it go.
+    pub def: Def<'db>,
+}
 
-    let instance = Instance::plain(db, def);
-    let sig = signature(db, instance);
-    let (names, layout) = system_params(db, def);
-    let mut body = Vec::new();
-    let published = types::outputs(db, sig);
-    let mut queues = Vec::with_capacity(published.len());
-    for slot in (0_u32..).take(published.len()) {
-        let queue = local(Local::Pointer);
-        body.push(Stmt::Point {
-            to: queue,
-            address: load(Scalar::Address, Place::local(outputs).at(slot * pointer)),
+#[derive(Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub(crate) enum EntryCode<'db> {
+    Function(Instance<'db>),
+    /// Writes the defaults of a function's parameters.
+    Defaults(Def<'db>),
+    /// Makes a class whose fields all have defaults.
+    Fields(Def<'db>),
+}
+
+#[cfg(any(feature = "native", feature = "verify"))]
+impl<'db> EntryCode<'db> {
+    pub(crate) fn body(self, db: &'db dyn Database) -> &'db Function<'db> {
+        match self {
+            EntryCode::Function(instance) => &lower(db, instance).function,
+            EntryCode::Defaults(def) => default_params(db, def),
+            EntryCode::Fields(def) => default_fields(db, def),
+        }
+    }
+}
+
+/// All that a host can call, and what the manifest says of it.
+#[derive(Default)]
+pub(crate) struct Entries<'db> {
+    pub all: Vec<Entry<'db>>,
+    pub functions: Vec<manifest::Function>,
+    pub constructors: Vec<manifest::Function>,
+}
+
+impl<'db> Entries<'db> {
+    /// Adds what fills in the defaults of the function `def`, if it has any.
+    fn add_defaults(&mut self, db: &'db dyn Database, name: &str, def: Def<'db>) {
+        if default_layout(db, def).1.size.size > 0 {
+            self.all.push(Entry {
+                name: format!("{name}.defaults"),
+                code: EntryCode::Defaults(def),
+                def,
+            });
+        }
+    }
+}
+
+/// Finds what `@export` marks in these files, and what a host needs to call
+/// that.
+pub(crate) fn entries<'db>(db: &'db dyn Database, files: &[SourceFile]) -> Entries<'db> {
+    let mut entries = Entries::default();
+    let mut classes = Vec::new();
+    let files = files.iter().copied();
+    let exported = files.flat_map(|file| defs(db, file).iter().copied());
+    for def in exported.filter(|def| is_exported(db, *def)) {
+        let instance = Instance::plain(db, def);
+        let name = def.name(db);
+        entries.functions.push(describe::function(db, def));
+        entries.all.push(Entry {
+            name: name.into(),
+            code: EntryCode::Function(instance),
+            def,
         });
-        for count in [0, 4] {
-            let count = Place::local(queue).at(count);
-            body.push(Stmt::Assign(count, int(Scalar::U32, 0)));
-        }
-        queues.push(queue);
-    }
-    let returned = match published.last() {
-        Some(output) if output.name.is_none() => queues.pop().zip(Some(output.frame)),
-        _ => None,
-    };
-    let mut queues = queues.into_iter();
-    let mut args = Vec::new();
-    if sig.ctx.as_ref().is_some_and(|ctx| ctx.state.is_some()) {
-        args.push(Arg::Pointer(state));
-    }
-    args.push(Arg::Value(load(Scalar::I64, Place::local(now))));
-    let mut slot = 0;
-    for param in &sig.params {
-        if let Ty::Output(..) = param.ty {
-            args.extend(queues.next().map(Arg::Pointer));
-            continue;
-        }
-        if let Ty::Input(_) = param.ty {
-            let queue = local(Local::Pointer);
-            body.push(Stmt::Point {
-                to: queue,
-                address: load(Scalar::Address, Place::local(inputs).at(slot * pointer)),
-            });
-            slot += 1;
-            args.push(Arg::Pointer(queue));
-            continue;
-        }
-        if is_frame(db, &param.ty) {
-            let sample = local(Local::Pointer);
-            body.push(Stmt::Point {
-                to: sample,
-                address: load(Scalar::Address, Place::local(inputs).at(slot * pointer)),
-            });
-            slot += 1;
-            if !matches!(param.ty, Ty::Option(_)) {
-                body.push(Stmt::If {
-                    test: expr(Scalar::Bool, M::NotNull(sample)),
-                    then: Vec::new(),
-                    orelse: vec![status(WAITING)],
-                });
+        entries.add_defaults(db, name, def);
+        for param in &signature(db, instance).params {
+            if let Ty::Struct(class) = param.ty
+                && !classes.contains(&class)
+            {
+                classes.push(class);
             }
-            args.push(Arg::Pointer(sample));
-            continue;
         }
-        let index = names
-            .iter()
-            .position(|p| p.name == param.name)
-            .expect("system parameter is present in layout");
-        let place = Place::local(params).at(layout.offsets[index]);
-        let scalar = param.ty.scalar(db);
-        args.push(match scalar {
-            Some(scalar) => Arg::Value(load(scalar, place)),
-            None => Arg::Address(place),
-        });
     }
+    for def in classes {
+        let Some(constructor) = describe::constructor(db, def) else {
+            continue;
+        };
+        let init = init(db, def);
+        entries.all.push(Entry {
+            name: constructor.name.clone(),
+            code: match init {
+                Some(init) => EntryCode::Function(Instance::plain(db, init)),
+                None => EntryCode::Fields(def),
+            },
+            def: init.unwrap_or(def),
+        });
+        if let Some(init) = init {
+            entries.add_defaults(db, &constructor.name, init);
+        }
+        entries.constructors.push(constructor);
+    }
+    entries
+}
 
-    let result = returned.map(|(queue, frame)| {
-        let size = |ty| size(db, ty).expect("a checked result has a size");
-        let Size { size: bytes, align } = size(&sig.returns);
-        let result = Place::local(local(Local::Memory { size: bytes, align }));
-        (result, queue, size(frame))
+/// Writes a function that makes a direct call from addresses.
+///
+/// `(result, args)`, where `args` points to the address of each argument, on a
+/// machine whose addresses have `pointer` bytes.
+pub(crate) fn invoke<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+    pointer: u32,
+) -> Function<'db> {
+    let [result, list] = [0, 1];
+    let mut locals = vec![Local::Pointer; 2];
+    let mut body = Vec::new();
+    let mut args = Vec::new();
+    let mut read = |body: &mut Vec<Stmt<'db>>, place: Place| {
+        locals.push(Local::Pointer);
+        let to = locals.len() as u32 - 1;
+        let address = load(Scalar::Address, place);
+        body.push(Stmt::Point { to, address });
+        to
+    };
+    let sig = signature(db, instance);
+    for (slot, param) in (0..).zip(&sig.params) {
+        let at = read(&mut body, Place::local(list).at(slot * pointer));
+        if param.ty.is_view() {
+            let len = Place::local(at).at(VIEW_LEN);
+            args.push(Arg::Pointer(read(&mut body, Place::local(at))));
+            args.push(Arg::Value(load(Scalar::Int(Int::Usize), len)));
+        } else {
+            args.push(match param.ty.scalar(db) {
+                Some(scalar) => Arg::Value(load(scalar, Place::local(at))),
+                None => Arg::Pointer(at),
+            });
+        }
+    }
+    let result = Place::local(result);
+    let scalar = sig.returns.scalar(db).map(|scalar| {
+        locals.push(Local::Scalar(scalar));
+        (scalar, Place::local(locals.len() as u32 - 1))
     });
     body.push(Stmt::Call {
-        to: result.as_ref().map(|(result, ..)| result.clone()),
+        to: match &scalar {
+            Some((_, place)) => Some(place.clone()),
+            None => (sig.returns != Ty::None).then(|| result.clone()),
+        },
         callee: Callee::Def(instance),
         args,
     });
-    if let Some((result, queue, frame)) = result {
-        let publish = vec![
-            Stmt::Copy {
-                to: Place::local(queue).at(output_frames(frame)),
-                from: result.clone(),
-                size: frame.size,
-            },
-            Stmt::Assign(Place::local(queue), int(Scalar::U32, 1)),
-        ];
-        if let Ty::Option(_) = sig.returns {
-            body.push(Stmt::If {
-                test: load(Scalar::Bool, result.at(frame.size)),
-                then: publish,
-                orelse: Vec::new(),
-            });
-        } else {
-            body.extend(publish);
-        }
+    if let Some((scalar, place)) = scalar {
+        body.push(Stmt::Assign(result, load(scalar, place)));
     }
-    body.push(status(RAN));
     Function {
         locals,
-        params: count,
-        borrows: vec![Borrow::None; count],
-        result: Some(Scalar::Int(Int::I32)),
+        params: 2,
+        borrows: vec![Borrow::None; 2],
+        result: None,
         body,
     }
 }

@@ -79,7 +79,7 @@ class MessageId:
 `Timestamp` and `Duration` both hold microseconds, in an `i64`.
 
 ```python
-elapsed = ctx.now - ctx.state.last
+elapsed = now - state.last
 if elapsed > seconds(0.5):
     rate = change / elapsed.seconds()
 ```
@@ -161,7 +161,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 - A call never names them. They come from the arguments, then from the type the result is used as, then from literals and their defaults.
 - A body is checked where it is written, even if nothing calls it: once for each listed type, with stand-ins for sizes and for a bare `T`. What only one version gets wrong, such as `v[2]` when `N` is 2, is reported with that version's name.
 - `N` is a type, not a value, because ty treats it so. Read a size with `len(v)`, `m.rows`, or `m.cols`.
-- Functions and methods can be generic. Classes, `type` aliases, and systems cannot yet.
+- Functions and methods can be generic. Classes, `type` aliases, and exported functions cannot yet.
 
 ### Text
 
@@ -253,12 +253,31 @@ A loan lasts until the last use of the view that holds it, so there are no lifet
 - There is no `raise`, `try`, or shorthand for passing an error up. Either could be added later as sugar for the union form.
 - An infinite loop runs out of fuel in WASM. In native code nothing stops it.
 
-### Systems
+### Exports
+
+`@export` marks a function that a host can call. Any program can be the host: the compiler does not know what the function is for. A host that has kinds of functions names them:
 
 ```python
+task = export("task")
+
+@task
+def poll(count: Mut[Counter], *, limit: i32 = 10) -> bool: ...
+```
+
+The manifest then lists `poll` with the tag `task`, its documentation, and its parameters: how each is passed, its type, its size, its default, and the line it is on. Types are described in full, down to the fields of each class and the classes it extends. So a host can check its own rules, and say where one is broken. Only marked functions are exported, and they cannot be generic.
+
+For each class that such a function takes, the module also exports `module.Class.__init__`, so that the host can make one: the `__init__` it has, or if every field has a default, one without parameters.
+
+### Systems
+
+metor is such a host. `metor.fsw` is a module of two lines, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
+
+```python
+from metor.fsw import system
+
 @system
 def detumble(
-    ctx: Mut[Ctx[DetumbleState]],
+    state: Mut[DetumbleState],
     *,
     estimate: AttitudeEstimate,
     mode: ModeCmd | None,
@@ -273,33 +292,34 @@ def detumble(
 
   ```python
   @system
-  def filter(ctx: Mut[Ctx[FilterState]], *, imu: Mut[Input[Imu]]) -> Rate:
+  def filter(state: Mut[FilterState], *, imu: Mut[Input[Imu]]) -> Rate:
       for sample in imu.drain():
-          ctx.state.add(sample)
+          state.add(sample)
       ...
   ```
 
   `drain()` reads all the unread samples, as a `Slice[T]` that borrows the input. `latest()` returns a copy of the newest unread one, or `None`, and skips those before it. As in Rust, it leaves that one unread, so it returns it again until a newer one arrives. What a step does not read stays for the next. If the system falls so far behind that the rings fill, its producers drop new frames, and log that. Unlike Rust's `drain()`, samples of several producers come ordered by their timestamps, and on a tie by which producer was connected first.
 - **Parameters** are the other arguments. Their defaults are written once, here.
-- **State** is `ctx.state`, statically sized. `ctx.now` is the cycle's time.
+- **State** is the argument before the `*` whose class extends `State`. If the class has an `__init__`, that takes parameters too, and `target.py` builds the state with them, as in `amplify(Gain(gain=3.0), imu=imu)`. It can leave the state out if all of them have defaults.
+- **The time** of the cycle is an argument before the `*` that is a `Timestamp`. A system that needs no state, or no time, does not list it.
 - **Outputs** are parameters before the `*`, or else the returned frame. `-> T | None` publishes nothing when it returns `None`.
 
   ```python
   @system
   def nav(
-      ctx: Mut[Ctx[NavState]],
+      state: Mut[NavState],
       estimate: Mut[Output[AttitudeEstimate]],
       health: Mut[Output[NavHealth]],
       *,
       sensors: Sensors,
   ) -> None:
       estimate.write(AttitudeEstimate(...))
-      if ctx.state.n % 100 == 0:
+      if state.n % 100 == 0:
           health.write(NavHealth(...))
   ```
 
   Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `Mut[Output[..]]` as well.
-- A `Frame` starts with a `timestamp`, which defaults to `ctx.now`. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
+- A `Frame` starts with a `timestamp`, which is `Timestamp.MIN` unless the system gives another. metor replaces that with the time of the cycle when it publishes the frame. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
 
 ### Wiring
 
@@ -310,7 +330,7 @@ estimate = s.add("nav", nav(sensors=sensors, gps=gps))
 out = s.add("ctrl", ctrl(estimate=estimate, gps=gps, mode=cmd, ...))
 ```
 
-`@system` takes the outputs out of the signature, as it does `ctx`, so a call passes inputs and parameters only. A system with several outputs gives a tuple of them, in order: `estimate, health = s.add("nav", nav(sensors=sensors))`. ty knows their types but not their names, so it cannot tell when two of one type are swapped. The stubs need an overload for each number of outputs, so a system has at most 16.
+`@system` takes the outputs and the time out of the signature, so a call passes the state, inputs, and parameters only. A system with several outputs gives a tuple of them, in order: `estimate, health = s.add("nav", nav(sensors=sensors))`. ty knows their types but not their names, so it cannot tell when two of one type are swapped. The stubs need an overload for each number of outputs, so a system has at most 16.
 
 An `Input[T]` connects to the same ports as a `T`. ty sees a port as its frame, so in the stubs a `Frame` has `Input`'s methods too, which only our compiler refuses. For the same reason ty rejects a frame with a field named `drain` or `latest`.
 
@@ -323,7 +343,7 @@ This is close to today's `target.py`, and it makes wiring ordinary typed calls. 
 - **Errors keep their line.** Wiring mistakes that types cannot catch appear when the program runs, so each config call passes its source location to Rust.
 - **Constants fold, and nothing more.** `HEADER_LEN + 2` is computed by the compiler. Lookup tables are not. If they are wanted later, a pure function can run through the same WASM path.
 
-Calling a system inside a system body is an error, because there is nothing to wire there.
+Inside a system, another is an ordinary function, and calling it runs it.
 
 ### Bundles
 
@@ -361,7 +381,7 @@ ty checks the arguments against the system's own signature. `step.now` sets the 
 3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
 4. **`self: Mut[Self]` was the noisiest part.** Three of the deframer's five methods needed it, so methods now use `@mut`.
 5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
-6. **Outputs went through three designs.** A dataclass of returned frames could not publish twice in a step, and ty saw its optional fields as optional ports. Writing through `ctx` needed another name. Parameters match Rust, and `@system` can remove them from the call.
+6. **Outputs went through three designs.** A dataclass of returned frames could not publish twice in a step, and ty saw its optional fields as optional ports. Writing through a context argument needed another name. Parameters match Rust, and `@system` can remove them from the call.
 7. **ty misses some things our checker must catch**: everything in `rejected.py`, and connecting a feedback loop to the wrong frame type.
 
 ## The compiler
@@ -468,20 +488,13 @@ This does not prove everything:
 - A union is its largest class, then a byte with the index of the one that is there. An optional is its value, then a byte that is 1 if it is there. A `FixedList` is a `u32` length, then its elements. A `FrameStr` is its bytes, aligned to 1.
 - Both sides assert size and field offsets from one manifest. Start by reading types from Rust derives, and later generate Rust from the dialect.
 - `@extern` calls Rust that way today. See below.
-- The rings stay in Rust, where Kani, Loom, and Miri cover them. A Rust adapter calls:
-
-```c
-/* 0: ran. 1: a required input has no sample. */
-uint32_t NAME.step(void *state, int64_t now_us, const void *params,
-                   void *const *inputs,         /* a sample, null, or a queue */
-                   void *const *outputs);       /* one block for each */
-void NAME.init(void *state);       /* writes the default state */
-void NAME.params(void *params);    /* writes the default parameters */
-```
+- A host that is built before the pack does not know its functions' types. So each exported one also has a caller that takes addresses, `f.invoke(context, out, args)`, where `args` lists the address of each argument. In WASM a host can already call a function whose type it learns from the module.
+- `f.defaults` writes the defaults of a function's parameters, at the offsets that the manifest gives.
+- The rings stay in Rust, where Kani, Loom, and Miri cover them.
 
 An `Input`'s queue is 16 bytes: the address of its unread samples, how many there are at byte 8, and how many of them the system read at byte 12. The host sets the last to 0 before each step, and keeps what is left after it.
 
-Each output's block is a count of frames written, a count of those that did not fit, both `uint32_t`, and then the frames, from byte 8 or their alignment, whichever is more. `step` sets both counts to 0 first.
+Each output's block is a count of frames written, a count of those that did not fit, both `uint32_t`, and then the frames, from byte 8 or their alignment, whichever is more. The host sets both counts to 0 before each step.
 
 The adapter also checks enum and `bool` bytes, on inputs and parameters, so a body never sees an invalid `Mode`.
 
@@ -535,13 +548,14 @@ source = "src"      # a directory of .py files; its subdirectories are not read
 
 `metor pack dev` compiles every `@system` there into one WASM module and writes the same typed stubs as for a Rust pack. `metor run` and `metor watch` rebuild it when its source changes. In `target.py` it needs no `fsw.wasm(PACK)`, unless it is also native.
 
-The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `metor.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
+The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `lang.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
 
 - **Ports.** An input is named after its parameter, and so is an output, unless the system returns it. Then it has the name of its frame's class in snake case. Every system also has a `log` output.
 - **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: an array of numbers is one component with a shape, any other array is one per element, and a `bool` is a `u8`. So the Rust side of an array is a nox array or a `FrameArray`, not `[f64; N]`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
-- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls `step`, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
+- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls the system, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
+- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Frame`, `State`, `Input`, and `Output` are still in the compiler, and move to `metor.fsw` once the language can express them.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
 
 **WASM is the default, for flight too.** It contains what the compiler cannot rule out: fuel ends an endless loop, and a wrong `@extern` reaches only its own pack's memory. Native code is opt-in, for a pack that needs the speed and whose `@extern` functions are trusted.
@@ -550,7 +564,7 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 
 - **What it takes.** Building needs a `metor` with the `lang-native` feature, which links LLVM, and a C linker. It builds for the machine that `metor` runs on. Running needs none of these.
 - **nox stays in the host.** The pack calls it through a table in `Context`, so matrices need no Rust toolchain. The manifest lists the functions a pack uses, and a host that lacks one refuses the pack.
-- **The host does the same work.** The library exports its manifest as `metor.manifest`. One `LangStep` runs both forms, so inputs, parameters, logs, live slots, and stored artifacts do not differ. `metor pack dev` checks that both describe the same systems.
+- **The host does the same work.** The library exports its manifest as `lang.manifest`. One `LangStep` runs both forms, so inputs, parameters, logs, live slots, and stored artifacts do not differ. `metor pack dev` checks that both describe the same systems.
 - **There is no sandbox.** Machine code has no fuel or memory limit: an endless loop hangs the target, and a wrong `@extern` can corrupt the process. An index out of range, a division by zero, and a full stack still end only their system.
 
 ### ty

@@ -4,6 +4,9 @@
 
 #[cfg(any(feature = "verify", feature = "native"))]
 pub mod expected;
+/// What metor makes of a pack's systems.
+#[path = "../../../metor-fsw-3/src/wasm/lang/system.rs"]
+pub mod fsw;
 #[cfg(feature = "verify")]
 pub mod interpreted;
 #[cfg(feature = "native")]
@@ -13,9 +16,8 @@ pub mod oracle;
 use metor_lang::Compiler;
 use std::cell::RefCell;
 
-use metor_lang::manifest::{
-    FieldType, Frame, Manifest, QUEUE_COUNT, QUEUE_READ, RAN, System, WAITING,
-};
+use fsw::{Arg, QUEUE_COUNT, QUEUE_READ, System, systems};
+use metor_lang::manifest::{Class, Manifest, Type};
 use wasmi::{Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val};
 
 pub struct Host {
@@ -36,11 +38,53 @@ pub struct Host {
     natives: Vec<native::Native>,
 }
 
+/// A compiler that has `metor.fsw`.
+pub fn compiler() -> Compiler {
+    let mut compiler = Compiler::default();
+    let module = include_str!("../../../metor-fsw-3/src/wasm/lang/fsw.py");
+    compiler.set_file("metor.fsw", module);
+    compiler
+}
+
+/// Imports `system` if `source` uses it, at the end so that no line moves.
+pub fn imported(source: &str) -> String {
+    let needs = source.contains("@system") && !source.contains("import system");
+    let import = if needs {
+        "\nfrom metor.fsw import system\n"
+    } else {
+        ""
+    };
+    format!("{source}{import}")
+}
+
+/// Exports every function that can be, so that a test can call it. It takes
+/// the line before the function if that is empty, so that few lines move.
+pub fn exported(source: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let head = line
+            .strip_prefix("def ")
+            .and_then(|rest| rest.split('(').next());
+        let decorated = lines.last().is_some_and(|line| line.starts_with('@'));
+        if head.is_some_and(|name| !name.contains('[')) && !decorated {
+            lines.pop_if(|line| line.is_empty());
+            lines.push("@export".into());
+        }
+        lines.push(line.into());
+    }
+    imported(&(lines.join("\n") + "\n"))
+}
+
 /// Compiles files given as `(name, source)`, panicking with what is wrong.
 pub fn compile(files: &[(&str, &str)], name: &str) -> Host {
-    let mut compiler = Compiler::default();
-    for (name, text) in files {
-        compiler.set_file(name, *text);
+    let mut compiler = compiler();
+    for (file, text) in files {
+        let text = if *file == name {
+            exported(text)
+        } else {
+            imported(text)
+        };
+        compiler.set_file(file, text);
     }
     match compiler.compile(name) {
         Ok(module) => {
@@ -71,8 +115,8 @@ pub fn compile(files: &[(&str, &str)], name: &str) -> Host {
 
 /// What is wrong with `source`, as `line: message`.
 pub fn errors(source: &str) -> Vec<String> {
-    let mut compiler = Compiler::default();
-    compiler.set_file("test", source);
+    let mut compiler = compiler();
+    compiler.set_file("test", imported(source));
     let errors = compiler.check();
     errors
         .iter()
@@ -299,9 +343,20 @@ impl Host {
     }
 
     pub fn system(&self, name: &str) -> System {
-        let mut systems = self.manifest.systems.iter();
-        systems.find(|s| s.name == name).expect("a system").clone()
+        let systems = systems(&self.manifest).expect("metor takes them");
+        let mut systems = systems.into_iter();
+        systems.find(|s| s.name == name).expect("a system")
     }
+}
+
+/// What metor refuses in `source`, which has no other error.
+pub fn refused(source: &str) -> String {
+    let mut compiler = compiler();
+    compiler.set_file("test", imported(source));
+    let module = compiler.compile("test").expect("no errors");
+    systems(module.manifest)
+        .expect_err("metor refuses it")
+        .to_string()
 }
 
 /// One instance of a system.
@@ -309,13 +364,11 @@ pub struct Running {
     system: System,
     state: u32,
     params: u32,
-    /// The input pointers and a slot per input, then the same for outputs.
-    inputs: u32,
+    /// Where each input's sample is, or its `Input`.
     slots: Vec<u32>,
     /// The samples of each input that reads all of them.
     unread: RefCell<Vec<Vec<Vec<u8>>>>,
-    outputs: u32,
-    queues: Vec<u32>,
+    outputs: Vec<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -333,14 +386,21 @@ pub enum Step {
 impl Running {
     pub fn new(host: &mut Host, name: &str) -> Running {
         let system = host.system(name);
-        let state = host.alloc(system.state_size as usize);
-        if system.state_size > 0 {
-            host.call(&format!("{name}.init"), &[Val::I32(state as i32)])
-                .expect("no trap");
+        let mut state = 0;
+        if let Some(found) = &system.state {
+            state = host.alloc(found.size as usize);
+            let params = defaults(host, &found.constructor, &found.params);
+            let mut args = vec![Val::I32(state as i32)];
+            args.extend(
+                found
+                    .params
+                    .fields
+                    .iter()
+                    .map(|field| argument(host, params, field)),
+            );
+            host.call(&found.constructor, &args).expect("no trap");
         }
-        let params = host.alloc(system.params_size as usize);
-        host.call(&format!("{name}.params"), &[Val::I32(params as i32)])
-            .expect("no trap");
+        let params = defaults(host, name, &system.params);
         let slots = system
             .inputs
             .iter()
@@ -350,29 +410,22 @@ impl Running {
                 false => host.alloc(i.frame.size as usize),
             })
             .collect();
-        let queues: Vec<u32> = system
-            .outputs
-            .iter()
-            .map(|output| host.alloc(output.size().expect("a size") as usize))
+        let outputs = system.outputs.iter();
+        let outputs = outputs
+            .map(|output| host.alloc(output.size as usize))
             .collect();
-        let outputs = host.table(queues.len());
-        for (slot, queue) in (0..).zip(&queues) {
-            host.write_pointer(outputs, slot, *queue);
-        }
         Running {
             state,
             params,
-            inputs: host.table(system.inputs.len()),
             unread: RefCell::new(vec![Vec::new(); system.inputs.len()]),
             slots,
             outputs,
-            queues,
             system,
         }
     }
 
     pub fn set_param(&self, host: &mut Host, name: &str, bytes: &[u8]) {
-        let mut params = self.system.params.iter();
+        let mut params = self.system.params.fields.iter();
         let param = params.find(|p| p.name == name).expect("a parameter");
         host.write(self.params + param.offset, bytes);
     }
@@ -380,69 +433,84 @@ impl Running {
     /// Runs one step with a sample, or none, for each input in order.
     pub fn step(&self, host: &mut Host, now: i64, samples: &[Option<&[u8]>]) -> Step {
         assert_eq!(samples.len(), self.slots.len());
+        let mut inputs = self.slots.clone();
+        let mut waits = false;
         for (i, sample) in samples.iter().enumerate() {
-            if self.system.inputs[i].queue {
+            let input = &self.system.inputs[i];
+            if input.queue {
                 let more = sample.iter().map(|sample| sample.to_vec());
                 self.unread.borrow_mut()[i].extend(more);
                 self.put_queue(host, i);
                 continue;
             }
-            let mut pointer = 0;
-            if let Some(sample) = sample {
-                let frame = &self.system.inputs[i].frame;
-                assert!(sample.len() >= frame.size as usize);
-                if !is_valid(frame, sample) {
-                    return Step::Invalid;
-                }
-                pointer = self.slots[i];
-                host.write(pointer, &sample[..frame.size as usize]);
+            let Some(sample) = sample else {
+                inputs[i] = 0;
+                waits |= input.required;
+                continue;
+            };
+            let frame = &input.frame;
+            assert!(sample.len() >= frame.size as usize);
+            if !is_valid(frame, sample) {
+                return Step::Invalid;
             }
-            host.write_pointer(self.inputs, i as u32, pointer);
+            host.write(inputs[i], &sample[..frame.size as usize]);
+        }
+        if waits {
+            return Step::Waiting;
         }
         let pointer = |at: u32| Val::I32(at as i32);
-        let args = [
-            pointer(self.state),
-            Val::I64(now),
-            pointer(self.params),
-            pointer(self.inputs),
-            pointer(self.outputs),
-        ];
-        let name = format!("{}.step", self.system.name);
-        let Ok(status) = host.call(&name, &args) else {
+        let mut args = Vec::new();
+        for (output, at) in self.system.outputs.iter().zip(&self.outputs) {
+            if output.name.is_none() {
+                args.push(pointer(*at));
+            } else {
+                host.write(*at, &[0; 8]);
+            }
+        }
+        args.extend(self.system.args.iter().map(|arg| match arg {
+            Arg::State => pointer(self.state),
+            Arg::Now => Val::I64(now),
+            Arg::Input(i) => pointer(inputs[*i]),
+            Arg::Output(i) => pointer(self.outputs[*i]),
+            Arg::Param(i) => argument(host, self.params, &self.system.params.fields[*i]),
+        }));
+        if host.call(&self.system.name, &args).is_err() {
             return Step::Trapped;
-        };
+        }
         for (i, unread) in self.unread.borrow_mut().iter_mut().enumerate() {
             if self.system.inputs[i].queue {
                 let read = count(host, self.slots[i] + QUEUE_READ);
                 unread.drain(..read as usize);
             }
         }
-        match status.and_then(|v| v.i32()) {
-            Some(WAITING) => return Step::Waiting,
-            Some(RAN) => {}
-            status => panic!("unknown status {status:?}"),
+        let outputs = self.system.outputs.iter().zip(&self.outputs);
+        let mut returned = None;
+        let mut each: Vec<Vec<Vec<u8>>> = Vec::new();
+        for (output, at) in outputs {
+            let size = output.frame.size;
+            let count = match output.name {
+                Some(_) => count(host, *at),
+                None if output.optional => host.read(at + size, 1)[0].into(),
+                None => 1,
+            };
+            assert!(output.fits() && count <= output.depth);
+            let frame = |i| {
+                let mut frame = host.read(at + output.frames_at() + i * size, size as usize);
+                if frame[..8] == i64::MIN.to_le_bytes() {
+                    frame[..8].copy_from_slice(&now.to_le_bytes());
+                }
+                frame
+            };
+            let frames: Vec<_> = (0..count).map(frame).collect();
+            match output.name {
+                Some(_) => each.push(frames),
+                None => returned = frames.into_iter().next(),
+            }
         }
-        let outputs = self.system.outputs.iter().zip(&self.queues);
-        let mut each: Vec<Vec<Vec<u8>>> = outputs
-            .map(|(output, at)| {
-                let count = count(host, *at);
-                assert!(count <= output.depth);
-                let size = output.frame.size;
-                let frame = |i| host.read(at + output.frames_at() + i * size, size as usize);
-                (0..count).map(frame).collect()
-            })
-            .collect();
-        if self
-            .system
-            .outputs
-            .iter()
-            .any(|output| output.name.is_some())
-        {
-            return Step::WroteEach(each);
-        }
-        match each.pop().and_then(|mut frames| frames.pop()) {
+        match returned {
             Some(frame) => Step::Wrote(frame),
-            None => Step::Silent,
+            None if each.is_empty() => Step::Silent,
+            None => Step::WroteEach(each),
         }
     }
 
@@ -465,12 +533,46 @@ impl Running {
         let count = u32::try_from(unread.len()).expect("few samples");
         host.write(block + QUEUE_COUNT, &count.to_le_bytes());
         host.write(block + QUEUE_READ, &[0; 4]);
-        host.write_pointer(self.inputs, i as u32, block);
     }
 
     /// How many frames did not fit each output in the last step.
     pub fn dropped(&self, host: &Host) -> Vec<u32> {
-        self.queues.iter().map(|at| count(host, at + 4)).collect()
+        self.outputs.iter().map(|at| count(host, at + 4)).collect()
+    }
+}
+
+/// Makes a block of parameters, with their defaults.
+fn defaults(host: &mut Host, name: &str, block: &fsw::Block) -> u32 {
+    let at = host.alloc(block.size as usize);
+    if block.defaults > 0 {
+        let name = format!("{name}.defaults");
+        host.call(&name, &[Val::I32(at as i32)]).expect("no trap");
+    }
+    at
+}
+
+/// How a function takes the parameter in this field of the block at `at`.
+fn argument(host: &Host, at: u32, field: &metor_lang::manifest::Field) -> Val {
+    let at = at + field.offset;
+    let int = |size: usize| {
+        let mut bytes = host.read(at, size);
+        bytes.resize(8, 0);
+        i64::from_le_bytes(bytes.try_into().expect("8 bytes"))
+    };
+    match &field.ty {
+        Type::Scalar(name) => match &**name {
+            "i8" => Val::I32((int(1) as i8).into()),
+            "i16" => Val::I32((int(2) as i16).into()),
+            "i32" | "u32" => Val::I32(int(4) as i32),
+            "u8" | "u16" => Val::I32(int(size_of(&field.ty)) as i32),
+            "f32" => Val::F32(f32::from_bits(int(4) as u32).into()),
+            "f64" => Val::F64(f64::from_bits(int(8) as u64).into()),
+            _ => Val::I64(int(8)),
+        },
+        Type::Bool => Val::I32(int(1) as i32),
+        Type::Enum { size: 8, .. } => Val::I64(int(8)),
+        Type::Enum { size, .. } => Val::I32(int(*size as usize) as i32),
+        _ => Val::I32(at as i32),
     }
 }
 
@@ -479,16 +581,16 @@ fn count(host: &Host, at: u32) -> u32 {
 }
 
 /// Whether every enum and `bool` in `bytes` has a value its type has.
-fn is_valid(frame: &Frame, bytes: &[u8]) -> bool {
+fn is_valid(frame: &Class, bytes: &[u8]) -> bool {
     let mut fields = frame.fields.iter();
     fields.all(|field| is_valid_at(&field.ty, bytes, field.offset as usize))
 }
 
-fn is_valid_at(ty: &FieldType, bytes: &[u8], at: usize) -> bool {
+fn is_valid_at(ty: &Type, bytes: &[u8], at: usize) -> bool {
     match ty {
-        FieldType::Scalar(_) | FieldType::Tensor { .. } | FieldType::Text { .. } => true,
-        FieldType::Bool => bytes[at] < 2,
-        FieldType::Enum { size, members } => {
+        Type::Scalar(_) | Type::Tensor { .. } | Type::Text { .. } => true,
+        Type::Bool => bytes[at] < 2,
+        Type::Enum { size, members } => {
             let bytes = &bytes[at..at + *size as usize];
             let value = bytes
                 .iter()
@@ -496,32 +598,35 @@ fn is_valid_at(ty: &FieldType, bytes: &[u8], at: usize) -> bool {
                 .fold(0, |sum, b| (sum << 8) | u64::from(*b));
             members.iter().any(|(_, member)| *member == value)
         }
-        FieldType::Array { element, len } => {
+        Type::Array { element, len } => {
             let stride = size_of(element);
             (0..*len as usize).all(|i| is_valid_at(element, bytes, at + i * stride))
         }
-        FieldType::Struct { fields, .. } => {
-            let mut fields = fields.iter();
+        Type::Class(class) => {
+            let mut fields = class.fields.iter();
             fields.all(|f| is_valid_at(&f.ty, bytes, at + f.offset as usize))
         }
+        ty => panic!("a frame cannot hold {ty:?}"),
     }
 }
 
-fn size_of(ty: &FieldType) -> usize {
+fn size_of(ty: &Type) -> usize {
     match ty {
-        FieldType::Scalar(name) => match name.as_str() {
+        Type::Scalar(name) => match name.as_str() {
             "i8" | "u8" => 1,
             "i16" | "u16" => 2,
             "i32" | "u32" | "f32" => 4,
             _ => 8,
         },
-        FieldType::Tensor { element, shape } => {
+        Type::Tensor { element, shape } => {
             let count: u32 = shape.iter().product();
-            size_of(&FieldType::Scalar(element.clone())) * count as usize
+            size_of(&Type::Scalar(element.clone())) * count as usize
         }
-        FieldType::Bool => 1,
-        FieldType::Text { len } => *len as usize,
-        FieldType::Enum { size, .. } | FieldType::Struct { size, .. } => *size as usize,
-        FieldType::Array { element, len } => size_of(element) * *len as usize,
+        Type::Bool => 1,
+        Type::Text { len } => *len as usize,
+        Type::Enum { size, .. } => *size as usize,
+        Type::Class(class) => class.size as usize,
+        Type::Array { element, len } => size_of(element) * *len as usize,
+        ty => panic!("a frame cannot hold {ty:?}"),
     }
 }

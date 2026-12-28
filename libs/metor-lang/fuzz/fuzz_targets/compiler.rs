@@ -8,13 +8,37 @@ use std::cell::RefCell;
 use libfuzzer_sys::{Corpus, fuzz_target};
 use metor_lang::Compiler;
 
+/// Exports each function that can be, because only what is exported is compiled
+/// to code.
+fn exported(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut marked = false;
+    for line in text.split_inclusive('\n') {
+        let name = line.strip_prefix("def ").and_then(|rest| rest.split('(').next());
+        if name.is_some_and(|name| !name.contains('[')) && !marked {
+            out.push_str("@export\n");
+        }
+        marked = line.starts_with('@');
+        out.push_str(line);
+    }
+    out
+}
+
+fn compiler() -> Compiler {
+    let mut compiler = Compiler::default();
+    let module = include_str!("../../../metor-fsw-3/src/wasm/lang/fsw.py");
+    compiler.set_file("metor.fsw", module);
+    compiler
+}
+
 thread_local! {
     /// Kept between inputs, as an editor keeps one between edits.
-    static KEPT: RefCell<Compiler> = RefCell::default();
+    static KEPT: RefCell<Compiler> = RefCell::new(compiler());
 }
 
 fuzz_target!(|text: &str| -> Corpus {
-    let mut compiler = Compiler::default();
+    let text = &*exported(text);
+    let mut compiler = compiler();
     compiler.set_file("test", text);
     let fresh = compiler.compile("test");
     if let Err(errors) = &fresh {

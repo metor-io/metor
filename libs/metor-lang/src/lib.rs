@@ -2,7 +2,7 @@
 //! WebAssembly and (with the `native` feature) native machine code via LLVM.
 //!
 //! See `docs/design.md` for the language specification. The compiler supports
-//! cyclic systems, structs, unions, enums, fixed-size sequences, slices,
+//! exported functions, structs, unions, enums, fixed-size sequences, slices,
 //! matrices, methods, generics, and borrow checking.
 //!
 //! A host that only loads and executes compiled packs only needs [`manifest`]
@@ -12,7 +12,7 @@
 //! ```
 //! # #[cfg(feature = "compiler")] {
 //! let mut compiler = metor_lang::Compiler::default();
-//! compiler.set_file("twice", "def twice(x: f64) -> f64:\n    return x * 2.0\n");
+//! compiler.set_file("twice", "@export\ndef twice(x: f64) -> f64:\n    return x * 2.0\n");
 //! let module = compiler.compile("twice").expect("no errors");
 //! assert_eq!(&module.wasm[..4], b"\0asm");
 //! # }
@@ -36,6 +36,8 @@ mod check;
 mod compiler;
 #[cfg(feature = "compiler")]
 mod db;
+#[cfg(feature = "compiler")]
+mod describe;
 #[cfg(feature = "compiler")]
 mod entry;
 #[cfg(feature = "run")]

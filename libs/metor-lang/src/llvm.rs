@@ -30,16 +30,16 @@ use inkwell::values::{
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel};
 use salsa::Database;
 
-use crate::db::{Def, Instance, Project, SourceFile, defs};
-use crate::entry::{LOG_SIZE, record, step};
+use crate::db::{Def, Project, SourceFile};
+use crate::describe::log_site;
+use crate::entry::{Entry, EntryCode, LOG_SIZE, entries, invoke, record};
 use crate::library::NOX;
-use crate::link::{is_system, log_site, system};
-use crate::lower::{default_params, initial_state, lower};
-use crate::manifest::{Log, LogSite, Manifest, RAN, System, VERSION};
+use crate::lower::lower;
+use crate::manifest::{self, Log, LogSite, Manifest, VERSION};
 use crate::mir::{Arg, Callee, Expr, ExprKind, Function, Local, Op, Place, Scalar, Stmt};
-use crate::native::{DIVIDED_BY_ZERO, MANIFEST, OUT_OF_RANGE, STACK_OVERFLOW};
-use crate::syntax::{CompareOp, Head};
-use crate::types::{Float, signature};
+use crate::native::{DIVIDED_BY_ZERO, MANIFEST, OUT_OF_RANGE, RAN, STACK_OVERFLOW};
+use crate::syntax::CompareOp;
+use crate::types::Float;
 
 /// What to compile for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,8 +137,8 @@ impl Drop for Jit {
     }
 }
 
-/// Compiles `file`'s functions and systems, or, without one, the project's
-/// systems. The project must have no errors.
+/// Compiles what `@export` marks in `file`, or, without one, in the project.
+/// The project must have no errors.
 ///
 /// `check` sees the module before LLVM optimizes it, and can refuse it.
 pub(crate) fn object<'db>(
@@ -282,26 +282,28 @@ fn build<'ctx, 'db>(
     target: &TargetMachine,
 ) -> Result<Built<'ctx, 'db>, String> {
     let mut backend = Backend::new(db, context, machine, target);
-    let mut systems = Vec::new();
     let files = match file {
         Some(file) => vec![file],
         None => Project::get(db).files(db).to_vec(),
     };
-    for def in files.iter().flat_map(|file| defs(db, *file)) {
-        if is_system(db, *def) {
-            backend.system(*def);
-            systems.push(system(db, *def));
-        } else if let (Some(_), Head::Function(head)) = (file, def.head(db))
-            && head.generics.is_empty()
-            && head.external.is_none()
-        {
-            let function = backend.function(Callee::Def(Instance::plain(db, *def)), *def);
-            let name = format!("{}.call", def.name(db));
-            function.as_global_value().set_name(&name);
-            function.set_linkage(Linkage::External);
-        }
+    let pointer = backend.size.get_bit_width() / 8;
+    let entries = entries(db, &files);
+    for Entry { name, code, def } in entries.all {
+        let direct = format!("{name}.call");
+        let function = match code {
+            EntryCode::Function(instance) => {
+                let function = backend.function(Callee::Def(instance), def);
+                function.as_global_value().set_name(&direct);
+                let body = Cow::Owned(invoke(db, instance, pointer));
+                let indirect = backend.declare(&format!("{name}.invoke"), body, def);
+                indirect.set_linkage(Linkage::External);
+                function
+            }
+            _ => backend.declare(&direct, Cow::Borrowed(code.body(db)), def),
+        };
+        function.set_linkage(Linkage::External);
     }
-    backend.finish(systems)
+    backend.finish(entries.functions, entries.constructors)
 }
 
 /// Builds a body that is not from any source, called `raw`.
@@ -315,9 +317,9 @@ pub(crate) fn build_body<'ctx, 'db>(
     target: &TargetMachine,
 ) -> Result<Built<'ctx, 'db>, String> {
     let mut backend = Backend::new(db, context, machine, target);
-    let function = backend.declare("raw", Cow::Owned(body), def, false);
+    let function = backend.declare("raw", Cow::Owned(body), def);
     function.set_linkage(Linkage::External);
-    backend.finish(Vec::new())
+    backend.finish(Vec::new(), Vec::new())
 }
 
 /// Exports the manifest as [`MANIFEST`] describes.
@@ -338,7 +340,6 @@ pub(crate) struct Unit<'ctx, 'db> {
     /// Whose text its log sites are in.
     pub def: Def<'db>,
     /// Its result is its status.
-    pub is_step: bool,
     /// The number of its first log site, once it has a body.
     pub first_site: usize,
 }
@@ -397,7 +398,11 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
     }
 
     /// Emits all that is declared, and all that calls.
-    fn finish(mut self, systems: Vec<System>) -> Result<Built<'ctx, 'db>, String> {
+    fn finish(
+        mut self,
+        functions: Vec<manifest::Function>,
+        constructors: Vec<manifest::Function>,
+    ) -> Result<Built<'ctx, 'db>, String> {
         let mut units = Vec::new();
         // Emitting a call can add another function. This is the linker's order,
         // so that both backends number log sites alike.
@@ -417,7 +422,8 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         });
         let manifest = Manifest {
             version: VERSION,
-            systems,
+            functions,
+            constructors,
             log,
             kernels: self.kernels,
         };
@@ -506,10 +512,9 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         name: &str,
         body: Cow<'db, Function<'db>>,
         def: Def<'db>,
-        is_step: bool,
     ) -> FunctionValue<'ctx> {
         let mut params: Vec<BasicMetadataTypeEnum<'ctx>> = vec![self.pointer().into()];
-        if body.result.is_some() && !is_step {
+        if body.result.is_some() {
             params.push(self.pointer().into());
         }
         let first = params.len();
@@ -542,7 +547,6 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             value,
             body,
             def,
-            is_step,
             first_site: 0,
         });
         value
@@ -557,53 +561,13 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
                 let def = instance.def(self.db);
                 let body = Cow::Borrowed(&lower(self.db, instance).function);
                 let internal_name = format!("metor.fn.{}", def.name(self.db));
-                self.declare(&internal_name, body, def, false)
+                self.declare(&internal_name, body, def)
             }
-            Callee::Record => self.declare("metor.record", Cow::Owned(record()), caller, false),
+            Callee::Record => self.declare("metor.record", Cow::Owned(record()), caller),
             Callee::External { .. } => unreachable!("`external` calls these"),
         };
         self.functions.insert(callee, function);
         function
-    }
-
-    fn export_system_fn(
-        &mut self,
-        system_name: &str,
-        suffix: &str,
-        body: Cow<'db, Function<'db>>,
-        def: Def<'db>,
-        is_step: bool,
-    ) {
-        let name = format!("{system_name}.{suffix}");
-        let function = self.declare(&name, body, def, is_step);
-        function.set_linkage(Linkage::External);
-    }
-
-    /// Exports system entry points (`NAME.params`, optional `NAME.init`, `NAME.step`).
-    fn system(&mut self, def: Def<'db>) {
-        let db = self.db;
-        let name = def.name(db);
-        self.export_system_fn(
-            name,
-            "params",
-            Cow::Borrowed(default_params(db, def)),
-            def,
-            false,
-        );
-        let sig = signature(db, Instance::plain(db, def));
-        if let Some(state) = sig.ctx.as_ref().and_then(|ctx| ctx.state)
-            && crate::types::layout(db, state).size.size > 0
-        {
-            self.export_system_fn(
-                name,
-                "init",
-                Cow::Borrowed(initial_state(db, state)),
-                state,
-                false,
-            );
-        }
-        let pointer = self.size.get_bit_width() / 8;
-        self.export_system_fn(name, "step", Cow::Owned(step(db, def, pointer)), def, true);
     }
 
     fn emit(&mut self, waiting: &Unit<'ctx, 'db>) -> Result<(), BuilderError> {
@@ -611,13 +575,12 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         let value = waiting.value;
         builder.position_at_end(self.context.append_basic_block(value, "entry"));
         let function = &*waiting.body;
-        let has_out = function.result.is_some() && !waiting.is_step;
+        let has_out = function.result.is_some();
         let param = |i: usize| value.get_nth_param(i as u32).expect("it is declared");
         let mut emitter = Emitter {
             function,
             def: waiting.def,
             value,
-            is_step: waiting.is_step,
             host: param(0).into_pointer_value(),
             out: has_out.then(|| param(1).into_pointer_value()),
             builder,
@@ -661,7 +624,6 @@ struct Emitter<'a, 'ctx, 'db> {
     function: &'a Function<'db>,
     def: Def<'db>,
     value: FunctionValue<'ctx>,
-    is_step: bool,
     /// The [`native::Context`](crate::native::Context).
     host: PointerValue<'ctx>,
     /// Where a scalar result goes.
@@ -833,10 +795,6 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
             }
             Stmt::Return(value) => {
                 match value {
-                    Some(value) if self.is_step => {
-                        let status = self.expr(value)?;
-                        self.builder.build_return(Some(&status))?;
-                    }
                     Some(value) => {
                         let result = self.expr(value)?;
                         let out = self.out.expect("a scalar result has an address");

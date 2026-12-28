@@ -12,7 +12,7 @@ fn run(source: &str) -> Host {
 /// Runs only WASM, for what happens before the backends part.
 fn run_wasm(source: &str) -> Host {
     let mut compiler = metor_lang::Compiler::default();
-    compiler.set_file("test", source);
+    compiler.set_file("test", common::exported(source));
     let module = compiler.compile("test").expect("no errors");
     Host::new(module.wasm, module.manifest.clone())
 }
@@ -571,15 +571,15 @@ class Counter(State):
     last: u8 | None = None
 
 @system
-def count(ctx: Mut[Ctx[Counter]], *, tick: Tick, step: u8 = 1, offset: Vec3 = vec3(0.0, 0.5, 0.0)) -> Count:
-    seen = ctx.state.last is not None
-    ctx.state.last = tick.n
-    ctx.state.total += tick.n * step
-    ctx.state.total -= 0 // tick.n
-    return Count(total=ctx.state.total, seen=seen, ratio=f32(offset[1]))
+def count(state: Mut[Counter], now: Timestamp, *, tick: Tick, step: u8 = 1, offset: Vec3 = vec3(0.0, 0.5, 0.0)) -> Count:
+    seen = state.last is not None
+    state.last = tick.n
+    state.total += tick.n * step
+    state.total -= 0 // tick.n
+    return Count(total=state.total, seen=seen, ratio=f32(offset[1]))
 
 @system
-def quiet(ctx: Ctx, *, tick: Tick) -> None:
+def quiet(now: Timestamp, *, tick: Tick) -> None:
     pass
 ");
     let counter = Running::new(&mut host, "count");
@@ -647,7 +647,6 @@ fn bad_programs_are_refused() {
         "class A(Frame):\n    n: usize  # ERR `usize` has no fixed size",
         "class A(Frame):\n    n: f64 | None  # ERR cannot hold an optional",
         "class A(State):\n    n: f64  # ERR needs a default",
-        "class A(Frame):\n    n: f64\ndef f() -> A:\n    return A(n=1.0)  # ERR `timestamp` is missing",
         "class A(Enum):\n    X = 1\n    Y = 1  # ERR two members",
         "class A(Enum):\n    X = 1\ndef f() -> A:\n    return A.Z  # ERR `A` has no `Z`",
         "@dataclass\nclass A:  # ERR contains itself\n    a: A",
@@ -656,10 +655,12 @@ fn bad_programs_are_refused() {
         "def f() -> None:\n    raise ValueError()  # ERR no exceptions",
         "def f(x: u8) -> bool:\n    return 1 < x in b\"ab\"  # ERR do not chain",
         "def f(x: f64) -> f64  # ERR Expected `:`\n    return x",
-        "@system\ndef f(x: f64) -> None:  # ERR first parameter is a `Ctx`\n    pass",
-        "@system\ndef f(ctx: Ctx, x: f64) -> None:  # ERR follow a `*`\n    pass",
-        "class S(State):\n    n: f64 = 0.0\n@system\ndef f(ctx: Ctx[S]) -> None:\n    ctx.state.n = 1.0  # ERR read-only borrow",
-        "@system\ndef f(ctx: Ctx) -> None:\n    f()  # ERR builds a node",
+        "@task  # ERR unknown decorator\ndef f() -> None:\n    pass",
+        "class A:\n    def __init__(self) -> None:\n        pass\n    @export  # ERR a method cannot be exported\n    def f(self) -> None:\n        pass",
+        "@export\n@export  # ERR exported already\ndef f() -> None:\n    pass",
+        "@export(3)  # ERR say what this is\ndef f() -> None:\n    pass",
+        "@export\ndef heap_base() -> None:  # ERR reserved export name\n    pass",
+        "class S(State):\n    n: f64 = 0.0\n@system\ndef f(state: S, now: Timestamp) -> None:\n    state.n = 1.0  # ERR read-only borrow",
     ];
     for source in cases {
         let lines: Vec<_> = source.lines().enumerate().collect();
@@ -919,16 +920,11 @@ def test_u8_float_cast() -> i32:
             "tuple element assign",
         ),
         (
-            "def heap_base() -> i32:\n    return 1\n",
+            "@export\ndef heap_base() -> i32:\n    return 1\n",
             "reserved heap_base",
         ),
         (
-            "class Status(Frame):\n    x: i32\n",
-            "reserved Status frame",
-        ),
-        ("class Log(Frame):\n    x: i32\n", "reserved Log frame"),
-        (
-            "def f() -> None:\n    a: Array[FixedList[u8, Literal[10000]], Literal[10000]]\n",
+            "@export\ndef f() -> None:\n    a: Array[FixedList[u8, Literal[10000]], Literal[10000]]\n",
             "MAX_SIZE overflow",
         ),
     ];

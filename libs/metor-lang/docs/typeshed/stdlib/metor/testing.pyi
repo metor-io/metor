@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from metor.fsw import System
+
 class Run[S, **P, R]:
     """One instance of a system. Each call is one step, and `state` persists."""
 

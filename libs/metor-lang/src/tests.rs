@@ -53,9 +53,11 @@ def helper(x: f64) -> f64:
 const TEST: &str = "
 from lib import helper
 
+@export
 def a(x: f64) -> f64:
     return helper(x) + 1.0
 
+@export
 def b(x: f64) -> f64:
     return x - 1.0
 ";
@@ -70,16 +72,17 @@ fn nothing_reruns_without_a_change() {
 }
 
 #[test]
-fn moving_a_definition_only_reparses() {
+fn moving_a_definition_only_reparses_and_links() {
     let mut watched = Watched::new(&[("lib", LIB), ("test", TEST)]);
     watched.compile();
     watched
         .compiler
         .set_file("test", format!("# A comment.\n{TEST}"));
     let ran = watched.compile();
+    // It links again because the manifest says which line each function is on.
     assert!(
         !ran.iter()
-            .any(|q| ["lower", "code", "link", "signature"].contains(&&**q)),
+            .any(|q| ["lower", "code", "signature"].contains(&&**q)),
         "{ran:?}"
     );
 }
@@ -113,6 +116,7 @@ class C:
     def peek(self) -> i32:
         return self.n
 
+@export
 def f() -> i32:
     c = C()
     return c.next() + c.peek()
@@ -149,6 +153,7 @@ fn editing_a_generic_body_recompiles_only_its_versions() {
     let source = "
 def total[N: int](v: Array[f64, N]) -> f64:
     return v[0] + 1.0
+@export
 def f(v: Vec3, q: Array[f64, Literal[4]]) -> f64:
     return total(v) + total(q)
 ";

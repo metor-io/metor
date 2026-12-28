@@ -69,6 +69,19 @@ pub struct PackSystemDef {
     pub doc: Cow<'static, str>,
     /// The JSON Schema of the params struct, or `None` for a `Fn() -> S` ctor.
     pub params: Option<Box<RawValue>>,
+    /// The class that takes some of `params` in a target file, for a system
+    /// written in Python whose state does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PackStateDef>,
+}
+
+/// The state of a system written in Python.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PackStateDef {
+    /// The full name of its class, as in `systems.Gain`.
+    pub ty: String,
+    /// Which of the system's params it takes.
+    pub params: Vec<String>,
 }
 
 /// Two systems are equal when every field is, comparing params by their
@@ -81,6 +94,7 @@ impl PartialEq for PackSystemDef {
             && self.takes_inputs == other.takes_inputs
             && self.takes_outputs == other.takes_outputs
             && self.doc == other.doc
+            && self.state == other.state
             && self.params.as_deref().map(RawValue::get)
                 == other.params.as_deref().map(RawValue::get)
     }
@@ -99,6 +113,7 @@ impl PackDef {
                 takes_outputs: entry.takes_outputs,
                 doc: entry.doc.clone(),
                 params: entry.schema.clone(),
+                state: None,
             })
             .collect();
         Self { systems }

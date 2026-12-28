@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To, width};
 use super::terms::{Effect, Function as F, Sort, Term, Terms};
-use crate::manifest::RAN;
 use crate::mir::{Arg, Callee, Function, Local, Note, Scalar, Site, Stmt};
+use crate::native::RAN;
 use crate::types::Int;
 
 /// Symbolic execution state at a program point.
@@ -216,14 +216,12 @@ pub(super) fn walk<'db>(
     terms: &mut Terms,
     function: &Function<'db>,
     names: &CalleeNames<'_, 'db>,
-    is_step: bool,
 ) -> Result<Behavior, String> {
     let mut walk = Walk {
         state: start(terms, function, 0),
         terms,
         function,
         names,
-        is_step,
         others: Vec::new(),
         behavior: Behavior::default(),
         loops: HashMap::new(),
@@ -257,7 +255,6 @@ struct Walk<'a, 'db> {
     terms: &'a mut Terms,
     function: &'a Function<'db>,
     names: &'a CalleeNames<'a, 'db>,
-    is_step: bool,
     state: State,
     /// States from elsewhere that are at the same place.
     others: Vec<State>,
@@ -566,12 +563,9 @@ impl<'db> Machine<'db> for Walk<'_, 'db> {
             }
             Leave::Return(value) => {
                 let ran = self.terms.constant(32, RAN as u64);
-                let end = match value {
-                    Some(status) if self.is_step => End::Return { status, out: None },
-                    value => End::Return {
-                        status: ran,
-                        out: value.map(|value| stored(self.terms, value)),
-                    },
+                let end = End::Return {
+                    status: ran,
+                    out: value.map(|value| stored(self.terms, value)),
                 };
                 self.exit(state, end);
             }

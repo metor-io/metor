@@ -9,7 +9,7 @@ use adcs_contracts::{
     detumble_dipole,
 };
 use common::{Host, Running, Step, compile, sample};
-use metor_lang::manifest::Frame;
+use metor_lang::manifest::Class;
 use nox::array;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
@@ -18,7 +18,7 @@ fn load(name: &str) -> Host {
     compile(&[("contracts", &contracts), (name, &source)], name)
 }
 
-fn offset(frame: &Frame, field: &str) -> usize {
+fn offset(frame: &Class, field: &str) -> usize {
     let mut fields = frame.fields.iter();
     let field = fields.find(|f| f.name == field).expect("a field");
     field.offset as usize

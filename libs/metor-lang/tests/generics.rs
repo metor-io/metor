@@ -173,7 +173,7 @@ def f() -> i32:
 fn only_the_versions_used_are_compiled() {
     let size = |calls: &str| {
         let mut compiler = Compiler::default();
-        compiler.set_file("test", format!("{SIZES}\n{calls}"));
+        compiler.set_file("test", common::exported(&(format!("{SIZES}\n{calls}"))));
         compiler.compile("test").expect("no errors").wasm.len()
     };
     let none = size("");
@@ -227,8 +227,8 @@ fn a_generic_body_is_checked_where_it_is() {
             vec!["1: `T` is declared twice"],
         ),
         (
-            "@system\ndef f[T](ctx: Ctx) -> None:\n    pass",
-            vec!["2: a system or an `__init__` cannot be generic"],
+            "@export\ndef f[T](x: T) -> None:\n    pass",
+            vec!["2: a generic function cannot be exported"],
         ),
     ] {
         assert_eq!(errors(source), wanted, "{source}");

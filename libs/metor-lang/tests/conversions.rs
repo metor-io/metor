@@ -238,14 +238,14 @@ class Memory(State):
     longest: Duration = seconds(0)
 
 @system
-def watch(ctx: Mut[Ctx[Memory]], *, x: In, timeout: Duration = seconds(0.25)) -> Out:
-    first = ctx.state.first
+def watch(state: Mut[Memory], now: Timestamp, *, x: In, timeout: Duration = seconds(0.25)) -> Out:
+    first = state.first
     if first is None:
-        first = ctx.now
-        ctx.state.first = first
-    waited = ctx.now - first
-    if waited > ctx.state.longest:
-        ctx.state.longest = waited
+        first = now
+        state.first = first
+    waited = now - first
+    if waited > state.longest:
+        state.longest = waited
     log.info(\"waited\", time=waited)
     return Out(waited=waited, late=waited > timeout)
 ";

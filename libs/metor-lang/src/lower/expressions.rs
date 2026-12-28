@@ -161,9 +161,6 @@ impl<'db> Lower<'db> {
             self.touch(&value, span);
             return self.load_scalar(value);
         }
-        if self.ctx.as_ref().is_some_and(|ctx| ctx.name == name) {
-            return self.error(span, "a `Ctx` can only be read through its attributes");
-        }
         let Some(def) = resolve(self.db, self.file, name.into()) else {
             if let Some(value) = self.math_constant(name) {
                 let kind = ExprKind::Float(Real(value));
