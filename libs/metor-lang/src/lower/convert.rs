@@ -68,7 +68,7 @@ impl<'db> Lower<'db> {
             return self.error(arg.span, message);
         };
         let x = self.once(x);
-        let mut values: Vec<i128> = class(self.db, def)
+        let mut values: Vec<i128> = enumeration(self.db, def)
             .members
             .iter()
             .map(|(_, value)| *value)

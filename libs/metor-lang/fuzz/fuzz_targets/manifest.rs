@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
-from metor.fsw import system
+from metor.fsw import Output, system
 
 class Mode(Enum):
     OFF = 0

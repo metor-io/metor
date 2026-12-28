@@ -27,6 +27,7 @@ fn array(element: Type, len: u32) -> Type {
 fn class(size: u32, fields: Vec<Field>) -> Type {
     Type::Class(Class {
         name: "test.Point".into(),
+        full_name: "test.Point".into(),
         args: Vec::new(),
         bases: Vec::new(),
         size,
@@ -218,10 +219,11 @@ fn test_bad_systems_are_refused() {
         let module = module.unwrap_or_else(|errors| panic!("{source}\n{errors:?}"));
         super::system::systems(module.manifest).map_err(|refusal| refusal.to_string())
     };
-    let head = "from typing import Literal\nfrom metor.fsw import system\n\
+    let head = "from typing import Literal\nfrom metor.fsw import Output, system\n\
         class In(Frame):\n    n: i32\nclass S(State):\n    n: i32 = 0\n\
         class Needy(State):\n    n: i32\n    def __init__(self, x: i32) -> None:\n        self.n = x\n\
-        class Log(Frame):\n    n: i32\n";
+        class Log(Frame):\n    n: i32\n\
+        class Of[T](Frame):\n    n: T\n";
     let line = head.lines().count() + 2;
     for (params, returns, column, want) in [
         ("x: f64", "None", 7, "follow a `*`"),
@@ -246,6 +248,13 @@ fn test_bad_systems_are_refused() {
         ("", "i32", 5, "returns a `Frame`"),
         ("", "tuple[In, In]", 5, "take `Mut[Output[..]]`"),
         ("", "Log", 5, "a frame named `Log`"),
+        ("", "Of[i32]", 5, "`Of` is generic"),
+        (
+            "a: Mut[Output[i32]]",
+            "None",
+            7,
+            "an `Output` holds a `Frame`",
+        ),
         ("*, a: Log", "None", 10, "a frame named `Log`"),
         ("*, a: Input[In]", "None", 10, "is a `Mut[Input[..]]`"),
         ("*, a: Mut[In]", "None", 10, "inputs are read-only"),

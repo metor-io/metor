@@ -195,13 +195,6 @@ fn bad_outputs_are_refused() {
         format!("{FRAMES}\n@system\ndef f(now: Timestamp, {params}) -> {returns}:\n    {body}\n")
     };
     for (params, returns, body, text) in [
-        ("a: Mut[Output[i32]]", "None", "pass", "`i32` is not one"),
-        (
-            "a: Mut[Output[Small | None]]",
-            "None",
-            "pass",
-            "`Small | None` is not one",
-        ),
         (
             "a: Mut[Output[Small, Literal[0]]]",
             "None",
@@ -218,7 +211,7 @@ fn bad_outputs_are_refused() {
             "a: Mut[Output[Small]]",
             "None",
             "a.write()",
-            "takes one unnamed argument",
+            "`frame` is missing",
         ),
         (
             "a: Mut[Output[Small]]",
@@ -244,12 +237,14 @@ fn bad_outputs_are_refused() {
         assert_eq!(found.len(), 1, "{params} {body}: {found:#?}");
         assert!(found[0].contains(text), "{params} {body}: {found:#?}");
     }
-    let helper = format!(
-        "{FRAMES}\ndef f(a: Output[Small]) -> None:\n    a.write(Small(timestamp=Timestamp(0), n=1))\n"
-    );
+    for ty in ["i32", "Small | None", "Quat"] {
+        let found = common::refused(&system(&format!("a: Mut[Output[{ty}]]"), "None", "pass"));
+        assert!(found.contains("an `Output` holds a `Frame`"), "{found}");
+    }
+    let helper = format!("{FRAMES}\ndef f(a: Output[Small]) -> None:\n    a.write(Small(n=1))\n");
     let found = errors(&helper);
     assert!(
-        found[0].contains("declare it `Mut[Output[Small]]`"),
+        found[0].contains("`write` needs `Mut[Output[Small]]`"),
         "{found:#?}"
     );
 }

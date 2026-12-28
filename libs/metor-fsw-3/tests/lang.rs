@@ -438,6 +438,18 @@ fn test_params_build_the_state() {
     });
 }
 
+#[test]
+fn test_states_can_be_generic() {
+    each_pack(|pack| {
+        let from = [("source", "imu")];
+        for (system, want) in [("smooth", [2.5, 1.5, 2.5]), ("smoother", [3.25, 2.75, 2.5])] {
+            let config = pipeline(system, &from, json!({ "first": 4.0 }));
+            let (_, seen) = record(config, pack(), 3);
+            assert_eq!(samples(&seen), want, "{system}");
+        }
+    });
+}
+
 /// The host stamps a frame that the system did not.
 #[test]
 fn test_unstamped_frames_get_the_time() {
@@ -512,7 +524,9 @@ fn test_descriptor_describes_params() {
                 "split",
                 "digits",
                 "amplify",
-                "stamps"
+                "stamps",
+                "smooth",
+                "smoother",
             ]
         );
         assert_eq!(

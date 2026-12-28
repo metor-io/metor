@@ -2,6 +2,17 @@
 
 from typing import Any, Callable, Concatenate, Literal, overload
 
+class Output[T, N: int = Literal[1]]:
+    """Frames that a system publishes, at most `N` in each step.
+
+    A system takes these as `Mut[Output[..]]`, before the `*`.
+    """
+
+    @mut
+    def write(self, frame: T, /) -> bool:
+        """Publishes a frame once the step ends. If there is no room, drops it
+        and returns `False`."""
+
 class System[S, **P, Port, R]:
     """A system. Calling it builds a node; `metor.testing.run` steps it."""
 

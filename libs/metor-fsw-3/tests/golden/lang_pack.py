@@ -122,6 +122,18 @@ class Gain:
 
 
 
+class Mean2:
+    def __init__(self, *, first: float = 0.0) -> None:
+        self._params: Mapping[str, object] = {"first": first}
+
+
+
+class Mean4:
+    def __init__(self, *, first: float = 0.0) -> None:
+        self._params: Mapping[str, object] = {"first": first}
+
+
+
 class Scale(System):
     "Scales each sample.\n\nWaits for the first one."
 
@@ -300,5 +312,35 @@ class Stamps(System):
         super().__init__({"imu": imu}, {})
 
     a: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort
+
+
+class Smooth(System):
+    "Averages the last two samples."
+
+    _pack = PACK
+    _ty = "smooth"
+    _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, state: Mean2 = Mean2(), /, *, imu: Sources[Imu] = ()) -> None:
+        super().__init__({"imu": imu}, {**state._params})
+
+    imu: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort
+
+
+class Smoother(System):
+    "Averages the last four samples."
+
+    _pack = PACK
+    _ty = "smoother"
+    _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, state: Mean4 = Mean4(), /, *, imu: Sources[Imu] = ()) -> None:
+        super().__init__({"imu": imu}, {**state._params})
+
+    imu: ImuPort
     log: OutPort[LogEvent]
     status: SystemStatusPort

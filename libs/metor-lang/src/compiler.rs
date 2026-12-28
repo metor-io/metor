@@ -283,10 +283,20 @@ impl Compiler {
         for file in files {
             for def in defs(db, file) {
                 waiting.extend(&lower::check_values(db, *def).instances);
-                if let [plain] = &types::checked_as(db, *def)[..]
+                if let (Head::Function(_), [plain]) =
+                    (def.head(db), &types::checked_as(db, *def)[..])
                     && plain.args(db).is_empty()
                 {
                     waiting.extend(&lower::lower(db, *plain).instances);
+                    if is_exported(db, *def) {
+                        // A host makes the classes that it passes.
+                        let params = types::signature(db, *plain).params.iter();
+                        let made = params.filter_map(|param| match param.ty {
+                            types::Ty::Struct(class) => types::init(db, class),
+                            _ => None,
+                        });
+                        waiting.extend(made.filter(|init| !init.args(db).is_empty()));
+                    }
                 }
             }
         }
@@ -562,7 +572,12 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
                 break;
             }
         }
-        Head::Class(_) => errors.extend(types::class_errors(db, def)),
+        Head::Class(_) => {
+            errors.extend(types::generics_errors(db, def));
+            let versions = types::checked_as(db, def).iter();
+            let mut found = versions.map(|of| types::class_errors(db, *of));
+            errors.extend(found.find(|found| !found.is_empty()).unwrap_or_default());
+        }
         Head::Alias(_) => errors.extend(types::alias_errors(db, def)),
         Head::Const { .. } => {}
     }

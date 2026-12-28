@@ -8,9 +8,8 @@ What `metor-lang` is missing, as of 2026-12-28. `docs/design.md` describes what 
 
 ## 1. metor out of the compiler
 
-The compiler no longer knows what a system is. It still knows four of metor's classes, and these move to `metor.fsw`, which systems then import them from:
+The compiler no longer knows what a system is. It still knows three of metor's classes, and these move to `metor.fsw`, which systems then import them from:
 
-- [ ] `Output`: needs generic classes, whose type arguments are inferred or written, and names with a leading `_` that are private to their module.
 - [ ] `Frame` and `State`: need base classes, with fields and methods.
 - [ ] `Input`: needs classes that hold a borrow, which behave as a `Slice` does.
 

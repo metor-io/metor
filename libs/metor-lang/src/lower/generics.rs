@@ -1,23 +1,21 @@
 //! Lowers calls to generic and extern functions.
 
 use super::*;
-use crate::db::{GenericArg, Project};
+use crate::db::{GenericArg, Project, generics};
 use crate::mir::{Arg, Callee};
-use crate::syntax::{Bound, FunctionHead};
-use crate::types::{Matcher, bound_types, weight};
+use crate::syntax::FunctionHead;
+use crate::types::{MAX_WEIGHT, Matcher, bounds, default_arg, version, weight};
 use crate::wasm::{Type, local_type};
 
-/// The most types one version of a function can be made of. A function that
-/// calls itself with ever larger types would have no last version.
-const MAX_WEIGHT: usize = 64;
-
-/// Generic functions.
+/// Generic functions and classes.
 impl<'db> Lower<'db> {
-    /// Finds which version of `def` a call needs. `skip` is how many
+    /// Finds which version of `def` a call needs. `class` is what its class
+    /// has for type parameters, if that is known, and `skip` how many
     /// parameters are bound already: one for a method, and otherwise none.
     pub(super) fn specialize(
         &mut self,
         def: Def<'db>,
+        class: &[GenericArg<'db>],
         skip: usize,
         args: &[syntax::Arg],
         span: Span,
@@ -29,62 +27,20 @@ impl<'db> Lower<'db> {
         if head.generics.is_empty() {
             return Some(Instance::plain(self.db, def));
         }
-        let mut matcher = Matcher {
-            known: head
-                .generics
-                .iter()
-                .map(|param| (&*param.name, &param.bound, None))
-                .collect(),
-        };
         let params = head.params.get(skip..).unwrap_or_default();
-        let wanted = |i: usize, arg: &syntax::Arg| match &arg.name {
-            Some(name) => params.iter().find(|param| param.name == *name),
-            None => params.get(i),
-        };
-        let pairs = || {
-            let pairs = args.iter().enumerate();
-            pairs.filter_map(|(i, arg)| Some((&arg.value, wanted(i, arg)?.ty.as_ref()?)))
-        };
-        // A literal takes the type the others settle on.
-        for (arg, ty) in pairs() {
-            if !self.is_literal(arg)
-                && matcher.needs(ty)
-                && let (found, false) = self.probe_all(arg)
-            {
-                matcher.ty(ty, &found);
+        let wanted = |matcher: &mut Matcher<'_, 'db>| {
+            if let (Some(returns), Some(want)) = (&head.returns, want) {
+                matcher.ty(returns, payload(want));
             }
-        }
-        if let (Some(returns), Some(want)) = (&head.returns, want) {
-            matcher.ty(returns, payload(want));
-        }
-        for (arg, ty) in pairs() {
-            if matcher.needs(ty) {
-                let (found, defaulted) = self.probe_all(arg);
-                self.defaulted |= defaulted || self.is_literal(arg);
-                matcher.ty(ty, &found);
-            }
-        }
-        let known = matcher.known.iter();
-        let found: Option<Vec<_>> = known.map(|(_, _, arg)| arg.clone()).collect();
-        let Some(found) = found else {
-            self.explain(def, params, &matcher, args, span);
+        };
+        let found = self.infer(def, class, params, args, span, wanted)?;
+        if let Err(message) = bounds(self.db, def, &found) {
+            self.error(span, message);
             return None;
-        };
-        for (param, arg) in head.generics.iter().zip(&found) {
-            let GenericArg::Type(ty) = arg else { continue };
-            if let Bound::OneOf(_) = &param.bound {
-                let all = bound_types(self.db, def, &param.bound, &mut Vec::new());
-                if !all.contains(ty) {
-                    let all: Vec<_> = all.iter().map(|ty| ty.display(self.db)).collect();
-                    let (name, ty) = (def.name(self.db), ty.display(self.db));
-                    let all = all.join("` or `");
-                    self.error(span, format!("`{name}` works on `{all}`, not on `{ty}`"));
-                    return None;
-                }
-            }
         }
         let instance = Instance::new(self.db, def, found);
-        if instance.args(self.db).iter().map(weight).sum::<usize>() > MAX_WEIGHT {
+        let weights = instance.args(self.db).iter();
+        if weights.map(|arg| weight(self.db, arg)).sum::<usize>() > MAX_WEIGHT {
             let message = format!(
                 "`{}` calls itself with ever larger types",
                 def.name(self.db)
@@ -107,6 +63,113 @@ impl<'db> Lower<'db> {
             self.instances.push(instance);
         }
         Some(instance)
+    }
+
+    /// Finds which version of the class `def` a call makes.
+    pub(super) fn specialize_class(
+        &mut self,
+        def: Def<'db>,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+    ) -> Option<Instance<'db>> {
+        let Head::Class(head) = def.head(self.db) else {
+            return None;
+        };
+        if head.generics.is_empty() {
+            return Some(Instance::plain(self.db, def));
+        }
+        let init = format!("{}.__init__", def.name(self.db));
+        let init = resolve(self.db, def.file(self.db), init);
+        let params: Vec<_> = match init.map(|init| init.head(self.db)) {
+            Some(Head::Function(init)) => init.params.get(1..).unwrap_or_default().to_vec(),
+            _ => {
+                let fields = head.fields.iter().map(|field| syntax::Param {
+                    name: field.name.clone(),
+                    span: field.span,
+                    ty: field.ty.clone(),
+                    default: field.default.clone(),
+                    positional_only: false,
+                    keyword_only: head.kind != ClassKind::Dataclass,
+                });
+                fields.collect()
+            }
+        };
+        let wanted = |matcher: &mut Matcher<'_, 'db>| {
+            if let Some(Ty::Struct(of)) = want.map(payload)
+                && of.def(self.db) == def
+            {
+                for ((_, _, known), arg) in matcher.known.iter_mut().zip(of.args(self.db)) {
+                    known.get_or_insert_with(|| arg.clone());
+                }
+            }
+        };
+        let found = self.infer(def, &[], &params, args, span, wanted)?;
+        match version(self.db, def, found) {
+            Ok(found) => found,
+            Err(message) => {
+                self.error(span, message);
+                None
+            }
+        }
+    }
+
+    /// Finds what each type parameter of `def` is, of which the first are
+    /// `given`. `wanted` learns from what the result is used as.
+    fn infer(
+        &mut self,
+        def: Def<'db>,
+        given: &[GenericArg<'db>],
+        params: &[syntax::Param],
+        args: &[syntax::Arg],
+        span: Span,
+        wanted: impl FnOnce(&mut Matcher<'_, 'db>),
+    ) -> Option<Vec<GenericArg<'db>>> {
+        let known = generics(def.head(self.db)).iter().enumerate();
+        let known = known.map(|(i, param)| (&*param.name, &param.bound, given.get(i).cloned()));
+        let mut matcher = Matcher {
+            db: self.db,
+            file: def.file(self.db),
+            known: known.collect(),
+        };
+        let param_of = |i: usize, arg: &syntax::Arg| match &arg.name {
+            Some(name) => params.iter().find(|param| param.name == *name),
+            None => params.get(i),
+        };
+        let pairs = || {
+            let pairs = args.iter().enumerate();
+            pairs.filter_map(|(i, arg)| Some((&arg.value, param_of(i, arg)?.ty.as_ref()?)))
+        };
+        // A literal takes the type the others settle on.
+        for (arg, ty) in pairs() {
+            if !self.is_literal(arg)
+                && matcher.needs(ty)
+                && let (found, false) = self.probe_all(arg)
+            {
+                matcher.ty(ty, &found);
+            }
+        }
+        wanted(&mut matcher);
+        for (arg, ty) in pairs() {
+            if matcher.needs(ty) {
+                let (found, defaulted) = self.probe_all(arg);
+                self.defaulted |= defaulted || self.is_literal(arg);
+                matcher.ty(ty, &found);
+            }
+        }
+        if matches!(def.head(self.db), Head::Class(_)) {
+            for (i, (_, _, arg)) in matcher.known.iter_mut().enumerate() {
+                if arg.is_none() {
+                    *arg = default_arg(self.db, def, i, &mut Vec::new());
+                }
+            }
+        }
+        let known = matcher.known.iter();
+        let found: Option<Vec<_>> = known.map(|(_, _, arg)| arg.clone()).collect();
+        if found.is_none() {
+            self.explain(def, params, &matcher, args, span);
+        }
+        found
     }
 
     /// Reports why a call does not say what each type parameter is.

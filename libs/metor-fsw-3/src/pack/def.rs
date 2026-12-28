@@ -78,7 +78,8 @@ pub struct PackSystemDef {
 /// The state of a system written in Python.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PackStateDef {
-    /// The full name of its class, as in `systems.Gain`.
+    /// The full name of its class, as in `systems.Gain`, with what it is
+    /// generic over.
     pub ty: String,
     /// Which of the system's params it takes.
     pub params: Vec<String>,

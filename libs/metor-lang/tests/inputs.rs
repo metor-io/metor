@@ -262,7 +262,7 @@ fn bad_inputs_are_refused() {
         ),
         (
             "x: Mut[Input[In]]) -> None:\n    y = copy(x)",
-            "an `Input[In]` belongs to the host, so it cannot be copied",
+            "only a host can make an `Input[In]`, so it cannot be copied",
         ),
         (
             "x: Mut[Input[In]]) -> None:\n    a = x.drain()\n    b = x.drain()\n    c = len(a)",

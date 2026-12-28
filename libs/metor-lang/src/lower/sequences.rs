@@ -7,7 +7,7 @@ use crate::borrow::{Event, Label, Path, RootKind};
 use crate::manifest::{QUEUE_COUNT, QUEUE_READ};
 use crate::mir::{self, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
-use crate::types::{Int, Ty, list_items, output_frames};
+use crate::types::{Int, Ty, is_host_made, list_items};
 
 pub(super) const USIZE_TY: Ty<'static> = Ty::Int(Int::Usize);
 
@@ -579,9 +579,9 @@ impl<'db> Lower<'db> {
         let Some(path) = value.path.take() else {
             return value;
         };
-        if let Ty::Output(..) | Ty::Input(_) = value.ty {
+        if is_host_made(self.db, &value.ty) {
             let ty = value.ty.display(self.db);
-            let message = format!("an `{ty}` belongs to the host, so it cannot be copied");
+            let message = format!("only a host can make an `{ty}`, so it cannot be copied");
             return self.error(arg.span, message);
         }
         self.events.push(Event::Read(path, arg.span));
@@ -609,76 +609,6 @@ impl<'db> Lower<'db> {
         let to = self.target(ty, to);
         self.out.push(Stmt::Assign(to.clone(), usize_(0)));
         Value::owned(ty.clone(), to)
-    }
-
-    /// Lowers `output.write(frame)`.
-    pub(super) fn output_method(
-        &mut self,
-        output: Loc<'db>,
-        output_span: Span,
-        name: &str,
-        args: &[syntax::Arg],
-        span: Span,
-    ) -> Value<'db> {
-        let refusal = self.refusal(&output);
-        let value = output.value;
-        let (Ty::Output(frame, room), Kind::Memory { place, .. }) = (&value.ty, &value.kind) else {
-            return Value::error();
-        };
-        if name != "write" {
-            return self.no_attribute(&value.ty, name, span);
-        }
-        if let Some(reason) = refusal {
-            return self.error(output_span, reason);
-        }
-        let Some(arg) = self.only(name, args, span) else {
-            return Value::error();
-        };
-        let (frame, room, mut place) = (&**frame, room.clone(), place.clone());
-        let room = self.dim_expr(&room);
-        // As for a list, which output this is, is known before the argument is
-        // worked out, and how full it is, only after.
-        let mark = self.mark();
-        let mut new = self.value(arg, Some(frame), None);
-        if new.ty != *frame {
-            self.mismatch(arg.span, frame, &new.ty);
-            return Value::error();
-        }
-        // The frame is copied, so this only borrows it.
-        if let Some(path) = new.path.take() {
-            self.events.push(Event::Read(path, arg.span));
-        }
-        for index in &mut place.indices {
-            self.settle_expr(mark, &mut index.index);
-        }
-        self.effects += 1;
-        self.out.push(Stmt::Note(Note::Changed {
-            at: place.clone(),
-            size: self.size(&value.ty).size,
-        }));
-        if let Some(path) = &value.path {
-            self.events.push(Event::Change(path.clone(), output_span));
-        }
-        let size = self.size(frame);
-        let frames = place.at(output_frames(size));
-        let count = expr(USIZE, M::Load(place.clone()));
-        let result = Place::local(self.local(Local::Scalar(Scalar::Bool)));
-        let fits = compare(CompareOp::Lt, &count, &room);
-        self.out.push(Stmt::Assign(result.clone(), fits));
-        let ((), add) = self.aside(|l| {
-            l.store(&advance(&frames, &count, size.size), frame, new, arg.span);
-            let count = arithmetic(Op::Add, &count, &usize_(1));
-            l.out.push(Stmt::Assign(place.clone(), count));
-        });
-        let ((), drop) = self.aside(|l| {
-            let dropped = place.at(4);
-            let more = expr(USIZE, M::Load(dropped.clone()));
-            let more = arithmetic(Op::Add, &more, &usize_(1));
-            l.out.push(Stmt::Assign(dropped, more));
-        });
-        let fits = expr(Scalar::Bool, M::Load(result));
-        self.push_if(fits.clone(), add, drop);
-        Value::scalar(Ty::Bool, fits)
     }
 
     /// Lowers `input.drain()` and `input.latest()`.

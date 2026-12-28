@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use salsa::{Database, SalsaValue};
 
 use crate::library::Library;
-use crate::syntax::{self, Arg, Decorator, Error, ExprKind, Head, Import, Span, Stmt};
+use crate::syntax::{self, Arg, Decorator, Error, ExprKind, Head, Import, Span, Stmt, TypeParam};
 use crate::types::{Dim, Ty};
 
 /// One module's source.
@@ -62,12 +62,12 @@ pub(crate) struct Def<'db> {
     pub(crate) syntax_errors: Vec<Error>,
 }
 
-/// A function, with something for each of its type parameters.
+/// A function or class, with something for each of its type parameters.
 #[salsa::interned(debug)]
 pub(crate) struct Instance<'db> {
     #[returns(copy)]
     pub(crate) def: Def<'db>,
-    /// Empty if the function is not generic.
+    /// Empty if it is not generic.
     #[returns(deref)]
     pub(crate) args: Vec<GenericArg<'db>>,
 }
@@ -80,17 +80,15 @@ pub(crate) enum GenericArg<'db> {
 }
 
 impl<'db> Instance<'db> {
-    /// A function that is not generic.
+    /// A definition that is not generic.
     pub(crate) fn plain(db: &'db dyn Database, def: Def<'db>) -> Self {
         Instance::new(db, def, Vec::new())
     }
 
     /// What each type parameter is, by name.
     pub(crate) fn names(self, db: &'db dyn Database) -> Vec<(String, GenericArg<'db>)> {
-        let Head::Function(head) = self.def(db).head(db) else {
-            return Vec::new();
-        };
-        let names = head.generics.iter().map(|param| param.name.clone());
+        let generics = generics(self.def(db).head(db)).iter();
+        let names = generics.map(|param| param.name.clone());
         names.zip(self.args(db).iter().cloned()).collect()
     }
 
@@ -103,6 +101,15 @@ impl<'db> Instance<'db> {
         });
         let args: Vec<_> = args.collect();
         format!("{}[{}]", self.def(db).name(db), args.join(", "))
+    }
+}
+
+/// The type parameters of a function or class.
+pub(crate) fn generics(head: &Head) -> &[TypeParam] {
+    match head {
+        Head::Function(head) => &head.generics,
+        Head::Class(head) => &head.generics,
+        _ => &[],
     }
 }
 

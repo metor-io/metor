@@ -50,9 +50,9 @@ pub(crate) struct Entry<'db> {
 pub(crate) enum EntryCode<'db> {
     Function(Instance<'db>),
     /// Writes the defaults of a function's parameters.
-    Defaults(Def<'db>),
+    Defaults(Instance<'db>),
     /// Makes a class whose fields all have defaults.
-    Fields(Def<'db>),
+    Fields(Instance<'db>),
 }
 
 #[cfg(any(feature = "native", feature = "verify"))]
@@ -76,12 +76,12 @@ pub(crate) struct Entries<'db> {
 
 impl<'db> Entries<'db> {
     /// Adds what fills in the defaults of the function `def`, if it has any.
-    fn add_defaults(&mut self, db: &'db dyn Database, name: &str, def: Def<'db>) {
-        if default_layout(db, def).1.size.size > 0 {
+    fn add_defaults(&mut self, db: &'db dyn Database, name: &str, of: Instance<'db>) {
+        if default_layout(db, of).1.size.size > 0 {
             self.all.push(Entry {
                 name: format!("{name}.defaults"),
-                code: EntryCode::Defaults(def),
-                def,
+                code: EntryCode::Defaults(of),
+                def: of.def(db),
             });
         }
     }
@@ -97,13 +97,13 @@ pub(crate) fn entries<'db>(db: &'db dyn Database, files: &[SourceFile]) -> Entri
     for def in exported.filter(|def| is_exported(db, *def)) {
         let instance = Instance::plain(db, def);
         let name = def.name(db);
-        entries.functions.push(describe::function(db, def));
+        entries.functions.push(describe::function(db, instance));
         entries.all.push(Entry {
             name: name.into(),
             code: EntryCode::Function(instance),
             def,
         });
-        entries.add_defaults(db, name, def);
+        entries.add_defaults(db, name, instance);
         for param in &signature(db, instance).params {
             if let Ty::Struct(class) = param.ty
                 && !classes.contains(&class)
@@ -112,18 +112,18 @@ pub(crate) fn entries<'db>(db: &'db dyn Database, files: &[SourceFile]) -> Entri
             }
         }
     }
-    for def in classes {
-        let Some(constructor) = describe::constructor(db, def) else {
+    for class in classes {
+        let Some(constructor) = describe::constructor(db, class) else {
             continue;
         };
-        let init = init(db, def);
+        let init = init(db, class);
         entries.all.push(Entry {
             name: constructor.name.clone(),
             code: match init {
-                Some(init) => EntryCode::Function(Instance::plain(db, init)),
-                None => EntryCode::Fields(def),
+                Some(init) => EntryCode::Function(init),
+                None => EntryCode::Fields(class),
             },
-            def: init.unwrap_or(def),
+            def: init.unwrap_or(class).def(db),
         });
         if let Some(init) = init {
             entries.add_defaults(db, &constructor.name, init);

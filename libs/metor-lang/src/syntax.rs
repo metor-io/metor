@@ -271,7 +271,10 @@ pub(crate) struct FunctionHead {
     /// Set for a method, whose name is `Class.method` and whose first
     /// parameter is `self`.
     pub receiver: Option<Receiver>,
+    /// A method's start with those of its class.
     pub generics: Vec<TypeParam>,
+    /// How many of those are the class's, which reports what is wrong with them.
+    pub inherited: usize,
     /// `library.function`, from `@extern`.
     pub external: Option<String>,
     pub params: Vec<Param>,
@@ -286,11 +289,13 @@ pub(crate) struct Decorator {
     pub span: Span,
 }
 
-/// What a generic function is generic over.
+/// What a generic function or class is generic over.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct TypeParam {
     pub name: String,
     pub bound: Bound,
+    /// What a class's is if nothing says.
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
@@ -326,6 +331,7 @@ pub(crate) enum ClassKind {
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct ClassHead {
     pub kind: ClassKind,
+    pub generics: Vec<TypeParam>,
     /// The span of `@derive(Copy)`.
     pub copy: Option<Span>,
     /// Fields, or an enum's members.
@@ -430,14 +436,14 @@ impl File {
         };
         let (name, head, body) = match stmt {
             ast::Stmt::FunctionDef(f) => {
-                let head = Head::Function(lower.function_head(f, false));
+                let head = Head::Function(lower.function_head(f, None));
                 (f.name.to_string(), head, lower.body(&f.body))
             }
             ast::Stmt::ClassDef(c) => {
                 let class_head = lower.class(c);
                 if class_head.kind != ClassKind::Enum {
                     for method in c.body.iter().filter_map(ast::Stmt::as_function_def_stmt) {
-                        self.method(&c.name, method);
+                        self.method(&c.name, &class_head.generics, method);
                     }
                 }
                 (c.name.to_string(), Head::Class(class_head), Vec::new())
@@ -496,7 +502,7 @@ impl File {
         });
     }
 
-    fn method(&mut self, class: &str, f: &ast::StmtFunctionDef) {
+    fn method(&mut self, class: &str, generics: &[TypeParam], f: &ast::StmtFunctionDef) {
         let start = u32::from(f.range().start());
         let mut lower = Lower {
             base: start,
@@ -509,7 +515,7 @@ impl File {
             start,
             name_span: lower.span(&f.name),
             doc: docstring(&f.body),
-            head: Head::Function(lower.function_head(f, true)),
+            head: Head::Function(lower.function_head(f, Some(generics))),
             body: lower.body(&f.body),
             errors: lower.errors,
         });
@@ -582,7 +588,13 @@ impl Lower {
         });
     }
 
-    fn function_head(&mut self, f: &ast::StmtFunctionDef, method: bool) -> FunctionHead {
+    /// `class` is the type parameters of a method's class.
+    fn function_head(
+        &mut self,
+        f: &ast::StmtFunctionDef,
+        class: Option<&[TypeParam]>,
+    ) -> FunctionHead {
+        let method = class.is_some();
         let mut decorators = Vec::new();
         let mut external = None;
         let is_init = method && f.name.as_str() == "__init__";
@@ -665,14 +677,28 @@ impl Lower {
         if f.is_async {
             self.error(&f.name, "`async` is not supported");
         }
-        let generics = match &f.type_params {
+        let class = class.unwrap_or_default();
+        let mut generics = class.to_vec();
+        let mut inherited = generics.len();
+        match &f.type_params {
             Some(params) if receiver == Some(Receiver::Init) => {
                 self.error(&**params, "an `__init__` cannot be generic");
-                Vec::new()
             }
-            Some(params) => params.iter().filter_map(|p| self.type_param(p)).collect(),
-            None => Vec::new(),
-        };
+            Some(params) => {
+                self.type_params(params, &mut generics);
+                let mut own = generics[inherited..].iter();
+                if own.any(|param| param.default.is_some()) {
+                    let message = "only a class's type parameters can have defaults";
+                    self.error(&**params, message);
+                }
+            }
+            None => {}
+        }
+        if method && receiver.is_none() {
+            // As for ty: nothing says which version of the class it is of.
+            generics.drain(..inherited);
+            inherited = 0;
+        }
         let p = &f.parameters;
         for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
             self.error(&**extra, "`*args` and `**kwargs` are not supported");
@@ -680,7 +706,7 @@ impl Lower {
         let posonly = p.posonlyargs.iter().map(|p| (p, true, false));
         let regular = p.args.iter().map(|p| (p, false, false));
         let kwonly = p.kwonlyargs.iter().map(|p| (p, false, true));
-        let params = posonly
+        let params: Vec<Param> = posonly
             .chain(regular)
             .chain(kwonly)
             .map(|(p, positional_only, keyword_only)| Param {
@@ -692,13 +718,48 @@ impl Lower {
                 keyword_only,
             })
             .collect();
-        FunctionHead {
+        let mut head = FunctionHead {
             decorators,
             receiver,
             generics,
+            inherited,
             external,
             params,
             returns: f.returns.as_deref().map(|e| self.expr(e)),
+        };
+        if method && receiver.is_none() {
+            let types = head.params.iter_mut().filter_map(|param| param.ty.as_mut());
+            for ty in types.chain(&mut head.returns) {
+                self.refuse_class_params(ty, class);
+            }
+        }
+        head
+    }
+
+    /// Reports where a static method's types name its class's type parameters.
+    fn refuse_class_params(&mut self, ty: &mut Expr, class: &[TypeParam]) {
+        match &mut ty.kind {
+            ExprKind::Name(name) if class.iter().any(|param| param.name == *name) => {
+                let message = format!(
+                    "a static method cannot use its class's `{name}`; give it its own, as in \
+                     `def f[U](..)`"
+                );
+                self.errors.push(Error {
+                    span: ty.span,
+                    message,
+                });
+                ty.kind = ExprKind::Error;
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                self.refuse_class_params(a, class);
+                self.refuse_class_params(b, class);
+            }
+            ExprKind::Tuple(all) => {
+                for ty in all {
+                    self.refuse_class_params(ty, class);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -722,14 +783,25 @@ impl Lower {
         name.map(Into::into)
     }
 
+    /// Adds `params` to `all`, which are in scope already.
+    fn type_params(&mut self, params: &ast::TypeParams, all: &mut Vec<TypeParam>) {
+        for param in params.iter() {
+            let Some(found) = self.type_param(param) else {
+                continue;
+            };
+            if all.iter().any(|other| other.name == found.name) {
+                self.error(param, format!("`{}` is declared twice", found.name));
+                continue;
+            }
+            all.push(found);
+        }
+    }
+
     fn type_param(&mut self, param: &ast::TypeParam) -> Option<TypeParam> {
         let ast::TypeParam::TypeVar(var) = param else {
             self.error(param, "only types and sizes can be generic");
             return None;
         };
-        if var.default.is_some() {
-            self.error(param, "a type parameter cannot have a default");
-        }
         let bound = match var.bound.as_deref() {
             None => Bound::Any,
             Some(ast::Expr::Tuple(all)) if all.elts.is_empty() => {
@@ -750,6 +822,7 @@ impl Lower {
         Some(TypeParam {
             name: var.name.to_string(),
             bound,
+            default: var.default.as_deref().map(|e| self.expr(e)),
         })
     }
 
@@ -772,8 +845,9 @@ impl Lower {
                 _ => self.error(decorator, "unknown decorator"),
             }
         }
+        let mut generics = Vec::new();
         if let Some(params) = &c.type_params {
-            self.error(&**params, "generic classes are not supported yet");
+            self.type_params(params, &mut generics);
         }
         if let Some(args) = c.arguments.as_deref() {
             for kw in &args.keywords {
@@ -840,15 +914,18 @@ impl Lower {
             }
         }
         match (kind, init) {
-            (ClassKind::Plain, None) => self.error(
-                &c.name,
-                "a class needs `@dataclass`, an `__init__`, or a base of `Frame`, `State`, or \
-                 `Enum`",
-            ),
             (ClassKind::Plain | ClassKind::State, Some(_)) | (_, None) => {}
             (_, Some(init)) => self.error(init, "this class already has an `__init__`"),
         }
-        ClassHead { kind, copy, fields }
+        if let (ClassKind::Enum, Some(params)) = (kind, &c.type_params) {
+            self.error(&**params, "an enum cannot be generic");
+        }
+        ClassHead {
+            kind,
+            generics,
+            copy,
+            fields,
+        }
     }
 
     fn body(&mut self, body: &[ast::Stmt]) -> Vec<Stmt> {

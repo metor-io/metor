@@ -428,7 +428,7 @@ fn add_state(
     if states.iter().any(|known| known.ty == state.ty) {
         return;
     }
-    let short = state.ty.rsplit('.').next().unwrap_or(&state.ty);
+    let short = &short_name(&state.ty);
     let is_taken = |name: &String| {
         let known = ["Pack", "Record", "Sources", "System", "Field"].contains(&name.as_str());
         let systems = def.systems.iter().any(|system| pascal(&system.ty) == *name);
@@ -438,7 +438,7 @@ fn add_state(
     let names = [
         short.to_string(),
         format!("{short}State"),
-        pascal(&state.ty),
+        pascal(&state.ty.replace(|c: char| !c.is_ascii_alphanumeric(), "_")),
     ];
     let name = names.iter().find(|name| !is_taken(name));
     let is_ours = |field: &Field| state.params.contains(&field.name);
@@ -447,6 +447,18 @@ fn add_state(
         ty: state.ty.clone(),
         params: params.into_iter().filter(is_ours).collect(),
     });
+}
+
+/// A class's name without its module, and then what it is generic over:
+/// `systems.Mean[Literal[4]]` is `Mean4`, and `systems.Last[frames.Imu]` is
+/// `LastImu`.
+fn short_name(ty: &str) -> String {
+    let is_mark = |c: char| matches!(c, '[' | ']' | ',' | '|' | ' ');
+    let words = ty.split(is_mark).filter(|word| *word != "Literal");
+    let words = words.map(|word| word.rsplit('.').next().unwrap_or(word));
+    let mut words = words.filter(|word| !word.is_empty());
+    let class = words.next().unwrap_or(ty).to_string();
+    words.fold(class, |name, word| name + &pascal(word))
 }
 
 fn records(def: &PackDef) -> Vec<RecordClass> {

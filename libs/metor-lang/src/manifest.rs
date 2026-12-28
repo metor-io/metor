@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "lang.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// Metadata embedded in a compiled module describing what a host can call, the
 /// log buffer, and required native kernels.
@@ -177,6 +177,9 @@ pub enum Mode {
 pub struct Class {
     /// With its module, as in `frames.Imu`.
     pub name: String,
+    /// Also with what each of its type parameters is, as in
+    /// `rings.Ring[frames.Imu, Literal[8]]`.
+    pub full_name: String,
     /// What each of its type parameters is.
     pub args: Vec<ClassArg>,
     /// The names of the class it extends, of the one that extends, and so on.
@@ -190,6 +193,11 @@ impl Class {
     /// Its name without the module.
     pub fn short_name(&self) -> &str {
         self.name.rsplit('.').next().unwrap_or_default()
+    }
+
+    /// The function that makes one, if the module exports it.
+    pub fn constructor(&self) -> String {
+        format!("{}.__init__", self.full_name)
     }
 }
 

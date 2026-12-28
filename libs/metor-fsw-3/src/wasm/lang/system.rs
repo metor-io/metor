@@ -51,7 +51,7 @@ pub(crate) enum Arg {
 
 #[derive(Clone, Debug)]
 pub(crate) struct State {
-    /// The full name of its class.
+    /// The full name of its class, with what it is generic over.
     pub name: String,
     pub size: u32,
     /// The function that makes it, and what that takes.
@@ -289,6 +289,10 @@ fn named(frame: &Class, at: &Location) -> Result<(), Refusal> {
         let message = format!("metor has a frame named `{name}`; choose another name");
         return error(at, message);
     }
+    if !frame.args.is_empty() {
+        let message = format!("`{name}` is generic, and telemetry has one name for each frame");
+        return error(at, message);
+    }
     Ok(())
 }
 
@@ -320,7 +324,7 @@ fn output(class: &Class) -> Option<(&Class, u32)> {
 }
 
 fn state(manifest: &Manifest, class: &Class, at: &Location) -> Result<State, Refusal> {
-    let constructor = format!("{}.__init__", class.name);
+    let constructor = class.constructor();
     let mut all = manifest.constructors.iter();
     let Some(found) = all.find(|function| function.name == constructor) else {
         let message = format!(
@@ -333,7 +337,7 @@ fn state(manifest: &Manifest, class: &Class, at: &Location) -> Result<State, Ref
         return error(&param.at, "a state's parameters are read-only");
     }
     Ok(State {
-        name: class.name.clone(),
+        name: class.full_name.clone(),
         size: class.size,
         constructor,
         params: block(found.params.iter(), found.defaults_size)?,

@@ -42,7 +42,7 @@ const HID: &str = "an error in a constant or a default was not reported";
 pub fn export_fault<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<String> {
     let instance = Instance::plain(db, def);
     let all = || {
-        check(db, default_params(db, def))?;
+        check(db, default_params(db, instance))?;
         for param in &signature(db, instance).params {
             if let Ty::Struct(class) = param.ty
                 && describe::constructor(db, class).is_some()

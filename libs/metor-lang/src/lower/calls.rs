@@ -4,10 +4,12 @@ use super::convert::conversion;
 use super::text::BYTES_METHODS;
 use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
-use crate::db::{Def, Instance, math_name, resolve};
+use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
-use crate::types::{Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, signature};
+use crate::types::{
+    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, read_type, signature,
+};
 
 /// What a call binds arguments to: a parameter or a field.
 struct Slot<'a> {
@@ -59,6 +61,12 @@ impl<'db> Lower<'db> {
             ExprKind::Attr(base, name) => {
                 return self.method_call(base, name, args, span, want, to.zip(want));
             }
+            ExprKind::Index(base, _) if self.names_class(base) => {
+                return match self.type_of(func) {
+                    Ty::Struct(class) => self.make(class, args, span, to.zip(want)),
+                    _ => Value::error(),
+                };
+            }
             ExprKind::Error => return Value::error(),
             _ => return self.error(func.span, "only a function or a method can be called"),
         };
@@ -70,17 +78,14 @@ impl<'db> Lower<'db> {
             return self.builtin(name, args, span, want, to);
         };
         match def.head(self.db) {
-            Head::Function(_) => self.invoke(def, None, args, span, want, to),
+            Head::Function(_) => self.invoke(def, &[], None, args, span, want, to),
             Head::Class(head) if head.kind == ClassKind::Enum => {
                 self.member_from(def, args, span, to)
             }
-            Head::Class(_) => {
-                let ty = Ty::Struct(def);
-                let to = self.target(&ty, to);
-                // Temporaries aside, whatever moves here moves to where it goes.
-                self.construct(def, args, span, &to);
-                Value::owned(ty, to)
-            }
+            Head::Class(_) => match self.specialize_class(def, args, span, want) {
+                Some(class) => self.make(class, args, span, to),
+                None => Value::error(),
+            },
             Head::Alias(_) => self.error(func.span, format!("call the class `{name}` stands for")),
             Head::Const { .. } => {
                 self.error(func.span, format!("`{name}` is a constant, not a function"))
@@ -88,7 +93,36 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Matches arguments to slots, reporting what does not match.
+    /// Reads a type that is written where a value could be.
+    fn type_of(&mut self, expr: &syntax::Expr) -> Ty<'db> {
+        read_type(self.db, self.file, &self.generics, expr, &mut self.errors)
+    }
+
+    /// Whether `expr` is the name of a class.
+    fn names_class(&self, expr: &syntax::Expr) -> bool {
+        let ExprKind::Name(name) = &expr.kind else {
+            return false;
+        };
+        let is_class = |def: Def<'db>| matches!(def.head(self.db), Head::Class(_));
+        self.vars.iter().all(|var| var.name != *name)
+            && resolve(self.db, self.file, name.clone()).is_some_and(is_class)
+    }
+
+    /// Makes a class.
+    fn make(
+        &mut self,
+        class: Instance<'db>,
+        args: &[syntax::Arg],
+        span: Span,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        let ty = Ty::Struct(class);
+        let to = self.target(&ty, to);
+        // Temporaries aside, whatever moves here moves to where it goes.
+        self.construct(class, args, span, &to);
+        Value::owned(ty, to)
+    }
+
     /// Matches arguments to slots, returning slot bindings and the source-order
     /// list of `(slot_index, arg_expr)` so arguments evaluate left-to-right.
     fn bind_ordered<'a>(
@@ -206,21 +240,19 @@ impl<'db> Lower<'db> {
                 }
                 None if ty == "log" => return self.log_call(name, args, span),
                 Some(def) if matches!(def.head(self.db), Head::Class(_)) => {
-                    let method = format!("{}.{name}", def.name(self.db));
-                    let method = resolve(self.db, def.file(self.db), method);
-                    return match method {
-                        Some(method) if is_static(self.db, method) => {
-                            self.invoke(method, None, args, span, want, to)
-                        }
-                        Some(_) => self.error(span, "call a method on a value, not on its class"),
-                        None => self.no_attribute(&Ty::Struct(def), name, span),
-                    };
+                    return self.static_call(def, name, args, span, want, to);
                 }
                 Some(def) if matches!(def.head(self.db), Head::Alias(_)) => {
                     return self.error(span, "call a method on a value, not on its class");
                 }
                 _ => {}
             }
+        }
+        if let ExprKind::Index(class, _) = &base.kind
+            && self.names_class(class)
+        {
+            let message = "a static method has its own type parameters; call it on the bare class";
+            return self.error(base.span, message);
         }
         let before = self.events.len();
         let receiver = self.loc(base);
@@ -233,6 +265,7 @@ impl<'db> Lower<'db> {
                 let def = self.prelude(&format!("_Bytes.{name}"));
                 self.invoke(
                     def,
+                    &[],
                     Some((receiver, base.span, before)),
                     args,
                     span,
@@ -240,7 +273,9 @@ impl<'db> Lower<'db> {
                     to,
                 )
             }
-            Ty::Struct(class) => {
+            Ty::Struct(of) => {
+                let (class, of) = (of.def(self.db), *of);
+                self.check_private(of, name, span);
                 let method = format!("{}.{name}", class.name(self.db));
                 match resolve(self.db, class.file(self.db), method) {
                     Some(_) if name == "__init__" => {
@@ -253,6 +288,7 @@ impl<'db> Lower<'db> {
                     }
                     Some(def) => self.invoke(
                         def,
+                        of.args(self.db),
                         Some((receiver, base.span, before)),
                         args,
                         span,
@@ -263,7 +299,6 @@ impl<'db> Lower<'db> {
                 }
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
-            Ty::Output(..) => self.output_method(receiver, base.span, name, args, span),
             Ty::Input(_) => self.input_method(receiver, base.span, name, args, span),
             Ty::Int(_) | Ty::Float(_)
                 if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_bits") =>
@@ -277,10 +312,37 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Calls `def`, on `receiver` if it is a method.
+    /// Calls a method that has no `self`.
+    fn static_call(
+        &mut self,
+        class: Def<'db>,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        let method = format!("{}.{name}", class.name(self.db));
+        match resolve(self.db, class.file(self.db), method) {
+            Some(method) if is_static(self.db, method) => {
+                self.check_private(Instance::plain(self.db, class), name, span);
+                self.invoke(method, &[], None, args, span, want, to)
+            }
+            Some(_) => self.error(span, "call a method on a value, not on its class"),
+            None => {
+                let message = format!("`{}` has no `{name}`", class.name(self.db));
+                self.error(span, message)
+            }
+        }
+    }
+
+    /// Calls `def`, on `receiver` if it is a method. `class` is what its class
+    /// has for type parameters, if that is known.
+    #[expect(clippy::too_many_arguments, reason = "what a call is made of")]
     pub(super) fn invoke(
         &mut self,
         def: Def<'db>,
+        class: &[GenericArg<'db>],
         receiver: Option<(Loc<'db>, Span, usize)>,
         args: &[syntax::Arg],
         span: Span,
@@ -288,7 +350,7 @@ impl<'db> Lower<'db> {
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
         let skip = usize::from(receiver.is_some());
-        let Some(instance) = self.specialize(def, skip, args, span, want) else {
+        let Some(instance) = self.specialize(def, class, skip, args, span, want) else {
             return Value::error();
         };
         let sig = signature(self.db, instance);
@@ -316,7 +378,7 @@ impl<'db> Lower<'db> {
                 self.pass_place(&mut call, receiver, this, at, before);
             }
         }
-        self.pass_all(&mut call, def, params, args, span);
+        self.pass_all(&mut call, instance, params, args, span);
         self.finish_args(&mut call, span);
         let ty = sig.returns.clone();
         let result = match ty {
@@ -373,7 +435,7 @@ impl<'db> Lower<'db> {
     fn pass_all(
         &mut self,
         call: &mut Call<'db>,
-        def: Def<'db>,
+        callee: Instance<'db>,
         params: &[Param<'db>],
         args: &[syntax::Arg],
         span: Span,
@@ -387,6 +449,7 @@ impl<'db> Lower<'db> {
                 keyword_only: param.keyword_only,
             })
             .collect();
+        let def = callee.def(self.db);
         let (bound, order) = self.bind_ordered(&slots, args, span);
         let mut per_slot: Vec<Vec<(Arg, Mark, Option<Ty<'db>>)>> = vec![Vec::new(); params.len()];
         for (idx, arg) in order {
@@ -410,7 +473,10 @@ impl<'db> Lower<'db> {
                 }
                 let start = call.passed.len();
                 self.expand(def, |l| {
-                    l.elsewhere(def.file(l.db), |l| l.pass(call, default, param));
+                    l.elsewhere(def.file(l.db), |l| {
+                        l.generics = callee.names(l.db);
+                        l.pass(call, default, param);
+                    });
                 });
                 per_slot[idx] = call.passed.drain(start..).collect();
             }
@@ -672,22 +738,36 @@ impl<'db> Lower<'db> {
     }
 
     /// Builds a class in `to`.
-    pub(super) fn construct(
+    fn construct(&mut self, of: Instance<'db>, args: &[syntax::Arg], span: Span, to: &Place) {
+        if init(self.db, of).is_some() && !layout(self.db, of).recursive {
+            return self.construct_plain(of, args, span, to);
+        }
+        if class(self.db, of).kind == ClassKind::Plain {
+            let name = of.def(self.db).name(self.db);
+            let message = format!(
+                "`{name}` has neither `@dataclass` nor an `__init__`, so only a host can make one"
+            );
+            self.error(span, message);
+            return;
+        }
+        self.fill_fields(of, args, span, to);
+    }
+
+    /// Builds a class that has no `__init__` in `to`.
+    pub(super) fn fill_fields(
         &mut self,
-        def: Def<'db>,
+        of: Instance<'db>,
         args: &[syntax::Arg],
         span: Span,
         to: &Place,
     ) {
-        let (class, layout) = (class(self.db, def), layout(self.db, def));
+        let (class, layout) = (class(self.db, of), layout(self.db, of));
         if layout.recursive {
             return;
         }
-        if init(self.db, def).is_some() {
-            return self.construct_plain(def, args, span, to);
-        }
+        let def = of.def(self.db);
         // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.
-        let keyword_only = class.kind != ClassKind::Dataclass || is_quat(self.db, def);
+        let keyword_only = class.kind != ClassKind::Dataclass || is_quat(self.db, of);
         let slots: Vec<_> = class
             .fields
             .iter()
@@ -701,6 +781,7 @@ impl<'db> Lower<'db> {
         let (bound, order) = self.bind_ordered(&slots, args, span);
         for (idx, arg) in order {
             let field = &class.fields[idx];
+            self.check_private(of, &field.name, arg.span);
             self.lower_into(arg, &field.ty, &to.at(layout.offsets[idx]));
         }
         let slots = slots.iter().zip(&class.fields);
@@ -711,7 +792,10 @@ impl<'db> Lower<'db> {
             let to = to.at(*offset);
             if let Some(default) = slot.default {
                 self.expand(def, |l| {
-                    l.elsewhere(def.file(l.db), |l| l.lower_into(default, &field.ty, &to))
+                    l.elsewhere(def.file(l.db), |l| {
+                        l.generics = of.names(l.db);
+                        l.lower_into(default, &field.ty, &to);
+                    });
                 });
             }
         }
@@ -724,13 +808,22 @@ impl<'db> Lower<'db> {
     }
 
     /// Builds a class by calling its `__init__`.
-    fn construct_plain(&mut self, class: Def<'db>, args: &[syntax::Arg], span: Span, to: &Place) {
+    fn construct_plain(
+        &mut self,
+        class: Instance<'db>,
+        args: &[syntax::Arg],
+        span: Span,
+        to: &Place,
+    ) {
         let Some(init) = init(self.db, class) else {
             return;
         };
-        let sig = signature(self.db, Instance::plain(self.db, init));
+        if !init.args(self.db).is_empty() {
+            self.instances.push(init);
+        }
+        let sig = signature(self.db, init);
         let mut call = Call {
-            name: class.name(self.db),
+            name: class.def(self.db).name(self.db),
             lends: false,
             changes: can_change(&sig.params),
             passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
@@ -742,7 +835,7 @@ impl<'db> Lower<'db> {
         self.finish_args(&mut call, span);
         self.out.push(Stmt::Call {
             to: None,
-            callee: Callee::Def(Instance::plain(self.db, init)),
+            callee: Callee::Def(init),
             args: call.passed.into_iter().map(|(arg, ..)| arg).collect(),
         });
         for &(offset, size) in &layout(self.db, class).padding {

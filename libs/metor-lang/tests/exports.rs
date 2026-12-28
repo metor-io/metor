@@ -149,11 +149,11 @@ fn the_manifest_describes_constructors() {
 
 #[test]
 fn classes_say_what_they_are_of() {
-    let source = "from typing import Literal\n\
+    let source = "from typing import Literal\nfrom metor.fsw import Output\n\
         class A(Frame):\n    n: i32\n\
         @export\n\
         def f(a: Mut[Output[A, Literal[3]]], b: Mut[Input[A]]) -> None:\n    pass\n";
-    let mut compiler = Compiler::default();
+    let mut compiler = common::compiler();
     compiler.set_file("test", source);
     let module = compiler.compile("test").expect("no errors");
     let params = &module.manifest.functions[0].params;
@@ -162,6 +162,7 @@ fn classes_say_what_they_are_of() {
         panic!("{output:?}");
     };
     assert_eq!(class(frame).name, "test.A");
+    assert_eq!(output.full_name, "metor.fsw.Output[test.A, Literal[3]]");
     assert_eq!(
         (&*output.name, &*input.name),
         ("metor.fsw.Output", "metor.fsw.Input")

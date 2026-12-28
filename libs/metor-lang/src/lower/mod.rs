@@ -34,8 +34,8 @@ use crate::syntax::{
     self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
 };
 use crate::types::{
-    Dim, F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, layout, read_type, signature,
-    size, struct_layout, union_tag,
+    Dim, F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, enumeration, layout,
+    reaches_itself, read_type, signature, size, struct_layout, union_tag,
 };
 use crate::{mir, types};
 
@@ -133,17 +133,20 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
 /// Lowers a function that writes the defaults of a class's fields to its one
 /// argument.
 #[salsa::tracked]
-pub fn default_fields<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
-    let mut lower = Lower::new(db, def.file(db), Ty::Struct(def));
-    lower.construct(def, &[], Span::default(), &Place::local(0));
+pub fn default_fields<'db>(db: &'db dyn Database, class: Instance<'db>) -> Function<'db> {
+    let mut lower = Lower::new(db, class.def(db).file(db), Ty::Struct(class));
+    lower.fill_fields(class, &[], Span::default(), &Place::local(0));
     lower.finish(1).function
 }
 
 /// Lays the parameters that have defaults out as a C struct. Also gives where
 /// each parameter is in that, if it is there.
 #[salsa::tracked]
-pub fn default_layout<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Option<u32>>, Layout) {
-    let params = &signature(db, Instance::plain(db, def)).params;
+pub fn default_layout<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+) -> (Vec<Option<u32>>, Layout) {
+    let params = &signature(db, instance).params;
     let there = params.iter().filter(|param| param.default.is_some());
     let layout = struct_layout(db, there.map(|param| &param.ty));
     let mut offsets = layout.offsets.iter().copied();
@@ -154,16 +157,17 @@ pub fn default_layout<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Option<
 /// Lowers a function that writes the defaults of another's parameters to its
 /// one argument.
 #[salsa::tracked]
-pub fn default_params<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db> {
-    let (offsets, layout) = default_layout(db, def);
+pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Function<'db> {
+    let (offsets, layout) = default_layout(db, instance);
     // Any type that lives in memory makes local 0 the address to write to.
     let mut lower = Lower::new(
         db,
-        def.file(db),
+        instance.def(db).file(db),
         Ty::Array(Box::new(F64), vec![Dim::Known(1)]),
     );
+    lower.generics = instance.names(db);
     lower.borrows = vec![Borrow::Out(layout.size.size)];
-    let params = &signature(db, Instance::plain(db, def)).params;
+    let params = &signature(db, instance).params;
     for (param, offset) in params.iter().zip(offsets) {
         if let (Some(default), Some(offset)) = (&param.default, offset) {
             lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
@@ -197,6 +201,7 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
         }
         Head::Function(_) => {
             for instance in checked_as(db, def) {
+                lower.generics = instance.names(db);
                 let params = signature(db, *instance).params.clone();
                 let before = lower.errors.len();
                 for param in &params {
@@ -212,11 +217,18 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
         }
         Head::Alias(_) => return lower.finish(0),
         Head::Class(_) => {
-            let fields = class(db, def).fields.clone();
-            for field in &fields {
-                if let Some(default) = &field.default {
-                    let to = lower.temp(&field.ty);
-                    lower.lower_into(default, &field.ty, &to);
+            let versions = checked_as(db, def).iter();
+            for instance in versions.filter(|_| !reaches_itself(db, def)) {
+                lower.generics = instance.names(db);
+                let before = lower.errors.len();
+                for field in &class(db, *instance).fields {
+                    if let Some(default) = &field.default {
+                        let to = lower.temp(&field.ty);
+                        lower.lower_into(default, &field.ty, &to);
+                    }
+                }
+                if lower.errors.len() > before {
+                    break;
                 }
             }
         }
@@ -967,6 +979,7 @@ impl<'db> Lower<'db> {
             let value = self.no_attribute(&Ty::Struct(def), name, span);
             return Loc { value, ..base };
         };
+        self.check_private(def, name, span);
         let value = match layout(self.db, def).offsets.get(field) {
             Some(offset) => {
                 let path = base.value.path.clone().map(|path| path.field(field));
@@ -975,6 +988,17 @@ impl<'db> Lower<'db> {
             None => Value::error(),
         };
         Loc { value, ..base }
+    }
+
+    /// Reports the use of a name that starts with `_` outside the module that
+    /// has its class.
+    fn check_private(&mut self, class: Instance<'db>, name: &str, span: Span) {
+        let def = class.def(self.db);
+        if name.starts_with('_') && !name.ends_with("__") && def.file(self.db) != self.file {
+            let (class, module) = (def.name(self.db), def.file(self.db).name(self.db));
+            let message = format!("`{class}.{name}` is private to `{module}`");
+            self.error(span, message);
+        }
     }
 
     /// Whether a variable is only a borrow, which a loop made.
@@ -1048,7 +1072,7 @@ impl<'db> Lower<'db> {
             return None;
         }
         let ty = Ty::Enum(def);
-        let class = class(self.db, def);
+        let class = enumeration(self.db, def);
         let Some((_, value)) = class.members.iter().find(|(member, _)| member == name) else {
             return Some(self.no_attribute(&ty, name, span));
         };

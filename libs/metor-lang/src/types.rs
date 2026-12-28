@@ -2,7 +2,7 @@
 
 use salsa::{Database, SalsaValue};
 
-use crate::db::{Def, GenericArg, Instance, Project, SourceFile, resolve};
+use crate::db::{Def, GenericArg, Instance, Project, SourceFile, generics, resolve};
 use crate::manifest::QUEUE_SIZE;
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
@@ -118,9 +118,6 @@ pub(crate) enum Ty<'db> {
     /// A length followed by storage for up to `Dim` elements.
     FixedList(Box<Ty<'db>>, Dim),
     Tuple(Vec<Ty<'db>>),
-    /// Room for the frames that a system publishes in one step: how many there
-    /// are, how many did not fit, and then up to `Dim` of them.
-    Output(Box<Ty<'db>>, Dim),
     /// The samples of an input that a system has not read: the address of the
     /// first, how many there are, and how many of those it has read since.
     Input(Box<Ty<'db>>),
@@ -135,7 +132,8 @@ pub(crate) enum Ty<'db> {
     /// after the text. A frame from Rust can break this, so what is not text
     /// ends it when it is read.
     FrameStr(Dim),
-    Struct(Def<'db>),
+    /// A class, with something for each of its type parameters.
+    Struct(Instance<'db>),
     Enum(Def<'db>),
     /// A type parameter, while checking the generic function it belongs to.
     Param(String),
@@ -162,7 +160,7 @@ impl<'db> Ty<'db> {
             Ty::Float(float) => Scalar::Float(*float),
             Ty::Bool => Scalar::Bool,
             Ty::Timestamp | Ty::Duration => Scalar::I64,
-            Ty::Enum(def) => Scalar::Int(class(db, *def).repr()),
+            Ty::Enum(def) => Scalar::Int(enumeration(db, *def).repr()),
             _ => return None,
         })
     }
@@ -199,15 +197,30 @@ impl<'db> Ty<'db> {
 
     pub(crate) fn is_copy(&self, db: &'db dyn Database) -> bool {
         match self {
-            Ty::Struct(def) => class(db, *def).copy,
+            // A generic one is only if what it holds is.
+            Ty::Struct(of) => {
+                let class = class(db, *of);
+                let mut fields = class.fields.iter();
+                class.copy && (of.args(db).is_empty() || fields.all(|f| f.ty.is_copy(db)))
+            }
             Ty::Array(element, _) | Ty::Option(element) => element.is_copy(db),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| ty.is_copy(db)),
-            Ty::FixedList(..) | Ty::Output(..) | Ty::Input(_) | Ty::Param(_) => false,
+            Ty::FixedList(..) | Ty::Input(_) | Ty::Param(_) => false,
             _ => true,
         }
     }
 
     pub(crate) fn display(&self, db: &'db dyn Database) -> String {
+        self.spell(db, false)
+    }
+
+    /// Writes it, with the module of each class if this is to tell any two
+    /// types apart.
+    pub(crate) fn spell(&self, db: &'db dyn Database, full: bool) -> String {
+        let name = |def: Def<'db>| match full {
+            true => format!("{}.{}", def.file(db).name(db), def.name(db)),
+            false => def.name(db).into(),
+        };
         let float = |f: &Float| match f {
             Float::F32 => "f32",
             Float::F64 => "f64",
@@ -225,28 +238,44 @@ impl<'db> Ty<'db> {
                 (Ty::Float(Float::F64), [Dim::Known(6), Dim::Known(6)]) => "Mat6".into(),
                 _ => {
                     let dims: Vec<_> = dims.iter().map(Dim::display).collect();
-                    format!("Array[{}, {}]", element.display(db), dims.join(", "))
+                    format!("Array[{}, {}]", element.spell(db, full), dims.join(", "))
                 }
             },
             Ty::FixedList(element, n) => {
-                format!("FixedList[{}, {}]", element.display(db), n.display())
+                format!("FixedList[{}, {}]", element.spell(db, full), n.display())
             }
-            Ty::Output(frame, Dim::Known(1)) => format!("Output[{}]", frame.display(db)),
-            Ty::Output(frame, n) => format!("Output[{}, {}]", frame.display(db), n.display()),
-            Ty::Input(frame) => format!("Input[{}]", frame.display(db)),
-            Ty::Slice(element) => format!("Slice[{}]", element.display(db)),
+            Ty::Input(frame) => format!("Input[{}]", frame.spell(db, full)),
+            Ty::Slice(element) => format!("Slice[{}]", element.spell(db, full)),
             Ty::Str => "str".into(),
             Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
             Ty::Tuple(all) => {
-                let all: Vec<_> = all.iter().map(|ty| ty.display(db)).collect();
+                let all: Vec<_> = all.iter().map(|ty| ty.spell(db, full)).collect();
                 format!("tuple[{}]", all.join(", "))
             }
             Ty::Union(all) => {
-                let all: Vec<_> = all.iter().map(|ty| ty.display(db)).collect();
+                let all: Vec<_> = all.iter().map(|ty| ty.spell(db, full)).collect();
                 all.join(" | ")
             }
-            Ty::Option(inner) => format!("{} | None", inner.display(db)),
-            Ty::Struct(def) | Ty::Enum(def) => def.name(db).into(),
+            Ty::Option(inner) => format!("{} | None", inner.spell(db, full)),
+            Ty::Enum(def) => name(*def),
+            Ty::Struct(of) => {
+                let (def, args) = (of.def(db), of.args(db));
+                // As it would be written, without what its defaults say.
+                let written = (0..args.len())
+                    .rev()
+                    .find(|i| {
+                        full || default_arg(db, def, *i, &mut Vec::new()).as_ref() != args.get(*i)
+                    })
+                    .map_or(0, |last| last + 1);
+                let args = args[..written].iter().map(|arg| match arg {
+                    GenericArg::Type(ty) => ty.spell(db, full),
+                    GenericArg::Size(size) => size.display(),
+                });
+                match &args.collect::<Vec<_>>()[..] {
+                    [] => name(def),
+                    args => format!("{}[{}]", name(def), args.join(", ")),
+                }
+            }
             Ty::Param(name) => name.clone(),
             Ty::Error => "?".into(),
         }
@@ -432,6 +461,18 @@ impl<'db> Reader<'_, 'db> {
                 return self.error(span, message);
             }
         }
+        // Python can only ask which class a value is, not which version of it.
+        let mut defs = Vec::new();
+        for ty in &all {
+            if let Ty::Struct(of) = ty {
+                if defs.contains(&of.def(self.db)) {
+                    let name = of.def(self.db).name(self.db);
+                    let message = format!("a `match` cannot tell two versions of `{name}` apart");
+                    return self.error(span, message);
+                }
+                defs.push(of.def(self.db));
+            }
+        }
         let inner = match &all[..] {
             [_] => all.remove(0),
             _ if all.len() > 255 => return self.error(span, "a union holds at most 255 classes"),
@@ -495,7 +536,7 @@ impl<'db> Reader<'_, 'db> {
             }
             return match def.head(self.db) {
                 Head::Class(head) if head.kind == ClassKind::Enum => Ty::Enum(def),
-                Head::Class(_) => Ty::Struct(def),
+                Head::Class(_) => self.class(span, def, &[]),
                 _ => self.error(span, format!("`{name}` is not a type")),
             };
         }
@@ -532,6 +573,14 @@ impl<'db> Reader<'_, 'db> {
             ExprKind::Tuple(args) => &args[..],
             _ => std::slice::from_ref(args),
         };
+        if let Some(def) = resolve(self.db, self.file, name.clone())
+            && let Head::Class(head) = def.head(self.db)
+        {
+            if head.generics.is_empty() {
+                return self.error(span, format!("`{name}` is not generic"));
+            }
+            return self.class(span, def, args);
+        }
         match (name.as_str(), args) {
             ("FixedList", [element, len]) => {
                 let element = self.stored(element);
@@ -539,16 +588,6 @@ impl<'db> Reader<'_, 'db> {
                     (Ty::Error, _) | (_, None) => Ty::Error,
                     (Ty::None, _) => self.error(span, "elements cannot be `None`"),
                     (element, Some(len)) => Ty::FixedList(Box::new(element), len),
-                }
-            }
-            ("Output", [frame, depth @ ..]) if depth.len() < 2 => {
-                let depth = match depth {
-                    [depth] => self.len(depth),
-                    _ => Some(Dim::Known(1)),
-                };
-                match (self.stored(frame), depth) {
-                    (Ty::Error, _) | (_, None) => Ty::Error,
-                    (ty, Some(depth)) => Ty::Output(Box::new(ty), depth),
                 }
             }
             ("Input", [frame]) => match self.stored(frame) {
@@ -582,6 +621,53 @@ impl<'db> Reader<'_, 'db> {
                 self.error(span, format!("`{name}` is not supported yet"))
             }
             _ => self.error(span, "expected a type"),
+        }
+    }
+
+    /// Reads a class with what stands for its type parameters.
+    fn class(&mut self, span: Span, def: Def<'db>, args: &[Expr]) -> Ty<'db> {
+        let db = self.db;
+        let params = generics(def.head(db));
+        let name = def.name(db);
+        if args.len() > params.len() {
+            let message = format!("`{name}` has only {} type parameters", params.len());
+            return self.error(span, message);
+        }
+        if reaches_itself(db, def) {
+            return Ty::Error;
+        }
+        let mut found = Vec::with_capacity(params.len());
+        for (i, param) in params.iter().enumerate() {
+            let arg = match (args.get(i), &param.bound) {
+                (None, _) => {
+                    let default = default_arg(db, def, i, &mut Vec::new());
+                    if default.is_none() && param.default.is_none() {
+                        let all: Vec<_> = params.iter().map(|param| &*param.name).collect();
+                        let all = all.join(", ");
+                        let message = format!("say what `{name}` is of, as in `{name}[{all}]`");
+                        return self.error(span, message);
+                    }
+                    default
+                }
+                (Some(arg), Bound::Size) => self.len(arg).map(GenericArg::Size),
+                (Some(arg), _) => match self.stored(arg) {
+                    Ty::Error => None,
+                    Ty::None => {
+                        self.error(arg.span, "a type parameter cannot be `None`");
+                        None
+                    }
+                    ty => Some(GenericArg::Type(ty)),
+                },
+            };
+            let Some(arg) = arg else {
+                return Ty::Error;
+            };
+            found.push(arg);
+        }
+        match version(db, def, found) {
+            Ok(Some(of)) => Ty::Struct(of),
+            Ok(None) => Ty::Error,
+            Err(message) => self.error(span, message),
         }
     }
 
@@ -705,19 +791,14 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
     let Head::Function(head) = def.head(db) else {
         return signature;
     };
-    for (i, param) in head.generics.iter().enumerate() {
-        if head.generics[..i].iter().any(|p| p.name == param.name) {
-            reader.error(
-                Span::default(),
-                format!("`{}` is declared twice", param.name),
-            );
-        }
-    }
     let mut params = head.params.iter();
     if let Some(receiver) = head.receiver {
-        signature
-            .params
-            .extend(receiver_param(&mut reader, def, receiver, params.next()));
+        signature.params.extend(receiver_param(
+            &mut reader,
+            instance,
+            receiver,
+            params.next(),
+        ));
     }
     for param in params {
         let (ty, mode) = match &param.ty {
@@ -737,14 +818,12 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         if others.any(|p: &Param| p.name == param.name) {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
         }
-        let is_queue = matches!(ty, Ty::Input(_));
-        if let Ty::Output(frame, _) | Ty::Input(frame) = &ty
+        if let Ty::Input(frame) = &ty
             && !matches!(**frame, Ty::Param(_))
             && (!is_frame(db, frame) || matches!(**frame, Ty::Option(_)))
         {
             let frame = frame.display(db);
-            let port = if is_queue { "Input" } else { "Output" };
-            let message = format!("an `{port}` holds a `Frame`, and `{frame}` is not one");
+            let message = format!("an `Input` holds a `Frame`, and `{frame}` is not one");
             reader.error(param.span, message);
         }
         signature.params.push(Param {
@@ -779,7 +858,7 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
 /// Reads a method's `self`.
 fn receiver_param<'db>(
     reader: &mut Reader<'_, 'db>,
-    def: Def<'db>,
+    method: Instance<'db>,
     receiver: Receiver,
     first: Option<&crate::syntax::Param>,
 ) -> Option<Param<'db>> {
@@ -813,12 +892,18 @@ fn receiver_param<'db>(
         };
         reader.error(first.span, message);
     }
+    let def = method.def(reader.db);
     let (class, _) = def.name(reader.db).split_once('.')?;
     let class = resolve(reader.db, reader.file, class.to_string())?;
+    let own = generics(class.head(reader.db)).len();
+    let args = method.args(reader.db).get(..own)?.to_vec();
+    if reaches_itself(reader.db, class) {
+        return None;
+    }
     Some(Param {
         name: first.name.clone(),
         span: first.span,
-        ty: Ty::Struct(class),
+        ty: Ty::Struct(Instance::new(reader.db, class, args)),
         mode,
         default: None,
         positional_only: false,
@@ -827,7 +912,8 @@ fn receiver_param<'db>(
 }
 
 /// Whether `def` is the prelude's own `Quat`, rather than a module's.
-pub(crate) fn is_quat<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
+pub(crate) fn is_quat<'db>(db: &'db dyn Database, class: Instance<'db>) -> bool {
+    let def = class.def(db);
     def.name(db) == "Quat" && def.file(db) == Project::get(db).prelude(db)
 }
 
@@ -846,13 +932,9 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
         Ty::Int(Int::Usize) => Some("`usize` has no fixed size; use `u32` or `u64`".into()),
         Ty::Array(element, _) => unshareable(db, element),
         Ty::Option(_) => Some("a frame cannot hold an optional value".into()),
-        Ty::Union(_)
-        | Ty::FixedList(..)
-        | Ty::Output(..)
-        | Ty::Input(_)
-        | Ty::Tuple(_)
-        | Ty::Slice(_)
-        | Ty::Str => Some(format!("a frame cannot hold a `{}` yet", ty.display(db))),
+        Ty::Union(_) | Ty::FixedList(..) | Ty::Input(_) | Ty::Tuple(_) | Ty::Slice(_) | Ty::Str => {
+            Some(format!("a frame cannot hold a `{}` yet", ty.display(db)))
+        }
         Ty::Struct(def) if class(db, *def).kind == ClassKind::State => {
             Some("a `State` cannot be shared".into())
         }
@@ -870,20 +952,184 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
 }
 
 /// A class's own `__init__`, if it has one.
-pub(crate) fn init<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Def<'db>> {
-    resolve(db, def.file(db), format!("{}.__init__", def.name(db)))
+pub(crate) fn init<'db>(db: &'db dyn Database, class: Instance<'db>) -> Option<Instance<'db>> {
+    let def = class.def(db);
+    let init = resolve(db, def.file(db), format!("{}.__init__", def.name(db)))?;
+    Some(Instance::new(db, init, class.args(db).to_vec()))
+}
+
+/// Whether only a host can make a `ty`, because it is or holds a class that
+/// says no way to make it.
+pub(crate) fn is_host_made<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
+    match ty {
+        Ty::Struct(of) if layout(db, *of).recursive => false,
+        Ty::Struct(of) => {
+            let class = class(db, *of);
+            let mut fields = class.fields.iter();
+            (class.kind == ClassKind::Plain && init(db, *of).is_none())
+                || fields.any(|field| is_host_made(db, &field.ty))
+        }
+        Ty::Input(_) => true,
+        Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => {
+            is_host_made(db, inner)
+        }
+        Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| is_host_made(db, ty)),
+        _ => false,
+    }
+}
+
+/// The classes and aliases that a definition's head names.
+fn named<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Def<'db>> {
+    fn walk<'a>(expr: &'a Expr, names: &mut Vec<&'a str>) {
+        match &expr.kind {
+            ExprKind::Name(name) => names.push(name),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                walk(a, names);
+                walk(b, names);
+            }
+            ExprKind::Tuple(all) => all.iter().for_each(|expr| walk(expr, names)),
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    let head = def.head(db);
+    match head {
+        Head::Class(class) => {
+            let fields = class.fields.iter().filter_map(|field| field.ty.as_ref());
+            let defaults = class.generics.iter().filter_map(|p| p.default.as_ref());
+            fields.chain(defaults).for_each(|e| walk(e, &mut names));
+        }
+        Head::Alias(expr) => walk(expr, &mut names),
+        _ => {}
+    }
+    names.retain(|name| generics(head).iter().all(|param| param.name != *name));
+    let defs = names.into_iter();
+    defs.filter_map(|name| resolve(db, def.file(db), name.into()))
+        .collect()
+}
+
+/// Whether a generic class holds itself, or could: each version might then need
+/// another, without end, so none is ever read.
+#[salsa::tracked(returns(copy))]
+pub fn reaches_itself<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
+    if generics(def.head(db)).is_empty() {
+        return false;
+    }
+    let mut seen = Vec::new();
+    let mut waiting = named(db, def);
+    while let Some(next) = waiting.pop() {
+        if next == def {
+            return true;
+        }
+        if !seen.contains(&next) {
+            seen.push(next);
+            waiting.extend(named(db, next));
+        }
+    }
+    false
+}
+
+/// What the type parameter `index` of a class is if nothing says.
+pub(crate) fn default_arg<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    index: usize,
+    errors: &mut Vec<Error>,
+) -> Option<GenericArg<'db>> {
+    let param = generics(def.head(db)).get(index)?;
+    let expr = param.default.as_ref()?;
+    if param.bound == Bound::Size {
+        let mut reader = Reader {
+            db,
+            file: def.file(db),
+            errors: std::mem::take(errors),
+            aliases: Vec::new(),
+            circular: false,
+            generics: &[],
+        };
+        let size = reader.len(expr);
+        *errors = reader.errors;
+        return size.map(GenericArg::Size);
+    }
+    match read_type(db, def.file(db), &[], expr, errors) {
+        Ty::Error => None,
+        ty if ty == Ty::None || ty.is_view() => {
+            errors.push(Error {
+                span: expr.span,
+                message: format!("a type parameter cannot be `{}`", ty.display(db)),
+            });
+            None
+        }
+        ty => Some(GenericArg::Type(ty)),
+    }
+}
+
+/// The most types that one version of a function or class can be made of. A
+/// function that calls itself with ever larger types would have no last version.
+pub(crate) const MAX_WEIGHT: usize = 64;
+
+/// The version of a class that has these type parameters, or what is wrong with
+/// it. `None` is what the class itself reports.
+pub(crate) fn version<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    args: Vec<GenericArg<'db>>,
+) -> Result<Option<Instance<'db>>, String> {
+    if args.is_empty() {
+        return Ok(Some(Instance::plain(db, def)));
+    }
+    if reaches_itself(db, def) {
+        return Ok(None);
+    }
+    let name = def.name(db);
+    if args.iter().map(|arg| weight(db, arg)).sum::<usize>() > MAX_WEIGHT {
+        return Err(format!("this `{name}` is made of too many types"));
+    }
+    bounds(db, def, &args)?;
+    let of = Instance::new(db, def, args);
+    if let Some(error) = class(db, of).errors.first() {
+        let mut checks = checked_as(db, def).iter();
+        return match checks.all(|check| class(db, *check).errors.is_empty()) {
+            true => Err(format!("in `{}`: {}", of.display(db), error.message)),
+            false => Ok(None),
+        };
+    }
+    Ok(Some(of))
+}
+
+/// Checks that each of `args` is one that `T: (f32, f64)` lists.
+pub(crate) fn bounds<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    args: &[GenericArg<'db>],
+) -> Result<(), String> {
+    for (param, arg) in generics(def.head(db)).iter().zip(args) {
+        let (Bound::OneOf(_), GenericArg::Type(ty)) = (&param.bound, arg) else {
+            continue;
+        };
+        let all = bound_types(db, def, &param.bound, &mut Vec::new());
+        if !all.contains(ty) && *ty != Ty::Error {
+            let all: Vec<_> = all.iter().map(|ty| ty.display(db)).collect();
+            let (name, ty) = (def.name(db), ty.display(db));
+            let all = all.join("` or `");
+            return Err(format!("`{name}` works on `{all}`, not on `{ty}`"));
+        }
+    }
+    Ok(())
 }
 
 /// Reads a class. A definition of another kind gives an empty one.
 #[salsa::tracked]
-pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
+pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> {
+    let def = instance.def(db);
+    let generics = instance.names(db);
     let mut reader = Reader {
         db,
         file: def.file(db),
         errors: Vec::new(),
         aliases: Vec::new(),
         circular: false,
-        generics: &[],
+        generics: &generics,
     };
     let mut class = Class {
         kind: ClassKind::Dataclass,
@@ -938,7 +1184,7 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
                 default: Some(unstamped()),
             });
         }
-        let makes_itself = init(db, def).is_some();
+        let makes_itself = init(db, instance).is_some();
         for field in &head.fields {
             let ty = field.ty.as_ref().map_or(Ty::Error, |ty| reader.ty(ty));
             if ty == Ty::None {
@@ -965,6 +1211,11 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
     class
 }
 
+/// Reads an enum, which is never generic.
+pub(crate) fn enumeration<'db>(db: &'db dyn Database, def: Def<'db>) -> &'db Class<'db> {
+    class(db, Instance::plain(db, def))
+}
+
 /// `Timestamp.MIN`, which a frame has until something says when it is from.
 fn unstamped() -> Expr {
     let expr = |kind| Expr {
@@ -976,11 +1227,18 @@ fn unstamped() -> Expr {
 }
 
 /// Errors that need the classes a class's fields name.
-pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
-    let class = class(db, def);
+pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Vec<Error> {
+    let def = instance.def(db);
+    if reaches_itself(db, def) {
+        return vec![Error {
+            span: Span::default(),
+            message: format!("`{}` contains itself", def.name(db)),
+        }];
+    }
+    let class = class(db, instance);
     let mut errors = class.errors.clone();
     let mut error = |span, message| errors.push(Error { span, message });
-    let class_layout = layout(db, def);
+    let class_layout = layout(db, instance);
     if class_layout.recursive {
         error(
             Span::default(),
@@ -998,8 +1256,13 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
         Head::Class(head) => head.copy,
         _ => None,
     };
-    for field in &class.fields {
-        if class.copy && !field.ty.is_copy(db) {
+    // One version of a generic class that is Copy is enough.
+    let never_copy = |field: usize| {
+        let mut all = checked_as(db, def).iter();
+        all.all(|of| !could_copy(db, &self::class(db, *of).fields[field].ty))
+    };
+    for (i, field) in class.fields.iter().enumerate() {
+        if class.copy && never_copy(i) {
             let message = format!("`{}.{}` is not Copy", def.name(db), field.name);
             error(copy.unwrap_or(field.span), message);
         }
@@ -1008,12 +1271,28 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
         {
             error(field.span, message);
         }
-        if class.kind == ClassKind::State && init(db, def).is_none() && field.default.is_none() {
+        if class.kind == ClassKind::State && init(db, instance).is_none() && field.default.is_none()
+        {
             let message = format!("`{}` needs a default, for the first step", field.name);
             error(field.span, message);
         }
     }
     errors
+}
+
+/// Whether a `ty` is Copy if every type parameter in it is.
+fn could_copy<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(element, _) | Ty::Option(element) => could_copy(db, element),
+        Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| could_copy(db, ty)),
+        Ty::Struct(of) if !of.args(db).is_empty() => {
+            let class = class(db, *of);
+            let mut fields = class.fields.iter();
+            class.copy && fields.all(|field| could_copy(db, &field.ty))
+        }
+        ty => ty.is_copy(db),
+    }
 }
 
 /// The size and alignment of a type, as C lays it out.
@@ -1108,11 +1387,11 @@ pub(crate) fn struct_layout<'a, 'db: 'a>(
 }
 
 #[salsa::tracked(cycle_result = recursive_layout)]
-pub fn layout<'db>(db: &'db dyn Database, def: Def<'db>) -> Layout {
-    struct_layout(db, class(db, def).fields.iter().map(|field| &field.ty))
+pub fn layout<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Layout {
+    struct_layout(db, class(db, instance).fields.iter().map(|field| &field.ty))
 }
 
-fn recursive_layout<'db>(_: &'db dyn Database, _: salsa::Id, _: Def<'db>) -> Layout {
+fn recursive_layout<'db>(_: &'db dyn Database, _: salsa::Id, _: Instance<'db>) -> Layout {
     Layout {
         size: Size { size: 0, align: 1 },
         offsets: Vec::new(),
@@ -1125,11 +1404,6 @@ fn recursive_layout<'db>(_: &'db dyn Database, _: salsa::Id, _: Def<'db>) -> Lay
 /// Where a `FixedList`'s elements start, after its length.
 pub(crate) fn list_items(element: Size) -> u32 {
     4_u32.next_multiple_of(element.align)
-}
-
-/// Where an `Output`'s frames start, after its two counts.
-pub(crate) fn output_frames(frame: Size) -> u32 {
-    8_u32.next_multiple_of(frame.align)
 }
 
 /// Where a union's tag is: after its largest member. It holds the index of the
@@ -1185,7 +1459,7 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         Ty::Bool => Size::scalar(1),
         Ty::None | Ty::Error => Size { size: 0, align: 1 },
         Ty::Param(_) => Size::scalar(8),
-        Ty::Enum(def) => Size::scalar(class(db, *def).repr().bits() / 8),
+        Ty::Enum(def) => Size::scalar(enumeration(db, *def).repr().bits() / 8),
         Ty::Array(element, dims) => {
             let element = checked_size(db, element)?;
             let count = count(dims).unwrap_or(1);
@@ -1202,16 +1476,14 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
                 align: inner.align,
             }
         }
-        Ty::FixedList(element, len) | Ty::Output(element, len) => {
+        Ty::FixedList(element, len) => {
             let element = checked_size(db, element)?;
             let align = element.align.max(4);
             let count = len.known().unwrap_or(1);
             let room = check_mul(element.size, count)?;
-            let first = match ty {
-                Ty::Output(..) => output_frames(element),
-                _ => list_items(element),
-            };
-            let raw = first.checked_add(room).ok_or(SizeError::TooLarge)?;
+            let raw = list_items(element)
+                .checked_add(room)
+                .ok_or(SizeError::TooLarge)?;
             Size {
                 size: check_pad(raw, align)?,
                 align,
@@ -1271,19 +1543,19 @@ pub(crate) fn size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<Size> {
     checked_size(db, ty).ok()
 }
 
-/// Maximum number of type-parameter combinations checked for a generic function.
+/// Maximum number of type-parameter combinations checked for one definition.
 const MAX_COMBINATIONS: usize = 16;
 
-/// Representative instances to check a generic function body against: concrete
+/// Representative instances to check a function or class against: concrete
 /// choices for bounded type parameters, `Ty::Param` for unbounded types, and
 /// `Dim::Param` for size parameters.
 #[salsa::tracked]
 pub fn checked_as<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Instance<'db>> {
-    let Head::Function(head) = def.head(db) else {
+    if let Head::Alias(_) | Head::Const { .. } = def.head(db) {
         return Vec::new();
-    };
+    }
     let mut all = vec![Vec::new()];
-    for param in &head.generics {
+    for param in generics(def.head(db)) {
         let choices = match &param.bound {
             Bound::Any => vec![GenericArg::Type(Ty::Param(param.name.clone()))],
             Bound::Size => vec![GenericArg::Size(Dim::Param(param.name.clone()))],
@@ -1312,15 +1584,18 @@ pub fn checked_as<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Instance<'db
         .collect()
 }
 
-/// What is wrong with a function's type parameters themselves.
+/// What is wrong with a definition's type parameters themselves.
 pub(crate) fn generics_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let mut errors = Vec::new();
-    let Head::Function(head) = def.head(db) else {
-        return errors;
+    let (inherited, external) = match def.head(db) {
+        Head::Function(head) => (head.inherited, head.external.is_some()),
+        _ => (0, false),
     };
-    for param in &head.generics {
+    let params = generics(def.head(db));
+    for (i, param) in params.iter().enumerate().skip(inherited) {
         bound_types(db, def, &param.bound, &mut errors);
-        if let (Bound::Any, Some(_)) = (&param.bound, &head.external) {
+        default_arg(db, def, i, &mut errors);
+        if param.bound == Bound::Any && external {
             errors.push(Error {
                 span: Span::default(),
                 message: format!(
@@ -1329,6 +1604,16 @@ pub(crate) fn generics_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 ),
             });
         }
+    }
+    let first = params.iter().position(|param| param.default.is_some());
+    if let Some(param) = first.and_then(|first| {
+        let mut rest = params[first..].iter();
+        rest.find(|param| param.default.is_none())
+    }) {
+        errors.push(Error {
+            span: Span::default(),
+            message: format!("`{}` needs a default, as those before it have", param.name),
+        });
     }
     if checked_as(db, def).len() > MAX_COMBINATIONS {
         errors.push(Error {
@@ -1366,6 +1651,9 @@ pub(crate) fn bound_types<'db>(
 /// Works out what type parameters stand for, by comparing the types a head
 /// names with the types a call has.
 pub(crate) struct Matcher<'a, 'db> {
+    pub db: &'db dyn Database,
+    /// Where the types that the head names are found.
+    pub file: SourceFile,
     /// Each parameter, and what it is once known.
     pub known: Vec<(&'a str, &'a Bound, Option<GenericArg<'db>>)>,
 }
@@ -1415,6 +1703,11 @@ impl<'db> Matcher<'_, 'db> {
                 let ExprKind::Name(base) = &base.kind else {
                     return;
                 };
+                if let Ty::Struct(of) = ty
+                    && resolve(self.db, self.file, base.clone()) == Some(of.def(self.db))
+                {
+                    return self.class(args, *of);
+                }
                 match (base.as_str(), args, ty) {
                     ("Mut" | "Own", [inner], ty) => self.ty(inner, ty),
                     ("Array" | "Matrix", [element, dims @ ..], Ty::Array(e, all))
@@ -1428,11 +1721,6 @@ impl<'db> Matcher<'_, 'db> {
                     ("FixedList", [element, len], Ty::FixedList(e, n)) => {
                         self.ty(element, e);
                         self.size(len, n);
-                    }
-                    ("Output", [frame], Ty::Output(f, Dim::Known(1))) => self.ty(frame, f),
-                    ("Output", [frame, depth], Ty::Output(f, n)) => {
-                        self.ty(frame, f);
-                        self.size(depth, n);
                     }
                     ("Input", [frame], Ty::Input(f)) => self.ty(frame, f),
                     ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
@@ -1454,6 +1742,16 @@ impl<'db> Matcher<'_, 'db> {
         }
     }
 
+    /// Learns from what stands for the type parameters of a class.
+    fn class(&mut self, exprs: &[Expr], of: Instance<'db>) {
+        for (expr, arg) in exprs.iter().zip(of.args(self.db)) {
+            match arg {
+                GenericArg::Type(ty) => self.ty(expr, ty),
+                GenericArg::Size(size) => self.size(expr, size),
+            }
+        }
+    }
+
     fn size(&mut self, expr: &Expr, size: &Dim) {
         let ExprKind::Name(name) = &expr.kind else {
             return;
@@ -1467,21 +1765,21 @@ impl<'db> Matcher<'_, 'db> {
 }
 
 /// How many types `arg` is made of.
-pub(crate) fn weight(arg: &GenericArg<'_>) -> usize {
-    fn of(ty: &Ty<'_>) -> usize {
+pub(crate) fn weight(db: &dyn Database, arg: &GenericArg<'_>) -> usize {
+    fn of(db: &dyn Database, ty: &Ty<'_>) -> usize {
         1 + match ty {
             Ty::Array(inner, _)
             | Ty::Option(inner)
             | Ty::FixedList(inner, _)
-            | Ty::Output(inner, _)
             | Ty::Input(inner)
-            | Ty::Slice(inner) => of(inner),
-            Ty::Tuple(all) | Ty::Union(all) => all.iter().map(of).sum(),
+            | Ty::Slice(inner) => of(db, inner),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().map(|ty| of(db, ty)).sum(),
+            Ty::Struct(class) => class.args(db).iter().map(|arg| weight(db, arg)).sum(),
             _ => 0,
         }
     }
     match arg {
-        GenericArg::Type(ty) => of(ty),
+        GenericArg::Type(ty) => of(db, ty),
         GenericArg::Size(_) => 1,
     }
 }

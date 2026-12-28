@@ -357,7 +357,7 @@ impl<'db> Lower<'db> {
         match name {
             _ if BYTES_METHODS.contains(&name) => {
                 let def = self.prelude(&format!("_Text.{name}"));
-                self.invoke(def, Some(receiver), args, span, want, to)
+                self.invoke(def, &[], Some(receiver), args, span, want, to)
             }
             "as_bytes" => {
                 if let Some(arg) = args.first() {

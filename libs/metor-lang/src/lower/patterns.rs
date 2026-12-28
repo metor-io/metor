@@ -5,7 +5,7 @@ use crate::borrow::{Event, Path};
 use crate::db::{Def, resolve};
 use crate::mir::{self, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, Case, ClassKind, CompareOp, ExprKind, Head, Pattern, PatternKind, Span};
-use crate::types::{Int, Ty, class, layout, union_tag};
+use crate::types::{Int, Ty, class, enumeration, layout, union_tag};
 
 /// One of the shapes a value can have, for checking that a `match` covers all
 /// of them.
@@ -74,9 +74,9 @@ impl<'db> Lower<'db> {
                 shapes
             }
             Ty::Union(all) => all.iter().flat_map(|ty| self.shapes(ty)).collect(),
-            Ty::Struct(def) => vec![Shape::Class(*def)],
+            Ty::Struct(of) => vec![Shape::Class(of.def(self.db))],
             Ty::Enum(def) => {
-                let members = class(self.db, *def).members.iter();
+                let members = enumeration(self.db, *def).members.iter();
                 members
                     .map(|(_, value)| Shape::Member(*def, *value))
                     .collect()
@@ -95,7 +95,7 @@ impl<'db> Lower<'db> {
                     Shape::Class(def) => format!("{}()", def.name(self.db)),
                     Shape::Bool(value) => if *value { "True" } else { "False" }.into(),
                     Shape::Member(def, value) => {
-                        let mut members = class(self.db, *def).members.iter();
+                        let mut members = enumeration(self.db, *def).members.iter();
                         let member = members.find(|(_, member)| member == value);
                         let member = member.map_or("_", |(name, _)| name);
                         format!("{}.{member}", def.name(self.db))
@@ -335,9 +335,11 @@ impl<'db> Lower<'db> {
         let def = resolve(self.db, self.file, name.to_string())?;
         let mut value = self.inside(value);
         match &value.ty {
-            Ty::Struct(found) if *found == def => Some((None, value)),
+            Ty::Struct(found) if found.def(self.db) == def => Some((None, value)),
             Ty::Union(all) => {
-                let index = all.iter().position(|ty| *ty == Ty::Struct(def))?;
+                let is_it = |ty: &Ty| matches!(ty, Ty::Struct(of) if of.def(self.db) == def);
+                let index = all.iter().position(is_it)?;
+                let ty = all[index].clone();
                 let Kind::Memory { place, .. } = &value.kind else {
                     return None;
                 };
@@ -345,7 +347,7 @@ impl<'db> Lower<'db> {
                 let tag = expr(u8_, M::Load(place.at(union_tag(self.db, all))));
                 let index = expr(u8_, M::Int(index as i128));
                 let test = expr(Scalar::Bool, M::Compare(CompareOp::Eq, tag, index));
-                value.ty = Ty::Struct(def);
+                value.ty = ty;
                 Some((Some(test), value))
             }
             _ => None,
@@ -370,7 +372,7 @@ impl<'db> Lower<'db> {
         };
         asked.tests.extend(self.is_some(value));
         asked.tests.extend(test);
-        let mut covered = vec![Shape::Class(def)];
+        let mut covered = vec![Shape::Class(def.def(self.db))];
         let (class, offsets) = (class(self.db, def), &layout(self.db, def).offsets);
         let Kind::Memory { place, .. } = &part.kind else {
             return covered;
@@ -397,6 +399,7 @@ impl<'db> Lower<'db> {
                 continue;
             }
             seen_fields.push(field);
+            self.check_private(def, &class.fields[field].name, pattern.span);
             let ty = class.fields[field].ty.clone();
             let path = part.path.clone().map(|path| path.field(field));
             // Never propagate `owned = true` to field captures: a field at

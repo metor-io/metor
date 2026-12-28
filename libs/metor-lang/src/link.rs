@@ -55,8 +55,8 @@ fn link_files(db: &dyn Database, files: &[SourceFile]) -> Linked {
     for entry in entries.all {
         let index = match entry.code {
             EntryCode::Function(instance) => linker.callee(db, Callee::Def(instance)),
-            EntryCode::Defaults(def) => linker.code(default_params_code(db, def), def),
-            EntryCode::Fields(def) => linker.code(default_fields_code(db, def), def),
+            EntryCode::Defaults(of) => linker.code(default_params_code(db, of), of.def(db)),
+            EntryCode::Fields(of) => linker.code(default_fields_code(db, of), of.def(db)),
         };
         let exports = &mut linker.exports;
         exports.export(&entry.name, ExportKind::Func, index);

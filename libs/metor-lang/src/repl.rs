@@ -19,7 +19,7 @@ use wasmi::{Config, Engine, Instance, Linker, Memory, MemoryType, Module, Store,
 use crate::compiler::deep;
 use crate::db::{Instance as Function, defs};
 use crate::manifest::{Level, LogField, LogSite, LogValue, Manifest, Type};
-use crate::types::{Ty, class, layout, list_items, size, struct_layout, union_tag};
+use crate::types::{Ty, class, enumeration, layout, list_items, size, struct_layout, union_tag};
 use crate::{Compiler, Diagnostic, lower};
 
 /// The session's module, which no file can be called.
@@ -557,7 +557,7 @@ impl<'db> View<'_, 'db> {
             Ty::Enum(def) => {
                 let bytes: [u8; 8] = read(self.memory, at);
                 let value = u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * size_of(ty)));
-                let members = &class(db, *def).members;
+                let members = &enumeration(db, *def).members;
                 let member = members
                     .iter()
                     .find(|(_, other)| *other == i128::from(value));
@@ -578,7 +578,6 @@ impl<'db> View<'_, 'db> {
                 items(element, word(self.memory, at), at + start)
             }
             // Only a system's caller can make one.
-            Ty::Output(..) => "Output(..)".into(),
             Ty::Input(_) => "Input(..)".into(),
             Ty::Slice(element) => {
                 let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
@@ -599,7 +598,11 @@ impl<'db> View<'_, 'db> {
                 let values = fields(&types, &layout(db, *def).offsets);
                 let named = all.iter().zip(values);
                 let named = named.map(|(field, value)| format!("{}={value}", field.name));
-                format!("{}({})", def.name(db), named.collect::<Vec<_>>().join(", "))
+                format!(
+                    "{}({})",
+                    def.def(db).name(db),
+                    named.collect::<Vec<_>>().join(", ")
+                )
             }
             Ty::Str => {
                 let (start, len) = (word(self.memory, at), word(self.memory, at + 8));

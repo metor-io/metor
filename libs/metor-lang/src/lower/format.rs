@@ -8,7 +8,7 @@ use super::text::Style;
 use super::*;
 use crate::db::GenericArg;
 use crate::mir::Arg;
-use crate::types::{MAX_LEN, class, count};
+use crate::types::{MAX_LEN, count, enumeration};
 
 /// The most elements an array in an f-string can have.
 const MAX_ELEMENTS: u32 = 16;
@@ -318,11 +318,15 @@ impl<'db> Lower<'db> {
                 }
                 (Ty::Enum(def), Kind::Scalar(value)) => {
                     let value = self.once(value);
-                    let mut names = class(self.db, def).members.iter().map(|(name, member)| {
-                        let member = expr(value.ty, M::Int(*member));
-                        let test = M::Compare(CompareOp::Eq, value.clone(), member);
-                        (expr(Scalar::Bool, test), name.to_string())
-                    });
+                    let mut names =
+                        enumeration(self.db, def)
+                            .members
+                            .iter()
+                            .map(|(name, member)| {
+                                let member = expr(value.ty, M::Int(*member));
+                                let test = M::Compare(CompareOp::Eq, value.clone(), member);
+                                (expr(Scalar::Bool, test), name.to_string())
+                            });
                     let mut names: Vec<_> = names.by_ref().collect();
                     let longest = names.iter().map(|(_, name)| style.padded(name)).max();
                     let (_, last) = names.pop()?;

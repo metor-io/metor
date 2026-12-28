@@ -70,7 +70,8 @@ class MessageId:
 - `for i, x in enumerate(xs)` and `for x, y in zip(xs, ys)` work in a `for` only. `zip` ends with the shortest.
 - `type Name = ...` names a type or a size.
 - `==` compares dataclasses, tuples, and arrays part by part, up to 16 elements.
-- A plain class has an `__init__`, which must set every field before it reads one or uses `self`.
+- A plain class has an `__init__`, which must set every field before it reads one or uses `self`. Without one, only a host can make the class, and nothing can copy it.
+- A field or method whose name starts with `_` is private to the module that has the class.
 - `@staticmethod` makes a function of a class, called as `Quat.identity()`. Calling one on a value is an error.
 - Locals may be reassigned but not change type. `x: f64` alone declares one that gets its value later, on every path that reads it.
 
@@ -161,7 +162,24 @@ def last[T](xs: Slice[T], otherwise: T) -> T: ...
 - A call never names them. They come from the arguments, then from the type the result is used as, then from literals and their defaults.
 - A body is checked where it is written, even if nothing calls it: once for each listed type, with stand-ins for sizes and for a bare `T`. What only one version gets wrong, such as `v[2]` when `N` is 2, is reported with that version's name.
 - `N` is a type, not a value, because ty treats it so. Read a size with `len(v)`, `m.rows`, or `m.cols`.
-- Functions and methods can be generic. Classes, `type` aliases, and exported functions cannot yet.
+- Functions, methods, and classes can be generic. `type` aliases and exported functions cannot yet.
+
+A class works the same way, and its type can also be written:
+
+```python
+class Ring[T, N: int = Literal[8]]:
+    _items: FixedList[T, N]
+    ...
+
+a: Ring[Imu] = Ring()
+b = Ring[i64, Literal[4]]()
+```
+
+- Only a class's type parameters can have defaults.
+- With `@derive(Copy)`, a version is `Copy` if all its fields are.
+- A method can add type parameters of its own. A static method has only those, because ty does not let it use its class's.
+- A generic class cannot contain itself, not even with other types. A union cannot hold two versions of one class, because a `match` could not tell them apart.
+- A `State` can be generic, but a frame that a system publishes or reads cannot, because telemetry has one name for each.
 
 ### Text
 
@@ -270,7 +288,7 @@ For each class that such a function takes, the module also exports `module.Class
 
 ### Systems
 
-metor is such a host. `metor.fsw` is a module of two lines, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
+metor is such a host. `metor.fsw` is a short module in the dialect, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
 
 ```python
 from metor.fsw import system
@@ -555,7 +573,7 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 - **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls the system, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
-- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Frame`, `State`, `Input`, and `Output` are still in the compiler, and move to `metor.fsw` once the language can express them.
+- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Output` is an ordinary class in `metor.fsw`. `Frame`, `State`, and `Input` are still in the compiler, and move there once the language can express them.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
 
 **WASM is the default, for flight too.** It contains what the compiler cannot rule out: fuel ends an endless loop, and a wrong `@extern` reaches only its own pack's memory. Native code is opt-in, for a pack that needs the speed and whose `@extern` functions are trusted.
@@ -577,7 +595,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, methods on enums, and names inside a `|` pattern.
 3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
    **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.
-   **Generic functions, `@extern`, and the prelude. Done.** Matrix functions are ordinary declarations now, with the same bits as before. Not included: generic classes, and inlining small functions such as `cross`.
+   **Generic functions, `@extern`, and the prelude. Done.** Matrix functions are ordinary declarations now, with the same bits as before. Not included: inlining small functions such as `cross`.
 4. **LLVM. Started.** The backend and native packs are done, on x86-64 and aarch64. The aarch64 code has run only under qemu, where `detumble.py` and random arithmetic give the same bytes as on x86-64. Native packs have run only on x86-64 Linux. Not done: building for another machine, Cortex-M, and trap locations.
 5. **Shared definitions.** Contracts written once, with Rust generated from them.
 6. **Config.** Strings, lists, a heap, and `metor.config` in Rust. Done when `target.py` gives the same resolved config as today's.

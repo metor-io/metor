@@ -9,7 +9,7 @@
 use salsa::{Database, SalsaValue};
 use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, ValType};
 
-use crate::db::{Def, Instance};
+use crate::db::Instance;
 use crate::entry::record;
 use crate::lower::{default_fields, default_params, lower};
 use crate::mir::{Arg, Callee, Expr, ExprKind, Function, Local, Op, Place, Scalar, Site, Stmt};
@@ -92,13 +92,13 @@ pub fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Code<'db> {
 }
 
 #[salsa::tracked]
-pub fn default_fields_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
-    emit(default_fields(db, def))
+pub fn default_fields_code<'db>(db: &'db dyn Database, class: Instance<'db>) -> Code<'db> {
+    emit(default_fields(db, class))
 }
 
 #[salsa::tracked]
-pub fn default_params_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Code<'db> {
-    emit(default_params(db, def))
+pub fn default_params_code<'db>(db: &'db dyn Database, of: Instance<'db>) -> Code<'db> {
+    emit(default_params(db, of))
 }
 
 pub(crate) fn record_code<'db>() -> Code<'db> {

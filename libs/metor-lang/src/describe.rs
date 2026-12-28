@@ -3,7 +3,7 @@
 use salsa::Database;
 
 use crate::compiler::locate;
-use crate::db::{Def, Instance, export};
+use crate::db::{Def, GenericArg, Instance, export};
 use crate::lower::default_layout;
 use crate::manifest::{
     self, ClassArg, Field, Function, Location, LogSite, Param, QUEUE_SIZE, Type,
@@ -11,7 +11,8 @@ use crate::manifest::{
 use crate::mir::Site;
 use crate::syntax::{ClassKind, Error, Head, Span};
 use crate::types::{
-    Class, Mode, Size, Ty, class, init, is_quat, layout, signature, size, struct_layout, union_tag,
+    Class, Mode, Size, Ty, class, enumeration, init, is_quat, layout, signature, size,
+    struct_layout, union_tag,
 };
 
 fn location<'db>(db: &'db dyn Database, def: Def<'db>, span: Span) -> Location {
@@ -43,12 +44,12 @@ pub(crate) fn log_site<'db>(db: &'db dyn Database, def: Def<'db>, site: &Site) -
 }
 
 /// Describes a function that `@export` marks.
-pub(crate) fn function<'db>(db: &'db dyn Database, def: Def<'db>) -> Function {
-    let instance = Instance::plain(db, def);
+pub(crate) fn function<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Function {
+    let def = instance.def(db);
     let takes_self = matches!(def.head(db), Head::Function(head) if head.receiver.is_some());
     let returns = &signature(db, instance).returns;
-    let (offsets, defaults) = default_layout(db, def);
-    let params = params(db, def).zip(offsets);
+    let (offsets, defaults) = default_layout(db, instance);
+    let params = params(db, instance).zip(offsets);
     Function {
         name: def.name(db).into(),
         tag: export(db, def).clone().flatten(),
@@ -69,15 +70,19 @@ pub(crate) fn function<'db>(db: &'db dyn Database, def: Def<'db>) -> Function {
 }
 
 /// Describes how a host makes a class, if it can.
-pub(crate) fn constructor<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Function> {
-    let name = format!("{}.__init__", full_name(db, def));
-    if let Some(init) = init(db, def) {
+pub(crate) fn constructor<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Function> {
+    let def = instance.def(db);
+    let Type::Class(described) = ty(db, &Ty::Struct(instance)) else {
+        return None;
+    };
+    let name = described.constructor();
+    if let Some(init) = init(db, instance) {
         return Some(Function {
             name,
             ..function(db, init)
         });
     }
-    let fields = &class(db, def).fields;
+    let fields = &class(db, instance).fields;
     if fields.iter().any(|field| field.default.is_none()) {
         return None;
     }
@@ -94,8 +99,9 @@ pub(crate) fn constructor<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<F
 }
 
 /// Describes parameters, without their defaults.
-fn params<'db>(db: &'db dyn Database, def: Def<'db>) -> impl Iterator<Item = Param> {
-    let params = &signature(db, Instance::plain(db, def)).params;
+fn params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> impl Iterator<Item = Param> {
+    let def = instance.def(db);
+    let params = &signature(db, instance).params;
     params.iter().map(move |param| {
         let Size { size, align } = size_of(db, &param.ty);
         Param {
@@ -136,7 +142,7 @@ pub(crate) fn ty<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Type {
 struct Describer<'db> {
     db: &'db dyn Database,
     /// The classes that are being described.
-    inside: Vec<Def<'db>>,
+    inside: Vec<Instance<'db>>,
 }
 
 impl<'db> Describer<'db> {
@@ -173,7 +179,7 @@ impl<'db> Describer<'db> {
                 shape: vec![4],
             },
             Ty::Enum(def) => {
-                let class = class(db, *def);
+                let class = enumeration(db, *def);
                 let members = class.members.iter();
                 Type::Enum {
                     size: class.repr().bits() / 8,
@@ -182,7 +188,7 @@ impl<'db> Describer<'db> {
                         .collect(),
                 }
             }
-            Ty::Struct(def) if self.inside.contains(def) => Type::Named(full_name(db, *def)),
+            Ty::Struct(def) if self.inside.contains(def) => Type::Named(full_name(db, def.def(db))),
             Ty::Struct(def) => {
                 self.inside.push(*def);
                 let described = self.class(*def);
@@ -211,13 +217,6 @@ impl<'db> Describer<'db> {
             Ty::Slice(element) => Type::Slice(self.boxed(element)),
             Ty::Str => Type::Str,
             Ty::Duration => Type::Scalar("i64".into()),
-            Ty::Output(frame, depth) => {
-                let args = vec![
-                    ClassArg::Type(self.ty(frame)),
-                    ClassArg::Size(depth.known().unwrap_or(1)),
-                ];
-                self.port("Output", args, size_of(db, ty))
-            }
             Ty::Input(frame) => {
                 let size = Size {
                     size: QUEUE_SIZE,
@@ -236,6 +235,7 @@ impl<'db> Describer<'db> {
     fn port(&self, name: &str, args: Vec<ClassArg>, size: Size) -> Type {
         Type::Class(manifest::Class {
             name: format!("metor.fsw.{name}"),
+            full_name: format!("metor.fsw.{name}"),
             args,
             bases: Vec::new(),
             size: size.size,
@@ -244,17 +244,23 @@ impl<'db> Describer<'db> {
         })
     }
 
-    fn class(&mut self, def: Def<'db>) -> manifest::Class {
+    fn class(&mut self, of: Instance<'db>) -> manifest::Class {
         let db = self.db;
-        let (class, layout) = (class(db, def), layout(db, def));
+        let (class, layout) = (class(db, of), layout(db, of));
         let base = match class.kind {
             ClassKind::Frame => Some("metor.fsw.Frame"),
             ClassKind::State => Some("metor.fsw.State"),
             _ => None,
         };
+        let args = of.args(db).iter();
+        let args = args.map(|arg| match arg {
+            GenericArg::Type(ty) => ClassArg::Type(self.ty(ty)),
+            GenericArg::Size(size) => ClassArg::Size(size.known().unwrap_or(1)),
+        });
         manifest::Class {
-            name: full_name(db, def),
-            args: Vec::new(),
+            name: full_name(db, of.def(db)),
+            full_name: Ty::Struct(of).spell(db, true),
+            args: args.collect(),
             bases: base.into_iter().map(String::from).collect(),
             size: layout.size.size,
             align: layout.size.align,

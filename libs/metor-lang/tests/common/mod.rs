@@ -46,15 +46,15 @@ pub fn compiler() -> Compiler {
     compiler
 }
 
-/// Imports `system` if `source` uses it, at the end so that no line moves.
+/// Imports what `source` uses of metor's, at the end so that no line moves.
 pub fn imported(source: &str) -> String {
-    let needs = source.contains("@system") && !source.contains("import system");
-    let import = if needs {
-        "\nfrom metor.fsw import system\n"
-    } else {
-        ""
-    };
-    format!("{source}{import}")
+    let names = [("@system", "system"), ("Output[", "Output")];
+    let used = names.iter().filter(|(used, _)| source.contains(used));
+    let names: Vec<_> = used.map(|(_, name)| *name).collect();
+    if names.is_empty() || source.contains("from metor.fsw") {
+        return source.into();
+    }
+    format!("{source}\nfrom metor.fsw import {}\n", names.join(", "))
 }
 
 /// Exports every function that can be, so that a test can call it. It takes

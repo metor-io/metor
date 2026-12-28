@@ -463,17 +463,6 @@ class Input[T](Protocol):
         """Returns a copy of the newest, and skips the others. It stays unread,
         so this returns it again until a newer one arrives."""
 
-class Output[T, N = Literal[1]]:
-    """Frames that a system publishes, at most `N` in each step.
-
-    A system takes these as `Mut[Output[..]]`, before the `*`.
-    """
-
-    @mut
-    def write(self, frame: T, /) -> bool:
-        """Publishes a frame once the step ends. If there is no room, drops it
-        and returns `False`."""
-
 # Marks a function that a host can call, or gives such a mark a name of its own,
 # as in `task = export("task")`.
 @overload

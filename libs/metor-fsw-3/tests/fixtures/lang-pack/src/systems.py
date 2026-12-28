@@ -1,7 +1,7 @@
 from typing import Literal
 
 from frames import Imu, Mixed, Phase, Point
-from metor.fsw import system
+from metor.fsw import Output, system
 
 
 class Total(State):
@@ -176,3 +176,37 @@ def stamps(now: Timestamp, a: Mut[Output[Imu, Literal[2]]], *, imu: Imu) -> None
     """Stamps only one of its frames."""
     a.write(Imu(sample=imu.sample))
     a.write(Imu(timestamp=now - seconds(0.001), sample=-imu.sample))
+
+
+class Mean[N: int](State):
+    """The last samples, of which there are always `N`."""
+
+    seen: Array[f64, N]
+    next: usize
+
+    def __init__(self, *, first: f64 = 0.0) -> None:
+        self.seen = zeros()
+        for i in range(len(self.seen)):
+            self.seen[i] = first
+        self.next = 0
+
+    @mut
+    def add(self, sample: f64) -> f64:
+        self.seen[self.next] = sample
+        self.next = (self.next + 1) % len(self.seen)
+        sum = 0.0
+        for x in self.seen:
+            sum += x
+        return sum / f64(len(self.seen))
+
+
+@system
+def smooth(state: Mut[Mean[Literal[2]]], *, imu: Imu) -> Imu:
+    """Averages the last two samples."""
+    return Imu(sample=state.add(imu.sample))
+
+
+@system
+def smoother(state: Mut[Mean[Literal[4]]], *, imu: Imu) -> Imu:
+    """Averages the last four samples."""
+    return Imu(sample=state.add(imu.sample))
