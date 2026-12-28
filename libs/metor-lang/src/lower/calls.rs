@@ -8,7 +8,8 @@ use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
-    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, read_type, signature,
+    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, method_of, read_type, signature,
+    static_of,
 };
 
 /// What a call binds arguments to: a parameter or a field.
@@ -274,27 +275,24 @@ impl<'db> Lower<'db> {
                 )
             }
             Ty::Struct(of) => {
-                let (class, of) = (of.def(self.db), *of);
-                self.check_private(of, name, span);
-                let method = format!("{}.{name}", class.name(self.db));
-                match resolve(self.db, class.file(self.db), method) {
+                let of = *of;
+                match method_of(self.db, of, name) {
                     Some(_) if name == "__init__" => {
                         self.error(span, "only making a value calls `__init__`")
                     }
-                    Some(def) if is_static(self.db, def) => {
-                        let class = class.name(self.db);
+                    Some((def, owner)) if is_static(self.db, def) => {
+                        let class = owner.def(self.db).name(self.db);
                         let message = format!("this has no `self`; write `{class}.{name}(..)`");
                         self.error(span, message)
                     }
-                    Some(def) => self.invoke(
-                        def,
-                        of.args(self.db),
-                        Some((receiver, base.span, before)),
-                        args,
-                        span,
-                        want,
-                        to,
-                    ),
+                    Some((def, owner)) => {
+                        self.check_private(owner, name, span);
+                        // Its base is at its start.
+                        let mut receiver = receiver;
+                        receiver.value.ty = Ty::Struct(owner);
+                        let receiver = Some((receiver, base.span, before));
+                        self.invoke(def, owner.args(self.db), receiver, args, span, want, to)
+                    }
                     None => self.no_attribute(&receiver.value.ty.clone(), name, span),
                 }
             }
@@ -322,10 +320,9 @@ impl<'db> Lower<'db> {
         want: Option<&Ty<'db>>,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
-        let method = format!("{}.{name}", class.name(self.db));
-        match resolve(self.db, class.file(self.db), method) {
-            Some(method) if is_static(self.db, method) => {
-                self.check_private(Instance::plain(self.db, class), name, span);
+        match static_of(self.db, class, name) {
+            Some((method, owner)) if is_static(self.db, method) => {
+                self.check_private(Instance::plain(self.db, owner), name, span);
                 self.invoke(method, &[], None, args, span, want, to)
             }
             Some(_) => self.error(span, "call a method on a value, not on its class"),
@@ -765,9 +762,8 @@ impl<'db> Lower<'db> {
         if layout.recursive {
             return;
         }
-        let def = of.def(self.db);
         // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.
-        let keyword_only = class.kind != ClassKind::Dataclass || is_quat(self.db, of);
+        let keyword_only = class.keyword_only || is_quat(self.db, of);
         let slots: Vec<_> = class
             .fields
             .iter()
@@ -781,7 +777,7 @@ impl<'db> Lower<'db> {
         let (bound, order) = self.bind_ordered(&slots, args, span);
         for (idx, arg) in order {
             let field = &class.fields[idx];
-            self.check_private(of, &field.name, arg.span);
+            self.check_private(field.owner, &field.name, arg.span);
             self.lower_into(arg, &field.ty, &to.at(layout.offsets[idx]));
         }
         let slots = slots.iter().zip(&class.fields);
@@ -791,9 +787,10 @@ impl<'db> Lower<'db> {
             }
             let to = to.at(*offset);
             if let Some(default) = slot.default {
+                let def = field.owner.def(self.db);
                 self.expand(def, |l| {
                     l.elsewhere(def.file(l.db), |l| {
-                        l.generics = of.names(l.db);
+                        l.generics = field.owner.names(l.db);
                         l.lower_into(default, &field.ty, &to);
                     });
                 });

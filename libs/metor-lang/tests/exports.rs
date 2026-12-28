@@ -4,11 +4,10 @@
 mod common;
 
 use common::{Host, compile, errors};
-use metor_lang::Compiler;
 use metor_lang::manifest::{Class, ClassArg, Function, Manifest, Mode, Type};
 use wasmi::Val;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = r#"from metor.fsw import State
 from dataclasses import dataclass
 from typing import Literal
 
@@ -55,7 +54,7 @@ def helper() -> i32:
 "#;
 
 fn compiled() -> (Vec<u8>, Manifest) {
-    let mut compiler = Compiler::default();
+    let mut compiler = common::compiler();
     compiler.set_file("test", SOURCE);
     let module = compiler.compile("test").expect("no errors");
     (module.wasm.to_vec(), module.manifest.clone())
@@ -149,7 +148,7 @@ fn the_manifest_describes_constructors() {
 
 #[test]
 fn classes_say_what_they_are_of() {
-    let source = "from typing import Literal\nfrom metor.fsw import Output\n\
+    let source = "from typing import Literal\nfrom metor.fsw import Frame, Output\n\
         class A(Frame):\n    n: i32\n\
         @export\n\
         def f(a: Mut[Output[A, Literal[3]]], b: Mut[Input[A]]) -> None:\n    pass\n";
@@ -198,7 +197,7 @@ fn a_module_exports_what_it_lists() {
 fn machine_code_is_called_through_addresses() {
     use metor_lang::native::{Context, Invoke, RAN};
 
-    let mut compiler = Compiler::default();
+    let mut compiler = common::compiler();
     compiler.set_file("test", SOURCE);
     let jit = compiler.jit("test", true, &|_| None).expect("it compiles");
     let mut context = Context::new(&jit.manifest, std::ptr::null_mut()).expect("no kernels");

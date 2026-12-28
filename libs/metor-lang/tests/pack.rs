@@ -13,7 +13,7 @@ fn project(files: &[(&str, &str)]) -> Compiler {
     compiler
 }
 
-const FRAMES: &str = "class Ping(Frame):\n    n: u32\n";
+const FRAMES: &str = "from metor.fsw import Frame\nclass Ping(Frame):\n    n: u32\n";
 
 fn system(name: &str) -> String {
     format!(

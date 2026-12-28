@@ -50,7 +50,7 @@ class MessageId:
     id: u8
 ```
 
-- A class is a struct with C layout, fields in declaration order. There is no inherited data and no dynamic attribute.
+- A class is a struct with C layout, fields in declaration order. There is no dynamic attribute.
 - `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are.
 - `for x in xs` copies each element if it is `Copy`, and otherwise borrows it, read-only. `copy(x)` makes one to change or keep.
 - Scalars: `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`, `bool`. Nothing converts implicitly except a literal that fits: `u8 + u16` is an error, and `u16(x)` converts as Rust's `as` does. An integer keeps its low bits; a float clamps to the limits, with NaN becoming 0. A constant literal that does not fit is a compile error.
@@ -180,6 +180,31 @@ b = Ring[i64, Literal[4]]()
 - A method can add type parameters of its own. A static method has only those, because ty does not let it use its class's.
 - A generic class cannot contain itself, not even with other types. A union cannot hold two versions of one class, because a `match` could not tell them apart.
 - A `State` can be generic, but a frame that a system publishes or reads cannot, because telemetry has one name for each.
+
+### Base classes
+
+```python
+@dataclass_transform(kw_only_default=True)
+class Record:
+    id: i64 = 0
+
+    def label(self) -> i64:
+        return self.id * 10
+
+class Point(Record):
+    x: f64
+
+def newest[T: Record](a: T, b: T) -> T:
+    return copy(b) if a.id < b.id else copy(a)
+```
+
+- A class extends at most one other. It has the fields of its base, which come first, and its methods. It cannot replace either, so what a call runs is known where it is written.
+- A `Point` is not a `Record`: no parameter of type `Record` takes one. `T: Record` does, and compiles a version for each class. Its body can use only what a `Record` has.
+- `@dataclass_transform` makes dataclasses of all that extend a class, without `@dataclass` on each. That is how `Frame` and `State` are written, in `metor.fsw`. Without it, a class that extends a dataclass says `@dataclass` too.
+- A class can extend one version of a generic class, as in `class Temp(Reading[f64])` or `class Tagged[T](Reading[T])`.
+- A class that has its own `__init__` cannot be extended yet.
+- The base is laid out as it is alone, with the padding at its end, and the other fields follow. So a method of the base that writes all of `self` leaves them alone.
+- ty follows Python in giving no parameters for the fields of the class that has `@dataclass_transform`. The compiler does. The stubs for `Frame` work around this, by putting `timestamp` in a class between.
 
 ### Text
 
@@ -337,7 +362,7 @@ def detumble(
   ```
 
   Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `Mut[Output[..]]` as well.
-- A `Frame` starts with a `timestamp`, which is `Timestamp.MIN` unless the system gives another. metor replaces that with the time of the cycle when it publishes the frame. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
+- A `Frame` starts with a `timestamp`, which is `Timestamp.MIN` unless the system gives another. metor replaces that with the time of the cycle when it publishes the frame. The compiler adds named, zeroed padding. metor refuses a frame that holds what others could not read, such as a `usize` or an optional value.
 
 ### Wiring
 
@@ -573,7 +598,7 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 - **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls the system, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
-- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Output` is an ordinary class in `metor.fsw`. `Frame`, `State`, and `Input` are still in the compiler, and move there once the language can express them.
+- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Frame`, `State`, and `Output` are ordinary classes in `metor.fsw`. `Input` is still in the compiler, and moves there once the language can express it.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
 
 **WASM is the default, for flight too.** It contains what the compiler cannot rule out: fuel ends an endless loop, and a wrong `@extern` reaches only its own pack's memory. Native code is opt-in, for a pack that needs the speed and whose `@extern` functions are trusted.

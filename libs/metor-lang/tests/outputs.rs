@@ -238,8 +238,9 @@ fn bad_outputs_are_refused() {
         assert!(found[0].contains(text), "{params} {body}: {found:#?}");
     }
     for ty in ["i32", "Small | None", "Quat"] {
-        let found = common::refused(&system(&format!("a: Mut[Output[{ty}]]"), "None", "pass"));
-        assert!(found.contains("an `Output` holds a `Frame`"), "{found}");
+        let found = errors(&system(&format!("a: Mut[Output[{ty}]]"), "None", "pass"));
+        let want = format!("`Output` works on what extends `Frame`, and `{ty}` does not");
+        assert!(found.len() == 1 && found[0].ends_with(&want), "{found:#?}");
     }
     let helper = format!("{FRAMES}\ndef f(a: Output[Small]) -> None:\n    a.write(Small(n=1))\n");
     let found = errors(&helper);

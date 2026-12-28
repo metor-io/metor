@@ -4,6 +4,8 @@
 from enum import Enum
 from typing import Literal
 
+from metor.fsw import Frame
+
 
 class Mode(Enum):
     """An ADCS phase. Stored as the smallest unsigned integer that fits."""

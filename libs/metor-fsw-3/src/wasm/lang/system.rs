@@ -187,7 +187,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             let Some((frame, depth)) = class.and_then(output) else {
                 return error(at, "an `Output` holds a `Frame`");
             };
-            named(frame, at)?;
+            check_frame(frame, at)?;
             system.outputs.push(Output {
                 name: Some(name),
                 depth,
@@ -215,7 +215,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             let Some(frame) = frame else {
                 return error(at, "an `Input` holds a `Frame`");
             };
-            named(frame, at)?;
+            check_frame(frame, at)?;
             system.inputs.push(Input {
                 name,
                 required: false,
@@ -230,7 +230,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             if param.default.is_some() {
                 return error(at, "an input has no default");
             }
-            named(frame, at)?;
+            check_frame(frame, at)?;
             system.inputs.push(Input {
                 name,
                 required: !matches!(param.ty, Type::Option(_)),
@@ -266,7 +266,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             let message = "a system that takes an `Output` returns nothing";
             return error(&function.at, message);
         }
-        named(frame, &function.at)?;
+        check_frame(frame, &function.at)?;
         system.outputs.push(Output {
             name: None,
             depth: 1,
@@ -282,12 +282,17 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
     Ok(system)
 }
 
-/// Refuses a frame named after what metor publishes itself.
-fn named(frame: &Class, at: &Location) -> Result<(), Refusal> {
+/// Refuses a frame that metor cannot publish.
+fn check_frame(frame: &Class, at: &Location) -> Result<(), Refusal> {
     let name = frame.short_name();
     if is_reserved(&name.to_ascii_lowercase()) {
         let message = format!("metor has a frame named `{name}`; choose another name");
         return error(at, message);
+    }
+    for field in &frame.fields {
+        if let Some(reason) = unshareable(&field.ty) {
+            return error(at, format!("`{name}.{}`: {reason}", field.name));
+        }
     }
     if !frame.args.is_empty() {
         let message = format!("`{name}` is generic, and telemetry has one name for each frame");
@@ -381,7 +386,7 @@ fn block<'a>(params: impl Iterator<Item = &'a Param>, defaults: u32) -> Result<B
     })
 }
 
-/// Why a parameter cannot be a `ty`.
+/// Why a parameter, or a field of a frame, cannot be a `ty`.
 fn unshareable(ty: &Type) -> Option<&'static str> {
     match ty {
         Type::Scalar(name) if name == "usize" => {
@@ -394,6 +399,7 @@ fn unshareable(ty: &Type) -> Option<&'static str> {
         | Type::Text { .. }
         | Type::Enum { .. } => None,
         Type::Array { element, .. } => unshareable(element),
+        Type::Class(class) if extends(class, STATE) => Some("a `State` cannot be shared"),
         Type::Class(class) => {
             let mut fields = class.fields.iter();
             fields.find_map(|field| unshareable(&field.ty))
@@ -404,6 +410,6 @@ fn unshareable(ty: &Type) -> Option<&'static str> {
         | Type::Tuple { .. }
         | Type::Slice(_)
         | Type::Str
-        | Type::Named(_) => Some("a parameter cannot be of this type yet"),
+        | Type::Named(_) => Some("a parameter or a frame's field cannot be of this type yet"),
     }
 }

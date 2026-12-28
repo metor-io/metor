@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+from metor.fsw import Frame
+
 
 class Imu(Frame):
     sample: f64

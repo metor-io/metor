@@ -1,7 +1,7 @@
 from typing import Literal
 
 from frames import Imu, Mixed, Phase, Point
-from metor.fsw import Output, system
+from metor.fsw import Output, State, system
 
 
 class Total(State):

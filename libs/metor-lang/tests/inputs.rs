@@ -245,10 +245,6 @@ def g(now: Timestamp, *, b: Mut[Input[Block]]) -> Out:
 fn bad_inputs_are_refused() {
     let cases = [
         (
-            "x: Mut[Input[i64]]) -> None:\n    pass",
-            "an `Input` holds a `Frame`, and `i64` is not one",
-        ),
-        (
             "x: Mut[Input[In]]) -> None:\n    x.read()",
             "`Input[In]` has no `read`",
         ),

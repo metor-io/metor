@@ -1,8 +1,45 @@
 """What systems import from metor."""
 
-from typing import Any, Callable, Concatenate, Literal, overload
+from typing import Any, Callable, Concatenate, Literal, Protocol, Self, dataclass_transform, overload
 
-class Output[T, N: int = Literal[1]]:
+# Its subclasses take their fields by name. It takes none of its own, so
+# `timestamp` cannot be here.
+@dataclass_transform(kw_only_default=True)
+class _Record: ...
+
+class Frame(_Record):
+    """A C-layout record with a timestamp, copied through the rings."""
+
+    timestamp: Timestamp = ...
+    """When it was published, unless the system says otherwise."""
+
+    # These are `Input`'s. In `target.py`, ty sees a port as its frame, and this
+    # lets it connect to an `Input` of that frame. The compiler refuses them on
+    # a frame. They keep ty from accepting fields with these names.
+    @mut
+    def drain(self) -> Slice[Self]: ...
+    @mut
+    def latest(self) -> Self | None: ...
+
+class State(_Record):
+    """What a system keeps between steps."""
+
+class Input[T](Protocol):
+    """Every sample of an input that the system has not read, oldest first.
+
+    A system takes these as `Mut[Input[..]]`, after the `*`.
+    """
+
+    @mut
+    def drain(self) -> Slice[T]:
+        """Reads all of them."""
+
+    @mut
+    def latest(self) -> T | None:
+        """Returns a copy of the newest, and skips the others. It stays unread,
+        so this returns it again until a newer one arrives."""
+
+class Output[T: Frame, N: int = Literal[1]]:
     """Frames that a system publishes, at most `N` in each step.
 
     A system takes these as `Mut[Output[..]]`, before the `*`.

@@ -219,11 +219,13 @@ fn test_bad_systems_are_refused() {
         let module = module.unwrap_or_else(|errors| panic!("{source}\n{errors:?}"));
         super::system::systems(module.manifest).map_err(|refusal| refusal.to_string())
     };
-    let head = "from typing import Literal\nfrom metor.fsw import Output, system\n\
+    let head = "from typing import Literal\nfrom metor.fsw import Frame, Output, State, system\n\
         class In(Frame):\n    n: i32\nclass S(State):\n    n: i32 = 0\n\
         class Needy(State):\n    n: i32\n    def __init__(self, x: i32) -> None:\n        self.n = x\n\
         class Log(Frame):\n    n: i32\n\
-        class Of[T](Frame):\n    n: T\n";
+        class Of[T](Frame):\n    n: T\n\
+        class Sized(Frame):\n    n: usize\nclass Maybe(Frame):\n    n: i32 | None\n\
+        class Bare(State):\n    n: i32\n";
     let line = head.lines().count() + 2;
     for (params, returns, column, want) in [
         ("x: f64", "None", 7, "follow a `*`"),
@@ -249,12 +251,20 @@ fn test_bad_systems_are_refused() {
         ("", "tuple[In, In]", 5, "take `Mut[Output[..]]`"),
         ("", "Log", 5, "a frame named `Log`"),
         ("", "Of[i32]", 5, "`Of` is generic"),
+        ("", "Sized", 5, "`Sized.n`: `usize` has no fixed size"),
         (
-            "a: Mut[Output[i32]]",
+            "*, a: Maybe",
             "None",
-            7,
-            "an `Output` holds a `Frame`",
+            10,
+            "`Maybe.n`: only an input can be optional",
         ),
+        (
+            "*, a: Mut[Input[i32]]",
+            "None",
+            10,
+            "an `Input` holds a `Frame`",
+        ),
+        ("a: Mut[Bare]", "None", 7, "or a default for each field"),
         ("*, a: Log", "None", 10, "a frame named `Log`"),
         ("*, a: Input[In]", "None", 10, "is a `Mut[Input[..]]`"),
         ("*, a: Mut[In]", "None", 10, "inputs are read-only"),

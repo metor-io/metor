@@ -165,8 +165,6 @@ NAMES = {
     "dot": lambda a, b: sum(x * y for x, y in zip(a, b)),
     "cross": cross,
     "clamp": lambda x, lo, hi: min(max(x, lo), hi),
-    "Frame": Frame,
-    "State": State,
     "Timestamp": _int("Timestamp", -(2**63), 2**63 - 1),
     "export": export,
 }
@@ -178,6 +176,8 @@ sys.modules["metor.testing"] = types.ModuleType("metor.testing")
 sys.modules["metor.testing"].run = Run
 sys.modules["metor.fsw"] = types.ModuleType("metor.fsw")
 sys.modules["metor.fsw"].system = System
+sys.modules["metor.fsw"].Frame = Frame
+sys.modules["metor.fsw"].State = State
 
 
 class _Coerce(ast.NodeTransformer):

@@ -214,8 +214,7 @@ fn a_generic_body_is_checked_where_it_is() {
         (
             "def f[T: f64](a: T) -> f64:\n    return a",
             vec![
-                "1: a type parameter is `N: int` for a size, or lists its types, as in `T: (f32, f64)`",
-                "1: no type is named `T`",
+                "1: a type parameter is `N: int` for a size, `T: Base` for what extends a class, or lists its types, as in `T: (f32, f64)`",
             ],
         ),
         (

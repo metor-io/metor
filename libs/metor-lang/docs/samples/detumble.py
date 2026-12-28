@@ -2,7 +2,7 @@
 `systems/adcs/src/ctrl.rs`."""
 
 from contracts import AttitudeEstimate, Mode, ModeCmd, MtqCmd, Sensors
-from metor.fsw import system
+from metor.fsw import State, system
 
 MTQ_MAX_DIPOLE: f64 = 0.2
 

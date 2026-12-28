@@ -2,6 +2,8 @@
 
 from typing import Literal
 
+from metor.fsw import Frame
+
 class Node: ...
 
 class Transport: ...

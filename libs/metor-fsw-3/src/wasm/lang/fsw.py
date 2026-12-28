@@ -1,11 +1,28 @@
 """What systems written in Python import from metor, as `metor.fsw`."""
 
-from typing import Literal
+from typing import Literal, dataclass_transform
 
 system = export("system")
 
 
-class Output[T, N: int = Literal[1]]:
+@dataclass_transform(kw_only_default=True)
+class Frame:
+    """What systems send each other: `class Imu(Frame)`.
+
+    Its fields have the layout that Rust's `#[derive(Frame)]` gives them.
+    """
+
+    timestamp: Timestamp = Timestamp.MIN
+    """When it is from. The host sets one that is still `Timestamp.MIN` to the
+    time of the cycle that publishes the frame."""
+
+
+@dataclass_transform(kw_only_default=True)
+class State:
+    """What a system keeps between its steps: `class NavState(State)`."""
+
+
+class Output[T: Frame, N: int = Literal[1]]:
     """Room for the frames that a system publishes in one step.
 
     The host makes one, and sets both counts to 0 before each step.

@@ -329,14 +329,21 @@ pub(crate) struct Field<'db> {
     pub name: String,
     pub span: Span,
     pub ty: Ty<'db>,
-    /// Evaluated in the file that defines the class.
+    /// Evaluated in the file that defines `owner`.
     pub default: Option<Expr>,
+    /// The class that declares it, which may be one that this extends.
+    pub owner: Instance<'db>,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Class<'db> {
     pub kind: ClassKind,
     pub copy: bool,
+    /// Whether what makes it from its fields takes them by name only.
+    pub keyword_only: bool,
+    /// The class that it extends.
+    pub base: Option<Instance<'db>>,
+    /// Those of its base come first.
     pub fields: Vec<Field<'db>>,
     /// An enum's members and values.
     pub members: Vec<(String, i128)>,
@@ -671,6 +678,33 @@ impl<'db> Reader<'_, 'db> {
         }
     }
 
+    /// Reads the class that `def` extends, or says what is wrong with it if
+    /// nothing else does.
+    fn base(&mut self, def: Def<'db>, expr: &Expr) -> Result<Instance<'db>, Option<String>> {
+        let db = self.db;
+        let mut seen = vec![def];
+        while let Some(next) = seen.last().and_then(|last| base_def(db, *last)) {
+            if next == def {
+                return Err(Some(format!("`{}` extends itself", def.name(db))));
+            }
+            if seen.contains(&next) {
+                // The classes in that circle report it.
+                return Err(None);
+            }
+            seen.push(next);
+        }
+        let is_class = |def: Def<'db>| matches!(def.head(db), Head::Class(_));
+        if base_def(db, def).is_some_and(|base| !is_class(base)) {
+            return Err(Some("only a class can be extended".into()));
+        }
+        match self.ty(expr) {
+            Ty::Struct(base) => Ok(base),
+            Ty::Error => Err(None),
+            Ty::Enum(_) => Err(Some("an enum cannot be extended".into())),
+            _ => Err(Some("only a class can be extended".into())),
+        }
+    }
+
     fn array(&mut self, span: Span, element: &Expr, dims: &[Expr]) -> Ty<'db> {
         let element = self.stored(element);
         let dims: Vec<Option<Dim>> = dims.iter().map(|dim| self.len(dim)).collect();
@@ -791,6 +825,16 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
     let Head::Function(head) = def.head(db) else {
         return signature;
     };
+    if let Some((class, short)) = def.name(db).split_once('.')
+        && let Some(base) = resolve(db, def.file(db), class.into())
+            .and_then(|class| base_def(db, class))
+        && let Some((_, owner)) = static_of(db, base, short)
+        // Extending one of these is refused already.
+        && short != "__init__"
+    {
+        let message = format!("`{}` already has a `{short}`", owner.name(db));
+        reader.error(Span::default(), message);
+    }
     let mut params = head.params.iter();
     if let Some(receiver) = head.receiver {
         signature.params.extend(receiver_param(
@@ -817,14 +861,6 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         let mut others = signature.params.iter();
         if others.any(|p: &Param| p.name == param.name) {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
-        }
-        if let Ty::Input(frame) = &ty
-            && !matches!(**frame, Ty::Param(_))
-            && (!is_frame(db, frame) || matches!(**frame, Ty::Option(_)))
-        {
-            let frame = frame.display(db);
-            let message = format!("an `Input` holds a `Frame`, and `{frame}` is not one");
-            reader.error(param.span, message);
         }
         signature.params.push(Param {
             name: param.name.clone(),
@@ -917,40 +953,6 @@ pub(crate) fn is_quat<'db>(db: &'db dyn Database, class: Instance<'db>) -> bool 
     def.name(db) == "Quat" && def.file(db) == Project::get(db).prelude(db)
 }
 
-/// Whether `ty` is a `Frame` or `Frame | None`.
-pub(crate) fn is_frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
-    match ty {
-        Ty::Struct(def) => class(db, *def).kind == ClassKind::Frame,
-        Ty::Option(inner) => is_frame(db, inner),
-        _ => false,
-    }
-}
-
-/// Why a frame, a parameter, or other memory Rust reads cannot hold a `ty`.
-fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
-    match ty {
-        Ty::Int(Int::Usize) => Some("`usize` has no fixed size; use `u32` or `u64`".into()),
-        Ty::Array(element, _) => unshareable(db, element),
-        Ty::Option(_) => Some("a frame cannot hold an optional value".into()),
-        Ty::Union(_) | Ty::FixedList(..) | Ty::Input(_) | Ty::Tuple(_) | Ty::Slice(_) | Ty::Str => {
-            Some(format!("a frame cannot hold a `{}` yet", ty.display(db)))
-        }
-        Ty::Struct(def) if class(db, *def).kind == ClassKind::State => {
-            Some("a `State` cannot be shared".into())
-        }
-        // A frame's own fields are checked where it is defined. A dataclass
-        // may hold anything until a frame holds it.
-        Ty::Struct(def) if class(db, *def).kind != ClassKind::Frame => {
-            if layout(db, *def).recursive {
-                return None;
-            }
-            let fields = &class(db, *def).fields;
-            fields.iter().find_map(|field| unshareable(db, &field.ty))
-        }
-        _ => None,
-    }
-}
-
 /// A class's own `__init__`, if it has one.
 pub(crate) fn init<'db>(db: &'db dyn Database, class: Instance<'db>) -> Option<Instance<'db>> {
     let def = class.def(db);
@@ -966,7 +968,12 @@ pub(crate) fn is_host_made<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
         Ty::Struct(of) => {
             let class = class(db, *of);
             let mut fields = class.fields.iter();
-            (class.kind == ClassKind::Plain && init(db, *of).is_none())
+            // One that transforms is only there to extend.
+            let is_base = matches!(
+                of.def(db).head(db),
+                Head::Class(head) if head.transforms.is_some()
+            );
+            (class.kind == ClassKind::Plain && init(db, *of).is_none() && !is_base)
                 || fields.any(|field| is_host_made(db, &field.ty))
         }
         Ty::Input(_) => true,
@@ -997,7 +1004,9 @@ fn named<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Def<'db>> {
         Head::Class(class) => {
             let fields = class.fields.iter().filter_map(|field| field.ty.as_ref());
             let defaults = class.generics.iter().filter_map(|p| p.default.as_ref());
-            fields.chain(defaults).for_each(|e| walk(e, &mut names));
+            let base = class.base.iter();
+            let all = fields.chain(defaults).chain(base);
+            all.for_each(|e| walk(e, &mut names));
         }
         Head::Alias(expr) => walk(expr, &mut names),
         _ => {}
@@ -1097,14 +1106,30 @@ pub(crate) fn version<'db>(
     Ok(Some(of))
 }
 
-/// Checks that each of `args` is one that `T: (f32, f64)` lists.
+/// Checks that each of `args` is one that `T: (f32, f64)` or `T: Base` allows.
 pub(crate) fn bounds<'db>(
     db: &'db dyn Database,
     def: Def<'db>,
     args: &[GenericArg<'db>],
 ) -> Result<(), String> {
     for (param, arg) in generics(def.head(db)).iter().zip(args) {
-        let (Bound::OneOf(_), GenericArg::Type(ty)) = (&param.bound, arg) else {
+        let GenericArg::Type(ty) = arg else {
+            continue;
+        };
+        if let Bound::Extends(base) = &param.bound
+            && *ty != Ty::Error
+            && let Some(base) = extended(db, def, base, &mut Vec::new())
+        {
+            let extends = |of: &Instance<'db>| bases(db, *of).any(|other| other == base);
+            if !matches!(ty, Ty::Struct(of) if extends(of)) {
+                let base = Ty::Struct(base).display(db);
+                let (name, ty) = (def.name(db), ty.display(db));
+                return Err(format!(
+                    "`{name}` works on what extends `{base}`, and `{ty}` does not"
+                ));
+            }
+        }
+        let Bound::OneOf(_) = &param.bound else {
             continue;
         };
         let all = bound_types(db, def, &param.bound, &mut Vec::new());
@@ -1134,6 +1159,8 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
     let mut class = Class {
         kind: ClassKind::Dataclass,
         copy: false,
+        keyword_only: false,
+        base: None,
         fields: Vec::new(),
         members: Vec::new(),
         errors: Vec::new(),
@@ -1176,15 +1203,19 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
             reader.error(Span::default(), "an enum needs a member");
         }
     } else {
-        if head.kind == ClassKind::Frame {
-            class.fields.push(Field {
-                name: "timestamp".into(),
-                span: Span::default(),
-                ty: Ty::Timestamp,
-                default: Some(unstamped()),
-            });
-        }
         let makes_itself = init(db, instance).is_some();
+        if let Some(expr) = &head.base {
+            match reader.base(def, expr) {
+                Ok(base) => extend(&mut reader, &mut class, base, expr.span),
+                Err(Some(message)) => {
+                    reader.error(expr.span, message);
+                }
+                Err(None) => {}
+            }
+        }
+        if makes_itself {
+            class.kind = ClassKind::Plain;
+        }
         for field in &head.fields {
             let ty = field.ty.as_ref().map_or(Ty::Error, |ty| reader.ty(ty));
             if ty == Ty::None {
@@ -1196,14 +1227,20 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
             if makes_itself && field.default.is_some() {
                 reader.error(field.span, "set this in `__init__`");
             }
-            if class.field(&field.name).is_some() {
-                reader.error(field.span, format!("`{}` is declared twice", field.name));
+            if let Some(other) = class.field(&field.name) {
+                let owner = class.fields[other].owner.def(db);
+                let message = match owner == def {
+                    true => format!("`{}` is declared twice", field.name),
+                    false => format!("`{}` already has a `{}`", owner.name(db), field.name),
+                };
+                reader.error(field.span, message);
             }
             class.fields.push(Field {
                 name: field.name.clone(),
                 span: field.span,
                 ty,
                 default: field.default.clone(),
+                owner: instance,
             });
         }
     }
@@ -1211,19 +1248,136 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
     class
 }
 
+/// Adds what `class` gets from its base.
+fn extend<'db>(
+    reader: &mut Reader<'_, 'db>,
+    class: &mut Class<'db>,
+    base: Instance<'db>,
+    span: Span,
+) {
+    let db = reader.db;
+    if init(db, base).is_some() {
+        let name = base.def(db).name(db);
+        let message = format!("`{name}` has its own `__init__`, so nothing can extend it yet");
+        reader.error(span, message);
+        return;
+    }
+    class.base = Some(base);
+    class.fields.clone_from(&self::class(db, base).fields);
+    let mut transforms = bases(db, base).filter_map(|base| match base.def(db).head(db) {
+        Head::Class(head) => head.transforms,
+        _ => None,
+    });
+    if let Some(keyword_only) = transforms.next() {
+        class.kind = ClassKind::Dataclass;
+        class.keyword_only = keyword_only;
+    }
+}
+
+/// `class`, the one that it extends, and so on.
+pub(crate) fn bases<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+) -> impl Iterator<Item = Instance<'db>> {
+    std::iter::successors(Some(instance), |of| class(db, *of).base)
+}
+
+/// Finds a method of `class` or of one that it extends, and which of these has
+/// it.
+pub(crate) fn method_of<'db>(
+    db: &'db dyn Database,
+    class: Instance<'db>,
+    name: &str,
+) -> Option<(Def<'db>, Instance<'db>)> {
+    bases(db, class).find_map(|owner| {
+        let def = owner.def(db);
+        let method = resolve(db, def.file(db), format!("{}.{name}", def.name(db)))?;
+        Some((method, owner))
+    })
+}
+
+/// The same for what can be called on the class itself, whatever its type
+/// parameters are.
+pub(crate) fn static_of<'db>(
+    db: &'db dyn Database,
+    mut class: Def<'db>,
+    name: &str,
+) -> Option<(Def<'db>, Def<'db>)> {
+    let mut seen = Vec::new();
+    // One that extends itself reports it.
+    while !seen.contains(&class) {
+        let method = format!("{}.{name}", class.name(db));
+        if let Some(method) = resolve(db, class.file(db), method) {
+            return Some((method, class));
+        }
+        seen.push(class);
+        class = base_def(db, class)?;
+    }
+    None
+}
+
+/// The type of a field that `class` has or gets from a base, as it would be
+/// written in `class`. Nothing, if it cannot be.
+pub(crate) fn field_type<'db>(db: &'db dyn Database, class: Def<'db>, name: &str) -> Option<Expr> {
+    let Head::Class(head) = class.head(db) else {
+        return None;
+    };
+    if let Some(own) = head.fields.iter().find(|field| field.name == name) {
+        return own.ty.clone();
+    }
+    let base = base_def(db, class)?;
+    let mut ty = field_type(db, base, name)?;
+    let args = match &head.base.as_ref()?.kind {
+        ExprKind::Index(_, args) => match &args.kind {
+            ExprKind::Tuple(all) => &all[..],
+            _ => std::slice::from_ref(&**args),
+        },
+        _ => &[],
+    };
+    let params = generics(base.head(db)).iter().map(|param| &param.name);
+    let args: Vec<_> = params.zip(args).collect();
+    let own = |name: &String| head.generics.iter().any(|param| param.name == *name);
+    replace(&mut ty, &args, &own).then_some(ty)
+}
+
+/// Puts an argument for each name in `args`. Returns whether that left no name
+/// that would then mean something else.
+fn replace(ty: &mut Expr, args: &[(&String, &Expr)], taken: &dyn Fn(&String) -> bool) -> bool {
+    let known = match &ty.kind {
+        ExprKind::Name(name) => args.iter().find(|(param, _)| *param == name),
+        _ => None,
+    };
+    if let Some((_, arg)) = known {
+        *ty = (*arg).clone();
+        return true;
+    }
+    match &mut ty.kind {
+        ExprKind::Name(name) => !taken(name),
+        ExprKind::Index(base, index) => replace(base, args, taken) && replace(index, args, taken),
+        ExprKind::Binary(_, a, b) => replace(a, args, taken) && replace(b, args, taken),
+        ExprKind::Tuple(all) => all.iter_mut().all(|e| replace(e, args, taken)),
+        _ => true,
+    }
+}
+
+/// The class that `def` says it extends, whatever is wrong with that.
+fn base_def<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Def<'db>> {
+    let Head::Class(head) = def.head(db) else {
+        return None;
+    };
+    let base = match &head.base.as_ref()?.kind {
+        ExprKind::Index(base, _) => &base.kind,
+        kind => kind,
+    };
+    match base {
+        ExprKind::Name(name) => resolve(db, def.file(db), name.clone()),
+        _ => None,
+    }
+}
+
 /// Reads an enum, which is never generic.
 pub(crate) fn enumeration<'db>(db: &'db dyn Database, def: Def<'db>) -> &'db Class<'db> {
     class(db, Instance::plain(db, def))
-}
-
-/// `Timestamp.MIN`, which a frame has until something says when it is from.
-fn unstamped() -> Expr {
-    let expr = |kind| Expr {
-        span: Span::default(),
-        kind,
-    };
-    let base = Box::new(expr(ExprKind::Name("Timestamp".into())));
-    expr(ExprKind::Attr(base, "MIN".into()))
 }
 
 /// Errors that need the classes a class's fields name.
@@ -1264,17 +1418,7 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
     for (i, field) in class.fields.iter().enumerate() {
         if class.copy && never_copy(i) {
             let message = format!("`{}.{}` is not Copy", def.name(db), field.name);
-            error(copy.unwrap_or(field.span), message);
-        }
-        if class.kind == ClassKind::Frame
-            && let Some(message) = unshareable(db, &field.ty)
-        {
-            error(field.span, message);
-        }
-        if class.kind == ClassKind::State && init(db, instance).is_none() && field.default.is_none()
-        {
-            let message = format!("`{}` needs a default, for the first step", field.name);
-            error(field.span, message);
+            error(copy.unwrap_or_default(), message);
         }
     }
     errors
@@ -1335,10 +1479,31 @@ pub(crate) fn struct_layout<'a, 'db: 'a>(
     db: &'db dyn Database,
     types: impl Iterator<Item = &'a Ty<'db>>,
 ) -> Layout {
-    let (mut at, mut align) = (0_u32, 1);
-    let (mut offsets, mut padding) = (Vec::new(), Vec::new());
-    let mut recursive = false;
-    let mut too_large = false;
+    extended_layout(db, None, types)
+}
+
+/// Lays `types` out after `base`.
+fn extended_layout<'a, 'db: 'a>(
+    db: &'db dyn Database,
+    base: Option<&Layout>,
+    types: impl Iterator<Item = &'a Ty<'db>>,
+) -> Layout {
+    let Layout {
+        size: Size {
+            size: mut at,
+            mut align,
+        },
+        mut offsets,
+        mut padding,
+        mut recursive,
+        mut too_large,
+    } = base.cloned().unwrap_or(Layout {
+        size: Size { size: 0, align: 1 },
+        offsets: Vec::new(),
+        padding: Vec::new(),
+        recursive: false,
+        too_large: false,
+    });
     let mut pad = |at: u32, align: u32, too_large: &mut bool| -> u32 {
         match at.checked_next_multiple_of(align) {
             Some(next) if next <= MAX_SIZE => {
@@ -1388,7 +1553,13 @@ pub(crate) fn struct_layout<'a, 'db: 'a>(
 
 #[salsa::tracked(cycle_result = recursive_layout)]
 pub fn layout<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Layout {
-    struct_layout(db, class(db, instance).fields.iter().map(|field| &field.ty))
+    let class = class(db, instance);
+    // Its base is all of its start, with the padding at its end, so that what
+    // writes a whole base cannot write to the fields after that.
+    let base = class.base.map(|base| layout(db, base));
+    let inherited = base.map_or(0, |base| base.offsets.len());
+    let own = class.fields.iter().skip(inherited);
+    extended_layout(db, base, own.map(|field| &field.ty))
 }
 
 fn recursive_layout<'db>(_: &'db dyn Database, _: salsa::Id, _: Instance<'db>) -> Layout {
@@ -1558,6 +1729,11 @@ pub fn checked_as<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Instance<'db
     for param in generics(def.head(db)) {
         let choices = match &param.bound {
             Bound::Any => vec![GenericArg::Type(Ty::Param(param.name.clone()))],
+            // The base itself, which has all that a body can use.
+            Bound::Extends(base) => {
+                let base = extended(db, def, base, &mut Vec::new());
+                vec![GenericArg::Type(base.map_or(Ty::Error, Ty::Struct))]
+            }
             Bound::Size => vec![GenericArg::Size(Dim::Param(param.name.clone()))],
             Bound::OneOf(_) => {
                 let types = bound_types(db, def, &param.bound, &mut Vec::new());
@@ -1594,8 +1770,11 @@ pub(crate) fn generics_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
     let params = generics(def.head(db));
     for (i, param) in params.iter().enumerate().skip(inherited) {
         bound_types(db, def, &param.bound, &mut errors);
+        if let Bound::Extends(base) = &param.bound {
+            extended(db, def, base, &mut errors);
+        }
         default_arg(db, def, i, &mut errors);
-        if param.bound == Bound::Any && external {
+        if matches!(param.bound, Bound::Any | Bound::Extends(_)) && external {
             errors.push(Error {
                 span: Span::default(),
                 message: format!(
@@ -1622,6 +1801,28 @@ pub(crate) fn generics_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
         });
     }
     errors
+}
+
+/// The class that `T: Frame` names.
+fn extended<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    base: &Expr,
+    errors: &mut Vec<Error>,
+) -> Option<Instance<'db>> {
+    match read_type(db, def.file(db), &[], base, errors) {
+        Ty::Struct(base) => Some(base),
+        Ty::Error => None,
+        _ => {
+            errors.push(Error {
+                span: base.span,
+                message: "a type parameter is `N: int` for a size, `T: Base` for what extends a \
+                          class, or lists its types, as in `T: (f32, f64)`"
+                    .into(),
+            });
+            None
+        }
+    }
 }
 
 /// The types `T: (f32, f64)` lists.

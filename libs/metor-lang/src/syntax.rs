@@ -304,6 +304,8 @@ pub(crate) enum Bound {
     Any,
     /// `T: (f32, f64)`.
     OneOf(Vec<Expr>),
+    /// `T: Frame`: a class that extends this one.
+    Extends(Box<Expr>),
     /// `N: int`: a size, such as `Literal[3]`.
     Size,
 }
@@ -320,17 +322,22 @@ pub(crate) struct Param {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) enum ClassKind {
+    /// It is made from its fields.
     Dataclass,
-    /// A class with its own `__init__`.
+    /// Its own `__init__` makes it, or only a host does.
     Plain,
-    Frame,
-    State,
     Enum,
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct ClassHead {
+    /// What its own decorators and base say. One of its bases may be
+    /// `transforms`, and then it is a `Dataclass` too.
     pub kind: ClassKind,
+    pub base: Option<Expr>,
+    /// From `@dataclass_transform(..)`, which makes dataclasses of the classes
+    /// that extend it: whether their arguments are keyword-only.
+    pub transforms: Option<bool>,
     pub generics: Vec<TypeParam>,
     /// The span of `@derive(Copy)`.
     pub copy: Option<Span>,
@@ -812,12 +819,7 @@ impl Lower {
                 Bound::OneOf(all.elts.iter().map(|ty| self.expr(ty)).collect())
             }
             Some(bound) if name_of(bound) == "int" => Bound::Size,
-            Some(bound) => {
-                let message = "a type parameter is `N: int` for a size, or lists its types, as \
-                               in `T: (f32, f64)`";
-                self.error(bound, message);
-                return None;
-            }
+            Some(bound) => Bound::Extends(Box::new(self.expr(bound))),
         };
         Some(TypeParam {
             name: var.name.to_string(),
@@ -828,6 +830,7 @@ impl Lower {
 
     fn class(&mut self, c: &ast::StmtClassDef) -> ClassHead {
         let mut dataclass = false;
+        let mut transforms = None;
         let mut copy = None;
         for decorator in &c.decorator_list {
             match &decorator.expression {
@@ -838,6 +841,20 @@ impl Lower {
                         && matches!(&call.arguments.args[..], [a] if name_of(a) == "Copy") =>
                 {
                     copy = Some(self.span(decorator));
+                }
+                ast::Expr::Call(call) if name_of(&call.func) == "dataclass_transform" => {
+                    let keyword_only =
+                        match (&call.arguments.args[..], &call.arguments.keywords[..]) {
+                            ([], []) => Some(false),
+                            ([], [k]) if k.arg.as_deref() == Some("kw_only_default") => {
+                                k.value.as_boolean_literal_expr().map(|value| value.value)
+                            }
+                            _ => None,
+                        };
+                    if keyword_only.is_none() {
+                        self.error(call, "this only takes `kw_only_default=True` or `False`");
+                    }
+                    transforms = keyword_only;
                 }
                 ast::Expr::Name(n) if n.id == "export" => {
                     self.error(decorator, "only a function can be exported");
@@ -855,28 +872,17 @@ impl Lower {
             }
         }
         let bases = c.arguments.as_deref().map_or(&[][..], |a| &a.args);
-        let kind = match bases {
-            [] => {
-                if dataclass {
-                    ClassKind::Dataclass
-                } else {
-                    ClassKind::Plain
-                }
-            }
-            [base] => match name_of(base).as_str() {
-                "Frame" => ClassKind::Frame,
-                "State" => ClassKind::State,
-                "Enum" => ClassKind::Enum,
-                _ => {
-                    self.error(base, "a class can only extend `Frame`, `State`, or `Enum`");
-                    ClassKind::Dataclass
-                }
-            },
-            [_, second, ..] => {
-                self.error(second, "a class has at most one base");
-                ClassKind::Dataclass
-            }
+        if let [_, second, ..] = bases {
+            self.error(second, "a class has at most one base");
+        }
+        let is_enum = bases.first().is_some_and(|base| name_of(base) == "Enum");
+        let kind = match dataclass {
+            _ if is_enum => ClassKind::Enum,
+            true => ClassKind::Dataclass,
+            false => ClassKind::Plain,
         };
+        let base = bases.first().filter(|_| !is_enum);
+        let base = base.map(|base| self.expr(base));
         let mut fields = Vec::new();
         let mut init = None;
         for stmt in &c.body {
@@ -913,15 +919,16 @@ impl Lower {
                 _ => self.error(stmt, "a class body holds only fields"),
             }
         }
-        match (kind, init) {
-            (ClassKind::Plain | ClassKind::State, Some(_)) | (_, None) => {}
-            (_, Some(init)) => self.error(init, "this class already has an `__init__`"),
+        if let (ClassKind::Dataclass, Some(init)) = (kind, init) {
+            self.error(init, "this class already has an `__init__`");
         }
         if let (ClassKind::Enum, Some(params)) = (kind, &c.type_params) {
             self.error(&**params, "an enum cannot be generic");
         }
         ClassHead {
             kind,
+            base,
+            transforms,
             generics,
             copy,
             fields,

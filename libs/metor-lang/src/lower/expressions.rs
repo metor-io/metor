@@ -992,7 +992,7 @@ impl<'db> Lower<'db> {
             Ty::Struct(def) => {
                 let class = class(self.db, *def);
                 let mut fields = class.fields.iter();
-                matches!(class.kind, ClassKind::Dataclass | ClassKind::Frame)
+                class.kind == ClassKind::Dataclass
                     && !layout(self.db, *def).recursive
                     && fields.all(|field| self.has_equality(&field.ty))
             }

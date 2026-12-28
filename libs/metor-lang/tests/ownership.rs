@@ -3,7 +3,6 @@
 mod common;
 
 use common::{Host, compile, errors, sample};
-use metor_lang::Compiler;
 use wasmi::Val;
 
 const PRELUDE: &str = "
@@ -84,7 +83,7 @@ fn test(body: &str) -> Option<i32> {
 #[test]
 fn every_rejected_line_is_refused() {
     let source = sample("rejected");
-    let mut compiler = Compiler::default();
+    let mut compiler = common::compiler();
     for name in ["contracts", "ubx", "rejected"] {
         compiler.set_file(name, sample(name));
     }

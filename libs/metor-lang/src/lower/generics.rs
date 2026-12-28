@@ -4,7 +4,7 @@ use super::*;
 use crate::db::{GenericArg, Project, generics};
 use crate::mir::{Arg, Callee};
 use crate::syntax::FunctionHead;
-use crate::types::{MAX_WEIGHT, Matcher, bounds, default_arg, version, weight};
+use crate::types::{MAX_WEIGHT, Matcher, bounds, default_arg, field_type, version, weight};
 use crate::wasm::{Type, local_type};
 
 /// Generic functions and classes.
@@ -84,13 +84,15 @@ impl<'db> Lower<'db> {
         let params: Vec<_> = match init.map(|init| init.head(self.db)) {
             Some(Head::Function(init)) => init.params.get(1..).unwrap_or_default().to_vec(),
             _ => {
-                let fields = head.fields.iter().map(|field| syntax::Param {
+                let any = checked_as(self.db, def).first()?;
+                let class = class(self.db, *any);
+                let fields = class.fields.iter().map(|field| syntax::Param {
                     name: field.name.clone(),
                     span: field.span,
-                    ty: field.ty.clone(),
+                    ty: field_type(self.db, def, &field.name),
                     default: field.default.clone(),
                     positional_only: false,
-                    keyword_only: head.kind != ClassKind::Dataclass,
+                    keyword_only: class.keyword_only,
                 });
                 fields.collect()
             }

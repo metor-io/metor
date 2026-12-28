@@ -46,12 +46,23 @@ pub fn compiler() -> Compiler {
     compiler
 }
 
-/// Imports what `source` uses of metor's, at the end so that no line moves.
+/// Imports what `source` uses of metor's and does not import, at the end so that
+/// no line moves.
 pub fn imported(source: &str) -> String {
-    let names = [("@system", "system"), ("Output[", "Output")];
-    let used = names.iter().filter(|(used, _)| source.contains(used));
+    let names = [
+        ("@system", "system"),
+        ("(Frame)", "Frame"),
+        ("(State)", "State"),
+        ("Output[", "Output"),
+    ];
+    let mut lines = source.lines();
+    let there = lines.find(|line| line.starts_with("from metor.fsw import"));
+    let there = there.unwrap_or_default();
+    let used = names
+        .iter()
+        .filter(|(used, name)| source.contains(used) && !there.contains(name));
     let names: Vec<_> = used.map(|(_, name)| *name).collect();
-    if names.is_empty() || source.contains("from metor.fsw") {
+    if names.is_empty() {
         return source.into();
     }
     format!("{source}\nfrom metor.fsw import {}\n", names.join(", "))

@@ -221,7 +221,8 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
             for instance in versions.filter(|_| !reaches_itself(db, def)) {
                 lower.generics = instance.names(db);
                 let before = lower.errors.len();
-                for field in &class(db, *instance).fields {
+                let fields = class(db, *instance).fields.iter();
+                for field in fields.filter(|field| field.owner == *instance) {
                     if let Some(default) = &field.default {
                         let to = lower.temp(&field.ty);
                         lower.lower_into(default, &field.ty, &to);
@@ -979,7 +980,7 @@ impl<'db> Lower<'db> {
             let value = self.no_attribute(&Ty::Struct(def), name, span);
             return Loc { value, ..base };
         };
-        self.check_private(def, name, span);
+        self.check_private(class.fields[field].owner, name, span);
         let value = match layout(self.db, def).offsets.get(field) {
             Some(offset) => {
                 let path = base.value.path.clone().map(|path| path.field(field));

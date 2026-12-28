@@ -399,7 +399,11 @@ impl<'db> Lower<'db> {
                 continue;
             }
             seen_fields.push(field);
-            self.check_private(def, &class.fields[field].name, pattern.span);
+            self.check_private(
+                class.fields[field].owner,
+                &class.fields[field].name,
+                pattern.span,
+            );
             let ty = class.fields[field].ty.clone();
             let path = part.path.clone().map(|path| path.field(field));
             // Never propagate `owned = true` to field captures: a field at

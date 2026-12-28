@@ -9,9 +9,9 @@ use crate::manifest::{
     self, ClassArg, Field, Function, Location, LogSite, Param, QUEUE_SIZE, Type,
 };
 use crate::mir::Site;
-use crate::syntax::{ClassKind, Error, Head, Span};
+use crate::syntax::{Error, Head, Span};
 use crate::types::{
-    Class, Mode, Size, Ty, class, enumeration, init, is_quat, layout, signature, size,
+    Class, Mode, Size, Ty, bases, class, enumeration, init, is_quat, layout, signature, size,
     struct_layout, union_tag,
 };
 
@@ -247,11 +247,8 @@ impl<'db> Describer<'db> {
     fn class(&mut self, of: Instance<'db>) -> manifest::Class {
         let db = self.db;
         let (class, layout) = (class(db, of), layout(db, of));
-        let base = match class.kind {
-            ClassKind::Frame => Some("metor.fsw.Frame"),
-            ClassKind::State => Some("metor.fsw.State"),
-            _ => None,
-        };
+        let bases = bases(db, of).skip(1);
+        let bases = bases.map(|base| Ty::Struct(base).spell(db, true));
         let args = of.args(db).iter();
         let args = args.map(|arg| match arg {
             GenericArg::Type(ty) => ClassArg::Type(self.ty(ty)),
@@ -261,7 +258,7 @@ impl<'db> Describer<'db> {
             name: full_name(db, of.def(db)),
             full_name: Ty::Struct(of).spell(db, true),
             args: args.collect(),
-            bases: base.into_iter().map(String::from).collect(),
+            bases: bases.collect(),
             size: layout.size.size,
             align: layout.size.align,
             fields: self.fields(class, &layout.offsets),
