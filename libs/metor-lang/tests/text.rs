@@ -647,7 +647,6 @@ def g(b: Slice[u8]) -> str:
     assert_eq!(
         found,
         [
-            "7: a struct cannot store a borrow",
             "10: a `FrameStr[Literal[4]]` holds at most 3 bytes, and this has 4",
             "11: text has no single bytes; write `s.as_bytes()[i]`, or `s[i:j]` for text",
             "12: text does not join with `+`; write `f\"{a}{b}\"`",

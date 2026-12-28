@@ -53,7 +53,7 @@ def take_from_borrow(f: Mut[Filter]) -> Filter:
 
 @dataclass
 class Message:
-    payload: Slice[u8]  # ERR: a struct cannot store a borrow
+    payload: Slice[Slice[u8]]  # ERR: only a parameter, local, or result can borrow
 
 
 def change_while_lent(d: Mut[Deframer], more: Slice[u8]) -> usize:

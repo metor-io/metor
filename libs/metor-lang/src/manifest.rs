@@ -277,12 +277,3 @@ pub enum Type {
     /// leads to.
     Named(String),
 }
-
-/// Bytes of an `Input`: the address of the first sample, and two `u32`s, how
-/// many there are and how many of them were read.
-#[doc(hidden)]
-pub const QUEUE_SIZE: u32 = 16;
-#[doc(hidden)]
-pub const QUEUE_COUNT: u32 = 8;
-#[doc(hidden)]
-pub const QUEUE_READ: u32 = 12;

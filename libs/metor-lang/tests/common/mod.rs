@@ -16,7 +16,7 @@ pub mod oracle;
 use metor_lang::Compiler;
 use std::cell::RefCell;
 
-use fsw::{Arg, QUEUE_COUNT, QUEUE_READ, System, systems};
+use fsw::{Arg, QUEUE_LEN, System, systems};
 use metor_lang::manifest::{Class, Manifest, Type};
 use wasmi::{Engine, Instance, Linker, Memory, MemoryType, Module, Store, Val};
 
@@ -53,6 +53,7 @@ pub fn imported(source: &str) -> String {
         ("@system", "system"),
         ("(Frame)", "Frame"),
         ("(State)", "State"),
+        ("Input[", "Input"),
         ("Output[", "Output"),
     ];
     let mut lines = source.lines();
@@ -490,8 +491,8 @@ impl Running {
         }
         for (i, unread) in self.unread.borrow_mut().iter_mut().enumerate() {
             if self.system.inputs[i].queue {
-                let read = count(host, self.slots[i] + QUEUE_READ);
-                unread.drain(..read as usize);
+                let left = count(host, self.slots[i] + QUEUE_LEN) as usize;
+                unread.drain(..unread.len() - left);
             }
         }
         let outputs = self.system.outputs.iter().zip(&self.outputs);
@@ -542,8 +543,7 @@ impl Running {
         let block = self.slots[i];
         host.write_pointer(block, 0, samples);
         let count = u32::try_from(unread.len()).expect("few samples");
-        host.write(block + QUEUE_COUNT, &count.to_le_bytes());
-        host.write(block + QUEUE_READ, &[0; 4]);
+        host.write(block + QUEUE_LEN, &count.to_le_bytes());
     }
 
     /// How many frames did not fit each output in the last step.

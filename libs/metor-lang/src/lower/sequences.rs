@@ -4,7 +4,6 @@ use super::{
     Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, bool_, expr, is_const, payload,
 };
 use crate::borrow::{Event, Label, Path, RootKind};
-use crate::manifest::{QUEUE_COUNT, QUEUE_READ};
 use crate::mir::{self, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
 use crate::types::{Int, Ty, is_host_made, list_items};
@@ -355,11 +354,8 @@ impl<'db> Lower<'db> {
         }
         // Its own root, so that `rest = rest[1:]` can replace `rest`'s loans.
         let root = self.root(Label::Temp, &ty, RootKind::View);
-        self.events.push(Event::View(root));
-        self.events.push(Event::Join {
-            holder: root,
-            from: view.root,
-        });
+        self.hold(root, &[view.root]);
+        self.roots[root as usize].part = self.roots[view.root as usize].part.clone();
         let view = View {
             at: advance(&view.at, &from, stride),
             len: arithmetic(Op::Sub, &end, &from),
@@ -584,12 +580,13 @@ impl<'db> Lower<'db> {
             let message = format!("only a host can make an `{ty}`, so it cannot be copied");
             return self.error(arg.span, message);
         }
+        let from = path.root;
         self.events.push(Event::Read(path, arg.span));
         // Nothing owns memory elsewhere, so a copy of the bytes is a copy.
         let ty = value.ty.clone();
         let to = self.temp(&ty);
-        self.store(&to, &ty, value, arg.span);
-        Value::owned(ty, to)
+        self.store_same(&to, value, arg.span);
+        self.made(ty, to, &[from], arg.span)
     }
 
     pub(super) fn empty_list(
@@ -609,78 +606,6 @@ impl<'db> Lower<'db> {
         let to = self.target(ty, to);
         self.out.push(Stmt::Assign(to.clone(), usize_(0)));
         Value::owned(ty.clone(), to)
-    }
-
-    /// Lowers `input.drain()` and `input.latest()`.
-    pub(super) fn input_method(
-        &mut self,
-        input: Loc<'db>,
-        input_span: Span,
-        name: &str,
-        args: &[syntax::Arg],
-        span: Span,
-    ) -> Value<'db> {
-        let refusal = self.refusal(&input);
-        let value = input.value;
-        let (Ty::Input(frame), Kind::Memory { place, .. }) = (&value.ty, &value.kind) else {
-            return Value::error();
-        };
-        if !matches!(name, "drain" | "latest") {
-            return self.no_attribute(&value.ty, name, span);
-        }
-        if let Some(reason) = refusal {
-            return self.error(input_span, reason);
-        }
-        if !args.is_empty() {
-            return self.error(span, format!("`{name}` takes no arguments"));
-        }
-        let frame = (**frame).clone();
-        self.effects += 1;
-        self.out.push(Stmt::Note(Note::Changed {
-            at: place.clone(),
-            size: self.size(&value.ty).size,
-        }));
-        if let Some(path) = &value.path {
-            self.events.push(Event::Change(path.clone(), input_span));
-        }
-        let samples = self.local(Local::Pointer);
-        self.out.push(Stmt::Point {
-            to: samples,
-            address: expr(Scalar::Address, M::Load(place.clone())),
-        });
-        let samples = Place::local(samples);
-        let read = place.at(QUEUE_READ);
-        let count = self.once(expr(USIZE, M::Load(place.at(QUEUE_COUNT))));
-        let start = self.once(expr(USIZE, M::Load(read.clone())));
-        let stride = self.size(&frame).size;
-        if name == "drain" {
-            self.out.push(Stmt::Assign(read, count.clone()));
-            let ty = Ty::Slice(Box::new(frame));
-            let before = self.events.len();
-            let root = self.lend_all(value.ty, value.path, ty.clone(), span, before);
-            let view = View {
-                at: advance(&samples, &start, stride),
-                len: arithmetic(Op::Sub, &count, &start),
-                root,
-            };
-            return Value {
-                ty,
-                kind: Kind::View(view),
-                path: None,
-            };
-        }
-        let ty = Ty::Option(Box::new(frame.clone()));
-        let result = self.temp(&ty);
-        let ((), newest) = self.aside(|l| {
-            // It stays unread, but those before it do not.
-            let last = arithmetic(Op::Sub, &count, &usize_(1));
-            l.out.push(Stmt::Assign(read, last.clone()));
-            l.copy(&result, advance(&samples, &last, stride), &frame);
-            l.set_tag(&result, &frame, true);
-        });
-        let ((), none) = self.aside(|l| l.set_tag(&result, &frame, false));
-        self.push_if(compare(CompareOp::Lt, &start, &count), newest, none);
-        Value::owned(ty, result)
     }
 
     /// Lowers a call to one of `FixedList`'s own methods.

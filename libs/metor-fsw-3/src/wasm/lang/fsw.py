@@ -22,6 +22,32 @@ class State:
     """What a system keeps between its steps: `class NavState(State)`."""
 
 
+class Input[T: Frame]:
+    """Every sample of an input that a system has not read, oldest first.
+
+    The host makes one. Before each step it adds the samples that came, and
+    drops those that are no longer here.
+    """
+
+    _unread: Slice[T]
+
+    @mut
+    def drain(self) -> Slice[T]:
+        """Reads all of them."""
+        all = self._unread
+        self._unread = self._unread[len(all):]
+        return all
+
+    @mut
+    def latest(self) -> T | None:
+        """Returns a copy of the newest, and skips the others. It stays unread,
+        so this returns it again until a newer one arrives."""
+        if len(self._unread) == 0:
+            return None
+        self._unread = self._unread[-1:]
+        return copy(self._unread[0])
+
+
 class Output[T: Frame, N: int = Literal[1]]:
     """Room for the frames that a system publishes in one step.
 

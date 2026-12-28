@@ -142,7 +142,7 @@ fn functions_take_inputs() {
 def fresh(x: Mut[Input[In]]) -> Slice[In]:
     return x.drain()
 
-def size[T](x: Mut[Input[T]]) -> usize:
+def size[T: Frame](x: Mut[Input[T]]) -> usize:
     return len(x.drain())
 
 @system
@@ -250,7 +250,7 @@ fn bad_inputs_are_refused() {
         ),
         (
             "x: Mut[Input[In]]) -> None:\n    x.drain(1)",
-            "`drain` takes no arguments",
+            "too many arguments",
         ),
         (
             "x: Mut[Input[In]]) -> None:\n    y = x",
@@ -259,14 +259,6 @@ fn bad_inputs_are_refused() {
         (
             "x: Mut[Input[In]]) -> None:\n    y = copy(x)",
             "only a host can make an `Input[In]`, so it cannot be copied",
-        ),
-        (
-            "x: Mut[Input[In]]) -> None:\n    a = x.drain()\n    b = x.drain()\n    c = len(a)",
-            "`a` still borrows `x`",
-        ),
-        (
-            "x: Mut[Input[In]]) -> None:\n    for a in x.drain():\n        b = x.latest()",
-            "the loop borrows `x`",
         ),
     ];
     for (rest, want) in cases {
@@ -280,7 +272,7 @@ fn bad_inputs_are_refused() {
     let helper = "\ndef f(x: Input[In]) -> usize:\n    return len(x.drain())\n";
     let found = errors(&format!("{FRAMES}{helper}"));
     assert!(
-        found.len() == 1 && found[0].contains("declare it `Mut[Input[In]]`"),
+        found.len() == 1 && found[0].contains("`drain` needs `Mut[Input[In]]`"),
         "{found:?}"
     );
 }
@@ -323,4 +315,29 @@ def f() -> Block:
             "{body}\n{found:#?}"
         );
     }
+}
+
+/// What `drain` gives borrows the samples, and not the input.
+#[test]
+fn samples_outlast_the_next_call() {
+    let source = "
+@system
+def f(now: Timestamp, *, x: Mut[Input[In]]) -> Out:
+    first = x.drain()
+    none = x.drain()
+    n = i64(len(first)) * 100 + i64(len(none)) * 10
+    for sample in first:
+        n += sample.n
+        if x.latest() is not None:
+            n += 1000
+    return Out(n=n)
+";
+    let mut host = run(source);
+    let running = Running::new(&mut host, "f");
+    running.send(0, &frame(1, 4));
+    running.send(0, &frame(1, 2));
+    assert_eq!(
+        running.step(&mut host, 1, &[None]),
+        Step::Wrote(frame(1, 206))
+    );
 }

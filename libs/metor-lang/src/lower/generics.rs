@@ -4,7 +4,9 @@ use super::*;
 use crate::db::{GenericArg, Project, generics};
 use crate::mir::{Arg, Callee};
 use crate::syntax::FunctionHead;
-use crate::types::{MAX_WEIGHT, Matcher, bounds, default_arg, field_type, version, weight};
+use crate::types::{
+    MAX_WEIGHT, Matcher, bounds, default_arg, field_type, misused, misused_args, version, weight,
+};
 use crate::wasm::{Type, local_type};
 
 /// Generic functions and classes.
@@ -34,7 +36,8 @@ impl<'db> Lower<'db> {
             }
         };
         let found = self.infer(def, class, params, args, span, wanted)?;
-        if let Err(message) = bounds(self.db, def, &found) {
+        let wrong = bounds(self.db, def, &found).err();
+        if let Some(message) = wrong.or_else(|| misused_args(self.db, def, &found)) {
             self.error(span, message);
             return None;
         }
@@ -108,7 +111,14 @@ impl<'db> Lower<'db> {
         };
         let found = self.infer(def, &[], &params, args, span, wanted)?;
         match version(self.db, def, found) {
-            Ok(found) => found,
+            Ok(Some(found)) => match misused(self.db, &Ty::Struct(found)) {
+                Some(message) => {
+                    self.error(span, message);
+                    None
+                }
+                None => Some(found),
+            },
+            Ok(None) => None,
             Err(message) => {
                 self.error(span, message);
                 None
@@ -326,7 +336,7 @@ impl<'db> Lower<'db> {
         if !sig.errors.is_empty() {
             return;
         }
-        if sig.returns.is_view() {
+        if sig.returns.borrows(self.db) {
             self.error(Span::default(), "an extern function cannot return a view");
             return;
         }

@@ -124,10 +124,14 @@ impl<'db> Lower<'db> {
         } else if returns.is_view() {
             if let Some(view) = self.view(value, &returns) {
                 self.events.push(Event::Give(view.root, value.span));
-                let address = expr(Scalar::Address, M::Address(view.at));
-                self.out.push(Stmt::Assign(Place::local(0), address));
-                self.out
-                    .push(Stmt::Assign(Place::local(0).at(VIEW_LEN), view.len));
+                self.store_view(&Place::local(0), view);
+            }
+            None
+        } else if returns.holds_view(self.db) {
+            let to = Place::local(0);
+            let (span, value) = (value.span, self.value(value, Some(&returns), Some(&to)));
+            if let Some(from) = self.keep(&to, &returns, value, span) {
+                self.events.push(Event::Give(from, span));
             }
             None
         } else {
@@ -161,8 +165,7 @@ impl<'db> Lower<'db> {
                 );
             }
         };
-        let declared =
-            ty.map(|ty| read_type(self.db, self.file, &self.generics, ty, &mut self.errors));
+        let declared = ty.map(|ty| self.type_of(ty));
         let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
         match (self.vars.iter().position(|var| var.name == *name), declared) {
             // Only construct in-place outside loops; inside a loop a reused
@@ -170,7 +173,7 @@ impl<'db> Lower<'db> {
             (None, Some(ty))
                 if self.loops.is_empty()
                     && !matches!(ty, Ty::None | Ty::Error)
-                    && !ty.is_view() =>
+                    && !ty.borrows(self.db) =>
             {
                 let place = self.temp(&ty);
                 let present = self.lower_into(value, &ty, &place);
@@ -298,7 +301,7 @@ impl<'db> Lower<'db> {
         // Setting a field for the first time is not reading it.
         let first = field.is_some_and(|field| self.flow.fields.insert(field));
         let effects = self.effects;
-        let loc = self.loc(target);
+        let loc = self.unread(target);
         if first && let Some(field) = field {
             self.flow.fields.remove(&field);
         }
@@ -309,11 +312,16 @@ impl<'db> Lower<'db> {
             self.error(target.span, reason);
             return;
         }
-        let Kind::Memory { place, .. } = loc.value.kind else {
+        let Kind::Memory { place, .. } = loc.value.kind.clone() else {
             return;
         };
         let effects = self.effects;
         let value = value(self, &place, &loc.value.ty);
+        if loc.value.ty.is_view() {
+            self.assign_view(&place, loc.value, value, target.span, span);
+            self.flow.fields.extend(field);
+            return;
+        }
         let mut indices = place.indices.iter();
         if self.effects != effects && indices.any(|index| self.reads_memory(&index.index)) {
             self.error(
@@ -326,6 +334,31 @@ impl<'db> Lower<'db> {
             self.events.push(Event::Change(path, target.span));
         }
         self.flow.fields.extend(field);
+    }
+
+    /// Changes a view that a struct holds.
+    fn assign_view(
+        &mut self,
+        place: &Place,
+        old: Value<'db>,
+        new: Value<'db>,
+        target: Span,
+        span: Span,
+    ) {
+        let (Some(path), Some(view)) = (old.path, self.coerce(new, &old.ty, span)) else {
+            return;
+        };
+        let init = self.vars.iter().find(|var| var.param == Some(Mode::Init));
+        if init.is_some_and(|init| init.root == path.root) {
+            // Whoever makes it knows what the arguments borrow, and only that.
+            self.events.push(Event::Give(view.root, span));
+        } else if self.roots[view.root as usize].part.as_ref() != Some(&path) {
+            let message = "this can only become a part of itself, as in `a.rest = a.rest[1:]`";
+            self.error(span, message);
+            return;
+        }
+        self.store_view(place, view);
+        self.events.push(Event::Change(path, target));
     }
 
     /// Assigns `value` to a local, making it if it is new.
@@ -363,6 +396,13 @@ impl<'db> Lower<'db> {
         if ty.is_view() {
             if let Some(view) = self.coerce(value, &ty, value_span) {
                 self.set_view(local, root, view);
+            }
+            return;
+        }
+        if ty.holds_view(self.db) {
+            if let Some(from) = self.keep(&Place::local(local), &ty, value, value_span) {
+                self.events.push(Event::Write(root, span));
+                self.hold(root, &[from]);
             }
             return;
         }
@@ -447,6 +487,14 @@ impl<'db> Lower<'db> {
         if let Ty::None | Ty::Error = ty {
             return self.declare(name, span, Ty::Error, Place::local(0));
         }
+        if ty.holds_view(self.db) {
+            let place = self.temp(&ty);
+            let from = self.keep(&place, &ty, value, value_span);
+            self.declare(name, span, ty, place);
+            let root = self.vars[self.vars.len() - 1].root;
+            self.hold(root, from.as_slice());
+            return;
+        }
         let present = value.ty == *payload(&ty) && matches!(ty, Ty::Option(_));
         let place = match &value.kind {
             // Outside loops, adopt an owned temporary slot directly. Inside
@@ -479,7 +527,7 @@ impl<'db> Lower<'db> {
             return;
         };
         let span = ty.span;
-        let ty = read_type(self.db, self.file, &self.generics, ty, &mut self.errors);
+        let ty = self.type_of(ty);
         if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
             // As in Python, this changes nothing.
             let known = self.vars[var].ty.clone();

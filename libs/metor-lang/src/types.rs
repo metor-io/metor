@@ -3,7 +3,6 @@
 use salsa::{Database, SalsaValue};
 
 use crate::db::{Def, GenericArg, Instance, Project, SourceFile, generics, resolve};
-use crate::manifest::QUEUE_SIZE;
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -118,9 +117,6 @@ pub(crate) enum Ty<'db> {
     /// A length followed by storage for up to `Dim` elements.
     FixedList(Box<Ty<'db>>, Dim),
     Tuple(Vec<Ty<'db>>),
-    /// The samples of an input that a system has not read: the address of the
-    /// first, how many there are, and how many of those it has read since.
-    Input(Box<Ty<'db>>),
     /// One of several classes.
     Union(Vec<Ty<'db>>),
     /// A borrowed view of any number of elements. It can only be a parameter,
@@ -170,6 +166,35 @@ impl<'db> Ty<'db> {
         matches!(self, Ty::Slice(_) | Ty::Str)
     }
 
+    /// Whether it is a struct that holds a view.
+    pub(crate) fn holds_view(&self, db: &'db dyn Database) -> bool {
+        let Ty::Struct(of) = self else {
+            return false;
+        };
+        class(db, *of).fields.iter().any(|field| field.ty.is_view())
+    }
+
+    /// Whether a view could look into one, apart from what it borrows itself.
+    pub(crate) fn has_room(&self, db: &'db dyn Database) -> bool {
+        match self {
+            Ty::Array(..) | Ty::FixedList(..) | Ty::FrameStr(_) | Ty::Param(_) => true,
+            Ty::Option(inner) => inner.has_room(db),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.has_room(db)),
+            Ty::Struct(of) if layout(db, *of).recursive => true,
+            Ty::Struct(of) => {
+                let mut fields = class(db, *of).fields.iter();
+                fields.any(|field| field.ty.has_room(db))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether it borrows something, so that only a parameter, a local, or a
+    /// result can be one.
+    pub(crate) fn borrows(&self, db: &'db dyn Database) -> bool {
+        self.is_view() || self.holds_view(db)
+    }
+
     pub(crate) fn is_text(&self) -> bool {
         matches!(self, Ty::Str | Ty::FrameStr(_))
     }
@@ -205,7 +230,7 @@ impl<'db> Ty<'db> {
             }
             Ty::Array(element, _) | Ty::Option(element) => element.is_copy(db),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| ty.is_copy(db)),
-            Ty::FixedList(..) | Ty::Input(_) | Ty::Param(_) => false,
+            Ty::FixedList(..) | Ty::Param(_) => false,
             _ => true,
         }
     }
@@ -244,7 +269,6 @@ impl<'db> Ty<'db> {
             Ty::FixedList(element, n) => {
                 format!("FixedList[{}, {}]", element.spell(db, full), n.display())
             }
-            Ty::Input(frame) => format!("Input[{}]", frame.spell(db, full)),
             Ty::Slice(element) => format!("Slice[{}]", element.spell(db, full)),
             Ty::Str => "str".into(),
             Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
@@ -431,7 +455,8 @@ impl<'db> Reader<'_, 'db> {
         }
     }
 
-    /// Reads a type that something else holds, so it cannot be a view.
+    /// Reads a type that something else holds, so it cannot be a view. A struct
+    /// that holds one is for [`misused`] to find.
     fn stored(&mut self, expr: &Expr) -> Ty<'db> {
         match self.ty(expr) {
             ty if ty.is_view() => {
@@ -597,10 +622,6 @@ impl<'db> Reader<'_, 'db> {
                     (element, Some(len)) => Ty::FixedList(Box::new(element), len),
                 }
             }
-            ("Input", [frame]) => match self.stored(frame) {
-                Ty::Error => Ty::Error,
-                ty => Ty::Input(Box::new(ty)),
-            },
             ("FrameStr", [len]) => self.len(len).map_or(Ty::Error, Ty::FrameStr),
             ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
             // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
@@ -858,6 +879,10 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         if matches!(checked_size(db, &ty), Err(SizeError::TooLarge)) {
             reader.error(param.span, "type exceeds maximum allowed size");
         }
+        if let Some(message) = misused(db, &ty) {
+            let span = param.ty.as_ref().map_or(param.span, |ty| ty.span);
+            reader.error(span, message);
+        }
         let mut others = signature.params.iter();
         if others.any(|p: &Param| p.name == param.name) {
             reader.error(param.span, format!("`{}` is declared twice", param.name));
@@ -879,6 +904,9 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             Err(SizeError::TooLarge)
         ) {
             reader.error(returns.span, "return type exceeds maximum allowed size");
+        }
+        if let Some(message) = misused(db, &signature.returns) {
+            reader.error(returns.span, message);
         }
         if head.receiver == Some(Receiver::Init)
             && !matches!(signature.returns, Ty::None | Ty::Error)
@@ -976,7 +1004,6 @@ pub(crate) fn is_host_made<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
             (class.kind == ClassKind::Plain && init(db, *of).is_none() && !is_base)
                 || fields.any(|field| is_host_made(db, &field.ty))
         }
-        Ty::Input(_) => true,
         Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => {
             is_host_made(db, inner)
         }
@@ -1077,6 +1104,58 @@ pub(crate) fn default_arg<'db>(
 /// function that calls itself with ever larger types would have no last version.
 pub(crate) const MAX_WEIGHT: usize = 64;
 
+/// What is wrong with where `ty` has a class, that only what is in the class
+/// tells. Reading a type leaves this out, because a class can name itself in the
+/// types of its own fields.
+pub(crate) fn misused<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
+    let stored = |ty: &Ty<'db>| match ty.holds_view(db) {
+        true => Some(format!(
+            "a `{}` borrows, so only a parameter, local, or result can be one",
+            ty.display(db)
+        )),
+        false => misused(db, ty),
+    };
+    match ty {
+        Ty::Option(inner) | Ty::Array(inner, _) | Ty::FixedList(inner, _) => stored(inner),
+        Ty::Slice(inner) => stored(inner),
+        Ty::Tuple(all) | Ty::Union(all) => all.iter().find_map(stored),
+        Ty::Struct(of) => misused_args(db, of.def(db), of.args(db)),
+        _ => None,
+    }
+}
+
+/// The same for what stands for the type parameters of `def`.
+pub(crate) fn misused_args<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    args: &[GenericArg<'db>],
+) -> Option<String> {
+    let params = generics(def.head(db)).iter();
+    params.zip(args).find_map(|(param, arg)| {
+        let GenericArg::Type(ty) = arg else {
+            return None;
+        };
+        if ty.borrows(db) {
+            let ty = ty.display(db);
+            return Some(format!("a type parameter cannot be `{ty}`, which borrows"));
+        }
+        if let Bound::Extends(base) = &param.bound
+            && *ty != Ty::Error
+            && let Some(base) = extended(db, def, base, &mut Vec::new())
+        {
+            let extends = |of: &Instance<'db>| bases(db, *of).any(|other| other == base);
+            if !matches!(ty, Ty::Struct(of) if extends(of)) {
+                let base = Ty::Struct(base).display(db);
+                let (name, ty) = (def.name(db), ty.display(db));
+                return Some(format!(
+                    "`{name}` works on what extends `{base}`, and `{ty}` does not"
+                ));
+            }
+        }
+        misused(db, ty)
+    })
+}
+
 /// The version of a class that has these type parameters, or what is wrong with
 /// it. `None` is what the class itself reports.
 pub(crate) fn version<'db>(
@@ -1106,30 +1185,15 @@ pub(crate) fn version<'db>(
     Ok(Some(of))
 }
 
-/// Checks that each of `args` is one that `T: (f32, f64)` or `T: Base` allows.
+/// Checks that each of `args` is one that `T: (f32, f64)` lists. [`misused_args`]
+/// checks `T: Base`.
 pub(crate) fn bounds<'db>(
     db: &'db dyn Database,
     def: Def<'db>,
     args: &[GenericArg<'db>],
 ) -> Result<(), String> {
     for (param, arg) in generics(def.head(db)).iter().zip(args) {
-        let GenericArg::Type(ty) = arg else {
-            continue;
-        };
-        if let Bound::Extends(base) = &param.bound
-            && *ty != Ty::Error
-            && let Some(base) = extended(db, def, base, &mut Vec::new())
-        {
-            let extends = |of: &Instance<'db>| bases(db, *of).any(|other| other == base);
-            if !matches!(ty, Ty::Struct(of) if extends(of)) {
-                let base = Ty::Struct(base).display(db);
-                let (name, ty) = (def.name(db), ty.display(db));
-                return Err(format!(
-                    "`{name}` works on what extends `{base}`, and `{ty}` does not"
-                ));
-            }
-        }
-        let Bound::OneOf(_) = &param.bound else {
+        let (Bound::OneOf(_), GenericArg::Type(ty)) = (&param.bound, arg) else {
             continue;
         };
         let all = bound_types(db, def, &param.bound, &mut Vec::new());
@@ -1220,9 +1284,6 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
             let ty = field.ty.as_ref().map_or(Ty::Error, |ty| reader.ty(ty));
             if ty == Ty::None {
                 reader.error(field.span, "a field cannot be only `None`");
-            }
-            if ty.is_view() {
-                reader.error(field.span, "a struct cannot store a borrow");
             }
             if makes_itself && field.default.is_some() {
                 reader.error(field.span, "set this in `__init__`");
@@ -1406,10 +1467,22 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
             format!("`{}` exceeds the maximum allowed size", def.name(db)),
         );
     }
-    let copy = match def.head(db) {
-        Head::Class(head) => head.copy,
-        _ => None,
+    let (copy, base) = match def.head(db) {
+        Head::Class(head) => (head.copy, head.base.as_ref()),
+        _ => (None, None),
     };
+    if let (Some(expr), Some(base)) = (base, class.base)
+        && let Some(message) = misused(db, &Ty::Struct(base))
+    {
+        error(expr.span, message);
+    }
+    for field in class.fields.iter().filter(|field| field.owner == instance) {
+        // As something that is stored, whatever it is.
+        let stored = Ty::Option(Box::new(field.ty.clone()));
+        if let Some(message) = misused(db, &stored) {
+            error(field.span, message);
+        }
+    }
     // One version of a generic class that is Copy is enough.
     let never_copy = |field: usize| {
         let mut all = checked_as(db, def).iter();
@@ -1685,10 +1758,6 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         }
         // Address (8 bytes on all targets) + u32 length + 4 bytes padding.
         Ty::Slice(_) | Ty::Str => Size { size: 16, align: 8 },
-        Ty::Input(_) => Size {
-            size: QUEUE_SIZE,
-            align: 8,
-        },
         Ty::FrameStr(len) => Size {
             size: len.known().unwrap_or(1),
             align: 1,
@@ -1923,7 +1992,6 @@ impl<'db> Matcher<'_, 'db> {
                         self.ty(element, e);
                         self.size(len, n);
                     }
-                    ("Input", [frame], Ty::Input(f)) => self.ty(frame, f),
                     ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
                     ("Slice", [element], Ty::Array(e, dims)) => {
                         self.ty(element, &Ty::row(e, dims));
@@ -1972,7 +2040,6 @@ pub(crate) fn weight(db: &dyn Database, arg: &GenericArg<'_>) -> usize {
             Ty::Array(inner, _)
             | Ty::Option(inner)
             | Ty::FixedList(inner, _)
-            | Ty::Input(inner)
             | Ty::Slice(inner) => of(db, inner),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().map(|ty| of(db, ty)).sum(),
             Ty::Struct(class) => class.args(db).iter().map(|arg| weight(db, arg)).sum(),

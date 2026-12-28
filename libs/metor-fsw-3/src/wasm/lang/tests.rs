@@ -219,7 +219,7 @@ fn test_bad_systems_are_refused() {
         let module = module.unwrap_or_else(|errors| panic!("{source}\n{errors:?}"));
         super::system::systems(module.manifest).map_err(|refusal| refusal.to_string())
     };
-    let head = "from typing import Literal\nfrom metor.fsw import Frame, Output, State, system\n\
+    let head = "from typing import Literal\nfrom metor.fsw import Frame, Input, Output, State, system\n\
         class In(Frame):\n    n: i32\nclass S(State):\n    n: i32 = 0\n\
         class Needy(State):\n    n: i32\n    def __init__(self, x: i32) -> None:\n        self.n = x\n\
         class Log(Frame):\n    n: i32\n\
@@ -257,12 +257,6 @@ fn test_bad_systems_are_refused() {
             "None",
             10,
             "`Maybe.n`: only an input can be optional",
-        ),
-        (
-            "*, a: Mut[Input[i32]]",
-            "None",
-            10,
-            "an `Input` holds a `Frame`",
         ),
         ("a: Mut[Bare]", "None", 7, "or a default for each field"),
         ("*, a: Log", "None", 10, "a frame named `Log`"),

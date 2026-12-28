@@ -6,11 +6,13 @@ What `metor-lang` is missing, as of 2026-12-28. `docs/design.md` describes what 
 - Items marked **decide** need a language decision before any code.
 - Sections 1 to 3 are in suggested order.
 
-## 1. metor out of the compiler
+## 1. General purpose
 
-The compiler no longer knows what a system is. It still knows one of metor's classes, which moves to `metor.fsw`:
+The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `Input`, and `Output`, are in `metor.fsw`, which `metor-fsw-3` has.
 
-- [ ] `Input`: needs classes that hold a borrow, which behave as a `Slice` does.
+- [ ] A name for the crate that does not say metor, and a repository or a release of its own.
+- [ ] **decide** Extending a class that has its own `__init__`.
+- [ ] **decide** Lifetimes, for a struct that borrows from two things, or that can be made to borrow another.
 
 ## 2. Language
 

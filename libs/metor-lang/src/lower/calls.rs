@@ -8,8 +8,8 @@ use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
-    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, method_of, read_type, signature,
-    static_of,
+    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused, read_type,
+    signature, static_of,
 };
 
 /// What a call binds arguments to: a parameter or a field.
@@ -32,8 +32,10 @@ struct Call<'db> {
     passed: Vec<(Arg, Mark, Option<Ty<'db>>)>,
     /// What to lend to `Mut` parameters, and to which views.
     mutable: Vec<(u32, Path, Span)>,
-    /// Views that the call uses, or that its result may look into.
+    /// Views that the call uses.
     holders: Vec<u32>,
+    /// Views that its result may look into.
+    from: Vec<u32>,
 }
 
 /// Whether a method is one that its class is asked for, rather than a value.
@@ -95,8 +97,15 @@ impl<'db> Lower<'db> {
     }
 
     /// Reads a type that is written where a value could be.
-    fn type_of(&mut self, expr: &syntax::Expr) -> Ty<'db> {
-        read_type(self.db, self.file, &self.generics, expr, &mut self.errors)
+    pub(super) fn type_of(&mut self, expr: &syntax::Expr) -> Ty<'db> {
+        let ty = read_type(self.db, self.file, &self.generics, expr, &mut self.errors);
+        match misused(self.db, &ty) {
+            Some(message) => {
+                self.error(expr.span, message);
+                Ty::Error
+            }
+            None => ty,
+        }
     }
 
     /// Whether `expr` is the name of a class.
@@ -120,8 +129,8 @@ impl<'db> Lower<'db> {
         let ty = Ty::Struct(class);
         let to = self.target(&ty, to);
         // Temporaries aside, whatever moves here moves to where it goes.
-        self.construct(class, args, span, &to);
-        Value::owned(ty, to)
+        let from = self.construct(class, args, span, &to);
+        self.made(ty, to, &from, span)
     }
 
     /// Matches arguments to slots, returning slot bindings and the source-order
@@ -297,7 +306,6 @@ impl<'db> Lower<'db> {
                 }
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
-            Ty::Input(_) => self.input_method(receiver, base.span, name, args, span),
             Ty::Int(_) | Ty::Float(_)
                 if matches!(name, "to_le_bytes" | "to_be_bytes" | "to_bits") =>
             {
@@ -356,11 +364,12 @@ impl<'db> Lower<'db> {
         let mut call = Call {
             name,
             // Only a call that returns a view can borrow for longer than it runs.
-            lends: sig.returns.is_view(),
+            lends: sig.returns.borrows(self.db),
             changes: can_change(&sig.params),
             passed: Vec::new(),
             mutable: Vec::new(),
             holders: Vec::new(),
+            from: Vec::new(),
         };
         let mut params = &sig.params[..];
         if let Some((receiver, at, before)) = receiver
@@ -411,8 +420,8 @@ impl<'db> Lower<'db> {
             self.out
                 .push(Stmt::Assign(len, load(USIZE, place.at(VIEW_LEN))));
             self.events.push(Event::View(view.root));
-            for from in call.holders {
-                let holder = view.root;
+            for from in &call.from {
+                let (holder, from) = (view.root, *from);
                 self.events.push(Event::Join { holder, from });
             }
             return Value {
@@ -424,7 +433,7 @@ impl<'db> Lower<'db> {
         if ty.is_scalar() {
             return self.read(ty, place, None);
         }
-        Value::owned(ty, place)
+        self.made(ty, place, &call.from, span)
     }
 
     /// Lowers a call's arguments after `self`, evaluating explicit arguments in
@@ -570,6 +579,7 @@ impl<'db> Lower<'db> {
         call.passed.push((at, self.mark(), None));
         call.passed.push((Arg::Value(view.len), self.mark(), None));
         call.holders.push(view.root);
+        call.from.push(view.root);
     }
 
     /// Passes a place to a `Mut` parameter, or to any `self`.
@@ -637,6 +647,14 @@ impl<'db> Lower<'db> {
         let holder = self.root(Label::Argument, &value.ty, RootKind::View);
         self.events.push(Event::View(holder));
         call.holders.push(holder);
+        if value.ty.holds_view(self.db) && !value.ty.has_room(self.db) {
+            // As with a view, the result can look only into what this borrows.
+            let from = self.root(Label::Temp, &value.ty, RootKind::View);
+            self.hold(from, &[path.root]);
+            call.from.push(from);
+        } else {
+            call.from.push(holder);
+        }
         if mutable {
             call.mutable.push((holder, path, span));
         } else {
@@ -651,6 +669,11 @@ impl<'db> Lower<'db> {
 
     /// Hands `value` over. The callee may change it, so a `Copy` one is copied.
     fn pass_owned(&mut self, call: &mut Call<'db>, value: Value<'db>, ty: &Ty<'db>, span: Span) {
+        // What it borrows stays lent, though it is gone itself.
+        let from = match ty.holds_view(self.db) && value.ty == *ty {
+            true => self.loans(&value, span),
+            false => None,
+        };
         let place = match &value.kind {
             Kind::Memory { place, owned }
                 if value.ty == *ty && (*owned || !ty.is_copy(self.db)) =>
@@ -660,10 +683,19 @@ impl<'db> Lower<'db> {
             }
             _ => {
                 let place = self.temp(ty);
-                self.store(&place, ty, value, span);
+                match from {
+                    Some(_) => self.store_same(&place, value, span),
+                    None => self.store(&place, ty, value, span),
+                }
                 place
             }
         };
+        if let Some(from) = from {
+            let holder = self.root(Label::Argument, ty, RootKind::View);
+            self.hold(holder, &[from]);
+            call.holders.push(holder);
+            call.from.push(holder);
+        }
         call.passed.push((Arg::Address(place), self.mark(), None));
     }
 
@@ -719,7 +751,7 @@ impl<'db> Lower<'db> {
                 return;
             }
         };
-        if !ty.is_copy(self.db) {
+        if !ty.is_copy(self.db) || ty.holds_view(self.db) {
             self.lend(call, &value, false, span, before);
         }
         call.passed.push((arg, self.mark(), copied));
@@ -734,8 +766,14 @@ impl<'db> Lower<'db> {
         }))
     }
 
-    /// Builds a class in `to`.
-    fn construct(&mut self, of: Instance<'db>, args: &[syntax::Arg], span: Span, to: &Place) {
+    /// Builds a class in `to`. Returns what has the loans of the views it holds.
+    fn construct(
+        &mut self,
+        of: Instance<'db>,
+        args: &[syntax::Arg],
+        span: Span,
+        to: &Place,
+    ) -> Vec<u32> {
         if init(self.db, of).is_some() && !layout(self.db, of).recursive {
             return self.construct_plain(of, args, span, to);
         }
@@ -745,9 +783,9 @@ impl<'db> Lower<'db> {
                 "`{name}` has neither `@dataclass` nor an `__init__`, so only a host can make one"
             );
             self.error(span, message);
-            return;
+            return Vec::new();
         }
-        self.fill_fields(of, args, span, to);
+        self.fill_fields(of, args, span, to)
     }
 
     /// Builds a class that has no `__init__` in `to`.
@@ -757,10 +795,11 @@ impl<'db> Lower<'db> {
         args: &[syntax::Arg],
         span: Span,
         to: &Place,
-    ) {
+    ) -> Vec<u32> {
         let (class, layout) = (class(self.db, of), layout(self.db, of));
+        let mut from = Vec::new();
         if layout.recursive {
-            return;
+            return from;
         }
         // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.
         let keyword_only = class.keyword_only || is_quat(self.db, of);
@@ -778,7 +817,13 @@ impl<'db> Lower<'db> {
         for (idx, arg) in order {
             let field = &class.fields[idx];
             self.check_private(field.owner, &field.name, arg.span);
-            self.lower_into(arg, &field.ty, &to.at(layout.offsets[idx]));
+            let to = to.at(layout.offsets[idx]);
+            if !field.ty.is_view() {
+                self.lower_into(arg, &field.ty, &to);
+            } else if let Some(view) = self.view(arg, &field.ty) {
+                from.push(view.root);
+                self.store_view(&to, view);
+            }
         }
         let slots = slots.iter().zip(&class.fields);
         for (((slot, field), bound), offset) in slots.zip(bound).zip(&layout.offsets) {
@@ -802,6 +847,7 @@ impl<'db> Lower<'db> {
                 size,
             });
         }
+        from
     }
 
     /// Builds a class by calling its `__init__`.
@@ -811,9 +857,9 @@ impl<'db> Lower<'db> {
         args: &[syntax::Arg],
         span: Span,
         to: &Place,
-    ) {
+    ) -> Vec<u32> {
         let Some(init) = init(self.db, class) else {
-            return;
+            return Vec::new();
         };
         if !init.args(self.db).is_empty() {
             self.instances.push(init);
@@ -821,11 +867,12 @@ impl<'db> Lower<'db> {
         let sig = signature(self.db, init);
         let mut call = Call {
             name: class.def(self.db).name(self.db),
-            lends: false,
+            lends: Ty::Struct(class).holds_view(self.db),
             changes: can_change(&sig.params),
             passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
             mutable: Vec::new(),
             holders: Vec::new(),
+            from: Vec::new(),
         };
         let params = sig.params.get(1..).unwrap_or_default();
         self.pass_all(&mut call, init, params, args, span);
@@ -841,6 +888,7 @@ impl<'db> Lower<'db> {
                 size,
             });
         }
+        call.from
     }
 
     fn builtin(

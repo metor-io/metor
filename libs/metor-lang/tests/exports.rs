@@ -148,7 +148,7 @@ fn the_manifest_describes_constructors() {
 
 #[test]
 fn classes_say_what_they_are_of() {
-    let source = "from typing import Literal\nfrom metor.fsw import Frame, Output\n\
+    let source = "from typing import Literal\nfrom metor.fsw import Frame, Input, Output\n\
         class A(Frame):\n    n: i32\n\
         @export\n\
         def f(a: Mut[Output[A, Literal[3]]], b: Mut[Input[A]]) -> None:\n    pass\n";

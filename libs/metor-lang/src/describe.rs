@@ -5,9 +5,7 @@ use salsa::Database;
 use crate::compiler::locate;
 use crate::db::{Def, GenericArg, Instance, export};
 use crate::lower::default_layout;
-use crate::manifest::{
-    self, ClassArg, Field, Function, Location, LogSite, Param, QUEUE_SIZE, Type,
-};
+use crate::manifest::{self, ClassArg, Field, Function, Location, LogSite, Param, Type};
 use crate::mir::Site;
 use crate::syntax::{Error, Head, Span};
 use crate::types::{
@@ -217,31 +215,10 @@ impl<'db> Describer<'db> {
             Ty::Slice(element) => Type::Slice(self.boxed(element)),
             Ty::Str => Type::Str,
             Ty::Duration => Type::Scalar("i64".into()),
-            Ty::Input(frame) => {
-                let size = Size {
-                    size: QUEUE_SIZE,
-                    align: 8,
-                };
-                let args = vec![ClassArg::Type(self.ty(frame))];
-                self.port("Input", args, size)
-            }
             Ty::Int(_) | Ty::Float(_) | Ty::Timestamp | Ty::Param(_) | Ty::Error => {
                 Type::Scalar(ty.display(db))
             }
         }
-    }
-
-    /// Describes one of the types that `metor.fsw` is to have.
-    fn port(&self, name: &str, args: Vec<ClassArg>, size: Size) -> Type {
-        Type::Class(manifest::Class {
-            name: format!("metor.fsw.{name}"),
-            full_name: format!("metor.fsw.{name}"),
-            args,
-            bases: Vec::new(),
-            size: size.size,
-            align: size.align,
-            fields: Vec::new(),
-        })
     }
 
     fn class(&mut self, of: Instance<'db>) -> manifest::Class {

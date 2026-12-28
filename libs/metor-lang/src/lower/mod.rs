@@ -234,6 +234,12 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
             }
         }
     }
+    let checker = Checker {
+        db,
+        roots: &lower.roots,
+    };
+    let borrows = checker.check(&lower.events);
+    lower.errors.extend(borrows);
     lower.finish(0)
 }
 
@@ -568,6 +574,8 @@ impl<'db> Lower<'db> {
             label,
             ty: ty.clone(),
             kind,
+            holds: kind == RootKind::View || ty.holds_view(self.db),
+            part: None,
         });
         self.roots.len() as u32 - 1
     }
@@ -747,6 +755,14 @@ impl<'db> Lower<'db> {
             );
             return then_present && else_present;
         }
+        if ty.is_view() {
+            // Only a default comes here, which has to work in any caller.
+            if let Some(view) = self.view(expr, ty) {
+                self.events.push(Event::Give(view.root, expr.span));
+                self.store_view(to, view);
+            }
+            return false;
+        }
         let value = self.value(expr, Some(payload(ty)), Some(to));
         let present = matches!(ty, Ty::Option(_)) && value.ty == *payload(ty);
         self.store(to, ty, value, expr.span);
@@ -805,18 +821,85 @@ impl<'db> Lower<'db> {
             self.mismatch(span, ty, &value.ty);
             return;
         }
+        if ty.borrows(self.db) {
+            // `keep` is for these, and tells what they borrow.
+            let message = format!(
+                "a `{}` borrows, so it cannot be kept here",
+                ty.display(self.db)
+            );
+            self.error(span, message);
+            return;
+        }
+        self.store_same(to, value, span);
+    }
+
+    /// Stores a view as it is in memory.
+    fn store_view(&mut self, to: &Place, view: View) {
+        let address = expr(Scalar::Address, M::Address(view.at));
+        self.out.push(Stmt::Assign(to.clone(), address));
+        self.out.push(Stmt::Assign(to.at(VIEW_LEN), view.len));
+    }
+
+    /// Stores a struct that holds a view. Returns what has its loans, which
+    /// whatever `to` is must join.
+    fn keep(&mut self, to: &Place, ty: &Ty<'db>, value: Value<'db>, span: Span) -> Option<u32> {
+        if value.ty != *ty {
+            self.mismatch(span, ty, &value.ty);
+            return None;
+        }
+        let from = self.loans(&value, span)?;
+        self.store_same(to, value, span);
+        Some(from)
+    }
+
+    /// What has the loans of a struct that holds a view.
+    fn loans(&mut self, value: &Value<'db>, span: Span) -> Option<u32> {
+        if value.path.is_none() && value.ty != Ty::Error {
+            self.error(span, "what this borrows is lost; give it a name first");
+        }
+        value.path.as_ref().map(|path| path.root)
+    }
+
+    /// Makes `root` hold the loans that `from` have, and no others.
+    fn hold(&mut self, root: u32, from: &[u32]) {
+        if from.contains(&root) {
+            return;
+        }
+        self.events.push(Event::View(root));
+        for from in from {
+            self.events.push(Event::Join {
+                holder: root,
+                from: *from,
+            });
+        }
+    }
+
+    /// A new `ty` at `place`. If it holds a view, that borrows what `from` do.
+    fn made(&mut self, ty: Ty<'db>, place: Place, from: &[u32], span: Span) -> Value<'db> {
+        let mut value = Value::owned(ty, place);
+        if value.ty.holds_view(self.db) {
+            let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
+            self.events.push(Event::Write(root, span));
+            self.hold(root, from);
+            value.path = Some(Path::root(root));
+        }
+        value
+    }
+
+    fn store_same(&mut self, to: &Place, value: Value<'db>, span: Span) {
+        let ty = value.ty.clone();
         self.take(&value, span);
         match value.kind {
             Kind::Nothing | Kind::View(_) => {}
             Kind::Scalar(expr) => self.out.push(Stmt::Assign(to.clone(), expr)),
             Kind::Memory { place, .. } => {
                 if place != *to {
-                    self.copy(to, place.clone(), ty);
-                    self.moved(value.path.as_ref(), place, ty);
+                    self.copy(to, place.clone(), &ty);
+                    self.moved(value.path.as_ref(), place, &ty);
                 }
             }
             Kind::Nullable(pointer) => {
-                let inner = payload(ty).clone();
+                let inner = payload(&ty).clone();
                 let ((), then) = self.aside(|l| {
                     l.copy(to, Place::local(pointer), &inner);
                     l.set_tag(to, &inner, true);
@@ -907,6 +990,46 @@ impl<'db> Lower<'db> {
     /// value's kind is always `Memory` or `View`, except for an optional
     /// parameter or an error. Whoever uses the place records how.
     fn loc(&mut self, e: &syntax::Expr) -> Loc<'db> {
+        let mut loc = self.unread(e);
+        if let (true, Kind::Memory { place, .. }) = (loc.value.ty.is_view(), &loc.value.kind) {
+            let place = place.clone();
+            loc.value = self.load_view(loc.value.ty, place, loc.value.path, e.span);
+        }
+        loc
+    }
+
+    /// Reads a view that a struct holds.
+    fn load_view(
+        &mut self,
+        ty: Ty<'db>,
+        place: Place,
+        path: Option<Path>,
+        span: Span,
+    ) -> Value<'db> {
+        let Some(path) = path else {
+            return self.error(span, "what this borrows is lost; give it a name first");
+        };
+        let view = self.new_view(Label::Temp, &ty);
+        self.out.push(Stmt::Point {
+            to: view.at.local,
+            address: expr(Scalar::Address, M::Load(place.clone())),
+        });
+        let len = expr(USIZE, M::Load(place.at(VIEW_LEN)));
+        let to = Place::local(view.at.local + 1);
+        self.out.push(Stmt::Assign(to, len));
+        self.hold(view.root, &[path.root]);
+        self.events.push(Event::Read(path.clone(), span));
+        self.roots[view.root as usize].part = Some(path);
+        self.note_view(view.at.local, view.root);
+        Value {
+            ty,
+            kind: Kind::View(view),
+            path: None,
+        }
+    }
+
+    /// The same, but what is a view in memory stays one.
+    fn unread(&mut self, e: &syntax::Expr) -> Loc<'db> {
         match &e.kind {
             ExprKind::Name(name) => {
                 if let Some(var) = self.vars.iter().position(|var| var.name == *name) {

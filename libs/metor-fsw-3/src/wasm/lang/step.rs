@@ -20,7 +20,7 @@ use crate::wasm::guest::{Trap, WasmError};
 use super::Machine;
 use super::frame::Stamped;
 use super::logs::Logs;
-use super::system::{self, Arg, Block, QUEUE_COUNT, QUEUE_READ, QUEUE_SIZE, System};
+use super::system::{self, Arg, Block, QUEUE_LEN, QUEUE_SIZE, System};
 use super::value::{self, Check, encode_params};
 
 /// Bytes of the time that a system is given.
@@ -563,7 +563,6 @@ impl Queue {
         let bytes = room.checked_mul(size as u32).ok_or_else(too_large)?;
         let block = guest.alloc(QUEUE_SIZE)?;
         let samples = guest.alloc(bytes)?;
-        guest.write_address(block, samples)?;
         Ok(Self {
             source,
             block,
@@ -582,26 +581,25 @@ impl Queue {
         log: &mut LogPort,
         now: Timestamp,
     ) -> Result<(), WasmError> {
-        let count = word(guest, self.block + QUEUE_COUNT)?;
-        let read = word(guest, self.block + QUEUE_READ)?;
-        // Compiled code changes only how many it read, and up to `count`.
-        if read > count || count as usize != self.order.len() {
+        let left = word(guest, self.block + QUEUE_LEN)? as usize;
+        // Compiled code only makes the slice smaller, from its start.
+        let Some(read) = self.order.len().checked_sub(left) else {
             return Err(WasmError::OutOfBounds {
                 offset: self.block,
-                len: count as usize,
+                len: left,
             });
-        }
+        };
         let Source {
             input,
             checks,
             size,
         } = &mut self.source;
         let size = *size;
-        let (left, room) = ((count - read) as usize, self.room as usize);
-        let kept = guest.bytes(self.samples + read * size as u32, left * size)?;
+        let room = self.room as usize;
+        let kept = guest.bytes(self.samples + (read * size) as u32, left * size)?;
         self.unread.clear();
         self.unread.extend_from_slice(kept);
-        self.order.drain(..read as usize);
+        self.order.drain(..read);
         for (index, arrival) in self.order.iter_mut().enumerate() {
             arrival.index = index;
         }
@@ -633,8 +631,8 @@ impl Queue {
             guest.write(self.samples + to * size as u32, sample)?;
         }
         let count = self.order.len() as u32;
-        guest.write(self.block + QUEUE_COUNT, &count.to_le_bytes())?;
-        guest.write(self.block + QUEUE_READ, &0_u32.to_le_bytes())
+        guest.write_address(self.block, self.samples)?;
+        guest.write(self.block + QUEUE_LEN, &count.to_le_bytes())
     }
 }
 

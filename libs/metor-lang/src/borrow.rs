@@ -20,6 +20,10 @@ pub(crate) struct Root<'db> {
     pub label: Label,
     pub ty: Ty<'db>,
     pub kind: RootKind,
+    /// Whether it holds loans: a view, or a struct that has one.
+    pub holds: bool,
+    /// The field of a struct that this view is all or part of.
+    pub part: Option<Path>,
 }
 
 pub(crate) enum Label {
@@ -83,7 +87,7 @@ pub(crate) enum Event {
     /// Replaces the whole of a root, even one that moved.
     Write(u32, Span),
     Move(u32, Moved, Span),
-    /// Makes `0` a view that holds no loans.
+    /// Makes `0`, which can hold loans, hold none.
     View(u32),
     /// Lends `path` to the view `holder`.
     Lend {
@@ -97,7 +101,7 @@ pub(crate) enum Event {
         holder: u32,
         from: u32,
     },
-    /// Returns a view.
+    /// Lets a view, or a struct that has one, outlive this call.
     Give(u32, Span),
     If(Vec<Event>, Vec<Event>),
     Loop(Vec<Event>),
@@ -319,7 +323,7 @@ impl<'db> Checker<'_, 'db> {
             Event::Give(view, _) => *view,
             _ => return,
         };
-        if self.roots[used as usize].kind == RootKind::View {
+        if self.roots[used as usize].holds {
             live.insert(used);
         }
     }

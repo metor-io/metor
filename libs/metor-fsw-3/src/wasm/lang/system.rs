@@ -79,12 +79,11 @@ pub(crate) struct Input {
     pub frame: Class,
 }
 
-/// Bytes of an `Input`: the address of the first unread sample, and two
-/// `u32`s, how many there are, oldest first, and how many of them the system
-/// has read.
+/// Bytes of an `Input`, which is a slice of the samples that the system has not
+/// read, oldest first: the address of the first, and a `u32`, how many there
+/// are. The system moves the start as it reads.
 pub(crate) const QUEUE_SIZE: u32 = 16;
-pub(crate) const QUEUE_COUNT: u32 = 8;
-pub(crate) const QUEUE_READ: u32 = 12;
+pub(crate) const QUEUE_LEN: u32 = 8;
 
 /// An `Output` is two `u32`s, how many frames it holds and how many did not
 /// fit, and then room for `depth` frames, which starts at

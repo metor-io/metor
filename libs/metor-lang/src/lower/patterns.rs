@@ -35,7 +35,7 @@ impl<'db> Lower<'db> {
         if value.ty == Ty::Error {
             return;
         }
-        if let Ty::None | Ty::Slice(_) = value.ty {
+        if matches!(value.ty, Ty::None | Ty::Slice(_)) || value.ty.holds_view(self.db) {
             let message = format!("a `{}` cannot be matched", value.ty.display(self.db));
             self.error(subject.span, message);
             return;

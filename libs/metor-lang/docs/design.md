@@ -230,7 +230,7 @@ def summary(status: Status, rate: Vec3) -> FrameStr[Literal[64]]:
     return line
 ```
 
-- A `str` owns nothing, so a struct cannot hold one. One in quotes borrows nothing either, so a function can return it.
+- A `str` owns nothing: it borrows, as a `Slice` does. One in quotes borrows nothing either, so a function can return it.
 - A `FrameStr` is laid out as Rust's: the text, and then NULs to the end. Telemetry shows it as text. It goes wherever a `str` does, and any text can be stored in one. Text that does not fit is cut at a character, and so is text with a NUL. It is an error for text in quotes not to fit.
 - A frame from Rust can hold bytes that are not UTF-8. The text ends before the first of them.
 - `len(s)` and `s[2:5]` count bytes, as in Rust and unlike in Python. A range that ends inside a character traps. `s[0]` is an error, because it could be part of a character; `s.as_bytes()[0]` is a byte.
@@ -280,12 +280,30 @@ The decorator covers `self` only; other parameters still use `Mut[T]` and `Own[T
 
 `b = a` moves unless the type is `Copy`; using `a` afterwards is an error. Only whole values move: `b = a.part` is an error that suggests `copy(..)`. `copy(a)` copies explicitly. Values are dropped at the end of their scope.
 
-A borrow lives in a local or a parameter, or is returned. It cannot go into a field, a container, or a closure that outlives the call. A returned view counts as borrowing *every* borrowed argument, so no annotation is needed to say which.
+A borrow lives in a local or a parameter, or is returned. It cannot go into a container. A returned view counts as borrowing *every* borrowed argument, so no annotation is needed to say which.
 
 A loan lasts until the last use of the view that holds it, so there are no lifetimes to write. Two rules keep call order out of the way:
 
 - `Mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
 - Operands and arguments are read left to right. In `p.x + bump(p)`, `p.x` is the value from before the call.
+
+A class can hold a `Slice` or a `str`, and then it behaves as one:
+
+```python
+@dataclass
+class Reader:
+    rest: Slice[u8]
+
+    @mut
+    def take(self, n: usize) -> Slice[u8]:
+        first = self.rest[:n]
+        self.rest = self.rest[n:]
+        return first
+```
+
+- A `Reader` is a parameter, a local, or a result. Nothing can hold one: no field, container, optional, or type parameter. It borrows what its slices do, for as long as it is used.
+- After it is made, a slice in it can only become a part of itself. So a function that takes a `Mut[Reader]` cannot make it borrow anything else, and a caller need not look inside. `__init__` can set one to any argument, or part of one.
+- What `take` returns borrows the bytes, and not the `Reader`, so `a = r.take(2)` and then `b = r.take(2)` works. If a class also has an array, a list, or a `FrameStr`, a result could look into that, and so it borrows both.
 
 [`samples/rejected.py`](samples/rejected.py) lists thirteen errors the compiler must report, and the tests check each message. [`samples/rejected_config.py`](samples/rejected_config.py) holds one more, which waits for config.
 
@@ -341,7 +359,7 @@ def detumble(
       ...
   ```
 
-  `drain()` reads all the unread samples, as a `Slice[T]` that borrows the input. `latest()` returns a copy of the newest unread one, or `None`, and skips those before it. As in Rust, it leaves that one unread, so it returns it again until a newer one arrives. What a step does not read stays for the next. If the system falls so far behind that the rings fill, its producers drop new frames, and log that. Unlike Rust's `drain()`, samples of several producers come ordered by their timestamps, and on a tie by which producer was connected first.
+  `drain()` reads all the unread samples, as a `Slice[T]` that stays until the step ends. `latest()` returns a copy of the newest unread one, or `None`, and skips those before it. As in Rust, it leaves that one unread, so it returns it again until a newer one arrives. What a step does not read stays for the next. If the system falls so far behind that the rings fill, its producers drop new frames, and log that. Unlike Rust's `drain()`, samples of several producers come ordered by their timestamps, and on a tie by which producer was connected first.
 - **Parameters** are the other arguments. Their defaults are written once, here.
 - **State** is the argument before the `*` whose class extends `State`. If the class has an `__init__`, that takes parameters too, and `target.py` builds the state with them, as in `amplify(Gain(gain=3.0), imu=imu)`. It can leave the state out if all of them have defaults.
 - **The time** of the cycle is an argument before the `*` that is a `Timestamp`. A system that needs no state, or no time, does not list it.
@@ -474,7 +492,7 @@ A new compiler parses the prelude first, which is about 0.05 ms of each cold tim
 
 ### The borrow checker
 
-Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 440 lines, against an estimate of 1,500–3,000, because views are the only thing that can hold a loan and there are no regions to infer.
+Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 450 lines, against an estimate of 1,500–3,000, because only views and the structs that have them can hold a loan, and there are no regions to infer.
 
 It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A function with no loans or moves skips it.
 
@@ -535,7 +553,7 @@ This does not prove everything:
 - `f.defaults` writes the defaults of a function's parameters, at the offsets that the manifest gives.
 - The rings stay in Rust, where Kani, Loom, and Miri cover them.
 
-An `Input`'s queue is 16 bytes: the address of its unread samples, how many there are at byte 8, and how many of them the system read at byte 12. The host sets the last to 0 before each step, and keeps what is left after it.
+An `Input` is a `Slice` of the samples that the system has not read, so it takes 16 bytes: the address of the first, and how many there are at byte 8. Reading moves its start, so the host sees how many were read from how many are left. It keeps those for the next step.
 
 Each output's block is a count of frames written, a count of those that did not fit, both `uint32_t`, and then the frames, from byte 8 or their alignment, whichever is more. The host sets both counts to 0 before each step.
 
@@ -598,7 +616,7 @@ The module imports only `env.memory`, and carries its manifest, as JSON, in a cu
 - **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, or every one for an `Input`, calls the system, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it, or is skipped in an `Input`.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
-- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Frame`, `State`, and `Output` are ordinary classes in `metor.fsw`. `Input` is still in the compiler, and moves there once the language can express it.
+- **metor checks its own rules.** What makes a function a system is in `metor-fsw-3`, in `src/wasm/lang/system.rs`. `Frame`, `State`, `Input`, and `Output` are ordinary classes in [`metor.fsw`](../../metor-fsw-3/src/wasm/lang/fsw.py), and the compiler knows none of them.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
 
 **WASM is the default, for flight too.** It contains what the compiler cannot rule out: fuel ends an endless loop, and a wrong `@extern` reaches only its own pack's memory. Native code is opt-in, for a pack that needs the speed and whose `@extern` functions are trusted.

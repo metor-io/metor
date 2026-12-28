@@ -243,6 +243,10 @@ impl<'db> Lower<'db> {
         let Some(result) = result else {
             return Value::error();
         };
+        if result.ty.holds_view(self.db) {
+            let message = format!("a constant cannot be a `{}`", result.ty.display(self.db));
+            return self.error(value.span, message);
+        }
         // Unless it also left code behind, which may not run before a later use.
         if let Kind::Scalar(value) = &result.kind
             && is_const(value)
@@ -1069,7 +1073,9 @@ impl<'db> Lower<'db> {
         if types.contains(&Ty::Error) {
             return Value::error();
         }
-        let bad = types.iter().position(|ty| *ty == Ty::None || ty.is_view());
+        let bad = types
+            .iter()
+            .position(|ty| *ty == Ty::None || ty.borrows(self.db));
         if let Some(bad) = bad {
             let message = format!("a tuple cannot hold a `{}`", types[bad].display(self.db));
             return self.error(parts[bad].span, message);
@@ -1154,6 +1160,22 @@ impl<'db> Lower<'db> {
             return Value::none();
         }
         let to = self.temp(&ty);
+        if ty.holds_view(self.db) {
+            let made = self.made(ty.clone(), to.clone(), &[], then.span);
+            let root = made.path.as_ref().map(|path| path.root);
+            let arm = |value, span| {
+                let (to, ty) = (&to, &ty);
+                move |l: &mut Self| {
+                    if let (Some(root), Some(from)) = (root, l.keep(to, ty, value, span)) {
+                        l.hold(root, &[from]);
+                    }
+                }
+            };
+            a_stmts.append(self.aside(arm(a, then.span)).1);
+            b_stmts.append(self.aside(arm(b, orelse.span)).1);
+            self.push_if(cond, a_stmts, b_stmts);
+            return made;
+        }
         a_stmts.append(self.aside(|l| l.store(&to, &ty, a, then.span)).1);
         b_stmts.append(self.aside(|l| l.store(&to, &ty, b, orelse.span)).1);
         self.push_if(cond, a_stmts, b_stmts);

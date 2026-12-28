@@ -232,3 +232,32 @@ fn bad_bases_are_refused() {
         "{circle:#?}"
     );
 }
+
+/// Reading a class must not need that class to be read already.
+#[test]
+fn classes_can_name_themselves_in_bounds() {
+    for (source, wanted) in [
+        (
+            "class A(Record):\n    x: Shelf[A]",
+            vec!["1: `A` contains itself"],
+        ),
+        (
+            "class A(Record):\n    x: Shelf[B]\nclass B(Record):\n    y: Shelf[A]",
+            vec!["1: `A` contains itself", "3: `B` contains itself"],
+        ),
+        (
+            "class Of[T: Record](Record):\n    n: i64\nclass A(Of[A]):\n    x: i64",
+            vec![],
+        ),
+        (
+            "class Of[T: Record]:\n    n: i64\nclass A(Record):\n    x: FixedList[Of[A], Literal[2]]",
+            vec![],
+        ),
+        (
+            "class Of[T: Record]:\n    n: i64\nclass A:\n    x: FixedList[Of[A], Literal[2]]",
+            vec!["4: `Of` works on what extends `Record`, and `A` does not"],
+        ),
+    ] {
+        assert_eq!(refused(source), wanted, "{source}");
+    }
+}
