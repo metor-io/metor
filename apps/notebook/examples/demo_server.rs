@@ -1,10 +1,12 @@
 //! A metor-db with a made-up satellite in it, to try the notebook on.
 //!
-//! `cargo run -p metor-notebook --example demo_server [ADDR]` serves ten minutes of history
+//! `cargo run -p metor-notebook --example demo_server [ADDR [DIR]]` serves ten minutes of history
 //! and then streams: `adcs.sensors` with `gyro_b` and `temp`, and `power.bus.voltage`. It also
-//! keeps a notebook called `example`.
+//! keeps a notebook called `example`. With `DIR` the database stays there, and goes on from what
+//! it has the next time.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,23 +44,35 @@ fn bytes(value: Vec<f64>) -> Vec<u8> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::args().nth(1);
     let addr: SocketAddr = addr.as_deref().unwrap_or("127.0.0.1:2250").parse()?;
-    let dir = tempfile::tempdir()?;
-    let db = Arc::new(DB::create(dir.path().join("db"))?);
+    let temp = tempfile::tempdir()?;
+    let dir = std::env::args().nth(2).map(PathBuf::from);
+    let dir = dir.unwrap_or_else(|| temp.path().join("db"));
+    let is_new = !dir.exists();
+    let db = Arc::new(match is_new {
+        true => DB::create(dir)?,
+        false => DB::open(dir)?,
+    });
     let period = PERIOD.as_micros() as i64;
     let start = Timestamp::now().0 - HISTORY * period;
     let seconds = move |time: i64| (time - start) as f64 / 1e6;
     let mut live = Vec::new();
     for (name, shape, value) in CHANNELS {
         let id = ComponentId::new(name);
-        db.insert_component(id, ComponentSchema::new(PrimType::F64, shape))?;
-        db.set_component_metadata(ComponentMetadata {
-            component_id: id,
-            name: name.into(),
-            metadata: Default::default(),
-        })?;
+        if is_new {
+            db.insert_component(id, ComponentSchema::new(PrimType::F64, shape))?;
+            db.set_component_metadata(ComponentMetadata {
+                component_id: id,
+                name: name.into(),
+                metadata: Default::default(),
+            })?;
+        }
         let component = db
             .with_state(|state| state.get_component(id).cloned())
-            .ok_or("the component was just added")?;
+            .ok_or("the database has no such component")?;
+        live.push((component.clone(), value));
+        if !is_new {
+            continue;
+        }
         let history: Vec<(Timestamp, Vec<u8>)> = (0..HISTORY)
             .map(|i| start + i * period)
             .map(|time| (Timestamp(time), bytes(value(seconds(time)))))
@@ -68,7 +82,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             history.iter().map(|(time, bytes)| (*time, &bytes[..])),
             SpanSource::LocalIngest,
         )?;
-        live.push((component, value));
     }
     let example = file::read(include_str!("example.py"))?;
     println!("serving on {addr}");
@@ -83,14 +96,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    std::thread::spawn(move || {
+    let publish = move || {
         // Until the server listens.
         std::thread::sleep(Duration::from_millis(300));
         let put = store::publish(addr, "example", example);
         if let Err(err) = futures_lite::future::block_on(put) {
             eprintln!("the example notebook was not made: {err}");
         }
-    });
+    };
+    if is_new {
+        std::thread::spawn(publish);
+    }
     stellarator::run(|| async move {
         let listener = stellarator::net::TcpListener::bind(addr)?;
         Server { listener, db }.run().await
