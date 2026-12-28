@@ -21,14 +21,12 @@ class Box:
     def view(self) -> Slice[i32]:
         return self.items
 
-    @mut
-    def bump(self) -> i32:
+    def bump(self: mut[Self]) -> i32:
         self.n += 1
         self.items.append(self.n)
         return self.n
 
-    @own
-    def finish(self) -> i32:
+    def finish(self: own[Self]) -> i32:
         self.n = 100
         return self.n
 
@@ -44,14 +42,14 @@ def total(xs: Slice[i32]) -> i32:
         n += x
     return n
 
-def consume(b: Own[Box]) -> i32:
+def consume(b: own[Box]) -> i32:
     return b.n
 
-def both(a: Mut[Box], b: Box) -> i32:
+def both(a: mut[Box], b: Box) -> i32:
     a.n = 5
     return a.n + b.n
 
-def swap(a: Mut[Box], b: Mut[Box]) -> None:
+def swap(a: mut[Box], b: mut[Box]) -> None:
     n = a.n
     a.n = b.n
     b.n = n
@@ -127,7 +125,7 @@ fn what_the_borrow_checker_refuses_is_a_fault() {
         // Outlives what it looks at.
         "def bad() -> Slice[i32]:\n    a = box(1)\n    return a.view()",
         "def bad() -> Slice[i32]:\n    return box(1).view()",
-        "def lose(a: Own[Box]) -> Slice[i32]:\n    return a.items\n\ndef bad() -> Slice[i32]:\n    return lose(box(1))",
+        "def lose(a: own[Box]) -> Slice[i32]:\n    return a.items\n\ndef bad() -> Slice[i32]:\n    return lose(box(1))",
     ];
     for source in cases {
         let source = format!("{source}\n\ndef test() -> i32:\n    v = bad()\n    return v[0]\n");

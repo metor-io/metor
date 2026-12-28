@@ -17,10 +17,10 @@ fn word(bytes: &[u8]) -> u32 {
 
 /// Exports the methods of the sample's `Deframer`.
 const EXPORTS: &str = "
-def push(d: Mut[Deframer], data: Slice[u8]) -> bool:
+def push(d: mut[Deframer], data: Slice[u8]) -> bool:
     return d.push(data)
 
-def advance(d: Mut[Deframer]) -> MessageId | None:
+def advance(d: mut[Deframer]) -> MessageId | None:
     return d.advance()
 
 def payload(d: Deframer) -> Slice[u8]:

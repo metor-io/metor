@@ -31,15 +31,13 @@ class Input[T: Frame]:
 
     _unread: Slice[T]
 
-    @mut
-    def drain(self) -> Slice[T]:
+    def drain(self: mut[Self]) -> Slice[T]:
         """Reads all of them."""
         all = self._unread
         self._unread = self._unread[len(all):]
         return all
 
-    @mut
-    def latest(self) -> T | None:
+    def latest(self: mut[Self]) -> T | None:
         """Returns a copy of the newest, and skips the others. It stays unread,
         so this returns it again until a newer one arrives."""
         if len(self._unread) == 0:
@@ -60,8 +58,7 @@ class Output[T: Frame, N: int = Literal[1]]:
     """How many did not fit."""
     _frames: Array[T, N]
 
-    @mut
-    def write(self, frame: T) -> bool:
+    def write(self: mut[Self], frame: T) -> bool:
         """Publishes a copy of `frame` when the step ends, or returns `False` if
         there is no room."""
         next = usize(self._count)

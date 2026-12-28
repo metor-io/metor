@@ -108,8 +108,7 @@ class C:
     def __init__(self) -> None:
         self.n = 1
 
-    @mut
-    def next(self) -> i32:
+    def next(self: mut[Self]) -> i32:
         self.n += 1
         return self.n
 
@@ -207,7 +206,7 @@ class Box:
     n: i32
     m: f64
 
-def f(a: i32, b: Box, c: Mut[Box], d: Own[Box], e: Slice[i32], g: i32 | None) -> Box:
+def f(a: i32, b: Box, c: mut[Box], d: own[Box], e: Slice[i32], g: i32 | None) -> Box:
     return Box(a, 1.0)
 ";
     let mut compiler = Compiler::default();

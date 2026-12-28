@@ -50,21 +50,18 @@ class Box:
     def rest(self, n: usize) -> Slice[i32]:
         return self.items[n:]
 
-    @mut
-    def bump(self) -> i32:
+    def bump(self: mut[Self]) -> i32:
         self.n += 1
         self.items.append(self.n)
         return self.n
 
-    @mut
-    def drop_first(self) -> bool:
+    def drop_first(self: mut[Self]) -> bool:
         if len(self.items) == 0:
             return False
         self.items.remove_prefix(1)
         return True
 
-    @own
-    def finish(self) -> i32:
+    def finish(self: own[Self]) -> i32:
         self.n *= 3
         return self.n + total(self.items)
 
@@ -79,7 +76,7 @@ def box(n: i32) -> Box:
 def trio(a: i32, b: i32, c: i32) -> Trio:
     return [a, b, c]
 
-def turn(t: Mut[Trio], by: i32) -> i32:
+def turn(t: mut[Trio], by: i32) -> i32:
     t[0] += by
     return t[1]
 
@@ -97,27 +94,27 @@ def pick(c: bool, a: Slice[i32], b: Slice[i32]) -> Slice[i32]:
 def longest(a: Box, b: Box) -> Slice[i32]:
     return a.items if len(a.items) > len(b.items) else b.view()
 
-def both(a: Mut[Box], b: Box) -> i32:
+def both(a: mut[Box], b: Box) -> i32:
     a.n -= b.n
     a.items.extend(b.items)
     return a.n + b.n
 
-def merge(a: Mut[Box], b: Own[Box]) -> i32:
+def merge(a: mut[Box], b: own[Box]) -> i32:
     b.n += 1
     a.at = b.at
     a.n = b.n
     return b.finish()
 
-def swap(a: Mut[Box], b: Mut[Box]) -> None:
+def swap(a: mut[Box], b: mut[Box]) -> None:
     n = a.n
     a.n = b.n
     b.n = n
 
-def watch(p: Point, b: Mut[Box]) -> i32:
+def watch(p: Point, b: mut[Box]) -> i32:
     b.at = Point(p.x + 1, p.y)
     return p.x
 
-def move_on(p: Mut[Point], q: Point) -> f64:
+def move_on(p: mut[Point], q: Point) -> f64:
     p.x += q.x
     p.y = q.y - p.y
     return p.y + q.y
@@ -142,7 +139,7 @@ def apart(a: i32, b: i32) -> i32:
 def scale[T: (i32, f64)](x: T, k: T = 3) -> T:
     return x * k
 
-def grow(b: Mut[Box], by: i32) -> None:
+def grow(b: mut[Box], by: i32) -> None:
     b.n += by
     b.items.append(by)
 ";

@@ -166,9 +166,9 @@ pub struct Param {
 pub enum Mode {
     /// Only read it.
     Read,
-    /// `Mut[T]`: change it.
+    /// `mut[T]`: change it.
     Mut,
-    /// `Own[T]`: leave anything there, so nothing can use it again.
+    /// `own[T]`: leave anything there, so nothing can use it again.
     Own,
 }
 

@@ -9,8 +9,7 @@ class Stack[T, N: int = Literal[4]]:
         self.items = FixedList()
         self.pushed = 0
 
-    @mut
-    def push(self, item: Own[T]) -> bool:
+    def push(self: mut[Self], item: own[T]) -> bool:
         self.pushed += 1
         return self.items.append(item)
 
@@ -21,7 +20,7 @@ class Stack[T, N: int = Literal[4]]:
         return copy(self.items[i])
 
     @staticmethod
-    def of[A, M: int](item: Own[A]) -> Stack[A, M]:
+    def of[A, M: int](item: own[A]) -> Stack[A, M]:
         s: Stack[A, M] = Stack()
         s.push(item)
         return s

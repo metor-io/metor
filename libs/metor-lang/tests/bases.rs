@@ -17,8 +17,7 @@ class Record:
     def tag(self) -> i64:
         return self.id * 10
 
-    @mut
-    def rename(self, id: i64) -> None:
+    def rename(self: mut[Self], id: i64) -> None:
         self.id = id
         self.flag = True
 
@@ -71,8 +70,7 @@ class Shelf[T: Record, N: int = Literal[2]]:
     def __init__(self) -> None:
         self.items = FixedList()
 
-    @mut
-    def put(self, item: T) -> i64:
+    def put(self: mut[Self], item: T) -> i64:
         self.items.append(copy(item))
         return item.tag()
 ";

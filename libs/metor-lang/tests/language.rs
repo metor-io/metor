@@ -571,7 +571,7 @@ class Counter(State):
     last: u8 | None = None
 
 @system
-def count(state: Mut[Counter], now: Timestamp, *, tick: Tick, step: u8 = 1, offset: Vec3 = vec3(0.0, 0.5, 0.0)) -> Count:
+def count(state: mut[Counter], now: Timestamp, *, tick: Tick, step: u8 = 1, offset: Vec3 = vec3(0.0, 0.5, 0.0)) -> Count:
     seen = state.last is not None
     state.last = tick.n
     state.total += tick.n * step
@@ -808,7 +808,7 @@ fn evaluation_order_and_frontend_regressions() {
 class Counter:
     n: i32
 
-def next_val(c: Mut[Counter]) -> i32:
+def next_val(c: mut[Counter]) -> i32:
     c.n += 1
     return c.n
 
@@ -826,7 +826,7 @@ def test_keyword_arg_order() -> i32:
     c = Counter(0)
     return sub(b=next_val(c), a=next_val(c))
 
-def mk_mat(c: Mut[Counter]) -> Mat3:
+def mk_mat(c: mut[Counter]) -> Mat3:
     c.n += 7
     return eye()
 
@@ -839,7 +839,7 @@ def test_rows_evaluates_receiver() -> i32:
 class Idx:
     n: usize
 
-def bump_idx(i: Mut[Idx]) -> usize:
+def bump_idx(i: mut[Idx]) -> usize:
     i.n = 1
     return 0
 
@@ -855,7 +855,7 @@ def test_nested_list_index_and_append() -> i32:
     ls[i.n].append(i32(bump_idx(i)) + 99)
     return first * 1000 + ls[0][1]
 
-def bump_none(c: Mut[Counter], d: i32) -> None:
+def bump_none(c: mut[Counter], d: i32) -> None:
     c.n += d
 
 def test_none_ternary(flag: bool) -> i32:
@@ -966,8 +966,7 @@ from typing import Literal
 class Box:
     items: FixedList[i32, Literal[4]]
 
-    @mut
-    def push(self, x: i32) -> i32:
+    def push(self: mut[Self], x: i32) -> i32:
         self.items.append(x)
         return x
 

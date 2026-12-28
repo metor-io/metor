@@ -29,7 +29,7 @@ class DetumbleState(State):
 
 @system
 def detumble(
-    state: Mut[DetumbleState],
+    state: mut[DetumbleState],
     *,
     estimate: AttitudeEstimate,
     mode: ModeCmd | None,

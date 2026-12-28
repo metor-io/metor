@@ -34,7 +34,7 @@ fn block(xs: [i64; 2], tag: i64) -> Vec<u8> {
 fn drain_reads_every_sample_once() {
     let source = "
 @system
-def digits(now: Timestamp, *, x: Mut[Input[In]], also: In | None, base: i64 = 10) -> Out:
+def digits(now: Timestamp, *, x: mut[Input[In]], also: In | None, base: i64 = 10) -> Out:
     all: i64 = 0
     samples = x.drain()
     for sample in samples:
@@ -80,7 +80,7 @@ class Count(State):
     n: i64 = 0
 
 @system
-def every_third(state: Mut[Count], now: Timestamp, *, x: Mut[Input[In]]) -> Out | None:
+def every_third(state: mut[Count], now: Timestamp, *, x: mut[Input[In]]) -> Out | None:
     state.n += 1
     if state.n % 3 != 0:
         return None
@@ -103,7 +103,7 @@ def every_third(state: Mut[Count], now: Timestamp, *, x: Mut[Input[In]]) -> Out 
 fn latest_leaves_the_newest_unread() {
     let source = "
 @system
-def newest(now: Timestamp, *, x: Mut[Input[In]], all: bool = False) -> Out:
+def newest(now: Timestamp, *, x: mut[Input[In]], all: bool = False) -> Out:
     n: i64 = -1
     last = x.latest()
     if last is not None:
@@ -139,14 +139,14 @@ def newest(now: Timestamp, *, x: Mut[Input[In]], all: bool = False) -> Out:
 #[test]
 fn functions_take_inputs() {
     let source = "
-def fresh(x: Mut[Input[In]]) -> Slice[In]:
+def fresh(x: mut[Input[In]]) -> Slice[In]:
     return x.drain()
 
-def size[T: Frame](x: Mut[Input[T]]) -> usize:
+def size[T: Frame](x: mut[Input[T]]) -> usize:
     return len(x.drain())
 
 @system
-def f(now: Timestamp, *, x: Mut[Input[In]], y: Mut[Input[Block]]) -> Out:
+def f(now: Timestamp, *, x: mut[Input[In]], y: mut[Input[Block]]) -> Out:
     all = fresh(x)
     return Out(n=all[0].n * 100 + all[-1].n * 10 + i64(size(y)))
 ";
@@ -165,7 +165,7 @@ def f(now: Timestamp, *, x: Mut[Input[In]], y: Mut[Input[Block]]) -> Out:
 fn a_waiting_system_keeps_its_samples() {
     let source = "
 @system
-def f(now: Timestamp, *, x: Mut[Input[In]], go: In) -> Out:
+def f(now: Timestamp, *, x: mut[Input[In]], go: In) -> Out:
     return Out(n=i64(len(x.drain())) + go.n)
 ";
     let mut host = run(source);
@@ -223,7 +223,7 @@ def f() -> f64:
     return f64(t)
 
 @system
-def g(now: Timestamp, *, b: Mut[Input[Block]]) -> Out:
+def g(now: Timestamp, *, b: mut[Input[Block]]) -> Out:
     t: i64 = 0
     for one in b.drain():
         for x in one.xs:
@@ -245,19 +245,19 @@ def g(now: Timestamp, *, b: Mut[Input[Block]]) -> Out:
 fn bad_inputs_are_refused() {
     let cases = [
         (
-            "x: Mut[Input[In]]) -> None:\n    x.read()",
+            "x: mut[Input[In]]) -> None:\n    x.read()",
             "`Input[In]` has no `read`",
         ),
         (
-            "x: Mut[Input[In]]) -> None:\n    x.drain(1)",
+            "x: mut[Input[In]]) -> None:\n    x.drain(1)",
             "too many arguments",
         ),
         (
-            "x: Mut[Input[In]]) -> None:\n    y = x",
+            "x: mut[Input[In]]) -> None:\n    y = x",
             "cannot move out of a borrow",
         ),
         (
-            "x: Mut[Input[In]]) -> None:\n    y = copy(x)",
+            "x: mut[Input[In]]) -> None:\n    y = copy(x)",
             "only a host can make an `Input[In]`, so it cannot be copied",
         ),
     ];
@@ -272,7 +272,7 @@ fn bad_inputs_are_refused() {
     let helper = "\ndef f(x: Input[In]) -> usize:\n    return len(x.drain())\n";
     let found = errors(&format!("{FRAMES}{helper}"));
     assert!(
-        found.len() == 1 && found[0].contains("`drain` needs `Mut[Input[In]]`"),
+        found.len() == 1 && found[0].contains("`drain` needs `mut[Input[In]]`"),
         "{found:?}"
     );
 }
@@ -299,7 +299,7 @@ class Block:
 def make() -> Block:
     return Block(1)
 
-def own(b: Own[Block]) -> None:
+def own(b: own[Block]) -> None:
     pass
 
 def f() -> Block:
@@ -322,7 +322,7 @@ def f() -> Block:
 fn samples_outlast_the_next_call() {
     let source = "
 @system
-def f(now: Timestamp, *, x: Mut[Input[In]]) -> Out:
+def f(now: Timestamp, *, x: mut[Input[In]]) -> Out:
     first = x.drain()
     none = x.drain()
     n = i64(len(first)) * 100 + i64(len(none)) * 10

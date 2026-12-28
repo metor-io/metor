@@ -17,8 +17,7 @@ class Stack[T, N: int = Literal[4]]:
         self.items = FixedList()
         self.pushed = 0
 
-    @mut
-    def push(self, item: Own[T]) -> bool:
+    def push(self: mut[Self], item: own[T]) -> bool:
         self.pushed += 1
         return self.items.append(item)
 
@@ -29,7 +28,7 @@ class Stack[T, N: int = Literal[4]]:
         return copy(self.items[i])
 
     @staticmethod
-    def of[A, M: int](item: Own[A]) -> Stack[A, M]:
+    def of[A, M: int](item: own[A]) -> Stack[A, M]:
         s: Stack[A, M] = Stack()
         s.push(item)
         return s
@@ -193,7 +192,7 @@ class Out(Frame):
     mean: f64
 
 @system
-def mean(state: Mut[Mean[Literal[4]]]) -> Out:
+def mean(state: mut[Mean[Literal[4]]]) -> Out:
     sum = 0.0
     for x in state.seen:
         sum += x
@@ -220,7 +219,7 @@ class Last[N: int](State):
         self.seen[3] = 1.0
 
 @export
-def f(state: Mut[Last[Literal[{n}]]]) -> None:
+def f(state: mut[Last[Literal[{n}]]]) -> None:
     pass
 "
         )
@@ -254,7 +253,7 @@ def f(a: Pair[E, Pair[bool, Big]]) -> None:
 fn a_copy_type_is_copy_where_its_parts_are() {
     let use_twice = |ty: &str, value: &str| {
         refused(&format!(
-            "\ndef take(p: Own[Pair[i64, {ty}]]) -> None:\n    pass\n\
+            "\ndef take(p: own[Pair[i64, {ty}]]) -> None:\n    pass\n\
              def f() -> None:\n    p = Pair(i64(1), {value})\n    take(p)\n    take(p)\n"
         ))
     };
@@ -305,7 +304,7 @@ fn bad_classes_are_refused() {
             "expected `Stack[bool]`, found `Stack[i64]`",
         ),
         (
-            "def f(s: Mut[Stack[i64]]) -> None:\n    s.push(True)",
+            "def f(s: mut[Stack[i64]]) -> None:\n    s.push(True)",
             "expected `i64`, found `bool`",
         ),
         ("def f(s: Stack[i64]) -> None:\n    s.push(1)", "read-only"),

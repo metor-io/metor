@@ -57,7 +57,7 @@ const TYPES: &str = "
 class Item:
     n: i32
 
-def swap[A, B](pair: Own[tuple[A, B]]) -> tuple[B, A]:
+def swap[A, B](pair: own[tuple[A, B]]) -> tuple[B, A]:
     return (copy(pair[1]), copy(pair[0]))
 
 def pick[T](first: T, second: T, which: bool) -> T:
@@ -68,7 +68,7 @@ def last[T](xs: Slice[T], otherwise: T) -> T:
         return copy(otherwise)
     return copy(xs[len(xs) - 1])
 
-def add[T, N: int](xs: Mut[FixedList[T, N]], x: Own[T]) -> usize:
+def add[T, N: int](xs: mut[FixedList[T, N]], x: own[T]) -> usize:
     xs.append(x)
     return len(xs)
 
@@ -106,8 +106,7 @@ fn a_method_can_be_generic() {
 class Sum:
     of: f64
 
-    @mut
-    def add[N: int](self, v: Array[f64, N]) -> None:
+    def add[N: int](self: mut[Self], v: Array[f64, N]) -> None:
         for i in range(len(v)):
             self.of += v[i]
 
@@ -153,8 +152,7 @@ fn arguments_run_once() {
 class Count:
     n: i32
 
-    @mut
-    def next(self) -> i32:
+    def next(self: mut[Self]) -> i32:
         self.n += 1
         return self.n
 
@@ -257,7 +255,7 @@ fn bad_calls_are_refused() {
         ("total(v, v[0], n)", "expected `f64`, found `i32`"),
         (
             "poke(n)",
-            "in `poke[T=i32]`: a `Mut` parameter holds fields or elements; return a new value instead",
+            "in `poke[T=i32]`: a `mut` parameter holds fields or elements; return a new value instead",
         ),
     ] {
         let source = format!(
@@ -267,7 +265,7 @@ def made[N: int]() -> Array[f64, N]:
     return zeros()
 def total[T: (f32, f64), N: int](v: Array[T, N], a: T, b: T) -> T:
     return a
-def poke[T](x: Mut[T]) -> None:
+def poke[T](x: mut[T]) -> None:
     pass
 def f(m: Array[f64, Literal[2], Literal[3]], v: Vec3, n: i32) -> None:
     x = {call}

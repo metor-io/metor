@@ -13,16 +13,16 @@ class Filter:
     value: f64
 
     def clear(self) -> None:
-        self.value = 0.0  # ERR: `self` is a read-only borrow; mark `clear` with `@mut`
+        self.value = 0.0  # ERR: `self` is a read-only borrow; declare it `self: mut[Self]`
 
-    def halve(self: Mut[Self]) -> None:  # ERR: write `@mut` instead of annotating `self`
+    def halve(self: Self) -> None:  # ERR: `self` is a `mut[Self]`, an `own[Self]`, or has no type
         self.value = self.value / 2.0
 
 
-def consume(f: Own[Filter]) -> None: ...
+def consume(f: own[Filter]) -> None: ...
 
 
-def reset(f: Mut[Filter]) -> None:
+def reset(f: mut[Filter]) -> None:
     f.value = 0.0
 
 
@@ -40,14 +40,14 @@ def use_after_own() -> f64:
 
 
 def write_through_read_only(f: Filter) -> None:
-    f.value = 0.0  # ERR: `f` is a read-only borrow; declare it `Mut[Filter]`
+    f.value = 0.0  # ERR: `f` is a read-only borrow; declare it `mut[Filter]`
 
 
 def lend_read_only_as_mut(f: Filter) -> None:
-    reset(f)  # ERR: `reset` needs `Mut[Filter]`
+    reset(f)  # ERR: `reset` needs `mut[Filter]`
 
 
-def take_from_borrow(f: Mut[Filter]) -> Filter:
+def take_from_borrow(f: mut[Filter]) -> Filter:
     return f  # ERR: cannot move out of a borrow
 
 
@@ -56,13 +56,13 @@ class Message:
     payload: Slice[Slice[u8]]  # ERR: only a parameter, local, or result can borrow
 
 
-def change_while_lent(d: Mut[Deframer], more: Slice[u8]) -> usize:
+def change_while_lent(d: mut[Deframer], more: Slice[u8]) -> usize:
     view = d.payload()
     d.push(more)  # ERR: `view` still borrows `d`
     return len(view)
 
 
-def grow_while_iterating(xs: Mut[FixedList[u8, Literal[8]]]) -> None:
+def grow_while_iterating(xs: mut[FixedList[u8, Literal[8]]]) -> None:
     for x in xs:
         xs.append(x)  # ERR: the loop borrows `xs`
 

@@ -160,8 +160,7 @@ fn a_definition_or_variable_can_be_called_log() {
 class Book:
     lines: i32
 
-    @mut
-    def info(self, by: i32) -> i32:
+    def info(self: mut[Self], by: i32) -> i32:
         self.lines += by
         return self.lines
 

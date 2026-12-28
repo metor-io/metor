@@ -6,15 +6,13 @@ class Reader:
     rest: Slice[u8]
     read: i64 = 0
 
-    @mut
-    def take(self, n: usize) -> Slice[u8]:
+    def take(self: mut[Self], n: usize) -> Slice[u8]:
         first = self.rest[:n]
         self.rest = self.rest[n:]
         self.read += 1
         return first
 
-    @own
-    def skip(self, n: usize) -> Reader:
+    def skip(self: own[Self], n: usize) -> Reader:
         self.rest = self.rest[n:]
         return self
 
@@ -24,8 +22,7 @@ class Words:
     def __init__(self, text: str) -> None:
         self.text = text.strip()
 
-    @mut
-    def next(self) -> str:
+    def next(self: mut[Self]) -> str:
         at = self.text.find(" ")
         if at is None:
             word = self.text

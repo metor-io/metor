@@ -917,8 +917,7 @@ class Status:
     name: Name
     lines: Array[i32, Literal[2]]
 
-    @mut
-    def bump(self) -> i32:
+    def bump(self: mut[Self]) -> i32:
         self.name += "!"
         self.lines[0] += 1
         return self.lines[0]

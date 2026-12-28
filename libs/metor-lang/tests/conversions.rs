@@ -238,7 +238,7 @@ class Memory(State):
     longest: Duration = seconds(0)
 
 @system
-def watch(state: Mut[Memory], now: Timestamp, *, x: In, timeout: Duration = seconds(0.25)) -> Out:
+def watch(state: mut[Memory], now: Timestamp, *, x: In, timeout: Duration = seconds(0.25)) -> Out:
     first = state.first
     if first is None:
         first = now

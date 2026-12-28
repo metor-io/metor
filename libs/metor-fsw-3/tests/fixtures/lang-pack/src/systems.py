@@ -18,7 +18,7 @@ def scale(now: Timestamp, *, imu: Imu, gain: f64 = 2.0) -> Imu:
 
 
 @system
-def total(state: Mut[Total], now: Timestamp, *, imu: Imu | None) -> Imu | None:
+def total(state: mut[Total], now: Timestamp, *, imu: Imu | None) -> Imu | None:
     """Adds up its input, and publishes the odd sums."""
     if imu is not None:
         state.sum += imu.sample
@@ -107,9 +107,9 @@ def chatty(now: Timestamp, *, imu: Imu) -> Imu:
 @system
 def split(
     now: Timestamp,
-    same: Mut[Output[Imu]],
-    imu: Mut[Output[Imu, Literal[2]]],
-    mixed: Mut[Output[Mixed]],
+    same: mut[Output[Imu]],
+    imu: mut[Output[Imu, Literal[2]]],
+    mixed: mut[Output[Mixed]],
     *,
     source: Imu,
 ) -> None:
@@ -136,10 +136,10 @@ class Steps(State):
 
 @system
 def digits(
-    state: Mut[Steps],
+    state: mut[Steps],
     *,
-    imu: Mut[Input[Imu]],
-    mixed: Mut[Input[Mixed]],
+    imu: mut[Input[Imu]],
+    mixed: mut[Input[Mixed]],
     every: i32 = 2,
     base: f64 = 10.0,
 ) -> Imu | None:
@@ -165,14 +165,14 @@ class Gain(State):
 
 
 @system
-def amplify(state: Mut[Gain], *, imu: Imu, offset: f64 = 0.0) -> Imu:
+def amplify(state: mut[Gain], *, imu: Imu, offset: f64 = 0.0) -> Imu:
     """Scales each sample by its state's gain, and counts its runs."""
     state.runs += 1
     return Imu(sample=imu.sample * state.gain + offset + 100.0 * f64(state.runs))
 
 
 @system
-def stamps(now: Timestamp, a: Mut[Output[Imu, Literal[2]]], *, imu: Imu) -> None:
+def stamps(now: Timestamp, a: mut[Output[Imu, Literal[2]]], *, imu: Imu) -> None:
     """Stamps only one of its frames."""
     a.write(Imu(sample=imu.sample))
     a.write(Imu(timestamp=now - seconds(0.001), sample=-imu.sample))
@@ -190,8 +190,7 @@ class Mean[N: int](State):
             self.seen[i] = first
         self.next = 0
 
-    @mut
-    def add(self, sample: f64) -> f64:
+    def add(self: mut[Self], sample: f64) -> f64:
         self.seen[self.next] = sample
         self.next = (self.next + 1) % len(self.seen)
         sum = 0.0
@@ -201,12 +200,12 @@ class Mean[N: int](State):
 
 
 @system
-def smooth(state: Mut[Mean[Literal[2]]], *, imu: Imu) -> Imu:
+def smooth(state: mut[Mean[Literal[2]]], *, imu: Imu) -> Imu:
     """Averages the last two samples."""
     return Imu(sample=state.add(imu.sample))
 
 
 @system
-def smoother(state: Mut[Mean[Literal[4]]], *, imu: Imu) -> Imu:
+def smoother(state: mut[Mean[Literal[4]]], *, imu: Imu) -> Imu:
     """Averages the last four samples."""
     return Imu(sample=state.add(imu.sample))

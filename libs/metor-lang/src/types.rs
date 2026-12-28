@@ -641,11 +641,11 @@ impl<'db> Reader<'_, 'db> {
                 }
                 Ty::Tuple(all)
             }
-            ("Mut" | "Own", _) => {
+            ("mut" | "own", _) => {
                 let message = format!("only a parameter can be `{name}`");
                 self.error(span, message)
             }
-            ("Ref" | "Pool" | "Handle" | "list", _) => {
+            ("ref" | "Pool" | "Handle" | "list", _) => {
                 self.error(span, format!("`{name}` is not supported yet"))
             }
             _ => self.error(span, "expected a type"),
@@ -774,18 +774,18 @@ impl<'db> Reader<'_, 'db> {
         None
     }
 
-    /// Reads a parameter's type, and `Mut` or `Own` around it.
+    /// Reads a parameter's type, and `mut` or `own` around it.
     fn param(&mut self, expr: &Expr) -> (Ty<'db>, Mode) {
         let (inner, mode) = match &expr.kind {
-            ExprKind::Index(base, inner) if is_name(base, "Mut") => (&**inner, Mode::Mut),
-            ExprKind::Index(base, inner) if is_name(base, "Own") => (&**inner, Mode::Own),
+            ExprKind::Index(base, inner) if is_name(base, "mut") => (&**inner, Mode::Mut),
+            ExprKind::Index(base, inner) if is_name(base, "own") => (&**inner, Mode::Own),
             _ => return (self.ty(expr), Mode::Read),
         };
         let ty = match self.stored(inner) {
             Ty::Option(_) => self.error(expr.span, "this cannot be optional yet"),
             ty if ty.is_scalar() && mode == Mode::Mut => {
                 let message =
-                    "a `Mut` parameter holds fields or elements; return a new value instead";
+                    "a `mut` parameter holds fields or elements; return a new value instead";
                 self.error(expr.span, message)
             }
             ty => ty,
@@ -936,26 +936,33 @@ fn receiver_param<'db>(
     if first.default.is_some() {
         reader.error(first.span, "`self` cannot have a default");
     }
-    let mut mode = match receiver {
-        Receiver::Borrow => Mode::Borrow,
-        Receiver::Mut => Mode::Mut,
-        Receiver::Own => Mode::Own,
-        Receiver::Init => Mode::Init,
+    let written = first.ty.as_ref().map(|ty| match &ty.kind {
+        ExprKind::Index(base, inner) if is_name(inner, "Self") => match &base.kind {
+            ExprKind::Name(name) if name == "mut" => Some(Mode::Mut),
+            ExprKind::Name(name) if name == "own" => Some(Mode::Own),
+            _ => None,
+        },
+        _ => None,
+    });
+    let mode = match (receiver, written) {
+        (Receiver::Init, written) => {
+            if written.is_some() {
+                reader.error(
+                    first.span,
+                    "`__init__` always writes to `self`; leave its type out",
+                );
+            }
+            Mode::Init
+        }
+        (Receiver::Typed, None) => Mode::Borrow,
+        (Receiver::Typed, Some(Some(mode))) => mode,
+        (Receiver::Typed, Some(None)) => {
+            let message = "`self` is a `mut[Self]`, an `own[Self]`, or has no type";
+            reader.error(first.span, message);
+            // Rather than report each change to it as well.
+            Mode::Mut
+        }
     };
-    if let Some(ty) = &first.ty {
-        let message = match &ty.kind {
-            ExprKind::Index(base, _) if is_name(base, "Mut") => {
-                mode = Mode::Mut;
-                "write `@mut` instead of annotating `self`"
-            }
-            ExprKind::Index(base, _) if is_name(base, "Own") => {
-                mode = Mode::Own;
-                "write `@own` instead of annotating `self`"
-            }
-            _ => "`self` needs no type",
-        };
-        reader.error(first.span, message);
-    }
     let def = method.def(reader.db);
     let (class, _) = def.name(reader.db).split_once('.')?;
     let class = resolve(reader.db, reader.file, class.to_string())?;
@@ -1979,7 +1986,7 @@ impl<'db> Matcher<'_, 'db> {
                     return self.class(args, *of);
                 }
                 match (base.as_str(), args, ty) {
-                    ("Mut" | "Own", [inner], ty) => self.ty(inner, ty),
+                    ("mut" | "own", [inner], ty) => self.ty(inner, ty),
                     ("Array" | "Matrix", [element, dims @ ..], Ty::Array(e, all))
                         if dims.len() == all.len() =>
                     {

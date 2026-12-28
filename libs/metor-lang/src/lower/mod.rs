@@ -98,7 +98,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             param: Some(param.mode),
         });
     }
-    lower.method = def.name(db).split_once('.').map(|(_, name)| name.into());
+    lower.is_method = def.name(db).contains('.');
     let params = lower.locals.len();
     if matches!(def.head(db), Head::Function(head) if head.external.is_some()) {
         lower.check_external(instance, params);
@@ -427,8 +427,7 @@ struct Lower<'db> {
     effects: u32,
     /// Where the value being lowered goes, for errors about using it later.
     destination: Moved,
-    /// This method's name.
-    method: Option<String>,
+    is_method: bool,
     flow: Flow,
     /// Per enclosing loop, what is known where it ends.
     loops: Vec<Flow>,
@@ -473,7 +472,7 @@ impl<'db> Lower<'db> {
             events: Vec::new(),
             effects: 0,
             destination: Moved::Other,
-            method: None,
+            is_method: false,
             flow: Flow {
                 reachable: true,
                 ..Flow::default()
@@ -965,15 +964,13 @@ impl<'db> Lower<'db> {
             Access::Write => return None,
             Access::Param(var) => {
                 let Var { name, ty, .. } = &self.vars[*var];
-                match &self.method {
-                    _ if ty.is_scalar() => format!("`{name}` is a parameter"),
-                    Some(method) if name == "self" => {
-                        format!("`self` is a read-only borrow; mark `{method}` with `@mut`")
-                    }
-                    _ => {
-                        let ty = ty.display(self.db);
-                        format!("`{name}` is a read-only borrow; declare it `Mut[{ty}]`")
-                    }
+                if ty.is_scalar() {
+                    format!("`{name}` is a parameter")
+                } else if self.is_method && name == "self" {
+                    "`self` is a read-only borrow; declare it `self: mut[Self]`".into()
+                } else {
+                    let ty = ty.display(self.db);
+                    format!("`{name}` is a read-only borrow; declare it `mut[{ty}]`")
                 }
             }
             Access::View => "a `Slice` is read-only".into(),

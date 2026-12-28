@@ -16,7 +16,7 @@ Everything in [`samples/`](samples) uses the syntax below. The samples pass stoc
 | WASM | Emitted directly with `wasm-encoder`. This is the path that must be fast |
 | Machine code | LLVM, linked in behind an optional Cargo feature |
 | Ownership | Types move by default. Scalars and `@derive(Copy)` types copy |
-| Borrows | Read-only by default, `Mut[T]` exclusive, `Own[T]` owning. Methods mark `self` with `@mut` or `@own`. Never stored |
+| Borrows | Read-only by default, `mut[T]` exclusive, `own[T]` owning. Methods say the same of `self`: `self: mut[Self]`. Never stored |
 | Stored references | `Pool[T]` and `Handle[T]` |
 | Integers | Explicit widths. `int` exists only at compile time. Overflow wraps |
 | Failures | Returned as unions. No exceptions and no shorthand |
@@ -259,24 +259,22 @@ log.info("mode changed", to=mode.mode)
 | Written | Means |
 |---|---|
 | `x: T` | Read-only borrow. A copy if `T` is `Copy` |
-| `x: Mut[T]` | Exclusive borrow |
-| `x: Own[T]` | The callee takes `x` |
+| `x: mut[T]` | Exclusive borrow |
+| `x: own[T]` | The callee takes `x` |
 | `-> T` | The caller owns the result |
-| `-> Slice[T]` | A view into some borrowed argument. `-> Ref[T]` will be the same for one value |
+| `-> Slice[T]` | A view into some borrowed argument. `-> ref[T]` will be the same for one value |
 
-Methods mark `self` with a decorator instead of an annotation:
+A method says the same of `self`, which is a read-only borrow without a type:
 
 ```python
 def payload(self) -> Slice[u8]: ...             # read-only borrow
 
-@mut
-def push(self, data: Slice[u8]) -> bool: ...    # exclusive borrow
+def push(self: mut[Self], data: Slice[u8]) -> bool: ...  # exclusive borrow
 
-@own
-def finish(self) -> Report: ...                 # takes `self`
+def finish(self: own[Self]) -> Report: ...      # takes `self`
 ```
 
-The decorator covers `self` only; other parameters still use `Mut[T]` and `Own[T]`. Annotating `self` is an error, so there is one spelling. `__init__` needs no decorator: it always writes to `self`.
+`mut`, `own`, and `ref` are lowercase because they say how a value is passed, and are no types of their own. `Self` is a builtin. The `self` of `__init__` has no type either: it always writes to it.
 
 `b = a` moves unless the type is `Copy`; using `a` afterwards is an error. Only whole values move: `b = a.part` is an error that suggests `copy(..)`. `copy(a)` copies explicitly. Values are dropped at the end of their scope.
 
@@ -284,7 +282,7 @@ A borrow lives in a local or a parameter, or is returned. It cannot go into a co
 
 A loan lasts until the last use of the view that holds it, so there are no lifetimes to write. Two rules keep call order out of the way:
 
-- `Mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
+- `mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
 - Operands and arguments are read left to right. In `p.x + bump(p)`, `p.x` is the value from before the call.
 
 A class can hold a `Slice` or a `str`, and then it behaves as one:
@@ -294,15 +292,14 @@ A class can hold a `Slice` or a `str`, and then it behaves as one:
 class Reader:
     rest: Slice[u8]
 
-    @mut
-    def take(self, n: usize) -> Slice[u8]:
+    def take(self: mut[Self], n: usize) -> Slice[u8]:
         first = self.rest[:n]
         self.rest = self.rest[n:]
         return first
 ```
 
 - A `Reader` is a parameter, a local, or a result. Nothing can hold one: no field, container, optional, or type parameter. It borrows what its slices do, for as long as it is used.
-- After it is made, a slice in it can only become a part of itself. So a function that takes a `Mut[Reader]` cannot make it borrow anything else, and a caller need not look inside. `__init__` can set one to any argument, or part of one.
+- After it is made, a slice in it can only become a part of itself. So a function that takes a `mut[Reader]` cannot make it borrow anything else, and a caller need not look inside. `__init__` can set one to any argument, or part of one.
 - What `take` returns borrows the bytes, and not the `Reader`, so `a = r.take(2)` and then `b = r.take(2)` works. If a class also has an array, a list, or a `FrameStr`, a result could look into that, and so it borrows both.
 
 [`samples/rejected.py`](samples/rejected.py) lists thirteen errors the compiler must report, and the tests check each message. [`samples/rejected_config.py`](samples/rejected_config.py) holds one more, which waits for config.
@@ -322,7 +319,7 @@ class Reader:
 task = export("task")
 
 @task
-def poll(count: Mut[Counter], *, limit: i32 = 10) -> bool: ...
+def poll(count: mut[Counter], *, limit: i32 = 10) -> bool: ...
 ```
 
 The manifest then lists `poll` with the tag `task`, its documentation, and its parameters: how each is passed, its type, its size, its default, and the line it is on. Types are described in full, down to the fields of each class and the classes it extends. So a host can check its own rules, and say where one is broken. Only marked functions are exported, and they cannot be generic.
@@ -338,7 +335,7 @@ from metor.fsw import system
 
 @system
 def detumble(
-    state: Mut[DetumbleState],
+    state: mut[DetumbleState],
     *,
     estimate: AttitudeEstimate,
     mode: ModeCmd | None,
@@ -349,11 +346,11 @@ def detumble(
 
 - **Inputs** are the arguments whose type is a `Frame`, and hold its newest sample. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
 
-  `Mut[Input[T]]` gives every sample instead, as Rust's `Input` does, and never keeps the system from running:
+  `mut[Input[T]]` gives every sample instead, as Rust's `Input` does, and never keeps the system from running:
 
   ```python
   @system
-  def filter(state: Mut[FilterState], *, imu: Mut[Input[Imu]]) -> Rate:
+  def filter(state: mut[FilterState], *, imu: mut[Input[Imu]]) -> Rate:
       for sample in imu.drain():
           state.add(sample)
       ...
@@ -368,9 +365,9 @@ def detumble(
   ```python
   @system
   def nav(
-      state: Mut[NavState],
-      estimate: Mut[Output[AttitudeEstimate]],
-      health: Mut[Output[NavHealth]],
+      state: mut[NavState],
+      estimate: mut[Output[AttitudeEstimate]],
+      health: mut[Output[NavHealth]],
       *,
       sensors: Sensors,
   ) -> None:
@@ -379,7 +376,7 @@ def detumble(
           health.write(NavHealth(...))
   ```
 
-  Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `Mut[Output[..]]` as well.
+  Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `mut[Output[..]]` as well.
 - A `Frame` starts with a `timestamp`, which is `Timestamp.MIN` unless the system gives another. metor replaces that with the time of the cycle when it publishes the frame. The compiler adds named, zeroed padding. metor refuses a frame that holds what others could not read, such as a `usize` or an optional value.
 
 ### Wiring
@@ -440,7 +437,7 @@ ty checks the arguments against the system's own signature. `step.now` sets the 
 1. **The no-stored-borrows rule survives the UBX parser.** The Rust `next_message` returns a struct that borrows the buffer. The port is a cursor instead: `advance()` steps, and `payload()` lends the bytes. While the caller holds that view, `push` is a compile error, so it is as safe as the Rust. The compiled port gives the same messages as the Rust on fuzzed streams.
 2. **It is not free.** Rust's `NavSat<'a>` iterator holds a payload, so it would have to become an indexed function. If this comes up often, add `@view` structs that may hold borrows but not be stored themselves. That only accepts more programs, so it can wait.
 3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
-4. **`self: Mut[Self]` was the noisiest part.** Three of the deframer's five methods needed it, so methods now use `@mut`.
+4. **`self: mut[Self]` was the noisiest part.** Three of the deframer's five methods need it. They used a `@mut` decorator for a while, but ty stops checking calls to such methods if `mut` is a decorator and a type as well.
 5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
 6. **Outputs went through three designs.** A dataclass of returned frames could not publish twice in a step, and ty saw its optional fields as optional ports. Writing through a context argument needed another name. Parameters match Rust, and `@system` can remove them from the call.
 7. **ty misses some things our checker must catch**: everything in `rejected.py`, and connecting a feedback loop to the wrong frame type.
@@ -576,7 +573,7 @@ The name is a library and one of its functions. The linker copies that function,
 | Written | Rust |
 |---|---|
 | A scalar | The same scalar. An enum is its integer |
-| Anything else, `Mut[T]` included | A pointer |
+| Anything else, `mut[T]` included | A pointer |
 | `usize` | `usize`, though a field in a struct is a `u32` |
 | `Slice[T]` | A pointer and a `usize` length |
 | `-> T`, not a scalar | An `out` pointer, passed first |
@@ -635,7 +632,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 ## Milestones
 
 1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: trap locations.
-2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, methods on enums, and names inside a `|` pattern.
+2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `ref[T]`, list literals, `mut` of a scalar or an optional, moving a value out of a `match` on a variable, methods on enums, and names inside a `|` pattern.
 3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
    **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.
    **Generic functions, `@extern`, and the prelude. Done.** Matrix functions are ordinary declarations now, with the same bits as before. Not included: inlining small functions such as `cross`.

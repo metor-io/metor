@@ -243,7 +243,7 @@ class S(State):
 def at(m: Wide, i: usize, j: usize) -> f64:
     return m[i, j]
 
-def bump(n: Mut[Wide]) -> usize:
+def bump(n: mut[Wide]) -> usize:
     n[1, 2] = 50.0
     return 0
 
@@ -311,7 +311,7 @@ def product[N: int](a: Array[f64, N], b: Array[f64, N]) -> f64:
     return a @ b
 def sized(a: Vec20, b: Vec20) -> Array[f64, Literal[2]]:
     return [product(a, b), dot(a, b)]
-def clear(v: Mut[Vec3]) -> f64:
+def clear(v: mut[Vec3]) -> f64:
     v[0] = 0.0
     return 0.0
 def changed(a: Vec3, b: Vec3) -> Array[f64, Literal[2]]:
@@ -608,7 +608,7 @@ fn bad_matrices_are_refused() {
         ("x = a[0, 3]", "index 3 is past the end, which is 3"),
         (
             "a[0, 0] = 1.0",
-            "`a` is a read-only borrow; declare it `Mut[Mat3]`",
+            "`a` is a read-only borrow; declare it `mut[Mat3]`",
         ),
         (
             "x = eye()",
@@ -659,7 +659,7 @@ def own(m: Mat3, v: Vec3) -> Mat3:
     p = p + diag(w)
     return p
 
-def field(pair: Mut[Pair], v: Vec3) -> Mat3:
+def field(pair: mut[Pair], v: Vec3) -> Mat3:
     pair.a = pair.b
     pair.a = pair.a @ pair.a
     pair.a = transpose(pair.a)
@@ -992,7 +992,7 @@ class Out(Frame):
     points: Array[Point, Literal[2], Literal[3]]
 
 @system
-def f(state: Mut[Nothing], now: Timestamp, *, out: Out) -> Out | None:
+def f(state: mut[Nothing], now: Timestamp, *, out: Out) -> Out | None:
     return copy(out)
 ";
     let host = compile(&[("test", source)], "test");

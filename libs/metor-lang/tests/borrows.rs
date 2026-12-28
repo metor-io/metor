@@ -13,15 +13,13 @@ class Reader:
     rest: Slice[u8]
     read: i64 = 0
 
-    @mut
-    def take(self, n: usize) -> Slice[u8]:
+    def take(self: mut[Self], n: usize) -> Slice[u8]:
         first = self.rest[:n]
         self.rest = self.rest[n:]
         self.read += 1
         return first
 
-    @mut
-    def one(self) -> i64:
+    def one(self: mut[Self]) -> i64:
         return i64(self.take(1)[0])
 
     def left(self) -> i64:
@@ -30,8 +28,7 @@ class Reader:
     def view(self) -> Slice[u8]:
         return self.rest
 
-    @own
-    def skip(self, n: usize) -> Reader:
+    def skip(self: own[Self], n: usize) -> Reader:
         self.rest = self.rest[n:]
         return self
 
@@ -51,8 +48,7 @@ class Words:
         if self.text.startswith(\"#\"):
             self.text = self.text[1:]
 
-    @mut
-    def next(self) -> str:
+    def next(self: mut[Self]) -> str:
         at = self.text.find(\" \")
         self.n += 1
         if at is None:
@@ -75,8 +71,7 @@ class Both:
     def first(self) -> Slice[u8]:
         return self.own[:1]
 
-    @mut
-    def add(self) -> None:
+    def add(self: mut[Self]) -> None:
         self.own.append(1)
 
 class Holder[T]:
@@ -85,7 +80,7 @@ class Holder[T]:
     def __init__(self) -> None:
         self.items = FixedList()
 
-def total(r: Mut[Reader]) -> i64:
+def total(r: mut[Reader]) -> i64:
     sum: i64 = 0
     while len(r.rest) > 0:
         sum = sum * 10 + r.one()
@@ -207,7 +202,7 @@ fn a_struct_can_hold_a_slice() {
 /// What a struct borrows is lent for as long as it is used.
 #[test]
 fn what_it_borrows_stays_lent() {
-    let start = "def f(c: bool, out: Mut[Reader]) -> i64:\n    xs = bytes()\n    ys = bytes()\n    r = Reader(xs)\n";
+    let start = "def f(c: bool, out: mut[Reader]) -> i64:\n    xs = bytes()\n    ys = bytes()\n    r = Reader(xs)\n";
     for (body, line, wanted) in [
         (
             "    xs.append(1)\n    return r.left()",
@@ -392,7 +387,7 @@ fn nothing_outlives_what_it_borrows() {
             "`xs` does not outlive this call",
         ),
         (
-            "class A:\n    s: Slice[u8]\n    def __init__(self, xs: Own[FixedList[u8, Literal[8]]]) -> None:\n        self.s = xs[1:]",
+            "class A:\n    s: Slice[u8]\n    def __init__(self, xs: own[FixedList[u8, Literal[8]]]) -> None:\n        self.s = xs[1:]",
             4,
             "`xs` does not outlive this call",
         ),
@@ -487,7 +482,7 @@ fn nothing_can_store_it() {
 fn loans_follow_every_path() {
     let helpers = "def items(s: Span[u8]) -> Slice[u8]:
     return s.items
-def taken(r: Own[Reader]) -> Slice[u8]:
+def taken(r: own[Reader]) -> Slice[u8]:
     return r.rest
 def again(s: Span[u8]) -> Span[u8]:
     return s

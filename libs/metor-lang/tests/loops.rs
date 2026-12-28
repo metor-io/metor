@@ -317,10 +317,10 @@ fn loops_and_later_values_keep_the_rules_of_borrowing() {
 class Box:
     items: FixedList[i32, Literal[4]]
 
-def take(b: Own[Box]) -> None:
+def take(b: own[Box]) -> None:
     pass
 
-def f(xs: Mut[FixedList[i32, Literal[4]]], ys: Mut[FixedList[i32, Literal[4]]]) -> None:
+def f(xs: mut[FixedList[i32, Literal[4]]], ys: mut[FixedList[i32, Literal[4]]]) -> None:
 ";
     for code in [
         "for i, x in enumerate(xs):\n        xs.append(x)",

@@ -32,7 +32,7 @@ class Plain(State):
     n: i32 = 4
 
 @task
-def add(m: Mut[Meter], xs: Slice[f64], p: Point, more: f64 | None, *, k: i8 = -3, flag: bool = True) -> Point:
+def add(m: mut[Meter], xs: Slice[f64], p: Point, more: f64 | None, *, k: i8 = -3, flag: bool = True) -> Point:
     """Adds all up."""
     for x in xs:
         m.total += x
@@ -151,7 +151,7 @@ fn classes_say_what_they_are_of() {
     let source = "from typing import Literal\nfrom metor.fsw import Frame, Input, Output\n\
         class A(Frame):\n    n: i32\n\
         @export\n\
-        def f(a: Mut[Output[A, Literal[3]]], b: Mut[Input[A]]) -> None:\n    pass\n";
+        def f(a: mut[Output[A, Literal[3]]], b: mut[Input[A]]) -> None:\n    pass\n";
     let mut compiler = common::compiler();
     compiler.set_file("test", source);
     let module = compiler.compile("test").expect("no errors");

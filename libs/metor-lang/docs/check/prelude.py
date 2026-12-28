@@ -12,7 +12,7 @@ import math
 import sys
 import types
 from dataclasses import dataclass
-from typing import Annotated, dataclass_transform, get_args, get_origin
+from typing import Annotated, Self, dataclass_transform, get_args, get_origin
 
 import annotationlib
 
@@ -111,7 +111,7 @@ class Run:
         self.state = None
         self.given = {}
         for name, kind in annotationlib.get_annotations(self.body).items():
-            while (args_of := get_args(kind)) and get_origin(kind) in (Mut, Own):
+            while (args_of := get_args(kind)) and get_origin(kind) in (mut, own):
                 (kind,) = args_of
             if kind is NAMES["Timestamp"]:
                 self.given[name] = lambda: self.now
@@ -135,9 +135,9 @@ def cross(a, b):
     return Array((a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]))
 
 
-type Mut[T] = Annotated[T, "mut"]
-type Own[T] = Annotated[T, "own"]
-type Ref[T] = Annotated[T, "ref"]
+type mut[T] = Annotated[T, "mut"]
+type own[T] = Annotated[T, "own"]
+type ref[T] = Annotated[T, "ref"]
 
 NAMES = {
     **{f"i{n}": _int(f"i{n}", -(2 ** (n - 1)), 2 ** (n - 1) - 1) for n in (8, 16, 32, 64)},
@@ -145,11 +145,10 @@ NAMES = {
     "usize": _int("usize", 0, 2**32 - 1),
     "f32": float,
     "f64": float,
-    "Mut": Mut,
-    "Own": Own,
-    "Ref": Ref,
-    "mut": lambda f: f,
-    "own": lambda f: f,
+    "mut": mut,
+    "own": own,
+    "ref": ref,
+    "Self": Self,
     "Copy": object(),
     "derive": lambda *_: lambda cls: cls,
     "extern": lambda *_: lambda f: f,

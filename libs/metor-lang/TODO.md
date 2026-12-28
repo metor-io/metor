@@ -20,7 +20,7 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 
 - [ ] ✓ `FixedList`: `pop` and `insert`.
 - [ ] ✓ `==` and `in` on slices of anything but bytes, which have both.
-- [ ] ✓ `Mut[Slice[T]]`, to fill part of a buffer.
+- [ ] ✓ `mut[Slice[T]]`, to fill part of a buffer.
 
 ### Optionals, unions, and `match`
 
@@ -28,8 +28,8 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 - [ ] ✓ Move a value out of a `match` on a variable.
 - [ ] ✓ Tuple patterns, and names inside a `|` pattern.
 - [ ] ✓ `Slice[T] | None` as a result, and slices inside a returned tuple.
-- [ ] ✓ `Mut` of a scalar or an optional.
-- [ ] `Ref[T]`, a returned view of one value. It is designed but refused.
+- [ ] ✓ `mut` of a scalar or an optional.
+- [ ] `ref[T]`, a returned view of one value. It is designed but refused.
 
 ### Classes and functions
 

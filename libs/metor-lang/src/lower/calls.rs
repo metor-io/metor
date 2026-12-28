@@ -25,12 +25,12 @@ struct Call<'db> {
     name: &'db str,
     /// Returns a view.
     lends: bool,
-    /// Has a `Mut` parameter.
+    /// Has a `mut` parameter.
     changes: bool,
     /// Each argument, where it was lowered, and its type if it is a place that
     /// the callee must see as a copy.
     passed: Vec<(Arg, Mark, Option<Ty<'db>>)>,
-    /// What to lend to `Mut` parameters, and to which views.
+    /// What to lend to `mut` parameters, and to which views.
     mutable: Vec<(u32, Path, Span)>,
     /// Views that the call uses.
     holders: Vec<u32>,
@@ -492,7 +492,7 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Settles arguments against each other, then lends out the `Mut` ones.
+    /// Settles arguments against each other, then lends out the `mut` ones.
     ///
     /// These are lent last so that `d.skip(d.consumed)` can read `d` first.
     fn finish_args(&mut self, call: &mut Call<'db>, span: Span) {
@@ -582,7 +582,7 @@ impl<'db> Lower<'db> {
         call.from.push(view.root);
     }
 
-    /// Passes a place to a `Mut` parameter, or to any `self`.
+    /// Passes a place to a `mut` parameter, or to any `self`.
     fn pass_place(
         &mut self,
         call: &mut Call<'db>,
@@ -612,7 +612,7 @@ impl<'db> Lower<'db> {
                 if let Some(reason) = self.refusal(&loc) {
                     let (name, ty) = (call.name, ty.display(self.db));
                     let reason = reason.split(';').next().unwrap_or_default();
-                    let message = format!("`{name}` needs `Mut[{ty}]`, but {reason}");
+                    let message = format!("`{name}` needs `mut[{ty}]`, but {reason}");
                     self.error(span, message);
                     return;
                 }

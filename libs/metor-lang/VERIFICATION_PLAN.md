@@ -27,7 +27,7 @@ All commands below assume the repo root `/home/sphw/code/metor-lang` and the Nix
 1. Create a small Python runtime shim (e.g., `libs/metor-lang/tests/common/python_oracle.py`) implementing the exact dialect semantics needed by `tests/generated.rs`:
    - Wrapping integer types (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `usize`) with Python floor-div / mod / `INT_MIN // -1` wrapping and zero-division trap detection.
    - `f32` / `f64` (using `struct.pack`/`unpack` for `f32` rounding and saturating float-to-int casts matching Rust `as`).
-   - `FixedList[T, N]` (with `append`, `extend`, `remove_prefix`, `clear`, `len`, indexing, slicing), `Slice[T]`, `copy()`, `Mut[T]` / `Own[T]` type aliases, `@derive(Copy)`, `@mut`, `@own`.
+   - `FixedList[T, N]` (with `append`, `extend`, `remove_prefix`, `clear`, `len`, indexing, slicing), `Slice[T]`, `copy()`, `mut[T]` / `own[T]` type aliases, `@derive(Copy)`.
 2. In `libs/metor-lang/tests/generated.rs`, run each accepted generated program under `python3` (batching programs per subprocess invocation for speed) and assert that the return value (or trap/exception vs non-trap) matches WASM, LLVM, and the MIR interpreter.
 3. Expand the random program generator in `libs/metor-lang/tests/generated.rs` to generate high-risk constructs that previously escaped coverage:
    - Out-of-order keyword arguments with side effects: `f(b=next(c), a=next(c))`.

@@ -70,18 +70,18 @@ def _text_len(s: Slice[u8], /) -> usize: ...
 
 @extern("nox.write_text")
 def _write_text[N: int](
-    out: Mut[FrameStr[N]], len: usize, s: Slice[u8], fill: u32, width: usize, style: u32, /
+    out: mut[FrameStr[N]], len: usize, s: Slice[u8], fill: u32, width: usize, style: u32, /
 ) -> usize: ...
 
 
 @extern("nox.write_number")
 def _write_number[T: (i64, u64, f32, f64), N: int](
-    out: Mut[FrameStr[N]], len: usize, x: T, fill: u32, width: usize, style: u32, /
+    out: mut[FrameStr[N]], len: usize, x: T, fill: u32, width: usize, style: u32, /
 ) -> usize: ...
 
 
 @extern("nox.write_end")
-def _write_end[N: int](out: Mut[FrameStr[N]], len: usize, /) -> None: ...
+def _write_end[N: int](out: mut[FrameStr[N]], len: usize, /) -> None: ...
 
 
 @extern("nox.parse")

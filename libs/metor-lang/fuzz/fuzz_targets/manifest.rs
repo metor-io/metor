@@ -41,13 +41,13 @@ class Count(State):
 
 @system
 def run(
-    state: Mut[Count], now: Timestamp,
-    out: Mut[Output[Imu, Literal[4]]],
-    more: Mut[Output[Imu]],
+    state: mut[Count], now: Timestamp,
+    out: mut[Output[Imu, Literal[4]]],
+    more: mut[Output[Imu]],
     *,
     imu: Imu,
     last: Imu | None,
-    all: Mut[Input[Imu]],
+    all: mut[Input[Imu]],
     gain: f64 = 2.0,
 ) -> None:
     state.n += 1
@@ -61,7 +61,7 @@ class Scale(State):
         self.by = by
 
 @system
-def scale(state: Mut[Scale], *, imu: Imu) -> None:
+def scale(state: mut[Scale], *, imu: Imu) -> None:
     pass
 
 @system

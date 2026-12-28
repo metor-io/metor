@@ -43,7 +43,7 @@ def pair(a: i32) -> Pair:
     xs: FixedList[i32, Literal[4]] = FixedList()
     return Pair(a, xs[0] if a == 7 else a ^ 5)
 
-def change(p: Mut[Pair], q: i32) -> bool:
+def change(p: mut[Pair], q: i32) -> bool:
     p.x += q
     return p.x > p.y
 

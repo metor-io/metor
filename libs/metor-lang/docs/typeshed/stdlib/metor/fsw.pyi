@@ -16,10 +16,8 @@ class Frame(_Record):
     # These are `Input`'s. In `target.py`, ty sees a port as its frame, and this
     # lets it connect to an `Input` of that frame. The compiler refuses them on
     # a frame. They keep ty from accepting fields with these names.
-    @mut
-    def drain(self) -> Slice[Self]: ...
-    @mut
-    def latest(self) -> Self | None: ...
+    def drain(self: mut[Self]) -> Slice[Self]: ...
+    def latest(self: mut[Self]) -> Self | None: ...
 
 class State(_Record):
     """What a system keeps between steps."""
@@ -27,26 +25,23 @@ class State(_Record):
 class Input[T](Protocol):
     """Every sample of an input that the system has not read, oldest first.
 
-    A system takes these as `Mut[Input[..]]`, after the `*`.
+    A system takes these as `mut[Input[..]]`, after the `*`.
     """
 
-    @mut
-    def drain(self) -> Slice[T]:
+    def drain(self: mut[Self]) -> Slice[T]:
         """Reads all of them."""
 
-    @mut
-    def latest(self) -> T | None:
+    def latest(self: mut[Self]) -> T | None:
         """Returns a copy of the newest, and skips the others. It stays unread,
         so this returns it again until a newer one arrives."""
 
 class Output[T: Frame, N: int = Literal[1]]:
     """Frames that a system publishes, at most `N` in each step.
 
-    A system takes these as `Mut[Output[..]]`, before the `*`.
+    A system takes these as `mut[Output[..]]`, before the `*`.
     """
 
-    @mut
-    def write(self, frame: T, /) -> bool:
+    def write(self: mut[Self], frame: T, /) -> bool:
         """Publishes a frame once the step ends. If there is no room, drops it
         and returns `False`."""
 

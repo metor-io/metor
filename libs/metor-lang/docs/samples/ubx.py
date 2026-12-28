@@ -95,14 +95,12 @@ class Deframer:
         self.buf = FixedList()
         self.consumed = 0
 
-    @mut
-    def push(self, data: Slice[u8]) -> bool:
+    def push(self: mut[Self], data: Slice[u8]) -> bool:
         """Appends `data`, or returns False and changes nothing if it does not fit."""
         self.drop_consumed()
         return self.buf.extend(data)
 
-    @mut
-    def advance(self) -> MessageId | None:
+    def advance(self: mut[Self]) -> MessageId | None:
         """Steps to the next message whose checksum holds."""
         self.drop_consumed()
         while True:
@@ -122,8 +120,7 @@ class Deframer:
             return self.buf[0:0]
         return self.buf[HEADER_LEN : self.consumed - CHECKSUM_LEN]
 
-    @mut
-    def drop_consumed(self) -> None:
+    def drop_consumed(self: mut[Self]) -> None:
         self.buf.remove_prefix(self.consumed)
         self.consumed = 0
 
@@ -177,7 +174,7 @@ def decode_pvt(p: Slice[u8]) -> Pvt | BadLength:
     )
 
 
-def newest_fix(d: Mut[Deframer]) -> Pvt | None:
+def newest_fix(d: mut[Deframer]) -> Pvt | None:
     """Drains `d` and returns the last valid fix in it."""
     fix: Pvt | None = None
     while True:

@@ -166,7 +166,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
         let name = param.name.clone();
         let arg = if let Some(class) = class.filter(|class| extends(class, STATE)) {
             if param.keyword_only || param.mode == Mode::Own || param.default.is_some() {
-                return error(at, "a system's state is a `Mut` before the `*`");
+                return error(at, "a system's state is a `mut` before the `*`");
             }
             if system.state.is_some() {
                 return error(at, "a system has one state");
@@ -178,7 +178,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
                 return error(at, "a system's outputs come before the `*`");
             }
             if !mutable || param.default.is_some() {
-                return error(at, "an output is a `Mut[Output[..]]`, without a default");
+                return error(at, "an output is a `mut[Output[..]]`, without a default");
             }
             if is_reserved(&name) {
                 return error(at, format!("metor adds a port named `{name}`"));
@@ -205,7 +205,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             Arg::Now
         } else if class.is_some_and(|class| class.name == INPUT) {
             if !mutable || param.default.is_some() {
-                return error(at, "an `Input` is a `Mut[Input[..]]`, without a default");
+                return error(at, "an `Input` is a `mut[Input[..]]`, without a default");
             }
             let frame = class.and_then(|class| match &class.args[..] {
                 [ClassArg::Type(ty)] => frame(ty),
@@ -258,7 +258,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
     if function.returns != Type::None {
         let Some(frame) = frame(payload(&function.returns)) else {
             let message = "a system returns a `Frame`, a `Frame | None`, or nothing; for \
-                           several outputs, take `Mut[Output[..]]` parameters";
+                           several outputs, take `mut[Output[..]]` parameters";
             return error(&function.at, message);
         };
         if !system.outputs.is_empty() {

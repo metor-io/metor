@@ -44,10 +44,10 @@ class Count(State):
 
 @system
 def split(
-    state: Mut[Count], now: Timestamp,
-    left: Mut[Output[Small]],
-    slow: Mut[Output[Large]],
-    burst: Mut[Output[Small, Literal[3]]],
+    state: mut[Count], now: Timestamp,
+    left: mut[Output[Small]],
+    slow: mut[Output[Large]],
+    burst: mut[Output[Small, Literal[3]]],
     *,
     x: In,
     scale: i64 = 2,
@@ -92,18 +92,18 @@ def split(
 #[test]
 fn write_copies_the_frame_and_says_if_it_fit() {
     let source = "
-def fill[N: int](out: Mut[Output[Small, N]], first: Small) -> i64:
+def fill[N: int](out: mut[Output[Small, N]], first: Small) -> i64:
     n: i64 = 0
     while out.write(first):
         n += 1
     return n
 
-def one(out: Mut[Output[Small]], now: Timestamp) -> bool:
+def one(out: mut[Output[Small]], now: Timestamp) -> bool:
     return out.write(Small(timestamp=now, n=7))
 
 @system
 def f(
-    now: Timestamp, a: Mut[Output[Small, Literal[4]]], b: Mut[Output[Small]], c: Mut[Output[In]], *, x: In, y: In | None
+    now: Timestamp, a: mut[Output[Small, Literal[4]]], b: mut[Output[Small]], c: mut[Output[In]], *, x: In, y: In | None
 ) -> None:
     frame = Small(n=x.n)
     b.write(frame)
@@ -153,7 +153,7 @@ def maybe(now: Timestamp, *, x: In) -> Small | None:
 fn a_trap_ends_the_step() {
     let source = "
 @system
-def divide(now: Timestamp, a: Mut[Output[Small]], *, x: In) -> None:
+def divide(now: Timestamp, a: mut[Output[Small]], *, x: In) -> None:
     a.write(Small(n=1))
     a.write(Small(n=1 // x.n))
 ";
@@ -166,7 +166,7 @@ def divide(now: Timestamp, a: Mut[Output[Small]], *, x: In) -> None:
 /// Declares a system with `count` outputs, which writes to every third.
 fn many(count: usize) -> String {
     let params: String = (0..count)
-        .map(|i| format!(", o{i}: Mut[Output[Small]]"))
+        .map(|i| format!(", o{i}: mut[Output[Small]]"))
         .collect();
     let writes: String = (0..count)
         .step_by(3)
@@ -196,38 +196,38 @@ fn bad_outputs_are_refused() {
     };
     for (params, returns, body, text) in [
         (
-            "a: Mut[Output[Small, Literal[0]]]",
+            "a: mut[Output[Small, Literal[0]]]",
             "None",
             "pass",
             "expected a size",
         ),
         (
-            "a: Mut[Output[Small]]",
+            "a: mut[Output[Small]]",
             "None",
             "a.write(Large(v=[1.0, 2.0, 3.0], flag=True))",
             "expected `Small`",
         ),
         (
-            "a: Mut[Output[Small]]",
+            "a: mut[Output[Small]]",
             "None",
             "a.write()",
             "`frame` is missing",
         ),
         (
-            "a: Mut[Output[Small]]",
+            "a: mut[Output[Small]]",
             "None",
             "a.send(Small(n=1))",
             "has no `send`",
         ),
         (
-            "a: Mut[Output[Small]]",
+            "a: mut[Output[Small]]",
             "None",
             "b = copy(a)",
             "cannot be copied",
         ),
-        ("a: Mut[Output[Small]]", "None", "b = a", "borrow"),
+        ("a: mut[Output[Small]]", "None", "b = a", "borrow"),
         (
-            "a: Mut[Output[Small]]",
+            "a: mut[Output[Small]]",
             "None",
             "n = len(a)",
             "`Output[Small]`",
@@ -238,14 +238,14 @@ fn bad_outputs_are_refused() {
         assert!(found[0].contains(text), "{params} {body}: {found:#?}");
     }
     for ty in ["i32", "Small | None", "Quat"] {
-        let found = errors(&system(&format!("a: Mut[Output[{ty}]]"), "None", "pass"));
+        let found = errors(&system(&format!("a: mut[Output[{ty}]]"), "None", "pass"));
         let want = format!("`Output` works on what extends `Frame`, and `{ty}` does not");
         assert!(found.len() == 1 && found[0].ends_with(&want), "{found:#?}");
     }
     let helper = format!("{FRAMES}\ndef f(a: Output[Small]) -> None:\n    a.write(Small(n=1))\n");
     let found = errors(&helper);
     assert!(
-        found[0].contains("`write` needs `Mut[Output[Small]]`"),
+        found[0].contains("`write` needs `mut[Output[Small]]`"),
         "{found:#?}"
     );
 }

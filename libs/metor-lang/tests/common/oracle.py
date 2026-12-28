@@ -237,7 +237,7 @@ def clone(value):
     return value
 
 
-def own(value):
+def used(value):
     """What using a value gives: a copy if its type is `Copy`."""
     return clone(value) if getattr(value, "is_copy", False) else value
 
@@ -253,7 +253,7 @@ def convert(ty, value):
         members = [arg for arg in args if arg is not type(None)]
         if len(members) == 1:
             return convert(members[0], value)
-        return own(value)
+        return used(value)
     if origin is Mut:
         return value
     if origin is Own:
@@ -278,7 +278,7 @@ def convert(ty, value):
         return value
     if ty in (float, f32) and type(value) in (int, float):
         return ty(value)
-    return own(value)
+    return used(value)
 
 
 def dataclass(cls):
@@ -288,7 +288,7 @@ def dataclass(cls):
     def init(self, *args, **named):
         given = dict(zip(fields, args)) | named
         for name in fields:
-            setattr(self, name, given[name] if name in given else own(getattr(cls, name)))
+            setattr(self, name, given[name] if name in given else used(getattr(cls, name)))
 
     cls.__init__ = init
     cls.__setattr__ = lambda self, name, value: object.__setattr__(self, name, convert(fields[name], value))
@@ -310,7 +310,7 @@ class Rewrite(ast.NodeTransformer):
     """Puts in the conversions and copies that types ask for."""
 
     def __init__(self, tree):
-        # For each function, which of its parameters are `Mut`. Methods are
+        # For each function, which of its parameters are `mut`. Methods are
         # found by name, so no two may share one.
         self.heads = {node.name: self.changed(node) for node in ast.walk(tree)
                       if isinstance(node, ast.FunctionDef)}
@@ -321,7 +321,7 @@ class Rewrite(ast.NodeTransformer):
     def changed(function):
         def is_mut(arg):
             note = arg.annotation
-            return isinstance(note, ast.Subscript) and note.value.id == "Mut"
+            return isinstance(note, ast.Subscript) and note.value.id == "mut"
 
         args = [arg for arg in function.args.args if arg.arg != "self"]
         return [arg.arg for arg in args], {arg.arg for arg in args if is_mut(arg)}
@@ -336,7 +336,7 @@ class Rewrite(ast.NodeTransformer):
 
     def visit_FunctionDef(self, node):
         outer = self.types, self.returns
-        args = [arg for arg in node.args.args if arg.annotation]
+        args = [arg for arg in node.args.args if arg.annotation and arg.arg != "self"]
         self.types = {arg.arg: arg.annotation for arg in args}
         self.returns = node.returns
         body = [self.assign(arg.arg, self.call("convert", arg.annotation, self.name(arg.arg))) for arg in args]
@@ -370,7 +370,7 @@ class Rewrite(ast.NodeTransformer):
         value = self.visit(node.value)
         [target] = node.targets
         known = self.types.get(target.id) if isinstance(target, ast.Name) else None
-        node.value = self.call("convert", known, value) if known else self.call("own", value)
+        node.value = self.call("convert", known, value) if known else self.call("used", value)
         node.targets = [self.visit(target)]
         return node
 
@@ -380,7 +380,7 @@ class Rewrite(ast.NodeTransformer):
         return node
 
     def visit_List(self, node):
-        return self.call("listed", *(self.call("own", self.visit(item)) for item in node.elts))
+        return self.call("listed", *(self.call("used", self.visit(item)) for item in node.elts))
 
     def visit_BinOp(self, node):
         if isinstance(node.left, ast.List):
@@ -399,24 +399,24 @@ class Rewrite(ast.NodeTransformer):
         for i, arg in enumerate(node.args):
             arg = self.visit(arg)
             is_mut = i < len(params) and params[i] in changed
-            node.args[i] = arg if is_mut else self.call("own", arg)
+            node.args[i] = arg if is_mut else self.call("used", arg)
         for keyword in node.keywords:
             keyword.value = self.visit(keyword.value)
             if keyword.arg not in changed:
-                keyword.value = self.call("own", keyword.value)
+                keyword.value = self.call("used", keyword.value)
         return node
 
     def visit_match_case(self, node):
         names = [part.name for part in ast.walk(node.pattern) if getattr(part, "name", None)]
         node.guard = node.guard and self.visit(node.guard)
-        copies = [self.assign(name, self.call("own", self.name(name))) for name in names]
+        copies = [self.assign(name, self.call("used", self.name(name))) for name in names]
         node.body = copies + self.block(node.body)
         return node
 
 
 NAMES = INTS | {
-    "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "Mut": Mut, "Own": Own,
-    "Copy": Copy, "derive": derive, "dataclass": dataclass, "copy": clone, "own": own,
+    "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "mut": Mut, "own": Own,
+    "Copy": Copy, "derive": derive, "dataclass": dataclass, "copy": clone, "used": used,
     "convert": convert, "divide": divide, "floored": floored, "sqrt": sqrt,
     "Array": Array, "listed": listed, "repeated": lambda item, times: Literal([item] * times),
     "abs": each(lambda x: type(x)(math.fabs(x) if isinstance(x, float) else abs(int(x)))),

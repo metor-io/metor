@@ -218,8 +218,7 @@ fn chains() {
 class Count:
     n: i32
 
-    @mut
-    def next(self) -> i32:
+    def next(self: mut[Self]) -> i32:
         self.n += 1
         return self.n
 

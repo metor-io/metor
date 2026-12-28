@@ -19,7 +19,7 @@ class Gnc:
     ctrl: CtrlOut
 
 
-def gnc(s: Mut[Scope], *, sensors: Sensors, gps: Gps, wheels: Wheels) -> Gnc:
+def gnc(s: mut[Scope], *, sensors: Sensors, gps: Gps, wheels: Wheels) -> Gnc:
     """Estimates the attitude and commands the actuators."""
     estimate = s.add("nav", nav(sensors=sensors, gps=gps))
     cmd = s.add("mode", mode(mode=Mode.POINTING))

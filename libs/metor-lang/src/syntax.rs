@@ -254,12 +254,11 @@ pub(crate) enum Head {
     Alias(Expr),
 }
 
-/// How a method takes `self`.
+/// What a method does with `self`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) enum Receiver {
-    Borrow,
-    Mut,
-    Own,
+    /// What its type says: `mut[Self]`, `own[Self]`, or a borrow without one.
+    Typed,
     /// `__init__`, which is handed memory to fill.
     Init,
 }
@@ -608,9 +607,8 @@ impl Lower {
         let mut receiver = if is_init {
             Some(Receiver::Init)
         } else {
-            method.then_some(Receiver::Borrow)
+            method.then_some(Receiver::Typed)
         };
-        let mut receiver_marked = false;
         for decorator in &f.decorator_list {
             if is_init {
                 self.error(decorator, "`__init__` always writes to `self`");
@@ -648,29 +646,10 @@ impl Lower {
                 continue;
             }
             match (name_of(&decorator.expression).as_str(), method) {
-                ("mut", true) => {
-                    if receiver_marked {
-                        self.error(decorator, "conflicting receiver decorator on method");
-                    }
-                    receiver = Some(Receiver::Mut);
-                    receiver_marked = true;
-                }
-                ("own", true) => {
-                    if receiver_marked {
-                        self.error(decorator, "conflicting receiver decorator on method");
-                    }
-                    receiver = Some(Receiver::Own);
-                    receiver_marked = true;
-                }
-                ("staticmethod", true) => {
-                    if receiver_marked {
-                        self.error(decorator, "conflicting receiver decorator on method");
-                    }
-                    receiver = None;
-                    receiver_marked = true;
-                }
-                ("mut" | "own", false) => {
-                    self.error(decorator, "only a method has a `self` to mark");
+                ("staticmethod", true) => receiver = None,
+                (name @ ("mut" | "own"), _) => {
+                    let message = format!("not a decorator; write `self: {name}[Self]`");
+                    self.error(decorator, message);
                 }
                 ("export", true) => self.error(decorator, "a method cannot be exported"),
                 (name, false) if !name.is_empty() => decorators.push(Decorator {

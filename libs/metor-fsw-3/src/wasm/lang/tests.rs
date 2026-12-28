@@ -235,20 +235,20 @@ fn test_bad_systems_are_refused() {
             21,
             "takes the time once",
         ),
-        ("a: Mut[S], b: Mut[S]", "None", 18, "has one state"),
-        ("*, a: Mut[S]", "None", 10, "before the `*`"),
-        ("a: Output[In]", "None", 7, "is a `Mut[Output[..]]`"),
-        ("*, a: Mut[Output[In]]", "None", 10, "come before the `*`"),
-        ("log: Mut[Output[In]]", "None", 7, "adds a port named `log`"),
+        ("a: mut[S], b: mut[S]", "None", 18, "has one state"),
+        ("*, a: mut[S]", "None", 10, "before the `*`"),
+        ("a: Output[In]", "None", 7, "is a `mut[Output[..]]`"),
+        ("*, a: mut[Output[In]]", "None", 10, "come before the `*`"),
+        ("log: mut[Output[In]]", "None", 7, "adds a port named `log`"),
         (
-            "status: Mut[Output[In]]",
+            "status: mut[Output[In]]",
             "None",
             7,
             "adds a port named `status`",
         ),
-        ("a: Mut[Output[In]]", "In", 5, "returns nothing"),
+        ("a: mut[Output[In]]", "In", 5, "returns nothing"),
         ("", "i32", 5, "returns a `Frame`"),
-        ("", "tuple[In, In]", 5, "take `Mut[Output[..]]`"),
+        ("", "tuple[In, In]", 5, "take `mut[Output[..]]`"),
         ("", "Log", 5, "a frame named `Log`"),
         ("", "Of[i32]", 5, "`Of` is generic"),
         ("", "Sized", 5, "`Sized.n`: `usize` has no fixed size"),
@@ -258,11 +258,11 @@ fn test_bad_systems_are_refused() {
             10,
             "`Maybe.n`: only an input can be optional",
         ),
-        ("a: Mut[Bare]", "None", 7, "or a default for each field"),
+        ("a: mut[Bare]", "None", 7, "or a default for each field"),
         ("*, a: Log", "None", 10, "a frame named `Log`"),
-        ("*, a: Input[In]", "None", 10, "is a `Mut[Input[..]]`"),
-        ("*, a: Mut[In]", "None", 10, "inputs are read-only"),
-        ("*, a: Mut[Vec3]", "None", 10, "parameters are read-only"),
+        ("*, a: Input[In]", "None", 10, "is a `mut[Input[..]]`"),
+        ("*, a: mut[In]", "None", 10, "inputs are read-only"),
+        ("*, a: mut[Vec3]", "None", 10, "parameters are read-only"),
         (
             "*, a: f64 | None",
             "None",
@@ -272,7 +272,7 @@ fn test_bad_systems_are_refused() {
         ("*, a: usize", "None", 10, "no fixed size"),
         ("*, a: Slice[u8]", "None", 10, "of this type yet"),
         (
-            "a: Mut[Needy], *, x: f64",
+            "a: mut[Needy], *, x: f64",
             "None",
             25,
             "already has a parameter `x`",
@@ -296,7 +296,7 @@ fn test_bad_systems_are_refused() {
         );
     }
     let many = |n: usize| {
-        let outputs: Vec<_> = (0..n).map(|i| format!("o{i}: Mut[Output[In]]")).collect();
+        let outputs: Vec<_> = (0..n).map(|i| format!("o{i}: mut[Output[In]]")).collect();
         let outputs = outputs.join(", ");
         refusal(&format!(
             "{head}@system\ndef f({outputs}) -> None:\n    pass\n"
@@ -308,8 +308,8 @@ fn test_bad_systems_are_refused() {
     );
     assert!(many(17).expect_err("one more").contains("at most 16"));
     // Every kind of argument, in any order that Python allows.
-    let all = "now: Timestamp, a: Mut[Output[In]], s: Mut[Needy], *, x_: f64, i: In | None, \
-        q: Mut[Input[In]], y: Vec3 = vec3(1.0, 2.0, 3.0)";
+    let all = "now: Timestamp, a: mut[Output[In]], s: mut[Needy], *, x_: f64, i: In | None, \
+        q: mut[Input[In]], y: Vec3 = vec3(1.0, 2.0, 3.0)";
     let all = refusal(&format!("{head}@system\ndef f({all}) -> None:\n    pass\n"));
     let all = &all.expect("a system")[0];
     let state = all.state.as_ref().expect("a state");
