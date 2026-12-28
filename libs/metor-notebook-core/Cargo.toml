@@ -1,0 +1,49 @@
+[package]
+name = "metor-notebook-core"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+description = "Opens, edits and runs metor notebooks, without a window"
+
+[features]
+# A database to try things on.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+arrow = { version = "54", features = ["ipc", "prettyprint"] }
+async-channel = "2"
+fastrand = "2"
+futures-lite = "2"
+metor-db = { path = "../db", default-features = false }
+metor-fsw-3 = { path = "../metor-fsw-3", default-features = false, features = ["wasm"] }
+metor-lang = { path = "../metor-lang" }
+metor-notebook-doc = { path = "../metor-notebook-doc" }
+metor-proto = { path = "../metor-proto" }
+metor-proto-stellar = { path = "../metor-proto/stellar" }
+metor-proto-wkt = { path = "../metor-proto/wkt" }
+metor-text = { path = "../metor-text" }
+metor-time = { path = "../metor-time" }
+postcard = { version = "1.1", features = ["alloc"] }
+# As metor-lang reads Python, whose crates promise no stability.
+ruff_python_ast = "=0.0.8"
+ruff_python_parser = "=0.0.8"
+ruff_text_size = "=0.0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlparser = { version = "0.54", features = ["visitor"] }
+stellarator = { path = "../stellarator" }
+tempfile = { version = "3", optional = true }
+web-time = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Queries on a database in this process. The browser can't build datafusion.
+metor-db = { path = "../db", features = ["sql"] }
+stellarator = { path = "../stellarator", features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -140,7 +140,7 @@ pub fn write_file(path: &Path, text: &str, replaces: Option<&str>) -> Result<boo
 mod tests {
     use super::*;
     use crate::document::{Cell, Content, Edit};
-    use crate::sql::tests::{database, serve};
+    use crate::testing::{database, serve};
     use futures_lite::future::block_on;
     use stellarator::struc_con::Joinable;
 

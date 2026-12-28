@@ -8,28 +8,23 @@ publish = false
 
 [dependencies]
 arrow = { version = "54", features = ["ipc", "prettyprint"] }
-async-channel = "2"
-fastrand = "2"
 futures-lite = "2"
 gpui.workspace = true
 metor-db = { path = "../../libs/db", default-features = false }
-metor-fsw-3 = { path = "../../libs/metor-fsw-3", default-features = false, features = ["wasm"] }
 metor-gpui = { path = "../../libs/metor-gpui", features = ["syntax", "mermaid"] }
 metor-lang = { path = "../../libs/metor-lang" }
-metor-notebook-doc = { path = "../../libs/metor-notebook-doc" }
+metor-notebook-core = { path = "../../libs/metor-notebook-core" }
 metor-panel = { path = "../../libs/metor-panel" }
 metor-text = { path = "../../libs/metor-text" }
 metor-proto = { path = "../../libs/metor-proto" }
 metor-proto-stellar = { path = "../../libs/metor-proto/stellar" }
 metor-proto-wkt = { path = "../../libs/metor-proto/wkt" }
-postcard = { version = "1.1", features = ["alloc"] }
 # As metor-lang reads Python, whose crates promise no stability.
 ruff_python_ast = "=0.0.8"
 ruff_python_parser = "=0.0.8"
 ruff_text_size = "=0.0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlparser = { version = "0.54", features = ["visitor"] }
 stellarator = { path = "../../libs/stellarator" }
 web-time = "1"
 
@@ -58,6 +53,7 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
+metor-notebook-core = { path = "../../libs/metor-notebook-core", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 

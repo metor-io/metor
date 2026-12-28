@@ -28,7 +28,7 @@ fn mentions(text: &str, name: &str) -> bool {
 impl NotebookView {
     /// Whether a Python cell has something of its own called `name`.
     pub(super) fn python_has(&self, name: &str) -> bool {
-        let cells = self.live.document().cells().iter();
+        let cells = self.peer.live.document().cells().iter();
         let mut texts = cells.filter_map(|cell| match &cell.content {
             Content::Python { text } => Some(text),
             _ => None,
@@ -50,8 +50,8 @@ impl NotebookView {
         let mut texts = Vec::new();
         let mut left = Vec::new();
         // Of two cells with the old name, others use the first one's result.
-        let owner = self.named(old) == Some(id);
-        let document = self.live.document();
+        let owner = self.program().named(old) == Some(id);
+        let document = self.peer.live.document();
         let all = document.cells().iter().chain(document.gone());
         for cell in all.filter(|_| owner) {
             let label = match &cell.content {
@@ -71,21 +71,23 @@ impl NotebookView {
             match places(&cell.content, text, old, new) {
                 Some(places) if places.is_empty() => {}
                 Some(places) => {
-                    let ran = self.live.committed(cell.id).as_deref() == Some(text);
+                    let ran = self.peer.live.committed(cell.id).as_deref() == Some(text);
                     texts.push((cell.id, places, ran));
                 }
                 None if mentions(text, old) => left.push(label.to_string()),
                 None => {}
             }
         }
-        for cell in self.live.document().cells() {
+        let mut amended = Vec::new();
+        for cell in self.peer.live.document().cells() {
             // What last ran may not be what is written now.
-            if owner
-                && let Some(live) = self.cells.get_mut(&cell.id)
-                && let Some(places) = places(&cell.content, &live.committed, old, new)
-            {
-                live.committed = query::replaced(&live.committed, &places, new);
+            let committed = self.peer.committed(cell.id);
+            if owner && let Some(places) = places(&cell.content, committed, old, new) {
+                amended.push((cell.id, query::replaced(committed, &places, new)));
             }
+        }
+        for (id, text) in amended {
+            self.peer.amend(id, text);
         }
         let change = |live: &mut Live| {
             live.together(|live| {
@@ -93,7 +95,7 @@ impl NotebookView {
                 for (id, places, ran) in texts {
                     let places = places.into_iter().rev().map(|place| (place, new));
                     live.end_typing(id);
-                    live.type_in(id, &places.collect::<Vec<_>>(), room::now());
+                    live.type_in(id, &places.collect::<Vec<_>>(), crate::peer::now());
                     live.end_typing(id);
                     if ran {
                         live.commit(id);
@@ -132,9 +134,13 @@ impl NotebookView {
             return;
         }
         let refused = match &place {
-            Place::Server(_) if !log::is_name(&to) => "A name is up to 100 letters on one line.",
-            Place::Server(_) if self.is_taken(&to) => "There is already a notebook with that name.",
-            Place::Server(_) if !self.is_shared() => {
+            Place::Server(_) if !crate::log::is_name(&to) => {
+                "A name is up to 100 letters on one line."
+            }
+            Place::Server(_) if self.peer.is_taken(&to) => {
+                "There is already a notebook with that name."
+            }
+            Place::Server(_) if !self.peer.is_shared() => {
                 // It isn't there yet.
                 self.stored.place = Some(Place::Server(to));
                 self.place_changed();
@@ -165,7 +171,7 @@ impl NotebookView {
         };
         match &place {
             Place::Server(_) => {
-                if self.is_shared() && !self.list(|id| Listing::Deleted { id }, cx) {
+                if self.peer.is_shared() && !self.list(|id| Listing::Deleted { id }, cx) {
                     return;
                 }
             }

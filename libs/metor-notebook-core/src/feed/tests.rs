@@ -6,7 +6,7 @@ use metor_db::{AtomicTimestampExt, DB};
 use stellarator::struc_con::Joinable;
 
 use super::*;
-use crate::sql::tests::{database, serve};
+use crate::testing::{database, serve};
 
 const LOG: PacketId = [7; 8];
 

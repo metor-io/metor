@@ -45,6 +45,7 @@ smallvec = "1"
 peg = "0.8.5"
 zerocopy = "0.8"
 jiff = "0.2"
+metor-time = { path = "../metor-time" }
 stellarator.path = "../stellarator"
 metor-expr.path = "../metor-expr"
 wasmi = { version = "1.1", default-features = false, features = ["std"] }

@@ -1,6 +1,7 @@
 //! Shared display time, independent of ingestion and the live expression runtime.
 pub(crate) mod display;
-pub mod model;
+/// Instants and ranges as people write them.
+pub use metor_time as model;
 pub(crate) mod picker;
 pub(crate) mod samples;
 #[cfg(test)]
@@ -15,6 +16,38 @@ pub use model::{Anchor, DEFAULT_SESSION_LOOKBACK, T0, TimeContext, TimeExpr, Tim
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, sync::Arc, time::Duration};
 use web_time::Instant;
+
+impl From<crate::views::time_series::TimeRangeBehavior> for TimeRangeSpec {
+    fn from(old: crate::views::time_series::TimeRangeBehavior) -> Self {
+        use crate::views::time_series::time_range::Offset;
+        let endpoint = |o| match o {
+            Offset::Earliest(d) => TimeExpr::new(
+                Anchor::DataStart,
+                d.as_micros().min(i64::MAX as u128) as i64,
+            ),
+            Offset::Latest(d) => TimeExpr::new(
+                Anchor::DataEnd,
+                -(d.as_micros().min(i64::MAX as u128) as i64),
+            ),
+            Offset::Fixed(t) => TimeExpr::fixed(t),
+            Offset::Expression(expr) => expr,
+        };
+        Self {
+            start: endpoint(old.start),
+            end: endpoint(old.end),
+        }
+    }
+}
+
+impl From<TimeRangeSpec> for crate::views::time_series::TimeRangeBehavior {
+    fn from(range: TimeRangeSpec) -> Self {
+        use crate::views::time_series::time_range::Offset;
+        Self {
+            start: Offset::Expression(range.start),
+            end: Offset::Expression(range.end),
+        }
+    }
+}
 
 /// The [`TemporalConfig::version`] this build writes. Version 1 layouts
 /// predate [`Anchor::Session`], and their full range was almost always the

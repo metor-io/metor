@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use metor_proto_wkt::LogLevel;
 
 use super::*;
-use crate::cells::{self, Kind};
 use crate::python::{Chart, Outcome, Ran, Replayed, Results};
 
 /// A run shorter than this isn't mentioned.
@@ -73,17 +72,10 @@ struct Replay {
 }
 
 impl NotebookView {
-    fn python_cells(&self) -> impl Iterator<Item = (CellId, &CellView)> {
-        let cells = self.live.document().cells().iter();
-        cells
-            .filter(|cell| matches!(cell.content, Content::Python { .. }))
-            .filter_map(|cell| Some((cell.id, self.cells.get(&cell.id)?)))
-    }
-
     /// The queries' results, for Python.
     pub(super) fn results(&self) -> Results {
         let mut results = Results::new();
-        for cell in self.live.document().cells() {
+        for cell in self.peer.live.document().cells() {
             if let Content::Sql { name, .. } = &cell.content
                 && let Some(live) = self.cells.get(&cell.id)
             {
@@ -96,22 +88,6 @@ impl NotebookView {
             }
         }
         results
-    }
-
-    /// Every name a replay gives its result, with its cell.
-    pub(super) fn replays(&self) -> HashMap<String, CellId> {
-        let mut names = HashMap::new();
-        for (id, live) in self.python_cells() {
-            let Ok(cell) = cells::Cell::parse(&live.committed) else {
-                continue;
-            };
-            for item in cell.items {
-                if let Kind::Replay(call) = item.kind {
-                    names.entry(call.name).or_insert(id);
-                }
-            }
-        }
-        names
     }
 
     /// The result of the replay called `name`. `None` while it has none.
@@ -132,7 +108,7 @@ impl NotebookView {
     /// waits for it, or a query that repeats could keep it from ever ending. `store` tells
     /// whether others get what it leaves.
     pub(super) fn run_python(&mut self, edited: bool, store: bool, cx: &mut Context<Self>) {
-        if !self.opened || self.python_cells().next().is_none() {
+        if !self.opened || self.program().python().next().is_none() {
             return;
         }
         self.runner.store |= store;
@@ -156,12 +132,11 @@ impl NotebookView {
         let began = runner.began;
         runner.stop = Arc::default();
         let stop = runner.stop.clone();
-        let texts = self.python_cells();
-        let texts: Vec<(CellId, String)> = texts
-            .map(|(id, live)| (id, live.committed.clone()))
-            .collect();
+        let program = self.program();
+        let texts = program.python().map(|(id, text)| (id, text.to_string()));
+        let texts: Vec<(CellId, String)> = texts.collect();
         let results = self.results();
-        let recipe = self.python_recipe();
+        let recipe = self.program().python_recipe();
         // A browser has one thread, which has to draw between turns.
         #[cfg(target_family = "wasm")]
         let work = {

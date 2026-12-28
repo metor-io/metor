@@ -575,35 +575,3 @@ fn positive_duration(text: &str) -> Result<i64, String> {
         Err("Duration must be greater than zero".into())
     }
 }
-
-impl From<crate::views::time_series::TimeRangeBehavior> for TimeRangeSpec {
-    fn from(old: crate::views::time_series::TimeRangeBehavior) -> Self {
-        use crate::views::time_series::time_range::Offset;
-        let endpoint = |o| match o {
-            Offset::Earliest(d) => TimeExpr::new(
-                Anchor::DataStart,
-                d.as_micros().min(i64::MAX as u128) as i64,
-            ),
-            Offset::Latest(d) => TimeExpr::new(
-                Anchor::DataEnd,
-                -(d.as_micros().min(i64::MAX as u128) as i64),
-            ),
-            Offset::Fixed(t) => TimeExpr::fixed(t),
-            Offset::Expression(expr) => expr,
-        };
-        Self {
-            start: endpoint(old.start),
-            end: endpoint(old.end),
-        }
-    }
-}
-
-impl From<TimeRangeSpec> for crate::views::time_series::TimeRangeBehavior {
-    fn from(range: TimeRangeSpec) -> Self {
-        use crate::views::time_series::time_range::Offset;
-        Self {
-            start: Offset::Expression(range.start),
-            end: Offset::Expression(range.end),
-        }
-    }
-}

@@ -9244,23 +9244,51 @@ name = "metor-notebook"
 version = "0.14.2"
 dependencies = [
  "arrow",
- "async-channel",
  "clap 4.6.3",
- "fastrand",
  "futures-lite",
  "gpui",
  "gpui_platform",
  "js-sys",
  "metor-db",
- "metor-fsw-3",
  "metor-gpui",
  "metor-lang",
- "metor-notebook-doc",
+ "metor-notebook-core",
  "metor-panel",
  "metor-proto",
  "metor-proto-stellar",
  "metor-proto-wkt",
  "metor-text",
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
+ "serde",
+ "serde_json",
+ "stellarator",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "wasm-bindgen",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "metor-notebook-core"
+version = "0.14.2"
+dependencies = [
+ "arrow",
+ "async-channel",
+ "fastrand",
+ "futures-lite",
+ "metor-db",
+ "metor-fsw-3",
+ "metor-lang",
+ "metor-notebook-doc",
+ "metor-proto",
+ "metor-proto-stellar",
+ "metor-proto-wkt",
+ "metor-text",
+ "metor-time",
  "postcard",
  "ruff_python_ast",
  "ruff_python_parser",
@@ -9270,10 +9298,6 @@ dependencies = [
  "sqlparser",
  "stellarator",
  "tempfile",
- "tracing",
- "tracing-subscriber",
- "wasm-bindgen",
- "web-sys",
  "web-time",
 ]
 
@@ -9321,6 +9345,7 @@ dependencies = [
  "metor-gpui",
  "metor-proto",
  "metor-proto-wkt",
+ "metor-time",
  "nox",
  "nucleo-matcher",
  "objc",
@@ -9486,6 +9511,16 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "metor-time"
+version = "0.14.2"
+dependencies = [
+ "hifitime",
+ "jiff",
+ "metor-proto",
+ "serde",
 ]
 
 [[package]]

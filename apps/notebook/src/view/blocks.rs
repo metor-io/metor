@@ -216,7 +216,7 @@ impl Render for Ghost {
 impl NotebookView {
     /// The selected blocks, in the notebook's order.
     fn selection(&self) -> Vec<CellId> {
-        let cells = self.live.document().cells().iter().map(|cell| cell.id);
+        let cells = self.peer.live.document().cells().iter().map(|cell| cell.id);
         cells.filter(|id| self.blocks.is_selected(*id)).collect()
     }
 
@@ -243,12 +243,12 @@ impl NotebookView {
 
     fn select_to(&mut self, anchor: CellId, head: CellId) {
         let (Some(a), Some(b)) = (
-            self.live.document().position(anchor),
-            self.live.document().position(head),
+            self.peer.live.document().position(anchor),
+            self.peer.live.document().position(head),
         ) else {
             return self.blocks.select(head);
         };
-        let cells = &self.live.document().cells()[a.min(b)..=a.max(b)];
+        let cells = &self.peer.live.document().cells()[a.min(b)..=a.max(b)];
         self.blocks.selected = cells.iter().map(|cell| cell.id).collect();
         (self.blocks.anchor, self.blocks.head) = (Some(anchor), Some(head));
     }
@@ -279,11 +279,11 @@ impl NotebookView {
                 self.reveal(window, cx);
             }
             key @ ("up" | "down") if !primary => {
-                let cells = self.live.document().cells();
+                let cells = self.peer.live.document().cells();
                 let head = self
                     .blocks
                     .head
-                    .and_then(|id| self.live.document().position(id));
+                    .and_then(|id| self.peer.live.document().position(id));
                 let to = match (head, key) {
                     (None, "down") => 0,
                     (None, _) => cells.len().saturating_sub(1),
@@ -308,6 +308,7 @@ impl NotebookView {
             "enter" => {
                 let id = self.blocks.head.unwrap_or(selected[0]);
                 match self
+                    .peer
                     .live
                     .document()
                     .cell(id)
@@ -347,7 +348,7 @@ impl NotebookView {
     }
 
     pub(super) fn delete_blocks(&mut self, ids: &[CellId], cx: &mut Context<Self>) {
-        let cells = self.live.document().cells();
+        let cells = self.peer.live.document().cells();
         let last = cells.iter().rposition(|cell| ids.contains(&cell.id));
         let left = |cell: &&Cell| !ids.contains(&cell.id);
         let (before, after) = cells.split_at(last.map_or(0, |ix| ix + 1));
@@ -356,7 +357,7 @@ impl NotebookView {
             .find(left)
             .or_else(|| before.iter().rfind(left));
         let next = next.map(|cell| cell.id);
-        let mut rows = self.live.document().layout();
+        let mut rows = self.peer.live.document().layout();
         rows.iter_mut()
             .for_each(|row| row.retain(|id| !ids.contains(id)));
         self.arrange(&rows, &[], cx);
@@ -368,7 +369,7 @@ impl NotebookView {
 
     /// Moves blocks past the row above or below them, or out of a row they share.
     pub(super) fn move_blocks(&mut self, ids: &[CellId], down: bool, cx: &mut Context<Self>) {
-        let rows = self.live.document().layout();
+        let rows = self.peer.live.document().layout();
         let has = |row: &Vec<CellId>| row.iter().any(|id| ids.contains(id));
         let whole = |row: &Vec<CellId>| row.iter().all(|id| ids.contains(id));
         let ends = (rows.iter().position(has), rows.iter().rposition(has));
@@ -380,13 +381,13 @@ impl NotebookView {
             false => first.saturating_sub(usize::from(whole(&rows[first]))),
         };
         let to = Landing::Row(rows.get(to).map(|row| row[0]));
-        let rows = self.live.document().moved(ids, to);
+        let rows = self.peer.live.document().moved(ids, to);
         self.arrange(&rows, &[], cx);
     }
 
     /// Adds a cell on a row of its own, under the one that has `after`, or first.
     pub(super) fn add_below(&mut self, after: Option<CellId>, cell: Cell, cx: &mut Context<Self>) {
-        let mut rows = self.live.document().layout();
+        let mut rows = self.peer.live.document().layout();
         let row = after.and_then(|id| rows.iter().position(|row| row.contains(&id)));
         rows.insert(row.map_or(0, |ix| ix + 1), vec![cell.id]);
         self.arrange(&rows, &[cell], cx);
@@ -394,7 +395,7 @@ impl NotebookView {
 
     /// Gives the blocks the layout `rows`, with `new` among them, so that it can be undone.
     fn arrange(&mut self, rows: &Layout, new: &[Cell], cx: &mut Context<Self>) {
-        let edits = self.live.document().arrange(rows, new);
+        let edits = self.peer.live.document().arrange(rows, new);
         if !edits.is_empty() {
             self.change(|live| live.edit(edits), cx);
         }
@@ -420,6 +421,7 @@ impl NotebookView {
     /// Drops the view of a cell that is gone.
     pub(super) fn forget(&mut self, id: CellId) {
         self.cells.remove(&id);
+        self.peer.shelf.clear(id);
         self.blocks.bounds.borrow_mut().remove(&id);
         if self.active == Some(id) {
             self.active = None;
@@ -438,7 +440,7 @@ impl NotebookView {
         let count = cells.len();
         let up = self.scroll.offset().y;
         let bounds = self.blocks.bounds.borrow();
-        let rows = self.live.document().layout().into_iter().map(|row| {
+        let rows = self.peer.live.document().layout().into_iter().map(|row| {
             let row = row.into_iter().filter_map(|id| {
                 let mut bounds = *bounds.get(&id)?;
                 bounds.origin.y -= up;
@@ -476,7 +478,8 @@ impl NotebookView {
         let drag = self.blocks.drag.as_ref()?;
         let at = point(pointer.x, pointer.y - self.scroll.offset().y);
         let to = landing(&drag.regions, at)?;
-        (self.live.document().moved(&drag.cells, to) != self.live.document().layout()).then_some(to)
+        (self.peer.live.document().moved(&drag.cells, to) != self.peer.live.document().layout())
+            .then_some(to)
     }
 
     pub(super) fn drop_blocks(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -486,7 +489,7 @@ impl NotebookView {
         // The blocks take the gap's place.
         self.blocks.gaps.retain(|gap| gap.by.is_some());
         if let (Some(target), Some(drag)) = (target, drag) {
-            let rows = self.live.document().moved(&drag.cells, target);
+            let rows = self.peer.live.document().moved(&drag.cells, target);
             self.arrange(&rows, &[], cx);
         }
         cx.notify();
@@ -511,7 +514,7 @@ impl NotebookView {
         let target = self.target(pointer);
         let mut wanted: Vec<(Landing, Option<Hsla>)> = Vec::new();
         wanted.extend(target.map(|at| (at, None)));
-        let others = self.company.drags(theme).into_iter();
+        let others = self.drags(theme).into_iter();
         wanted.extend(others.filter_map(|(color, _, to)| Some((to?, Some(color)))));
         let blocks = &mut self.blocks;
         if let Some(drag) = &mut blocks.drag {
@@ -575,7 +578,7 @@ impl NotebookView {
         // The space around a gap opens with it.
         let space = |gap: &Opening| px(GAP * (gap.open - 1.0));
         let mut rows = Vec::new();
-        for ids in self.live.document().layout() {
+        for ids in self.peer.live.document().layout() {
             let first = ids[0];
             let row_gap = |gap: &Opening| card(gap).flex_none().h(px(ROW_GAP * gap.open));
             if let Some(gap) = gap(Landing::Row(Some(first))) {
@@ -595,7 +598,7 @@ impl NotebookView {
                 if let Some(gap) = gap(Landing::Beside { row: first, before }) {
                     row = row.child(side_gap(gap).mr(space(gap)));
                 }
-                if let Some(cell) = self.live.document().cell(id) {
+                if let Some(cell) = self.peer.live.document().cell(id) {
                     row = row.child(self.render_cell(cell, theme, window, cx));
                 }
             }
@@ -655,7 +658,7 @@ impl NotebookView {
     /// How visible a block is: those being dragged are faint.
     pub(super) fn block_opacity(&self, id: CellId, theme: &Theme) -> f32 {
         let own = self.blocks.dragged().map(|(cells, _)| cells);
-        let others = self.company.drags(theme).into_iter();
+        let others = self.drags(theme).into_iter();
         let mut dragged = own.into_iter().chain(others.map(|(_, cells, _)| cells));
         match dragged.any(|cells| cells.contains(&id)) {
             true => LIFTED,

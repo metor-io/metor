@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_database_says_what_it_has() {
-        let (_dir, db) = crate::sql::tests::database(3);
+        let (_dir, db) = crate::testing::database(3);
         let catalog = Catalog::fetch(Source::Local(db));
         let catalog = futures_lite::future::block_on(catalog).unwrap();
         let expected = columns(&[("time", "Timestamp"), ("rate", "Float64[2]")]);

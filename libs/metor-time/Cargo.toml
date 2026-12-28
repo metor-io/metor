@@ -1,0 +1,17 @@
+[package]
+name = "metor-time"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+description = "Instants and ranges as people write them, such as `last 5m`"
+
+[dependencies]
+hifitime.version = "4.0"
+jiff = "0.2"
+metor-proto = { path = "../metor-proto", features = ["hifitime"] }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

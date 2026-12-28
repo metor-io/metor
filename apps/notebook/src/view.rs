@@ -8,7 +8,7 @@ mod people;
 mod python;
 mod room;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,18 +43,20 @@ use web_time::Instant;
 
 use self::blocks::{BlockDrag, Blocks};
 use self::complete::{Cause, Typing};
-use self::kept::{Kept, Run};
-use self::people::Company;
+use self::people::Timers;
 use self::python::{Drawn, Runner};
-use self::room::Shared;
 use crate::chart::{self, Published};
 use crate::document::{Cell, CellId, Content, Document, Edit};
 use crate::feed::Feed;
 use crate::file;
 use crate::live::Live;
 use crate::log;
+use crate::peer::{self, Peer};
+use crate::presence;
+use crate::program::{self, Program};
 use crate::python::{Checked, Python};
-use crate::query::{self, Queries};
+use crate::query;
+use crate::shelf::Run;
 use crate::sql::{Failure, Rows, Source};
 #[cfg(not(target_family = "wasm"))]
 use crate::store;
@@ -280,8 +282,6 @@ struct Output {
 #[derive(Default)]
 struct CellView {
     editor: Option<Editor>,
-    /// The text as last run, which is what other cells use while this one is edited.
-    committed: String,
     output: Output,
     panel: Option<Result<WidgetLive, SharedString>>,
     /// The result `panel` was built on.
@@ -292,9 +292,7 @@ struct CellView {
     run: Option<Run>,
     /// Whether that was of something else than the cell is now.
     outdated: bool,
-    /// Whether it ran here and is to be stored.
-    unstored: bool,
-    /// Whether it was to be, but the database couldn't be asked. It runs again once it can.
+    /// Whether it was to be stored, but the database couldn't be asked. It runs again once it can.
     unreached: bool,
 }
 
@@ -302,11 +300,13 @@ struct CellView {
 pub struct NotebookView {
     session: Session,
     server: Option<SocketAddr>,
-    live: Live,
-    /// The connection to the server that keeps notebooks.
-    shared: Option<Shared>,
-    company: Company,
-    kept: Kept,
+    /// The notebook, and those who share it.
+    peer: Peer,
+    timers: Timers,
+    /// The queries whose every row is needed.
+    wanted: HashSet<CellId>,
+    /// When the time range last moved here.
+    moved: Option<Instant>,
     stored: Stored,
     /// Set until the notebook is here; the error if it can't be opened.
     opening: Option<Result<(), SharedString>>,
@@ -380,7 +380,7 @@ impl NotebookView {
                 let tick = this.update(cx, |view, cx| {
                     view.save(cx);
                     #[cfg(target_family = "wasm")]
-                    crate::web::warn_before_closing(view.has_unsent());
+                    crate::web::warn_before_closing(view.peer.has_unsent());
                     view.repeat(cx);
                     view.tend_results(cx);
                     view.keep_company(cx);
@@ -394,7 +394,7 @@ impl NotebookView {
         #[cfg(not(target_family = "wasm"))]
         cx.on_app_quit(|view, cx| {
             view.save(cx);
-            view.leave_room();
+            view.peer.leave();
             async {}
         })
         .detach();
@@ -411,10 +411,13 @@ impl NotebookView {
             server,
             naming: None,
             opened: false,
-            live: room::copy(&Document::default()),
-            shared: server.map(|addr| Shared::new(addr, cx)),
-            company: Company::default(),
-            kept: Kept::default(),
+            peer: Peer::new(
+                presence::visitor(),
+                server.map(|addr| room::connect(addr, cx)),
+            ),
+            timers: Timers::default(),
+            wanted: HashSet::new(),
+            moved: None,
             range_moved: false,
             lost: None,
             stored: Stored::default(),
@@ -458,7 +461,7 @@ impl NotebookView {
                 match read {
                     Ok((text, document)) => {
                         self.stored.saved = text;
-                        self.live = room::copy(&document);
+                        self.peer.open(peer::copy(&document));
                         self.shown(Some(room::Before::default()), false, cx);
                         self.open_cells(cx);
                     }
@@ -486,7 +489,7 @@ impl NotebookView {
     fn close(&mut self, cx: &mut Context<Self>) -> bool {
         self.leave(cx);
         self.save(cx);
-        if self.has_unsent() && self.is_offline() {
+        if self.peer.has_unsent() && self.peer.is_offline() {
             let said = "Your last changes are not on the server yet, and would be lost. Wait for \
                         the connection to come back.";
             Toasts::push(StateTone::Failure, said, cx);
@@ -497,8 +500,9 @@ impl NotebookView {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
-        self.leave_room();
-        self.live = room::copy(&Document::default());
+        self.peer.leave();
+        self.peer.open(peer::copy(&Document::default()));
+        self.wanted.clear();
         self.stored = Stored::default();
         self.opening = None;
         self.cells.clear();
@@ -527,7 +531,7 @@ impl NotebookView {
         if ready && !self.opened && self.opening.is_none() {
             self.opened = true;
             self.fetch_catalog(cx);
-            match self.is_shared() {
+            match self.peer.is_shared() {
                 true => self.open_results(cx),
                 false => self.run_all(cx),
             }
@@ -542,7 +546,7 @@ impl NotebookView {
             self.range = range;
             // Dragging it changes it many times a second, so it is sent now and then.
             self.range_moved = true;
-            self.kept.moved = Some(Instant::now());
+            self.moved = Some(Instant::now());
             self.judge();
             self.run_ranged(cx);
         }
@@ -550,13 +554,15 @@ impl NotebookView {
 
     /// Runs the queries that use the time range.
     fn run_ranged(&mut self, cx: &mut Context<Self>) {
-        let queries = self.queries();
-        self.run_where(|_, text| query::uses(text, &queries).range, true, cx);
+        for id in self.program().ranged() {
+            self.run(id, true, cx);
+        }
     }
 
     /// Runs the queries whose time to repeat has come.
     fn repeat(&mut self, cx: &mut Context<Self>) {
         let due: Vec<CellId> = self
+            .peer
             .live
             .document()
             .cells()
@@ -583,33 +589,9 @@ impl NotebookView {
         }
     }
 
-    /// The queries other cells can use. Of two with one name, the first has it.
-    fn queries(&self) -> Queries {
-        let mut queries = Queries::new();
-        for cell in self.live.document().cells() {
-            if let Content::Sql { name, .. } = &cell.content
-                && let Some(live) = self.cells.get(&cell.id)
-            {
-                let query = || live.committed.clone();
-                queries.entry(name.clone()).or_insert_with(query);
-            }
-        }
-        queries
-    }
-
-    /// The query cell whose result is called `name`.
-    fn named(&self, name: &str) -> Option<CellId> {
-        let mut cells = self.live.document().cells().iter();
-        cells
-            .find(|cell| matches!(&cell.content, Content::Sql { name: n, .. } if n == name))
-            .map(|cell| cell.id)
-    }
-
-    fn unused_name(&self) -> String {
-        (1..)
-            .map(|n| format!("query_{n}"))
-            .find(|name| self.named(name).is_none())
-            .expect("there are more names than cells")
+    /// What the cells run.
+    fn program(&self) -> Program<'_> {
+        self.peer.program(&self.range)
     }
 
     /// Makes what a cell of the document needs to be drawn.
@@ -636,7 +618,6 @@ impl NotebookView {
         let view = CellView {
             editor,
             panel,
-            committed: self.live.committed(cell.id).unwrap_or_default(),
             ..CellView::default()
         };
         self.cells.insert(cell.id, view);
@@ -684,18 +665,19 @@ impl NotebookView {
 
     /// Whether a cell was edited since it last ran.
     fn changed(&self, id: CellId) -> bool {
-        let content = self.live.document().cell(id).map(|cell| &cell.content);
-        let committed = self.cells.get(&id).map(|cell| &cell.committed);
+        let content = self.peer.live.document().cell(id).map(|cell| &cell.content);
         let text = match content {
             Some(Content::Sql { text, .. } | Content::Python { text }) => Some(text),
             _ => return false,
         };
-        text != committed
+        text.is_some_and(|text| text != self.peer.committed(id))
     }
 
     fn start_naming(&mut self, id: CellId, window: &mut Window, cx: &mut Context<Self>) {
         self.leave(cx);
-        if let Some(Content::Sql { name, .. }) = self.live.document().cell(id).map(|c| &c.content) {
+        if let Some(Content::Sql { name, .. }) =
+            self.peer.live.document().cell(id).map(|c| &c.content)
+        {
             let mut field = TextField::new("name", cx);
             field.set_text(name.clone());
             self.naming = Some((Named::Result(id), field));
@@ -715,17 +697,17 @@ impl NotebookView {
             Named::Renamed => return self.rename_notebook(new, cx),
         };
         let Some(Content::Sql { name: old, .. }) =
-            self.live.document().cell(id).map(|c| &c.content)
+            self.peer.live.document().cell(id).map(|c| &c.content)
         else {
             return;
         };
         if *old == new {
             return;
         }
-        let refused = match self.named(&new) {
+        let refused = match self.program().named(&new) {
             _ if !query::is_name(&new) => "A name is lowercase letters, digits and underscores.",
             Some(_) => "Another query has that name.",
-            None if self.replays().contains_key(&new) => "A replay has that name.",
+            None if self.program().replays().contains_key(&new) => "A replay has that name.",
             None if self.python_has(&new) => "A Python cell has that name.",
             None => "",
         };
@@ -760,19 +742,24 @@ impl NotebookView {
             return;
         };
         let edits = editor.field.take_edits();
-        let before = self.live.document().cell(id).and_then(|c| c.content.text());
+        let before = self
+            .peer
+            .live
+            .document()
+            .cell(id)
+            .and_then(|c| c.content.text());
         let before = before.map_or(0, str::len);
         let mut cause = Cause::Moved;
         if edits.is_empty() {
             // Typing elsewhere is another step to undo.
-            self.live.end_typing(id);
+            self.peer.live.end_typing(id);
         } else {
             let last = editor.field.text[..editor.field.cursor].chars().next_back();
             if last.is_some_and(|c| editor.field.text.len() == before + c.len_utf8()) {
                 cause = Cause::Typed;
             }
             let edits: Vec<_> = edits.iter().map(|e| (e.range.clone(), &*e.text)).collect();
-            self.live.type_in(id, &edits, room::now());
+            self.peer.live.type_in(id, &edits, peer::now());
             self.retyped(id, cx);
         }
         self.suggest(cause, cx);
@@ -781,18 +768,18 @@ impl NotebookView {
 
     /// Checks and sends a cell's new text.
     fn retyped(&mut self, id: CellId, cx: &mut Context<Self>) {
-        let content = self.live.document().cell(id).map(|cell| &cell.content);
+        let content = self.peer.live.document().cell(id).map(|cell| &cell.content);
         if matches!(content, Some(Content::Python { .. })) {
             self.check(cx);
         }
-        self.send();
+        self.peer.send();
     }
 
     fn undo(&mut self, back: bool, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
         let changes = match back {
-            true => self.live.undo_typing(id),
-            false => self.live.redo_typing(id),
+            true => self.peer.live.undo_typing(id),
+            false => self.peer.live.redo_typing(id),
         };
         let editor = self.cells.get_mut(&id).and_then(|c| c.editor.as_mut());
         if let Some(editor) = editor
@@ -814,6 +801,7 @@ impl NotebookView {
         };
         self.stale = false;
         let cells: Vec<(CellId, String)> = self
+            .peer
             .live
             .document()
             .cells()
@@ -848,27 +836,9 @@ impl NotebookView {
         .detach();
     }
 
-    /// The query cells that use `id`'s result, directly or through others.
-    fn users(&self, id: CellId) -> Vec<CellId> {
-        let name = match self.live.document().cell(id).map(|cell| &cell.content) {
-            Some(Content::Sql { name, .. }) if self.named(name) == Some(id) => name,
-            _ => return Vec::new(),
-        };
-        let queries = self.queries();
-        let cells = self.live.document().cells().iter();
-        cells
-            .filter(|cell| cell.id != id && matches!(cell.content, Content::Sql { .. }))
-            .filter(|cell| {
-                let text = self.cells.get(&cell.id).map(|cell| &cell.committed);
-                text.is_some_and(|text| query::uses(text, &queries).results.contains(name))
-            })
-            .map(|cell| cell.id)
-            .collect()
-    }
-
     /// Runs `ids` again, and draws the plots whose result came or went.
     fn settle(&mut self, mut ids: Vec<CellId>, cx: &mut Context<Self>) {
-        ids.sort_by_key(|id| self.live.document().position(*id));
+        ids.sort_by_key(|id| self.peer.live.document().position(*id));
         ids.dedup();
         for id in ids {
             self.run(id, true, cx);
@@ -879,8 +849,7 @@ impl NotebookView {
     /// Runs a cell as it is now, and those that use its result. Others run it too if it changed.
     fn commit(&mut self, id: CellId, cx: &mut Context<Self>) {
         self.take_text(id);
-        self.send();
-        match self.live.document().cell(id).map(|cell| &cell.content) {
+        match self.peer.live.document().cell(id).map(|cell| &cell.content) {
             Some(Content::Python { .. }) => self.run_python(true, true, cx),
             Some(Content::Sql { .. }) => self.run_with_users(id, true, cx),
             _ => {}
@@ -890,10 +859,7 @@ impl NotebookView {
     /// Makes a cell's text, as it is now, the one to run.
     fn take_text(&mut self, id: CellId) {
         if self.changed(id) {
-            self.live.commit(id);
-            if let Some(cell) = self.cells.get_mut(&id) {
-                cell.committed = self.live.committed(id).unwrap_or_default();
-            }
+            self.peer.commit(id);
         }
     }
 
@@ -908,28 +874,7 @@ impl NotebookView {
     }
 
     fn run_with_users(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
-        for id in std::iter::once(id).chain(self.users(id)) {
-            self.run(id, store, cx);
-        }
-    }
-
-    /// Runs the query cells whose committed text `pick` takes.
-    fn run_where(
-        &mut self,
-        pick: impl Fn(CellId, &str) -> bool,
-        store: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let cells = self.live.document().cells().iter();
-        let ids: Vec<CellId> = cells
-            .filter(|cell| matches!(cell.content, Content::Sql { .. }))
-            .filter(|cell| {
-                let text = self.cells.get(&cell.id).map(|live| &live.committed);
-                text.is_some_and(|text| pick(cell.id, text))
-            })
-            .map(|cell| cell.id)
-            .collect();
-        for id in ids {
+        for id in std::iter::once(id).chain(self.program().users(id)) {
             self.run(id, store, cx);
         }
     }
@@ -944,43 +889,26 @@ impl NotebookView {
 
     /// Runs a cell's committed query. `store` tells whether others get the result.
     fn run(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
-        let Some(Content::Sql { name, .. }) = self.live.document().cell(id).map(|c| &c.content)
-        else {
-            return;
-        };
-        let taken = self.named(name) != Some(id);
-        let queries = self.queries();
-        let replays: Queries = self
-            .replays()
-            .into_keys()
-            .map(|name| (name, String::new()))
-            .collect();
         let source = self.source();
-        let recipe = self.recipe(id).unwrap_or_default();
+        let range = temporal::snapshot(&self.session, cx).range;
+        let range = range.map(|range| range.start.0..range.end.0);
+        let program = self.program();
+        let recipe = program.recipe(id).unwrap_or_default();
+        let composed = program.query(id, range.clone());
+        let empty = self.peer.committed(id).trim().is_empty();
         let Some(cell) = self.cells.get_mut(&id) else {
             return;
         };
-        if cell.committed.trim().is_empty() {
+        if empty {
             cell.output = Output::default();
-            (cell.run, cell.unstored) = (None, false);
+            cell.run = None;
+            self.peer.shelf.clear(id);
             return self.answered(id, store, cx);
         }
-        let range = temporal::snapshot(&self.session, cx).range;
-        let range = range.map(|range| range.start.0..range.end.0);
-        let ranged = query::uses(&cell.committed, &queries).range;
-        let used = range.clone().filter(|_| ranged).map(|r| (r.start, r.end));
-        let composed = match taken {
-            true => Err(format!("Another query is already called {name}.")),
-            false => match query::uses(&cell.committed, &replays).results.first() {
-                Some(replay) => Err(format!(
-                    "{replay} is made here by a replay, and SQL runs on the server, which can't \
-                     see it. Python can use it."
-                )),
-                None => query::compose(&cell.committed, &queries, range),
-            },
-        };
+        let ranged = !matches!(composed, Ok((_, false)));
+        let used = range.filter(|_| ranged).map(|r| (r.start, r.end));
         let query = match composed {
-            Ok(query) => query,
+            Ok((query, _)) => query,
             Err(err) => {
                 cell.output = Output {
                     result: Some(Err(err.into())),
@@ -1037,28 +965,30 @@ impl NotebookView {
         took: Duration,
         store: bool,
     ) {
-        self.kept.ran(id);
-        let run = self.ran_here(recipe, range, took);
-        let now = self.recipe(id);
+        self.peer.shelf.ran(id, store);
+        let run = Run::new(recipe, range, self.peer.company.me(), took);
+        let now = self.program().recipe(id);
         if let Some(cell) = self.cells.get_mut(&id) {
             cell.run = Some(run);
             cell.outdated = now != Some(recipe);
-            cell.unstored |= store;
         }
     }
 
     fn run_all(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<CellId> = self.cells.keys().copied().collect();
         ids.into_iter().for_each(|id| self.take_text(id));
-        self.send();
-        self.run_where(|_, _| true, true, cx);
+        for id in self.program().picked(|_, _| true) {
+            self.run(id, true, cx);
+        }
         self.run_python(true, true, cx);
     }
 
     /// Draws the plots of a cell's new result. If it ran here, the Python that uses it runs too,
     /// and `store` tells whether others get what that leaves.
     fn answered(&mut self, id: CellId, store: bool, cx: &mut Context<Self>) {
-        if let Some(Content::Sql { name, .. }) = self.live.document().cell(id).map(|c| &c.content) {
+        if let Some(Content::Sql { name, .. }) =
+            self.peer.live.document().cell(id).map(|c| &c.content)
+        {
             let name = name.clone();
             self.bind_all(Some(&name), cx);
             // Its columns may be others now.
@@ -1073,7 +1003,7 @@ impl NotebookView {
 
     /// Draws the plots of the result called `name`, or of any result.
     fn bind_all(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
-        let cells = self.live.document().cells().iter();
+        let cells = self.peer.live.document().cells().iter();
         let plots: Vec<CellId> = cells
             .filter(|cell| match &cell.content {
                 Content::Panel {
@@ -1092,14 +1022,14 @@ impl NotebookView {
     /// Writes the result called `name` where plots can draw it. `None` while it has none.
     fn publish(&mut self, name: &str) -> Option<Result<Rc<Published>, SharedString>> {
         let db = self.session.db().clone();
-        let answer = match self.named(name) {
+        let answer = match self.program().named(name) {
             Some(id) => match self.cells.get_mut(&id)?.output.result.as_mut()? {
                 // The rest is on its way, as a plot needs all of it.
                 Ok(answer) if answer.rows.count < answer.total => return None,
                 Ok(answer) => Ok(answer),
                 Err(_) => Err(format!("{name} has an error.").into()),
             },
-            None if self.replays().contains_key(name) => self.replay_answer(name)?,
+            None if self.program().replays().contains_key(name) => self.replay_answer(name)?,
             None => Err(format!("There is no result called {name}.").into()),
         };
         Some(answer.and_then(|answer| {
@@ -1120,6 +1050,7 @@ impl NotebookView {
             source: Some(source),
             ..
         }) = self
+            .peer
             .live
             .document()
             .cell(id)
@@ -1157,12 +1088,12 @@ impl NotebookView {
         published: &Published,
         cx: &App,
     ) -> Result<String, String> {
-        match self.live.document().cell(id).map(|cell| &cell.content) {
+        match self.peer.live.document().cell(id).map(|cell| &cell.content) {
             Some(Content::Panel { config, .. }) if !config.is_empty() => Ok(config.clone()),
             _ => {
                 let config = chart::all_lines(published, &theme(cx))?;
                 let set = config.clone();
-                self.live.edit([Edit::SetConfig { id, config: set }]);
+                self.peer.live.edit([Edit::SetConfig { id, config: set }]);
                 Ok(config)
             }
         }
@@ -1171,18 +1102,19 @@ impl NotebookView {
     /// Adds a line to a plot of a result, or takes it out.
     fn toggle_line(&mut self, id: CellId, line: &chart::Line, cx: &mut Context<Self>) {
         self.read_panels(cx);
-        let Some(Content::Panel { config, .. }) = self.live.document().cell(id).map(|c| &c.content)
+        let Some(Content::Panel { config, .. }) =
+            self.peer.live.document().cell(id).map(|c| &c.content)
         else {
             return;
         };
         match chart::toggle_line(config, line, &theme(cx)) {
             Ok(config) => {
-                self.live.edit([Edit::SetConfig { id, config }]);
+                self.peer.live.edit([Edit::SetConfig { id, config }]);
                 if let Some(cell) = self.cells.get_mut(&id) {
                     (cell.panel, cell.bound) = (None, None);
                 }
                 self.bind(id, cx);
-                self.send();
+                self.peer.send();
             }
             Err(err) => {
                 Toasts::push(StateTone::Failure, err, cx);
@@ -1194,7 +1126,7 @@ impl NotebookView {
     fn read_panels(&mut self, cx: &App) {
         let registry = cx.global::<WidgetRegistry>();
         let mut edits = Vec::new();
-        for cell in self.live.document().cells() {
+        for cell in self.peer.live.document().cells() {
             if let Content::Panel { widget, config, .. } = &cell.content
                 && let Some(view) = self.cells.get(&cell.id)
                 && let Some(Ok(live)) = &view.panel
@@ -1213,7 +1145,7 @@ impl NotebookView {
             }
         }
         if !edits.is_empty() {
-            self.live.edit(edits);
+            self.peer.live.edit(edits);
         }
     }
 
@@ -1225,13 +1157,13 @@ impl NotebookView {
         self.read_panels(cx);
         if std::mem::take(&mut self.range_moved) {
             let range = Some(self.range.clone());
-            self.live.edit([Edit::SetRange { range }]);
+            self.peer.live.edit([Edit::SetRange { range }]);
         }
         match &self.stored.place {
             None => {}
             Some(Place::Server(_)) => {
                 self.share(cx);
-                self.send();
+                self.peer.send();
             }
             #[cfg(not(target_family = "wasm"))]
             Some(Place::File(path)) => {
@@ -1248,13 +1180,13 @@ impl NotebookView {
             SaveState::Failed(at) if at.elapsed() < RETRY_AFTER => return,
             _ => {}
         }
-        let text = file::write(self.live.document());
+        let text = file::write(self.peer.live.document());
         if self.stored.saved.as_ref() == Some(&text) {
             self.stored.state = SaveState::Fine;
             return;
         }
         // Opening an empty notebook by name doesn't make one.
-        if self.stored.saved.is_none() && self.live.document().cells().is_empty() {
+        if self.stored.saved.is_none() && self.peer.live.document().cells().is_empty() {
             return;
         }
         let label = path.display();
@@ -1301,7 +1233,7 @@ impl NotebookView {
             None => return,
             _ if name.is_empty() => return,
             _ if !log::is_name(&name) => "A name is up to 100 letters on one line.",
-            _ if self.is_taken(&name) => "There is already a notebook with that name.",
+            _ if self.peer.is_taken(&name) => "There is already a notebook with that name.",
             _ => "",
         };
         if !refused.is_empty() {
@@ -1315,7 +1247,7 @@ impl NotebookView {
     fn move_to(&mut self, place: Place, saved: Option<String>, cx: &mut Context<Self>) {
         self.save(cx);
         // One that is on the server already stays there, and this is a copy.
-        self.leave_room();
+        self.peer.leave();
         self.stored = Stored {
             place: Some(place),
             saved,
@@ -1375,13 +1307,13 @@ impl NotebookView {
             view.read_panels(cx);
             let place = view.stored.place.as_ref();
             let name = place.map_or_else(|| "notebook".into(), Place::label);
-            let text = file::write(view.live.document());
+            let text = file::write(view.peer.live.document());
             if let Err(err) = crate::web::download(&format!("{name}.py"), &text) {
                 Toasts::push(StateTone::Failure, format!("Not downloaded: {err:?}"), cx);
             }
         }));
         let here = self.stored.place.as_ref();
-        for name in self.names() {
+        for name in self.peer.names() {
             let place = Place::Server(name);
             if here != Some(&place) {
                 let label = format!("Open {}", place.label());
@@ -1390,7 +1322,7 @@ impl NotebookView {
                 }));
             }
         }
-        for deleted in self.deleted().into_iter().take(RESTORABLE) {
+        for deleted in self.peer.deleted().into_iter().take(RESTORABLE) {
             let label = format!("Restore {}", deleted.name);
             rows.push(Self::row(label, cx, move |view, _, cx| {
                 let restored = |id| log::Listing::Restored { id };
@@ -1456,7 +1388,7 @@ impl NotebookView {
             (
                 "SQL query",
                 Content::Sql {
-                    name: self.unused_name(),
+                    name: program::unused_name(self.peer.live.document()),
                     text: text(),
                     refresh: None,
                 },
@@ -1506,7 +1438,7 @@ impl NotebookView {
         cx: &mut Context<Self>,
     ) {
         self.read_panels(cx);
-        let Some(cell) = self.live.document().cell(id) else {
+        let Some(cell) = self.peer.live.document().cell(id) else {
             return;
         };
         let live = self.cells.get(&id);
@@ -1674,12 +1606,12 @@ impl NotebookView {
         };
         let failure = theme.state_color(StateTone::Failure);
         let unsaved = match (&self.stored.place, &self.stored.state) {
-            _ if self.live.document().cells().is_empty() => None,
+            _ if self.peer.live.document().cells().is_empty() => None,
             (None, _) => Some(("Not saved", theme.text_tertiary)),
             (Some(Place::Server(_)), _) if self.opening.is_some() => None,
-            (Some(Place::Server(_)), _) if !self.is_shared() => Some(("Not saved", failure)),
+            (Some(Place::Server(_)), _) if !self.peer.is_shared() => Some(("Not saved", failure)),
             (Some(Place::Server(_)), _) => {
-                let waits = self.has_unsent() && self.is_offline();
+                let waits = self.peer.has_unsent() && self.peer.is_offline();
                 waits.then_some(("Not sent yet", failure))
             }
             #[cfg(not(target_family = "wasm"))]
@@ -1742,7 +1674,7 @@ impl NotebookView {
                 |view, event: &gpui::ClickEvent, window, cx| {
                     let after = view
                         .active
-                        .or_else(|| view.live.document().cells().last().map(|cell| cell.id));
+                        .or_else(|| view.peer.live.document().cells().last().map(|cell| cell.id));
                     view.open_add_menu(after, event.position(), window, cx);
                 },
             )))
@@ -1756,7 +1688,7 @@ impl NotebookView {
             None => "This notebook is empty. Add text, a query, Python or a panel view.",
         };
         let names = match self.stored.place {
-            None => self.names(),
+            None => self.peer.names(),
             Some(_) => Vec::new(),
         };
         let names: Vec<Place> = names.into_iter().map(Place::Server).collect();

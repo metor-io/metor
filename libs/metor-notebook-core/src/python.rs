@@ -22,12 +22,11 @@ use serde_json::Value;
 use web_time::Instant;
 
 use crate::cells::{self, Cell, Cells, Fault, Given, GivenValue, Kind, Module, ReplayCall};
-use crate::chart;
 use crate::convert;
 use crate::document::CellId;
 use crate::sql::Rows;
 
-pub(crate) const MODULE: &str = "notebook";
+pub const MODULE: &str = "notebook";
 /// What a cell can use. It takes a few seconds, more in a browser.
 const FUEL: u64 = 1_000_000_000;
 /// The most log lines a cell or a replay keeps.
@@ -37,10 +36,10 @@ const TURN: Duration = Duration::from_millis(30);
 
 /// What cells can use beside metor-lang. `_begin` marks where a cell's own statements start,
 /// after those of the cells it uses.
-pub(crate) const PLOT: &str = "@message
+pub const PLOT: &str = "@message
 def plot[T](x: Slice[Timestamp], y: Slice[T], /, *, label: str = \"\", chart: str = \"\") -> None: ...
 ";
-pub(crate) const BEGIN: &str = "_begin";
+pub const BEGIN: &str = "_begin";
 
 /// A result that isn't from Python: its rows, or why there are none.
 pub type Results = BTreeMap<String, Result<Arc<Rows>, String>>;
@@ -750,7 +749,7 @@ impl Samples {
         frame: &metor_lang::manifest::Frame,
         columns: &[usize],
     ) -> Result<Self, String> {
-        let (times, batch, _) = chart::by_time(rows)?;
+        let (times, batch, _) = convert::by_time(rows)?;
         let size = frame.size as usize;
         let mut bytes = vec![0; size * times.len()];
         for (frame, time) in bytes.chunks_exact_mut(size).zip(&times) {
@@ -1067,7 +1066,7 @@ mod tests {
     use super::*;
     use crate::document::Content;
     use crate::sql::Source;
-    use crate::sql::tests::database;
+    use crate::testing::database;
 
     const FRAMES: &str =
         "class Rate(Frame):\n    omega: Vec3\n\n\nclass Speed(Frame):\n    value: f64\n";
@@ -1148,7 +1147,8 @@ mod tests {
 
     #[test]
     fn the_demo_notebook_compiles() {
-        let document = crate::file::read(include_str!("../examples/example.py")).unwrap();
+        let document =
+            crate::file::read(include_str!("../../../apps/notebook/examples/example.py")).unwrap();
         let cells = document.cells().iter();
         let python: Vec<&str> = cells
             .filter_map(|cell| match &cell.content {

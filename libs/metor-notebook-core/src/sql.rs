@@ -121,15 +121,20 @@ impl Source {
     }
 }
 
-async fn remote(addr: SocketAddr, query: String) -> Result<Rows, Failure> {
+/// Connects to a server, unless that takes long.
+pub(crate) async fn connect(addr: SocketAddr) -> Result<Client, Failure> {
     let connect = async { Client::connect(addr).await.map_err(|err| err.to_string()) };
     let timeout = async {
         stellarator::sleep(CONNECT_TIMEOUT).await;
         Err("no answer".to_string())
     };
-    let mut client = futures_lite::future::or(connect, timeout)
+    futures_lite::future::or(connect, timeout)
         .await
-        .map_err(|err| Failure::Unreached(format!("connecting to {addr}: {err}")))?;
+        .map_err(|err| Failure::Unreached(format!("connecting to {addr}: {err}")))
+}
+
+async fn remote(addr: SocketAddr, query: String) -> Result<Rows, Failure> {
+    let mut client = connect(addr).await?;
     let unread = |err: arrow::error::ArrowError| Failure::Refused(err.to_string());
     let mut stream = client.stream(&SQLQuery(query)).await?;
     let mut rows = Rows::default();
@@ -161,56 +166,9 @@ async fn local(db: Arc<DB>, query: String) -> Result<Rows, String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use metor_db::ComponentSchema;
-    use metor_db::manifest::SpanSource;
-    use metor_proto::types::{ComponentId, PrimType, Timestamp};
-    use metor_proto_wkt::ComponentMetadata;
-
-    /// A database holding `adcs.rate`, `count` samples of `[i, -i]`, one a second.
-    pub(crate) fn database(count: i64) -> (tempfile::TempDir, Arc<DB>) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
-        let id = ComponentId::new("adcs.rate");
-        db.insert_component(id, ComponentSchema::new(PrimType::F64, &[2usize][..]))
-            .unwrap();
-        db.set_component_metadata(ComponentMetadata {
-            component_id: id,
-            name: "adcs.rate".into(),
-            metadata: Default::default(),
-        })
-        .unwrap();
-        let samples: Vec<(Timestamp, Vec<u8>)> = (0..count)
-            .map(|i| {
-                let value = [i as f64, -(i as f64)];
-                let bytes = value.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (Timestamp(i * 1_000_000), bytes)
-            })
-            .collect();
-        let component = db.with_state(|s| s.get_component(id).cloned()).unwrap();
-        component
-            .time_series
-            .install_samples(
-                16,
-                samples.iter().map(|(t, b)| (*t, &b[..])),
-                SpanSource::LocalIngest,
-            )
-            .unwrap();
-        (dir, db)
-    }
-
-    /// Serves `db` until the returned thread is cancelled.
-    pub(crate) fn serve(db: Arc<DB>) -> (SocketAddr, struc_con::Thread<Option<()>>) {
-        let any = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-        let listener = stellarator::net::TcpListener::bind(any).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = metor_db::Server { listener, db };
-        let run = move || async move {
-            let _ = server.run().await;
-        };
-        (addr, struc_con::stellar(run))
-    }
+    use crate::testing::{database, serve};
 
     #[test]
     fn a_local_query_returns_its_rows() {

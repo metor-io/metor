@@ -108,7 +108,7 @@ impl NotebookView {
             return None;
         }
         let id = self.active?;
-        let sql = match self.live.document().cell(id)?.content {
+        let sql = match self.peer.live.document().cell(id)?.content {
             Content::Sql { .. } => true,
             Content::Python { .. } => false,
             _ => return None,
@@ -211,7 +211,7 @@ impl NotebookView {
         for (name, rows) in self.results() {
             schemas.extend(rows.ok().and_then(|rows| Some((name, rows.schema()?))));
         }
-        let cells = self.live.document().cells().iter();
+        let cells = self.peer.live.document().cells().iter();
         let cells = cells.filter_map(|cell| match &cell.content {
             Content::Python { text } => Some((cell.id, text.clone())),
             _ => None,
@@ -262,7 +262,7 @@ impl NotebookView {
 
     /// The columns of every query's result but that of `id`, for SQL.
     fn columns(&self, id: CellId) -> std::collections::BTreeMap<String, Columns> {
-        let own = match self.live.document().cell(id).map(|cell| &cell.content) {
+        let own = match self.peer.live.document().cell(id).map(|cell| &cell.content) {
             Some(Content::Sql { name, .. }) => name.as_str(),
             _ => "",
         };

@@ -4,12 +4,17 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
-    RecordBatch, make_array,
+    RecordBatch, UInt64Array, make_array,
 };
 use arrow::buffer::Buffer;
-use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Schema, SchemaRef, TimeUnit};
+use arrow::compute::{
+    CastOptions, SortColumn, cast, cast_with_options, concat_batches, lexsort_to_indices, take,
+};
+use arrow::datatypes::{
+    DataType, Field, Float32Type, Float64Type, Int64Type, Schema, SchemaRef, TimeUnit,
+};
 use metor_lang::manifest::{self, FieldType};
+use metor_proto::types::Timestamp;
 
 use crate::sql::Rows;
 
@@ -261,6 +266,51 @@ pub fn rows(schema: SchemaRef, columns: Vec<ArrayRef>, truncated: bool) -> Resul
         count,
         truncated,
     })
+}
+
+/// The result ordered by its time column, with rows that have no time left out.
+pub fn by_time(rows: &Rows) -> Result<(Vec<Timestamp>, RecordBatch, usize), String> {
+    let schema = rows.schema().ok_or("There are no rows to plot.")?;
+    let batch = concat_batches(&schema, &rows.batches).map_err(|err| err.to_string())?;
+    let time = schema
+        .fields()
+        .iter()
+        .position(|field| matches!(field.data_type(), DataType::Timestamp(..)))
+        .ok_or("A plot needs a timestamp column, such as `time`.")?;
+    let order = lexsort_to_indices(
+        &[SortColumn {
+            values: batch.column(time).clone(),
+            options: None,
+        }],
+        None,
+    )
+    .map_err(|err| err.to_string())?;
+    let valid: UInt64Array = order
+        .values()
+        .iter()
+        .filter(|ix| batch.column(time).is_valid(**ix as usize))
+        .map(|ix| u64::from(*ix))
+        .collect();
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| take(column, &valid, None))
+        .collect::<Result<_, _>>()
+        .and_then(|columns| RecordBatch::try_new(schema, columns))
+        .map_err(|err| err.to_string())?;
+    let micros = cast(
+        columns.column(time),
+        &DataType::Timestamp(TimeUnit::Microsecond, None),
+    )
+    .and_then(|times| cast(&times, &DataType::Int64))
+    .map_err(|err| err.to_string())?;
+    let times = micros
+        .as_primitive::<Int64Type>()
+        .values()
+        .iter()
+        .map(|t| Timestamp(*t))
+        .collect();
+    Ok((times, columns, time))
 }
 
 #[cfg(test)]

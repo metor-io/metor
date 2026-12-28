@@ -37,10 +37,34 @@ pub fn log_of(id: LogId) -> LogId {
     log
 }
 
-/// The name of the visitor `me`.
+/// The top bits of an agent's number. A number tells who a visitor is wherever they are named.
+const AGENT: u64 = 0xa6e7 << 48;
+const TOP: u64 = 0xffff << 48;
+
+/// A number for a new visitor.
+pub fn visitor() -> u64 {
+    loop {
+        let me = fastrand::u64(..);
+        if !is_agent(me) {
+            return me;
+        }
+    }
+}
+
+/// A number for a new visitor that is an agent.
+pub fn agent() -> u64 {
+    fastrand::u64(..) & !TOP | AGENT
+}
+
+pub fn is_agent(me: u64) -> bool {
+    me & TOP == AGENT
+}
+
+/// The name of the visitor `me`, which says so if it is an agent.
 pub fn name(me: u64) -> String {
     let pick = |words: [&'static str; 32], by: u64| words[(by % 32) as usize];
-    format!("{} {}", pick(MANNERS, me), pick(ANIMALS, me / 32))
+    let agent = if is_agent(me) { " (agent)" } else { "" };
+    format!("{} {}{agent}", pick(MANNERS, me), pick(ANIMALS, me / 32))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +260,8 @@ mod tests {
     fn names_and_logs_are_their_own() {
         assert_eq!(name(0), "Able Badger");
         assert_eq!(name(u64::MAX), "Witty Wren");
+        assert_eq!(name(AGENT), "Able Badger (agent)");
+        assert!(is_agent(agent()) && !is_agent(visitor()));
         let id = crate::log::new_log();
         assert_ne!(log_of(id), id);
         assert_eq!(log_of(id)[0], id[0]);

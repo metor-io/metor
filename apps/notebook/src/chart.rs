@@ -6,9 +6,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::{Array, AsArray, Float64Array, RecordBatch, UInt64Array};
-use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take};
-use arrow::datatypes::{DataType, Float64Type, Int64Type, TimeUnit};
+use arrow::array::{Array, AsArray, Float64Array};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Float64Type};
 use metor_db::manifest::SpanSource;
 use metor_db::{AtomicTimestampExt, ComponentSchema, DB};
 use metor_gpui::Theme;
@@ -17,6 +17,7 @@ use metor_panel::views::time_series::{PlotPanelConfig, TimeRangeBehavior, TraceC
 use metor_proto::types::{ComponentId, PrimType, Timestamp};
 use metor_proto_wkt::ComponentMetadata;
 
+use crate::convert::by_time;
 use crate::sql::Rows;
 
 /// The most lines one plot draws.
@@ -52,51 +53,6 @@ impl Series {
             values: numbers.iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
         })
     }
-}
-
-/// The result ordered by its time column, with rows that have no time left out.
-pub(crate) fn by_time(rows: &Rows) -> Result<(Vec<Timestamp>, RecordBatch, usize), String> {
-    let schema = rows.schema().ok_or("There are no rows to plot.")?;
-    let batch = concat_batches(&schema, &rows.batches).map_err(|err| err.to_string())?;
-    let time = schema
-        .fields()
-        .iter()
-        .position(|field| matches!(field.data_type(), DataType::Timestamp(..)))
-        .ok_or("A plot needs a timestamp column, such as `time`.")?;
-    let order = lexsort_to_indices(
-        &[SortColumn {
-            values: batch.column(time).clone(),
-            options: None,
-        }],
-        None,
-    )
-    .map_err(|err| err.to_string())?;
-    let valid: UInt64Array = order
-        .values()
-        .iter()
-        .filter(|ix| batch.column(time).is_valid(**ix as usize))
-        .map(|ix| u64::from(*ix))
-        .collect();
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| take(column, &valid, None))
-        .collect::<Result<_, _>>()
-        .and_then(|columns| RecordBatch::try_new(schema, columns))
-        .map_err(|err| err.to_string())?;
-    let micros = cast(
-        columns.column(time),
-        &DataType::Timestamp(TimeUnit::Microsecond, None),
-    )
-    .and_then(|times| cast(&times, &DataType::Int64))
-    .map_err(|err| err.to_string())?;
-    let times = micros
-        .as_primitive::<Int64Type>()
-        .values()
-        .iter()
-        .map(|t| Timestamp(*t))
-        .collect();
-    Ok((times, columns, time))
 }
 
 /// A result's numbers in the session's database.
@@ -337,7 +293,7 @@ fn store(
 mod tests {
     use super::*;
     use crate::sql::Source;
-    use crate::sql::tests::database;
+    use crate::testing::database;
 
     fn run(db: &std::sync::Arc<DB>, query: &str) -> Rows {
         futures_lite::future::block_on(Source::Local(db.clone()).run(query.into())).unwrap()

@@ -204,7 +204,7 @@ mod tests {
 
     use super::*;
     use crate::sql::Source;
-    use crate::sql::tests::database;
+    use crate::testing::database;
 
     fn rows(count: i64, query: &str) -> Rows {
         let (_dir, db) = database(count);

@@ -25,12 +25,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long the server may take to connect, or to stream back what was sent.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest body of one message: a log takes no more than 1 MiB at once.
-pub(crate) const PART: usize = 200 << 10;
+pub const PART: usize = 200 << 10;
 
 /// How far around its time to look for a piece, in microseconds, until it is found. Times count up
 /// by one, and are a little out of order where people stored pieces at once. If they did so as the
 /// log began, they counted from when each had connected, hence the last.
-pub(crate) const AROUND: [i64; 3] = [0, 64, 86_400_000_000];
+pub const AROUND: [i64; 3] = [0, 64, 86_400_000_000];
 /// How much may be sent before it is heard back. A log that takes in more than 1 MiB faster than it
 /// is read refuses the rest.
 const WINDOW: usize = 300 << 10;
