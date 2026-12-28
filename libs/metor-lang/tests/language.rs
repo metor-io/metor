@@ -94,12 +94,16 @@ fn integers_wrap() {
             ("mul", "*"),
             ("div", "//"),
             ("mod", "%"),
+            ("shl", "<<"),
+            ("shr", ">>"),
         ];
         for (name, op) in ops {
             source += &format!("def {name}(a: {ty}, b: {ty}) -> {ty}:\n    return a {op} b\n");
         }
         source += &format!("def less(a: {ty}, b: {ty}) -> bool:\n    return a < b\n");
         let signed = ty.starts_with('i');
+        let bits: i128 = ty[1..].parse().expect("a width");
+        source += &format!("def flip(a: {ty}) -> {ty}:\n    return ~a\n");
         if signed {
             source += &format!("def neg(a: {ty}) -> {ty}:\n    return -a\n");
         }
@@ -110,6 +114,8 @@ fn integers_wrap() {
             .collect();
         for a in &edges {
             let (x, a): (i128, _) = ((*a).into(), a.val());
+            let flipped = host.call("flip", std::slice::from_ref(&a)).ok().flatten();
+            assert_eq!(flipped.map(T::read), Some(T::wrap(!x)), "~{x} as {ty}");
             if signed {
                 let result = host.call("neg", std::slice::from_ref(&a)).ok().flatten();
                 assert_eq!(result.map(T::read), Some(T::wrap(-x)), "-{x} as {ty}");
@@ -127,6 +133,8 @@ fn integers_wrap() {
                         "+" => Some(x + y),
                         "-" => Some(x - y),
                         "*" => Some(x.wrapping_mul(y)),
+                        "<<" => Some(x << y.rem_euclid(bits)),
+                        ">>" => Some(x >> y.rem_euclid(bits)),
                         _ if y == 0 => None,
                         "//" => Some(floor_div(x, y)),
                         _ => Some(x - floor_div(x, y) * y),
@@ -646,7 +654,7 @@ fn bad_programs_are_refused() {
         "A: f64 = A + 1.0  # ERR needs its own value",
         "from other import x  # ERR no module is named `other`",
         "def f() -> None:\n    raise ValueError()  # ERR no exceptions",
-        "def f(x: f64) -> bool:\n    return 0.0 < x < 1.0  # ERR joined by `and`",
+        "def f(x: u8) -> bool:\n    return 1 < x in b\"ab\"  # ERR do not chain",
         "def f(x: f64) -> f64  # ERR Expected `:`\n    return x",
         "@system\ndef f(x: f64) -> None:  # ERR first parameter is a `Ctx`\n    pass",
         "@system\ndef f(ctx: Ctx, x: f64) -> None:  # ERR follow a `*`\n    pass",
@@ -1027,7 +1035,9 @@ fn constants_are_worked_out_as_values_are() {
             .collect();
         let mut source = String::new();
         let mut wanted = Vec::new();
-        for (op, name) in ["+", "-", "*", "//", "%", "&", "|", "^"].iter().zip(0..) {
+        let ops = ["+", "-", "*", "//", "%", "&", "|", "^", "<<", ">>"];
+        let bits: i128 = ty[1..].parse().expect("a width");
+        for (op, name) in ops.iter().zip(0..) {
             source += &format!("def r{name}(a: {ty}, b: {ty}) -> {ty}:\n    return a {op} b\n");
             for (i, a) in edges.iter().enumerate() {
                 for (j, b) in edges.iter().enumerate() {
@@ -1038,6 +1048,9 @@ fn constants_are_worked_out_as_values_are() {
                         "//" | "%" if *b == 0 => continue,
                         "//" => floor(*a, *b),
                         "%" => a - b * floor(*a, *b),
+                        "<<" | ">>" if !(0..bits).contains(b) => continue,
+                        "<<" => a.checked_mul(1 << b).unwrap_or(i128::MAX),
+                        ">>" => a >> b,
                         "&" => a & b,
                         "|" => a | b,
                         _ => a ^ b,

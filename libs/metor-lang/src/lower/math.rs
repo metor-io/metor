@@ -136,6 +136,19 @@ impl<'db> Lower<'db> {
             "isnan" | "isinf" | "isfinite" => Ty::Bool,
             _ => element,
         };
+        Some(self.each_number(name, values, dims, result, to))
+    }
+
+    /// Lowers `name` on the matching elements of `values`, which `dims`
+    /// stretches, or on scalars if there are none.
+    pub(super) fn each_number(
+        &mut self,
+        name: &str,
+        values: Vec<Value<'db>>,
+        dims: Vec<Dim>,
+        result: Ty<'db>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
         if dims.is_empty() {
             let values: Vec<_> = values
                 .into_iter()
@@ -145,10 +158,10 @@ impl<'db> Lower<'db> {
                 })
                 .collect();
             let value = self.numeric(name, &values);
-            return Some(Value::scalar(result, value));
+            return Value::scalar(result, value);
         }
         let f = |l: &mut Self, values: &[mir::Expr]| l.numeric(name, values);
-        Some(self.map(values, dims, result, to, &f))
+        self.map(values, dims, result, to, &f)
     }
 
     /// Lowers arguments that share a type of number, from left to right. That
@@ -209,7 +222,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `name` on scalars that `math_call` checked.
-    fn numeric(&mut self, name: &str, args: &[mir::Expr]) -> mir::Expr {
+    pub(super) fn numeric(&mut self, name: &str, args: &[mir::Expr]) -> mir::Expr {
         let ty = args[0].ty;
         let is_float = matches!(ty, Scalar::Float(_));
         // Whatever uses an argument twice evaluates it once.

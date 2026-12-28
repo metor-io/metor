@@ -746,6 +746,12 @@ pub(super) fn compute(prim: Prim, args: &[Value]) -> Value {
         Prim::And => same(a & b),
         Prim::Or => same(a | b),
         Prim::Xor => same(a ^ b),
+        Prim::Shl => same(if b < x.bits.into() { a << b } else { 0 }),
+        Prim::LShr => same(if b < x.bits.into() { a >> b } else { 0 }),
+        Prim::AShr => {
+            let by = b.min(u64::from(x.bits) - 1);
+            same((x.signed() >> by).cast_unsigned())
+        }
         Prim::UDiv => same(a / b),
         Prim::URem => same(a % b),
         Prim::SDiv => same((x.signed() / args[1].signed()).cast_unsigned()),

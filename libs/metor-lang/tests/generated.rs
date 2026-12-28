@@ -272,6 +272,14 @@ impl Generator {
         }
         let place = self.place();
         match (ty, n, place) {
+            (Int, 0, _) if self.random.chance(30) => match self.random.below(4) {
+                0 => format!("(~{})", e!(Int)),
+                1 => format!("({} ** {})", e!(Int), self.random.below(5)),
+                _ => {
+                    let op = self.random.of(&["<<", ">>"]);
+                    format!("({} {op} ({} & 15))", e!(Int), e!(Int))
+                }
+            },
             (Int, 0, _) => {
                 let op = self.random.of(&["+", "-", "*", "^", "|", "&"]);
                 format!("({} {op} {})", e!(Int), e!(Int))
@@ -325,9 +333,13 @@ impl Generator {
                 _ => format!("i32({})", e!(Byte)),
             },
             (Byte, 0..5, _) => format!("u8({})", e!(Int)),
+            (Byte, 5, _) => {
+                let op = self.random.of(&["<<", ">>"]);
+                format!("({} {op} ({} & 7))", e!(Byte), e!(Byte))
+            }
             (Byte, _, _) => format!("({} {} {})", e!(Byte), ["+", "*", "-"][n % 3], e!(Byte)),
             (Float, 0..3, _) => {
-                let op = self.random.of(&["+", "-", "*", "/"]);
+                let op = self.random.of(&["+", "-", "*", "/", "//", "%"]);
                 format!("({} {op} {})", e!(Float), e!(Float))
             }
             (Float, 3, _) => format!("{}.y", e!(Point)),
@@ -349,7 +361,13 @@ impl Generator {
                 format!("{name}({})", e!(Float))
             }
             (Float, _, _) => format!("f64({})", e!(Int)),
-            (Bool, 0..3, _) => {
+            (Bool, 0, _) => {
+                let ops = ["<", "<=", ">", ">=", "==", "!="];
+                let (a, b) = (self.random.of(&ops), self.random.of(&ops));
+                let ty = [Int, Byte, Float][self.random.below(3)];
+                format!("({} {a} {} {b} {})", e!(ty), e!(ty), e!(ty))
+            }
+            (Bool, 1..3, _) => {
                 let op = self.random.of(&["<", "<=", ">", ">=", "==", "!="]);
                 let ty = [Int, Byte, Float][self.random.below(3)];
                 format!("({} {op} {})", e!(ty), e!(ty))
@@ -363,7 +381,7 @@ impl Generator {
                 None => format!("(not {})", e!(Bool)),
             },
             (Bool, _, _) => {
-                let op = self.random.of(&["and", "or"]);
+                let op = self.random.of(&["and", "or", "^"]);
                 format!("({} {op} {})", e!(Bool), e!(Bool))
             }
             (Point, 0..6, _) => format!("Point({}, {})", e!(Int), e!(Float)),

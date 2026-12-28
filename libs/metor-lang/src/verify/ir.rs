@@ -288,7 +288,7 @@ fn instruction(line: &mut Line<'_>, groups: &Groups) -> Result<Instruction, Stri
             Instruction::Offset(at, line.typed(&Type::Int(64))?)
         }
         "add" | "sub" | "mul" | "and" | "or" | "xor" | "sdiv" | "udiv" | "srem" | "urem"
-        | "fadd" | "fsub" | "fmul" | "fdiv" => {
+        | "shl" | "lshr" | "ashr" | "fadd" | "fsub" | "fmul" | "fdiv" => {
             let ty = line.ty()?;
             let a = line.operand(&ty)?;
             line.expect(",")?;

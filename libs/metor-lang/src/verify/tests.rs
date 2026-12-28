@@ -201,6 +201,8 @@ fn rules() -> Vec<(Vec<Scalar>, Expr)> {
         Op::And,
         Op::Or,
         Op::Xor,
+        Op::Shl,
+        Op::Shr,
     ];
     let floats = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Min, Op::Max];
     let mut scalars: Vec<_> = INTS.map(Scalar::Int).to_vec();
@@ -297,6 +299,8 @@ fn expected(result: &Expr, args: &[u64]) -> Option<Result<u64, i32>> {
                 Op::And => a & b,
                 Op::Or => a | b,
                 Op::Xor => a ^ b,
+                Op::Shl => a << b.rem_euclid(int.bits().into()),
+                Op::Shr => a >> b.rem_euclid(int.bits().into()),
                 _ => return None,
             };
             Some(Ok(keep(int, value)))
@@ -588,7 +592,16 @@ impl<'db> Generator<'db> {
                     let ops = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Min, Op::Max];
                     self.random.of(&ops)
                 } else {
-                    let easy = [Op::Add, Op::Sub, Op::Mul, Op::And, Op::Or, Op::Xor];
+                    let easy = [
+                        Op::Add,
+                        Op::Sub,
+                        Op::Mul,
+                        Op::And,
+                        Op::Or,
+                        Op::Xor,
+                        Op::Shl,
+                        Op::Shr,
+                    ];
                     match self.random.below(4) {
                         0 => self.random.of(&[Op::FloorDiv, Op::Mod]),
                         _ => self.random.of(&easy),
@@ -1048,6 +1061,9 @@ fn spoil(line: &str) -> Vec<String> {
         (" xor i", " or i"),
         (" sdiv ", " udiv "),
         (" udiv ", " sdiv "),
+        (" ashr ", " lshr "),
+        (" lshr ", " ashr "),
+        (" shl ", " lshr "),
         (" srem ", " urem "),
         (" urem ", " srem "),
         (" fadd ", " fsub "),
@@ -1246,7 +1262,10 @@ fn simplifying_keeps_values() {
             };
             let (a, b, test) = (pick(bits), pick(bits), pick(1));
             let to = random.of(&widths);
-            let (prim, args) = match random.below(14) {
+            let (prim, args) = match random.below(17) {
+                14 => (Prim::Shl, vec![a, b]),
+                15 => (Prim::LShr, vec![a, b]),
+                16 => (Prim::AShr, vec![a, b]),
                 0 => (Prim::Add, vec![a, b]),
                 1 => (Prim::Sub, vec![a, b]),
                 2 => (Prim::Mul, vec![a, b]),

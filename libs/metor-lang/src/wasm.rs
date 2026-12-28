@@ -687,6 +687,26 @@ impl<'db> Emitter<'_, 'db> {
                 });
             }
             (Op::FloorDiv | Op::Mod, _) => self.divide(op, int, a, b),
+            (Op::Shl | Op::Shr, bits) => {
+                self.expr(a);
+                self.expr(b);
+                // WASM takes the amount modulo 32 or 64 by itself.
+                if bits < 32 {
+                    self.op(I::I32Const(bits as i32 - 1));
+                    self.op(I::I32And);
+                }
+                self.op(match (op, bits, int.signed()) {
+                    (Op::Shl, 64, _) => I::I64Shl,
+                    (Op::Shl, ..) => I::I32Shl,
+                    (_, 64, true) => I::I64ShrS,
+                    (_, 64, false) => I::I64ShrU,
+                    (_, _, true) => I::I32ShrS,
+                    (_, _, false) => I::I32ShrU,
+                });
+                if op == Op::Shl {
+                    self.wrap(int);
+                }
+            }
             (_, bits) => {
                 self.expr(a);
                 self.expr(b);

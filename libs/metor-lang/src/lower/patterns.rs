@@ -478,7 +478,7 @@ impl<'db> Lower<'db> {
         let ok = match &literal.kind {
             ExprKind::Attr(base, _) => is_member(base),
             ExprKind::Int(_) | ExprKind::Bool(_) => true,
-            ExprKind::Neg(inner) => matches!(inner.kind, ExprKind::Int(_)),
+            ExprKind::Neg(inner) | ExprKind::Plus(inner) => matches!(inner.kind, ExprKind::Int(_)),
             _ => false,
         };
         if !ok {

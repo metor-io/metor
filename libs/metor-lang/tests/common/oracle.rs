@@ -55,6 +55,22 @@ pub fn format(asked: &[(&str, u64, &str)]) -> Vec<String> {
     answers
 }
 
+/// Works out `a // b` or `a % b` on `f64`s. Everything is bits, because reading
+/// a float from JSON can change its last digits.
+#[allow(dead_code, reason = "not every test asks")]
+pub fn divide(asked: &[(&str, u64, u64)]) -> Vec<u64> {
+    let script = "
+import json, struct, sys
+read = lambda bits: struct.unpack('d', struct.pack('Q', bits))[0]
+divide = lambda op, a, b: a // b if op == '//' else a % b
+results = [divide(op, read(a), read(b)) for op, a, b in json.load(sys.stdin)]
+json.dump([struct.unpack('Q', struct.pack('d', x))[0] for x in results], sys.stdout)
+";
+    let answers: Vec<u64> = serde_json::from_slice(&python(script, &json!(asked))).expect("JSON");
+    assert_eq!(answers.len(), asked.len());
+    answers
+}
+
 /// Gives `asked` to a script, and returns what it prints.
 fn python(script: &str, asked: &Value) -> Vec<u8> {
     let asked = asked.to_string();

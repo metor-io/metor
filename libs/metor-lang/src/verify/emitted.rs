@@ -602,6 +602,9 @@ impl Walk<'_, '_> {
             "and" => Prim::And,
             "or" => Prim::Or,
             "xor" => Prim::Xor,
+            "shl" => Prim::Shl,
+            "lshr" => Prim::LShr,
+            "ashr" => Prim::AShr,
             "sdiv" => Prim::SDiv,
             "srem" => Prim::SRem,
             "udiv" => Prim::UDiv,
@@ -649,6 +652,11 @@ impl Walk<'_, '_> {
                 let fits = terms.not(too_big);
                 defined = terms.and(defined, fits);
             }
+            self.emitted.required.push((state.path.clone(), defined));
+        }
+        if matches!(prim, Prim::Shl | Prim::LShr | Prim::AShr) {
+            let width = terms.constant(bits, bits.into());
+            let defined = terms.prim(Prim::ULt, &[args[1], width]);
             self.emitted.required.push((state.path.clone(), defined));
         }
         Ok(self.terms.prim(prim, args))

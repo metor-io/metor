@@ -80,9 +80,15 @@ pub(crate) enum ExprKind {
     List(Vec<Expr>),
     Call(Box<Expr>, Vec<Arg>),
     Neg(Box<Expr>),
+    /// `+x`, which is `x`.
+    Plus(Box<Expr>),
+    /// `~x`
+    Invert(Box<Expr>),
     Not(Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
     Compare(CompareOp, Box<Expr>, Box<Expr>),
+    /// `a < b < c`, which has at least two links.
+    Chain(Box<Expr>, Vec<(CompareOp, Expr)>),
     /// `part in whole`, or `part not in whole` when `negated`.
     In {
         part: Box<Expr>,
@@ -123,6 +129,9 @@ pub(crate) enum BinaryOp {
     BitAnd,
     BitOr,
     BitXor,
+    Shl,
+    Shr,
+    Pow,
 }
 
 impl BinaryOp {
@@ -138,6 +147,9 @@ impl BinaryOp {
             BinaryOp::BitAnd => "&",
             BinaryOp::BitOr => "|",
             BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+            BinaryOp::Pow => "**",
         }
     }
 }
@@ -838,7 +850,7 @@ impl Lower {
             },
             ast::Stmt::AugAssign(a) => {
                 let target = self.expr(&a.target);
-                let op = self.operator(a.op, stmt)?;
+                let op = Self::operator(a.op);
                 let value = self.expr(&a.value);
                 StmtKind::AugAssign { target, op, value }
             }
@@ -957,8 +969,8 @@ impl Lower {
         }
     }
 
-    fn operator(&mut self, op: ast::Operator, at: &impl Ranged) -> Option<BinaryOp> {
-        Some(match op {
+    fn operator(op: ast::Operator) -> BinaryOp {
+        match op {
             ast::Operator::Add => BinaryOp::Add,
             ast::Operator::Sub => BinaryOp::Sub,
             ast::Operator::Mult => BinaryOp::Mul,
@@ -969,11 +981,10 @@ impl Lower {
             ast::Operator::BitAnd => BinaryOp::BitAnd,
             ast::Operator::BitOr => BinaryOp::BitOr,
             ast::Operator::BitXor => BinaryOp::BitXor,
-            _ => {
-                self.error(at, format!("`{}` is not supported yet", op.as_str()));
-                return None;
-            }
-        })
+            ast::Operator::LShift => BinaryOp::Shl,
+            ast::Operator::RShift => BinaryOp::Shr,
+            ast::Operator::Pow => BinaryOp::Pow,
+        }
     }
 
     fn boxed(&mut self, expr: &ast::Expr) -> Box<Expr> {
@@ -1021,10 +1032,11 @@ impl Lower {
             ast::Expr::UnaryOp(u) => match u.op {
                 ast::UnaryOp::USub => ExprKind::Neg(self.boxed(&u.operand)),
                 ast::UnaryOp::Not => ExprKind::Not(self.boxed(&u.operand)),
-                _ => return self.refuse_expr(expr, "this operator is not supported yet"),
+                ast::UnaryOp::UAdd => ExprKind::Plus(self.boxed(&u.operand)),
+                ast::UnaryOp::Invert => ExprKind::Invert(self.boxed(&u.operand)),
             },
             ast::Expr::BinOp(b) => {
-                let op = self.operator(b.op, expr)?;
+                let op = Self::operator(b.op);
                 ExprKind::Binary(op, self.boxed(&b.left), self.boxed(&b.right))
             }
             ast::Expr::BoolOp(b) => {
@@ -1146,8 +1158,15 @@ impl Lower {
 
     fn compare(&mut self, c: &ast::ExprCompare) -> Option<ExprKind> {
         let ([op], [right]) = (&c.ops[..], &c.comparators[..]) else {
-            self.error(c, "write a chained comparison as two joined by `and`");
-            return None;
+            let mut links = Vec::new();
+            for (op, right) in c.ops.iter().zip(&c.comparators) {
+                let Some(op) = compare_op(*op) else {
+                    self.error(c, "`in` and `is` do not chain; join two tests with `and`");
+                    return None;
+                };
+                links.push((op, self.expr(right)));
+            }
+            return Some(ExprKind::Chain(self.boxed(&c.left), links));
         };
         if let ast::CmpOp::Is | ast::CmpOp::IsNot = op {
             if !right.is_none_literal_expr() {
@@ -1166,21 +1185,25 @@ impl Lower {
                 negated: *op == ast::CmpOp::NotIn,
             });
         }
-        let op = match op {
-            ast::CmpOp::Eq => CompareOp::Eq,
-            ast::CmpOp::NotEq => CompareOp::Ne,
-            ast::CmpOp::Lt => CompareOp::Lt,
-            ast::CmpOp::LtE => CompareOp::Le,
-            ast::CmpOp::Gt => CompareOp::Gt,
-            ast::CmpOp::GtE => CompareOp::Ge,
-            _ => return None,
-        };
         Some(ExprKind::Compare(
-            op,
+            compare_op(*op)?,
             self.boxed(&c.left),
             self.boxed(right),
         ))
     }
+}
+
+/// `None` for `in` and `is`.
+fn compare_op(op: ast::CmpOp) -> Option<CompareOp> {
+    Some(match op {
+        ast::CmpOp::Eq => CompareOp::Eq,
+        ast::CmpOp::NotEq => CompareOp::Ne,
+        ast::CmpOp::Lt => CompareOp::Lt,
+        ast::CmpOp::LtE => CompareOp::Le,
+        ast::CmpOp::Gt => CompareOp::Gt,
+        ast::CmpOp::GtE => CompareOp::Ge,
+        _ => return None,
+    })
 }
 
 fn is_ellipsis(stmt: &ast::Stmt) -> bool {

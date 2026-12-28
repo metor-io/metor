@@ -263,13 +263,58 @@ macro_rules! kernels {
 kernels!(f64, transpose_f64, inverse_f64, cholesky_f64);
 kernels!(f32, transpose_f32, inverse_f32, cholesky_f32);
 
-/// Exports functions of `libm`, so that WASM and native code give the same
+/// What [`math!`] exports.
+mod functions {
+    pub(super) use libm::*;
+
+    macro_rules! floored {
+        ($float:ty, $fmod:ident, $copysign:ident, $floor:ident, $rest:ident, $divide:ident) => {
+            /// `x % y` as Python has it, with the sign of `y`. NaN if `y` is 0.
+            pub fn $rest(x: $float, y: $float) -> $float {
+                let rest = $fmod(x, y);
+                if rest == 0.0 {
+                    $copysign(0.0, y)
+                } else if (rest < 0.0) != (y < 0.0) {
+                    rest + y
+                } else {
+                    rest
+                }
+            }
+
+            /// `x // y` as CPython works it out, or `x / y` if `y` is 0.
+            pub fn $divide(x: $float, y: $float) -> $float {
+                if y == 0.0 {
+                    return x / y;
+                }
+                let rest = $fmod(x, y);
+                let mut quotient = (x - rest) / y;
+                if rest != 0.0 && (rest < 0.0) != (y < 0.0) {
+                    quotient -= 1.0;
+                }
+                if quotient == 0.0 {
+                    return $copysign(0.0, x / y);
+                }
+                let floor = $floor(quotient);
+                if quotient - floor > 0.5 {
+                    floor + 1.0
+                } else {
+                    floor
+                }
+            }
+        };
+    }
+
+    floored!(f64, fmod, copysign, floor, rest, divide);
+    floored!(f32, fmodf, copysignf, floorf, restf, dividef);
+}
+
+/// Exports functions of `libm`, and those beside it, so that WASM and native code give the same
 /// bits. Whatever they return for a NaN is a NaN, though not always the same.
 macro_rules! math {
     ($($float:ty, $from:ident, $name:ident($($arg:ident),+);)*) => {$(
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub extern "C" fn $name($($arg: $float),+) -> $float {
-            libm::$from($($arg),+)
+            functions::$from($($arg),+)
         }
     )*
 
@@ -315,6 +360,8 @@ math! {
     f64, roundeven, round_f64(x);
     f64, fabs, abs_f64(x);
     f64, copysign, copysign_f64(x, sign);
+    f64, rest, mod_f64(x, y);
+    f64, divide, floordiv_f64(x, y);
     f32, sinf, sin_f32(x);
     f32, cosf, cos_f32(x);
     f32, tanf, tan_f32(x);
@@ -334,6 +381,8 @@ math! {
     f32, roundevenf, round_f32(x);
     f32, fabsf, abs_f32(x);
     f32, copysignf, copysign_f32(x, sign);
+    f32, restf, mod_f32(x, y);
+    f32, dividef, floordiv_f32(x, y);
 }
 
 fn closed<T: RealField, const N: usize>(out: &mut [T], from: &[T]) -> bool {

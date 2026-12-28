@@ -120,6 +120,10 @@ pub(crate) enum Op {
     And,
     Or,
     Xor,
+    /// Integers only. Both use the amount modulo the width.
+    Shl,
+    /// Keeps the sign of a signed integer.
+    Shr,
     /// Floats only. NaN if either side is.
     Min,
     /// Floats only. NaN if either side is.

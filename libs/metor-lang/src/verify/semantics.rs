@@ -20,6 +20,11 @@ pub(super) enum Prim {
     And,
     Or,
     Xor,
+    /// Shifting by the width or more leaves nothing but copies of the sign, or
+    /// zeros.
+    Shl,
+    LShr,
+    AShr,
     /// Only for a divisor that is not zero.
     UDiv,
     URem,
@@ -411,6 +416,17 @@ fn binary<'db, M: Machine<'db>>(
         Op::Or => Prim::Or,
         Op::Xor => Prim::Xor,
         Op::FloorDiv | Op::Mod => return divide(m, op, ty, a, b),
+        Op::Shl | Op::Shr => {
+            let bits = width(ty);
+            let most = m.constant(bits, u64::from(bits) - 1);
+            let by = m.prim(Prim::And, &[b, most]);
+            let prim = match op {
+                Op::Shl => Prim::Shl,
+                _ if is_signed(ty) => Prim::AShr,
+                _ => Prim::LShr,
+            };
+            return Ok(m.prim(prim, &[a, by]));
+        }
         _ => unreachable!("lowering gives integers no float operators"),
     };
     Ok(m.prim(prim, &[a, b]))

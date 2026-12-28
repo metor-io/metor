@@ -47,6 +47,10 @@ def _int(name, bits, signed):
     for op in ("add", "sub", "mul", "floordiv", "mod", "and", "or", "xor"):
         setattr(Int, f"__{op}__", operator(f"__{op}__"))
         setattr(Int, f"__r{op}__", operator(f"__r{op}__"))
+    Int.__lshift__ = lambda self, by: Int(int(self) << int(by) % bits)
+    Int.__rshift__ = lambda self, by: Int(int(self) >> int(by) % bits)
+    Int.__pow__ = lambda self, by: Int(int(self) ** by)
+    Int.__invert__ = lambda self: Int(~int(self))
     Int.__neg__ = lambda self: Int(-int(self))
     Int.__name__ = name
     return Int
@@ -84,6 +88,13 @@ def divide(a, b):
     if a == 0 or math.isnan(a) or math.isnan(b):
         return kind(math.nan)
     return kind(math.copysign(math.inf, a) * math.copysign(1.0, b))
+
+
+def floored(a, b, op):
+    """`//` or `%`, which never fail on floats."""
+    if isinstance(a, float) and b == 0:
+        return divide(a, b) if op == "//" else type(a)(math.nan)
+    return a // b if op == "//" else a % b
 
 
 def sqrt(x):
@@ -376,6 +387,9 @@ class Rewrite(ast.NodeTransformer):
             [item] = node.left.elts
             return self.call("repeated", self.visit(item), node.right)
         self.generic_visit(node)
+        if isinstance(node.op, ast.FloorDiv | ast.Mod):
+            op = "//" if isinstance(node.op, ast.FloorDiv) else "%"
+            return self.call("floored", node.left, node.right, ast.Constant(op))
         return self.call("divide", node.left, node.right) if isinstance(node.op, ast.Div) else node
 
     def visit_Call(self, node):
@@ -403,7 +417,7 @@ class Rewrite(ast.NodeTransformer):
 NAMES = INTS | {
     "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "Mut": Mut, "Own": Own,
     "Copy": Copy, "derive": derive, "dataclass": dataclass, "copy": clone, "own": own,
-    "convert": convert, "divide": divide, "sqrt": sqrt,
+    "convert": convert, "divide": divide, "floored": floored, "sqrt": sqrt,
     "Array": Array, "listed": listed, "repeated": lambda item, times: Literal([item] * times),
     "abs": each(lambda x: type(x)(math.fabs(x) if isinstance(x, float) else abs(int(x)))),
     "min": each(lambda *args: pick(True, *args)),

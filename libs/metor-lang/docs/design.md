@@ -53,7 +53,11 @@ class MessageId:
 - A class is a struct with C layout, fields in declaration order. There is no inherited data and no dynamic attribute.
 - `@derive(Copy)` is an error if any field is not `Copy`. `Array` is `Copy` when its elements are.
 - Scalars: `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`, `bool`. Nothing converts implicitly except a literal that fits: `u8 + u16` is an error, and `u16(x)` converts as Rust's `as` does. An integer keeps its low bits; a float clamps to the limits, with NaN becoming 0. A constant literal that does not fit is a compile error.
-- `+ - *`, negation and `//` wrap on overflow, as Rust's release builds do. A constant that overflows is a compile error. `/` is for floats only; `//` floors, and traps on zero.
+- `+ - *`, negation and `//` wrap on overflow, as Rust's release builds do. A constant that overflows is a compile error. `/` is for floats only.
+- `//` and `%` round down, as in Python. On integers they trap if the divisor is zero. On floats nothing traps: `x // 0.0` is what `x / 0.0` is, and `x % 0.0` is NaN.
+- `x << n` and `x >> n` take the type of `x`, and `n` can be any integer type. They use `n` modulo the width, as Rust's `wrapping_shl` does, so `x << 9` on a `u8` would be `x << 1`. A constant `n` outside the width is therefore a compile error. `>>` keeps the sign of a signed integer. `~`, `&`, `|`, and `^` are for integers, and `^` also for `bool`.
+- `x ** y` on floats is `pow(x, y)`. If `y` is a constant integer it multiplies instead, which also works on integers and wraps. An integer has no negative power, and a power that varies has to be a float.
+- `0.0 < x < 1.0` works out `x` once, and what follows only if the first comparison holds. It is for scalars.
 - `Enum` is stored as the smallest unsigned integer that fits.
 - A union of structs is a tagged union, taken apart with `match`. `T | None` is the optional type.
 - A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
@@ -83,7 +87,7 @@ recent: FixedList[i32, Literal[8]] = [1, 2]
 - With neither, literals are `i64`, or `f64` if one of them is a float: `x = [1, 2, 3]` is an `Array[i64, Literal[3]]`, and `y = 1` an `i64`. That is only a default, so in `[1, k]` an `f32` `k` makes both `f32`. Nothing converts later: passing `y` as an `i32` is an error. An empty list, `eye()`, and `zeros()` always need a type.
 - `[x] * n` repeats one `Copy` value a constant number of times.
 - `m[0, 1]` is an element and `m[0]` a row. Both can be assigned, and trap outside the array. `for row in m` goes through the rows, and `m[1:]` is a `Slice` of them.
-- `+ - * /` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
+- `+ - * / **` work on each element, and shapes stretch as in nox and NumPy: from the last dimension, a size of 1 or a missing one repeats. Integers wrap, and `/` is for floats only. **So `*` between two matrices is not their product.** That is `@`.
 - `@` and `dot` are for floats and integers, and integers wrap at the width of their elements: `[100, 100] @ [1, 1]` is -56 for `i8`. `inverse` and `cholesky` are for floats only. All take at most two dimensions.
 - `v @ w` is `dot(v, w)`, for two vectors of one length. `v @ m` is an error, though NumPy allows it: for a square `m`, a mistyped `m @ v` would use the transpose without a word. Write `transpose(m) @ v`.
 - There are no blocks yet, such as `p[0:3, 3:6]`.
@@ -499,7 +503,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 
 ## Milestones
 
-1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: several outputs from one system, trap locations, and shifts.
+1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: several outputs from one system, and trap locations.
 2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, looping over elements that are not `Copy`, methods on enums, and names inside a `|` pattern.
 3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
    **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.

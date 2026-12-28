@@ -75,12 +75,21 @@ impl<'db> Lower<'db> {
             ExprKind::Slice(..) => self.error(e.span, "a range goes between brackets"),
             ExprKind::Call(func, args) => self.call(func, args, e.span, want, to),
             ExprKind::Neg(inner) => self.negate(inner, want, e.span),
+            ExprKind::Plus(inner) => {
+                let value = self.value(inner, want, None);
+                if element_of(&value.ty).is_number() || value.ty == Ty::Error {
+                    return value;
+                }
+                self.no_operator("+", &value.ty, e.span)
+            }
+            ExprKind::Invert(inner) => self.invert(inner, want, e.span),
             ExprKind::Not(inner) => {
                 let inner = self.condition(inner);
                 Value::scalar(Ty::Bool, not(inner))
             }
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, e.span, want, to),
             ExprKind::Compare(op, a, b) => self.compare(*op, a, b, e.span),
+            ExprKind::Chain(first, links) => self.chain(first, links, e.span),
             ExprKind::In {
                 part,
                 whole,
@@ -287,6 +296,153 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// Lowers `~x`.
+    fn invert(&mut self, inner: &syntax::Expr, want: Option<&Ty<'db>>, span: Span) -> Value<'db> {
+        let value = self.value(inner, want, None);
+        let (Ty::Int(int), Kind::Scalar(x)) = (&value.ty, value.kind) else {
+            if value.ty == Ty::Bool {
+                return self.error(span, "`~` is for integers; write `not`");
+            }
+            return self.no_operator("~", &value.ty, span);
+        };
+        let ones = if int.signed() {
+            -1
+        } else {
+            (1 << int.bits()) - 1
+        };
+        let ones = expr(x.ty, M::Int(ones));
+        self.arithmetic(BinaryOp::BitXor, value.ty, x, ones, span)
+    }
+
+    /// The type to want of `b` in `a << b` or `a ** b`, whose sides need not
+    /// have one type.
+    pub(super) fn amount(&self, a: &Ty<'db>, b: &syntax::Expr) -> Option<Ty<'db>> {
+        let float = matches!(element_of(a), Ty::Float(_));
+        (float && self.has_float(b)).then(|| element_of(a).clone())
+    }
+
+    /// Lowers `a << b` or `a >> b`.
+    fn shift(
+        &mut self,
+        op: BinaryOp,
+        left: Value<'db>,
+        right: Value<'db>,
+        span: Span,
+    ) -> Value<'db> {
+        let (Ty::Int(int), Ty::Int(_)) = (&left.ty, &right.ty) else {
+            let (a, b) = (left.ty.display(self.db), right.ty.display(self.db));
+            let message = format!("`{}` does not work on `{a}` and `{b}`", op.symbol());
+            return self.error(span, message);
+        };
+        let (Kind::Scalar(a), Kind::Scalar(b)) = (left.kind, right.kind) else {
+            return Value::error();
+        };
+        let bits = i128::from(int.bits());
+        let by = match *b.kind {
+            M::Int(by) if !(0..bits).contains(&by) && self.generics.is_empty() => {
+                let ty = left.ty.display(self.db);
+                let message = format!("a `{ty}` shifts by 0 to {}, not by {by}", bits - 1);
+                return self.error(span, message);
+            }
+            M::Int(by) => expr(a.ty, M::Int(by.rem_euclid(bits))),
+            _ if b.ty == a.ty => b,
+            // The low bits are all that count.
+            _ => expr(a.ty, M::Convert(b)),
+        };
+        self.arithmetic(op, left.ty, a, by, span)
+    }
+
+    /// Lowers `a ** b`.
+    fn power(
+        &mut self,
+        left: Value<'db>,
+        right: Value<'db>,
+        span: Span,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        let element = element_of(&left.ty).clone();
+        if !element.is_number() {
+            return self.no_operator("**", &left.ty, span);
+        }
+        let float = matches!(element, Ty::Float(_));
+        if let Kind::Scalar(by) = &right.kind
+            && let (Ty::Int(_), M::Int(by)) = (&right.ty, &*by.kind)
+        {
+            let by = *by;
+            if by < 0 && !float {
+                return self.error(span, "an integer has no negative power; use a float");
+            }
+            if let Kind::Scalar(x) = left.kind {
+                return self.whole_power(&element, x, by, span);
+            }
+            let Some((_, dims)) = left.ty.numbers() else {
+                return Value::error();
+            };
+            let (dims, ty) = (dims.to_vec(), element.clone());
+            return self.map(vec![left], dims, element, to, &|l, values| match l
+                .whole_power(&ty, values[0].clone(), by, span)
+                .kind
+            {
+                Kind::Scalar(value) => value,
+                _ => l.stand_in(&ty),
+            });
+        }
+        if let Ty::Int(_) = right.ty {
+            let message = if float {
+                "a whole power has to be a constant; use a float for one that varies"
+            } else {
+                "the power of an integer has to be a constant"
+            };
+            return self.error(span, message);
+        }
+        let (a, b) = (left.ty.clone(), right.ty.clone());
+        let values = vec![left, right];
+        let dims = Self::common(&values).filter(|_| float && *element_of(&b) == element);
+        let Some(dims) = dims else {
+            let (a, b) = (a.display(self.db), b.display(self.db));
+            return self.error(span, format!("`**` does not work on `{a}` and `{b}`"));
+        };
+        self.each_number("pow", values, dims, element, to)
+    }
+
+    /// Lowers `x ** by` by multiplying.
+    fn whole_power(&mut self, ty: &Ty<'db>, x: mir::Expr, by: i128, span: Span) -> Value<'db> {
+        let one = match (ty, x.ty) {
+            (Ty::Float(_), scalar) => expr(scalar, M::Float(Real(1.0))),
+            (_, scalar) => expr(scalar, M::Int(1)),
+        };
+        let (mut square, mut rest) = (self.once(x), by.unsigned_abs());
+        let mut all: Option<mir::Expr> = None;
+        while rest > 0 {
+            if rest % 2 == 1 {
+                all = Some(match all {
+                    None => square.clone(),
+                    Some(all) => {
+                        let all =
+                            self.arithmetic(BinaryOp::Mul, ty.clone(), all, square.clone(), span);
+                        let Kind::Scalar(all) = all.kind else {
+                            return Value::error();
+                        };
+                        self.once(all)
+                    }
+                });
+            }
+            rest /= 2;
+            if rest > 0 {
+                let next = self.arithmetic(BinaryOp::Mul, ty.clone(), square.clone(), square, span);
+                let Kind::Scalar(next) = next.kind else {
+                    return Value::error();
+                };
+                square = self.once(next);
+            }
+        }
+        let all = all.unwrap_or_else(|| one.clone());
+        if by < 0 {
+            return self.arithmetic(BinaryOp::Div, ty.clone(), one, all, span);
+        }
+        Value::scalar(ty.clone(), all)
+    }
+
     pub(super) fn no_operator(&mut self, op: &str, ty: &Ty<'db>, span: Span) -> Value<'db> {
         if *ty == Ty::Error {
             return Value::error();
@@ -464,6 +620,24 @@ impl<'db> Lower<'db> {
         if let (BinaryOp::Mul, ExprKind::List(parts)) = (op, &a.kind) {
             return self.repeat(parts, b, want, to, span);
         }
+        if let BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Pow = op {
+            let wanted = want.filter(|_| self.is_literal(a)).map(element_of);
+            let mut wanted = wanted.filter(|ty| ty.is_number()).cloned();
+            if wanted.is_none() && op == BinaryOp::Pow && self.is_literal(a) {
+                // Such as `2 ** x`, where only `x` says which float it is.
+                let ty = match self.is_literal(b) {
+                    true => self.has_float(b).then_some(F64),
+                    false => Some(element_of(&self.probe(b)).clone()),
+                };
+                wanted = ty.filter(|ty| matches!(ty, Ty::Float(_)));
+            }
+            let mut left = self.value(a, wanted.as_ref(), None);
+            let mark = self.mark();
+            let wanted = self.amount(&left.ty, b);
+            let right = self.value(b, wanted.as_ref(), None);
+            self.settle(mark, &mut left);
+            return self.binary_values(op, left, right, span, want, to);
+        }
         let (left, right) = self.sides(a, b, want, op == BinaryOp::MatMul);
         self.binary_values(op, left, right, span, want, to)
     }
@@ -483,6 +657,12 @@ impl<'db> Lower<'db> {
         let to = to.zip(want);
         if op == BinaryOp::MatMul {
             return self.matmul(&left, &right, span, to);
+        }
+        if let BinaryOp::Shl | BinaryOp::Shr = op {
+            return self.shift(op, left, right, span);
+        }
+        if op == BinaryOp::Pow {
+            return self.power(left, right, span, to);
         }
         if let (BinaryOp::Mul, Ty::Struct(def)) = (op, &left.ty)
             && is_quat(self.db, *def)
@@ -515,6 +695,20 @@ impl<'db> Lower<'db> {
                     return Value::error();
                 };
                 self.arithmetic(op, left.ty, a, b, span)
+            }
+            (BinaryOp::BitXor, Ty::Bool, _) => {
+                let (Kind::Scalar(a), Kind::Scalar(b)) = (left.kind, right.kind) else {
+                    return Value::error();
+                };
+                Value::scalar(
+                    Ty::Bool,
+                    expr(Scalar::Bool, M::Compare(CompareOp::Ne, a, b)),
+                )
+            }
+            (BinaryOp::BitAnd | BinaryOp::BitOr, Ty::Bool, _) => {
+                let word = if op == BinaryOp::BitAnd { "and" } else { "or" };
+                let message = format!("`{}` is for integers; write `{word}`", op.symbol());
+                self.error(span, message)
             }
             (_, ty, _) => self.no_operator(op.symbol(), ty, span),
         }
@@ -563,13 +757,25 @@ impl<'db> Lower<'db> {
             BinaryOp::Div => {
                 return self.error(span, "`/` is for floats; use `//` to divide integers");
             }
+            BinaryOp::FloorDiv | BinaryOp::Mod if float => {
+                let name = if op == BinaryOp::Mod {
+                    "mod"
+                } else {
+                    "floordiv"
+                };
+                return Value::scalar(ty, self.numeric(name, &[a, b]));
+            }
             _ if float => return self.no_operator(op.symbol(), &ty, span),
             BinaryOp::FloorDiv => Op::FloorDiv,
             BinaryOp::Mod => Op::Mod,
             BinaryOp::BitAnd => Op::And,
             BinaryOp::BitOr => Op::Or,
             BinaryOp::BitXor => Op::Xor,
-            BinaryOp::MatMul => return self.no_operator(op.symbol(), &ty, span),
+            BinaryOp::Shl => Op::Shl,
+            BinaryOp::Shr => Op::Shr,
+            BinaryOp::MatMul | BinaryOp::Pow => {
+                return self.no_operator(op.symbol(), &ty, span);
+            }
         };
         let scalar = a.ty;
         let folded = match (&*a.kind, &*b.kind, scalar) {
@@ -622,6 +828,71 @@ impl<'db> Lower<'db> {
         span: Span,
     ) -> Value<'db> {
         let (left, right) = self.sides(a, b, None, false);
+        self.compare_values(op, left, right, [a.span, b.span], span)
+    }
+
+    /// Lowers `a < b < c`, which works `b` out once, and `c` only if `a < b`.
+    fn chain(
+        &mut self,
+        first: &syntax::Expr,
+        links: &[(CompareOp, syntax::Expr)],
+        span: Span,
+    ) -> Value<'db> {
+        let [(_, second), ..] = links else {
+            unreachable!("a chain has two links or more");
+        };
+        let (left, right) = self.sides(first, second, None, false);
+        self.link(left, right, first.span, links, span)
+    }
+
+    /// Compares `left` with `right`, the lowered value of the first of `links`,
+    /// and so on down the rest.
+    fn link(
+        &mut self,
+        left: Value<'db>,
+        mut right: Value<'db>,
+        left_span: Span,
+        links: &[(CompareOp, syntax::Expr)],
+        span: Span,
+    ) -> Value<'db> {
+        let [(op, e), rest @ ..] = links else {
+            unreachable!("there is one to compare");
+        };
+        if let [(_, next), ..] = rest {
+            match right.kind {
+                Kind::Scalar(value) => right.kind = Kind::Scalar(self.once(value)),
+                _ if right.ty == Ty::Error => return right,
+                _ => {
+                    let message = "only numbers chain here; join two comparisons with `and`";
+                    return self.error(e.span, message);
+                }
+            }
+            let middle = right.clone();
+            let test = self.compare_values(*op, left, right, [left_span, e.span], span);
+            let Kind::Scalar(test) = test.kind else {
+                return Value::error();
+            };
+            let (more, stmts) = self.aside(|l| {
+                let want = l.is_literal(next).then(|| middle.ty.clone());
+                let next = l.value(next, want.as_ref(), None);
+                l.link(middle, next, e.span, rest, span)
+            });
+            let Kind::Scalar(more) = more.kind else {
+                return Value::error();
+            };
+            return Value::scalar(Ty::Bool, self.join(test, more, stmts, true));
+        }
+        self.compare_values(*op, left, right, [left_span, e.span], span)
+    }
+
+    fn compare_values(
+        &mut self,
+        op: CompareOp,
+        left: Value<'db>,
+        right: Value<'db>,
+        spans: [Span; 2],
+        span: Span,
+    ) -> Value<'db> {
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return Value::error();
         }
@@ -630,7 +901,7 @@ impl<'db> Lower<'db> {
             if ordered {
                 return self.error(span, "text has no order here; it compares with `==`");
             }
-            let Some(same) = self.same_text(left, right, [a.span, b.span]) else {
+            let Some(same) = self.same_text(left, right, spans) else {
                 return Value::error();
             };
             let same = if op == CompareOp::Eq { same } else { not(same) };
@@ -643,7 +914,7 @@ impl<'db> Lower<'db> {
             && self.is_bytes(&left.ty)
             && self.is_bytes(&right.ty)
         {
-            let Some(same) = self.same_bytes(left, right, [a.span, b.span]) else {
+            let Some(same) = self.same_bytes(left, right, spans) else {
                 return Value::error();
             };
             let same = if op == CompareOp::Eq { same } else { not(same) };
@@ -660,9 +931,9 @@ impl<'db> Lower<'db> {
             (Kind::Memory { place: x, .. }, Kind::Memory { place: y, .. })
                 if !ordered && self.has_equality(&left.ty) =>
             {
-                for (path, e) in [(left.path, a), (right.path, b)] {
+                for (path, span) in [left.path, right.path].into_iter().zip(spans) {
                     if let Some(path) = path {
-                        self.events.push(Event::Read(path, e.span));
+                        self.events.push(Event::Read(path, span));
                     }
                 }
                 let same = self.equal(&left.ty, &x, &y);
@@ -881,6 +1152,9 @@ fn fold_int(op: Op, a: i128, b: i128) -> Option<i128> {
         Op::And => Some(a & b),
         Op::Or => Some(a | b),
         Op::Xor => Some(a ^ b),
+        // The amount is already less than the width.
+        Op::Shl => a.checked_mul(1 << b),
+        Op::Shr => Some(a >> b),
         Op::Div | Op::Min | Op::Max => None,
     }
 }

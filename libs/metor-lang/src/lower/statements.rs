@@ -234,6 +234,9 @@ impl<'db> Lower<'db> {
 
     /// The type to want of `value` in `x += value`, where `x` is a `ty`.
     fn other_side(&self, op: BinaryOp, ty: &Ty<'db>, value: &syntax::Expr) -> Option<Ty<'db>> {
+        if let BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Pow = op {
+            return self.amount(ty, value);
+        }
         let scales = matches!(op, BinaryOp::Mul | BinaryOp::Div) && !self.is_filler(value);
         Some(if scales || self.is_literal(value) {
             element_of(ty).clone()

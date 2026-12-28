@@ -1279,6 +1279,16 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
             Op::And => builder.build_and(a, b, ""),
             Op::Or => builder.build_or(a, b, ""),
             Op::Xor => builder.build_xor(a, b, ""),
+            Op::Shl | Op::Shr => {
+                // LLVM gives a larger amount no meaning.
+                let ty = b.get_type();
+                let most = ty.const_int(u64::from(ty.get_bit_width()) - 1, false);
+                let by = builder.build_and(b, most, "")?;
+                match op {
+                    Op::Shl => builder.build_left_shift(a, by, ""),
+                    _ => builder.build_right_shift(a, by, signed, ""),
+                }
+            }
             Op::FloorDiv | Op::Mod => self.divide(op, signed, a, b),
             Op::Div | Op::Min | Op::Max => {
                 unreachable!("lowering gives integers no float operators")

@@ -1158,7 +1158,18 @@ impl<'db> Lower<'db> {
         self.assume(a, and);
         let (right, stmts) = self.aside(|l| l.condition(b));
         self.flow = before;
-        let value = if stmts.stmts.is_empty() {
+        Value::scalar(Ty::Bool, self.join(left, right, stmts, and))
+    }
+
+    /// Joins two conditions, the second of which needs `stmts` run first.
+    fn join(
+        &mut self,
+        left: mir::Expr,
+        right: mir::Expr,
+        stmts: Aside<'db>,
+        and: bool,
+    ) -> mir::Expr {
+        if stmts.stmts.is_empty() {
             self.events.push(Event::If(stmts.events, Vec::new()));
             let join = if and { M::And } else { M::Or };
             expr(Scalar::Bool, join(left, right))
@@ -1175,8 +1186,7 @@ impl<'db> Lower<'db> {
             let [then, orelse] = arms;
             self.push_if(value.clone(), then, orelse);
             value
-        };
-        Value::scalar(Ty::Bool, value)
+        }
     }
 
     fn is_none(&mut self, value: &syntax::Expr, negated: bool, span: Span) -> Value<'db> {
@@ -1235,7 +1245,9 @@ impl<'db> Lower<'db> {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => true,
             ExprKind::Name(name) => self.math_constant(name).is_some(),
-            ExprKind::Neg(inner) => self.is_literal(inner),
+            ExprKind::Neg(inner) | ExprKind::Plus(inner) | ExprKind::Invert(inner) => {
+                self.is_literal(inner)
+            }
             ExprKind::Binary(_, a, b) => self.is_literal(a) && self.is_literal(b),
             _ => false,
         }
@@ -1246,7 +1258,9 @@ impl<'db> Lower<'db> {
         match &e.kind {
             ExprKind::Float(_) => true,
             ExprKind::Name(name) => self.math_constant(name).is_some(),
-            ExprKind::Neg(inner) => self.has_float(inner),
+            ExprKind::Neg(inner) | ExprKind::Plus(inner) | ExprKind::Invert(inner) => {
+                self.has_float(inner)
+            }
             ExprKind::Binary(_, a, b) => self.has_float(a) || self.has_float(b),
             _ => false,
         }

@@ -10,7 +10,6 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 - [ ] ✓ **Time arithmetic.** A `Timestamp` can be compared and stored, but not subtracted, converted, or built from a number. A system cannot compute `dt` or a timeout.
 - [ ] ✓ **Several outputs from one system.** The design says a dataclass of frames; the compiler refuses it. The `step` ABI already has an output table and a written mask, but the manifest holds one `output`, and the host allocates one.
-- [ ] ✓ **Integer operators:** `<<`, `>>`, `~`, and `^` on `bool`. The stubs already declare the shifts, so ty accepts code that we refuse.
 - [ ] ✓ **Conversions:** enum to and from integer, `bool` to integer, and `f64` to `f32` for a whole array.
 - [ ] ✓ **Bytes:** `from_be_bytes`, `to_le_bytes`, `to_be_bytes`, and floats from bytes or bits. Only `from_le_bytes` on integers exists, so a driver can parse some protocols but not write them.
 
@@ -49,7 +48,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ### Small conveniences
 
-- [ ] ✓ `**`, unary `+`, `0.0 < x < 1.0`, `//` and `%` on floats, and negative constant indices.
+- [ ] ✓ Negative constant indices.
 - [ ] ✓ Declaring a local without a value, `a = b = 1.0`, and `while .. else`.
 - [ ] ✓ `auto()` and negative values in enums.
 - [ ] ✓ Logging a dataclass or an optional.
@@ -90,7 +89,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 - [ ] **CI** runs clippy and the tests. It does not run the rest of `scripts/check.sh`: the kernel check, the longest tests, the other feature sets, and the docs.
 - [ ] Add ty, ruff, and `docs/check/test_samples.py` to `scripts/check.sh`. It runs none of them.
-- [ ] Test that the stubs and the compiler agree on builtins. ty accepts shifts, `**`, `list`, `str`, and `//` on floats, which we refuse.
+- [ ] Test that the stubs and the compiler agree on builtins. ty accepts `list` as a type, which we refuse.
 - [ ] Refuse, when compiling, matrices that always trap on WASM. By the design doc, an `f64` `inverse` works to about 72×72 and is refused from about 90×90. ✓ 86×86 compiles.
 - [ ] Replace the hand-paired `mark` and `settle` calls in `src/lower/`, which caused several miscompiles (`VERIFICATION_PLAN.md`, workstream 2).
 - [ ] Fuzz the host's log reader. The other three planned fuzz targets exist.

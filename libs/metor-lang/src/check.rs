@@ -397,7 +397,7 @@ impl<'db> Checker<'_, 'db> {
                 is(match op {
                     Op::Add | Op::Sub | Op::Mul => int || float,
                     Op::Div | Op::Min | Op::Max => float,
-                    Op::FloorDiv | Op::Mod => int,
+                    Op::FloorDiv | Op::Mod | Op::Shl | Op::Shr => int,
                     Op::And | Op::Or | Op::Xor => int || e.ty == Scalar::Bool,
                 })
             }
