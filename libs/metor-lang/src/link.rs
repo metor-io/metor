@@ -15,11 +15,11 @@ use crate::entry::{LOG_HEADER, LOG_SIZE};
 use crate::library::{self, Form, Target};
 use crate::lower::system_params;
 use crate::manifest::{
-    Field, FieldType, Frame, Input, Log, LogSite, Manifest, SECTION, System, VERSION,
+    Field, FieldType, Frame, Input, Log, LogSite, Manifest, Output, SECTION, System, VERSION,
 };
 use crate::mir::{Callee, Site};
 use crate::syntax::{ClassKind, Error, Head};
-use crate::types::{Class, Ty, class, is_frame, is_quat, layout, signature};
+use crate::types::{Class, Ty, class, is_frame, is_quat, layout, outputs, signature};
 use crate::wasm::{
     CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_params_code, initial_state_code,
     record_code, step_code,
@@ -456,7 +456,14 @@ pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
                 frame: frame(db, &param.ty),
             })
             .collect(),
-        output: is_frame(db, &sig.returns).then(|| frame(db, &sig.returns)),
+        outputs: outputs(db, &sig.returns)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|output| Output {
+                name: output.name,
+                frame: frame(db, &output.frame),
+            })
+            .collect(),
         state_size: state.map_or(0, |state| layout(db, state).size.size),
         params_size: params_layout.size.size,
         params: fields

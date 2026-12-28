@@ -3,6 +3,7 @@
 use salsa::{Database, SalsaValue};
 
 use crate::db::{Def, GenericArg, Instance, Project, SourceFile, resolve};
+use crate::manifest::MAX_OUTPUTS;
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -821,17 +822,15 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         ) {
             reader.error(returns.span, "return type exceeds maximum allowed size");
         }
-        let ok =
-            matches!(signature.returns, Ty::None | Ty::Error) || is_frame(db, &signature.returns);
         if head.receiver == Some(Receiver::Init)
             && !matches!(signature.returns, Ty::None | Ty::Error)
         {
             reader.error(returns.span, "`__init__` returns nothing");
             signature.returns = Ty::Error;
         }
-        if head.system && !ok {
-            let message = "a system returns a `Frame`, a `Frame | None`, or nothing; several \
-                           outputs are not supported yet";
+        if head.system
+            && let Err(message) = outputs(db, &signature.returns)
+        {
             reader.error(returns.span, message);
         }
     }
@@ -901,6 +900,81 @@ pub(crate) fn is_frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
         Ty::Option(inner) => is_frame(db, inner),
         _ => false,
     }
+}
+
+/// A frame in what a system returns.
+pub(crate) struct Output<'db> {
+    /// The field that holds it, unless it is all that the system returns.
+    pub name: Option<String>,
+    /// The frame, without its `| None`.
+    pub frame: Ty<'db>,
+    /// Where it is in the value, once that is known to be there.
+    pub offset: u32,
+    pub optional: bool,
+}
+
+/// The frames in `returns`, or why a system cannot return it.
+pub(crate) fn outputs<'db>(
+    db: &'db dyn Database,
+    returns: &Ty<'db>,
+) -> Result<Vec<Output<'db>>, String> {
+    let returns = match returns {
+        Ty::Option(inner) => inner,
+        ty => ty,
+    };
+    let def = match returns {
+        Ty::None | Ty::Error => return Ok(Vec::new()),
+        ty if is_frame(db, ty) => {
+            return Ok(vec![Output {
+                name: None,
+                frame: ty.clone(),
+                offset: 0,
+                optional: false,
+            }]);
+        }
+        Ty::Struct(def) if class(db, *def).kind == ClassKind::Dataclass => *def,
+        _ => {
+            return Err("a system returns a `Frame`, a dataclass of them, or nothing".into());
+        }
+    };
+    let (name, fields) = (def.name(db), &class(db, def).fields);
+    if fields.is_empty() || fields.len() > MAX_OUTPUTS {
+        return Err(format!(
+            "a system has 1 to {MAX_OUTPUTS} outputs, and `{name}` has {} fields",
+            fields.len()
+        ));
+    }
+    let offsets = &layout(db, def).offsets;
+    let mut all = Vec::with_capacity(fields.len());
+    for (field, offset) in fields.iter().zip(offsets) {
+        if field.ty == Ty::Error {
+            continue;
+        }
+        if !is_frame(db, &field.ty) {
+            return Err(format!(
+                "each output is a `Frame` or a `Frame | None`, and `{name}.{}` is a `{}`",
+                field.name,
+                field.ty.display(db)
+            ));
+        }
+        if matches!(field.name.as_str(), "log" | "status") {
+            return Err(format!(
+                "`{name}.{}` has the name of a port that metor adds",
+                field.name
+            ));
+        }
+        let (frame, optional) = match &field.ty {
+            Ty::Option(inner) => ((**inner).clone(), true),
+            ty => (ty.clone(), false),
+        };
+        all.push(Output {
+            name: Some(field.name.clone()),
+            frame,
+            offset: *offset,
+            optional,
+        });
+    }
+    Ok(all)
 }
 
 /// Why a frame, a parameter, or other memory Rust reads cannot hold a `ty`.

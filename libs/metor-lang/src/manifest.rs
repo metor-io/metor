@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "metor.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+
+/// The most outputs a system can have, because `step` returns a bit for each
+/// in a `u32`.
+pub const MAX_OUTPUTS: usize = 32;
 
 /// What `step` returns when it ran.
 pub const RAN: i32 = 0;
@@ -103,7 +107,8 @@ pub struct System {
     pub doc: String,
     /// In the order `step` takes their addresses.
     pub inputs: Vec<Input>,
-    pub output: Option<Frame>,
+    /// In the order `step` takes their addresses.
+    pub outputs: Vec<Output>,
     /// Zero if the system has no state, and then there is no `NAME.init`.
     pub state_size: u32,
     pub params_size: u32,
@@ -116,6 +121,15 @@ pub struct Input {
     pub name: String,
     /// The system does not run until this has a sample.
     pub required: bool,
+    pub frame: Frame,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Output {
+    /// Absent if the system returns a frame and not a dataclass of them. The
+    /// port is then named after the frame.
+    pub name: Option<String>,
     pub frame: Frame,
 }
 

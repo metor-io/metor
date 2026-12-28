@@ -13,7 +13,7 @@ mod tests;
 mod value;
 
 use libloading::Library;
-use metor_lang::manifest::{Manifest, SECTION, System, VERSION};
+use metor_lang::manifest::{MAX_OUTPUTS, Manifest, SECTION, System, VERSION};
 use std::sync::Arc;
 use wasmi::{
     Instance as WasmInstance, Memory, Store, StoreLimits, TypedFunc, WasmParams, WasmResults,
@@ -208,18 +208,28 @@ fn unknown(ty: &str) -> String {
     format!("the pack has no system `{ty}`")
 }
 
-/// Lists a system's ports: its inputs, the frame it returns, and `log`.
+/// Lists a system's ports: its inputs, the frames it returns, and `log`.
 fn system_def(system: &System, cx: &DefCx<'_>) -> Result<SystemDef, WasmError> {
     let inputs = system.inputs.iter().map(|input| {
         let frame = PortFrame::new(&input.frame)?;
         Ok(frame.port(cx, &input.name))
     });
-    let output = system.output.as_ref().map(|output| {
-        let frame = PortFrame::new(output)?;
-        Ok::<_, WasmError>(frame.port(cx, frame.record()))
-    });
     let inputs = inputs.collect::<Result<_, WasmError>>()?;
-    let mut outputs = Vec::from_iter(output.transpose()?);
+    if system.outputs.len() > MAX_OUTPUTS {
+        let message = format!("system `{}` has too many outputs", system.name);
+        return Err(WasmError::Manifest(message));
+    }
+    let mut outputs = Vec::<crate::system::PortDef>::with_capacity(system.outputs.len() + 1);
+    for output in &system.outputs {
+        let frame = PortFrame::new(&output.frame)?;
+        let name = output.name.as_deref().unwrap_or(frame.record());
+        let taken = outputs.iter().any(|port| port.name == name);
+        if taken || matches!(name, "" | "log" | "status") {
+            let message = format!("output `{name}` has an invalid, reserved, or repeated name");
+            return Err(WasmError::Manifest(message));
+        }
+        outputs.push(frame.port(cx, name));
+    }
     outputs.push(Output::<metor_proto_wkt::LogEvent>::def(cx, LOG_PORT));
     Ok(SystemDef {
         name: system.name.clone().into(),

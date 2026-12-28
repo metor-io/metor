@@ -265,8 +265,7 @@ def watch(ctx: Mut[Ctx[Memory]], *, x: In, timeout: Duration = seconds(0.25)) ->
     }
     let system = host.system("watch");
     let ty = |field: &str| {
-        let output = system.output.as_ref().expect("an output");
-        let mut fields = output.fields.iter();
+        let mut fields = system.outputs[0].frame.fields.iter();
         let field = fields.find(|found| found.name == field).expect("the field");
         format!("{:?}", field.ty)
     };

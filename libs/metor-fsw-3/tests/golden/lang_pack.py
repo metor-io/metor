@@ -234,3 +234,20 @@ class Chatty(System):
     imu: ImuPort
     log: OutPort[LogEvent]
     status: SystemStatusPort
+
+
+class Split(System):
+    "Publishes on some of its outputs, and on none at 3."
+
+    _pack = PACK
+    _ty = "split"
+    _ports = {"same": Imu, "imu": Imu, "mixed": Mixed, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, *, imu: Sources[Imu] = ()) -> None:
+        super().__init__({"imu": imu}, {})
+
+    same: ImuPort
+    imu: ImuPort
+    mixed: MixedPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort

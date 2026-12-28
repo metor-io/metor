@@ -25,16 +25,16 @@ use super::value::{Check, encode_params};
 /// Addresses passed to `step`: `(state, now, params, inputs, outputs, written)`.
 pub(super) type StepArgs = (u32, i64, u32, u32, u32, u32);
 
-/// Bytes of the count of frames that a guest returned.
-const COUNT: u32 = 4;
+/// Bytes of the mask that says which outputs a guest wrote.
+const MASK: u32 = size_of::<u32>() as u32;
 
 /// Schedule step running a single system.
 ///
 /// Each cycle copies the newest valid sample of every input into the guest,
-/// calls the system, and publishes the frame it returns.
+/// calls the system, and publishes the frames it returns.
 pub(super) struct LangStep<M: Machine> {
     inputs: Vec<Latch>,
-    output: Option<Publish>,
+    outputs: Vec<Publish>,
     dropped: Arc<AtomicU32>,
     log: LogPort,
     /// Absent if the pack never logs.
@@ -46,7 +46,7 @@ pub(super) struct LangStep<M: Machine> {
     /// The address of each input's sample, or zero before its first.
     input_table: u32,
     output_table: u32,
-    /// Where the guest counts the frames it returned.
+    /// Where the guest sets bit `i` if it wrote output `i`.
     written: u32,
     end: Option<EndReason>,
 }
@@ -65,7 +65,7 @@ struct Latch {
     last_fault: Option<(Timestamp, usize)>,
 }
 
-/// The output and the frame the guest leaves for it.
+/// An output and the frame the guest leaves for it.
 struct Publish {
     output: Output<Bytes>,
     at: u32,
@@ -76,6 +76,7 @@ impl<M: Machine> core::fmt::Debug for LangStep<M> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LangStep")
             .field("inputs", &self.inputs.len())
+            .field("outputs", &self.outputs.len())
             .field("ended", &self.end)
             .finish()
     }
@@ -105,18 +106,9 @@ impl<M: Machine> LangStep<M> {
         };
         let params = guest.alloc_initialized(system, "params", system.params_size)?;
         set_params(&mut guest, system, given, params)?;
-        let input_count = u32::try_from(system.inputs.len())
-            .map_err(|_| PackError::from(WasmError::TooLarge(usize::MAX)))?;
-        let addresses = M::ADDRESS
-            .checked_mul(input_count)
-            .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
-        let input_table = guest.alloc(addresses).map_err(PackError::from)?;
+        let input_table = alloc_table(&mut guest, system.inputs.len())?;
         let mut inputs = Vec::with_capacity(system.inputs.len());
         for (index, (port, rings)) in system.inputs.iter().zip(rings.inputs).enumerate() {
-            let offset = M::ADDRESS
-                .checked_mul(index as u32)
-                .and_then(|o| input_table.checked_add(o))
-                .ok_or_else(|| PackError::from(WasmError::TooLarge(usize::MAX)))?;
             inputs.push(Latch {
                 // PANIC Safety: the build pass counts one reader slot per edge.
                 input: Input::new(
@@ -128,42 +120,43 @@ impl<M: Machine> LangStep<M> {
                 checks: Check::all(&port.frame.fields),
                 size: port.frame.size as usize,
                 at: guest.alloc(port.frame.size).map_err(PackError::from)?,
-                entry: offset,
+                entry: input_table + M::ADDRESS * index as u32,
                 last_fault: None,
             });
         }
         let dropped = Arc::<AtomicU32>::default();
-        let output_table = guest.alloc(M::ADDRESS).map_err(PackError::from)?;
-        let output = match (&system.output, rings.outputs) {
-            (Some(frame), [ring, ..]) => {
-                let at = guest.alloc(frame.size).map_err(PackError::from)?;
-                guest
-                    .write_address(output_table, at)
-                    .map_err(PackError::from)?;
-                let size = frame.size as usize;
-                // PANIC Safety: build allocates one ring per output.
-                let writer = ring.writer(NoWake).expect("one writer per output ring");
-                Some(Publish {
-                    output: Output::with_dropped_counter(writer, size, dropped.clone()),
-                    at,
-                    size,
-                })
-            }
-            (Some(_), []) => {
-                return Err(MakeError::Pack(format!(
-                    "system `{}` has no output ring",
-                    system.name
-                )));
-            }
-            (None, _) => None,
-        };
+        // The last ring is `log`, which the manifest does not list.
+        if rings.outputs.len() != system.outputs.len() + 1 {
+            return Err(MakeError::Pack(format!(
+                "expected {} output rings for `{}`, got {}",
+                system.outputs.len() + 1,
+                system.name,
+                rings.outputs.len()
+            )));
+        }
+        let output_table = alloc_table(&mut guest, system.outputs.len())?;
+        let mut outputs = Vec::with_capacity(system.outputs.len());
+        for (index, (port, ring)) in system.outputs.iter().zip(rings.outputs).enumerate() {
+            let at = guest.alloc(port.frame.size).map_err(PackError::from)?;
+            guest
+                .write_address(output_table + M::ADDRESS * index as u32, at)
+                .map_err(PackError::from)?;
+            let size = port.frame.size as usize;
+            // PANIC Safety: build allocates one ring per output.
+            let writer = ring.writer(NoWake).expect("one writer per output ring");
+            outputs.push(Publish {
+                output: Output::with_dropped_counter(writer, size, dropped.clone()),
+                at,
+                size,
+            });
+        }
         let log = instance.def.log.and_then(|log| rings.outputs.get(log));
         let log = log.ok_or_else(|| MakeError::Pack("the system has no `log` port".into()))?;
         // PANIC Safety: build allocates one ring per output.
         let log = log.writer(NoWake).expect("one writer per output ring");
         Ok(Self {
             inputs,
-            output,
+            outputs,
             dropped,
             log: LogPort::new(Output::<LogEvent>::new(log)),
             logs,
@@ -172,14 +165,14 @@ impl<M: Machine> LangStep<M> {
             params,
             input_table,
             output_table,
-            written: guest.alloc(COUNT).map_err(PackError::from)?,
+            written: guest.alloc(MASK).map_err(PackError::from)?,
             guest,
             end: None,
         })
     }
 
-    /// Runs the system, returning whether it left a frame to publish.
-    fn run(&mut self, now: Timestamp) -> Result<bool, Failure> {
+    /// Runs the system, returning a bit for each output it left a frame for.
+    fn run(&mut self, now: Timestamp) -> Result<u32, Failure> {
         for latch in &mut self.inputs {
             latch.refresh(&mut self.guest, &mut self.log, now)?;
         }
@@ -193,10 +186,11 @@ impl<M: Machine> LangStep<M> {
         );
         match self.guest.run(self.step, args)? {
             RAN => {
-                let written = self.guest.bytes(self.written, COUNT as usize)?;
-                Ok(written != [0; COUNT as usize])
+                let written = self.guest.bytes(self.written, MASK as usize)?;
+                // PANIC Safety: `bytes` returns as many as it was asked for.
+                Ok(u32::from_le_bytes(written.try_into().expect("4 bytes")))
             }
-            WAITING => Ok(false),
+            WAITING => Ok(0),
             _ => Err(Failure::Status),
         }
     }
@@ -209,10 +203,13 @@ impl<M: Machine> LangStep<M> {
         }
     }
 
-    fn publish(&mut self) -> Result<(), Failure> {
-        if let Some(Publish { output, at, size }) = &mut self.output {
-            // `dropped` counts a frame that does not fit.
-            let _ = output.write(self.guest.bytes(*at, *size)?);
+    /// Publishes each output whose bit is set in `written`.
+    fn publish(&mut self, written: u32) -> Result<(), Failure> {
+        for (i, Publish { output, at, size }) in self.outputs.iter_mut().enumerate() {
+            if written >> i & 1 == 1 {
+                // `dropped` counts a frame that does not fit.
+                let _ = output.write(self.guest.bytes(*at, *size)?);
+            }
         }
         Ok(())
     }
@@ -224,6 +221,15 @@ impl<M: Machine> LangStep<M> {
         // Frees the reader slots, so that producers do not wait for them.
         self.inputs.clear();
     }
+}
+
+/// Reserves a table of `count` addresses.
+fn alloc_table<M: Machine>(guest: &mut M, count: usize) -> Result<u32, PackError> {
+    let bytes = u32::try_from(count)
+        .ok()
+        .and_then(|count| M::ADDRESS.checked_mul(count))
+        .ok_or(WasmError::TooLarge(usize::MAX))?;
+    Ok(guest.alloc(bytes)?)
 }
 
 fn set_params(
@@ -328,9 +334,9 @@ impl<M: Machine> Step for LangStep<M> {
         }
         let ran = self.run(now);
         let drained = self.drain_logs(now);
-        let done = ran.and_then(|wrote| {
+        let done = ran.and_then(|written| {
             drained?;
-            if wrote { self.publish() } else { Ok(()) }
+            self.publish(written)
         });
         if let Err(failure) = done {
             self.fail(now, failure);

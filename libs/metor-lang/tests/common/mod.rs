@@ -305,11 +305,11 @@ pub struct Running {
     system: System,
     state: u32,
     params: u32,
-    /// The input pointers, a slot per input, and the output.
+    /// The input pointers and a slot per input, then the same for outputs.
     inputs: u32,
     slots: Vec<u32>,
     outputs: u32,
-    output: u32,
+    frames: Vec<u32>,
     written: u32,
 }
 
@@ -318,6 +318,8 @@ pub enum Step {
     Waiting,
     Silent,
     Wrote(Vec<u8>),
+    /// What each output got, for a system that returns a dataclass.
+    WroteEach(Vec<Option<Vec<u8>>>),
     /// An input or parameter holds a value its type does not have.
     Invalid,
     Trapped,
@@ -339,17 +341,22 @@ impl Running {
             .iter()
             .map(|i| host.alloc(i.frame.size as usize))
             .collect();
-        let output_size = system.output.as_ref().map_or(0, |frame| frame.size);
-        let output = host.alloc(output_size as usize);
-        let outputs = host.table(1);
-        host.write_pointer(outputs, 0, output);
+        let frames: Vec<u32> = system
+            .outputs
+            .iter()
+            .map(|output| host.alloc(output.frame.size as usize))
+            .collect();
+        let outputs = host.table(frames.len());
+        for (slot, frame) in (0..).zip(&frames) {
+            host.write_pointer(outputs, slot, *frame);
+        }
         Running {
             state,
             params,
             inputs: host.table(system.inputs.len()),
             slots,
             outputs,
-            output,
+            frames,
             written: host.alloc(4),
             system,
         }
@@ -395,11 +402,24 @@ impl Running {
             Some(RAN) => {}
             status => panic!("unknown status {status:?}"),
         }
-        if host.read(self.written, 4) == [0; 4] {
-            return Step::Silent;
+        let written = host.read(self.written, 4).try_into().expect("4 bytes");
+        let written = u32::from_le_bytes(written);
+        let outputs = &self.system.outputs;
+        assert_eq!(u64::from(written) >> outputs.len(), 0, "no other bits");
+        let frames = outputs.iter().zip(&self.frames).enumerate();
+        let mut frames: Vec<_> = frames
+            .map(|(i, (output, at))| {
+                let size = output.frame.size as usize;
+                (written >> i & 1 == 1).then(|| host.read(*at, size))
+            })
+            .collect();
+        if outputs.iter().any(|output| output.name.is_some()) {
+            return Step::WroteEach(frames);
         }
-        let size = self.system.output.as_ref().map_or(0, |frame| frame.size);
-        Step::Wrote(host.read(self.output, size as usize))
+        match frames.pop().flatten() {
+            Some(frame) => Step::Wrote(frame),
+            None => Step::Silent,
+        }
     }
 }
 

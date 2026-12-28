@@ -34,14 +34,19 @@ class Imu(Frame):
     mode: Mode
     points: Array[Point, Literal[4]]
 
+@dataclass
+class Out:
+    imu: Imu
+    more: Imu | None
+
 class Count(State):
     n: i32 = 0
 
 @system
-def run(ctx: Mut[Ctx[Count]], *, imu: Imu, last: Imu | None, gain: f64 = 2.0) -> Imu | None:
+def run(ctx: Mut[Ctx[Count]], *, imu: Imu, last: Imu | None, gain: f64 = 2.0) -> Out | None:
     ctx.state.n += 1
     log.info(\"ran\", n=ctx.state.n, gain=gain)
-    return copy(imu)
+    return Out(copy(imu), None)
 ";
 
 /// A module without its manifest, and the manifest.

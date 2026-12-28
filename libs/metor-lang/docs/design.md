@@ -269,7 +269,19 @@ def detumble(
 - **Inputs** are the arguments whose type is a `Frame`. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
 - **Parameters** are the other arguments. Their defaults are written once, here.
 - **State** is `ctx.state`, statically sized. `ctx.now` is the cycle's time.
-- **Outputs** are the returned frames; `None` publishes nothing. Several outputs are a dataclass of frames.
+- **Outputs** are the returned frames; `None` publishes nothing. Several outputs are a dataclass whose fields are frames, up to 32 of them:
+
+  ```python
+  @dataclass
+  class NavOut:
+      estimate: AttitudeEstimate
+      health: NavHealth | None
+
+  @system
+  def nav(ctx: Mut[Ctx[NavState]], *, sensors: Sensors) -> NavOut | None: ...
+  ```
+
+  A field that is `None` publishes nothing on its port, and a result that is `None` publishes nothing at all. Neither does a step that traps.
 - A `Frame` starts with a `timestamp`, which defaults to `ctx.now`. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
 
 ### Wiring
@@ -328,7 +340,7 @@ ty checks the arguments against the system's own signature. `step.now` sets the 
 3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
 4. **`self: Mut[Self]` was the noisiest part.** Three of the deframer's five methods needed it, so methods now use `@mut`.
 5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
-6. **Optional outputs inside a dataclass of frames do not type well in ty.** Our stubs drop the `None` from a single `Frame | None` output, so its port has the frame's type, but cannot do that per field. No sample needs it yet.
+6. **Optional outputs inside a dataclass of frames do not type well in ty.** Our stubs drop the `None` from a single `Frame | None` output, so its port has the frame's type, but cannot do that per field. So wiring an optional field to a required input shows a false error in the editor.
 7. **ty misses some things our checker must catch**: everything in `rejected.py`, and connecting a feedback loop to the wrong frame type.
 
 ## The compiler
@@ -441,7 +453,8 @@ This does not prove everything:
 /* 0: ran. 1: a required input has no sample. */
 uint32_t NAME.step(void *state, int64_t now_us, const void *params,
                    const void *const *inputs,   /* null: no sample */
-                   void *const *outputs, uint32_t *written_mask);
+                   void *const *outputs,
+                   uint32_t *written_mask);     /* bit i: it wrote output i */
 void NAME.init(void *state);       /* writes the default state */
 void NAME.params(void *params);    /* writes the default parameters */
 ```
@@ -500,9 +513,9 @@ source = "src"      # a directory of .py files; its subdirectories are not read
 
 The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `metor.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
 
-- **Ports.** An input is named after its parameter, and an output after its frame's class in snake case. Every system also has a `log` output.
+- **Ports.** An input is named after its parameter, and an output after its field, or after its frame's class in snake case if the system returns just a frame. Every system also has a `log` output.
 - **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: an array of numbers is one component with a shape, any other array is one per element, and a `bool` is a `u8`. So the Rust side of an array is a nox array or a `FrameArray`, not `[f64; N]`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
-- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frame. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
+- **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.
 - **A trap or running out of fuel** logs a fault and ends that system only.
 - **The compiler stays off the vehicle.** `metor-lang` without its `compiler` feature is only the manifest types. `metor-fsw-3` has a default feature `lang` that adds the compiler for `metor pack dev`.
@@ -522,7 +535,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 
 ## Milestones
 
-1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: several outputs from one system, and trap locations.
+1. **`mode.py`, then `detumble.py`, on WASM. Done.** `mode.py` gives the same bytes as the Rust. `detumble.py` matches plain arithmetic to the bit and the Rust to within rounding, because nox's `dot` adds its products in another order. Not included: trap locations.
 2. **`ubx.py`. Done.** Slices, tagged unions, methods, and the borrow checker. Fuzzed streams give the same messages, refusals, and decoded fixes as `metor-ublox`. Not included, and refused with an error: `Ref[T]`, list literals, `Mut` of a scalar or an optional, moving a value out of a `match` on a variable, looping over elements that are not `Copy`, methods on enums, and names inside a `|` pattern.
 3. **On the vehicle. Done.** Dialect packs run beside Rust ones under the coordinator, in live slots, and from a built deployment. The dialect `mode` drives the example's Rust controller. Not included: sequences and device access.
    **Matrices and logging. Done.** Results match nox to within rounding. The dialect `detumble` runs in the ADCS example on the real `nav` estimate, with its 6×6 covariance, and its dipole stays within 1e-16 A·m² of the Rust controller's.

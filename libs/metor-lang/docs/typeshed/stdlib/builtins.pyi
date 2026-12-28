@@ -5,7 +5,7 @@ type so that `x: u8 = 3` checks; the compiler itself rejects stored `int`s.
 """
 
 from enum import Enum
-from typing import Annotated, Any, Callable, Concatenate, Iterator, Literal, Self, dataclass_transform, overload
+from typing import Annotated, Any, Callable, ClassVar, Concatenate, Iterator, Literal, Protocol, Self, dataclass_transform, overload
 
 class object:
     def __init__(self) -> None: ...
@@ -444,11 +444,18 @@ class System[S, **P, Port, R]:
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Port: ...
 
-# A node's port has the frame's type even if the body may return `None`. The
-# last overload is for a dataclass of frames.
+class _Dataclass(Protocol):
+    __dataclass_fields__: ClassVar[Any]
+
+# A node's port has the type of the frame, or of the dataclass of frames, even
+# if the body may return `None`. The last overload is for no outputs.
 @overload
 def system[S, **P, R: Frame](f: Callable[Concatenate[Ctx[S], P], R], /) -> System[S, P, R, R]: ...
 @overload
 def system[S, **P, T: Frame](f: Callable[Concatenate[Ctx[S], P], T | None], /) -> System[S, P, T, T | None]: ...
+@overload
+def system[S, **P, R: _Dataclass](f: Callable[Concatenate[Ctx[S], P], R], /) -> System[S, P, R, R]: ...
+@overload
+def system[S, **P, T: _Dataclass](f: Callable[Concatenate[Ctx[S], P], T | None], /) -> System[S, P, T, T | None]: ...
 @overload
 def system[S, **P, R](f: Callable[Concatenate[Ctx[S], P], R], /) -> System[S, P, R, R]: ...

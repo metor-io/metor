@@ -8,7 +8,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ## 1. Gaps that block ordinary systems
 
-- [ ] ✓ **Several outputs from one system.** The design says a dataclass of frames; the compiler refuses it. The `step` ABI already has an output table and a written mask, but the manifest holds one `output`, and the host allocates one.
+None are left.
 
 ## 2. Language
 

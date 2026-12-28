@@ -91,18 +91,21 @@ impl Native {
         };
         let input_count = u32::try_from(system.inputs.len()).map_err(|_| too_large())?;
         let input_table = ADDRESS.checked_mul(input_count).ok_or_else(too_large)?;
-        let frames = system.inputs.iter().map(|input| input.frame.size);
+        let output_count = u32::try_from(system.outputs.len()).map_err(|_| too_large())?;
+        let output_table = ADDRESS.checked_mul(output_count).ok_or_else(too_large)?;
+        let inputs = system.inputs.iter().map(|input| input.frame.size);
+        let outputs = system.outputs.iter().map(|output| output.frame.size);
         let blocks = [
             log,
             system.state_size,
             system.params_size,
             input_table,
-            system.output.as_ref().map_or(0, |frame| frame.size),
-            // The table of outputs, and where the system counts them.
-            ADDRESS,
+            output_table,
+            // Where the system says which outputs it wrote.
             ADDRESS,
         ];
-        let total = frames
+        let total = inputs
+            .chain(outputs)
             .chain(blocks)
             .try_fold(0_u64, |acc, size| {
                 acc.checked_add(u64::from(size).checked_add(u64::from(BLOCK_ALIGN))?)

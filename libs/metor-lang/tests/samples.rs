@@ -81,7 +81,7 @@ fn layouts_match_rust() {
     assert_eq!(sensors.frame.size as usize, size_of::<Sensors>());
     assert_eq!(offset(&sensors.frame, "css"), offset_of!(Sensors, css));
     assert_eq!(offset(&sensors.frame, "mag_b"), offset_of!(Sensors, mag_b));
-    let output = system.output.as_ref().expect("an output");
+    let output = &system.outputs[0].frame;
     assert_eq!(output.size as usize, size_of::<MtqCmd>());
     assert_eq!(offset(output, "dipole_b"), offset_of!(MtqCmd, dipole_b));
 }

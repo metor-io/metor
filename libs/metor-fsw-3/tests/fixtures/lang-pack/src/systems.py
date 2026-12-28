@@ -1,4 +1,6 @@
-from frames import Imu, Mixed, Phase
+from dataclasses import dataclass
+
+from frames import Imu, Mixed, Phase, Point
 
 
 class Total(State):
@@ -99,3 +101,30 @@ def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
     if n == 4:
         log.error("giving up", n=n)
     return Imu(sample=f64(6 // (4 - n)))
+
+
+@dataclass
+class Split:
+    same: Imu
+    imu: Imu | None
+    mixed: Mixed | None
+
+
+@system
+def split(ctx: Ctx, *, imu: Imu) -> Split | None:
+    """Publishes on some of its outputs, and on none at 3."""
+    if imu.sample == 3.0:
+        return None
+    out = Split(same=Imu(sample=-imu.sample), imu=None, mixed=None)
+    if imu.sample <= 2.0:
+        out.imu = Imu(sample=imu.sample * 10.0)
+    if imu.sample >= 2.0:
+        out.mixed = Mixed(
+            phase=Phase.SAFE,
+            count=i32(imu.sample),
+            rate=vec3(0.0, 0.0, 0.0),
+            css=[0.0, 0.0],
+            point=Point(1.0, True),
+            name="split",
+        )
+    return out
