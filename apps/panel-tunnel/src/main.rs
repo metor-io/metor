@@ -317,6 +317,12 @@ async fn main() {
                 axum::http::HeaderValue::from_static("js-profiling"),
             ),
         );
+        // Browsers ask whether each file is still the same. Otherwise one may keep the script of an
+        // earlier build, which calls the wrong functions of a new module.
+        app = app.layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        ));
     }
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
         Ok(listener) => listener,
