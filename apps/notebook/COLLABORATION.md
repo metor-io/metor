@@ -80,7 +80,7 @@ Tried on 2026-12-27 on a real server: 8 connections wrote 2,400 messages at once
 readers and the history all had the same order. A small message took under a millisecond on one
 machine, and the log was whole after opening a copy of the files, taken without flushing.
 
-## Results (`metor_notebook_doc::results`, `kept.rs`, `view/kept.rs`)
+## Results (`metor_notebook_doc::results`, and `kept.rs` and `shelf.rs` in `libs/metor-notebook-core`)
 
 A result is up to 200,000 rows, so it is stored apart from the notebook's log:
 
@@ -124,6 +124,26 @@ long one is kept or streaming a single one in full, and not one for notebooks.
 A page asks for what it missed and sends its unconfirmed batches again. Those that did arrive are
 known by their number and skipped.
 
+## Without a window (`libs/metor-notebook-core`)
+
+All of a notebook that needs no window is in a crate of its own, so that a program can take part in
+one as a page does. `Peer` shares a notebook: it joins, sends, reads, stores results and says who is
+there. The page draws what comes of that. A `Guest` has a `Peer` too, and a thread to run it on:
+
+- It replaces text that a cell has exactly once, adds, moves and deletes blocks, and undoes only
+  what it did itself.
+- What it types runs when it says so. Blocks it adds, moves or deletes run what they change
+  something for at once, as on a page.
+- It runs SQL on the server and Python in its own process, and stores what they leave.
+- It reads what others stored. A result knows whether it is out of date, as after Python that
+  doesn't compile.
+- Its time range ends where the telemetry does. It asks for the first and last sample of each
+  component, since the time the server was last updated counts messages, and so the notebook's own.
+- An agent's visitor number begins with `a6e7`, which puts "(agent)" after its name wherever that
+  is shown. Its caret goes ten seconds after it last typed.
+
+The time ranges that people write are read by `libs/metor-time`, which came out of metor-panel.
+
 ## What people see
 
 - **Carets and selections** in blocks being typed in, in their owner's color, with a name for three
@@ -166,4 +186,5 @@ loses it and stops nothing else, as these are sent under a request number of the
 4. Done: the app on top of it, in place of saving the file itself, with reconnecting.
 5. Done: presence: carets, people, drags, and the messages about deleted blocks and notebooks.
 6. Done: stored results.
-7. Two pages side by side in the browser, with dropped connections and a restarted server.
+7. Done: a guest without a window. Next is the MCP server for people's own agents.
+8. Two pages side by side in the browser, with dropped connections and a restarted server.

@@ -13,7 +13,11 @@ pub use metor_notebook_doc::{document, file, live, log, presence, results};
 pub mod cells;
 pub mod company;
 pub mod convert;
+#[cfg(not(target_family = "wasm"))]
+pub mod extent;
 pub mod feed;
+#[cfg(not(target_family = "wasm"))]
+pub mod guest;
 pub mod kept;
 pub mod peer;
 pub mod program;
