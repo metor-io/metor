@@ -16,7 +16,7 @@ Everything in [`samples/`](samples) uses the syntax below. The samples pass stoc
 | WASM | Emitted directly with `wasm-encoder`. This is the path that must be fast |
 | Machine code | LLVM, linked in behind an optional Cargo feature |
 | Ownership | Types move by default. Scalars and `@derive(Copy)` types copy |
-| Borrows | Read-only by default, `mut[T]` exclusive, `own[T]` owning. Methods say the same of `self`: `self: mut[Self]`. Never stored |
+| Borrows | Read-only by default, `mut[T]` exclusive, `own[T]` owning. Methods say the same of `self`: `self: mut[Self]`. Whatever holds one borrows too |
 | Stored references | `Pool[T]` and `Handle[T]` |
 | Integers | Explicit widths. `int` exists only at compile time. Overflow wraps |
 | Failures | Returned as unions. No exceptions and no shorthand |
@@ -278,14 +278,14 @@ def finish(self: own[Self]) -> Report: ...      # takes `self`
 
 `b = a` moves unless the type is `Copy`; using `a` afterwards is an error. Only whole values move: `b = a.part` is an error that suggests `copy(..)`. `copy(a)` copies explicitly. Values are dropped at the end of their scope.
 
-A borrow lives in a local or a parameter, or is returned. It cannot go into a container. A returned view counts as borrowing *every* borrowed argument, so no annotation is needed to say which.
+A returned view counts as borrowing *every* borrowed argument that its type could look into, so no annotation is needed to say which.
 
 A loan lasts until the last use of the view that holds it, so there are no lifetimes to write. Two rules keep call order out of the way:
 
 - `mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
 - Operands and arguments are read left to right. In `p.x + bump(p)`, `p.x` is the value from before the call.
 
-A class can hold a `Slice` or a `str`, and then it behaves as one:
+A `Slice` or a `str` can be stored: in a class, a list, an array, a tuple, or an optional, and in any of those inside another. Whatever holds one borrows what it does, for as long as it is used:
 
 ```python
 @dataclass
@@ -298,9 +298,11 @@ class Reader:
         return first
 ```
 
-- A `Reader` is a parameter, a local, or a result. Nothing can hold one: no field, container, optional, or type parameter. It borrows what its slices do, for as long as it is used.
-- After it is made, a slice in it can only become a part of itself. So a function that takes a `mut[Reader]` cannot make it borrow anything else, and a caller need not look inside. `__init__` can set one to any argument, or part of one.
-- What `take` returns borrows the bytes, and not the `Reader`, so `a = r.take(2)` and then `b = r.take(2)` works. If a class also has an array, a list, or a `FrameStr`, a result could look into that, and so it borrows both.
+- What `take` returns borrows the bytes, and not the `Reader`, so `a = r.take(2)` and then `b = r.take(2)` works. If a class also has a list of bytes or a `FrameStr`, a result could look into that, and so it borrows both.
+- A local can be given a new borrow, as in `r.rest = other` or `names.append(s)`. It then borrows both the old and the new, until all of it is replaced.
+- Through a `mut` parameter, a borrow can only be replaced by one that the same argument already holds, or part of one: `self.token = self.text[:n]`. For anything else, the caller could not know what its value now borrows. Text in quotes borrows nothing, so it can go anywhere. `__init__` can store any argument, or part of one.
+- An element of a list of text borrows the text, and not the list, so it can stay after the list is cleared. A slice of the list borrows both.
+- A type parameter that you write cannot be a type that borrows yet, so there is no `Stack[str]`. `FixedList[str, N]` and the other builtins can.
 
 [`samples/rejected.py`](samples/rejected.py) lists thirteen errors the compiler must report, and the tests check each message. [`samples/rejected_config.py`](samples/rejected_config.py) holds one more, which waits for config.
 
@@ -434,8 +436,8 @@ ty checks the arguments against the system's own signature. `step.now` sets the 
 
 ## What the samples showed
 
-1. **The no-stored-borrows rule survives the UBX parser.** The Rust `next_message` returns a struct that borrows the buffer. The port is a cursor instead: `advance()` steps, and `payload()` lends the bytes. While the caller holds that view, `push` is a compile error, so it is as safe as the Rust. The compiled port gives the same messages as the Rust on fuzzed streams.
-2. **It is not free.** Rust's `NavSat<'a>` iterator holds a payload, so it would have to become an indexed function. If this comes up often, add `@view` structs that may hold borrows but not be stored themselves. That only accepts more programs, so it can wait.
+1. **The UBX parser needs no stored borrows.** The Rust `next_message` returns a struct that borrows the buffer. The port was written when nothing could hold a borrow, so it is a cursor instead: `advance()` steps, and `payload()` lends the bytes. While the caller holds that view, `push` is a compile error, so it is as safe as the Rust. The compiled port gives the same messages as the Rust on fuzzed streams.
+2. **Doing without them is not free.** Rust's `NavSat<'a>` iterator holds a payload, and would have had to become an indexed function. So a class can now hold a borrow. It still needs no lifetimes, because a call cannot make an argument borrow something new.
 3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
 4. **`self: mut[Self]` was the noisiest part.** Three of the deframer's five methods need it. They used a `@mut` decorator for a while, but ty stops checking calls to such methods if `mut` is a decorator and a type as well.
 5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
@@ -489,7 +491,9 @@ A new compiler parses the prelude first, which is about 0.05 ms of each cold tim
 
 ### The borrow checker
 
-Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 450 lines, against an estimate of 1,500–3,000, because only views and the structs that have them can hold a loan, and there are no regions to infer.
+Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 500 lines, against an estimate of 1,500–3,000, because there are no regions to infer: a variable has one set of loans, whatever its type.
+
+What a parameter borrowed before the call is a loan too, which names only the parameter. Storing something through a `mut` parameter is allowed if every loan of it is that parameter's own. A view of a list of text has two sets, one with the list and one with only what the text borrows, so that an element does not keep the list lent.
 
 It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A function with no loans or moves skips it.
 

@@ -53,7 +53,12 @@ def take_from_borrow(f: mut[Filter]) -> Filter:
 
 @dataclass
 class Message:
-    payload: Slice[Slice[u8]]  # ERR: only a parameter, local, or result can borrow
+    payload: Slice[u8]
+
+
+def keep_what_was_lent(m: mut[Message], more: Slice[u8]) -> None:
+    m.payload = m.payload[1:]
+    m.payload = more  # ERR: a caller could not know that `m` now borrows `more`
 
 
 def change_while_lent(d: mut[Deframer], more: Slice[u8]) -> usize:

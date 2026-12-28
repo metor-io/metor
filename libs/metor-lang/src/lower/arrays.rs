@@ -441,15 +441,16 @@ impl<'db> Lower<'db> {
         }
         let to = self.target(ty, to.zip(want));
         let stride = self.size(&part).size;
+        let mut from = Vec::new();
         for (i, e) in (0..).zip(parts) {
             let offset = first.saturating_add(stride.saturating_mul(i));
-            self.lower_into(e, &part, &to.at(offset));
+            from.extend(self.keep_expr(e, &part, &to.at(offset)));
         }
         if !is_array {
             // Last, so that a part that stops this leaves no length behind.
             self.out.push(Stmt::Assign(to.clone(), usize_(found)));
         }
-        Value::owned(ty.clone(), to)
+        self.made(ty.clone(), to, &from, span)
     }
 
     /// Lowers `[value] * times`.
@@ -497,6 +498,7 @@ impl<'db> Lower<'db> {
         };
         let to = self.target(ty, to.zip(want));
         let stride = self.size(&part).size;
+        let mut loans = Vec::new();
         let from = match self.scalar_of(&part) {
             Some(_) => {
                 let value = self.scalar(value, &part);
@@ -504,7 +506,7 @@ impl<'db> Lower<'db> {
             }
             None => {
                 let from = self.temp(&part);
-                self.lower_into(value, &part, &from);
+                loans = self.keep_expr(value, &part, &from);
                 Ok(from)
             }
         };
@@ -519,7 +521,7 @@ impl<'db> Lower<'db> {
         if !is_array {
             self.out.push(Stmt::Assign(to.clone(), usize_(count)));
         }
-        Value::owned(ty.clone(), to)
+        self.made(ty.clone(), to, &loans, span)
     }
 }
 

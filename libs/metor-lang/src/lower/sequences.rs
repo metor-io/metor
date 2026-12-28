@@ -1,8 +1,6 @@
 //! Lowers slices, `FixedList`, indexing, and `for`.
 
-use super::{
-    Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, bool_, expr, is_const, payload,
-};
+use super::{Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, bool_, expr, is_const};
 use crate::borrow::{Event, Label, Path, RootKind};
 use crate::mir::{self, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
@@ -133,13 +131,7 @@ impl<'db> Lower<'db> {
 
     /// Sets the view at `local` and `local + 1`.
     pub(super) fn set_view(&mut self, local: u32, root: u32, view: View) {
-        if view.root != root {
-            self.events.push(Event::View(root));
-            self.events.push(Event::Join {
-                holder: root,
-                from: view.root,
-            });
-        }
+        self.hold(root, &[view.root]);
         // The new address and length may both come from the old ones.
         let len = if view.at.local == local {
             self.once(view.len)
@@ -179,6 +171,7 @@ impl<'db> Lower<'db> {
         if value.ty.is_text() {
             return Some((Ty::Str, self.text_view(value, span, before)?));
         }
+        let value = self.loaded(value, span);
         let (element, at, len) = self.sequence(&value)?;
         let ty = Ty::Slice(Box::new(element));
         if let Kind::View(view) = value.kind {
@@ -198,6 +191,9 @@ impl<'db> Lower<'db> {
         before: usize,
     ) -> u32 {
         let root = self.root(Label::Temp, &view, RootKind::View);
+        if let (Some(path), Some(inner)) = (&path, self.roots[root as usize].inner) {
+            self.hold(inner, &[self.within(path.root)]);
+        }
         let path = path.unwrap_or_else(|| {
             let temp = self.root(Label::Temp, &of, RootKind::Owned);
             let at = before.min(self.events.len());
@@ -355,7 +351,6 @@ impl<'db> Lower<'db> {
         // Its own root, so that `rest = rest[1:]` can replace `rest`'s loans.
         let root = self.root(Label::Temp, &ty, RootKind::View);
         self.hold(root, &[view.root]);
-        self.roots[root as usize].part = self.roots[view.root as usize].part.clone();
         let view = View {
             at: advance(&view.at, &from, stride),
             len: arithmetic(Op::Sub, &end, &from),
@@ -580,7 +575,7 @@ impl<'db> Lower<'db> {
             let message = format!("only a host can make an `{ty}`, so it cannot be copied");
             return self.error(arg.span, message);
         }
-        let from = path.root;
+        let from = self.within(path.root);
         self.events.push(Event::Read(path, arg.span));
         // Nothing owns memory elsewhere, so a copy of the bytes is a copy.
         let ty = value.ty.clone();
@@ -605,7 +600,7 @@ impl<'db> Lower<'db> {
         };
         let to = self.target(ty, to);
         self.out.push(Stmt::Assign(to.clone(), usize_(0)));
-        Value::owned(ty.clone(), to)
+        self.made(ty.clone(), to, &[], span)
     }
 
     /// Lowers a call to one of `FixedList`'s own methods.
@@ -658,7 +653,7 @@ impl<'db> Lower<'db> {
         match (name, arg) {
             ("append", Some(arg)) => {
                 let recv_mark = self.mark();
-                let mut new = self.value(arg, Some(payload(&element)), None);
+                let mut new = self.value_for(arg, &element);
                 if let Kind::Scalar(e) = new.kind {
                     new.kind = Kind::Scalar(self.once(e));
                 }
@@ -678,9 +673,12 @@ impl<'db> Lower<'db> {
                 let fits = compare(CompareOp::Lt, &len, &room);
                 self.out.push(Stmt::Assign(result.clone(), fits));
                 let ((), add) = self.aside(|l| {
-                    l.store(&advance(&items, &len, stride), &element, new, arg.span);
+                    let from = l.keep(&advance(&items, &len, stride), &element, new, arg.span);
                     let len = arithmetic(Op::Add, &len, &usize_(1));
                     l.out.push(Stmt::Assign(place, len));
+                    if let Some(path) = &value.path {
+                        l.gain(path, &from, arg.span);
+                    }
                 });
                 let fits = expr(Scalar::Bool, M::Load(result.clone()));
                 self.push_if(fits, add, Aside::default());
@@ -707,6 +705,9 @@ impl<'db> Lower<'db> {
                 }
                 self.events
                     .push(Event::Read(Path::root(more.root), arg.span));
+                if let Some(path) = value.path.as_ref().filter(|_| element.borrows(self.db)) {
+                    self.gain(path, &[self.within(more.root)], arg.span);
+                }
                 let count = self.once(more.len);
                 // Subtracted, because adding could wrap.
                 let left = expr(USIZE, M::Binary(Op::Sub, room, len.clone()));
@@ -881,7 +882,8 @@ impl<'db> Lower<'db> {
                     l.set_element(name, name_span, element, place, view.root);
                     continue;
                 }
-                let value = l.read(element, place, None);
+                let path = element.borrows(l.db).then(|| Path::root(view.root));
+                let value = l.read(element, place, path);
                 l.set(name, name_span, None, value, span);
             }
             l.out.push(Stmt::Assign(next, after));

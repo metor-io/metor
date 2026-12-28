@@ -21,10 +21,9 @@ struct Slot<'a> {
 }
 
 /// A call being lowered.
-struct Call<'db> {
+struct Call<'a, 'db> {
     name: &'db str,
-    /// Returns a view.
-    lends: bool,
+    returns: &'a Ty<'db>,
     /// Has a `mut` parameter.
     changes: bool,
     /// Each argument, where it was lowered, and its type if it is a place that
@@ -363,8 +362,7 @@ impl<'db> Lower<'db> {
         let name = name.split_once('.').map_or(name, |(_, method)| method);
         let mut call = Call {
             name,
-            // Only a call that returns a view can borrow for longer than it runs.
-            lends: sig.returns.borrows(self.db),
+            returns: &sig.returns,
             changes: can_change(&sig.params),
             passed: Vec::new(),
             mutable: Vec::new(),
@@ -378,7 +376,7 @@ impl<'db> Lower<'db> {
             params = rest;
             if this.ty.is_view() {
                 if let Some(view) = self.coerce_at(receiver.value, &this.ty, at, before) {
-                    self.pass_view(&mut call, view);
+                    self.pass_view(&mut call, view, &this.ty);
                 }
             } else {
                 self.pass_place(&mut call, receiver, this, at, before);
@@ -419,11 +417,7 @@ impl<'db> Lower<'db> {
             let len = Place::local(view.at.local + 1);
             self.out
                 .push(Stmt::Assign(len, load(USIZE, place.at(VIEW_LEN))));
-            self.events.push(Event::View(view.root));
-            for from in &call.from {
-                let (holder, from) = (view.root, *from);
-                self.events.push(Event::Join { holder, from });
-            }
+            self.hold(view.root, &call.from);
             return Value {
                 ty,
                 kind: Kind::View(view),
@@ -440,7 +434,7 @@ impl<'db> Lower<'db> {
     /// call-site source order before arranging them in parameter order.
     fn pass_all(
         &mut self,
-        call: &mut Call<'db>,
+        call: &mut Call<'_, 'db>,
         callee: Instance<'db>,
         params: &[Param<'db>],
         args: &[syntax::Arg],
@@ -495,7 +489,7 @@ impl<'db> Lower<'db> {
     /// Settles arguments against each other, then lends out the `mut` ones.
     ///
     /// These are lent last so that `d.skip(d.consumed)` can read `d` first.
-    fn finish_args(&mut self, call: &mut Call<'db>, span: Span) {
+    fn finish_args(&mut self, call: &mut Call<'_, 'db>, span: Span) {
         if call.changes {
             // The callee could change what was read or is lent as a copy.
             self.effects += 1;
@@ -540,7 +534,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers an argument as `param` takes it.
-    fn pass(&mut self, call: &mut Call<'db>, arg: &syntax::Expr, param: &Param<'db>) {
+    fn pass(&mut self, call: &mut Call<'_, 'db>, arg: &syntax::Expr, param: &Param<'db>) {
         let ty = &param.ty;
         if *ty == Ty::Error {
             self.value(arg, None, None);
@@ -553,7 +547,7 @@ impl<'db> Lower<'db> {
         }
         if ty.is_view() {
             if let Some(view) = self.view(arg, ty) {
-                self.pass_view(call, view);
+                self.pass_view(call, view, ty);
             }
             return;
         }
@@ -565,7 +559,7 @@ impl<'db> Lower<'db> {
         let took = Moved::Call(call.name.into());
         let outer = std::mem::replace(&mut self.destination, took);
         let before = self.events.len();
-        let value = self.value(arg, Some(payload(ty)), None);
+        let value = self.value_for(arg, ty);
         if param.mode == Mode::Own {
             self.pass_owned(call, value, ty, arg.span);
         } else {
@@ -574,18 +568,33 @@ impl<'db> Lower<'db> {
         self.destination = outer;
     }
 
-    fn pass_view(&mut self, call: &mut Call<'db>, view: View) {
+    fn pass_view(&mut self, call: &mut Call<'_, 'db>, view: View, ty: &Ty<'db>) {
         let at = Arg::Value(expr(Scalar::Address, M::Address(view.at)));
         call.passed.push((at, self.mark(), None));
         call.passed.push((Arg::Value(view.len), self.mark(), None));
         call.holders.push(view.root);
-        call.from.push(view.root);
+        // It looks at as many of these as an array of any size would have.
+        let run = match ty {
+            Ty::Slice(element) => element.clone(),
+            _ => Box::new(Ty::Int(Int::U8)),
+        };
+        self.lend_result(call, view.root, &Ty::FixedList(run, Dim::Known(1)));
+    }
+
+    /// Lets the result borrow what `holder` does, which looks at a `place`, as
+    /// far as their types let it look into that.
+    fn lend_result(&mut self, call: &mut Call<'_, 'db>, holder: u32, place: &Ty<'db>) {
+        if call.returns.could_view(self.db, place) {
+            call.from.push(holder);
+        } else if place.borrows(self.db) {
+            call.from.push(self.within(holder));
+        }
     }
 
     /// Passes a place to a `mut` parameter, or to any `self`.
     fn pass_place(
         &mut self,
-        call: &mut Call<'db>,
+        call: &mut Call<'_, 'db>,
         loc: Loc<'db>,
         param: &Param<'db>,
         span: Span,
@@ -628,7 +637,7 @@ impl<'db> Lower<'db> {
     /// it returns is used.
     fn lend(
         &mut self,
-        call: &mut Call<'db>,
+        call: &mut Call<'_, 'db>,
         value: &Value<'db>,
         mutable: bool,
         span: Span,
@@ -636,7 +645,8 @@ impl<'db> Lower<'db> {
     ) {
         let path = match &value.path {
             Some(path) => path.clone(),
-            None if call.lends => {
+            // Only a call that returns a view can borrow for longer than it runs.
+            None if call.returns.borrows(self.db) => {
                 let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
                 let at = before.min(self.events.len());
                 self.events.insert(at, Event::Write(root, span));
@@ -644,17 +654,15 @@ impl<'db> Lower<'db> {
             }
             None => return,
         };
-        let holder = self.root(Label::Argument, &value.ty, RootKind::View);
+        // It looks at where the value is, even if that is a view itself.
+        let looks = Ty::Slice(Box::new(value.ty.clone()));
+        let holder = self.root(Label::Argument, &looks, RootKind::View);
         self.events.push(Event::View(holder));
-        call.holders.push(holder);
-        if value.ty.holds_view(self.db) && !value.ty.has_room(self.db) {
-            // As with a view, the result can look only into what this borrows.
-            let from = self.root(Label::Temp, &value.ty, RootKind::View);
-            self.hold(from, &[path.root]);
-            call.from.push(from);
-        } else {
-            call.from.push(holder);
+        if let Some(inner) = self.roots[holder as usize].inner {
+            self.hold(inner, &[self.within(path.root)]);
         }
+        call.holders.push(holder);
+        self.lend_result(call, holder, &value.ty);
         if mutable {
             call.mutable.push((holder, path, span));
         } else {
@@ -668,12 +676,19 @@ impl<'db> Lower<'db> {
     }
 
     /// Hands `value` over. The callee may change it, so a `Copy` one is copied.
-    fn pass_owned(&mut self, call: &mut Call<'db>, value: Value<'db>, ty: &Ty<'db>, span: Span) {
+    fn pass_owned(
+        &mut self,
+        call: &mut Call<'_, 'db>,
+        value: Value<'db>,
+        ty: &Ty<'db>,
+        span: Span,
+    ) {
         // What it borrows stays lent, though it is gone itself.
         let from = match ty.holds_view(self.db) && value.ty == *ty {
             true => self.loans(&value, span),
             false => None,
         };
+        let mut from: Vec<u32> = from.into_iter().collect();
         let place = match &value.kind {
             Kind::Memory { place, owned }
                 if value.ty == *ty && (*owned || !ty.is_copy(self.db)) =>
@@ -683,16 +698,13 @@ impl<'db> Lower<'db> {
             }
             _ => {
                 let place = self.temp(ty);
-                match from {
-                    Some(_) => self.store_same(&place, value, span),
-                    None => self.store(&place, ty, value, span),
-                }
+                from = self.keep(&place, ty, value, span);
                 place
             }
         };
-        if let Some(from) = from {
-            let holder = self.root(Label::Argument, ty, RootKind::View);
-            self.hold(holder, &[from]);
+        if ty.borrows(self.db) {
+            let holder = self.root(Label::Argument, ty, RootKind::Owned);
+            self.hold(holder, &from);
             call.holders.push(holder);
             call.from.push(holder);
         }
@@ -702,7 +714,7 @@ impl<'db> Lower<'db> {
     /// Lends `value` to a read-only parameter.
     fn pass_borrowed(
         &mut self,
-        call: &mut Call<'db>,
+        call: &mut Call<'_, 'db>,
         value: Value<'db>,
         ty: &Ty<'db>,
         span: Span,
@@ -728,23 +740,23 @@ impl<'db> Lower<'db> {
             // the temporary so returned views cannot escape it.
             _ => {
                 let place = self.memory_temp(inner);
-                if let (Ty::Union(all), Kind::Memory { place: from, .. }) = (inner, &value.kind)
-                    && let Some(index) = all.iter().position(|member| *member == value.ty)
+                let mut from = Vec::new();
+                if let (Ty::Union(all), Kind::Memory { place: at, .. }) = (inner, &value.kind)
+                    && all.contains(&value.ty)
                 {
                     if let Some(path) = &value.path {
                         self.events.push(Event::Read(path.clone(), span));
                     }
-                    self.copy(&place, from.clone(), &value.ty);
-                    let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
-                    self.out.push(Stmt::Assign(
-                        place.at(crate::types::union_tag(self.db, all)),
-                        tag,
-                    ));
+                    self.copy(&place, at.clone(), &value.ty);
+                    self.set_union_tag(&place, all, &value.ty);
+                    if value.ty.borrows(self.db) {
+                        from.extend(self.loans(&value, span));
+                    }
                 } else {
-                    self.store(&place, inner, value, span);
+                    from = self.keep(&place, inner, value, span);
                 }
-                let temp_val = Value::owned(inner.clone(), place.clone());
-                if !ty.is_copy(self.db) {
+                let temp_val = self.made(inner.clone(), place.clone(), &from, span);
+                if !ty.is_copy(self.db) || ty.holds_view(self.db) {
                     self.lend(call, &temp_val, false, span, before);
                 }
                 call.passed.push((Arg::Address(place), self.mark(), None));
@@ -766,7 +778,7 @@ impl<'db> Lower<'db> {
         }))
     }
 
-    /// Builds a class in `to`. Returns what has the loans of the views it holds.
+    /// Builds a class in `to`. Returns what has the loans of all in it.
     fn construct(
         &mut self,
         of: Instance<'db>,
@@ -818,12 +830,7 @@ impl<'db> Lower<'db> {
             let field = &class.fields[idx];
             self.check_private(field.owner, &field.name, arg.span);
             let to = to.at(layout.offsets[idx]);
-            if !field.ty.is_view() {
-                self.lower_into(arg, &field.ty, &to);
-            } else if let Some(view) = self.view(arg, &field.ty) {
-                from.push(view.root);
-                self.store_view(&to, view);
-            }
+            from.extend(self.keep_expr(arg, &field.ty, &to));
         }
         let slots = slots.iter().zip(&class.fields);
         for (((slot, field), bound), offset) in slots.zip(bound).zip(&layout.offsets) {
@@ -865,9 +872,10 @@ impl<'db> Lower<'db> {
             self.instances.push(init);
         }
         let sig = signature(self.db, init);
+        let made = Ty::Struct(class);
         let mut call = Call {
             name: class.def(self.db).name(self.db),
-            lends: Ty::Struct(class).holds_view(self.db),
+            returns: &made,
             changes: can_change(&sig.params),
             passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
             mutable: Vec::new(),

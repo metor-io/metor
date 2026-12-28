@@ -1,8 +1,8 @@
 """Ports the UBX deframer and NAV-PVT decoder from `libs/metor-ublox`.
 
-The Rust `next_message` returns a `Message<'a>` that borrows the buffer. A
-struct here cannot hold a borrow, so the deframer is a cursor instead:
-`advance` steps to the next message and `payload` lends its bytes.
+The Rust `next_message` returns a `Message<'a>` that borrows the buffer. The
+deframer is a cursor instead: `advance` steps to the next message and `payload`
+lends its bytes.
 """
 
 from dataclasses import dataclass

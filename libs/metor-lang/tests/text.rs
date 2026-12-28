@@ -659,7 +659,6 @@ def g(b: Slice[u8]) -> str:
             "21: expected `Slice[u8]`, found `str`",
             "22: a NUL would end this text",
             "23: `s` is a parameter; assign to a new name",
-            "24: a list needs a type here, as in `v: Vec3 = [1.0, 2.0, 3.0]`",
             "26: a case for text is text in quotes",
             "28: this `match` needs a `case _`",
             "31: `name` does not outlive this call",

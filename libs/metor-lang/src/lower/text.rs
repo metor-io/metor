@@ -265,6 +265,7 @@ impl<'db> Lower<'db> {
         span: Span,
         before: usize,
     ) -> Option<View> {
+        let value = self.loaded(value, span);
         let (size, place) = match (&value.ty, value.kind) {
             (_, Kind::View(view)) => return Some(view),
             (Ty::FrameStr(size), Kind::Memory { place, .. }) => (size.clone(), place),

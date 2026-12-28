@@ -20,12 +20,15 @@ pub(crate) struct Root<'db> {
     pub label: Label,
     pub ty: Ty<'db>,
     pub kind: RootKind,
-    /// Whether it holds loans: a view, or a struct that has one.
+    /// Whether it holds loans: a view, or something that has one inside.
     pub holds: bool,
-    /// The field of a struct that this view is all or part of.
-    pub part: Option<Path>,
+    /// For what looks at something that borrows, a root with only the loans of
+    /// that, and not the one of what it is in. What is read from a view of a
+    /// list of text borrows the text, and not the list.
+    pub inner: Option<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Label {
     Var(String),
     /// What a `for` loop goes over.
@@ -101,8 +104,17 @@ pub(crate) enum Event {
         holder: u32,
         from: u32,
     },
-    /// Lets a view, or a struct that has one, outlive this call.
+    /// Makes `0`, a parameter, hold what its caller lent it.
+    Given(u32),
+    /// Lets what `0` borrows outlive this call.
     Give(u32, Span),
+    /// Puts what borrows as `from` does in `holder`, which a caller has. The
+    /// caller only knows of what `holder` borrowed before.
+    Keep {
+        holder: u32,
+        from: u32,
+        span: Span,
+    },
     If(Vec<Event>, Vec<Event>),
     Loop(Vec<Event>),
     Break,
@@ -110,9 +122,13 @@ pub(crate) enum Event {
     Return,
 }
 
-struct Loan<'a> {
-    path: &'a Path,
-    mutable: bool,
+enum Loan<'a> {
+    Lent {
+        path: &'a Path,
+        mutable: bool,
+    },
+    /// Whatever the caller lent to this parameter.
+    Given(u32),
 }
 
 #[derive(Default)]
@@ -180,10 +196,15 @@ impl<'a> Graph<'a> {
                 }
                 Event::Return => at = None,
                 Event::Lend { path, mutable, .. } => {
-                    self.loans.push(Loan {
+                    self.loans.push(Loan::Lent {
                         path,
                         mutable: *mutable,
                     });
+                    let loan = Some(self.loans.len() - 1);
+                    self.blocks[here].events.push((event, loan));
+                }
+                Event::Given(param) => {
+                    self.loans.push(Loan::Given(*param));
                     let loan = Some(self.loans.len() - 1);
                     self.blocks[here].events.push((event, loan));
                 }
@@ -232,9 +253,12 @@ impl<'db> Checker<'_, 'db> {
         let mut graph = Graph::default();
         let entry = graph.block();
         graph.add(events, Some(entry), None);
-        let moves = |(event, _): &(&Event, _)| matches!(event, Event::Move(..) | Event::Give(..));
+        let matters = |(event, _): &(&Event, _)| {
+            use Event::{Give, Keep, Lend, Move};
+            matches!(event, Lend { .. } | Move(..) | Give(..) | Keep { .. })
+        };
         let mut blocks = graph.blocks.iter();
-        if graph.loans.is_empty() && !blocks.any(|block| block.events.iter().any(moves)) {
+        if !blocks.any(|block| block.events.iter().any(matters)) {
             return Vec::new();
         }
 
@@ -320,7 +344,7 @@ impl<'db> Checker<'_, 'db> {
             Event::Read(path, _) | Event::Change(path, _) | Event::Lend { path, .. } => path.root,
             // Useful only if the view it goes to is.
             Event::Join { holder, from } if live.contains(holder) => *from,
-            Event::Give(view, _) => *view,
+            Event::Give(view, _) | Event::Keep { from: view, .. } => *view,
             _ => return,
         };
         if self.roots[used as usize].holds {
@@ -345,7 +369,10 @@ impl<'db> Checker<'_, 'db> {
             } => (path, *mutable, Some(holder), *span),
             Event::Give(view, span) => {
                 let held = state.loans.get(view)?;
-                let mut roots = held.iter().map(|loan| loans[*loan].path.root);
+                let mut roots = held.iter().filter_map(|loan| match loans[*loan] {
+                    Loan::Lent { path, .. } => Some(path.root),
+                    Loan::Given(_) => None,
+                });
                 let root = roots.find(|root| self.kind(*root) == RootKind::Owned)?;
                 let message = match &self.roots[root as usize].label {
                     Label::Var(name) => format!("`{name}` does not outlive this call"),
@@ -354,6 +381,19 @@ impl<'db> Checker<'_, 'db> {
                 return Some(Error {
                     span: *span,
                     message,
+                });
+            }
+            Event::Keep { holder, from, span } => {
+                let mut held = state.loans.get(from)?.iter().map(|loan| &loans[*loan]);
+                let new = held.find(|loan| !matches!(loan, Loan::Given(root) if root == holder))?;
+                let lent = match new {
+                    Loan::Lent { path, .. } => self.display(path),
+                    Loan::Given(root) => self.display(&Path::root(*root)),
+                };
+                let holder = self.display(&Path::root(*holder));
+                return Some(Error {
+                    span: *span,
+                    message: format!("a caller could not know that {holder} now borrows {lent}"),
                 });
             }
             _ => return None,
@@ -379,9 +419,16 @@ impl<'db> Checker<'_, 'db> {
             if !live.contains(view) || holder == Some(view) {
                 continue;
             }
-            for loan in held.iter().map(|loan| &loans[*loan]) {
-                if (writes || loan.mutable) && loan.path.overlaps(path) {
-                    let lent = self.display(loan.path);
+            for loan in held {
+                let Loan::Lent {
+                    path: lent,
+                    mutable,
+                } = &loans[*loan]
+                else {
+                    continue;
+                };
+                if (writes || *mutable) && lent.overlaps(path) {
+                    let lent = self.display(lent);
                     return error(match &self.roots[*view as usize].label {
                         Label::Var(name) => format!("`{name}` still borrows {lent}"),
                         Label::Loop => format!("the loop borrows {lent}"),
@@ -440,6 +487,9 @@ fn step<'a>(state: &mut State<'a>, event: &'a Event, loan: Option<usize>) {
             let held = state.loans.entry(*holder).or_default();
             held.extend(inherited);
             held.extend(loan);
+        }
+        Event::Given(param) => {
+            state.loans.entry(*param).or_default().extend(loan);
         }
         Event::Join { holder, from } => {
             let more = state.loans.get(from).cloned().unwrap_or_default();

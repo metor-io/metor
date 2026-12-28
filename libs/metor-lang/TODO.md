@@ -12,7 +12,8 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 
 - [ ] A name for the crate that does not say metor, and a repository or a release of its own.
 - [ ] **decide** Extending a class that has its own `__init__`.
-- [ ] **decide** Lifetimes, for a struct that borrows from two things, or that can be made to borrow another.
+- [ ] **decide** Lifetimes: saying which argument a result borrows, or that a call makes one argument borrow another. Waits for code that needs it.
+- [ ] ✓ Type parameters that borrow, such as `Stack[str]`.
 
 ## 2. Language
 
@@ -27,7 +28,6 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 - [ ] ✓ Narrow a field: `if a.x is not None: return a.x` is refused, and needs a local first.
 - [ ] ✓ Move a value out of a `match` on a variable.
 - [ ] ✓ Tuple patterns, and names inside a `|` pattern.
-- [ ] ✓ `Slice[T] | None` as a result, and slices inside a returned tuple.
 - [ ] ✓ `mut` of a scalar or an optional.
 - [ ] `ref[T]`, a returned view of one value. It is designed but refused.
 
@@ -49,7 +49,7 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 - [ ] ✓ `a = b = 1.0`, and `while .. else`.
 - [ ] ✓ Negative values in enums. The manifest and the host take only unsigned ones.
 - [ ] ✓ Logging a dataclass or an optional.
-- [ ] ✓ Text from bytes: a `Slice[u8]` does not become a `str` yet. Decided: `str.from_utf8(b)` gives `str | None`. It needs an optional view, as `Slice[T] | None` does.
+- [ ] ✓ Text from bytes: a `Slice[u8]` does not become a `str` yet. Decided: `str.from_utf8(b)` gives `str | None`.
 - [ ] Give each refusal of valid Python a message that says what to write instead. Several only say "not supported yet".
 
 ## 3. Systems and packs

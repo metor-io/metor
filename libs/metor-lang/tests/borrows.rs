@@ -291,31 +291,21 @@ fn what_it_borrows_stays_lent() {
             "`t` still borrows `xs`",
         ),
         ("    s = r\n    return r.left()", 6, "`r` was moved to `s`"),
-        // It cannot be made to borrow anything else.
-        (
-            "    r.rest = ys[1:]\n    return r.left()",
-            5,
-            "this can only become a part of itself",
-        ),
+        // Its caller cannot know of anything else that it borrows.
         (
             "    out.rest = ys[1:]\n    return 0",
             5,
-            "this can only become a part of itself",
+            "a caller could not know that `out` now borrows `ys`",
         ),
         (
             "    out.rest = r.rest\n    return 0",
             5,
-            "this can only become a part of itself",
+            "a caller could not know that `out` now borrows `xs`",
         ),
         (
             "    out.rest = out.rest if c else ys[1:]\n    return 0",
             5,
-            "this can only become a part of itself",
-        ),
-        (
-            "    part = ys[1:]\n    out.rest = part\n    return 0",
-            6,
-            "this can only become a part of itself",
+            "a caller could not know that `out` now borrows `ys`",
         ),
         (
             "    out = Reader(ys)\n    return 0",
@@ -412,61 +402,17 @@ fn nothing_outlives_what_it_borrows() {
 }
 
 #[test]
-fn nothing_can_store_it() {
-    let borrows = "a `Reader` borrows, so only a parameter, local, or result can be one";
+fn some_uses_are_refused() {
+    let param = "a type parameter cannot be `Reader`, which borrows";
     for (source, line, wanted) in [
-        ("@dataclass\nclass A:\n    r: Reader", 3, borrows),
-        (
-            "@dataclass\nclass A:\n    r: FixedList[Reader, Literal[2]]",
-            3,
-            borrows,
-        ),
-        ("def f(r: Reader | None) -> None:\n    pass", 1, borrows),
-        ("def f(r: Slice[Reader]) -> None:\n    pass", 1, borrows),
-        ("def f() -> tuple[i64, Reader]:\n    return f()", 1, borrows),
-        (
-            "def f(r: Reader) -> None:\n    x: Array[Reader, Literal[2]]",
-            2,
-            borrows,
-        ),
-        (
-            "def f(r: Holder[Reader]) -> None:\n    pass",
-            1,
-            "a type parameter cannot be `Reader`, which borrows",
-        ),
-        (
-            "def f() -> None:\n    h = Holder[Reader]()",
-            2,
-            "a type parameter cannot be `Reader`, which borrows",
-        ),
+        ("def f(r: Holder[Reader]) -> None:\n    pass", 1, param),
+        ("def f() -> None:\n    h = Holder[Reader]()", 2, param),
         (
             "def g[T](x: T) -> None:\n    pass\ndef f(r: Reader) -> None:\n    g(r)",
             4,
-            "",
-        ),
-        (
-            "def f(r: Reader) -> None:\n    x = (1, r)",
-            2,
-            "a tuple cannot hold a `Reader`",
-        ),
-        (
-            "def f(r: Reader) -> None:\n    x = [copy(r), copy(r)]",
-            2,
-            "",
-        ),
-        ("X = Reader(b\"abc\")", 1, "a constant cannot be a `Reader`"),
-        ("X: Reader = Reader(b\"abc\")", 1, ""),
-        (
-            "def f(r: Reader) -> i64:\n    match r:\n        case Reader(rest=a):\n            pass\n    return 1",
-            2,
-            "a `Reader` cannot be matched",
+            param,
         ),
         ("def f(r: Reader) -> bool:\n    return r == r", 2, ""),
-        (
-            "@export\ndef f(*, r: Reader = Reader(b\"abc\")) -> None:\n    pass",
-            2,
-            "",
-        ),
     ] {
         let found = refused(source);
         let want = format!("{line}: {wanted}");

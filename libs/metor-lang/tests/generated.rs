@@ -142,6 +142,60 @@ def scale[T: (i32, f64)](x: T, k: T = 3) -> T:
 def grow(b: mut[Box], by: i32) -> None:
     b.n += by
     b.items.append(by)
+
+type Views = FixedList[Slice[i32], Literal[3]]
+
+@dataclass
+class Reader:
+    rest: Slice[i32]
+    last: Slice[i32] | None = None
+
+    def take(self: mut[Self]) -> i32:
+        if len(self.rest) == 0:
+            return -1
+        self.last = self.rest[:1]
+        self.rest = self.rest[1:]
+        return measure(self.last)
+
+    def back(self) -> Slice[i32]:
+        last = self.last
+        return self.rest if last is None else last
+
+def measure(o: Slice[i32] | None) -> i32:
+    if o is None:
+        return -7
+    return total(o)
+
+def reader(a: Slice[i32], b: Slice[i32]) -> Reader:
+    return Reader(a, b)
+
+def over(r: own[Reader]) -> i32:
+    r.rest = r.back()
+    return r.take() * 5 + total(r.rest)
+
+def first(all: Slice[Slice[i32]], other: Slice[i32]) -> Slice[i32]:
+    for one in all:
+        if len(one) > 0:
+            return one
+    return other
+
+def halves(xs: Slice[i32]) -> tuple[Slice[i32], Slice[i32]]:
+    return xs[:len(xs) // 2], xs[len(xs) // 2:]
+
+def turned(all: mut[Views]) -> i32:
+    if len(all) < 2:
+        return 0
+    one = all[0]
+    all[0] = all[1]
+    all[1] = one
+    all.append(one)
+    return total(one)
+
+def every(all: Slice[Slice[i32]]) -> i32:
+    n: i32 = 0
+    for one in all:
+        n = n * 5 + total(one)
+    return n
 ";
 
 struct Random(u64);
@@ -176,9 +230,14 @@ enum Type {
     Boxes,
     View,
     Trio,
+    MaybeView,
+    Views,
+    Reader,
 }
 
-use Type::{Bool, Boxes, Byte, Event, Float, Int, Maybe, Point, Trio, View};
+use Type::{
+    Bool, Boxes, Byte, Event, Float, Int, Maybe, MaybeView, Point, Reader, Trio, View, Views,
+};
 
 impl Type {
     /// How a declaration writes it, if it has to.
@@ -195,6 +254,9 @@ impl Type {
             Boxes => "Boxes",
             View => "Slice[i32]",
             Trio => "Trio",
+            MaybeView => "Slice[i32] | None",
+            Views => "Views",
+            Reader => "Reader",
         }
     }
 }
@@ -259,6 +321,9 @@ impl Generator {
                 View => format!("box({n}).view()"),
                 Boxes => "FixedList()".into(),
                 Trio => format!("trio({n}, 1, -2)"),
+                MaybeView => "None".into(),
+                Views => "FixedList()".into(),
+                Reader => format!("Reader(box({n}).view())"),
             };
         }
         let d = depth - 1;
@@ -267,8 +332,54 @@ impl Generator {
                 self.expr($ty, d)
             };
         }
+        if self.random.chance(match ty {
+            View => 40,
+            Int => 12,
+            _ => 0,
+        }) {
+            let (reader, views) = (self.var(Reader), self.var(Views));
+            let at = self.random.below(2);
+            match (ty, self.random.below(6), reader, views) {
+                (View, 0, Some(reader), _) => return format!("{reader}.rest"),
+                (View, 1, Some(reader), _) => return format!("{reader}.rest[{at}:]"),
+                (View, 2, Some(reader), _) => return format!("{reader}.back()"),
+                (View, 3, _, Some(views)) => return format!("{views}[{at}]"),
+                (View, 4, _, Some(views)) => {
+                    return format!("first({views}[{at}:], {})", e!(View));
+                }
+                (View, 5, ..) => return format!("halves({})[{at}]", e!(View)),
+                (Int, 0 | 1, Some(reader), _) => return format!("{reader}.take()"),
+                (Int, 2, ..) => return format!("over({})", e!(Reader)),
+                (Int, 3, _, Some(views)) => return format!("turned({views})"),
+                (Int, 4, _, Some(views)) => return format!("every({views}[{at}:])"),
+                (Int, 5, ..) => return format!("measure({})", e!(MaybeView)),
+                _ => {}
+            }
+        }
         let place = self.place();
         match (ty, n, place) {
+            (MaybeView, 0..2, _) => "None".into(),
+            (MaybeView, 2..5, _) => match self.var(Reader) {
+                Some(reader) => format!("{reader}.last"),
+                None => e!(View),
+            },
+            (MaybeView, 5, _) => format!("({} if {} else None)", e!(View), e!(Bool)),
+            (MaybeView, _, _) => e!(View),
+            (Views, 0..3, _) => format!("[{}, {}]", e!(View), e!(View)),
+            (Views, 3, _) => format!("[{}] * 2", e!(View)),
+            (Views, 4..6, _) => match self.var(Views) {
+                Some(views) => format!("copy({views})"),
+                None => format!("[{}]", e!(View)),
+            },
+            (Views, _, _) => "FixedList()".into(),
+            (Reader, 0..3, _) => format!("Reader({})", e!(View)),
+            (Reader, 3..5, _) => format!("Reader({}, {})", e!(View), e!(MaybeView)),
+            (Reader, 5, _) => format!("reader({}, {})", e!(View), e!(View)),
+            (Reader, 6, _) => format!("({} if {} else {})", e!(Reader), e!(Bool), e!(Reader)),
+            (Reader, _, _) => match self.var(Reader) {
+                Some(reader) => format!("copy({reader})"),
+                None => format!("Reader({})", e!(View)),
+            },
             (Int, 0, _) if self.random.chance(30) => match self.random.below(4) {
                 0 => format!("(~{})", e!(Int)),
                 1 => format!("({} ** {})", e!(Int), self.random.below(5)),
@@ -465,9 +576,14 @@ impl Generator {
             View,
             Trio,
             Trio,
+            MaybeView,
+            Views,
+            Views,
+            Reader,
+            Reader,
         ];
         let ty = types[self.random.below(types.len())];
-        match self.random.below(if depth == 0 { 12 } else { 17 }) {
+        match self.random.below(if depth == 0 { 14 } else { 19 }) {
             0..4 => {
                 let value = self.expr(ty, 2);
                 let name = format!("v{}", self.names);
@@ -547,6 +663,47 @@ impl Generator {
                 self.line(indent, &format!("h += 1 if {value} else 2"));
             }
             12 => {
+                if let Some(views) = self.var(Views) {
+                    let line = match self.random.below(6) {
+                        0 => format!("{views}.clear()"),
+                        1 => format!("{views}[0] = {}", self.expr(View, 1)),
+                        2 => format!("{views}.extend({})", self.expr(Views, 0)),
+                        3 | 4 => {
+                            // What it gives can stay for longer than the list.
+                            let keep = format!("v{}", self.names);
+                            let name = format!("v{}", self.names + 1);
+                            self.names += 2;
+                            let start = self.expr(View, 0);
+                            self.line(indent, &format!("{keep}: Slice[i32] = {start}"));
+                            self.vars.push((keep.clone(), View));
+                            let from = self.random.of(&["", "[1:]"]);
+                            self.line(indent, &format!("for {name} in {views}{from}:"));
+                            self.line(indent + 1, &format!("h = h * 3 + total({name})"));
+                            format!("    {keep} = {name}")
+                        }
+                        _ => format!("{views}.append({})", self.expr(View, 1)),
+                    };
+                    self.line(indent, &line);
+                }
+            }
+            13 => {
+                if let Some(reader) = self.var(Reader) {
+                    let line = match self.random.below(4) {
+                        0 => format!("{reader}.last = {}", self.expr(MaybeView, 1)),
+                        1 => {
+                            let names = [self.names, self.names + 1].map(|n| format!("v{n}"));
+                            self.names += 2;
+                            let line =
+                                format!("{}, {} = halves({reader}.rest)", names[0], names[1]);
+                            self.vars.extend(names.map(|name| (name, View)));
+                            line
+                        }
+                        _ => format!("{reader}.rest = {}", self.expr(View, 1)),
+                    };
+                    self.line(indent, &line);
+                }
+            }
+            14 => {
                 let test = self.expr(Bool, 2);
                 self.line(indent, &format!("if {test}:"));
                 self.block(indent + 1, depth - 1, 4);
@@ -557,7 +714,7 @@ impl Generator {
                     self.line(indent + 1, "pass");
                 }
             }
-            13 => {
+            15 => {
                 let name = format!("v{}", self.names);
                 self.names += 1;
                 let (over, ty) = if self.random.chance(60) {
@@ -574,7 +731,7 @@ impl Generator {
                     self.vars.retain(|(var, _)| *var != name);
                 }
             }
-            14 => {
+            16 => {
                 let name = format!("v{}", self.names);
                 self.names += 1;
                 self.line(indent, &format!("{name}: i32 = 0"));
@@ -583,7 +740,7 @@ impl Generator {
                 self.line(indent + 1, &format!("{name} += 1"));
                 self.looped(indent, depth);
             }
-            15 => {
+            17 => {
                 if let Some(event) = self.var(Event) {
                     self.line(indent, &format!("match {event}:"));
                     self.line(indent + 1, "case Point(x, y) if y > 1.0:");
@@ -641,10 +798,17 @@ fn generate(seed: u64) -> String {
         generator.stmt(1, 2);
     }
     for (name, ty) in generator.vars.clone() {
+        // Once these are not used, only what was read from them borrows.
+        if matches!(ty, Views | Reader | Trio) && generator.random.chance(50) {
+            continue;
+        }
         let value = match ty {
             Int => name,
             Type::Box => format!("{name}.n + total({name}.items) + look({name}.at)"),
             View | Trio => format!("total({name})"),
+            MaybeView => format!("measure({name})"),
+            Views => format!("every({name})"),
+            Reader => format!("{name}.take() + over({name})"),
             Point => format!("{name}.x + i32({name}.y)"),
             Event => format!("size({name})"),
             Maybe => format!("look({name})"),

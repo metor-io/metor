@@ -225,7 +225,9 @@ fn test_bad_systems_are_refused() {
         class Log(Frame):\n    n: i32\n\
         class Of[T](Frame):\n    n: T\n\
         class Sized(Frame):\n    n: usize\nclass Maybe(Frame):\n    n: i32 | None\n\
-        class Bare(State):\n    n: i32\n";
+        class Bare(State):\n    n: i32\n\
+        class Holds:\n    s: str\n    def __init__(self, s: str) -> None:\n        self.s = s\n\
+        class Texts(Frame):\n    all: Array[str, Literal[2]]\n";
     let line = head.lines().count() + 2;
     for (params, returns, column, want) in [
         ("x: f64", "None", 7, "follow a `*`"),
@@ -271,6 +273,19 @@ fn test_bad_systems_are_refused() {
         ),
         ("*, a: usize", "None", 10, "no fixed size"),
         ("*, a: Slice[u8]", "None", 10, "of this type yet"),
+        (
+            "*, a: Array[str, Literal[2]]",
+            "None",
+            10,
+            "of this type yet",
+        ),
+        ("*, a: Holds", "None", 10, "of this type yet"),
+        (
+            "",
+            "Texts",
+            5,
+            "`Texts.all`: a parameter or a frame's field",
+        ),
         (
             "a: mut[Needy], *, x: f64",
             "None",

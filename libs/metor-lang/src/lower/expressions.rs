@@ -158,6 +158,7 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         if let Some(var) = self.vars.iter().position(|var| var.name == name) {
             let value = self.variable(var, span).value;
+            let value = self.loaded(value, span);
             self.touch(&value, span);
             return self.load_scalar(value);
         }
@@ -215,7 +216,12 @@ impl<'db> Lower<'db> {
         let before = (self.out.len(), self.events.len());
         let expand = |l: &mut Self| {
             let Some(ty) = ty else {
-                return l.value(value, None, None);
+                let made = l.value(value, None, None);
+                if made.ty.holds_view(l.db) {
+                    let from: Vec<u32> = l.loans(&made, value.span).into_iter().collect();
+                    l.give(&from, value.span);
+                }
+                return made;
             };
             if ty == Ty::Str {
                 return l.value(value, Some(&ty), None);
@@ -231,7 +237,8 @@ impl<'db> Lower<'db> {
                 _ => l.temp(&ty),
             };
             l.lower_into(value, &ty, &place);
-            Value::owned(ty, place)
+            // What it borrows lasts as long as the program.
+            l.made(ty, place, &[], value.span)
         };
         let result = self.expand(def, |l| {
             if report {
@@ -243,10 +250,6 @@ impl<'db> Lower<'db> {
         let Some(result) = result else {
             return Value::error();
         };
-        if result.ty.holds_view(self.db) {
-            let message = format!("a constant cannot be a `{}`", result.ty.display(self.db));
-            return self.error(value.span, message);
-        }
         // Unless it also left code behind, which may not run before a later use.
         if let Kind::Scalar(value) = &result.kind
             && is_const(value)
@@ -600,7 +603,8 @@ impl<'db> Lower<'db> {
             _ => {
                 let ty = self.probe(e);
                 let stored = ty.is_scalar()
-                    || matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::FixedList(..));
+                    || matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::FixedList(..))
+                    || ty.is_view();
                 return stored.then_some(ty);
             }
         };
@@ -1073,20 +1077,17 @@ impl<'db> Lower<'db> {
         if types.contains(&Ty::Error) {
             return Value::error();
         }
-        let bad = types
-            .iter()
-            .position(|ty| *ty == Ty::None || ty.borrows(self.db));
-        if let Some(bad) = bad {
-            let message = format!("a tuple cannot hold a `{}`", types[bad].display(self.db));
-            return self.error(parts[bad].span, message);
+        if let Some(bad) = types.iter().position(|ty| *ty == Ty::None) {
+            return self.error(parts[bad].span, "a tuple cannot hold a `None`");
         }
         let offsets = struct_layout(self.db, types.iter()).offsets;
         let ty = Ty::Tuple(types.clone());
         let to = self.target(&ty, to.zip(want));
+        let mut from = Vec::new();
         for (((value, _, span), ty), offset) in values.into_iter().zip(&types).zip(offsets) {
-            self.store(&to.at(offset), ty, value, span);
+            from.extend(self.keep(&to.at(offset), ty, value, span));
         }
-        Value::owned(ty, to)
+        self.made(ty, to, &from, parts[0].span)
     }
 
     pub(super) fn ternary(
@@ -1166,8 +1167,9 @@ impl<'db> Lower<'db> {
             let arm = |value, span| {
                 let (to, ty) = (&to, &ty);
                 move |l: &mut Self| {
-                    if let (Some(root), Some(from)) = (root, l.keep(to, ty, value, span)) {
-                        l.hold(root, &[from]);
+                    let from = l.keep(to, ty, value, span);
+                    if let Some(root) = root {
+                        l.hold(root, &from);
                     }
                 }
             };

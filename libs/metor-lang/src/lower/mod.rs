@@ -89,6 +89,12 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             _ => RootKind::Owned,
         };
         let root = lower.root(Label::Var(param.name.clone()), &param.ty, kind);
+        if param.ty.borrows(db) && param.mode != Mode::Init {
+            lower.events.push(Event::Given(root));
+            if let Some(holder) = lower.roots[root as usize].inner {
+                lower.events.push(Event::Join { holder, from: root });
+            }
+        }
         lower.flow.assigned.insert(lower.vars.len());
         lower.vars.push(Var {
             name: param.name.clone(),
@@ -197,7 +203,6 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
                 let message = format!("`{}` needs its own value", def.name(db));
                 lower.error(Span::default(), message);
             }
-            return lower.finish(0);
         }
         Head::Function(_) => {
             for instance in checked_as(db, def) {
@@ -441,6 +446,8 @@ struct Lower<'db> {
     sprawling: bool,
     /// Whether `elsewhere` hid an error, which something else must report.
     hid: bool,
+    /// Whether it is running.
+    hiding: bool,
     /// Constants that are only a number.
     literals: HashMap<Def<'db>, Value<'db>>,
     errors: Vec<Error>,
@@ -483,6 +490,7 @@ impl<'db> Lower<'db> {
             expansions: 0,
             sprawling: false,
             hid: false,
+            hiding: false,
             literals: HashMap::new(),
             errors: Vec::new(),
             generics: Vec::new(),
@@ -569,14 +577,25 @@ impl<'db> Lower<'db> {
     }
 
     fn root(&mut self, label: Label, ty: &Ty<'db>, kind: RootKind) -> u32 {
+        let looks_at = match ty {
+            Ty::Slice(element) => element,
+            ty => ty,
+        };
+        let inner = (kind == RootKind::View && *ty != Ty::Str && looks_at.borrows(self.db))
+            .then(|| self.root(label.clone(), &Ty::Str, kind));
         self.roots.push(Root {
             label,
             ty: ty.clone(),
             kind,
-            holds: kind == RootKind::View || ty.holds_view(self.db),
-            part: None,
+            holds: kind == RootKind::View || ty.borrows(self.db),
+            inner,
         });
         self.roots.len() as u32 - 1
+    }
+
+    /// What has the loans of what is read from `root`.
+    fn within(&self, root: u32) -> u32 {
+        self.roots[root as usize].inner.unwrap_or(root)
     }
 
     /// Runs `f`, returning the code it lowers instead of keeping it.
@@ -718,7 +737,9 @@ impl<'db> Lower<'db> {
         let generics = std::mem::take(&mut self.generics);
         let flow = self.flow.clone();
         let errors = self.errors.len();
+        let hiding = std::mem::replace(&mut self.hiding, true);
         let result = f(self);
+        self.hiding = hiding;
         self.hid |= self.errors.len() > errors;
         self.errors.truncate(errors);
         self.flow = flow;
@@ -754,12 +775,10 @@ impl<'db> Lower<'db> {
             );
             return then_present && else_present;
         }
-        if ty.is_view() {
+        if ty.borrows(self.db) {
             // Only a default comes here, which has to work in any caller.
-            if let Some(view) = self.view(expr, ty) {
-                self.events.push(Event::Give(view.root, expr.span));
-                self.store_view(to, view);
-            }
+            let from = self.keep_expr(expr, ty, to);
+            self.give(&from, expr.span);
             return false;
         }
         let value = self.value(expr, Some(payload(ty)), Some(to));
@@ -791,8 +810,24 @@ impl<'db> Lower<'db> {
         self.out.push(Stmt::Assign(tag, bool_(present)));
     }
 
+    fn set_union_tag(&mut self, to: &Place, all: &[Ty<'db>], one: &Ty<'db>) {
+        let index = all.iter().position(|ty| ty == one).unwrap_or_default();
+        let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
+        let at = to.at(union_tag(self.db, all));
+        self.out.push(Stmt::Assign(at, tag));
+    }
+
     fn store(&mut self, to: &Place, ty: &Ty<'db>, value: Value<'db>, span: Span) {
         if *ty == Ty::Error || value.ty == Ty::Error {
+            return;
+        }
+        if ty.borrows(self.db) && value.ty != Ty::None {
+            // `keep` is for these, and tells what they borrow.
+            let message = format!(
+                "a `{}` borrows, so it cannot be kept here",
+                ty.display(self.db)
+            );
+            self.error(span, message);
             return;
         }
         if let Ty::Option(inner) = ty {
@@ -804,13 +839,11 @@ impl<'db> Lower<'db> {
                 return self.set_tag(to, inner, true);
             }
         } else if let Ty::Union(all) = ty
-            && let Some(index) = all.iter().position(|one| *one == value.ty)
+            && all.contains(&value.ty)
         {
             let one = value.ty.clone();
             self.store(to, &one, value, span);
-            let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
-            let tag = Stmt::Assign(to.at(union_tag(self.db, all)), tag);
-            return self.out.push(tag);
+            return self.set_union_tag(to, all, &one);
         } else if let Ty::FrameStr(size) = ty
             && value.ty != *ty
             && value.ty.is_text()
@@ -818,15 +851,6 @@ impl<'db> Lower<'db> {
             return self.store_text(to, size, value, span);
         } else if value.ty != *ty {
             self.mismatch(span, ty, &value.ty);
-            return;
-        }
-        if ty.borrows(self.db) {
-            // `keep` is for these, and tells what they borrow.
-            let message = format!(
-                "a `{}` borrows, so it cannot be kept here",
-                ty.display(self.db)
-            );
-            self.error(span, message);
             return;
         }
         self.store_same(to, value, span);
@@ -839,44 +863,145 @@ impl<'db> Lower<'db> {
         self.out.push(Stmt::Assign(to.at(VIEW_LEN), view.len));
     }
 
-    /// Stores a struct that holds a view. Returns what has its loans, which
-    /// whatever `to` is must join.
-    fn keep(&mut self, to: &Place, ty: &Ty<'db>, value: Value<'db>, span: Span) -> Option<u32> {
-        if value.ty != *ty {
-            self.mismatch(span, ty, &value.ty);
-            return None;
+    /// Stores a value of any type. Returns what has its loans, which whatever
+    /// `to` is part of must join.
+    fn keep(&mut self, to: &Place, ty: &Ty<'db>, value: Value<'db>, span: Span) -> Vec<u32> {
+        if value.ty == Ty::Error || !ty.borrows(self.db) || value.ty == Ty::None {
+            self.store(to, ty, value, span);
+            return Vec::new();
         }
-        let from = self.loans(&value, span)?;
-        self.store_same(to, value, span);
-        Some(from)
+        match ty {
+            _ if ty.is_view() => {
+                let Some(view) = self.coerce(value, ty, span) else {
+                    return Vec::new();
+                };
+                let root = view.root;
+                self.store_view(to, view);
+                vec![root]
+            }
+            _ if value.ty == *ty => {
+                let Some(from) = self.loans(&value, span) else {
+                    return Vec::new();
+                };
+                self.store_same(to, value, span);
+                vec![from]
+            }
+            Ty::Option(inner) => {
+                let from = self.keep(to, inner, value, span);
+                self.set_tag(to, inner, true);
+                from
+            }
+            Ty::Union(all) if all.contains(&value.ty) => {
+                let one = value.ty.clone();
+                let from = self.keep(to, &one, value, span);
+                self.set_union_tag(to, all, &one);
+                from
+            }
+            _ => {
+                self.mismatch(span, ty, &value.ty);
+                Vec::new()
+            }
+        }
     }
 
-    /// What has the loans of a struct that holds a view.
+    /// Lowers `expr` as a `ty` into `to`, and returns what [`keep`](Self::keep)
+    /// does.
+    fn keep_expr(&mut self, expr: &syntax::Expr, ty: &Ty<'db>, to: &Place) -> Vec<u32> {
+        if !ty.borrows(self.db) {
+            self.lower_into(expr, ty, to);
+            return Vec::new();
+        }
+        if let ExprKind::If { test, then, orelse } = &expr.kind {
+            let root = self.root(Label::Temp, ty, RootKind::Owned);
+            self.events.push(Event::View(root));
+            let arm = |arm| {
+                move |l: &mut Self| {
+                    let from = l.keep_expr(arm, ty, to);
+                    l.hold(root, &from);
+                }
+            };
+            self.branch(test, arm(then), arm(orelse));
+            return vec![root];
+        }
+        let value = self.value(expr, Some(payload(ty)), Some(to));
+        self.keep(to, ty, value, expr.span)
+    }
+
+    /// Lowers `expr` for a place that holds a `ty`, as that or as its payload.
+    fn value_for(&mut self, expr: &syntax::Expr, ty: &Ty<'db>) -> Value<'db> {
+        fn has_none(expr: &syntax::Expr) -> bool {
+            match &expr.kind {
+                ExprKind::If { then, orelse, .. } => has_none(then) || has_none(orelse),
+                kind => *kind == ExprKind::None,
+            }
+        }
+        // The arms of `x if c else None` have one type only once converted.
+        if let (Ty::Option(_), ExprKind::If { .. }) = (ty, &expr.kind)
+            && has_none(expr)
+        {
+            let place = self.temp(ty);
+            let from = self.keep_expr(expr, ty, &place);
+            return self.made(ty.clone(), place, &from, expr.span);
+        }
+        self.value(expr, Some(payload(ty)), None)
+    }
+
+    /// Makes `path` borrow what `from` do as well, because that is now in it.
+    fn gain(&mut self, path: &Path, from: &[u32], span: Span) {
+        let holder = path.root;
+        let init = self.vars.iter().find(|var| var.param == Some(Mode::Init));
+        if init.is_some_and(|init| init.root == holder) {
+            // Whoever makes it knows what the arguments borrow, and only that.
+            self.give(from, span);
+        } else if self.roots[holder as usize].kind != RootKind::Owned {
+            for &from in from {
+                self.events.push(Event::Keep { holder, from, span });
+            }
+            return;
+        }
+        for &from in from {
+            self.events.push(Event::Join { holder, from });
+        }
+    }
+
+    /// Lets what `from` borrow outlive this call.
+    fn give(&mut self, from: &[u32], span: Span) {
+        // Where a default or a constant is defined reports this.
+        if !self.hiding {
+            let give = |from: &u32| Event::Give(*from, span);
+            self.events.extend(from.iter().map(give));
+        }
+    }
+
+    /// What has the loans of something in memory that borrows.
     fn loans(&mut self, value: &Value<'db>, span: Span) -> Option<u32> {
         if value.path.is_none() && value.ty != Ty::Error {
             self.error(span, "what this borrows is lost; give it a name first");
         }
-        value.path.as_ref().map(|path| path.root)
+        value.path.as_ref().map(|path| self.within(path.root))
     }
 
     /// Makes `root` hold the loans that `from` have, and no others.
     fn hold(&mut self, root: u32, from: &[u32]) {
-        if from.contains(&root) {
-            return;
+        if !from.contains(&root) {
+            self.events.push(Event::View(root));
         }
-        self.events.push(Event::View(root));
-        for from in from {
+        for from in from.iter().filter(|from| **from != root) {
             self.events.push(Event::Join {
                 holder: root,
                 from: *from,
             });
         }
+        if let Some(inner) = self.roots[root as usize].inner {
+            let from: Vec<u32> = from.iter().map(|from| self.within(*from)).collect();
+            self.hold(inner, &from);
+        }
     }
 
-    /// A new `ty` at `place`. If it holds a view, that borrows what `from` do.
+    /// A new `ty` at `place`, which borrows what `from` do.
     fn made(&mut self, ty: Ty<'db>, place: Place, from: &[u32], span: Span) -> Value<'db> {
         let mut value = Value::owned(ty, place);
-        if value.ty.holds_view(self.db) {
+        if value.ty.borrows(self.db) {
             let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
             self.events.push(Event::Write(root, span));
             self.hold(root, from);
@@ -987,15 +1112,22 @@ impl<'db> Lower<'db> {
     /// value's kind is always `Memory` or `View`, except for an optional
     /// parameter or an error. Whoever uses the place records how.
     fn loc(&mut self, e: &syntax::Expr) -> Loc<'db> {
-        let mut loc = self.unread(e);
-        if let (true, Kind::Memory { place, .. }) = (loc.value.ty.is_view(), &loc.value.kind) {
-            let place = place.clone();
-            loc.value = self.load_view(loc.value.ty, place, loc.value.path, e.span);
-        }
-        loc
+        let Loc { value, access } = self.unread(e);
+        let value = self.loaded(value, e.span);
+        Loc { value, access }
     }
 
-    /// Reads a view that a struct holds.
+    /// `value`, read from memory if it is a view that something holds.
+    fn loaded(&mut self, value: Value<'db>, span: Span) -> Value<'db> {
+        match &value.kind {
+            Kind::Memory { place, .. } if value.ty.is_view() => {
+                let place = place.clone();
+                self.load_view(value.ty, place, value.path, span)
+            }
+            _ => value,
+        }
+    }
+
     fn load_view(
         &mut self,
         ty: Ty<'db>,
@@ -1014,9 +1146,8 @@ impl<'db> Lower<'db> {
         let len = expr(USIZE, M::Load(place.at(VIEW_LEN)));
         let to = Place::local(view.at.local + 1);
         self.out.push(Stmt::Assign(to, len));
-        self.hold(view.root, &[path.root]);
-        self.events.push(Event::Read(path.clone(), span));
-        self.roots[view.root as usize].part = Some(path);
+        self.hold(view.root, &[self.within(path.root)]);
+        self.events.push(Event::Read(path, span));
         self.note_view(view.at.local, view.root);
         Value {
             ty,
@@ -1159,7 +1290,8 @@ impl<'db> Lower<'db> {
                 };
             }
             Ty::Option(_) if param.is_some() => value.kind = Kind::Nullable(*local),
-            ty if ty.is_view() => {
+            // One that is known not to be `None` is where the optional is.
+            ty if ty.is_view() && !present => {
                 value.kind = Kind::View(View {
                     at: Place::local(*local),
                     len: expr(USIZE, M::Load(Place::local(local + 1))),

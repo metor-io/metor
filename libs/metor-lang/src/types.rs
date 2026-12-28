@@ -119,8 +119,7 @@ pub(crate) enum Ty<'db> {
     Tuple(Vec<Ty<'db>>),
     /// One of several classes.
     Union(Vec<Ty<'db>>),
-    /// A borrowed view of any number of elements. It can only be a parameter,
-    /// a local, or a result.
+    /// A borrowed view of any number of elements.
     Slice(Box<Ty<'db>>),
     /// A borrowed view of UTF-8.
     Str,
@@ -166,31 +165,77 @@ impl<'db> Ty<'db> {
         matches!(self, Ty::Slice(_) | Ty::Str)
     }
 
-    /// Whether it is a struct that holds a view.
+    /// Whether it lives in memory and has a view somewhere inside.
     pub(crate) fn holds_view(&self, db: &'db dyn Database) -> bool {
-        let Ty::Struct(of) = self else {
-            return false;
-        };
-        class(db, *of).fields.iter().any(|field| field.ty.is_view())
+        match self {
+            Ty::Struct(of) => *class_borrows(db, *of),
+            Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => inner.borrows(db),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.borrows(db)),
+            _ => false,
+        }
     }
 
-    /// Whether a view could look into one, apart from what it borrows itself.
-    pub(crate) fn has_room(&self, db: &'db dyn Database) -> bool {
+    /// Whether one of the views in it could look into the memory of a `place`,
+    /// apart from what that borrows itself.
+    pub(crate) fn could_view(&self, db: &'db dyn Database, place: &Ty<'db>) -> bool {
+        let mut elements = Vec::new();
+        self.viewed(db, &mut elements);
+        elements.iter().any(|element| place.has_run(db, element))
+    }
+
+    /// Adds the element type of each view in it.
+    fn viewed(&self, db: &'db dyn Database, elements: &mut Vec<Ty<'db>>) {
+        let mut add = |element: &Ty<'db>| {
+            let new = !elements.contains(element);
+            if new {
+                elements.push(element.clone());
+            }
+            new
+        };
         match self {
-            Ty::Array(..) | Ty::FixedList(..) | Ty::FrameStr(_) | Ty::Param(_) => true,
-            Ty::Option(inner) => inner.has_room(db),
-            Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.has_room(db)),
+            // Text is a run of bytes.
+            Ty::Str => {
+                add(&Ty::Int(Int::U8));
+            }
+            Ty::Slice(element) => {
+                if add(element) {
+                    element.viewed(db, elements);
+                }
+            }
+            Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => {
+                inner.viewed(db, elements);
+            }
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().for_each(|ty| ty.viewed(db, elements)),
+            Ty::Struct(of) if *class_borrows(db, *of) => {
+                let fields = class(db, *of).fields.iter();
+                fields.for_each(|field| field.ty.viewed(db, elements));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether it has a run of `wanted` in its own memory.
+    fn has_run(&self, db: &'db dyn Database, wanted: &Ty<'db>) -> bool {
+        match self {
+            Ty::Param(_) => true,
+            Ty::FrameStr(_) => *wanted == Ty::Int(Int::U8),
+            Ty::Array(element, dims) => {
+                let mut rows = (1..=dims.len()).map(|taken| Ty::row(element, &dims[taken - 1..]));
+                rows.any(|row| row == *wanted) || element.has_run(db, wanted)
+            }
+            Ty::FixedList(element, _) => **element == *wanted || element.has_run(db, wanted),
+            Ty::Option(inner) => inner.has_run(db, wanted),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.has_run(db, wanted)),
             Ty::Struct(of) if layout(db, *of).recursive => true,
             Ty::Struct(of) => {
                 let mut fields = class(db, *of).fields.iter();
-                fields.any(|field| field.ty.has_room(db))
+                fields.any(|field| field.ty.has_run(db, wanted))
             }
             _ => false,
         }
     }
 
-    /// Whether it borrows something, so that only a parameter, a local, or a
-    /// result can be one.
+    /// Whether it borrows something.
     pub(crate) fn borrows(&self, db: &'db dyn Database) -> bool {
         self.is_view() || self.holds_view(db)
     }
@@ -304,6 +349,13 @@ impl<'db> Ty<'db> {
             Ty::Error => "?".into(),
         }
     }
+}
+
+/// Whether a class has a view somewhere inside.
+#[salsa::tracked]
+pub fn class_borrows<'db>(db: &'db dyn Database, instance: Instance<'db>) -> bool {
+    let mut fields = class(db, instance).fields.iter();
+    !layout(db, instance).recursive && fields.any(|field| field.ty.borrows(db))
 }
 
 /// How a function takes a parameter.
@@ -445,24 +497,13 @@ impl<'db> Reader<'_, 'db> {
         match &expr.kind {
             ExprKind::Name(name) => self.named(expr.span, name),
             ExprKind::Binary(BinaryOp::BitOr, left, right) => {
-                let (left, right) = (self.stored(left), self.stored(right));
+                let (left, right) = (self.ty(left), self.ty(right));
                 self.union(left, right, expr.span)
             }
             ExprKind::None => Ty::None,
             ExprKind::Index(base, args) => self.generic(expr.span, base, args),
             ExprKind::Error => Ty::Error,
             _ => self.error(expr.span, "expected a type"),
-        }
-    }
-
-    /// Reads a type that something else holds, so it cannot be a view. A struct
-    /// that holds one is for [`misused`] to find.
-    fn stored(&mut self, expr: &Expr) -> Ty<'db> {
-        match self.ty(expr) {
-            ty if ty.is_view() => {
-                self.error(expr.span, "only a parameter, local, or result can borrow")
-            }
-            ty => ty,
         }
     }
 
@@ -615,7 +656,7 @@ impl<'db> Reader<'_, 'db> {
         }
         match (name.as_str(), args) {
             ("FixedList", [element, len]) => {
-                let element = self.stored(element);
+                let element = self.ty(element);
                 match (element, self.len(len)) {
                     (Ty::Error, _) | (_, None) => Ty::Error,
                     (Ty::None, _) => self.error(span, "elements cannot be `None`"),
@@ -626,13 +667,13 @@ impl<'db> Reader<'_, 'db> {
             ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
             // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
             ("Matrix", [element, dims @ ..]) if dims.len() == 2 => self.array(span, element, dims),
-            ("Slice", [element]) => match self.stored(element) {
+            ("Slice", [element]) => match self.ty(element) {
                 Ty::Error => Ty::Error,
                 Ty::None => self.error(span, "elements cannot be `None`"),
                 element => Ty::Slice(Box::new(element)),
             },
             ("tuple", [_, _, ..]) => {
-                let all: Vec<_> = args.iter().map(|arg| self.stored(arg)).collect();
+                let all: Vec<_> = args.iter().map(|arg| self.ty(arg)).collect();
                 if all.contains(&Ty::None) {
                     return self.error(span, "a tuple cannot hold `None`");
                 }
@@ -678,7 +719,7 @@ impl<'db> Reader<'_, 'db> {
                     default
                 }
                 (Some(arg), Bound::Size) => self.len(arg).map(GenericArg::Size),
-                (Some(arg), _) => match self.stored(arg) {
+                (Some(arg), _) => match self.ty(arg) {
                     Ty::Error => None,
                     Ty::None => {
                         self.error(arg.span, "a type parameter cannot be `None`");
@@ -727,7 +768,7 @@ impl<'db> Reader<'_, 'db> {
     }
 
     fn array(&mut self, span: Span, element: &Expr, dims: &[Expr]) -> Ty<'db> {
-        let element = self.stored(element);
+        let element = self.ty(element);
         let dims: Vec<Option<Dim>> = dims.iter().map(|dim| self.len(dim)).collect();
         let Some(mut dims) = dims.into_iter().collect::<Option<Vec<Dim>>>() else {
             return Ty::Error;
@@ -781,8 +822,12 @@ impl<'db> Reader<'_, 'db> {
             ExprKind::Index(base, inner) if is_name(base, "own") => (&**inner, Mode::Own),
             _ => return (self.ty(expr), Mode::Read),
         };
-        let ty = match self.stored(inner) {
+        let ty = match self.ty(inner) {
             Ty::Option(_) => self.error(expr.span, "this cannot be optional yet"),
+            ty if ty.is_view() => {
+                let ty = ty.display(self.db);
+                self.error(expr.span, format!("a `{ty}` is always a read-only borrow"))
+            }
             ty if ty.is_scalar() && mode == Mode::Mut => {
                 let message =
                     "a `mut` parameter holds fields or elements; return a new value instead";
@@ -1115,17 +1160,10 @@ pub(crate) const MAX_WEIGHT: usize = 64;
 /// tells. Reading a type leaves this out, because a class can name itself in the
 /// types of its own fields.
 pub(crate) fn misused<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
-    let stored = |ty: &Ty<'db>| match ty.holds_view(db) {
-        true => Some(format!(
-            "a `{}` borrows, so only a parameter, local, or result can be one",
-            ty.display(db)
-        )),
-        false => misused(db, ty),
-    };
     match ty {
-        Ty::Option(inner) | Ty::Array(inner, _) | Ty::FixedList(inner, _) => stored(inner),
-        Ty::Slice(inner) => stored(inner),
-        Ty::Tuple(all) | Ty::Union(all) => all.iter().find_map(stored),
+        Ty::Option(inner) | Ty::Array(inner, _) | Ty::FixedList(inner, _) => misused(db, inner),
+        Ty::Slice(inner) => misused(db, inner),
+        Ty::Tuple(all) | Ty::Union(all) => all.iter().find_map(|ty| misused(db, ty)),
         Ty::Struct(of) => misused_args(db, of.def(db), of.args(db)),
         _ => None,
     }
@@ -1484,9 +1522,7 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
         error(expr.span, message);
     }
     for field in class.fields.iter().filter(|field| field.owner == instance) {
-        // As something that is stored, whatever it is.
-        let stored = Ty::Option(Box::new(field.ty.clone()));
-        if let Some(message) = misused(db, &stored) {
+        if let Some(message) = misused(db, &field.ty) {
             error(field.span, message);
         }
     }

@@ -293,7 +293,7 @@ fn bad_classes_are_refused() {
         ),
         (
             "def f(a: Stack[Slice[i64]]) -> None:\n    pass",
-            "only a parameter, local, or result can borrow",
+            "a type parameter cannot be `Slice[i64]`, which borrows",
         ),
         (
             "def f() -> None:\n    s = Stack()",
