@@ -456,12 +456,12 @@ pub(crate) fn system<'db>(db: &'db dyn Database, def: Def<'db>) -> System {
                 frame: frame(db, &param.ty),
             })
             .collect(),
-        outputs: outputs(db, &sig.returns)
-            .unwrap_or_default()
+        outputs: outputs(db, sig)
             .into_iter()
             .map(|output| Output {
-                name: output.name,
-                frame: frame(db, &output.frame),
+                name: output.name.map(String::from),
+                depth: output.depth,
+                frame: frame(db, output.frame),
             })
             .collect(),
         state_size: state.map_or(0, |state| layout(db, state).size.size),

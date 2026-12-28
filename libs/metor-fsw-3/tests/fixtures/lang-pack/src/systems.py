@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from typing import Literal
 
 from frames import Imu, Mixed, Phase, Point
 
@@ -103,28 +103,27 @@ def chatty(ctx: Ctx, *, imu: Imu) -> Imu:
     return Imu(sample=f64(6 // (4 - n)))
 
 
-@dataclass
-class Split:
-    same: Imu
-    imu: Imu | None
-    mixed: Mixed | None
-
-
 @system
-def split(ctx: Ctx, *, imu: Imu) -> Split | None:
-    """Publishes on some of its outputs, and on none at 3."""
-    if imu.sample == 3.0:
-        return None
-    out = Split(same=Imu(sample=-imu.sample), imu=None, mixed=None)
-    if imu.sample <= 2.0:
-        out.imu = Imu(sample=imu.sample * 10.0)
-    if imu.sample >= 2.0:
-        out.mixed = Mixed(
-            phase=Phase.SAFE,
-            count=i32(imu.sample),
-            rate=vec3(0.0, 0.0, 0.0),
-            css=[0.0, 0.0],
-            point=Point(1.0, True),
-            name="split",
+def split(
+    ctx: Ctx,
+    same: Mut[Output[Imu]],
+    imu: Mut[Output[Imu, Literal[2]]],
+    mixed: Mut[Output[Mixed]],
+    *,
+    source: Imu,
+) -> None:
+    """Publishes a different number of frames on each output."""
+    same.write(source)
+    for i in range(i64(source.sample)):
+        imu.write(Imu(sample=source.sample * 10.0 + f64(i)))
+    if source.sample == 2.0:
+        mixed.write(
+            Mixed(
+                phase=Phase.SAFE,
+                count=2,
+                rate=vec3(0.0, 0.0, 0.0),
+                css=[0.0, 0.0],
+                point=Point(1.0, True),
+                name="split",
+            )
         )
-    return out

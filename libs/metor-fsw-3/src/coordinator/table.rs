@@ -363,9 +363,13 @@ impl SystemDef {
 
 impl PortDef {
     /// Checks that `self` and `port` do not define one record, record id, or
-    /// message id two ways.
+    /// message id two ways. How many a port holds is up to its system.
     fn check_compatible(&self, port: &PortDef) -> Result<(), BuildError> {
-        if self.record == port.record && !self.same_record(port) {
+        let as_deep = || PortDef {
+            depth: self.depth,
+            ..port.clone()
+        };
+        if self.record == port.record && !self.same_record(&as_deep()) {
             return Err(BuildError::RecordConflict {
                 record: port.record.to_string(),
             });

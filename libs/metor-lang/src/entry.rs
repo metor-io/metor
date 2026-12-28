@@ -10,7 +10,7 @@ use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt,
 };
 use crate::syntax::CompareOp;
-use crate::types::{self, Int, Ty, is_frame, signature, size};
+use crate::types::{self, Int, Size, Ty, is_frame, output_frames, signature, size};
 
 /// Bytes of the log before its records: how many are used, and how many
 /// records did not fit.
@@ -35,12 +35,12 @@ fn load(ty: Scalar, place: Place) -> Expr {
 
 /// Writes a system's `step`, which unpacks the host's pointers for its body.
 ///
-/// `step(state, now, params, inputs, outputs, written) -> status`, on a machine
-/// whose pointers have this many bytes. Bit `i` of `written` says whether it
-/// wrote output `i`.
+/// `step(state, now, params, inputs, outputs) -> status`, on a machine whose
+/// pointers have this many bytes. [`Output`](crate::manifest::Output) says what
+/// `outputs` points to.
 pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> Function<'db> {
-    let [state, now, params, inputs, outputs, written] = [0, 1, 2, 3, 4, 5];
-    let mut locals = vec![Local::Pointer; 6];
+    let [state, now, params, inputs, outputs] = [0, 1, 2, 3, 4];
+    let mut locals = vec![Local::Pointer; 5];
     locals[now as usize] = Local::Scalar(Scalar::I64);
     let count = locals.len();
     let mut local = |kind| {
@@ -52,7 +52,26 @@ pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> F
     let instance = Instance::plain(db, def);
     let sig = signature(db, instance);
     let (names, layout) = system_params(db, def);
-    let mut body = vec![Stmt::Assign(Place::local(written), int(Scalar::U32, 0))];
+    let mut body = Vec::new();
+    let published = types::outputs(db, sig);
+    let mut queues = Vec::with_capacity(published.len());
+    for slot in (0_u32..).take(published.len()) {
+        let queue = local(Local::Pointer);
+        body.push(Stmt::Point {
+            to: queue,
+            address: load(Scalar::Address, Place::local(outputs).at(slot * pointer)),
+        });
+        for count in [0, 4] {
+            let count = Place::local(queue).at(count);
+            body.push(Stmt::Assign(count, int(Scalar::U32, 0)));
+        }
+        queues.push(queue);
+    }
+    let returned = match published.last() {
+        Some(output) if output.name.is_none() => queues.pop().zip(Some(output.frame)),
+        _ => None,
+    };
+    let mut queues = queues.into_iter();
     let mut args = Vec::new();
     if sig.ctx.as_ref().is_some_and(|ctx| ctx.state.is_some()) {
         args.push(Arg::Pointer(state));
@@ -60,6 +79,10 @@ pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> F
     args.push(Arg::Value(load(Scalar::I64, Place::local(now))));
     let mut slot = 0;
     for param in &sig.params {
+        if let Ty::Output(..) = param.ty {
+            args.extend(queues.next().map(Arg::Pointer));
+            continue;
+        }
         if is_frame(db, &param.ty) {
             let sample = local(Local::Pointer);
             body.push(Stmt::Point {
@@ -89,65 +112,35 @@ pub(crate) fn step<'db>(db: &'db dyn Database, def: Def<'db>, pointer: u32) -> F
         });
     }
 
-    let returned = types::outputs(db, &sig.returns).expect("the head was checked");
-    let result = (!returned.is_empty()).then(|| {
-        let size = size(db, &sig.returns).expect("a checked result has a size");
-        let (size, align) = (size.size, size.align);
-        Place::local(local(Local::Memory { size, align }))
+    let result = returned.map(|(queue, frame)| {
+        let size = |ty| size(db, ty).expect("a checked result has a size");
+        let Size { size: bytes, align } = size(&sig.returns);
+        let result = Place::local(local(Local::Memory { size: bytes, align }));
+        (result, queue, size(frame))
     });
     body.push(Stmt::Call {
-        to: result.clone(),
+        to: result.as_ref().map(|(result, ..)| result.clone()),
         callee: Callee::Def(instance),
         args,
     });
-    if let Some(result) = result {
-        // Whether the optional value at `at`, whose payload is a `ty`, is there.
-        let is_there = |at: &Place, ty: &Ty<'db>| {
-            let payload = size(db, ty).expect("a checked result has a size").size;
-            load(Scalar::Bool, at.at(payload))
-        };
-        let mask = Place::local(local(Local::Scalar(Scalar::U32)));
-        let mut publish = Vec::new();
-        for (slot, output) in (0_u32..).zip(&returned) {
-            let from = result.at(output.offset);
-            let to = local(Local::Pointer);
-            let bit = int(Scalar::U32, 1 << slot);
-            let bits = M::Binary(Op::Or, load(Scalar::U32, mask.clone()), bit);
-            let write = vec![
-                Stmt::Point {
-                    to,
-                    address: load(Scalar::Address, Place::local(outputs).at(slot * pointer)),
-                },
-                Stmt::Copy {
-                    to: Place::local(to),
-                    from: from.clone(),
-                    size: size(db, &output.frame).expect("a frame has a size").size,
-                },
-                Stmt::Assign(mask.clone(), expr(Scalar::U32, bits)),
-            ];
-            if output.optional {
-                publish.push(Stmt::If {
-                    test: is_there(&from, &output.frame),
-                    then: write,
-                    orelse: Vec::new(),
-                });
-            } else {
-                publish.extend(write);
-            }
-        }
-        body.push(Stmt::Assign(mask.clone(), int(Scalar::U32, 0)));
-        if let Ty::Option(inner) = &sig.returns {
+    if let Some((result, queue, frame)) = result {
+        let publish = vec![
+            Stmt::Copy {
+                to: Place::local(queue).at(output_frames(frame)),
+                from: result.clone(),
+                size: frame.size,
+            },
+            Stmt::Assign(Place::local(queue), int(Scalar::U32, 1)),
+        ];
+        if let Ty::Option(_) = sig.returns {
             body.push(Stmt::If {
-                test: is_there(&result, inner),
+                test: load(Scalar::Bool, result.at(frame.size)),
                 then: publish,
                 orelse: Vec::new(),
             });
         } else {
             body.extend(publish);
         }
-        // Last, so that a trap publishes nothing.
-        let mask = load(Scalar::U32, mask);
-        body.push(Stmt::Assign(Place::local(written), mask));
     }
     body.push(status(RAN));
     Function {

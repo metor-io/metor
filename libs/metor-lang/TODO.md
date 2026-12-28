@@ -8,7 +8,7 @@ What `metor-lang` is missing, as of 2026-12-26. `docs/design.md` describes what 
 
 ## 1. Gaps that block ordinary systems
 
-None are left.
+- [ ] **decide: Every sample of an input.** A system sees only the newest one. Rust can `drain()` all that came since the last step.
 
 ## 2. Language
 

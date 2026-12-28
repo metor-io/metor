@@ -166,7 +166,7 @@ pub fn initial_state<'db>(db: &'db dyn Database, def: Def<'db>) -> Function<'db>
 pub fn system_params<'db>(db: &'db dyn Database, def: Def<'db>) -> (Vec<Param<'db>>, Layout) {
     let params = signature(db, Instance::plain(db, def)).params.iter();
     let params: Vec<_> = params
-        .filter(|param| !types::is_frame(db, &param.ty))
+        .filter(|param| !types::is_frame(db, &param.ty) && !matches!(param.ty, Ty::Output(..)))
         .cloned()
         .collect();
     let layout = struct_layout(db, params.iter().map(|param| &param.ty));

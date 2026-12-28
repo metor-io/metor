@@ -1,6 +1,6 @@
 //! [`Step`] implementation running one system of a [`LangPack`](super::LangPack).
 
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -22,16 +22,13 @@ use super::frame::Stamped;
 use super::logs::Logs;
 use super::value::{Check, encode_params};
 
-/// Addresses passed to `step`: `(state, now, params, inputs, outputs, written)`.
-pub(super) type StepArgs = (u32, i64, u32, u32, u32, u32);
-
-/// Bytes of the mask that says which outputs a guest wrote.
-const MASK: u32 = size_of::<u32>() as u32;
+/// Addresses passed to `step`: `(state, now, params, inputs, outputs)`.
+pub(super) type StepArgs = (u32, i64, u32, u32, u32);
 
 /// Schedule step running a single system.
 ///
 /// Each cycle copies the newest valid sample of every input into the guest,
-/// calls the system, and publishes the frames it returns.
+/// calls the system, and publishes the frames it wrote.
 pub(super) struct LangStep<M: Machine> {
     inputs: Vec<Latch>,
     outputs: Vec<Publish>,
@@ -46,8 +43,6 @@ pub(super) struct LangStep<M: Machine> {
     /// The address of each input's sample, or zero before its first.
     input_table: u32,
     output_table: u32,
-    /// Where the guest sets bit `i` if it wrote output `i`.
-    written: u32,
     end: Option<EndReason>,
 }
 
@@ -65,11 +60,16 @@ struct Latch {
     last_fault: Option<(Timestamp, usize)>,
 }
 
-/// An output and the frame the guest leaves for it.
+/// An output and the frames the guest leaves for it, laid out as
+/// [`metor_lang::manifest::Output`] says.
 struct Publish {
     output: Output<Bytes>,
     at: u32,
-    size: usize,
+    /// The address of the first frame.
+    frames: u32,
+    depth: u32,
+    /// Bytes of a frame.
+    size: u32,
 }
 
 impl<M: Machine> core::fmt::Debug for LangStep<M> {
@@ -137,16 +137,20 @@ impl<M: Machine> LangStep<M> {
         let output_table = alloc_table(&mut guest, system.outputs.len())?;
         let mut outputs = Vec::with_capacity(system.outputs.len());
         for (index, (port, ring)) in system.outputs.iter().zip(rings.outputs).enumerate() {
-            let at = guest.alloc(port.frame.size).map_err(PackError::from)?;
+            let too_large = || PackError::from(WasmError::TooLarge(usize::MAX));
+            let len = port.size().ok_or_else(too_large)?;
+            let at = guest.alloc(len).map_err(PackError::from)?;
             guest
                 .write_address(output_table + M::ADDRESS * index as u32, at)
                 .map_err(PackError::from)?;
-            let size = port.frame.size as usize;
+            let size = port.frame.size;
             // PANIC Safety: build allocates one ring per output.
             let writer = ring.writer(NoWake).expect("one writer per output ring");
             outputs.push(Publish {
-                output: Output::with_dropped_counter(writer, size, dropped.clone()),
+                output: Output::with_dropped_counter(writer, size as usize, dropped.clone()),
                 at,
+                frames: at + port.frames_at(),
+                depth: port.depth,
                 size,
             });
         }
@@ -165,14 +169,13 @@ impl<M: Machine> LangStep<M> {
             params,
             input_table,
             output_table,
-            written: guest.alloc(MASK).map_err(PackError::from)?,
             guest,
             end: None,
         })
     }
 
-    /// Runs the system, returning a bit for each output it left a frame for.
-    fn run(&mut self, now: Timestamp) -> Result<u32, Failure> {
+    /// Runs the system, returning whether it had the inputs it needs.
+    fn run(&mut self, now: Timestamp) -> Result<bool, Failure> {
         for latch in &mut self.inputs {
             latch.refresh(&mut self.guest, &mut self.log, now)?;
         }
@@ -182,15 +185,10 @@ impl<M: Machine> LangStep<M> {
             self.params,
             self.input_table,
             self.output_table,
-            self.written,
         );
         match self.guest.run(self.step, args)? {
-            RAN => {
-                let written = self.guest.bytes(self.written, MASK as usize)?;
-                // PANIC Safety: `bytes` returns as many as it was asked for.
-                Ok(u32::from_le_bytes(written.try_into().expect("4 bytes")))
-            }
-            WAITING => Ok(0),
+            RAN => Ok(true),
+            WAITING => Ok(false),
             _ => Err(Failure::Status),
         }
     }
@@ -203,12 +201,28 @@ impl<M: Machine> LangStep<M> {
         }
     }
 
-    /// Publishes each output whose bit is set in `written`.
-    fn publish(&mut self, written: u32) -> Result<(), Failure> {
-        for (i, Publish { output, at, size }) in self.outputs.iter_mut().enumerate() {
-            if written >> i & 1 == 1 {
+    /// Publishes the frames that the guest left.
+    fn publish(&mut self) -> Result<(), Failure> {
+        for publish in &mut self.outputs {
+            let word = |at| -> Result<u32, WasmError> {
+                let bytes = self.guest.bytes(at, size_of::<u32>())?;
+                // PANIC Safety: `bytes` returns as many as it was asked for.
+                Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+            };
+            let (count, dropped) = (word(publish.at)?, word(publish.at + 4)?);
+            if count > publish.depth {
+                return Err(WasmError::OutOfBounds {
+                    offset: publish.at,
+                    len: count as usize,
+                }
+                .into());
+            }
+            self.dropped.fetch_add(dropped, Ordering::Relaxed);
+            for i in 0..count {
+                let at = publish.frames + i * publish.size;
+                let frame = self.guest.bytes(at, publish.size as usize)?;
                 // `dropped` counts a frame that does not fit.
-                let _ = output.write(self.guest.bytes(*at, *size)?);
+                let _ = publish.output.write(frame);
             }
         }
         Ok(())
@@ -334,9 +348,9 @@ impl<M: Machine> Step for LangStep<M> {
         }
         let ran = self.run(now);
         let drained = self.drain_logs(now);
-        let done = ran.and_then(|written| {
+        let done = ran.and_then(|ran| {
             drained?;
-            self.publish(written)
+            if ran { self.publish() } else { Ok(()) }
         });
         if let Err(failure) = done {
             self.fail(now, failure);

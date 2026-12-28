@@ -309,8 +309,7 @@ pub struct Running {
     inputs: u32,
     slots: Vec<u32>,
     outputs: u32,
-    frames: Vec<u32>,
-    written: u32,
+    queues: Vec<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -318,8 +317,8 @@ pub enum Step {
     Waiting,
     Silent,
     Wrote(Vec<u8>),
-    /// What each output got, for a system that returns a dataclass.
-    WroteEach(Vec<Option<Vec<u8>>>),
+    /// The frames that each output got, for a system that takes outputs.
+    WroteEach(Vec<Vec<Vec<u8>>>),
     /// An input or parameter holds a value its type does not have.
     Invalid,
     Trapped,
@@ -341,14 +340,14 @@ impl Running {
             .iter()
             .map(|i| host.alloc(i.frame.size as usize))
             .collect();
-        let frames: Vec<u32> = system
+        let queues: Vec<u32> = system
             .outputs
             .iter()
-            .map(|output| host.alloc(output.frame.size as usize))
+            .map(|output| host.alloc(output.size().expect("a size") as usize))
             .collect();
-        let outputs = host.table(frames.len());
-        for (slot, frame) in (0..).zip(&frames) {
-            host.write_pointer(outputs, slot, *frame);
+        let outputs = host.table(queues.len());
+        for (slot, queue) in (0..).zip(&queues) {
+            host.write_pointer(outputs, slot, *queue);
         }
         Running {
             state,
@@ -356,8 +355,7 @@ impl Running {
             inputs: host.table(system.inputs.len()),
             slots,
             outputs,
-            frames,
-            written: host.alloc(4),
+            queues,
             system,
         }
     }
@@ -391,7 +389,6 @@ impl Running {
             pointer(self.params),
             pointer(self.inputs),
             pointer(self.outputs),
-            pointer(self.written),
         ];
         let name = format!("{}.step", self.system.name);
         let Ok(status) = host.call(&name, &args) else {
@@ -402,25 +399,38 @@ impl Running {
             Some(RAN) => {}
             status => panic!("unknown status {status:?}"),
         }
-        let written = host.read(self.written, 4).try_into().expect("4 bytes");
-        let written = u32::from_le_bytes(written);
-        let outputs = &self.system.outputs;
-        assert_eq!(u64::from(written) >> outputs.len(), 0, "no other bits");
-        let frames = outputs.iter().zip(&self.frames).enumerate();
-        let mut frames: Vec<_> = frames
-            .map(|(i, (output, at))| {
-                let size = output.frame.size as usize;
-                (written >> i & 1 == 1).then(|| host.read(*at, size))
+        let outputs = self.system.outputs.iter().zip(&self.queues);
+        let mut each: Vec<Vec<Vec<u8>>> = outputs
+            .map(|(output, at)| {
+                let count = count(host, *at);
+                assert!(count <= output.depth);
+                let size = output.frame.size;
+                let frame = |i| host.read(at + output.frames_at() + i * size, size as usize);
+                (0..count).map(frame).collect()
             })
             .collect();
-        if outputs.iter().any(|output| output.name.is_some()) {
-            return Step::WroteEach(frames);
+        if self
+            .system
+            .outputs
+            .iter()
+            .any(|output| output.name.is_some())
+        {
+            return Step::WroteEach(each);
         }
-        match frames.pop().flatten() {
+        match each.pop().and_then(|mut frames| frames.pop()) {
             Some(frame) => Step::Wrote(frame),
             None => Step::Silent,
         }
     }
+
+    /// How many frames did not fit each output in the last step.
+    pub fn dropped(&self, host: &Host) -> Vec<u32> {
+        self.queues.iter().map(|at| count(host, at + 4)).collect()
+    }
+}
+
+fn count(host: &Host, at: u32) -> u32 {
+    u32::from_le_bytes(host.read(at, 4).try_into().expect("4 bytes"))
 }
 
 /// Whether every enum and `bool` in `bytes` has a value its type has.

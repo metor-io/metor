@@ -269,19 +269,23 @@ def detumble(
 - **Inputs** are the arguments whose type is a `Frame`. `T | None` receives `None` until a sample arrives. A plain `T` keeps the system from running until then.
 - **Parameters** are the other arguments. Their defaults are written once, here.
 - **State** is `ctx.state`, statically sized. `ctx.now` is the cycle's time.
-- **Outputs** are the returned frames; `None` publishes nothing. Several outputs are a dataclass whose fields are frames, up to 32 of them:
+- **Outputs** are parameters before the `*`, or else the returned frame. `-> T | None` publishes nothing when it returns `None`.
 
   ```python
-  @dataclass
-  class NavOut:
-      estimate: AttitudeEstimate
-      health: NavHealth | None
-
   @system
-  def nav(ctx: Mut[Ctx[NavState]], *, sensors: Sensors) -> NavOut | None: ...
+  def nav(
+      ctx: Mut[Ctx[NavState]],
+      estimate: Mut[Output[AttitudeEstimate]],
+      health: Mut[Output[NavHealth]],
+      *,
+      sensors: Sensors,
+  ) -> None:
+      estimate.write(AttitudeEstimate(...))
+      if ctx.state.n % 100 == 0:
+          health.write(NavHealth(...))
   ```
 
-  A field that is `None` publishes nothing on its port, and a result that is `None` publishes nothing at all. Neither does a step that traps.
+  Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `Mut[Output[..]]` as well.
 - A `Frame` starts with a `timestamp`, which defaults to `ctx.now`. The compiler adds named, zeroed padding, and refuses `usize` or a view inside one.
 
 ### Wiring
@@ -292,6 +296,8 @@ Config is the same language. **Calling a system makes a node, and its result sta
 estimate = s.add("nav", nav(sensors=sensors, gps=gps))
 out = s.add("ctrl", ctrl(estimate=estimate, gps=gps, mode=cmd, ...))
 ```
+
+`@system` takes the outputs out of the signature, as it does `ctx`, so a call passes inputs and parameters only. A system with several outputs gives a tuple of them, in order: `estimate, health = s.add("nav", nav(sensors=sensors))`. ty knows their types but not their names, so it cannot tell when two of one type are swapped. The stubs need an overload for each number of outputs, so a system has at most 16.
 
 This is close to today's `target.py`, and it makes wiring ordinary typed calls. In ty's language server, passing `gps` as `sensors` is an error, and `estimate.` completes to the frame's fields. Neither needs generated stubs for systems written in the dialect. Rust packs appear as a stub derived from their manifest ([`samples/adcs_pack.pyi`](samples/adcs_pack.pyi)).
 
@@ -340,7 +346,7 @@ ty checks the arguments against the system's own signature. `step.now` sets the 
 3. **Files should end in `.py`.** I had proposed our own extension, but ty then cannot resolve imports between files. A project file marks the dialect instead.
 4. **`self: Mut[Self]` was the noisiest part.** Three of the deframer's five methods needed it, so methods now use `@mut`.
 5. **Sizes are clumsy.** ty wants `Literal[2568]`, so named capacities need a `type` alias, and arithmetic in types gives false errors.
-6. **Optional outputs inside a dataclass of frames do not type well in ty.** Our stubs drop the `None` from a single `Frame | None` output, so its port has the frame's type, but cannot do that per field. So wiring an optional field to a required input shows a false error in the editor.
+6. **Outputs went through three designs.** A dataclass of returned frames could not publish twice in a step, and ty saw its optional fields as optional ports. Writing through `ctx` needed another name. Parameters match Rust, and `@system` can remove them from the call.
 7. **ty misses some things our checker must catch**: everything in `rejected.py`, and connecting a feedback loop to the wrong frame type.
 
 ## The compiler
@@ -453,11 +459,12 @@ This does not prove everything:
 /* 0: ran. 1: a required input has no sample. */
 uint32_t NAME.step(void *state, int64_t now_us, const void *params,
                    const void *const *inputs,   /* null: no sample */
-                   void *const *outputs,
-                   uint32_t *written_mask);     /* bit i: it wrote output i */
+                   void *const *outputs);       /* one block for each */
 void NAME.init(void *state);       /* writes the default state */
 void NAME.params(void *params);    /* writes the default parameters */
 ```
+
+Each output's block is a count of frames written, a count of those that did not fit, both `uint32_t`, and then the frames, from byte 8 or their alignment, whichever is more. `step` sets both counts to 0 first.
 
 The adapter also checks enum and `bool` bytes, on inputs and parameters, so a body never sees an invalid `Mode`.
 
@@ -513,7 +520,7 @@ source = "src"      # a directory of .py files; its subdirectories are not read
 
 The module imports only `env.memory`, and carries its manifest, as JSON, in a custom section named `metor.manifest`. The host recognises a dialect pack by that section, so the resolved config, fuel and memory limits, live slots, and stored artifacts work as they do for Rust WASM packs.
 
-- **Ports.** An input is named after its parameter, and an output after its field, or after its frame's class in snake case if the system returns just a frame. Every system also has a `log` output.
+- **Ports.** An input is named after its parameter, and so is an output, unless the system returns it. Then it has the name of its frame's class in snake case. Every system also has a `log` output.
 - **Frames match Rust's.** The host builds the record schema `#[derive(Frame)]` would: an array of numbers is one component with a shape, any other array is one per element, and a `bool` is a `u8`. So the Rust side of an array is a nox array or a `FrameArray`, not `[f64; N]`. Connecting a frame whose layout differs from the Rust one is an error before the target runs.
 - **The host owns the rings.** Each cycle it copies the newest valid sample of each input into the guest, calls `step`, and publishes the frames it wrote. A sample with an invalid enum or `bool` logs a fault and leaves the one before it.
 - **Logs go through the guest's memory.** Records collect in a 4 KiB buffer, whose address and call sites are in the manifest. The host empties it after every step, even one that trapped. Records that do not fit are counted and reported.

@@ -248,28 +248,34 @@ fn test_samples_pass_through() {
     });
 }
 
-/// Each output has its own port, and a cycle can leave any of them out.
+/// Each output has its own port, and publishes at its own rate.
 #[test]
 fn test_several_outputs() {
     each_pack(|pack| {
         let def = pack().def("split", &DefCx::empty()).expect("a definition");
-        let names: Vec<_> = def.outputs.iter().map(|port| &*port.name).collect();
-        assert_eq!(names, ["same", "imu", "mixed", "log"]);
+        let ports: Vec<_> = def.outputs.iter().map(|p| (&*p.name, p.depth)).collect();
+        assert_eq!(ports[..3], [("same", 1), ("imu", 2), ("mixed", 1)]);
+        assert_eq!(ports[3].0, "log");
         let mut config = pipeline("split", &[("source", "imu")], json!({}));
-        let sink = config.systems.last_mut().expect("the sink");
+        let [.., middle, sink] = &mut config.systems[..] else {
+            panic!("a system and the sink");
+        };
+        middle.inputs[0].port = "source".into();
         sink.inputs
             .push(InputConfig::new("mixed", "middle", "mixed"));
         let (coordinator, seen) = record(config.clone(), pack(), 4);
-        assert_eq!(seen.borrow().samples, [(1, 10.0), (2, 20.0)]);
+        // The third and fourth runs write more than `imu` holds.
+        let want = [10.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0];
+        assert_eq!(samples(&seen), want);
         let mixed: Vec<_> = seen.borrow().mixed.iter().map(|m| m.count).collect();
-        assert_eq!(mixed, [2, 4]);
+        assert_eq!(mixed, [2]);
         assert_eq!(panicked(&coordinator).len(), 0);
-        assert_eq!(kinds(&seen), [""; 0]);
+        assert_eq!(kinds(&seen), ["publish_dropped"; 2]);
         // Two outputs of one frame are still two ports.
         let sink = config.systems.last_mut().expect("the sink");
         sink.inputs[0] = InputConfig::new("imu", "middle", "same");
         let (_, seen) = record(config, pack(), 4);
-        assert_eq!(seen.borrow().samples, [(1, -1.0), (2, -2.0), (4, -4.0)]);
+        assert_eq!(samples(&seen), [1.0, 2.0, 3.0, 4.0]);
     });
 }
 
@@ -602,7 +608,7 @@ fn test_bad_manifests_are_refused() {
     );
     let error = open(|m| m["systems"] = json!(1)).expect_err("not a list");
     assert!(matches!(error, PackError::Decode), "{error}");
-    let edits: [fn(&mut Value); 15] = [
+    let edits: [fn(&mut Value); 16] = [
         |m| m["log"]["at"] = json!(100_000),
         |m| m["log"]["size"] = json!(u32::MAX),
         |m| m["log"]["sites"][0]["size"] = json!(0),
@@ -618,11 +624,8 @@ fn test_bad_manifests_are_refused() {
             let outputs = &mut m["systems"][1]["outputs"];
             *outputs = json!([outputs[0], outputs[0]]);
         },
-        |m| {
-            let outputs = &mut m["systems"][1]["outputs"];
-            let named = |i| json!({ "name": format!("f{i}"), "frame": outputs[0]["frame"] });
-            *outputs = (0..33).map(named).collect();
-        },
+        |m| m["systems"][1]["outputs"][0]["depth"] = json!(0),
+        |m| m["systems"][1]["outputs"][0]["name"] = json!("status"),
         |m| m["systems"][1]["inputs"][0]["frame"]["fields"] = json!([]),
         |m| m["systems"][2]["params_size"] = json!(4),
     ];
@@ -757,7 +760,7 @@ fn build_and_run(project: &tempfile::TempDir) {
                   fsw = Target(cycle_rate=1000.0)\n\
                   first = fsw.add(\"first\", Configured(count=2, phase=\"IDLE\"))\n\
                   scale = fsw.add(\"scale\", Scale(imu=first.imu, gain=3.0))\n\
-                  split = fsw.add(\"split\", Split(imu=scale.imu))\n\
+                  split = fsw.add(\"split\", Split(source=scale.imu))\n\
                   fsw.add(\"total\", Total(imu=split.same))\n";
     std::fs::write(app.join("target.py"), target).expect("writes");
     let run = |args: &[&str]| {

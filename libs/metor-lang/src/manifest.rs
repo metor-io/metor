@@ -6,11 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "metor.manifest";
 
 /// Changes when a host must treat a module differently.
-pub const VERSION: u32 = 5;
-
-/// The most outputs a system can have, because `step` returns a bit for each
-/// in a `u32`.
-pub const MAX_OUTPUTS: usize = 32;
+pub const VERSION: u32 = 6;
 
 /// What `step` returns when it ran.
 pub const RAN: i32 = 0;
@@ -124,13 +120,32 @@ pub struct Input {
     pub frame: Frame,
 }
 
+/// Frames that a step leaves for the host to publish.
+///
+/// `step` takes the address of two `u32`s, how many frames it wrote and how
+/// many did not fit, and then space for `depth` frames, starting
+/// [`frames_at`](Output::frames_at) bytes in. It sets both counts to 0 first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
 pub struct Output {
-    /// Absent if the system returns a frame and not a dataclass of them. The
-    /// port is then named after the frame.
+    /// Absent if the system returns the frame. The port is then named after it.
     pub name: Option<String>,
+    /// How many frames one step can write.
+    pub depth: u32,
     pub frame: Frame,
+}
+
+impl Output {
+    /// Bytes before the first frame.
+    pub fn frames_at(&self) -> u32 {
+        self.frame.align.max(8)
+    }
+
+    /// Bytes that `step` needs for this, unless that is too many.
+    pub fn size(&self) -> Option<u32> {
+        let frames = self.frame.size.checked_mul(self.depth)?;
+        frames.checked_add(self.frames_at())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

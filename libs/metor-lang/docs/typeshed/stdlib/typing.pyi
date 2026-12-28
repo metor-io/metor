@@ -10,7 +10,6 @@ Self: _SpecialForm
 Literal: _SpecialForm
 Annotated: _SpecialForm
 Final: _SpecialForm
-ClassVar: _SpecialForm
 Protocol: _SpecialForm
 Callable: _SpecialForm
 Concatenate: _SpecialForm

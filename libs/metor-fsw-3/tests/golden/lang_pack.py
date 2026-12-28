@@ -237,14 +237,14 @@ class Chatty(System):
 
 
 class Split(System):
-    "Publishes on some of its outputs, and on none at 3."
+    "Publishes a different number of frames on each output."
 
     _pack = PACK
     _ty = "split"
     _ports = {"same": Imu, "imu": Imu, "mixed": Mixed, "log": LogEvent, "status": SystemStatus}
 
-    def __init__(self, *, imu: Sources[Imu] = ()) -> None:
-        super().__init__({"imu": imu}, {})
+    def __init__(self, *, source: Sources[Imu] = ()) -> None:
+        super().__init__({"source": source}, {})
 
     same: ImuPort
     imu: ImuPort

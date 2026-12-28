@@ -579,6 +579,8 @@ impl<'db> View<'_, 'db> {
                 let start = size(db, element).map_or(4, list_items);
                 items(element, word(self.memory, at), at + start)
             }
+            // Only a system's caller can make one.
+            Ty::Output(..) => "Output(..)".into(),
             Ty::Slice(element) => {
                 let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
                 items(element, len, start)

@@ -22,7 +22,6 @@ type StepFn = unsafe extern "C" fn(
     *const u8,
     *const *const u8,
     *const *mut u8,
-    *mut u32,
 ) -> i32;
 
 /// Bytes of an address in a table.
@@ -94,15 +93,14 @@ impl Native {
         let output_count = u32::try_from(system.outputs.len()).map_err(|_| too_large())?;
         let output_table = ADDRESS.checked_mul(output_count).ok_or_else(too_large)?;
         let inputs = system.inputs.iter().map(|input| input.frame.size);
-        let outputs = system.outputs.iter().map(|output| output.frame.size);
+        let outputs = system.outputs.iter().map(|output| output.size());
+        let outputs = outputs.collect::<Option<Vec<_>>>().ok_or_else(too_large)?;
         let blocks = [
             log,
             system.state_size,
             system.params_size,
             input_table,
             output_table,
-            // Where the system says which outputs it wrote.
-            ADDRESS,
         ];
         let total = inputs
             .chain(outputs)
@@ -238,7 +236,7 @@ impl Machine for Native {
     }
 
     fn run(&mut self, step: StepFn, args: StepArgs) -> Result<i32, Failure> {
-        let (state, now, params, inputs, outputs, written) = args;
+        let (state, now, params, inputs, outputs) = args;
         let state_ptr = if state == 0 {
             core::ptr::null_mut()
         } else {
@@ -254,7 +252,6 @@ impl Machine for Native {
                 self.at(params),
                 self.at(inputs).cast(),
                 self.at(outputs).cast(),
-                self.at(written).cast(),
             )
         };
         match describe(status) {

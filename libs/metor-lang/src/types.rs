@@ -3,7 +3,6 @@
 use salsa::{Database, SalsaValue};
 
 use crate::db::{Def, GenericArg, Instance, Project, SourceFile, resolve};
-use crate::manifest::MAX_OUTPUTS;
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -118,6 +117,9 @@ pub(crate) enum Ty<'db> {
     /// A length followed by storage for up to `Dim` elements.
     FixedList(Box<Ty<'db>>, Dim),
     Tuple(Vec<Ty<'db>>),
+    /// Room for the frames that a system publishes in one step: how many there
+    /// are, how many did not fit, and then up to `Dim` of them.
+    Output(Box<Ty<'db>>, Dim),
     /// One of several classes.
     Union(Vec<Ty<'db>>),
     /// A borrowed view of any number of elements. It can only be a parameter,
@@ -196,7 +198,7 @@ impl<'db> Ty<'db> {
             Ty::Struct(def) => class(db, *def).copy,
             Ty::Array(element, _) | Ty::Option(element) => element.is_copy(db),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| ty.is_copy(db)),
-            Ty::FixedList(..) | Ty::Param(_) => false,
+            Ty::FixedList(..) | Ty::Output(..) | Ty::Param(_) => false,
             _ => true,
         }
     }
@@ -225,6 +227,8 @@ impl<'db> Ty<'db> {
             Ty::FixedList(element, n) => {
                 format!("FixedList[{}, {}]", element.display(db), n.display())
             }
+            Ty::Output(frame, Dim::Known(1)) => format!("Output[{}]", frame.display(db)),
+            Ty::Output(frame, n) => format!("Output[{}, {}]", frame.display(db), n.display()),
             Ty::Slice(element) => format!("Slice[{}]", element.display(db)),
             Ty::Str => "str".into(),
             Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
@@ -543,6 +547,16 @@ impl<'db> Reader<'_, 'db> {
                     (element, Some(len)) => Ty::FixedList(Box::new(element), len),
                 }
             }
+            ("Output", [frame, depth @ ..]) if depth.len() < 2 => {
+                let depth = match depth {
+                    [depth] => self.len(depth),
+                    _ => Some(Dim::Known(1)),
+                };
+                match (self.stored(frame), depth) {
+                    (Ty::Error, _) | (_, None) => Ty::Error,
+                    (ty, Some(depth)) => Ty::Output(Box::new(ty), depth),
+                }
+            }
             ("FrameStr", [len]) => self.len(len).map_or(Ty::Error, Ty::FrameStr),
             ("Array", [element, dims @ ..]) if !dims.is_empty() => self.array(span, element, dims),
             // `type Matrix[T, R: int, C: int] = Array[T, R, C]`
@@ -787,10 +801,34 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             reader.error(param.span, format!("`{}` is declared twice", param.name));
         }
         let is_input = is_frame(db, &ty);
-        if head.system && !param.keyword_only {
+        let output = match &ty {
+            Ty::Output(frame, _) => Some(&**frame),
+            _ => None,
+        };
+        if let Some(frame) = output
+            && !matches!(frame, Ty::Param(_))
+            && (!is_frame(db, frame) || matches!(frame, Ty::Option(_)))
+        {
+            let frame = frame.display(db);
+            let message = format!("an `Output` holds a `Frame`, and `{frame}` is not one");
+            reader.error(param.span, message);
+        }
+        if head.system && output.is_some() {
+            if param.keyword_only {
+                reader.error(param.span, "a system's outputs come before the `*`");
+            } else if mode != Mode::Mut {
+                let ty = ty.display(db);
+                reader.error(param.span, format!("an output is a `Mut[{ty}]`"));
+            } else if param.default.is_some() {
+                reader.error(param.span, "an output has no default");
+            } else if matches!(param.name.as_str(), "log" | "status") {
+                let message = format!("metor adds a port named `{}`", param.name);
+                reader.error(param.span, message);
+            }
+        } else if head.system && !param.keyword_only && ty != Ty::Error {
             reader.error(param.span, "a system's inputs and parameters follow a `*`");
         }
-        if head.system && !is_input {
+        if head.system && !is_input && output.is_none() && ty != Ty::Error {
             if matches!(ty, Ty::Option(_)) {
                 reader.error(param.span, "only an input can be optional");
             } else if mode != Mode::Read {
@@ -828,11 +866,21 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
             reader.error(returns.span, "`__init__` returns nothing");
             signature.returns = Ty::Error;
         }
-        if head.system
-            && let Err(message) = outputs(db, &signature.returns)
-        {
-            reader.error(returns.span, message);
+        let nothing = matches!(signature.returns, Ty::None | Ty::Error);
+        if head.system && !nothing {
+            if !is_frame(db, &signature.returns) {
+                let message = "a system returns a `Frame`, a `Frame | None`, or nothing; for \
+                               several outputs, take `Mut[Output[..]]` parameters";
+                reader.error(returns.span, message);
+            } else if outputs(db, &signature).len() > 1 {
+                let message = "a system that takes an `Output` returns nothing";
+                reader.error(returns.span, message);
+            }
         }
+    }
+    if head.system && outputs(db, &signature).len() > MAX_OUTPUTS {
+        let message = format!("a system has at most {MAX_OUTPUTS} outputs");
+        reader.error(Span::default(), message);
     }
     signature.errors = reader.errors;
     signature
@@ -902,79 +950,42 @@ pub(crate) fn is_frame<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
     }
 }
 
-/// A frame in what a system returns.
-pub(crate) struct Output<'db> {
-    /// The field that holds it, unless it is all that the system returns.
-    pub name: Option<String>,
-    /// The frame, without its `| None`.
-    pub frame: Ty<'db>,
-    /// Where it is in the value, once that is known to be there.
-    pub offset: u32,
-    pub optional: bool,
+/// The most outputs a system can have, which is how many the stubs know of.
+pub(crate) const MAX_OUTPUTS: usize = 16;
+
+/// A frame that a system publishes.
+pub(crate) struct Output<'a, 'db> {
+    /// The parameter for it, unless the system returns it.
+    pub name: Option<&'a str>,
+    pub frame: &'a Ty<'db>,
+    /// How many of them one step can write.
+    pub depth: u32,
 }
 
-/// The frames in `returns`, or why a system cannot return it.
-pub(crate) fn outputs<'db>(
+/// What the system `signature` publishes, in order.
+pub(crate) fn outputs<'a, 'db>(
     db: &'db dyn Database,
-    returns: &Ty<'db>,
-) -> Result<Vec<Output<'db>>, String> {
-    let returns = match returns {
-        Ty::Option(inner) => inner,
-        ty => ty,
-    };
-    let def = match returns {
-        Ty::None | Ty::Error => return Ok(Vec::new()),
-        ty if is_frame(db, ty) => {
-            return Ok(vec![Output {
-                name: None,
-                frame: ty.clone(),
-                offset: 0,
-                optional: false,
-            }]);
-        }
-        Ty::Struct(def) if class(db, *def).kind == ClassKind::Dataclass => *def,
-        _ => {
-            return Err("a system returns a `Frame`, a dataclass of them, or nothing".into());
-        }
-    };
-    let (name, fields) = (def.name(db), &class(db, def).fields);
-    if fields.is_empty() || fields.len() > MAX_OUTPUTS {
-        return Err(format!(
-            "a system has 1 to {MAX_OUTPUTS} outputs, and `{name}` has {} fields",
-            fields.len()
-        ));
-    }
-    let offsets = &layout(db, def).offsets;
-    let mut all = Vec::with_capacity(fields.len());
-    for (field, offset) in fields.iter().zip(offsets) {
-        if field.ty == Ty::Error {
-            continue;
-        }
-        if !is_frame(db, &field.ty) {
-            return Err(format!(
-                "each output is a `Frame` or a `Frame | None`, and `{name}.{}` is a `{}`",
-                field.name,
-                field.ty.display(db)
-            ));
-        }
-        if matches!(field.name.as_str(), "log" | "status") {
-            return Err(format!(
-                "`{name}.{}` has the name of a port that metor adds",
-                field.name
-            ));
-        }
-        let (frame, optional) = match &field.ty {
-            Ty::Option(inner) => ((**inner).clone(), true),
-            ty => (ty.clone(), false),
+    signature: &'a Signature<'db>,
+) -> Vec<Output<'a, 'db>> {
+    let params = signature.params.iter().filter_map(|param| {
+        let Ty::Output(frame, depth) = &param.ty else {
+            return None;
         };
-        all.push(Output {
-            name: Some(field.name.clone()),
+        Some(Output {
+            name: Some(&param.name),
             frame,
-            offset: *offset,
-            optional,
-        });
-    }
-    Ok(all)
+            depth: depth.known()?,
+        })
+    });
+    let returned = is_frame(db, &signature.returns).then_some(Output {
+        name: None,
+        frame: match &signature.returns {
+            Ty::Option(inner) => inner,
+            ty => ty,
+        },
+        depth: 1,
+    });
+    params.chain(returned).collect()
 }
 
 /// Why a frame, a parameter, or other memory Rust reads cannot hold a `ty`.
@@ -983,9 +994,12 @@ fn unshareable<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Option<String> {
         Ty::Int(Int::Usize) => Some("`usize` has no fixed size; use `u32` or `u64`".into()),
         Ty::Array(element, _) => unshareable(db, element),
         Ty::Option(_) => Some("a frame cannot hold an optional value".into()),
-        Ty::Union(_) | Ty::FixedList(..) | Ty::Tuple(_) | Ty::Slice(_) | Ty::Str => {
-            Some(format!("a frame cannot hold a `{}` yet", ty.display(db)))
-        }
+        Ty::Union(_)
+        | Ty::FixedList(..)
+        | Ty::Output(..)
+        | Ty::Tuple(_)
+        | Ty::Slice(_)
+        | Ty::Str => Some(format!("a frame cannot hold a `{}` yet", ty.display(db))),
         Ty::Struct(def) if class(db, *def).kind == ClassKind::State => {
             Some("a `State` cannot be shared".into())
         }
@@ -1255,6 +1269,11 @@ pub(crate) fn list_items(element: Size) -> u32 {
     4_u32.next_multiple_of(element.align)
 }
 
+/// Where an `Output`'s frames start, after its two counts.
+pub(crate) fn output_frames(frame: Size) -> u32 {
+    8_u32.next_multiple_of(frame.align)
+}
+
 /// Where a union's tag is: after its largest member. It holds the index of the
 /// class that is there.
 pub(crate) fn union_tag<'db>(db: &'db dyn Database, all: &[Ty<'db>]) -> u32 {
@@ -1325,14 +1344,16 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
                 align: inner.align,
             }
         }
-        Ty::FixedList(element, len) => {
+        Ty::FixedList(element, len) | Ty::Output(element, len) => {
             let element = checked_size(db, element)?;
             let align = element.align.max(4);
             let count = len.known().unwrap_or(1);
             let room = check_mul(element.size, count)?;
-            let raw = list_items(element)
-                .checked_add(room)
-                .ok_or(SizeError::TooLarge)?;
+            let first = match ty {
+                Ty::Output(..) => output_frames(element),
+                _ => list_items(element),
+            };
+            let raw = first.checked_add(room).ok_or(SizeError::TooLarge)?;
             Size {
                 size: check_pad(raw, align)?,
                 align,
@@ -1546,6 +1567,11 @@ impl<'db> Matcher<'_, 'db> {
                         self.ty(element, e);
                         self.size(len, n);
                     }
+                    ("Output", [frame], Ty::Output(f, Dim::Known(1))) => self.ty(frame, f),
+                    ("Output", [frame, depth], Ty::Output(f, n)) => {
+                        self.ty(frame, f);
+                        self.size(depth, n);
+                    }
                     ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
                     ("Slice", [element], Ty::Array(e, dims)) => {
                         self.ty(element, &Ty::row(e, dims));
@@ -1584,6 +1610,7 @@ pub(crate) fn weight(arg: &GenericArg<'_>) -> usize {
             Ty::Array(inner, _)
             | Ty::Option(inner)
             | Ty::FixedList(inner, _)
+            | Ty::Output(inner, _)
             | Ty::Slice(inner) => of(inner),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().map(of).sum(),
             _ => 0,

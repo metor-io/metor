@@ -13,7 +13,7 @@ mod tests;
 mod value;
 
 use libloading::Library;
-use metor_lang::manifest::{MAX_OUTPUTS, Manifest, SECTION, System, VERSION};
+use metor_lang::manifest::{Manifest, SECTION, System, VERSION};
 use std::sync::Arc;
 use wasmi::{
     Instance as WasmInstance, Memory, Store, StoreLimits, TypedFunc, WasmParams, WasmResults,
@@ -25,7 +25,7 @@ use crate::dl::{InstanceRings, PackError};
 use crate::fn_system::LOG_PORT;
 use crate::pack::def::{Instance, PackDef, PackSystemDef};
 use crate::port::Output;
-use crate::system::SystemDef;
+use crate::system::{PortDef, SystemDef};
 
 use self::frame::PortFrame;
 use self::logs::Logs;
@@ -208,18 +208,14 @@ fn unknown(ty: &str) -> String {
     format!("the pack has no system `{ty}`")
 }
 
-/// Lists a system's ports: its inputs, the frames it returns, and `log`.
+/// Lists a system's ports: its inputs, its outputs, and `log`.
 fn system_def(system: &System, cx: &DefCx<'_>) -> Result<SystemDef, WasmError> {
     let inputs = system.inputs.iter().map(|input| {
         let frame = PortFrame::new(&input.frame)?;
         Ok(frame.port(cx, &input.name))
     });
     let inputs = inputs.collect::<Result<_, WasmError>>()?;
-    if system.outputs.len() > MAX_OUTPUTS {
-        let message = format!("system `{}` has too many outputs", system.name);
-        return Err(WasmError::Manifest(message));
-    }
-    let mut outputs = Vec::<crate::system::PortDef>::with_capacity(system.outputs.len() + 1);
+    let mut outputs = Vec::<PortDef>::with_capacity(system.outputs.len() + 1);
     for output in &system.outputs {
         let frame = PortFrame::new(&output.frame)?;
         let name = output.name.as_deref().unwrap_or(frame.record());
@@ -228,7 +224,14 @@ fn system_def(system: &System, cx: &DefCx<'_>) -> Result<SystemDef, WasmError> {
             let message = format!("output `{name}` has an invalid, reserved, or repeated name");
             return Err(WasmError::Manifest(message));
         }
-        outputs.push(frame.port(cx, name));
+        if output.depth == 0 {
+            let message = format!("output `{name}` has no room for a frame");
+            return Err(WasmError::Manifest(message));
+        }
+        outputs.push(PortDef {
+            depth: output.depth as usize,
+            ..frame.port(cx, name)
+        });
     }
     outputs.push(Output::<metor_proto_wkt::LogEvent>::def(cx, LOG_PORT));
     Ok(SystemDef {
