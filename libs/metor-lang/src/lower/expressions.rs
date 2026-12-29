@@ -588,19 +588,15 @@ impl<'db> Lower<'db> {
 
     /// The type of `e`, a literal or a list, if its literals are `element`s.
     pub(super) fn bare_type(&mut self, e: &syntax::Expr, element: &Ty<'db>) -> Option<Ty<'db>> {
-        let (part, len) = match &e.kind {
+        let part = match &e.kind {
             _ if self.is_literal(e) => return Some(element.clone()),
             ExprKind::Neg(inner) if is_list(inner) => return self.bare_type(inner, element),
-            ExprKind::List(parts) => (parts.first()?, u32::try_from(parts.len()).ok()?),
-            ExprKind::Binary(BinaryOp::Mul, list, times) if is_list(list) => {
+            ExprKind::List(parts) => parts.first()?,
+            ExprKind::Binary(BinaryOp::Mul, list, _) if is_list(list) => {
                 let ExprKind::List(parts) = &list.kind else {
                     return None;
                 };
-                let times = self.attempt(|l| l.scalar(times, &USIZE_TY));
-                let M::Int(times @ 1..) = *times.kind else {
-                    return None;
-                };
-                (parts.first()?, u32::try_from(times).ok()?)
+                parts.first()?
             }
             _ => {
                 let ty = self.probe(e);
@@ -610,11 +606,24 @@ impl<'db> Lower<'db> {
                 return stored.then_some(ty);
             }
         };
-        let len = Dim::Known(len);
-        Some(match self.bare_type(part, element)? {
-            Ty::Array(element, dims) => Ty::Array(element, [vec![len], dims].concat()),
-            part => Ty::Array(Box::new(part), vec![len]),
-        })
+        let len = self.list_len(e).filter(|len| *len > 0)?;
+        Some(array_of(len, self.bare_type(part, element)?))
+    }
+
+    /// How many parts `e` has, which is written as a list, if that is known.
+    pub(super) fn list_len(&mut self, e: &syntax::Expr) -> Option<u32> {
+        match &e.kind {
+            ExprKind::Neg(inner) => self.list_len(inner),
+            ExprKind::List(parts) => u32::try_from(parts.len()).ok(),
+            ExprKind::Binary(BinaryOp::Mul, _, times) => {
+                let times = self.attempt(|l| l.scalar(times, &USIZE_TY));
+                match *times.kind {
+                    M::Int(times) => u32::try_from(times).ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Lowers a list that nothing gives a type.
@@ -1227,6 +1236,15 @@ fn fold_int(op: Op, a: i128, b: i128) -> Option<i128> {
         Op::Shl => a.checked_mul(1 << b),
         Op::Shr => Some(a >> b),
         Op::Div | Op::Min | Op::Max => None,
+    }
+}
+
+/// An array of `len` parts, each of which can be an array too.
+pub(super) fn array_of<'db>(len: u32, part: Ty<'db>) -> Ty<'db> {
+    let len = Dim::Known(len);
+    match part {
+        Ty::Array(element, dims) => Ty::Array(element, [vec![len], dims].concat()),
+        part => Ty::Array(Box::new(part), vec![len]),
     }
 }
 

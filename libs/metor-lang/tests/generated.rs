@@ -765,7 +765,19 @@ impl Generator {
             }
             8 => {
                 if let Some(place) = self.place() {
-                    let line = match self.random.below(10) {
+                    let line = match self.random.below(11) {
+                        10 => {
+                            // Over itself, either way.
+                            let n = self.random.below(3);
+                            let (from, to) =
+                                (format!("{n}:"), format!(":len({place}.items) - {n}"));
+                            let (to, from) = if self.random.chance(50) {
+                                (to, from)
+                            } else {
+                                (from, to)
+                            };
+                            format!("{place}.items[{to}] = {place}.items[{from}]")
+                        }
                         6 => {
                             let index = self.expr(Int, 1);
                             format!("{place}.items[usize({index} & 3)] = {}", self.expr(Int, 1))
@@ -806,7 +818,14 @@ impl Generator {
             }
             10 if self.random.chance(50) => {
                 if let Some(trio) = self.var(Trio) {
-                    let line = match self.random.below(4) {
+                    let line = match self.random.below(8) {
+                        4 => format!("{trio}[1:] = {trio}[:2]"),
+                        5 => format!("{trio}[:] = {}", self.expr(Trio, 1)),
+                        6 => format!("{trio}[:2] = [{}, {trio}[2]]", self.expr(Int, 1)),
+                        7 => match self.var(View) {
+                            Some(view) => format!("{trio}[:len({view}[:1])] = {view}[:1]"),
+                            None => format!("{trio}[:2] = {trio}[1:]"),
+                        },
                         0 => format!("{trio}[{}] = {}", self.random.below(3), self.expr(Int, 1)),
                         1 => format!("{trio} += {}", self.expr(Trio, 1)),
                         2 => format!("{trio} = [{}, 4, {trio}[0]]", self.expr(Int, 1)),

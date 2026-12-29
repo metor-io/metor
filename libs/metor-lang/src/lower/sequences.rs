@@ -6,6 +6,33 @@ use crate::mir::{Expr, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
 use crate::types::{Int, Ty, is_host_made, list_items};
 
+/// `base[from:to]`, as it is written.
+#[derive(Clone, Copy)]
+pub(super) struct SliceOf<'a> {
+    base: &'a syntax::Expr,
+    from: Option<&'a syntax::Expr>,
+    to: Option<&'a syntax::Expr>,
+    /// Of what is between the brackets.
+    span: Span,
+}
+
+impl<'a> SliceOf<'a> {
+    pub(super) fn new(e: &'a syntax::Expr) -> Option<Self> {
+        let ExprKind::Index(base, index) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Slice(from, to) = &index.kind else {
+            return None;
+        };
+        Some(SliceOf {
+            base,
+            from: from.as_deref(),
+            to: to.as_deref(),
+            span: index.span,
+        })
+    }
+}
+
 enum SliceBound {
     FromStart(Expr),
     FromEnd(u32),
@@ -273,21 +300,57 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `base[from:to]`.
-    pub(super) fn slice(
-        &mut self,
-        base: &syntax::Expr,
-        from: Option<&syntax::Expr>,
-        to: Option<&syntax::Expr>,
-        span: Span,
-    ) -> Value<'db> {
+    pub(super) fn slice(&mut self, slice: SliceOf<'_>) -> Value<'db> {
         let before = self.events.len();
-        let base_value = self.loc(base).value;
-        if base_value.ty == Ty::Error {
-            return base_value;
+        let value = self.loc(slice.base).value;
+        self.slice_of(value, slice, before)
+    }
+
+    /// Lowers `base[from:to]` as something to assign to. Returns its type, the
+    /// elements, and what they are part of.
+    pub(super) fn slice_to_change(
+        &mut self,
+        slice: SliceOf<'_>,
+    ) -> Option<(Ty<'db>, View, Option<Path>)> {
+        let SliceOf { base, .. } = slice;
+        let before = self.events.len();
+        let mut loc = self.loc(base);
+        if loc.value.ty.is_text() {
+            self.error(base.span, "text cannot be changed in place");
+            return None;
         }
-        let name = base_value.ty.display(self.db);
-        let Some((ty, mut view)) = self.view_all(base_value, base.span, before) else {
-            return self.error(base.span, format!("a `{name}` cannot be sliced"));
+        if let Kind::View(_) = loc.value.kind {
+            loc.access = Access::View;
+        }
+        let (refusal, path) = (self.refusal(&loc), loc.value.path.clone());
+        let value = self.slice_of(loc.value, slice, before);
+        let (Ty::Slice(element), Kind::View(view)) = (&value.ty, value.kind) else {
+            return None;
+        };
+        if let Some(reason) = refusal {
+            self.error(base.span, reason);
+            return None;
+        }
+        if !element.is_copy(self.db) {
+            let name = element.display(self.db);
+            let message = format!("a `{name}` is not Copy, so assign one element at a time");
+            self.error(base.span, message);
+            return None;
+        }
+        Some((value.ty, view, path))
+    }
+
+    /// Lowers a slice of `base`, which `slice.base` was lowered to. `before` is
+    /// as in [`view_all`](Self::view_all).
+    fn slice_of(&mut self, base: Value<'db>, slice: SliceOf<'_>, before: usize) -> Value<'db> {
+        if base.ty == Ty::Error {
+            return base;
+        }
+        let SliceOf { from, to, span, .. } = slice;
+        let base_span = slice.base.span;
+        let name = base.ty.display(self.db);
+        let Some((ty, mut view)) = self.view_all(base, base_span, before) else {
+            return self.error(base_span, format!("a `{name}` cannot be sliced"));
         };
         let stride = self.stride(&ty);
         // Counted from the start, or else from the end.
@@ -729,7 +792,7 @@ impl<'db> Lower<'db> {
     }
 }
 
-fn bytes(count: &Expr, stride: u32) -> Expr {
+pub(super) fn bytes(count: &Expr, stride: u32) -> Expr {
     match (stride, &*count.kind) {
         (1, _) => count.clone(),
         (_, M::Int(c)) => match u32::try_from(*c).ok().and_then(|c| c.checked_mul(stride)) {

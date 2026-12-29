@@ -117,6 +117,15 @@ class Items(list):
         return list.__getitem__(self, at)
 
 
+def put(items, at, value):
+    if not isinstance(at, slice):
+        items[at]
+        return list.__setitem__(items, at, convert(items.item, value))
+    if len(items[at]) != len(value):
+        raise Trap("a slice keeps its length")
+    list.__setitem__(items, at, [convert(items.item, x) for x in value])
+
+
 class Slice(Items):
     __class_getitem__ = classmethod(types.GenericAlias)
 
@@ -128,8 +137,7 @@ class FixedList(Items):
     item = room = None
 
     def __setitem__(self, at, value):
-        self[at]
-        list.__setitem__(self, at, convert(self.item, value))
+        put(self, at, value)
 
     def append(self, value):
         if len(self) == self.room:
@@ -158,8 +166,7 @@ class Array(Items):
     is_copy = True
 
     def __setitem__(self, at, value):
-        self[at]
-        list.__setitem__(self, at, convert(self.item, value))
+        put(self, at, value)
 
 
 def listed(*items):

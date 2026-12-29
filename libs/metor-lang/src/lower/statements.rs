@@ -1,6 +1,8 @@
 //! Lowers statements.
 
 use super::arrays::element_of;
+use super::expressions::{array_of, is_list};
+use super::sequences::{SliceOf, bytes, compare};
 use super::*;
 
 /// Statements.
@@ -171,7 +173,14 @@ impl<'db> Lower<'db> {
                 return self.unpack(targets, all, value.span);
             }
             _ => {
-                return self.assign_place(target, |l, _, ty| l.value_for(value, ty), value.span);
+                let into_slice = SliceOf::new(target).is_some();
+                let lower = |l: &mut Self, ty: &Ty<'db>| match ty {
+                    Ty::Slice(element) if into_slice && is_list(value) => {
+                        l.list_for(value, element)
+                    }
+                    _ => l.value_for(value, ty),
+                };
+                return self.assign_part(target, lower, value.span);
             }
         };
         let declared = ty.map(|ty| self.type_of(ty));
@@ -230,6 +239,11 @@ impl<'db> Lower<'db> {
             );
             let result = self.binary_values(op, left, right, span, None, None);
             self.set(name, target.span, None, result, span);
+            return;
+        }
+        if SliceOf::new(target).is_some() {
+            let message = format!("`{}=` does not work on a slice", op.symbol());
+            self.error(target.span, message);
             return;
         }
         if let Some(field) = self.init_field(target)
@@ -312,8 +326,96 @@ impl<'db> Lower<'db> {
             match &target.kind {
                 ExprKind::Name(name) => self.set(name, target.span, None, part, span),
                 ExprKind::Tuple(targets) => self.unpack(targets, part, span),
-                _ => self.assign_place(target, |_, _, _| part, span),
+                _ => self.assign_part(target, |_, _| part, span),
             }
+        }
+    }
+
+    /// Reports a call in what is assigned to, which is part of `path`.
+    fn refuse_call(&mut self, path: Option<&Path>, span: Span) {
+        let message = if path.is_some_and(|path| self.lent.contains(&path.root)) {
+            "call this first, as in `x = borrow(..)`"
+        } else {
+            "call this first, in its own statement"
+        };
+        self.error(span, message);
+    }
+
+    /// Assigns to `base[from:to]`, which keeps its length. What is assigned may
+    /// be part of `base` as well, and is then read before any of it changes.
+    fn assign_slice(
+        &mut self,
+        target: &syntax::Expr,
+        slice: SliceOf<'_>,
+        value: impl FnOnce(&mut Self, &Ty<'db>) -> Value<'db>,
+        span: Span,
+    ) {
+        // Its type is needed first, but it is worked out after the value.
+        let effects = self.effects;
+        let (found, code) = self.aside(|l| l.slice_to_change(slice));
+        let Some((ty, to, path)) = found else {
+            return;
+        };
+        if self.effects != effects {
+            return self.refuse_call(path.as_ref(), target.span);
+        }
+        let before = self.events.len();
+        let value = value(self, &ty);
+        let Some(from) = self.coerce_at(value, &ty, span, before) else {
+            return;
+        };
+        self.append(code);
+        let same = compare(CompareOp::Eq, &from.len, &to.len);
+        match (&*same.kind, &*from.len.kind, &*to.len.kind) {
+            (M::Bool(true), ..) => {}
+            (M::Bool(false), M::Int(from), M::Int(to)) => {
+                let message = format!("this slice holds {to}, and this has {from}");
+                self.error(span, message);
+                return;
+            }
+            _ => self.out.push(Stmt::Assert(same)),
+        }
+        let size = bytes(&to.len, self.stride(&ty));
+        self.out.push(Stmt::Move {
+            to: to.at,
+            from: from.at,
+            size,
+        });
+        self.events.push(Event::Read(Path::root(from.root), span));
+        if let Some(path) = path {
+            let change = Event::Mutate(path.clone().element(), target.span);
+            self.events.push(change);
+            if matches!(&ty, Ty::Slice(element) if element.borrows(self.db)) {
+                self.gain(&path, &[self.within(from.root)], span);
+            }
+        }
+    }
+
+    /// Lowers a list whose parts go in a slice of `element`s.
+    fn list_for(&mut self, list: &syntax::Expr, element: &Ty<'db>) -> Value<'db> {
+        match self.list_len(list) {
+            Some(0) => {
+                let message = "a slice keeps its length, so this cannot remove what is in it";
+                self.error(list.span, message)
+            }
+            Some(len) => {
+                let ty = array_of(len, element.clone());
+                self.value(list, Some(&ty), None)
+            }
+            None => self.error(list.span, "how long this is must be known when compiling"),
+        }
+    }
+
+    /// Assigns to a field, an element, or a slice.
+    fn assign_part(
+        &mut self,
+        target: &syntax::Expr,
+        value: impl FnOnce(&mut Self, &Ty<'db>) -> Value<'db>,
+        span: Span,
+    ) {
+        match SliceOf::new(target) {
+            Some(slice) => self.assign_slice(target, slice, value, span),
+            None => self.assign_place(target, |l, _, ty| value(l, ty), span),
         }
     }
 
@@ -333,13 +435,7 @@ impl<'db> Lower<'db> {
             self.flow.fields.remove(&field);
         }
         if self.effects != effects {
-            let root = loc.value.path.as_ref().map(|path| path.root);
-            let message = if root.is_some_and(|root| self.lent.contains(&root)) {
-                "call this first, as in `x = borrow(..)`"
-            } else {
-                "call this first, in its own statement"
-            };
-            self.error(target.span, message);
+            self.refuse_call(loc.value.path.as_ref(), target.span);
         }
         if let Some(reason) = self.refusal(&loc) {
             self.error(target.span, reason);

@@ -1308,8 +1308,8 @@ impl<'db> Lower<'db> {
                 return self.field(base, name, e.span);
             }
             ExprKind::Index(base, index) => {
-                if let ExprKind::Slice(from, to) = &index.kind {
-                    let value = self.slice(base, from.as_deref(), to.as_deref(), index.span);
+                if let Some(slice) = sequences::SliceOf::new(e) {
+                    let value = self.slice(slice);
                     let access = Access::View;
                     return Loc { value, access };
                 }

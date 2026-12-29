@@ -65,6 +65,7 @@ class MessageId:
 - A union of structs is a tagged union, taken apart with `match`. `T | None` is the optional type.
 - A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
 - `Slice[T]` views any number of elements, `FixedList[T, Literal[N]]` holds up to `N` inline, and `xs[a:b]` is a slice. A range that is out of order or past the end traps, where Python would clamp it.
+- `xs[a:b] = ys` assigns to a slice of an `Array`, or of what is in a `FixedList`. It keeps its length, so `ys` must have as many elements: another number is an error if both are known when compiling, and otherwise traps, where a Python list would grow or shrink. `ys` is anything that a `Slice` can view, or a list, and can be part of `xs`: `xs[:-1] = xs[1:]` moves each element down by one. The elements must be `Copy`. One value does not fill a slice, so write `[0.0] * 3`, and `+=` does not work on one. A `Slice` itself stays read-only.
 - `xs[-1]` is the last element, and `xs[-4:]` the last four. Only a constant can count from the end. Any other index is a `usize`, so a sum that went wrong cannot quietly read the wrong end.
 - `range(start, stop, step)` counts in the type of its bounds. Literals alone count in `usize`, so that they can index, or in `i64` if a bound is negative. The step is a constant other than 0. The bounds are worked out once, and a count never wraps.
 - `for i, x in enumerate(xs)` and `for x, y in zip(xs, ys)` work in a `for` only. `zip` ends with the shortest.
