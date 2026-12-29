@@ -450,6 +450,24 @@ fn test_states_can_be_generic() {
     });
 }
 
+/// The host keeps what the nodes that a system calls remember, and starts it
+/// again for each run.
+#[test]
+fn test_nodes_remember() {
+    each_pack(|pack| {
+        let pack = || {
+            record(
+                pipeline("changes", &[("source", "imu")], json!({})),
+                pack(),
+                3,
+            )
+            .1
+        };
+        assert_eq!(samples(&pack()), [0.0, 11.0, 12.0]);
+        assert_eq!(samples(&pack()), [0.0, 11.0, 12.0]);
+    });
+}
+
 /// The host stamps a frame that the system did not.
 #[test]
 fn test_unstamped_frames_get_the_time() {
@@ -527,6 +545,7 @@ fn test_descriptor_describes_params() {
                 "stamps",
                 "smooth",
                 "smoother",
+                "changes",
             ]
         );
         assert_eq!(

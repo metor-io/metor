@@ -2,7 +2,7 @@
 
 from typing import Literal, dataclass_transform
 
-system = export("system")
+system = export("system", node=True)
 
 
 @dataclass_transform(kw_only_default=True)

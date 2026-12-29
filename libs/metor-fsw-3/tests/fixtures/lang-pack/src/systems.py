@@ -2,6 +2,7 @@ from typing import Literal
 
 from frames import Imu, Mixed, Phase, Point
 from metor.fsw import Input, Output, State, system
+from metor.nodes import delta
 
 
 class Total(State):
@@ -209,3 +210,11 @@ def smooth(state: mut[Mean[Literal[2]]], *, imu: Imu) -> Imu:
 def smoother(state: mut[Mean[Literal[4]]], *, imu: Imu) -> Imu:
     """Averages the last four samples."""
     return Imu(sample=state.add(imu.sample))
+
+
+@system
+def changes(state: mut[Total], *, imu: Imu, scale: f64 = 10.0) -> Imu:
+    """Adds up how much its input changes, and how much that does."""
+    change = delta(imu.sample)
+    state.sum += change + delta(change) * scale
+    return Imu(sample=state.sum)

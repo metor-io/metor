@@ -227,6 +227,7 @@ pub fn lang_module() -> &'static [u8] {
     BUILT.get_or_init(|| {
         let mut compiler = metor_lang::Compiler::default();
         compiler.set_file("metor.fsw", include_str!("../../src/wasm/lang/fsw.py"));
+        compiler.set_file(metor_lang::NODES.0, metor_lang::NODES.1);
         for name in ["frames", "systems"] {
             let path = lang_fixture_dir().join("src").join(name);
             let text = std::fs::read_to_string(path.with_extension("py")).expect("reads");

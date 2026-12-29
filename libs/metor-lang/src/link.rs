@@ -19,7 +19,7 @@ use crate::mir::Callee;
 use crate::syntax::Error;
 use crate::wasm::{
     CALL_GAP, Code, LOG, STACK_GUARD, STACK_SIZE, Type, code, default_fields_code,
-    default_params_code, record_code,
+    default_memory_code, default_params_code, record_code,
 };
 
 /// Where libraries' data starts, after the log.
@@ -59,6 +59,7 @@ fn link_files(db: &dyn Database, files: &[SourceFile]) -> Linked {
             EntryCode::Function(instance) => linker.callee(db, Callee::Def(instance)),
             EntryCode::Defaults(of) => linker.code(default_params_code(db, of), of.def(db)),
             EntryCode::Fields(of) => linker.code(default_fields_code(db, of), of.def(db)),
+            EntryCode::Memory(of) => linker.code(default_memory_code(db, of), of.def(db)),
         };
         let exports = &mut linker.exports;
         exports.export(&entry.name, ExportKind::Func, index);

@@ -6,6 +6,7 @@ use super::{Kind, Loc, Lower, Receiver, U8_TY, USIZE, VIEW_LEN, Value, View, pay
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Expr, Local, Note, Place, Scalar, Stmt};
+use crate::node;
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
     Dim, F64, Field, Lends, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused,
@@ -22,26 +23,26 @@ struct Slot<'a> {
 
 /// An argument ready to pass, together with its type if it is a place that the
 /// callee must see as a copy (so later mutations snapshot it).
-struct PassedArg<'db> {
+pub(super) struct PassedArg<'db> {
     arg: Arg,
     copy_ty: Option<Ty<'db>>,
 }
 
 impl<'db> PassedArg<'db> {
-    fn direct(arg: Arg) -> Self {
+    pub(super) fn direct(arg: Arg) -> Self {
         Self { arg, copy_ty: None }
     }
 }
 
 /// A call being lowered.
-struct Call<'a, 'db> {
-    name: &'db str,
+pub(super) struct Call<'a, 'db> {
+    pub(super) name: &'db str,
     returns: &'a Ty<'db>,
     /// Lends what it returns, which can then only be in a `mut` argument.
     lends: bool,
     /// Has a `mut` parameter.
     changes: bool,
-    passed: Vec<PassedArg<'db>>,
+    pub(super) passed: Vec<PassedArg<'db>>,
     /// What to lend to `mut` parameters, and to which views.
     mutable: Vec<(u32, Path, Span)>,
     /// Views that the call uses.
@@ -397,6 +398,7 @@ impl<'db> Lower<'db> {
             }
         }
         self.pass_all(&mut call, instance, params, args, span);
+        self.pass_memory(&mut call, instance, span);
         self.finish_args(&mut call, span);
         let ty = sig.returns.clone();
         let result = match ty {
@@ -531,6 +533,12 @@ impl<'db> Lower<'db> {
             if bound.is_none()
                 && let Some(default) = &param.default
             {
+                if param.mode == Mode::Mut && node::is_node(self.db, def) {
+                    if let Some(place) = self.slot(call, callee, Some(idx), span) {
+                        passed.push((idx + 1, PassedArg::direct(Arg::Address(place))));
+                    }
+                    continue;
+                }
                 if self.expanding.contains(&def) {
                     self.error(
                         span,

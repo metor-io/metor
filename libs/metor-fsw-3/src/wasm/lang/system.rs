@@ -33,6 +33,8 @@ pub(crate) struct System {
     /// What each of its arguments is, in order.
     pub args: Vec<Arg>,
     pub state: Option<State>,
+    /// What the nodes that it calls remember.
+    pub memory: Option<Memory>,
     pub inputs: Vec<Input>,
     /// What it takes as outputs, or the frame it returns.
     pub outputs: Vec<Output>,
@@ -47,6 +49,15 @@ pub(crate) enum Arg {
     Input(usize),
     Output(usize),
     Param(usize),
+    /// Comes last.
+    Memory,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Memory {
+    pub size: u32,
+    /// The function that fills it in, given its address.
+    pub constructor: String,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +162,7 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
         doc: function.doc.clone(),
         args: Vec::with_capacity(function.params.len()),
         state: None,
+        memory: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
         params: Block::default(),
@@ -242,6 +254,13 @@ fn read(manifest: &Manifest, function: &Function) -> Result<System, Refusal> {
             Arg::Param(params.len() - 1)
         };
         system.args.push(arg);
+    }
+    if let Some(memory) = &function.memory {
+        system.memory = Some(Memory {
+            size: memory.size,
+            constructor: memory.constructor.clone(),
+        });
+        system.args.push(Arg::Memory);
     }
     if let Some(state) = &system.state {
         let taken = state.params.fields.iter();

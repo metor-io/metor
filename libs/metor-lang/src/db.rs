@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use salsa::{Database, SalsaValue};
 
 use crate::library::Library;
+use crate::node::is_node_decorator;
 use crate::syntax::{self, Arg, Decorator, Error, ExprKind, Head, Import, Span, Stmt, TypeParam};
 use crate::types::{Dim, Ty};
 
@@ -267,22 +268,31 @@ pub fn resolve<'db>(db: &'db dyn Database, file: SourceFile, name: String) -> Op
     resolve_local(db, file, name)
 }
 
-/// The tag in `name = export("tag")`, by which a host's module names its own
-/// `@export`.
-pub(crate) fn decorator_tag(head: &Head) -> Option<&str> {
+/// What `name = export("tag")` says, by which a host's module names its own
+/// `@export`. With `node=True`, what it marks is a `@node` too.
+pub(crate) fn host_decorator(head: &Head) -> Option<Export> {
     let Head::Const { value, .. } = head else {
         return None;
     };
-    match &value.kind {
-        ExprKind::Call(func, args) if func.kind == ExprKind::Name("export".into()) => {
-            match &args[..] {
-                [Arg { name: None, value }] => match &value.kind {
-                    ExprKind::Str(tag) => Some(tag),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
+    let ExprKind::Call(func, args) = &value.kind else {
+        return None;
+    };
+    if func.kind != ExprKind::Name("export".into()) {
+        return None;
+    }
+    let (tag, node) = match &args[..] {
+        [tag] => (tag, false),
+        [tag, Arg { name, value }] if name.as_deref() == Some("node") => match value.kind {
+            ExprKind::Bool(node) => (tag, node),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (&tag.name, &tag.value.kind) {
+        (None, ExprKind::Str(tag)) => Some(Export {
+            tag: Some(tag.clone()),
+            node,
+        }),
         _ => None,
     }
 }
@@ -291,16 +301,17 @@ pub(crate) fn decorator_tag(head: &Head) -> Option<&str> {
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) struct Export {
     pub tag: Option<String>,
+    /// Whether it makes the function a node.
+    pub node: bool,
 }
 
 /// Resolves export metadata for `decorator`, or `None` if it is not an export decorator.
 fn exported_with(db: &dyn Database, file: SourceFile, decorator: &Decorator) -> Option<Export> {
     match resolve(db, file, decorator.name.clone()) {
-        Some(def) => decorator_tag(def.head(db)).map(|tag| Export {
-            tag: Some(tag.into()),
-        }),
+        Some(def) => host_decorator(def.head(db)),
         None => (decorator.name == "export").then(|| Export {
             tag: decorator.tag.clone(),
+            node: false,
         }),
     }
 }
@@ -332,10 +343,15 @@ pub(crate) fn export_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Er
             message: message.into(),
         });
     };
-    for (i, decorator) in head.decorators.iter().enumerate() {
-        if exported_with(db, def.file(db), decorator).is_none() {
+    let (mut exported, mut node) = (false, false);
+    for decorator in &head.decorators {
+        if is_node_decorator(db, def.file(db), decorator) {
+            if std::mem::replace(&mut node, true) {
+                error(decorator.span, "this is a node already");
+            }
+        } else if exported_with(db, def.file(db), decorator).is_none() {
             error(decorator.span, "unknown decorator");
-        } else if i > 0 {
+        } else if std::mem::replace(&mut exported, true) {
             error(decorator.span, "this is exported already");
         }
     }

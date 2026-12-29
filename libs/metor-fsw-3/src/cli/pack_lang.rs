@@ -66,6 +66,7 @@ mod lang {
     ) -> Result<Vec<PathBuf>, PackDevError> {
         let mut compiler = Compiler::default();
         compiler.set_file("metor.fsw", include_str!("../wasm/lang/fsw.py"));
+        compiler.set_file(metor_lang::NODES.0, metor_lang::NODES.1);
         for (name, library) in &config.libraries {
             let path = match library {
                 ExternLibrary::Module(path) => path.clone(),

@@ -671,6 +671,9 @@ impl AstBuilder {
                     self.error(decorator, message);
                 }
                 (Some("export"), true) => self.error(decorator, "a method cannot be exported"),
+                (Some("node"), true) => {
+                    self.error(decorator, "a method cannot be a node; `self` can remember");
+                }
                 (Some(name), false) => decorators.push(Decorator {
                     name: name.into(),
                     tag: None,

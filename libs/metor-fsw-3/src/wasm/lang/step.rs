@@ -227,6 +227,11 @@ impl<M: Machine> LangStep<M> {
                 construct(&mut guest, state, found, &for_state)?;
             }
         }
+        let mut memory = 0;
+        if let Some(found) = &system.memory {
+            memory = guest.alloc(found.size).map_err(PackError::from)?;
+            guest.fill(&found.constructor, memory)?;
+        }
         let params = alloc_params(&mut guest, &system.name, &system.params)?;
         set_params(&mut guest, &system.params, &for_system, params)?;
         let arg_of = |arg: Arg| system.args.iter().position(|a| *a == arg);
@@ -294,6 +299,7 @@ impl<M: Machine> LangStep<M> {
         }
         let args = system.args.iter().map(|arg| match arg {
             Arg::State => Passed::address(state),
+            Arg::Memory => Passed::address(memory),
             Arg::Now => Passed {
                 at: now,
                 by: By::I64,
@@ -431,6 +437,7 @@ pub(super) fn blocks(
         let args = 1 + state.params.fields.len();
         blocks.extend([state.size, state.params.size, slots(args)?]);
     }
+    blocks.extend(system.memory.iter().map(|memory| memory.size));
     for (i, input) in system.inputs.iter().enumerate() {
         if !input.queue {
             blocks.push(input.frame.size);
@@ -470,7 +477,7 @@ pub(super) fn check_functions(guest: &mut impl Machine, system: &System) -> Resu
         guest.func(&state.constructor, false, &args)?;
     }
     let args = system.args.iter().map(|arg| match arg {
-        Arg::State | Arg::Input(_) | Arg::Output(_) => passed(By::Address),
+        Arg::State | Arg::Memory | Arg::Input(_) | Arg::Output(_) => passed(By::Address),
         Arg::Now => passed(By::I64),
         Arg::Param(i) => field(&system.params.fields[*i]),
     });

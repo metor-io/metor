@@ -1,12 +1,18 @@
 //! Describes functions, classes, and log sites for the manifest.
 
+use std::collections::HashMap;
+
 use salsa::Database;
 
 use crate::compiler::{format_file_name, line_col};
 use crate::db::{Def, GenericArg, Instance, export};
-use crate::lower::default_layout;
-use crate::manifest::{self, ClassArg, Field, Function, Location, LogSite, Param, Type};
+use crate::lower::{default_layout, lower};
+use crate::manifest::{
+    self, ClassArg, Field, Function, Location, LogSite, Memory, MemoryPart, MemoryValue, Param,
+    Type,
+};
 use crate::mir::Site;
+use crate::node;
 use crate::syntax::{Head, Span};
 use crate::types::{
     Class, Mode, Size, Ty, bases, class, enumeration, init, is_quat, layout, signature, size,
@@ -59,7 +65,53 @@ pub(crate) fn function<'db>(db: &'db dyn Database, instance: Instance<'db>) -> F
         defaults_size: defaults.size.size,
         returns: ty(db, returns),
         returns_size: size_of(db, returns).size,
+        memory: node::takes_memory(db, def).then(|| memory(db, instance)),
     }
+}
+
+fn memory<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Memory {
+    let Size { size, align } = node::extent(db, instance).size;
+    Memory {
+        size,
+        align,
+        constructor: format!("{}.memory", instance.def(db).name(db)),
+        parts: memory_parts(db, instance, 0),
+    }
+}
+
+/// Describes the memory of `instance` that starts at `base`.
+fn memory_parts<'db>(db: &'db dyn Database, instance: Instance<'db>, base: u32) -> Vec<MemoryPart> {
+    // How many calls of each function there were, and where the last one is.
+    let mut calls: HashMap<&str, (u32, Span)> = HashMap::new();
+    let slots = lower(db, instance).slots.iter();
+    slots
+        .map(|slot| {
+            let callee = slot.callee.def(db).name(db);
+            let (index, last) = calls.entry(callee).or_insert((0, slot.span));
+            if *last != slot.span {
+                (*index, *last) = (*index + 1, slot.span);
+            }
+            let name = format!("{callee}_{index}");
+            let offset = base + slot.offset;
+            let (name, value) = match slot.param {
+                Some(param) => {
+                    let param = &signature(db, slot.callee).params[param];
+                    let value = MemoryValue::Type(ty(db, &param.ty));
+                    (format!("{name}.{}", param.name), value)
+                }
+                None => {
+                    let parts = memory_parts(db, slot.callee, offset);
+                    (name, MemoryValue::Parts(parts))
+                }
+            };
+            MemoryPart {
+                name,
+                at: location(db, instance.def(db), slot.span),
+                offset,
+                value,
+            }
+        })
+        .collect()
 }
 
 /// Describes how a host makes a class, if it can.
@@ -88,6 +140,7 @@ pub(crate) fn constructor<'db>(db: &'db dyn Database, instance: Instance<'db>) -
         defaults_size: 0,
         returns: Type::None,
         returns_size: 0,
+        memory: None,
     })
 }
 
@@ -98,6 +151,7 @@ fn describe_params<'db>(
 ) -> impl Iterator<Item = Param> {
     let def = instance.def(db);
     let params = &signature(db, instance).params;
+    let is_node = node::is_node(db, def);
     params.iter().map(move |param| {
         let Size { size, align } = size_of(db, &param.ty);
         Param {
@@ -114,6 +168,7 @@ fn describe_params<'db>(
             size,
             align,
             default: None,
+            remembered: is_node && param.mode == Mode::Mut && param.default.is_some(),
         }
     })
 }

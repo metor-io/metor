@@ -7,9 +7,10 @@ use crate::db::{Def, Instance, SourceFile, defs, is_exported};
 use crate::describe;
 use crate::lower::{VIEW_LEN, default_layout};
 #[cfg(any(feature = "native", feature = "verify"))]
-use crate::lower::{default_fields, default_params, lower};
+use crate::lower::{default_fields, default_memory, default_params, lower};
 use crate::manifest;
 use crate::mir::{Arg, Borrow, Callee, Expr, Function, Index, Local, Op, Place, Scalar, Stmt};
+use crate::node;
 use crate::syntax::CompareOp;
 use crate::types::{Ty, init, signature};
 
@@ -36,6 +37,8 @@ pub(crate) enum EntryCode<'db> {
     Defaults(Instance<'db>),
     /// Initializes a class whose fields all have defaults.
     Fields(Instance<'db>),
+    /// Initializes the memory of a node.
+    Memory(Instance<'db>),
 }
 
 #[cfg(any(feature = "native", feature = "verify"))]
@@ -45,6 +48,7 @@ impl<'db> EntryCode<'db> {
             EntryCode::Function(instance) => &lower(db, instance).function,
             EntryCode::Defaults(instance) => default_params(db, instance),
             EntryCode::Fields(instance) => default_fields(db, instance),
+            EntryCode::Memory(instance) => &default_memory(db, instance).function,
         }
     }
 }
@@ -80,7 +84,15 @@ pub(crate) fn entries<'db>(db: &'db dyn Database, files: &[SourceFile]) -> Entri
     for def in exported.filter(|def| is_exported(db, *def)) {
         let instance = Instance::plain(db, def);
         let name = def.name(db);
-        entries.functions.push(describe::function(db, instance));
+        let described = describe::function(db, instance);
+        if let Some(memory) = &described.memory {
+            entries.all.push(Entry {
+                name: memory.constructor.clone(),
+                code: EntryCode::Memory(instance),
+                def,
+            });
+        }
+        entries.functions.push(described);
         entries.all.push(Entry {
             name: name.into(),
             code: EntryCode::Function(instance),
@@ -150,6 +162,11 @@ pub(crate) fn invoke<'db>(
                 None => Arg::Pointer(arg_ptr),
             });
         }
+    }
+    if node::takes_memory(db, instance.def(db)) {
+        let slot = sig.params.len() as u32 * pointer_size;
+        let at = Place::local(args_ptr).offset_by(slot);
+        args.push(Arg::Pointer(load_ptr(&mut body, at)));
     }
     let result_place = Place::local(result_local);
     let scalar_ret = sig.returns.scalar(db).map(|scalar| {

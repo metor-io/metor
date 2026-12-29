@@ -43,6 +43,7 @@ pub fn compiler() -> Compiler {
     let mut compiler = Compiler::default();
     let module = include_str!("../../../metor-fsw-3/src/wasm/lang/fsw.py");
     compiler.set_file("metor.fsw", module);
+    compiler.set_file(metor_lang::NODES.0, metor_lang::NODES.1);
     compiler
 }
 
@@ -372,6 +373,7 @@ pub fn refused(source: &str) -> String {
 pub struct Running {
     system: System,
     state: u32,
+    memory: u32,
     params: u32,
     /// Where each input's sample is, or its `Input`.
     slots: Vec<u32>,
@@ -409,6 +411,12 @@ impl Running {
             );
             host.call(&found.constructor, &args).expect("no trap");
         }
+        let mut memory = 0;
+        if let Some(found) = &system.memory {
+            memory = host.alloc(found.size as usize);
+            let at = Val::I32(memory as i32);
+            host.call(&found.constructor, &[at]).expect("no trap");
+        }
         let params = defaults(host, name, &system.params);
         let slots = system
             .inputs
@@ -425,6 +433,7 @@ impl Running {
             .collect();
         Running {
             state,
+            memory,
             params,
             unread: RefCell::new(vec![Vec::new(); system.inputs.len()]),
             slots,
@@ -478,6 +487,7 @@ impl Running {
         }
         args.extend(self.system.args.iter().map(|arg| match arg {
             Arg::State => pointer(self.state),
+            Arg::Memory => pointer(self.memory),
             Arg::Now => Val::I64(now),
             Arg::Input(i) => pointer(inputs[*i]),
             Arg::Output(i) => pointer(self.outputs[*i]),

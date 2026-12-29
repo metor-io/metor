@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "lang.manifest";
 
 /// Manifest schema version; incremented on breaking ABI or format changes.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Metadata embedded in a compiled module describing what a host can call, the
 /// log buffer, and required native kernels.
@@ -133,6 +133,47 @@ pub struct Function {
     pub returns: Type,
     /// Bytes of the result.
     pub returns_size: u32,
+    /// What it remembers between calls, if it is a node that calls nodes. Its
+    /// address comes after the parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+}
+
+/// What a node remembers. Whoever calls the node keeps it, and passes the same
+/// one each time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct Memory {
+    /// Can be 0, and the function then still takes an address.
+    pub size: u32,
+    pub align: u32,
+    /// The function that fills it in before the first call, given its address.
+    pub constructor: String,
+    pub parts: Vec<MemoryPart>,
+}
+
+/// What a node remembers for one of the calls in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub struct MemoryPart {
+    /// The function that is called, and how many calls of it come before this
+    /// one, as in `delta_0`. If the part is for one parameter, that follows, as
+    /// in `delta_0.state`.
+    pub name: String,
+    /// Where the call is.
+    pub at: Location,
+    /// From the start of the whole memory.
+    pub offset: u32,
+    pub value: MemoryValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "compiler", derive(salsa::SalsaValue))]
+pub enum MemoryValue {
+    /// What a parameter has.
+    Type(Type),
+    /// What the calls in the called function remember.
+    Parts(Vec<MemoryPart>),
 }
 
 /// Where something is in the source, for messages about it.
@@ -169,6 +210,10 @@ pub struct Param {
     pub align: u32,
     /// Where its default is in what `NAME.defaults` fills, if it has one.
     pub default: Option<u32>,
+    /// Whether a node remembers what is in it. The host then uses the default
+    /// for the first call only, and passes the same address each time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remembered: bool,
 }
 
 /// What a function may do with an argument that is passed as an address.

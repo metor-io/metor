@@ -28,6 +28,7 @@ fn compiler() -> Compiler {
     let mut compiler = Compiler::default();
     let module = include_str!("../../../metor-fsw-3/src/wasm/lang/fsw.py");
     compiler.set_file("metor.fsw", module);
+    compiler.set_file(metor_lang::NODES.0, metor_lang::NODES.1);
     compiler
 }
 

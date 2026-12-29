@@ -258,6 +258,7 @@ impl<'db> Lower<'db> {
     pub(super) fn attempt<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let (errors, locals) = (self.errors.len(), self.locals.len());
         let (roots, instances) = (self.roots.len(), self.instances.len());
+        let (slots, extent) = (self.slots.len(), self.extent);
         let (effects, circular, hid) = (self.effects, self.circular, self.hid);
         let flow = self.flow.clone();
         let symbolic_dims = self.symbolic_dims.clone();
@@ -269,6 +270,8 @@ impl<'db> Lower<'db> {
         // Later roots take their numbers.
         self.lent.split_off(&(roots as u32));
         self.instances.truncate(instances);
+        self.slots.truncate(slots);
+        self.extent = extent;
         self.locals.truncate(locals);
         self.errors.truncate(errors);
         value

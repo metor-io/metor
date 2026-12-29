@@ -384,6 +384,31 @@ The manifest then lists `poll` with the tag `task`, its documentation, and its p
 
 For each class that such a function takes, the module also exports `module.Class.__init__`, so that the host can make one: the `__init__` it has, or if every field has a default, one without parameters.
 
+### Nodes
+
+A `@node` is a function that remembers. What it remembers is each `mut` parameter that has a default, which is made once for each call in the source, before the first step:
+
+```python
+@node
+def delta(x: f64, *, state: mut[DeltaState] = DeltaState()) -> f64:
+    last = state.last
+    state.last = x
+    return 0.0 if last is None else x - last
+
+@node
+def difference(x: f64, y: f64) -> f64:
+    return delta(x) - delta(y)  # two memories
+```
+
+- **Only a node can leave the memory out**, because it has room for it. Its own caller keeps that, and so on up to an exported function, whose memory the host keeps. Any function can pass one of its own instead: `delta(x, state=s.dx)`.
+- **A call that is not reached does not advance**, as in the branch of an `if` that is not taken.
+- **A call in a loop has to pass its memory**, since all its rounds would share one.
+- Without `@node`, such a default is made anew each time, as for any other parameter.
+
+The compiler lays the memory out, so it has a fixed size, and nothing is allocated. The manifest says how large it is, what is in it, and which function fills it in. A host's decorator can make its functions nodes, as in `system = export("system", node=True)`.
+
+`metor.nodes` has a few that are often needed: `edge`, `every`, `held_for`, and `delta`. It is an ordinary module that a host can offer, and metor does. [`samples/health.py`](samples/health.py) uses them. [`nodes.md`](nodes.md) has the reasons and all the rules.
+
 ### Systems
 
 metor is such a host. `metor.fsw` is a short module in the dialect, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
@@ -417,6 +442,7 @@ def detumble(
   `drain()` reads all the unread samples, as a `Slice[T]` that stays until the step ends. `latest()` returns a copy of the newest unread one, or `None`, and skips those before it. As in Rust, it leaves that one unread, so it returns it again until a newer one arrives. What a step does not read stays for the next. If the system falls so far behind that the rings fill, its producers drop new frames, and log that. Unlike Rust's `drain()`, samples of several producers come ordered by their timestamps, and on a tie by which producer was connected first.
 - **Parameters** are the other arguments. Their defaults are written once, here.
 - **State** is the argument before the `*` whose class extends `State`. If the class has an `__init__`, that takes parameters too, and `target.py` builds the state with them, as in `amplify(Gain(gain=3.0), imu=imu)`. It can leave the state out if all of them have defaults.
+  Every system can call nodes too, whose memories metor keeps beside the state.
 - **The time** of the cycle is an argument before the `*` that is a `Timestamp`. A system that needs no state, or no time, does not list it.
 - **Outputs** are parameters before the `*`, or else the returned frame. `-> T | None` publishes nothing when it returns `None`.
 

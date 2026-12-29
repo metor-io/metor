@@ -17,10 +17,11 @@ use salsa::Database;
 use crate::db::{Def, Instance};
 use crate::describe;
 use crate::entry::{invoke, record};
-use crate::lower::{default_fields, default_params, lower};
+use crate::lower::{default_fields, default_memory, default_params, lower};
 use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind, Function, Local, Note, Op, Place, Scalar, Stmt,
 };
+use crate::node;
 use crate::types::{Ty, init, signature};
 
 /// Returns a compiler-bug message if `instance`'s MIR is malformed.
@@ -44,6 +45,9 @@ pub fn export_fault<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<String>
     let instance = Instance::plain(db, def);
     let all = || {
         check(db, default_params(db, instance))?;
+        if node::takes_memory(db, def) {
+            check(db, &default_memory(db, instance).function)?;
+        }
         for param in &signature(db, instance).params {
             if let Ty::Struct(class) = param.ty
                 && describe::constructor(db, class).is_some()

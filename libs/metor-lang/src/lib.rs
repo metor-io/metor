@@ -56,6 +56,8 @@ pub mod manifest;
 #[cfg(feature = "compiler")]
 mod mir;
 pub mod native;
+#[cfg(feature = "compiler")]
+mod node;
 #[cfg(feature = "repl")]
 pub mod repl;
 #[cfg(feature = "compiler")]
@@ -77,5 +79,10 @@ mod wasm;
 pub use compiler::NativeError;
 #[cfg(feature = "compiler")]
 pub use compiler::{Compiler, Diagnostic, LibraryError, Module};
+
+/// The name and source of `metor.nodes`, a small library of nodes. A host that
+/// offers it passes these to [`Compiler::set_file`], as for any module.
+#[cfg(feature = "compiler")]
+pub const NODES: (&str, &str) = ("metor.nodes", include_str!("nodes.py"));
 #[cfg(feature = "native")]
 pub use llvm::{Jit, Machine, Object};

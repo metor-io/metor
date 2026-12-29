@@ -13,7 +13,7 @@ use crate::link::{self, Linked};
 use crate::llvm::{self, Jit, Machine, Object};
 use crate::manifest::Manifest;
 use crate::syntax::{Error, Head, Span};
-use crate::{check, lower, types};
+use crate::{check, lower, node, types};
 
 /// Incremental compiler backed by Salsa.
 #[derive(Clone)]
@@ -292,6 +292,9 @@ impl Compiler {
                 {
                     worklist.extend(&lower::lower(db, *plain).instances);
                     if is_exported(db, *def) {
+                        if node::takes_memory(db, *def) && !node::is_endless(db, *def) {
+                            worklist.extend(&lower::default_memory(db, *plain).instances);
+                        }
                         // A host makes the classes that it passes.
                         let param_inits =
                             types::signature(db, *plain)
@@ -521,6 +524,7 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
     match def.head(db) {
         Head::Function(_) => {
             errors.extend(export_errors(db, def));
+            errors.extend(node::errors(db, def));
             errors.extend(types::generics_errors(db, def));
             for instance in types::checked_as(db, def) {
                 let mut instance_errs = types::signature(db, *instance).errors.clone();

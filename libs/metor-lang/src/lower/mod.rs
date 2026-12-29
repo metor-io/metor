@@ -16,6 +16,7 @@ mod format;
 mod generics;
 mod logs;
 mod math;
+mod memory;
 mod patterns;
 #[cfg(feature = "repl")]
 mod repl;
@@ -29,8 +30,9 @@ use std::collections::{BTreeSet, HashMap};
 use salsa::{Database, SalsaValue};
 
 use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
-use crate::db::{Def, GenericArg, Instance, SourceFile, decorator_tag, resolve};
+use crate::db::{Def, GenericArg, Instance, SourceFile, host_decorator, resolve};
 use crate::mir::{Borrow, Expr, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
+use crate::node::{self, Extent, Slot};
 use crate::syntax::{
     self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
 };
@@ -52,6 +54,10 @@ pub(crate) struct Lowered<'db> {
     pub hid: bool,
     /// The generic functions it calls.
     pub instances: Vec<Instance<'db>>,
+    /// The parts of its memory, if it is a node that has one, in order.
+    pub slots: Vec<Slot<'db>>,
+    /// How much those take, without padding at the end.
+    pub extent: Extent,
     /// The type of the last value that the REPL shows.
     #[cfg(feature = "repl")]
     pub shown: Option<Ty<'db>>,
@@ -111,6 +117,15 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
         });
     }
     lower.is_method = def.name(db).contains('.');
+    lower.memory = if node::takes_memory(db, def) {
+        // `finish` fills in how large it is.
+        lower.borrows.push(Borrow::Exclusive(0));
+        Memory::Param(lower.local(Local::Pointer))
+    } else if node::declares_memory(db, def) {
+        Memory::Declared
+    } else {
+        Memory::None
+    };
     let params = lower.locals.len();
     if matches!(def.head(db), Head::Function(head) if head.external.is_some()) {
         lower.check_external(instance, params);
@@ -187,6 +202,17 @@ pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Fu
     lower.finish(1).function
 }
 
+/// Lowers a function that fills in the memory of a node, given its address.
+#[salsa::tracked]
+pub fn default_memory<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db> {
+    let file = instance.def(db).file(db);
+    let size = node::extent(db, instance).size.size;
+    let mut lower = Lower::with_out_pointer(db, file, size);
+    lower.memory = Memory::Value;
+    lower.fill_memory(instance, 0);
+    lower.finish(1)
+}
+
 /// Checks a constant, or the defaults in a definition's head. Its function is
 /// meaningless.
 ///
@@ -194,8 +220,9 @@ pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Fu
 #[salsa::tracked]
 pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
     let mut lower = Lower::new(db, def.file(db), Ty::None);
+    lower.memory = Memory::Value;
     match def.head(db) {
-        head if decorator_tag(head).is_some() => return lower.finish(0),
+        head if host_decorator(head).is_some() => return lower.finish(0),
         Head::Const { .. } => {
             lower.constant(def, None, true);
             if lower.circular {
@@ -285,6 +312,19 @@ struct Receiver<'db> {
 enum LogicOp {
     And,
     Or,
+}
+
+/// Where a call of a node that leaves its memory out can keep it.
+#[derive(Clone, Copy)]
+enum Memory {
+    /// Nowhere, because this function is not a node.
+    None,
+    /// Nowhere, because this is a constant or a default.
+    Value,
+    /// Nowhere, because this node has parameters for what it remembers.
+    Declared,
+    /// Where this local points.
+    Param(u32),
 }
 
 /// A `with` whose body is being lowered.
@@ -513,6 +553,9 @@ struct Lower<'db> {
     /// The type parameters in scope.
     generics: Vec<(String, GenericArg<'db>)>,
     instances: Vec<Instance<'db>>,
+    memory: Memory,
+    slots: Vec<Slot<'db>>,
+    extent: Extent,
     #[cfg(feature = "repl")]
     shown: Option<Ty<'db>>,
     /// What `probe` found.
@@ -558,6 +601,9 @@ impl<'db> Lower<'db> {
             errors: Vec::new(),
             generics: Vec::new(),
             instances: Vec::new(),
+            memory: Memory::None,
+            slots: Vec::new(),
+            extent: Extent::EMPTY,
             #[cfg(feature = "repl")]
             shown: None,
             probed: HashMap::new(),
@@ -600,6 +646,9 @@ impl<'db> Lower<'db> {
             let message = "this needs too many constants and defaults inside one another";
             self.error(Span::default(), message);
         }
+        if let Memory::Param(local) = self.memory {
+            self.borrows[local as usize] = Borrow::Exclusive(self.extent.size.size);
+        }
         Lowered {
             function: Function {
                 result: self.scalar_of(&self.returns),
@@ -611,6 +660,8 @@ impl<'db> Lower<'db> {
             hid: self.hid,
             errors: self.errors,
             instances: self.instances,
+            slots: self.slots,
+            extent: self.extent,
             #[cfg(feature = "repl")]
             shown: self.shown,
         }

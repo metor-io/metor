@@ -233,3 +233,40 @@ fn detumble_takes_its_gain_from_the_host() {
         Step::Wrote(expected.as_bytes().to_vec())
     );
 }
+
+/// One step each 0.4 s. The rate is too high from 0.8 s on, but for 2.4 s.
+#[test]
+fn health_uses_the_library() {
+    let mut host = load("health");
+    let health = Running::new(&mut host, "health");
+    let rates = [0.1, 0.1, 0.6, 0.7, 0.8, 0.9, 0.2, 0.9, 0.9, 0.9, 0.9];
+    let mut found = Vec::new();
+    for (i, rate) in rates.into_iter().enumerate() {
+        let sensors = sensors_at([rate, 0.0, 0.0]);
+        match health.step(&mut host, i as i64 * 400_000, &[Some(sensors.as_bytes())]) {
+            Step::Silent => {}
+            Step::Wrote(frame) => {
+                let faults = u32::from_le_bytes(frame[12..16].try_into().expect("4 bytes"));
+                let jump = f64::from_le_bytes(frame[16..24].try_into().expect("8 bytes"));
+                found.push((i, frame[8] == 1, faults, (jump * 10.0).round()));
+            }
+            step => panic!("{step:?}"),
+        }
+    }
+    let wanted = [
+        (0, false, 0, 0.0),
+        // Due at 1 s, so the first step after that.
+        (3, false, 0, 1.0),
+        // It has been too fast for 1.2 s, and 2 s are up.
+        (5, true, 1, 1.0),
+        (8, false, 1, 0.0),
+        (10, true, 2, 0.0),
+    ];
+    assert_eq!(found, wanted);
+}
+
+fn sensors_at(gyro_b: [f64; 3]) -> Sensors {
+    let mut sensors = Sensors::new_zeroed();
+    sensors.gyro_b = array![gyro_b[0], gyro_b[1], gyro_b[2]].into_buf().into();
+    sensors
+}

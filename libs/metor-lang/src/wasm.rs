@@ -11,7 +11,7 @@ use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, ValType};
 
 use crate::db::Instance;
 use crate::entry::record;
-use crate::lower::{default_fields, default_params, lower};
+use crate::lower::{default_fields, default_memory, default_params, lower};
 use crate::mir::{Arg, Callee, Expr, ExprKind, Function, Local, Op, Place, Scalar, Site, Stmt};
 use crate::syntax::CompareOp;
 use crate::types::{Float, Int};
@@ -102,6 +102,14 @@ pub(crate) fn default_params_code<'db>(
     instance: Instance<'db>,
 ) -> Code<'db> {
     emit(default_params(db, instance))
+}
+
+#[salsa::tracked]
+pub(crate) fn default_memory_code<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+) -> Code<'db> {
+    emit(&default_memory(db, instance).function)
 }
 
 pub(crate) fn record_code<'db>() -> Code<'db> {

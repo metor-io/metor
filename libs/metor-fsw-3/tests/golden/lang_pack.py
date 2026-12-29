@@ -344,3 +344,18 @@ class Smoother(System):
     imu: ImuPort
     log: OutPort[LogEvent]
     status: SystemStatusPort
+
+
+class Changes(System):
+    "Adds up how much its input changes, and how much that does."
+
+    _pack = PACK
+    _ty = "changes"
+    _ports = {"imu": Imu, "log": LogEvent, "status": SystemStatus}
+
+    def __init__(self, *, imu: Sources[Imu] = (), scale: float = 10.0) -> None:
+        super().__init__({"imu": imu}, {"scale": scale})
+
+    imu: ImuPort
+    log: OutPort[LogEvent]
+    status: SystemStatusPort
