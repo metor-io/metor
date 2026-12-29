@@ -25,9 +25,9 @@ that are kept run again with the new one. Files given on the command line can be
 imported from by name, and are read again for each entry.";
 
 #[derive(Completer, Helper, Highlighter, Hinter)]
-struct Lines;
+struct ReplHelper;
 
-impl Validator for Lines {
+impl Validator for ReplHelper {
     fn validate(&self, context: &mut ValidationContext<'_>) -> rustyline::Result<ValidationResult> {
         let text = context.input();
         Ok(if !text.starts_with(':') && is_incomplete(text) {
@@ -59,8 +59,8 @@ fn main() -> rustyline::Result<()> {
         names => format!(" You can import from {}.", names.join(", ")).into(),
     };
     println!("metor-lang. :help says what this can do.{files}");
-    let mut editor = Editor::<Lines, DefaultHistory>::new()?;
-    editor.set_helper(Some(Lines));
+    let mut editor = Editor::<ReplHelper, DefaultHistory>::new()?;
+    editor.set_helper(Some(ReplHelper));
     loop {
         let text = match editor.readline(">>> ") {
             Ok(text) => text,
@@ -76,8 +76,11 @@ fn main() -> rustyline::Result<()> {
             ":help" => println!("{HELP}"),
             ":quit" => return Ok(()),
             ":reset" => session.reset(),
-            ":undo" if session.undo() => {}
-            ":undo" => println!("there is nothing to undo"),
+            ":undo" => {
+                if !session.undo() {
+                    println!("there is nothing to undo");
+                }
+            }
             ":source" => println!("{}", session.source()),
             other if other.starts_with(':') => println!("no command is `{other}`; see :help"),
             _ => {

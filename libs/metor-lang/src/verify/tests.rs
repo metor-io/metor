@@ -993,12 +993,10 @@ struct Everywhere {
 impl Everywhere {
     fn new<'db>(db: &'db Db, body: &Function<'db>) -> Self {
         let raw = def(db, "mix");
-        let code = Box::leak(Box::new(crate::wasm::emit(body)));
-        // SAFETY: the database outlives every use of this, which ends below.
-        let code: &'static crate::wasm::Code<'static> = unsafe { std::mem::transmute(code) };
+        let code = crate::wasm::emit(body);
         let native =
             |optimize| llvm::jit_body(db, body.clone(), raw, optimize).expect("LLVM compiles it");
-        let linked = crate::link::link_body(db, code, raw);
+        let linked = crate::link::link_body(db, &code, raw);
         Everywhere {
             wasm: Wasm::new(&linked.wasm),
             natives: [("machine code", native(false)), ("optimized", native(true))],

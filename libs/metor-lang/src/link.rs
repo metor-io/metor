@@ -13,39 +13,41 @@ use crate::compiler::{Diagnostic, locate};
 use crate::db::{Def, Project, SourceFile};
 use crate::describe::log_site;
 use crate::entry::{EntryCode, LOG_HEADER, LOG_SIZE, entries};
-use crate::library::{self, Form, Target};
+use crate::library::{self, RelocEncoding, Target};
 use crate::manifest::{self, Log, LogSite, Manifest, SECTION, VERSION};
 use crate::mir::Callee;
 use crate::syntax::Error;
 use crate::wasm::{
-    CALL_GAP, Code, LOG, STACK, STACK_END, Type, code, default_fields_code, default_params_code,
-    record_code,
+    CALL_GAP, Code, LOG, STACK_GUARD, STACK_SIZE, Type, code, default_fields_code,
+    default_params_code, record_code,
 };
 
 /// Where libraries' data starts, after the log.
 const FIRST_ADDRESS: u32 = LOG + LOG_HEADER + LOG_SIZE;
 const PAGE: u32 = 64 * 1024;
+/// Global index exported as `heap_base` (global 0 is `__stack_pointer`).
+const HEAP_BASE_GLOBAL: u32 = 1;
 
 /// A module and what a host needs to know to run it.
 #[derive(Debug, PartialEq, SalsaValue)]
-pub struct Linked {
+pub(crate) struct Linked {
     pub wasm: Vec<u8>,
     pub manifest: Manifest,
     /// Functions whose own locals do not fit the stack, so that every call
     /// would trap.
-    pub cramped: Vec<Diagnostic>,
+    pub oversized_frames: Vec<Diagnostic>,
 }
 
 /// Links what `@export` marks in `file`, and all that calls. The project must have
 /// no errors.
 #[salsa::tracked]
-pub fn link(db: &dyn Database, file: SourceFile) -> Linked {
+pub(crate) fn link(db: &dyn Database, file: SourceFile) -> Linked {
     link_files(db, &[file])
 }
 
 /// Links what `@export` marks in the whole project, in the order of its files.
 #[salsa::tracked]
-pub fn link_project(db: &dyn Database, project: Project) -> Linked {
+pub(crate) fn link_project(db: &dyn Database, project: Project) -> Linked {
     link_files(db, project.files(db))
 }
 
@@ -68,37 +70,48 @@ fn link_files(db: &dyn Database, files: &[SourceFile]) -> Linked {
 
 /// Links a body that is not from any source, exported as `raw`.
 #[cfg(all(test, feature = "native", feature = "verify"))]
-pub(crate) fn link_body<'db>(db: &'db dyn Database, code: &'db Code<'db>, def: Def<'db>) -> Linked {
+pub(crate) fn link_body<'a, 'db: 'a>(
+    db: &'db dyn Database,
+    code: &'a Code<'db>,
+    def: Def<'db>,
+) -> Linked {
     let mut linker = Linker::default();
     let body = linker.code(code, def);
     linker.exports.export("raw", ExportKind::Func, body);
     linker.finish(db)
 }
 
-struct Linker<'db> {
+#[derive(Clone, Copy)]
+struct PlacedData {
+    library: u32,
+    index: u32,
+    address: u32,
+}
+
+struct Linker<'a, 'db> {
     types: TypeSection,
     type_ids: HashMap<(Vec<Type>, Option<Type>), u32>,
     functions: FunctionSection,
     exports: ExportSection,
     /// Function bodies by index. Those with code still have gaps to fill.
-    bodies: Vec<Body<'db>>,
+    bodies: Vec<Body<'a, 'db>>,
     placed: HashMap<Callee<'db>, u32>,
     functions_described: Vec<manifest::Function>,
     constructors: Vec<manifest::Function>,
     sites: Vec<LogSite>,
     /// Functions that a pointer can call, in the order of the table. Null is 0.
     pointers: Vec<u32>,
-    /// Libraries' data by library and index there, and where it goes.
-    data: Vec<(u32, u32, u32)>,
+    /// Libraries' data items placed into linear memory.
+    data: Vec<PlacedData>,
     addresses: HashMap<(u32, u32), u32>,
     /// Constants in functions, and where they go.
-    constants: Vec<(&'db [u8], u32)>,
-    constant_addresses: HashMap<&'db [u8], u32>,
-    /// Where the next data can go.
-    end: u32,
+    constants: Vec<(&'a [u8], u32)>,
+    constant_addresses: HashMap<&'a [u8], u32>,
+    /// Next free linear-memory address for static data.
+    next_data_addr: u32,
 }
 
-impl Default for Linker<'_> {
+impl Default for Linker<'_, '_> {
     fn default() -> Self {
         Linker {
             types: TypeSection::new(),
@@ -115,21 +128,21 @@ impl Default for Linker<'_> {
             addresses: HashMap::new(),
             constants: Vec::new(),
             constant_addresses: HashMap::new(),
-            end: FIRST_ADDRESS,
+            next_data_addr: FIRST_ADDRESS,
         }
     }
 }
 
-enum Body<'db> {
+enum Body<'a, 'db> {
     /// And the definition it comes from.
-    Code(&'db Code<'db>, Def<'db>),
+    Code(&'a Code<'db>, Def<'db>),
     /// And its library's index.
-    External(&'db library::Function, u32),
+    External(&'a library::Function, u32),
     /// [`Callee::Record`].
     Record,
 }
 
-impl<'db> Linker<'db> {
+impl<'a, 'db: 'a> Linker<'a, 'db> {
     fn ty(&mut self, params: Vec<Type>, result: Option<Type>) -> u32 {
         let key = (params, result);
         if let Some(ty) = self.type_ids.get(&key) {
@@ -142,14 +155,14 @@ impl<'db> Linker<'db> {
         ty
     }
 
-    fn place(&mut self, params: Vec<Type>, result: Option<Type>, body: Body<'db>) -> u32 {
+    fn place(&mut self, params: Vec<Type>, result: Option<Type>, body: Body<'a, 'db>) -> u32 {
         let ty = self.ty(params, result);
         self.functions.function(ty);
         self.bodies.push(body);
         self.bodies.len() as u32 - 1
     }
 
-    fn code(&mut self, code: &'db Code<'db>, def: Def<'db>) -> u32 {
+    fn code(&mut self, code: &'a Code<'db>, def: Def<'db>) -> u32 {
         self.place(code.params.clone(), code.result, Body::Code(code, def))
     }
 
@@ -189,7 +202,9 @@ impl<'db> Linker<'db> {
                 Target::Address(data, at) => self.address(db, library, *data).wrapping_add(*at),
                 Target::Type(params, result) => self.ty(params.clone(), *result),
             };
-            relocation.form.write(&mut bytes[relocation.at..], value);
+            relocation
+                .encoding
+                .write(&mut bytes[relocation.at..], value);
         }
         bytes
     }
@@ -205,23 +220,27 @@ impl<'db> Linker<'db> {
         }
         let data = &Project::get(db).libraries(db)[library as usize].data[index as usize];
         let address = self
-            .end
+            .next_data_addr
             .checked_next_multiple_of(data.align)
             .expect("linked library data address overflow");
-        self.end = address
+        self.next_data_addr = address
             .checked_add(data.size)
             .expect("linked library data size overflow");
         self.addresses.insert((library, index), address);
-        self.data.push((library, index, address));
+        self.data.push(PlacedData {
+            library,
+            index,
+            address,
+        });
         address
     }
 
-    fn constant(&mut self, bytes: &'db [u8]) -> u32 {
+    fn constant(&mut self, bytes: &'a [u8]) -> u32 {
         if let Some(address) = self.constant_addresses.get(bytes) {
             return *address;
         }
-        let address = self.end;
-        self.end = u32::try_from(bytes.len())
+        let address = self.next_data_addr;
+        self.next_data_addr = u32::try_from(bytes.len())
             .ok()
             .and_then(|len| address.checked_add(len))
             .expect("constant address overflow");
@@ -235,16 +254,20 @@ impl<'db> Linker<'db> {
         let libraries = Project::get(db).libraries(db);
         let mut data = DataSection::new();
         let (mut next, mut next_data) = (0, 0);
-        let mut cramped = Vec::new();
+        let mut oversized_frames = Vec::new();
         // Placing a callee or data can add another body or more data to visit.
         while next < self.bodies.len() || next_data < self.data.len() {
             if next == self.bodies.len() {
-                let (library, index, address) = self.data[next_data];
+                let placed = self.data[next_data];
                 next_data += 1;
-                let code = &libraries[library as usize].data[index as usize].code;
-                if !code.bytes.is_empty() {
-                    let bytes = self.relocate(db, library, code);
-                    data.active(0, &ConstExpr::i32_const(address.cast_signed()), bytes);
+                let init = &libraries[placed.library as usize].data[placed.index as usize].init;
+                if !init.bytes.is_empty() {
+                    let bytes = self.relocate(db, placed.library, init);
+                    data.active(
+                        0,
+                        &ConstExpr::i32_const(placed.address.cast_signed()),
+                        bytes,
+                    );
                 }
                 continue;
             }
@@ -267,20 +290,35 @@ impl<'db> Linker<'db> {
                 }
                 Body::Code(code, def) => {
                     let (code, def) = (*code, *def);
-                    if code.frame > STACK - STACK_END {
-                        cramped.push(too_large(db, def, code.frame));
+                    if code.frame > STACK_SIZE - STACK_GUARD {
+                        oversized_frames.push(too_large(db, def, code.frame));
                     }
                     let locals = code.locals.iter().map(|ty| ValType::from(*ty));
                     let mut bytes = code.bytes.clone();
                     for (gap, callee) in &code.calls {
-                        fill(&mut bytes, *gap, Form::Unsigned, self.callee(db, *callee));
+                        fill(
+                            &mut bytes,
+                            *gap,
+                            RelocEncoding::Unsigned,
+                            self.callee(db, *callee),
+                        );
                     }
                     for (gap, site) in &code.sites {
-                        fill(&mut bytes, *gap, Form::Signed, self.sites.len() as u32);
+                        fill(
+                            &mut bytes,
+                            *gap,
+                            RelocEncoding::Signed,
+                            self.sites.len() as u32,
+                        );
                         self.sites.push(log_site(db, def, site));
                     }
                     for (gap, constant) in &code.data {
-                        fill(&mut bytes, *gap, Form::Signed, self.constant(constant));
+                        fill(
+                            &mut bytes,
+                            *gap,
+                            RelocEncoding::Signed,
+                            self.constant(constant),
+                        );
                     }
                     let mut function = Function::new_with_locals_types(locals);
                     function.raw(bytes);
@@ -295,9 +333,9 @@ impl<'db> Linker<'db> {
         }
         let no_data = self.data.is_empty() && self.constants.is_empty();
         let heap = if self.sites.is_empty() && no_data {
-            STACK
+            STACK_SIZE
         } else {
-            self.end.next_multiple_of(16)
+            self.next_data_addr.next_multiple_of(16)
         };
         // The host provides the memory, so that it can limit it.
         let mut imports = ImportSection::new();
@@ -315,10 +353,11 @@ impl<'db> Linker<'db> {
             mutable,
             shared: false,
         };
-        let top = ConstExpr::i32_const(STACK.cast_signed());
+        let top = ConstExpr::i32_const(STACK_SIZE.cast_signed());
         globals.global(global(true), &top);
         globals.global(global(false), &ConstExpr::i32_const(heap.cast_signed()));
-        self.exports.export("heap_base", ExportKind::Global, 1);
+        self.exports
+            .export("heap_base", ExportKind::Global, HEAP_BASE_GLOBAL);
 
         let mut module = Module::new();
         module
@@ -368,7 +407,7 @@ impl<'db> Linker<'db> {
         Linked {
             wasm: module.finish(),
             manifest,
-            cramped,
+            oversized_frames,
         }
     }
 }
@@ -380,13 +419,13 @@ fn too_large<'db>(db: &'db dyn Database, def: Def<'db>, frame: u32) -> Diagnosti
             "`{}` needs {} KiB of stack for its values, and WebAssembly has {}",
             def.name(db),
             frame.div_ceil(1024),
-            STACK / 1024
+            STACK_SIZE / 1024
         ),
     };
     let file = def.file(db);
     locate(file.name(db), file.text(db), def.start(db), &error)
 }
 
-fn fill(bytes: &mut [u8], gap: usize, form: Form, index: u32) {
-    form.write(&mut bytes[gap..gap + CALL_GAP], index);
+fn fill(bytes: &mut [u8], gap: usize, encoding: RelocEncoding, index: u32) {
+    encoding.write(&mut bytes[gap..gap + CALL_GAP], index);
 }

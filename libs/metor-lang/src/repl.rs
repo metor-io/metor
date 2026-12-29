@@ -15,11 +15,16 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_text_size::Ranged;
-use wasmi::{Config, Engine, Instance, Linker, Memory, MemoryType, Module, Store, TrapCode, Val};
+use wasmi::{
+    Config, Engine, Instance as WasmInstance, Linker, Memory, MemoryType, Module, Store, TrapCode,
+    Val,
+};
 
 use crate::compiler::deep;
-use crate::db::{Instance as Function, defs};
-use crate::manifest::{Level, LogField, LogSite, LogValue, Manifest, Type};
+use crate::db::{Instance, defs};
+use crate::entry::LOG_HEADER;
+use crate::lower::VIEW_LEN;
+use crate::manifest::{LogField, LogSite, LogValue, Manifest, Type};
 use crate::types::{Ty, class, enumeration, layout, list_items, size, struct_layout, union_tag};
 use crate::{Compiler, Diagnostic, lower};
 
@@ -34,18 +39,39 @@ const PAGES: u32 = 64;
 const MAX_ITEMS: usize = 100;
 
 /// Everything entered so far.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Session {
     compiler: Compiler,
+    engine: Engine,
     files: Vec<PathBuf>,
     kept: Vec<Kept>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        Self {
+            compiler: Compiler::new(),
+            engine: Engine::new(&config),
+            files: Vec::new(),
+            kept: Vec::new(),
+        }
+    }
+}
+
+/// A top-level definition or import kept across REPL entries.
+#[derive(Clone, Debug)]
+struct TopLevelItem {
+    name: String,
+    source: String,
 }
 
 /// The session's source after an entry.
 #[derive(Clone, Debug, Default)]
 struct Kept {
-    /// What goes at the top level, by the name it defines.
-    items: Vec<(String, String)>,
+    /// What goes at the top level, keyed by the name it defines.
+    items: Vec<TopLevelItem>,
     /// The statements that run.
     body: Vec<String>,
 }
@@ -81,7 +107,7 @@ impl Session {
         let Some(kept) = self.kept.last() else {
             return String::new();
         };
-        let items = kept.items.iter().map(|(_, text)| &**text);
+        let items = kept.items.iter().map(|item| item.source.as_str());
         let body = kept.body.iter().map(|text| shown(text).unwrap_or(text));
         items.chain(body).collect::<Vec<_>>().join("\n")
     }
@@ -129,19 +155,19 @@ impl Session {
         let mut shows = false;
         for stmt in &parsed.syntax().body {
             let source = &text[stmt.range()];
-            let mut found = Found::default();
-            found.visit_stmt(stmt);
-            if let Some(items) = items(stmt, source) {
-                for (name, text) in items {
-                    match kept.items.iter_mut().find(|(other, _)| *other == name) {
-                        Some((_, old)) => *old = text,
-                        None => kept.items.push((name, text)),
+            let mut scanner = StmtScanner::default();
+            scanner.visit_stmt(stmt);
+            if let Some(items) = top_level_items(stmt, source) {
+                for item in items {
+                    match kept.items.iter_mut().find(|other| other.name == item.name) {
+                        Some(old) => old.source = item.source,
+                        None => kept.items.push(item),
                     }
                 }
                 shows = false;
                 continue;
             }
-            if let Some(at) = found.returns {
+            if let Some(at) = scanner.returns {
                 return Err(point_at(text, at, "there is no function to return from"));
             }
             shows = matches!(stmt, Stmt::Expr(_));
@@ -151,7 +177,7 @@ impl Session {
                 source.to_string()
             };
             // Only a call can change anything, and logging again would not.
-            if !shows || found.calls && !is_log(stmt) {
+            if !shows || scanner.calls && !is_log(stmt) {
                 kept.body.push(line.clone());
             }
             run.push(line);
@@ -161,8 +187,8 @@ impl Session {
             last.insert_str(0, "return ");
         }
         let mut source = String::new();
-        for (_, item) in &kept.items {
-            let _ = writeln!(source, "{item}");
+        for item in &kept.items {
+            let _ = writeln!(source, "{}", item.source);
         }
         let _ = writeln!(source, "@export\ndef {ENTRY}(){returns}:");
         for stmt in &run {
@@ -174,7 +200,7 @@ impl Session {
             Ok(module) => module,
             Err(errors) => return Err(self.explain(&errors, &source)),
         };
-        let (memory, at) = execute(module.wasm, module.manifest, shows, logs)?;
+        let (memory, at) = execute(&self.engine, module.wasm, module.manifest, shows, logs)?;
         let value = shows.then(|| self.show(&memory, at)).flatten();
         self.kept.push(kept);
         Ok(value)
@@ -185,9 +211,9 @@ impl Session {
         let db = &self.compiler.db;
         let file = self.compiler.file(MODULE)?;
         let entry = defs(db, file).iter().find(|def| def.name(db) == ENTRY)?;
-        let lowered = deep(|| lower::lower(db, Function::plain(db, *entry)));
+        let lowered = deep(|| lower::lower(db, Instance::plain(db, *entry)));
         let ty = lowered.shown.as_ref().filter(|ty| **ty != Ty::None)?;
-        let text = View { db, memory }.format(ty, at, 0);
+        let text = MemoryFormatter { db, memory }.format(ty, at, 0);
         Some(format!("{text} : {}", ty.display(db)))
     }
 
@@ -244,8 +270,10 @@ pub fn is_incomplete(text: &str) -> bool {
     let parsed = parse_unchecked_source(text, PySourceType::Python);
     if !parsed.errors().is_empty() {
         let end = text.trim_end().len();
-        let mut errors = parsed.errors().iter();
-        return errors.any(|error| error.location.end().to_usize() >= end);
+        return parsed
+            .errors()
+            .iter()
+            .any(|error| error.location.end().to_usize() >= end);
     }
     let last = parsed.syntax().body.last();
     last.is_some_and(|stmt| {
@@ -257,15 +285,15 @@ pub fn is_incomplete(text: &str) -> bool {
     })
 }
 
-/// Looks in a statement for what matters here.
+/// Scans a statement for calls and stray `return` statements.
 #[derive(Default)]
-struct Found {
+struct StmtScanner {
     calls: bool,
-    /// Where it returns.
+    /// Byte offset of the first `return`, if any.
     returns: Option<usize>,
 }
 
-impl<'a> Visitor<'a> for Found {
+impl<'a> Visitor<'a> for StmtScanner {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         if stmt.is_return_stmt() {
             self.returns.get_or_insert(stmt.start().to_usize());
@@ -288,9 +316,10 @@ fn is_log(stmt: &Stmt) -> bool {
     base.is_some_and(|base| base.id == "log")
 }
 
-/// What `stmt` puts at the top level, by name, unless it is one to run. An
-/// assignment is a constant if its name looks like one, as in `HEADER_LEN`.
-fn items(stmt: &Stmt, source: &str) -> Option<Vec<(String, String)>> {
+/// Extracts top-level definitions/imports from `stmt`, or returns `None` if it
+/// should execute in the entry body. Assignments whose names are `UPPER_CASE`
+/// (e.g. `HEADER_LEN`) are kept as top-level constants.
+fn top_level_items(stmt: &Stmt, source: &str) -> Option<Vec<TopLevelItem>> {
     let constant = |target: &Expr| {
         let name = target.as_name_expr()?.id.to_string();
         let is_upper = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
@@ -312,8 +341,11 @@ fn items(stmt: &Stmt, source: &str) -> Option<Vec<(String, String)>> {
             let one = |alias: &ruff_python_ast::Alias| {
                 let (name, local) = (&alias.name, alias.asname.as_ref());
                 let rename = local.map_or(String::new(), |local| format!(" as {local}"));
-                let text = format!("from {module} import {name}{rename}");
-                (local.unwrap_or(name).to_string(), text)
+                let source = format!("from {module} import {name}{rename}");
+                TopLevelItem {
+                    name: local.unwrap_or(name).to_string(),
+                    source,
+                }
             };
             return Some(import.names.iter().map(one).collect());
         }
@@ -321,7 +353,10 @@ fn items(stmt: &Stmt, source: &str) -> Option<Vec<(String, String)>> {
         Stmt::ImportFrom(_) | Stmt::Import(_) => source.to_string(),
         _ => return None,
     };
-    Some(vec![(name, source.to_string())])
+    Some(vec![TopLevelItem {
+        name,
+        source: source.to_string(),
+    }])
 }
 
 /// Shows the line that byte `at` is in, and `message` under it.
@@ -345,16 +380,14 @@ fn point_at(text: &str, at: usize, message: &str) -> String {
 
 /// Runs the entry. Returns the memory after it, and where what it shows is.
 fn execute(
+    engine: &Engine,
     wasm: &[u8],
     manifest: &Manifest,
     shows: bool,
     logs: &mut Vec<String>,
 ) -> Result<(Vec<u8>, u32), String> {
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
-    let mut store = Store::new(&engine, ());
-    let (instance, memory) = instantiate(&engine, &mut store, wasm)
+    let mut store = Store::new(engine, ());
+    let (instance, memory) = instantiate(engine, &mut store, wasm)
         .map_err(|error| format!("the compiler has a bug, and made a bad module: {error}"))?;
     let heap = instance.get_global(&store, "heap_base");
     let heap = heap.and_then(|heap| heap.get(&store).i32()).unwrap_or(0);
@@ -371,7 +404,7 @@ fn execute(
         _ => format!("trapped: {error}"),
     })?;
     let at = if shows {
-        word(&bytes, heap.cast_unsigned())
+        read_u32(&bytes, heap.cast_unsigned())
     } else {
         0
     };
@@ -382,7 +415,7 @@ fn instantiate(
     engine: &Engine,
     store: &mut Store<()>,
     wasm: &[u8],
-) -> Result<(Instance, Memory), wasmi::Error> {
+) -> Result<(WasmInstance, Memory), wasmi::Error> {
     store.set_fuel(FUEL)?;
     let module = Module::new(engine, wasm)?;
     let memory = Memory::new(&mut *store, MemoryType::new(PAGES, None))?;
@@ -391,16 +424,35 @@ fn instantiate(
     Ok((linker.instantiate_and_start(store, &module)?, memory))
 }
 
-/// The `N` bytes at `at`.
-fn read<const N: usize>(memory: &[u8], at: u32) -> [u8; N] {
-    let bytes = memory
+/// Reads `N` bytes starting at `at`, returning zeroes if out of bounds.
+fn read_bytes<const N: usize>(memory: &[u8], at: u32) -> [u8; N] {
+    memory
         .get(at as usize..)
-        .and_then(|rest| rest.first_chunk());
-    bytes.copied().unwrap_or([0; N])
+        .and_then(|rest| rest.first_chunk())
+        .copied()
+        .unwrap_or([0; N])
 }
 
-fn word(memory: &[u8], at: u32) -> u32 {
-    u32::from_le_bytes(read(memory, at))
+/// Reads a bounded subslice of `memory`, returning an empty slice if out of range.
+fn read_slice(memory: &[u8], start: u32, len: u32) -> &[u8] {
+    let Some(end) = (start as usize).checked_add(len as usize) else {
+        return &[];
+    };
+    memory.get(start as usize..end).unwrap_or(&[])
+}
+
+fn read_u32(memory: &[u8], at: u32) -> u32 {
+    u32::from_le_bytes(read_bytes(memory, at))
+}
+
+fn read_enum_bits(memory: &[u8], at: u32, size: u32) -> u64 {
+    let raw = u64::from_le_bytes(read_bytes(memory, at));
+    let mask = match size {
+        0 => 0,
+        1..=7 => (1_u64 << (8 * size)) - 1,
+        _ => u64::MAX,
+    };
+    raw & mask
 }
 
 /// Formats what was logged after the last mark.
@@ -408,11 +460,14 @@ fn read_logs(manifest: &Manifest, memory: &[u8], logs: &mut Vec<String>) {
     let Some(log) = &manifest.log else {
         return;
     };
-    let (used, lost) = (word(memory, log.at), word(memory, log.at + 4));
-    let (mut at, end) = (log.at + 8, log.at + 8 + used);
+    let (used, lost) = (read_u32(memory, log.at), read_u32(memory, log.at + 4));
+    let (mut at, end) = (
+        log.at.saturating_add(LOG_HEADER),
+        log.at.saturating_add(LOG_HEADER).saturating_add(used),
+    );
     let mut marked = false;
     while at < end {
-        let Some(site) = log.sites.get(word(memory, at) as usize) else {
+        let Some(site) = log.sites.get(read_u32(memory, at) as usize) else {
             break;
         };
         if site.message == LogValue::Text(MARK.into()) {
@@ -420,7 +475,7 @@ fn read_logs(manifest: &Manifest, memory: &[u8], logs: &mut Vec<String>) {
         } else if marked {
             logs.push(log_line(site, memory, at));
         }
-        at += site.size.max(8);
+        at = at.saturating_add(site.size.max(LOG_HEADER));
     }
     if lost > 0 {
         logs.push(format!("the log is full, so {lost} lines are missing"));
@@ -428,20 +483,14 @@ fn read_logs(manifest: &Manifest, memory: &[u8], logs: &mut Vec<String>) {
 }
 
 fn log_line(site: &LogSite, memory: &[u8], at: u32) -> String {
-    let level = match site.level {
-        Level::Debug => "debug",
-        Level::Info => "info",
-        Level::Warn => "warn",
-        Level::Error => "error",
-    };
     let message = match &site.message {
         LogValue::Text(text) => text.clone(),
         LogValue::At(offset, ty) => match ty {
-            Type::Text { len } => text(&memory[(at + offset) as usize..][..*len as usize]).into(),
+            Type::Text { len } => c_str_lossy(read_slice(memory, at + offset, *len)).into(),
             ty => logged(ty, memory, at + offset),
         },
     };
-    let mut line = format!("{level}: {message}");
+    let mut line = format!("{}: {message}", site.level);
     for LogField { name, value } in &site.fields {
         let value = match value {
             LogValue::Text(text) => text.clone(),
@@ -458,17 +507,16 @@ fn logged(ty: &Type, memory: &[u8], at: u32) -> String {
         Type::Scalar(name) => scalar(name, memory, at).0,
         Type::Bool => scalar("bool", memory, at).0,
         Type::Enum { size, members } => {
-            let bytes: [u8; 8] = read(memory, at);
-            let value = u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * size));
+            let value = read_enum_bits(memory, at, *size);
             let member = members.iter().find(|(_, other)| *other == value);
             member.map_or(value.to_string(), |(name, _)| name.clone())
         }
         Type::Tensor { element, shape } => {
             let shape: Vec<_> = shape.iter().map(|len| *len as usize).collect();
             let item = |at| scalar(element, memory, at);
-            nested(&shape, at, None, &item).0
+            format_array(&shape, at, None, &item).0
         }
-        Type::Text { len } => quoted(&memory[at as usize..][..*len as usize]),
+        Type::Text { len } => quoted(read_slice(memory, at, *len)),
         _ => "?".into(),
     }
 }
@@ -477,7 +525,7 @@ fn logged(ty: &Type, memory: &[u8], at: u32) -> String {
 fn scalar(name: &str, memory: &[u8], at: u32) -> (String, u32) {
     macro_rules! number {
         ($ty:ty) => {{
-            let value = <$ty>::from_le_bytes(read(memory, at));
+            let value = <$ty>::from_le_bytes(read_bytes(memory, at));
             (format!("{value:?}"), size_of::<$ty>() as u32)
         }};
     }
@@ -493,11 +541,11 @@ fn scalar(name: &str, memory: &[u8], at: u32) -> (String, u32) {
         "f32" => number!(f32),
         "f64" => number!(f64),
         "bool" => {
-            let [value] = read(memory, at);
+            let [value] = read_bytes(memory, at);
             (if value == 0 { "False" } else { "True" }.into(), 1)
         }
         "Duration" => {
-            let micros = i64::from_le_bytes(read(memory, at));
+            let micros = i64::from_le_bytes(read_bytes(memory, at));
             (format!("seconds({:?})", micros as f64 / 1e6), 8)
         }
         "Timestamp" => {
@@ -510,7 +558,7 @@ fn scalar(name: &str, memory: &[u8], at: u32) -> (String, u32) {
 
 /// Formats an array of `item`s, with where it ends. Rows go on lines of their
 /// own, `indent` deep, if there is one.
-fn nested(
+fn format_array(
     shape: &[usize],
     mut at: u32,
     indent: Option<usize>,
@@ -523,7 +571,7 @@ fn nested(
     let mut parts = Vec::new();
     for _ in 0..(*len).min(MAX_ITEMS) {
         let part;
-        (part, at) = nested(rest, at, indent.map(|n| n + 1), item);
+        (part, at) = format_array(rest, at, indent.map(|n| n + 1), item);
         parts.push(part);
     }
     if *len > MAX_ITEMS {
@@ -538,32 +586,32 @@ fn nested(
 
 /// Text up to its first NUL, as a literal.
 fn quoted(bytes: &[u8]) -> String {
-    format!("{:?}", text(bytes))
+    format!("{:?}", c_str_lossy(bytes))
 }
 
-fn text(bytes: &[u8]) -> Cow<'_, str> {
+fn c_str_lossy(bytes: &[u8]) -> Cow<'_, str> {
     let end = bytes.iter().position(|byte| *byte == 0);
     String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())])
 }
 
-/// A finished program's memory.
+/// Formats values out of a finished program's linear memory.
 #[derive(Clone, Copy)]
-struct View<'a, 'db> {
+struct MemoryFormatter<'a, 'db> {
     db: &'db dyn salsa::Database,
     memory: &'a [u8],
 }
 
-impl<'db> View<'_, 'db> {
+impl<'db> MemoryFormatter<'_, 'db> {
     /// Formats the `ty` at `at`, much as the source would write it, starting
     /// `indent` columns in.
     fn format(self, ty: &Ty<'db>, at: u32, indent: usize) -> String {
         let db = self.db;
-        let size_of = |ty: &Ty<'db>| size(db, ty).map_or(0, |size| size.size);
-        let flag = |at: u32| read::<1>(self.memory, at)[0];
+        let ty_size = |ty: &Ty<'db>| size(db, ty).map_or(0, |size| size.size);
+        let flag = |at: u32| read_bytes::<1>(self.memory, at)[0];
         let items = |element: &Ty<'db>, len: u32, at: u32| {
-            let stride = size_of(element);
+            let stride = ty_size(element);
             let item = |at| (self.format(element, at, 0), stride);
-            nested(&[len as usize], at, None, &item).0
+            format_array(&[len as usize], at, None, &item).0
         };
         let fields = |types: &[&Ty<'db>], offsets: &[u32]| -> Vec<String> {
             let all = types.iter().zip(offsets);
@@ -576,8 +624,7 @@ impl<'db> View<'_, 'db> {
                 scalar(&ty.display(db), self.memory, at).0
             }
             Ty::Enum(def) => {
-                let bytes: [u8; 8] = read(self.memory, at);
-                let value = u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * size_of(ty)));
+                let value = read_enum_bits(self.memory, at, ty_size(ty));
                 let members = &enumeration(db, *def).members;
                 let member = members
                     .iter()
@@ -588,18 +635,21 @@ impl<'db> View<'_, 'db> {
             Ty::Array(element, dims) => {
                 let shape = dims.iter().map(|dim| dim.known().unwrap_or(0) as usize);
                 let shape: Vec<_> = shape.collect();
-                let stride = size_of(element);
+                let stride = ty_size(element);
                 let item = |at| (self.format(element, at, 0), stride);
-                nested(&shape, at, Some(indent), &item).0
+                format_array(&shape, at, Some(indent), &item).0
             }
-            Ty::Option(inner) if flag(at + size_of(inner)) == 0 => "None".into(),
+            Ty::Option(inner) if flag(at + ty_size(inner)) == 0 => "None".into(),
             Ty::Option(inner) => self.format(inner, at, indent),
             Ty::FixedList(element, _) => {
                 let start = size(db, element).map_or(4, list_items);
-                items(element, word(self.memory, at), at + start)
+                items(element, read_u32(self.memory, at), at + start)
             }
             Ty::Slice(element) => {
-                let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
+                let (start, len) = (
+                    read_u32(self.memory, at),
+                    read_u32(self.memory, at + VIEW_LEN),
+                );
                 items(element, len, start)
             }
             Ty::Tuple(all) => {
@@ -624,13 +674,13 @@ impl<'db> View<'_, 'db> {
                 )
             }
             Ty::Str => {
-                let (start, len) = (word(self.memory, at), word(self.memory, at + 8));
-                quoted(&self.memory[start as usize..][..len as usize])
+                let (start, len) = (
+                    read_u32(self.memory, at),
+                    read_u32(self.memory, at + VIEW_LEN),
+                );
+                quoted(read_slice(self.memory, start, len))
             }
-            Ty::FrameStr(len) => {
-                let len = len.known().unwrap_or(0) as usize;
-                quoted(&self.memory[at as usize..][..len])
-            }
+            Ty::FrameStr(len) => quoted(read_slice(self.memory, at, len.known().unwrap_or(0))),
             Ty::Param(_) | Ty::Error => "?".into(),
         }
     }

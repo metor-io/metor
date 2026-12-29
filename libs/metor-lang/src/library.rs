@@ -46,8 +46,8 @@ pub(crate) struct Function {
 /// A constant or a variable, or several that overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
 pub(crate) struct Data {
-    /// What it starts as. The rest of `size` is zeros.
-    pub code: Code,
+    /// Initial bytes and relocations. Any trailing bytes up to `size` are zeros.
+    pub init: Code,
     pub size: u32,
     pub align: u32,
     unlinkable_reason: Option<String>,
@@ -63,17 +63,18 @@ pub(crate) struct Code {
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) struct Relocation {
     pub at: usize,
-    pub form: Form,
+    pub encoding: RelocEncoding,
     pub target: Target,
 }
 
-/// How a relocation writes its value.
+/// How a relocation encodes its patched value in the bytecode/data stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub(crate) enum Form {
-    /// LEB128 in five bytes.
+pub(crate) enum RelocEncoding {
+    /// 5-byte unsigned LEB128.
     Unsigned,
+    /// 5-byte signed LEB128.
     Signed,
-    /// Four bytes.
+    /// 4-byte little-endian `u32`.
     Word,
 }
 
@@ -109,9 +110,9 @@ struct Reader<'a> {
     has_stack_pointer: bool,
     has_reloc_code: bool,
     has_calls: bool,
-    /// Where the code and data sections start.
-    code: usize,
-    data: usize,
+    /// Byte offsets where the code and data sections start in the input WASM.
+    code_section_start: usize,
+    data_section_start: usize,
     symbols: Option<Vec<SymbolInfo<'a>>>,
     code_relocations: Vec<RelocationEntry>,
     data_relocations: Vec<RelocationEntry>,
@@ -133,7 +134,22 @@ enum Symbol {
     Other(String),
 }
 
+struct SplitData {
+    symbols: Vec<Symbol>,
+    data: Vec<(u32, Data)>,
+    replaced_panics: Vec<bool>,
+}
+
 impl Library {
+    /// Returns the export name for function `index`, if exported.
+    #[cfg(any(feature = "native", feature = "verify"))]
+    pub(crate) fn export_name(&self, index: u32) -> Option<&str> {
+        self.exports
+            .iter()
+            .find(|(_, idx)| **idx == index)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Reads and validates a relocatable WASM library, marking functions that
     /// cannot be moved into another module.
     pub(crate) fn read(name: &str, wasm: &[u8]) -> Result<Self, String> {
@@ -169,7 +185,7 @@ impl Library {
         };
         let mut users = vec![Vec::new(); functions + self.data.len()];
         let code = self.functions.iter().map(|function| &function.code);
-        let code = code.chain(self.data.iter().map(|data| &data.code));
+        let code = code.chain(self.data.iter().map(|data| &data.init));
         for (user, code) in code.enumerate() {
             for target in code.relocations.iter().filter_map(|r| node(&r.target)) {
                 users[target].push(user);
@@ -232,7 +248,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
-            Payload::CodeSectionStart { range, .. } => self.code = range.start,
+            Payload::CodeSectionStart { range, .. } => self.code_section_start = range.start,
             Payload::CodeSectionEntry(body) => {
                 let function = library.functions.get_mut(self.bodies.len());
                 let function = function.ok_or("a body has no function")?;
@@ -241,7 +257,7 @@ impl<'a> Reader<'a> {
                 self.bodies.push(range);
             }
             Payload::DataSection(section) => {
-                self.data = section.range().start;
+                self.data_section_start = section.range().start;
                 for data in section {
                     let data = data.map_err(parse_error)?;
                     let wasmparser::DataKind::Active {
@@ -333,7 +349,11 @@ impl<'a> Reader<'a> {
                 ));
             }
         }
-        let (symbols, data, replaced_panics) = self.split_data(&symbols, wasm)?;
+        let SplitData {
+            symbols,
+            data,
+            replaced_panics,
+        } = self.split_data(&symbols, wasm)?;
         let mut library = self.library;
         library.data = data.iter().map(|(_, data)| data.clone()).collect();
         for ((function, body), replaced) in library
@@ -354,21 +374,25 @@ impl<'a> Reader<'a> {
             };
             Ok(match entry.ty {
                 RelocationType::FunctionIndexLeb => {
-                    (Form::Unsigned, Ok(function(Target::Function)?))
+                    (RelocEncoding::Unsigned, Ok(function(Target::Function)?))
                 }
-                RelocationType::TableIndexSleb => (Form::Signed, Ok(function(Target::Pointer)?)),
-                RelocationType::TableIndexI32 => (Form::Word, Ok(function(Target::Pointer)?)),
+                RelocationType::TableIndexSleb => {
+                    (RelocEncoding::Signed, Ok(function(Target::Pointer)?))
+                }
+                RelocationType::TableIndexI32 => {
+                    (RelocEncoding::Word, Ok(function(Target::Pointer)?))
+                }
                 RelocationType::TypeIndexLeb => {
                     let (params, result) = signature(&self.types, entry.index)?;
-                    (Form::Unsigned, Ok(Target::Type(params, result)))
+                    (RelocEncoding::Unsigned, Ok(Target::Type(params, result)))
                 }
                 RelocationType::MemoryAddrLeb
                 | RelocationType::MemoryAddrSleb
                 | RelocationType::MemoryAddrI32 => {
-                    let form = match entry.ty {
-                        RelocationType::MemoryAddrLeb => Form::Unsigned,
-                        RelocationType::MemoryAddrSleb => Form::Signed,
-                        _ => Form::Word,
+                    let encoding = match entry.ty {
+                        RelocationType::MemoryAddrLeb => RelocEncoding::Unsigned,
+                        RelocationType::MemoryAddrSleb => RelocEncoding::Signed,
+                        _ => RelocEncoding::Word,
                     };
                     let addend = i32::try_from(entry.addend)
                         .map_err(|_| String::from("relocation addend out of 32-bit range"))?
@@ -380,7 +404,7 @@ impl<'a> Reader<'a> {
                         Some(Symbol::Other(name)) => Err(name.clone()),
                         _ => return Err("an address names no data".into()),
                     };
-                    (form, target)
+                    (encoding, target)
                 }
                 ty => return Err(format!("it has a relocation of an unknown kind, {ty:?}")),
             })
@@ -391,7 +415,7 @@ impl<'a> Reader<'a> {
             if entry.ty == RelocationType::TableNumberLeb {
                 continue;
             }
-            let at = self.code + entry.offset as usize;
+            let at = self.code_section_start + entry.offset as usize;
             let found = self.bodies.partition_point(|body| body.end <= at);
             let body = self.bodies.get(found).filter(|body| body.contains(&at));
             let body = body.ok_or("a relocation is in no function")?;
@@ -411,23 +435,27 @@ impl<'a> Reader<'a> {
                 }
                 continue;
             }
-            let (form, target) = resolve(entry)?;
+            let (encoding, target) = resolve(entry)?;
             match target {
                 Ok(target) => {
-                    let old = form.read(&wasm[at..body.end]);
+                    let old = encoding.read(&wasm[at..body.end]);
                     let wanted = expected(&target, &data).or(old);
                     if old.is_none() || wanted != old {
-                        return Err(CHANGED.into());
+                        return Err(RELOC_MISMATCH_ERR.into());
                     }
                     let at = at - body.start;
-                    let relocation = Relocation { at, form, target };
+                    let relocation = Relocation {
+                        at,
+                        encoding,
+                        target,
+                    };
                     function.code.relocations.push(relocation);
                 }
                 Err(name) => function.unlinkable_reason = Some(describe_symbol(&name)),
             }
         }
         for entry in &self.data_relocations {
-            let at = self.data + entry.offset as usize;
+            let at = self.data_section_start + entry.offset as usize;
             let segment = self.segments.iter().find(|s| s.bytes.contains(&at));
             let segment = segment.ok_or("a relocation is in no data")?;
             let rel_offset = u32::try_from(at - segment.bytes.start)
@@ -441,21 +469,21 @@ impl<'a> Reader<'a> {
             let Some(found) = found.checked_sub(1) else {
                 continue;
             };
-            let (form, target) = resolve(entry)?;
-            let width = form.len();
+            let (encoding, target) = resolve(entry)?;
+            let width = encoding.len();
             let piece = &mut library.data[found];
             let within = (address - data[found].0) as usize;
             if within + width > piece.size as usize {
                 continue;
             }
             // Trailing zeros were stripped; restore bytes covered by this relocation.
-            if within + width > piece.code.bytes.len() {
-                piece.code.bytes.resize(within + width, 0);
+            if within + width > piece.init.bytes.len() {
+                piece.init.bytes.resize(within + width, 0);
             }
             match target {
-                Ok(target) => piece.code.relocations.push(Relocation {
+                Ok(target) => piece.init.relocations.push(Relocation {
                     at: within,
-                    form,
+                    encoding,
                     target,
                 }),
                 Err(name) => piece.unlinkable_reason = Some(describe_symbol(&name)),
@@ -466,15 +494,7 @@ impl<'a> Reader<'a> {
 
     /// Finds what each symbol names. Symbols that overlap, as strings with a
     /// common ending do, become one piece of data. Each has its old address.
-    #[expect(
-        clippy::type_complexity,
-        reason = "internal helper returning symbols, data, and panic mask"
-    )]
-    fn split_data(
-        &mut self,
-        symbols: &[SymbolInfo<'_>],
-        wasm: &[u8],
-    ) -> Result<(Vec<Symbol>, Vec<(u32, Data)>, Vec<bool>), String> {
+    fn split_data(&mut self, symbols: &[SymbolInfo<'_>], wasm: &[u8]) -> Result<SplitData, String> {
         let mut found = Vec::new();
         let mut ranges = Vec::new();
         let mut replaced_panics = vec![false; self.library.functions.len()];
@@ -542,19 +562,23 @@ impl<'a> Reader<'a> {
             let bytes = wasm.get(from..segment.bytes.end).unwrap_or_default();
             let bytes = &bytes[..bytes.len().min(piece.size as usize)];
             let zeros = bytes.iter().rev().take_while(|byte| **byte == 0).count();
-            piece.code.bytes = bytes[..bytes.len() - zeros].to_vec();
+            piece.init.bytes = bytes[..bytes.len() - zeros].to_vec();
         }
         if total > MAX_DATA {
             return Err(format!(
                 "its data takes {total} bytes, and can take {MAX_DATA}"
             ));
         }
-        Ok((found, pieces, replaced_panics))
+        Ok(SplitData {
+            symbols: found,
+            data: pieces,
+            replaced_panics,
+        })
     }
 }
 
-const CHANGED: &str = "its relocations do not match its code; something changed it after it was \
-                       linked";
+const RELOC_MISMATCH_ERR: &str =
+    "its relocations do not match its code; something changed it after it was linked";
 
 /// Describes what refers to a linker-synthesized `wasm-ld` symbol.
 fn describe_symbol(symbol: &str) -> String {
@@ -573,17 +597,17 @@ fn expected(target: &Target, data: &[(u32, Data)]) -> Option<u32> {
     }
 }
 
-impl Form {
+impl RelocEncoding {
     fn len(self) -> usize {
         match self {
-            Form::Word => 4,
-            Form::Unsigned | Form::Signed => 5,
+            RelocEncoding::Word => 4,
+            RelocEncoding::Unsigned | RelocEncoding::Signed => 5,
         }
     }
 
     /// Reads a value from the start of `bytes`.
     fn read(self, bytes: &[u8]) -> Option<u32> {
-        if let Form::Word = self {
+        if let RelocEncoding::Word = self {
             return Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
         }
         let bytes = bytes.get(..5)?;
@@ -598,12 +622,12 @@ impl Form {
     /// Writes a value to the start of `bytes`.
     pub(crate) fn write(self, bytes: &mut [u8], value: u32) {
         let mut rest = match self {
-            Form::Word => {
+            RelocEncoding::Word => {
                 bytes[..4].copy_from_slice(&value.to_le_bytes());
                 return;
             }
-            Form::Unsigned => i64::from(value),
-            Form::Signed => i64::from(value.cast_signed()),
+            RelocEncoding::Unsigned => i64::from(value),
+            RelocEncoding::Signed => i64::from(value.cast_signed()),
         };
         for (i, byte) in bytes[..5].iter_mut().enumerate() {
             let more = if i < 4 { 0x80 } else { 0 };

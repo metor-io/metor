@@ -18,12 +18,12 @@ use crate::types::{Float, Int};
 
 /// The global that holds the stack pointer.
 pub(crate) const STACK_POINTER: u32 = 0;
-/// Bytes of stack.
-pub(crate) const STACK: u32 = 64 * 1024;
-/// The stack stops short of address 0, which means `None`.
-pub(crate) const STACK_END: u32 = 16;
+/// Bytes of linear-memory stack.
+pub(crate) const STACK_SIZE: u32 = 64 * 1024;
+/// Guard region at the bottom of linear memory (address 0 represents `None`).
+pub(crate) const STACK_GUARD: u32 = 16;
 /// Where the log is, right above the stack.
-pub(crate) const LOG: u32 = STACK;
+pub(crate) const LOG: u32 = STACK_SIZE;
 /// Every stack frame is aligned to 16 bytes; individual locals within a frame
 /// are placed at their own natural alignment.
 const FRAME_ALIGN: u32 = 16;
@@ -54,7 +54,7 @@ pub(crate) const CALL_GAP: usize = 5;
 
 /// A WASM value type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum Type {
+pub(crate) enum Type {
     I32,
     I64,
     F32,
@@ -87,18 +87,21 @@ impl From<Scalar> for Type {
 }
 
 #[salsa::tracked]
-pub fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Code<'db> {
+pub(crate) fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Code<'db> {
     emit(&lower(db, instance).function)
 }
 
 #[salsa::tracked]
-pub fn default_fields_code<'db>(db: &'db dyn Database, class: Instance<'db>) -> Code<'db> {
+pub(crate) fn default_fields_code<'db>(db: &'db dyn Database, class: Instance<'db>) -> Code<'db> {
     emit(default_fields(db, class))
 }
 
 #[salsa::tracked]
-pub fn default_params_code<'db>(db: &'db dyn Database, of: Instance<'db>) -> Code<'db> {
-    emit(default_params(db, of))
+pub(crate) fn default_params_code<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+) -> Code<'db> {
+    emit(default_params(db, instance))
 }
 
 pub(crate) fn record_code<'db>() -> Code<'db> {
@@ -114,14 +117,29 @@ enum Home {
     Frame(u32),
 }
 
+/// Active stack frame allocation for the function being emitted.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// WASM local holding the frame base pointer.
+    local: u32,
+    /// Frame size in bytes.
+    size: u32,
+}
+
+/// Dynamic base address cached in a scratch local for repeated field/byte accesses.
+#[derive(Clone, Copy)]
+struct SavedAddress {
+    local: u32,
+    offset: u32,
+}
+
 struct Emitter<'a, 'db> {
     function: &'a Function<'db>,
     homes: Vec<Home>,
     locals: Vec<Type>,
     /// Scratch locals not in use.
     free: Vec<(Type, u32)>,
-    /// The WASM local holding the frame's address, and the frame's size.
-    frame: Option<(u32, u32)>,
+    frame: Option<Frame>,
     bytes: Vec<u8>,
     calls: Vec<(usize, Callee<'db>)>,
     sites: Vec<(usize, Site)>,
@@ -195,7 +213,7 @@ pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         params,
         result: function.result.map(Type::from),
         locals: emitter.locals,
-        frame: emitter.frame.map_or(0, |(_, size)| size),
+        frame: emitter.frame.map_or(0, |frame| frame.size),
         bytes: emitter.bytes,
         calls: emitter.calls,
         sites: emitter.sites,
@@ -203,7 +221,7 @@ pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
     }
 }
 
-fn at(offset: u32, size: u32) -> MemArg {
+fn mem_arg(offset: u32, size: u32) -> MemArg {
     MemArg {
         offset: offset.into(),
         align: size.trailing_zeros(),
@@ -245,23 +263,23 @@ impl<'db> Emitter<'_, 'db> {
 
     /// Reserves a frame, trapping if the stack is full.
     fn enter(&mut self, size: u32) {
-        let frame = self.scratch(Type::I32);
+        let local = self.scratch(Type::I32);
         self.op(I::GlobalGet(STACK_POINTER));
-        self.op(I::I32Const(size.saturating_add(STACK_END).cast_signed()));
+        self.op(I::I32Const(size.saturating_add(STACK_GUARD).cast_signed()));
         self.op(I::I32LtU);
         self.trap_if();
         self.op(I::GlobalGet(STACK_POINTER));
         self.op(I::I32Const(size.cast_signed()));
         self.op(I::I32Sub);
-        self.op(I::LocalTee(frame));
+        self.op(I::LocalTee(local));
         self.op(I::GlobalSet(STACK_POINTER));
-        self.frame = Some((frame, size));
+        self.frame = Some(Frame { local, size });
     }
 
     fn leave(&mut self) {
-        if let Some((frame, size)) = self.frame {
-            self.op(I::LocalGet(frame));
-            self.op(I::I32Const(size.cast_signed()));
+        if let Some(frame) = self.frame {
+            self.op(I::LocalGet(frame.local));
+            self.op(I::I32Const(frame.size.cast_signed()));
             self.op(I::I32Add);
             self.op(I::GlobalSet(STACK_POINTER));
         }
@@ -293,7 +311,7 @@ impl<'db> Emitter<'_, 'db> {
                 for i in 0..*size {
                     let offset = self.push_saved_address(start, place);
                     self.op(I::I32Const(0));
-                    self.op(I::I32Store8(at(offset + i, 1)));
+                    self.op(I::I32Store8(mem_arg(offset + i, 1)));
                 }
                 self.release_address(start);
             }
@@ -411,8 +429,8 @@ impl<'db> Emitter<'_, 'db> {
                 place.offset
             }
             Home::Frame(offset) => {
-                let (frame, _) = self.frame.expect("a local in memory needs a frame");
-                self.op(I::LocalGet(frame));
+                let frame = self.frame.expect("a local in memory needs a frame");
+                self.op(I::LocalGet(frame.local));
                 offset + place.offset
             }
         };
@@ -439,27 +457,27 @@ impl<'db> Emitter<'_, 'db> {
     /// Saves the dynamic base address of `place` in a scratch local so repeated
     /// accesses compute indices only once. Call [`push_saved_address`](Self::push_saved_address)
     /// to push the address and [`release_address`](Self::release_address) when done.
-    fn save_address(&mut self, place: &Place) -> Option<(u32, u32)> {
+    fn save_address(&mut self, place: &Place) -> Option<SavedAddress> {
         if place.indices.is_empty() {
             return None;
         }
         let offset = self.address(place);
         let local = self.scratch(Type::I32);
         self.op(I::LocalSet(local));
-        Some((local, offset))
+        Some(SavedAddress { local, offset })
     }
 
-    fn push_saved_address(&mut self, start: Option<(u32, u32)>, place: &Place) -> u32 {
-        let Some((local, offset)) = start else {
+    fn push_saved_address(&mut self, start: Option<SavedAddress>, place: &Place) -> u32 {
+        let Some(saved) = start else {
             return self.address(place);
         };
-        self.op(I::LocalGet(local));
-        offset
+        self.op(I::LocalGet(saved.local));
+        saved.offset
     }
 
-    fn release_address(&mut self, start: Option<(u32, u32)>) {
-        if let Some((local, _)) = start {
-            self.release(Type::I32, local);
+    fn release_address(&mut self, start: Option<SavedAddress>) {
+        if let Some(saved) = start {
+            self.release(Type::I32, saved.local);
         }
     }
 
@@ -481,7 +499,7 @@ impl<'db> Emitter<'_, 'db> {
                 self.op(I::LocalTee(payload));
                 self.op(I::I32Const(0));
                 self.op(I::LocalGet(payload));
-                self.op(I::I32Load8U(at(*tag, 1)));
+                self.op(I::I32Load8U(mem_arg(*tag, 1)));
                 self.op(I::Select);
                 self.release(Type::I32, payload);
             }
@@ -521,7 +539,7 @@ impl<'db> Emitter<'_, 'db> {
             let to_offset = self.push_saved_address(starts[0], to) + done;
             let from_offset = self.push_saved_address(starts[1], from) + done;
             // Claim no alignment: only the whole value has a known one.
-            let (to, from) = (at(to_offset, 1), at(from_offset, 1));
+            let (to, from) = (mem_arg(to_offset, 1), mem_arg(from_offset, 1));
             let (load, store) = match step {
                 8 => (I::I64Load(from), I::I64Store(to)),
                 4 => (I::I32Load(from), I::I32Store(to)),
@@ -540,33 +558,33 @@ impl<'db> Emitter<'_, 'db> {
     fn load(&mut self, ty: Scalar, offset: u32) {
         match ty {
             Scalar::Bool => {
-                self.op(I::I32Load8U(at(offset, 1)));
+                self.op(I::I32Load8U(mem_arg(offset, 1)));
                 self.op(I::I32Const(0));
                 self.op(I::I32Ne);
             }
-            Scalar::Int(Int::U8) => self.op(I::I32Load8U(at(offset, 1))),
-            Scalar::Int(Int::I8) => self.op(I::I32Load8S(at(offset, 1))),
-            Scalar::Int(Int::U16) => self.op(I::I32Load16U(at(offset, 2))),
-            Scalar::Int(Int::I16) => self.op(I::I32Load16S(at(offset, 2))),
+            Scalar::Int(Int::U8) => self.op(I::I32Load8U(mem_arg(offset, 1))),
+            Scalar::Int(Int::I8) => self.op(I::I32Load8S(mem_arg(offset, 1))),
+            Scalar::Int(Int::U16) => self.op(I::I32Load16U(mem_arg(offset, 2))),
+            Scalar::Int(Int::I16) => self.op(I::I32Load16S(mem_arg(offset, 2))),
             Scalar::Int(Int::I32 | Int::U32 | Int::Usize) | Scalar::Address => {
-                self.op(I::I32Load(at(offset, 4)));
+                self.op(I::I32Load(mem_arg(offset, 4)));
             }
-            Scalar::Int(Int::I64 | Int::U64) => self.op(I::I64Load(at(offset, 8))),
-            Scalar::Float(Float::F32) => self.op(I::F32Load(at(offset, 4))),
-            Scalar::Float(Float::F64) => self.op(I::F64Load(at(offset, 8))),
+            Scalar::Int(Int::I64 | Int::U64) => self.op(I::I64Load(mem_arg(offset, 8))),
+            Scalar::Float(Float::F32) => self.op(I::F32Load(mem_arg(offset, 4))),
+            Scalar::Float(Float::F64) => self.op(I::F64Load(mem_arg(offset, 8))),
         }
     }
 
     fn store(&mut self, ty: Scalar, offset: u32) {
         self.op(match ty {
-            Scalar::Bool | Scalar::Int(Int::U8 | Int::I8) => I::I32Store8(at(offset, 1)),
-            Scalar::Int(Int::U16 | Int::I16) => I::I32Store16(at(offset, 2)),
+            Scalar::Bool | Scalar::Int(Int::U8 | Int::I8) => I::I32Store8(mem_arg(offset, 1)),
+            Scalar::Int(Int::U16 | Int::I16) => I::I32Store16(mem_arg(offset, 2)),
             Scalar::Int(Int::I32 | Int::U32 | Int::Usize) | Scalar::Address => {
-                I::I32Store(at(offset, 4))
+                I::I32Store(mem_arg(offset, 4))
             }
-            Scalar::Int(Int::I64 | Int::U64) => I::I64Store(at(offset, 8)),
-            Scalar::Float(Float::F32) => I::F32Store(at(offset, 4)),
-            Scalar::Float(Float::F64) => I::F64Store(at(offset, 8)),
+            Scalar::Int(Int::I64 | Int::U64) => I::I64Store(mem_arg(offset, 8)),
+            Scalar::Float(Float::F32) => I::F32Store(mem_arg(offset, 4)),
+            Scalar::Float(Float::F64) => I::F64Store(mem_arg(offset, 8)),
         });
     }
 
@@ -690,7 +708,7 @@ impl<'db> Emitter<'_, 'db> {
                 self.expr(b);
                 // WASM takes the amount modulo 32 or 64 by itself.
                 if bits < 32 {
-                    self.op(I::I32Const(bits as i32 - 1));
+                    self.op(I::I32Const((bits - 1).cast_signed()));
                     self.op(I::I32And);
                 }
                 self.op(match (op, bits, int.is_signed()) {
@@ -849,12 +867,11 @@ impl<'db> Emitter<'_, 'db> {
             }
             (Scalar::Float(Float::F32), Scalar::Float(Float::F64)) => self.op(I::F64PromoteF32),
             (Scalar::Float(Float::F64), Scalar::Float(Float::F32)) => self.op(I::F32DemoteF64),
-            (Scalar::Bool, Scalar::Int(_)) => {}
             (Scalar::Bool, Scalar::Float(Float::F32)) => self.op(I::F32ConvertI32U),
             (Scalar::Bool, Scalar::Float(Float::F64)) => self.op(I::F64ConvertI32U),
-            (Scalar::Float(Float::F32), Scalar::Float(Float::F32))
+            (Scalar::Bool, Scalar::Int(_) | Scalar::Bool)
+            | (Scalar::Float(Float::F32), Scalar::Float(Float::F32))
             | (Scalar::Float(Float::F64), Scalar::Float(Float::F64))
-            | (Scalar::Bool, Scalar::Bool)
             | (Scalar::Address, Scalar::Address) => {}
             (from, to) => unreachable!("unsupported conversion from {from:?} to {to:?}"),
         }

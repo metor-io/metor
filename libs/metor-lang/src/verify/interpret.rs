@@ -669,10 +669,8 @@ impl<'a, 'db> Interpreter<'a, 'db> {
             }
             Callee::External { library, function } => {
                 let library = &Project::get(self.db).libraries(self.db)[library as usize];
-                let (name, _) = library
-                    .exports
-                    .iter()
-                    .find(|(_, index)| **index == function)
+                let name = library
+                    .export_name(function)
                     .expect("`@extern` names an export");
                 if library.name != "nox" {
                     return Err(Stop::Extern(format!("{}.{name}", library.name)));

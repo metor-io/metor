@@ -94,22 +94,28 @@ impl Machine {
     }
 }
 
-/// Machine code, before it is linked.
+/// Compiled native object file and its host-facing metadata, prior to linking.
 #[derive(Clone, Debug)]
 pub struct Object {
+    /// Relocatable object file bytes (ELF on Linux, Mach-O on macOS).
     pub bytes: Vec<u8>,
+    /// Manifest describing exported functions, types, log sites, and required kernels.
     pub manifest: Manifest,
-    /// The library functions it calls, and the library each is in. nox's are not
-    /// here, because the host has them.
+    /// External library functions referenced by the object, mapping symbol name to library name.
+    /// Built-in `nox` kernels are omitted because the host supplies them directly.
     pub externs: BTreeMap<String, String>,
 }
 
-/// Machine code in this process.
+/// JIT-compiled native machine code loaded into the current process.
+///
+/// Because it owns an LLVM [`Context`] via raw pointer, `Jit` is neither `Send`
+/// nor `Sync`.
 #[derive(Debug)]
 pub struct Jit {
     /// Uses `context`, so it is dropped first.
     engine: std::mem::ManuallyDrop<ExecutionEngine<'static>>,
     context: *mut Context,
+    /// Manifest describing exported functions, types, log sites, and required kernels.
     pub manifest: Manifest,
 }
 
@@ -745,10 +751,15 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
                 self.at(after);
             }
             Stmt::Note(_) => {}
-            Stmt::Break | Stmt::Continue => {
-                let (head, after) = self.loops.last().expect("lowering refuses one outside");
-                let to = if *stmt == Stmt::Break { after } else { head };
-                self.builder.build_unconditional_branch(*to)?;
+            Stmt::Break => {
+                let &(_, after) = self.loops.last().expect("lowering refuses one outside");
+                self.builder.build_unconditional_branch(after)?;
+                // Nothing reaches what follows, but it needs somewhere to go.
+                self.at(self.new_block());
+            }
+            Stmt::Continue => {
+                let &(head, _) = self.loops.last().expect("lowering refuses one outside");
+                self.builder.build_unconditional_branch(head)?;
                 // Nothing reaches what follows, but it needs somewhere to go.
                 self.at(self.new_block());
             }
@@ -824,9 +835,9 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         args: &[Arg],
     ) -> BuildResult<()> {
         let library = &Project::get(self.backend.db).libraries(self.backend.db)[library as usize];
-        let mut exports = library.exports.iter();
-        let export = exports.find(|(_, index)| **index == function);
-        let (name, _) = export.expect("`@extern` names an export");
+        let name = library
+            .export_name(function)
+            .expect("`@extern` names an export");
         let mut values: Vec<BasicValueEnum<'ctx>> = Vec::new();
         let mut attributes = Vec::new();
         let result = to.and_then(|to| Some((self.scalar_slot(to)?, self.scalar_type(to)?)));
@@ -1039,8 +1050,8 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
     ) -> BuildResult<()> {
         if ty == Scalar::Bool {
             let byte = self.backend.context.i8_type();
-            let value_ = value.into_int_value();
-            value = self.builder.build_int_z_extend(value_, byte, "")?.into();
+            let bool_val = value.into_int_value();
+            value = self.builder.build_int_z_extend(bool_val, byte, "")?.into();
         }
         let store = self.builder.build_store(at, value)?;
         store.set_alignment(1).expect("a power of two");

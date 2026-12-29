@@ -56,10 +56,10 @@ pub struct Module<'a> {
 
 /// Rejects a linked module if any function's stack frame exceeds the WASM stack.
 fn validate_linked(linked: &Linked) -> Result<Module<'_>, Vec<Diagnostic>> {
-    if linked.cramped.is_empty() {
+    if linked.oversized_frames.is_empty() {
         Ok(linked.into())
     } else {
-        Err(linked.cramped.clone())
+        Err(linked.oversized_frames.clone())
     }
 }
 
