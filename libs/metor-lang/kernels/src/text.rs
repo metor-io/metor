@@ -10,6 +10,33 @@ use core::ptr;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::str::{FromStr, from_utf8};
 
+/// Runs `f` and catches panics on native targets so a kernel failure never
+/// unwinds across an `extern "C"` boundary and aborts the host process.
+#[cfg(not(target_family = "wasm"))]
+fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+#[cfg(target_family = "wasm")]
+fn guard<R>(_fallback: R, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Returns a shared byte slice, avoiding `from_raw_parts` on zero-length
+/// (possibly null) pointers.
+///
+/// # Safety
+///
+/// If `len > 0`, `ptr` must be valid for reading `len` initialized bytes.
+unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: `len > 0` and caller guarantees `ptr` is valid for `len` bytes.
+        unsafe { from_raw_parts(ptr, len) }
+    }
+}
+
 /// The start of `bytes` that is text: up to the first NUL, or the first byte
 /// that is not UTF-8.
 fn text(bytes: &[u8]) -> &[u8] {
@@ -21,15 +48,17 @@ fn text(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// How long the text at `at` is.
+/// Returns the byte length of valid UTF-8 text before the first NUL in `at[..size]`.
 ///
 /// # Safety
 ///
-/// `at` must be valid for reading `size` bytes.
+/// If `size > 0`, `at` must be valid for reading `size` bytes.
 #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 pub unsafe extern "C" fn text_len(at: *const u8, size: usize) -> usize {
-    // SAFETY: the caller's contract.
-    text(unsafe { from_raw_parts(at, size) }).len()
+    guard(0, || {
+        // SAFETY: Caller guarantees `at` is valid for `size` bytes when `size > 0`.
+        text(unsafe { raw_bytes(at, size) }).len()
+    })
 }
 
 /// Where text goes.
@@ -154,34 +183,41 @@ pub unsafe extern "C" fn write_text(
     style: u32,
     size: usize,
 ) -> usize {
-    // SAFETY: the caller's contract.
-    let (mut out, mut s) = unsafe { (Out::new(out, size, len), from_raw_parts(s, s_len)) };
-    let style = Style::new(fill, width, style);
-    let starts = |byte: &u8| byte & 0xC0 != 0x80;
-    if let Some(most) = style.precision() {
-        let mut all = s.iter().enumerate().filter(|(_, byte)| starts(byte));
-        if let Some((end, _)) = all.nth(most) {
-            s = &s[..end];
+    guard(len, || {
+        // SAFETY: Caller guarantees buffer validity and non-overlap.
+        let (mut out, mut s) = unsafe { (Out::new(out, size, len), raw_bytes(s, s_len)) };
+        let style = Style::new(fill, width, style);
+        let starts = |byte: &u8| byte & 0xC0 != 0x80;
+        if let Some(most) = style.precision() {
+            let mut all = s.iter().enumerate().filter(|(_, byte)| starts(byte));
+            if let Some((end, _)) = all.nth(most) {
+                s = &s[..end];
+            }
         }
-    }
-    let chars = match style.width {
-        0 => 0,
-        _ => s.iter().filter(|byte| starts(byte)).count(),
-    };
-    style.pad(&mut out, b"", s, chars, LEFT);
-    out.len
+        let chars = if style.width == 0 {
+            0
+        } else {
+            s.iter().filter(|byte| starts(byte)).count()
+        };
+        style.pad(&mut out, b"", s, chars, LEFT);
+        out.len
+    })
 }
 
-/// Has room for the longest number: 309 digits, a point, and 100 more.
+/// Capacity for the longest formatted float: 309 integer digits, a decimal
+/// point, and up to [`MAX_FLOAT_PRECISION`] fractional digits.
+const DIGITS_CAP: usize = 420;
+const MAX_FLOAT_PRECISION: usize = 100;
+
 struct Digits {
-    bytes: [u8; 420],
+    bytes: [u8; DIGITS_CAP],
     len: usize,
 }
 
 impl Digits {
     fn new() -> Self {
         Digits {
-            bytes: [0; 420],
+            bytes: [0; DIGITS_CAP],
             len: 0,
         }
     }
@@ -200,15 +236,18 @@ impl Write for Digits {
     }
 }
 
-/// Writes a number's sign and digits, which are all ASCII.
+/// Writes a number's sign, optional base prefix, and ASCII digits.
 fn write_digits(out: &mut Out, style: Style, negative: bool, prefix: &str, digits: &Digits) {
-    let mut sign = Digits::new();
-    let _ = sign.write_str(if negative { "-" } else { style.sign() });
-    if style.has_prefix() {
-        let _ = sign.write_str(prefix);
+    let sign_str = if negative { "-" } else { style.sign() };
+    let prefix_str = if style.has_prefix() { prefix } else { "" };
+    let mut header = [0_u8; 4];
+    let mut header_len = 0;
+    for part in [sign_str.as_bytes(), prefix_str.as_bytes()] {
+        header[header_len..header_len + part.len()].copy_from_slice(part);
+        header_len += part.len();
     }
-    let chars = sign.len + digits.len;
-    style.pad(out, sign.get(), digits.get(), chars, RIGHT);
+    let chars = header_len + digits.len;
+    style.pad(out, &header[..header_len], digits.get(), chars, RIGHT);
 }
 
 fn write_int(out: &mut Out, style: Style, negative: bool, value: u64) {
@@ -278,36 +317,38 @@ macro_rules! write_float {
             style: u32,
             size: usize,
         ) -> usize {
-            // SAFETY: the caller's contract.
-            let mut out = unsafe { Out::new(out, size, len) };
-            let style = Style::new(fill, width, style);
-            let mut digits = Digits::new();
-            let size = if x.is_sign_negative() { -x } else { x };
-            let precision = style.precision().unwrap_or(6);
-            // There is room, so none of these fail.
-            let _ = match style.kind() {
-                _ if x.is_nan() => digits.write_str("nan"),
-                _ if x.is_infinite() => digits.write_str("inf"),
-                b'f' => write!(digits, "{size:.precision$}"),
-                b'e' => {
-                    let mut all = Digits::new();
-                    let _ = write!(all, "{size:.precision$e}");
-                    let all = from_utf8(all.get()).unwrap_or_default();
-                    let (mantissa, exponent) = all.split_once('e').unwrap_or((all, "0"));
-                    let _ = digits.write_str(mantissa);
-                    write_exponent(&mut digits, exponent);
-                    Ok(())
-                }
-                _ => {
-                    let mut shortest = Digits::new();
-                    let _ = write!(shortest, "{size:e}");
-                    write_shortest(&mut digits, &shortest);
-                    Ok(())
-                }
-            };
-            let negative = x.is_sign_negative() && !x.is_nan();
-            write_digits(&mut out, style, negative, "", &digits);
-            out.len
+            guard(len, || {
+                // SAFETY: the caller's contract.
+                let mut out = unsafe { Out::new(out, size, len) };
+                let style = Style::new(fill, width, style);
+                let mut digits = Digits::new();
+                let abs_x = if x.is_sign_negative() { -x } else { x };
+                let precision = style.precision().unwrap_or(6).min(MAX_FLOAT_PRECISION);
+                // `DIGITS_CAP` fits the longest finite float with `MAX_FLOAT_PRECISION`.
+                let _ = match style.kind() {
+                    _ if x.is_nan() => digits.write_str("nan"),
+                    _ if x.is_infinite() => digits.write_str("inf"),
+                    b'f' => write!(digits, "{abs_x:.precision$}"),
+                    b'e' => {
+                        let mut all = Digits::new();
+                        let _ = write!(all, "{abs_x:.precision$e}");
+                        let all = from_utf8(all.get()).unwrap_or_default();
+                        let (mantissa, exponent) = all.split_once('e').unwrap_or((all, "0"));
+                        let _ = digits.write_str(mantissa);
+                        write_exponent(&mut digits, exponent);
+                        Ok(())
+                    }
+                    _ => {
+                        let mut shortest = Digits::new();
+                        let _ = write!(shortest, "{abs_x:e}");
+                        write_shortest(&mut digits, &shortest);
+                        Ok(())
+                    }
+                };
+                let negative = x.is_sign_negative() && !x.is_nan();
+                write_digits(&mut out, style, negative, "", &digits);
+                out.len
+            })
         }
     };
 }
@@ -330,11 +371,13 @@ pub unsafe extern "C" fn write_number_i64(
     style: u32,
     size: usize,
 ) -> usize {
-    // SAFETY: the caller's contract.
-    let mut out = unsafe { Out::new(out, size, len) };
-    let style = Style::new(fill, width, style);
-    write_int(&mut out, style, x < 0, x.unsigned_abs());
-    out.len
+    guard(len, || {
+        // SAFETY: the caller's contract.
+        let mut out = unsafe { Out::new(out, size, len) };
+        let style = Style::new(fill, width, style);
+        write_int(&mut out, style, x < 0, x.unsigned_abs());
+        out.len
+    })
 }
 
 /// Writes an integer, as Python does.
@@ -352,69 +395,86 @@ pub unsafe extern "C" fn write_number_u64(
     style: u32,
     size: usize,
 ) -> usize {
-    // SAFETY: the caller's contract.
-    let mut out = unsafe { Out::new(out, size, len) };
-    write_int(&mut out, Style::new(fill, width, style), false, x);
-    out.len
+    guard(len, || {
+        // SAFETY: the caller's contract.
+        let mut out = unsafe { Out::new(out, size, len) };
+        write_int(&mut out, Style::new(fill, width, style), false, x);
+        out.len
+    })
 }
 
-/// Finishes text of `len` bytes: cuts what does not fit at a character, and
-/// all that follows a NUL, and fills the rest with NULs.
+/// Finishes text of `len` bytes: truncates at a UTF-8 boundary and NUL-fills
+/// the remaining capacity.
 ///
 /// # Safety
 ///
-/// `out` must be valid for reading and writing `size` bytes, of which the
-/// first `len` are written, or all but the last if `len` is more than fits.
+/// If `size > 0`, `out` must be valid for reading and writing `size` bytes, of
+/// which the first `len.min(size - 1)` bytes are initialized.
 #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 pub unsafe extern "C" fn write_end(out: *mut u8, len: usize, size: usize) {
-    let len = len.min(size.saturating_sub(1));
-    // SAFETY: the caller's contract. What is not written yet is zeroed before
-    // it is borrowed.
-    let bytes = unsafe {
-        ptr::write_bytes(out.add(len), 0, size - len);
-        from_raw_parts_mut(out, size)
-    };
-    let end = text(&bytes[..len]).len();
-    bytes[end..].fill(0);
+    if size == 0 {
+        return;
+    }
+    guard((), || {
+        let len = len.min(size - 1);
+        // SAFETY: `size > 0` and caller guarantees `out` is valid for `size`
+        // bytes; bytes from `len..size` are zeroed before creating `&mut [u8]`.
+        let bytes = unsafe {
+            ptr::write_bytes(out.add(len), 0, size - len);
+            from_raw_parts_mut(out, size)
+        };
+        let end = text(&bytes[..len]).len();
+        bytes[end..].fill(0);
+    });
+}
+
+/// Resolves a built-in text or numeric parsing kernel by symbol name.
+#[cfg(not(target_family = "wasm"))]
+pub fn find(name: &str) -> Option<*const ()> {
+    Some(match name {
+        "text_len" => text_len as *const (),
+        "write_text" => write_text as *const (),
+        "write_number_f32" => write_number_f32 as *const (),
+        "write_number_f64" => write_number_f64 as *const (),
+        "write_number_i64" => write_number_i64 as *const (),
+        "write_number_u64" => write_number_u64 as *const (),
+        "write_end" => write_end as *const (),
+        _ => return find_parse(name),
+    })
 }
 
 macro_rules! parse {
     ($($name:ident: $number:ty,)*) => {$(
-        /// Reads a number that is all of `s`, as Rust's `parse` does. Returns
-        /// whether it is one, and leaves 0 if not.
+        /// Parses `s` as a number, matching Rust's [`FromStr`]. Returns `1` on
+        /// success, or `0` and writes `0` to `out` on failure.
         ///
         /// # Safety
         ///
-        /// `out` must be valid for writing a number, though it need not be
-        /// aligned, and `s` for reading `len` bytes.
+        /// `out` must be valid for unaligned writes of `size_of::<$number>()`
+        /// bytes, and if `len > 0`, `s` must be valid for reading `len` bytes.
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub unsafe extern "C" fn $name(out: *mut $number, s: *const u8, len: usize) -> i32 {
-            // SAFETY: the caller's contract.
-            let s = unsafe { from_raw_parts(s, len) };
-            let value = from_utf8(s).ok().and_then(|s| <$number>::from_str(s).ok());
-            // SAFETY: as above.
-            unsafe { out.write_unaligned(value.unwrap_or_default()) };
-            value.is_some().into()
+            guard(0, || {
+                // SAFETY: Caller guarantees `s` is valid for `len` bytes when `len > 0`.
+                let s = unsafe { raw_bytes(s, len) };
+                let value = from_utf8(s).ok().and_then(|s| <$number>::from_str(s).ok());
+                // SAFETY: Caller guarantees `out` is valid for an unaligned write.
+                unsafe { out.write_unaligned(value.unwrap_or_default()) };
+                value.is_some().into()
+            })
         }
     )*
 
-    /// Where one of these is, by name.
     #[cfg(not(target_family = "wasm"))]
-    pub fn find(name: &str) -> Option<*const ()> {
+    fn find_parse(name: &str) -> Option<*const ()> {
         Some(match name {
-            "text_len" => text_len as *const (),
-            "write_text" => write_text as *const (),
-            "write_number_f32" => write_number_f32 as *const (),
-            "write_number_f64" => write_number_f64 as *const (),
-            "write_number_i64" => write_number_i64 as *const (),
-            "write_number_u64" => write_number_u64 as *const (),
-            "write_end" => write_end as *const (),
             $(stringify!($name) => $name as *const (),)*
             _ => return None,
         })
     }
 
-    /// Parses `s` as the type that `name` ends with. Gives its bytes.
+    /// Parses `s` as the type that `name` ends with, returning its native-endian
+    /// bytes and whether parsing succeeded.
     #[cfg(all(not(target_family = "wasm"), feature = "verify"))]
     pub fn call_parse(name: &str, s: &[u8]) -> Option<(Vec<u8>, bool)> {
         $(if name == stringify!($name) {

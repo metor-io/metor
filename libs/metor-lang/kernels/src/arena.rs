@@ -9,15 +9,29 @@ use core::ptr::null_mut;
 const SIZE: usize = 1 << 20;
 const SLOTS: usize = 64;
 
+#[derive(Clone, Copy)]
+struct Slot {
+    start: usize,
+    prev_top: usize,
+    freed: bool,
+}
+
+impl Slot {
+    const EMPTY: Self = Slot {
+        start: 0,
+        prev_top: 0,
+        freed: false,
+    };
+}
+
 struct State {
     /// Byte offset of the next free byte in `bytes`.
     top: usize,
     /// Number of currently live allocations.
     live: usize,
-    /// LIFO log of allocations `(start, prev_top, freed)` so temporary
-    /// allocations and their alignment padding are reclaimed even when `faer`
-    /// retains an earlier block.
-    slots: [(usize, usize, bool); SLOTS],
+    /// LIFO log of allocations so temporary allocations and their alignment
+    /// padding are reclaimed even when `faer` retains an earlier block.
+    slots: [Slot; SLOTS],
     depth: usize,
 }
 
@@ -38,15 +52,16 @@ impl Arena {
             state: UnsafeCell::new(State {
                 top: 0,
                 live: 0,
-                slots: [(0, 0, false); SLOTS],
+                slots: [Slot::EMPTY; SLOTS],
                 depth: 0,
             }),
         }
     }
 }
 
-// SAFETY: WebAssembly execution here is single-threaded, and a test keeps its
-// arena to itself.
+// SAFETY: Single-threaded WebAssembly (`wasm32` without `atomics`) has no
+// concurrent threads accessing the arena.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 unsafe impl Sync for Arena {}
 
 // SAFETY: Every returned non-null pointer lies within `self.bytes`, satisfies
@@ -74,7 +89,11 @@ unsafe impl GlobalAlloc for Arena {
         let prev_top = state.top;
         state.top = end;
         state.live += 1;
-        state.slots[state.depth] = (start, prev_top, false);
+        state.slots[state.depth] = Slot {
+            start,
+            prev_top,
+            freed: false,
+        };
         state.depth += 1;
         // SAFETY: `start <= end <= SIZE`, so `start` is within `self.bytes`.
         unsafe { self.bytes.get().cast::<u8>().add(start) }
@@ -92,12 +111,12 @@ unsafe impl GlobalAlloc for Arena {
         let start = block.addr() - self.bytes.get().addr();
         if let Some(pos) = state.slots[..state.depth]
             .iter()
-            .rposition(|&(slot_start, _, freed)| !freed && slot_start == start)
+            .rposition(|slot| !slot.freed && slot.start == start)
         {
-            state.slots[pos].2 = true;
-            while state.depth > 0 && state.slots[state.depth - 1].2 {
+            state.slots[pos].freed = true;
+            while state.depth > 0 && state.slots[state.depth - 1].freed {
                 state.depth -= 1;
-                state.top = state.slots[state.depth].1;
+                state.top = state.slots[state.depth].prev_top;
             }
         }
     }
@@ -107,6 +126,14 @@ unsafe impl GlobalAlloc for Arena {
 mod tests {
     use super::*;
 
+    /// Single-threaded test wrapper for placing a 1 MiB `Arena` in static
+    /// storage instead of overflowing the test thread stack.
+    struct TestArena(Arena);
+
+    // SAFETY: Each test owns its own private `static TestArena` and runs on
+    // a single thread.
+    unsafe impl Sync for TestArena {}
+
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).expect("a layout")
     }
@@ -114,10 +141,10 @@ mod tests {
     /// Blocks do not overlap, are aligned, and keep what is written to them,
     /// in whatever order they are freed.
     #[test]
-    fn blocks_are_apart() {
+    fn allocations_do_not_overlap() {
         // Too large for the stack.
-        static ARENA: Arena = Arena::new();
-        let arena = &ARENA;
+        static ARENA: TestArena = TestArena(Arena::new());
+        let arena = &ARENA.0;
         let mut seed = 1_u32;
         let mut random = |n: u32| {
             seed ^= seed << 13;
@@ -162,25 +189,26 @@ mod tests {
 
     /// Freeing the last block on record must not free one that is not.
     #[test]
-    fn more_blocks_than_slots_are_refused() {
-        static ARENA: Arena = Arena::new();
+    fn alloc_returns_null_when_slots_full() {
+        static ARENA: TestArena = TestArena(Arena::new());
+        let arena = &ARENA.0;
         let one = layout(16, 16);
         // SAFETY: the layout has a size, and each block is freed once.
         unsafe {
-            let blocks: Vec<_> = (0..SLOTS).map(|_| ARENA.alloc(one)).collect();
+            let blocks: Vec<_> = (0..SLOTS).map(|_| arena.alloc(one)).collect();
             assert!(blocks.iter().all(|block| !block.is_null()));
-            assert!(ARENA.alloc(one).is_null());
-            ARENA.dealloc(blocks[SLOTS - 1], one);
-            assert_eq!(ARENA.alloc(one), blocks[SLOTS - 1]);
-            assert!(ARENA.alloc(one).is_null());
+            assert!(arena.alloc(one).is_null());
+            arena.dealloc(blocks[SLOTS - 1], one);
+            assert_eq!(arena.alloc(one), blocks[SLOTS - 1]);
+            assert!(arena.alloc(one).is_null());
         }
     }
 
     #[test]
-    fn a_full_arena_gives_null_until_it_is_freed() {
+    fn full_arena_returns_null_until_freed() {
         // Too large for the stack.
-        static ARENA: Arena = Arena::new();
-        let arena = &ARENA;
+        static ARENA: TestArena = TestArena(Arena::new());
+        let arena = &ARENA.0;
         let (half, more) = (layout(SIZE / 2, 16), layout(SIZE / 2 + 1, 1));
         // SAFETY: the layouts have sizes, and each block is freed once.
         unsafe {

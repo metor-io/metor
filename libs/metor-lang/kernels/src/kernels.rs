@@ -128,7 +128,16 @@ macro_rules! products {
                 }
             });
         }
-    )*};
+    )*
+
+    #[cfg(not(target_family = "wasm"))]
+    fn find_product(name: &str) -> Option<*const ()> {
+        Some(match name {
+            $(stringify!($matmul) => $matmul as *const (),)*
+            _ => return None,
+        })
+    }
+    };
 }
 
 products! {
@@ -263,8 +272,22 @@ macro_rules! kernels {
 kernels!(f64, transpose_f64, inverse_f64, cholesky_f64);
 kernels!(f32, transpose_f32, inverse_f32, cholesky_f32);
 
-/// What [`math!`] exports.
-mod functions {
+/// Resolves any matrix or math kernel by symbol name.
+#[cfg(not(target_family = "wasm"))]
+pub fn find(name: &str) -> Option<*const ()> {
+    Some(match name {
+        "transpose_f32" => transpose_f32 as *const (),
+        "transpose_f64" => transpose_f64 as *const (),
+        "inverse_f32" => inverse_f32 as *const (),
+        "inverse_f64" => inverse_f64 as *const (),
+        "cholesky_f32" => cholesky_f32 as *const (),
+        "cholesky_f64" => cholesky_f64 as *const (),
+        _ => return find_product(name).or_else(|| find_math(name)),
+    })
+}
+
+/// Scalar math implementations exported via [`math!`].
+mod math_impl {
     pub(super) use libm::*;
 
     macro_rules! floored {
@@ -314,13 +337,13 @@ macro_rules! math {
     ($($float:ty, $from:ident, $name:ident($($arg:ident),+);)*) => {$(
         #[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
         pub extern "C" fn $name($($arg: $float),+) -> $float {
-            functions::$from($($arg),+)
+            math_impl::$from($($arg),+)
         }
     )*
 
-    /// Where one of these is, by name.
+    /// Resolves a math kernel by symbol name.
     #[cfg(not(target_family = "wasm"))]
-    pub fn math(name: &str) -> Option<*const ()> {
+    fn find_math(name: &str) -> Option<*const ()> {
         $(if name == stringify!($name) {
             return Some($name as *const ());
         })*
@@ -416,7 +439,7 @@ fn lu_inverse<T: RealField>(out: &mut [T], from: &[T], n: usize) -> bool {
             stack,
             Default::default(),
         );
-        if !regular(lu.as_ref()) {
+        if !is_nonsingular(lu.as_ref()) {
             return false;
         }
         let inv = MatMut::from_row_major_slice_mut(&mut *out, n, n);
@@ -425,8 +448,9 @@ fn lu_inverse<T: RealField>(out: &mut [T], from: &[T], n: usize) -> bool {
     })
 }
 
-/// Whether no pivot is negligible beside the largest, as nox decides.
-fn regular<T: RealField>(lu: MatRef<'_, T>) -> bool {
+/// Returns whether no LU pivot is negligible relative to the largest pivot,
+/// matching `nox`'s invertibility criterion.
+fn is_nonsingular<T: RealField>(lu: MatRef<'_, T>) -> bool {
     let n = lu.nrows();
     let mut largest = T::ZERO;
     for i in 0..n {
@@ -442,10 +466,12 @@ fn regular<T: RealField>(lu: MatRef<'_, T>) -> bool {
     (0..n).all(|i| lu[(i, i)].abs() > least)
 }
 
+const STACK_SCRATCH_BYTES: usize = 4096;
+
 /// Provides scratch space from the stack for small requests, falling back to
 /// the global allocator for larger matrices.
 fn scratch<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
-    let mut small = [MaybeUninit::uninit(); 4096];
+    let mut small = [MaybeUninit::uninit(); STACK_SCRATCH_BYTES];
     if req.unaligned_bytes_required() <= small.len() {
         f(MemStack::new(&mut small))
     } else {
@@ -514,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn matrices_without_an_answer_are_refused() {
+    fn singular_matrices_return_false() {
         for n in [1, 2, 3, 4, 7] {
             let zeros = vec![0.0_f32; n * n];
             let mut out = vec![0.0_f32; n * n];

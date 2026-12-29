@@ -27,8 +27,9 @@ pub const MANIFEST: &str = crate::manifest::SECTION;
 /// for host frames and any Rust/kernel functions reached by the call.
 pub const STACK: usize = 256 * 1024;
 
-/// What a function returns when it ran.
+/// Status code returned when a compiled function completes normally.
 pub const RAN: i32 = 0;
+// Status 1 is reserved for generic/unspecified runtime traps.
 /// Trap status: an index or slice length was out of range.
 pub const OUT_OF_RANGE: i32 = 2;
 /// Trap status: integer division or modulo by zero.
@@ -169,21 +170,7 @@ impl Context {
 /// Resolves a built-in kernel by symbol name.
 #[cfg(feature = "run")]
 fn kernel(name: &str) -> Option<*const ()> {
-    Some(match name {
-        "matmul_f32" => kernels::matmul_f32 as *const (),
-        "matmul_f64" => kernels::matmul_f64 as *const (),
-        "matmul_u8" => kernels::matmul_u8 as *const (),
-        "matmul_u16" => kernels::matmul_u16 as *const (),
-        "matmul_u32" => kernels::matmul_u32 as *const (),
-        "matmul_u64" => kernels::matmul_u64 as *const (),
-        "transpose_f32" => kernels::transpose_f32 as *const (),
-        "transpose_f64" => kernels::transpose_f64 as *const (),
-        "inverse_f32" => kernels::inverse_f32 as *const (),
-        "inverse_f64" => kernels::inverse_f64 as *const (),
-        "cholesky_f32" => kernels::cholesky_f32 as *const (),
-        "cholesky_f64" => kernels::cholesky_f64 as *const (),
-        _ => return kernels::math(name).or_else(|| text::find(name)),
-    })
+    kernels::find(name).or_else(|| text::find(name))
 }
 
 #[cfg(all(test, feature = "run"))]
@@ -212,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn a_context_can_move_between_calls() {
+    fn context_moves_between_calls() {
         let manifest = Manifest {
             kernels: vec!["transpose_f64".into(), "inverse_f32".into()],
             ..Manifest::default()
@@ -236,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_kernel_is_named() {
+    fn missing_kernel_reports_name() {
         let manifest = Manifest {
             kernels: vec!["transpose_f64".into(), "absent".into()],
             ..Manifest::default()

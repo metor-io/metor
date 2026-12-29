@@ -13,6 +13,11 @@ description = "The nox kernels that metor-lang links into the modules it compile
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Unused when building the WASM cdylib; declared so `#[path]`-shared sources
+# compile without `unexpected_cfgs` warnings.
+verify = []
+
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["linalg"] }
 # The same version as the root workspace, whose native code must give the same bits.
