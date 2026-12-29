@@ -1,5 +1,7 @@
 //! Lowers operators, literals, and names.
 
+use std::slice::from_mut;
+
 use super::arrays::{element_of, place};
 use super::format::Room;
 use super::*;
@@ -502,9 +504,7 @@ impl<'db> Lower<'db> {
             let element = wanted.unwrap_or_else(|| self.default_element(&[a, b]));
             let hints = [a, b].map(|e| self.bare_type(e, &element));
             let mut a = self.value(a, hints[0].as_ref(), None);
-            let mark = self.mark();
-            let b = self.value(b, hints[1].as_ref(), None);
-            self.settle(mark, &mut a);
+            let b = self.after(from_mut(&mut a), |l| l.value(b, hints[1].as_ref(), None));
             return (a, b);
         }
         let has_float = numeral && (self.has_float(a) || self.has_float(b));
@@ -539,10 +539,8 @@ impl<'db> Lower<'db> {
         } else {
             let wanted = hint(self, a, a_fills, None);
             let mut a = self.value(a, wanted.as_ref(), None);
-            let mark = self.mark();
             let wanted = hint(self, b, b_fills, Some(&a.ty));
-            let b = self.value(b, wanted.as_ref(), None);
-            self.settle(mark, &mut a);
+            let b = self.after(from_mut(&mut a), |l| l.value(b, wanted.as_ref(), None));
             (a, b)
         }
     }
@@ -664,10 +662,8 @@ impl<'db> Lower<'db> {
                 wanted = ty.filter(|ty| matches!(ty, Ty::Float(_)));
             }
             let mut left = self.value(a, wanted.as_ref(), None);
-            let mark = self.mark();
             let wanted = self.amount(&left.ty, b);
-            let right = self.value(b, wanted.as_ref(), None);
-            self.settle(mark, &mut left);
+            let right = self.after(from_mut(&mut left), |l| l.value(b, wanted.as_ref(), None));
             return self.binary_values(op, left, right, span, want, to);
         }
         let (left, right) = self.sides(a, b, want, op == BinaryOp::MatMul);
@@ -1071,18 +1067,15 @@ impl<'db> Lower<'db> {
             let span = parts.first().map(|part| part.span).unwrap_or_default();
             return self.error(span, "a tuple has at least two parts");
         }
-        let mut values: Vec<(Value<'db>, Mark, Span)> = Vec::new();
+        let mut values: Vec<Value<'db>> = Vec::new();
         for (i, part) in parts.iter().enumerate() {
             let hint = hints.map(|hints| payload(&hints[i]));
-            let value = self.value(part, hint, None);
-            values.push((value, self.mark(), part.span));
-        }
-        for (value, mark, _) in values.iter_mut().rev() {
-            self.settle(*mark, value);
+            let value = self.after(&mut values, |l| l.value(part, hint, None));
+            values.push(value);
         }
         let types: Vec<_> = match hints {
             Some(hints) => hints.clone(),
-            None => values.iter().map(|(value, ..)| value.ty.clone()).collect(),
+            None => values.iter().map(|value| value.ty.clone()).collect(),
         };
         if types.contains(&Ty::Error) {
             return Value::error();
@@ -1094,8 +1087,9 @@ impl<'db> Lower<'db> {
         let ty = Ty::Tuple(types.clone());
         let to = self.target(&ty, to.zip(want));
         let mut from = Vec::new();
-        for (((value, _, span), ty), offset) in values.into_iter().zip(&types).zip(offsets) {
-            from.extend(self.keep(&to.at(offset), ty, value, span));
+        let typed = types.iter().zip(offsets);
+        for ((value, part), (ty, offset)) in values.into_iter().zip(parts).zip(typed) {
+            from.extend(self.keep(&to.at(offset), ty, value, part.span));
         }
         self.made(ty, to, &from, parts[0].span)
     }

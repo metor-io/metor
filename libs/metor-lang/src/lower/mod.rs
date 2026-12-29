@@ -744,6 +744,41 @@ impl<'db> Lower<'db> {
         to
     }
 
+    /// Lowers what comes after `earlier`, which `later` can change.
+    ///
+    /// Reads happen where a value is used, so in `x.n + bump(x)` the left side
+    /// has to be read before the call.
+    fn after<T>(&mut self, earlier: &mut [Value<'db>], later: impl FnOnce(&mut Self) -> T) -> T {
+        let effects = self.effects;
+        let (result, code) = self.aside(later);
+        if self.effects != effects {
+            for value in earlier {
+                self.freeze(value);
+            }
+        }
+        self.append(code);
+        result
+    }
+
+    /// Reads what `value` is now, so that nothing after this changes it.
+    fn freeze(&mut self, value: &mut Value<'db>) {
+        match &mut value.kind {
+            Kind::Scalar(expr) => *expr = self.once(expr.clone()),
+            Kind::Memory { place, owned } if !*owned => {
+                let to = self.temp(&value.ty);
+                self.copy(&to, place.clone(), &value.ty);
+                (*place, *owned) = (to, true);
+            }
+            Kind::View(view) => {
+                for index in &mut view.at.indices {
+                    index.index = self.once(index.index.clone());
+                }
+                view.len = self.once(view.len.clone());
+            }
+            _ => {}
+        }
+    }
+
     /// Evaluates `value` once, for something that uses it more often.
     fn once(&mut self, value: Expr) -> Expr {
         if is_const(&value) || matches!(*value.kind, M::Load(_)) && !self.reads_memory(&value) {
