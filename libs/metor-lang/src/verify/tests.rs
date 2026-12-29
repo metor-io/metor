@@ -2,9 +2,8 @@
 
 use wasmi::{Engine, Linker, MemoryType, Module, Store, Val};
 
-use super::interpret::{Bodies, Interpreter, LOG_BYTES, Stop, Value};
+use super::interpret::{ADDRESS, Interpreter, LOG_BYTES, Stop, Value};
 use super::memory::Memory;
-use super::semantics;
 use crate::Compiler;
 use crate::compiler::Db;
 use crate::db::{Def, Instance, Project, resolve};
@@ -159,9 +158,8 @@ fn rule<'db>(params: &[Scalar], result: Expr) -> Function<'db> {
 fn run<'db>(db: &'db Db, body: &Function<'db>, args: &[u64]) -> Result<Option<u64>, Stop> {
     let mut memory = Memory::default();
     let manifest = crate::manifest::Manifest::default();
-    let bodies = Bodies::new();
     let log = super::memory::Address::NULL;
-    let mut interpreter = Interpreter::new(db, &mut memory, log, &manifest, &bodies);
+    let mut interpreter = Interpreter::new(db, &mut memory, log, &manifest);
     let args = body
         .locals
         .iter()
@@ -172,7 +170,7 @@ fn run<'db>(db: &'db Db, body: &Function<'db>, args: &[u64]) -> Result<Option<u6
         });
     let args: Vec<_> = args.collect();
     let result = interpreter.run(body, def(db, "mix"), &args)?;
-    Ok(result.map(|value| value.raw.at))
+    Ok(result.map(|value| value.raw.addr))
 }
 
 /// Every operation, with the types it takes.
@@ -344,7 +342,7 @@ fn expected(result: &Expr, args: &[u64]) -> Option<Result<u64, i32>> {
 /// The definition of MIR agrees with exact arithmetic: for every pair of 8-bit
 /// values, and near the limits of all others.
 #[test]
-fn rules_are_right() {
+fn mir_ops_match_exact_arithmetic() {
     let compiler = compiler();
     let mut random = Random::new(1);
     let mut checked = 0;
@@ -379,7 +377,7 @@ fn rules_are_right() {
 
 /// Each operation does the same everywhere, near the limits of its types.
 #[test]
-fn rules_agree() {
+fn mir_ops_agree_across_backends() {
     let first = PARAMS.len() as u32;
     let rules = rules_from(first);
     assert!(rules.len() > 250, "only {}", rules.len());
@@ -436,7 +434,7 @@ fn rules_agree() {
     });
 }
 
-/// Where [`rules_agree`] puts what an operation gives.
+/// Where [`mir_ops_agree_across_backends`] puts what an operation gives.
 const RESULT: u32 = 32;
 
 /// Which NaN a result is may differ, so this makes them one.
@@ -922,7 +920,7 @@ fn arguments(random: &mut Random) -> ([u64; 4], [u8; SIZE as usize]) {
 /// Raw MIR does the same in the interpreter, WASM, and machine code, optimized
 /// or not.
 #[test]
-fn raw_bodies_agree() {
+fn random_mir_functions_agree_across_backends() {
     let finished = std::sync::atomic::AtomicU32::new(0);
     let total = std::sync::atomic::AtomicU32::new(0);
     each(200, |compiler, seed| {
@@ -948,7 +946,6 @@ fn raw_bodies_agree() {
         }
     });
     let (finished, total) = (finished.into_inner(), total.into_inner());
-    eprintln!("{finished} of {total} calls finish");
     assert!(
         total < 100 || finished * 2 > total,
         "only {finished} of {total} finish"
@@ -963,12 +960,11 @@ fn interpreted<'db>(
     bytes: [u8; SIZE as usize],
 ) -> Result<Outcome, String> {
     let mut memory = Memory::default();
-    let at = memory.make("the host's bytes", SIZE);
+    let at = memory.allocate("the host's bytes", SIZE);
     memory.fill(at, &bytes).expect("it was just made");
-    let log = memory.make("the log", LOG_BYTES);
+    let log = memory.allocate("the log", LOG_BYTES);
     let manifest = crate::manifest::Manifest::default();
-    let bodies = Bodies::new();
-    let mut interpreter = Interpreter::new(db, &mut memory, log, &manifest, &bodies);
+    let mut interpreter = Interpreter::new(db, &mut memory, log, &manifest);
     let mut values = Vec::new();
     for (local, arg) in PARAMS.iter().zip(args) {
         if let Local::Scalar(ty) = local {
@@ -977,11 +973,11 @@ fn interpreted<'db>(
     }
     values.push(Value::address(at));
     let result = match interpreter.run(body, def, &values) {
-        Ok(value) => Ok(value.expect("it returns something").raw.at),
+        Ok(value) => Ok(value.expect("it returns something").raw.addr),
         Err(Stop::Trap(status)) => Err(status),
         Err(other) => return Err(format!("{other:?}")),
     };
-    let bytes = memory.look(at, SIZE as usize);
+    let bytes = memory.inspect(at, SIZE as usize);
     let bytes: Option<Vec<u8>> = bytes.into_iter().collect();
     Ok((result, bytes.ok_or("it leaves bytes without a value")?))
 }
@@ -1132,4 +1128,4 @@ fn call_native(
     (result, bytes.to_vec())
 }
 
-const _: () = assert!(semantics::ADDRESS == 64);
+const _: () = assert!(ADDRESS == 64);

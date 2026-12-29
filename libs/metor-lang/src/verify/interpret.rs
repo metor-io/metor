@@ -1,39 +1,72 @@
-//! Runs MIR, and stops at anything a sound program never does.
+//! MIR interpreter that checks memory bounds, initialization, and borrow rules.
 //!
-//! The backends trust that lowering and the borrow checker are right. This
-//! does not: it finds an access outside a value, a read of bytes that nothing
-//! wrote, a value used after it moved or ended, and a borrow that conflicts
-//! with another.
-
-use std::borrow::Cow;
-use std::collections::HashMap;
+//! Backends trust lowering and the borrow checker. This interpreter checks
+//! every access directly: out-of-bounds accesses, reads of uninitialized bytes,
+//! use-after-move/free, and conflicting borrows all halt with [`Stop::Fault`].
 
 use salsa::Database;
 
 use super::memory::{Access, Address, Fault, Memory};
-use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To};
-use crate::db::{Def, Instance, Project};
+use crate::db::{Def, Project};
 use crate::describe::log_site;
 use crate::entry::{LOG_HEADER, LOG_SIZE, record};
 use crate::lower::lower;
 use crate::manifest::Manifest;
-use crate::mir::{Borrow, Callee, Function, Local, Note, Scalar, Site, Stmt};
-use crate::native::STACK_OVERFLOW;
+use crate::mir::{
+    Arg, Borrow, Callee, Expr, ExprKind, Function, Local, Note, Op, Place, Scalar, Site, Stmt,
+};
+use crate::native::{DIVIDED_BY_ZERO, OUT_OF_RANGE, RAN, STACK_OVERFLOW};
+use crate::syntax::CompareOp;
 use crate::types::Float;
 use crate::{kernels, text};
 
-/// Why a call did not return.
+/// Width of a simulated address in bits.
+pub(super) const ADDRESS: u32 = 64;
+/// Total size of the log buffer in memory.
+pub(super) const LOG_BYTES: u32 = LOG_HEADER + LOG_SIZE;
+
+/// Maximum call nesting depth.
+const MAX_DEPTH: usize = 200;
+/// Maximum total stack-frame bytes across active calls.
+const MAX_STACK: u32 = 64 * 1024;
+/// Active borrow count threshold before sweeping unreachable borrows.
+const MAX_BORROWS: usize = 256;
+/// Default statement/loop iteration budget per top-level call.
+const DEFAULT_STEP_LIMIT: u64 = 2_000_000;
+
+const _: () = assert!(RAN == 0, "native status 0 indicates success");
+
+/// Why an interpreted call halted without returning normally.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// It stopped itself, with one of [`native`](crate::native)'s reasons.
+    /// Halted with a runtime trap status code from [`native`](crate::native).
     Trap(i32),
-    /// It did what no sound program does. This is a bug in the compiler.
+    /// Violated memory safety or MIR invariants (indicates a compiler bug).
     Fault(String),
-    /// It ran for too long.
+    /// Exceeded the interpreter's execution step budget.
     Steps,
-    /// It calls something that only runs when compiled.
+    /// Called an external function that is only available when compiled.
     Extern(String),
 }
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::Trap(status) => {
+                if let Some(reason) = crate::native::describe(*status) {
+                    write!(f, "trapped ({status}): {reason}")
+                } else {
+                    write!(f, "trapped with status {status}")
+                }
+            }
+            Stop::Fault(message) => write!(f, "fault: {message}"),
+            Stop::Steps => f.write_str("step limit exceeded"),
+            Stop::Extern(name) => write!(f, "external function `{name}` cannot be interpreted"),
+        }
+    }
+}
+
+impl std::error::Error for Stop {}
 
 impl From<Fault> for Stop {
     fn from(Fault(message): Fault) -> Self {
@@ -41,57 +74,83 @@ impl From<Fault> for Stop {
     }
 }
 
-/// Calls can nest this deep, and use this many bytes of locals.
-const MAX_DEPTH: usize = 200;
-const MAX_STACK: u32 = 64 * 1024;
-/// How many borrows there can be before looking for unused ones.
-const MAX_BORROWS: usize = 256;
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Value {
     pub bits: u32,
-    /// The value, or the address and where it came from.
+    /// Raw bits, plus optional allocation provenance for addresses.
     pub raw: Address,
 }
 
 impl Value {
     pub(super) fn new(bits: u32, value: u64) -> Value {
-        let at = value & (u64::MAX >> (64 - bits));
-        let raw = Address { at, origin: None };
-        Value { bits, raw }
+        let addr = value & mask(bits);
+        Value {
+            bits,
+            raw: Address {
+                addr,
+                provenance: None,
+            },
+        }
     }
 
     pub(super) fn address(raw: Address) -> Value {
         Value { bits: ADDRESS, raw }
     }
 
+    fn bool(value: bool) -> Value {
+        Value::new(1, value.into())
+    }
+
+    fn from_f64(value: f64) -> Value {
+        Value::new(64, value.to_bits())
+    }
+
+    fn from_f32(value: f32) -> Value {
+        Value::new(32, value.to_bits().into())
+    }
+
     fn signed(self) -> i64 {
-        let up = 64 - self.bits;
-        (self.raw.at << up).cast_signed() >> up
+        let shift = 64 - self.bits;
+        (self.raw.addr << shift).cast_signed() >> shift
     }
 }
 
-/// What a function's body is, if not what lowering says.
-pub(super) type Bodies<'a, 'db> = HashMap<Instance<'db>, &'a Function<'db>>;
+/// How control leaves a block early.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Break,
+    Continue,
+    Return(Option<Value>),
+}
+
+/// Where a call writes its result.
+enum CallDest {
+    Nowhere,
+    Local(u32),
+    Address(Value),
+}
+
+enum KernelResult {
+    Handled(Option<Value>),
+    NotFound,
+}
 
 struct Frame<'db> {
     locals: Vec<Local>,
-    /// A scalar's value, or a pointer, or the address of a local in memory.
+    /// Scalar values, pointers, or base addresses of stack-allocated locals.
     values: Vec<Value>,
-    /// Whether each local has been initialized (always true for params and memory slots).
+    /// Whether each local has been initialized (true for params and memory slots).
     initialized: Vec<bool>,
     def: Def<'db>,
-    leave: Option<Leave<Value>>,
+    leave: Option<Leave>,
 }
 
 pub(super) struct Interpreter<'a, 'db> {
-    pub db: &'db dyn Database,
-    pub memory: &'a mut Memory,
-    /// The log, if anything logs.
-    pub log: Address,
-    pub manifest: &'a Manifest,
-    pub bodies: &'a Bodies<'a, 'db>,
-    pub steps: u64,
+    db: &'db dyn Database,
+    memory: &'a mut Memory,
+    log: Address,
+    manifest: &'a Manifest,
+    steps: u64,
     frames: Vec<Frame<'db>>,
     stack: u32,
 }
@@ -102,21 +161,19 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         memory: &'a mut Memory,
         log: Address,
         manifest: &'a Manifest,
-        bodies: &'a Bodies<'a, 'db>,
     ) -> Self {
         Interpreter {
             db,
             memory,
             log,
             manifest,
-            bodies,
-            steps: 2_000_000,
+            steps: DEFAULT_STEP_LIMIT,
             frames: Vec::new(),
             stack: 0,
         }
     }
 
-    /// Calls a function, returning its scalar result.
+    /// Executes `function` with `args`, returning its scalar result (if any).
     pub(super) fn run(
         &mut self,
         function: &Function<'db>,
@@ -130,41 +187,64 @@ impl<'a, 'db> Interpreter<'a, 'db> {
                 function.params
             )));
         }
+        let mut held = Vec::new();
+        let mut allocated = Vec::new();
+        let mut frame_size = 0_u32;
+        let outcome = self.exec_frame(
+            function,
+            def,
+            args,
+            &mut held,
+            &mut allocated,
+            &mut frame_size,
+        );
+        for addr in allocated {
+            self.memory.deallocate(addr);
+        }
+        let mut deinit_err = None;
+        for (address, moved_size) in held {
+            if outcome.is_ok()
+                && moved_size > 0
+                && deinit_err.is_none()
+                && let Err(err) = self.memory.deinit(address, moved_size)
+            {
+                deinit_err = Some(Stop::from(err));
+            }
+            self.memory.release(address);
+        }
+        if let Some(err) = deinit_err {
+            return Err(err);
+        }
+        outcome
+    }
+
+    fn exec_frame(
+        &mut self,
+        function: &Function<'db>,
+        def: Def<'db>,
+        args: &[Value],
+        held: &mut Vec<(Address, u64)>,
+        allocated: &mut Vec<Address>,
+        frame_size: &mut u32,
+    ) -> Result<Option<Value>, Stop> {
         let mut values = Vec::with_capacity(function.locals.len());
         let mut initialized = vec![true; function.params];
         initialized.reserve(function.locals.len().saturating_sub(function.params));
-        let mut held = Vec::new();
         for (i, borrow) in function.borrows.iter().enumerate() {
-            let len = args.get(i + 1).map_or(0, |len| len.raw.at);
-            match self.enter(*borrow, args[i], len, &mut held) {
-                Ok(v) => values.push(v),
-                Err(err) => {
-                    for (address, _) in held {
-                        self.memory.release(address);
-                    }
-                    return Err(err);
-                }
-            }
+            let len = args.get(i + 1).map_or(0, |len| len.raw.addr);
+            values.push(self.enter_borrow(*borrow, args[i], len, held)?);
         }
-        let mut frame = 0_u32;
-        let mut allocated = Vec::new();
         for (i, local) in function.locals.iter().enumerate().skip(function.params) {
             let (val, init) = match local {
                 Local::Scalar(scalar) => (Value::new(scalar.bits(), 0), false),
                 Local::Pointer => (Value::new(ADDRESS, 0), false),
                 Local::Memory { size, .. } => {
-                    frame = frame.saturating_add(*size);
-                    let name = format!("`{}`'s local {i}", def.name(self.db));
-                    if self.stack.saturating_add(frame) > MAX_STACK {
-                        for addr in allocated {
-                            self.memory.end(addr);
-                        }
-                        for (address, _) in held {
-                            self.memory.release(address);
-                        }
+                    *frame_size = frame_size.saturating_add(*size);
+                    if self.stack.saturating_add(*frame_size) > MAX_STACK {
                         return Err(Stop::Trap(STACK_OVERFLOW));
                     }
-                    let addr = self.memory.make(name, *size);
+                    let name = format!("`{}`'s local {i}", def.name(self.db));
+                    let addr = self.memory.allocate(name, *size);
                     allocated.push(addr);
                     (Value::address(addr), true)
                 }
@@ -173,15 +253,9 @@ impl<'a, 'db> Interpreter<'a, 'db> {
             initialized.push(init);
         }
         if self.frames.len() == MAX_DEPTH {
-            for addr in allocated {
-                self.memory.end(addr);
-            }
-            for (address, _) in held {
-                self.memory.release(address);
-            }
             return Err(Stop::Trap(STACK_OVERFLOW));
         }
-        self.stack += frame;
+        self.stack += *frame_size;
         self.frames.push(Frame {
             locals: function.locals.clone(),
             values,
@@ -189,46 +263,25 @@ impl<'a, 'db> Interpreter<'a, 'db> {
             def,
             leave: None,
         });
-        let run_result = self.block(&function.body);
+        let body_result = self.block(&function.body);
         let done = self.frames.pop().expect("pushed above");
-        self.stack -= frame;
-        for addr in allocated {
-            self.memory.end(addr);
-        }
-        if let Err(err) = run_result {
-            for (address, _) in held {
-                self.memory.release(address);
-            }
-            return Err(err);
-        }
+        self.stack -= *frame_size;
+        body_result?;
         let result = match done.leave {
             Some(Leave::Return(result)) => result,
             None if function.result.is_none() => None,
-            _ => {
-                for (address, _) in held {
-                    self.memory.release(address);
-                }
-                return Err(Stop::Fault("a path does not return".into()));
-            }
+            _ => return Err(Stop::Fault("a path does not return".into())),
         };
-        let bits = |value: Option<u32>| value.unwrap_or(0);
-        if bits(result.map(|value| value.bits)) != bits(function.result.map(Scalar::bits)) {
-            for (address, _) in held {
-                self.memory.release(address);
-            }
+        let actual_bits = result.map_or(0, |value| value.bits);
+        let expected_bits = function.result.map_or(0, Scalar::bits);
+        if actual_bits != expected_bits {
             return Err(Stop::Fault("the result has another type".into()));
-        }
-        for (address, gone) in held {
-            if gone > 0 {
-                self.memory.forget(address, gone)?;
-            }
-            self.memory.release(address);
         }
         Ok(result)
     }
 
     /// Borrows what an argument points to until the call returns.
-    fn enter(
+    fn enter_borrow(
         &mut self,
         borrow: Borrow,
         arg: Value,
@@ -237,8 +290,8 @@ impl<'a, 'db> Interpreter<'a, 'db> {
     ) -> Result<Value, Stop> {
         let (size, access) = match borrow {
             Borrow::None => return Ok(arg),
-            // An optional one that is absent.
-            _ if arg.raw.at == 0 => return Ok(arg),
+            // Absent optional parameter (null pointer).
+            _ if arg.raw.addr == 0 => return Ok(arg),
             Borrow::Shared(size) => (size.into(), Access::Shared),
             Borrow::View(stride) => (len * u64::from(stride), Access::Shared),
             Borrow::Exclusive(size) | Borrow::Out(size) | Borrow::Owned(size) => {
@@ -247,10 +300,14 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         };
         let address = self.memory.borrow(arg.raw, size, access, true)?;
         if let Borrow::Out(_) = borrow {
-            self.memory.forget(address, size)?;
+            self.memory.deinit(address, size)?;
         }
-        let gone = matches!(borrow, Borrow::Owned(_)).then_some(size);
-        held.push((address, gone.unwrap_or(0)));
+        let moved_size = if matches!(borrow, Borrow::Owned(_)) {
+            size
+        } else {
+            0
+        };
+        held.push((address, moved_size));
         Ok(Value::address(address))
     }
 
@@ -258,108 +315,463 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         self.frames.last_mut().expect("a call is running")
     }
 
-    fn sweep(&mut self) {
-        if self.memory.borrowed() > MAX_BORROWS {
-            let frames = self.frames.iter();
-            let values = frames.flat_map(|frame| frame.values.iter().map(|value| value.raw));
-            self.memory.sweep(values);
+    fn local_kind(&self, local: u32) -> Local {
+        self.frames.last().expect("a call is running").locals[local as usize]
+    }
+
+    fn get_local(&mut self, local: u32) -> Result<Value, Stop> {
+        let frame = self.frame();
+        if !frame.initialized[local as usize] {
+            return Err(Stop::Fault(format!("read of unset local {local}")));
+        }
+        Ok(frame.values[local as usize])
+    }
+
+    fn set_local(&mut self, local: u32, value: Value) {
+        let frame = self.frame();
+        let slot = &mut frame.values[local as usize];
+        assert_eq!(slot.bits, value.bits, "a local holds one type");
+        *slot = value;
+        frame.initialized[local as usize] = true;
+    }
+
+    fn base_address(&mut self, local: u32) -> Result<Value, Stop> {
+        match self.local_kind(local) {
+            Local::Memory { .. } => Ok(self.frame().values[local as usize]),
+            _ => self.get_local(local),
         }
     }
 
-    /// Calls one of the kernels for text, if `name` is one. Each checks all that
-    /// the kernel reads and writes.
-    fn text_kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Option<Value>>, Stop> {
-        let int = |i: usize| args[i].raw.at;
-        let mut read = |i: usize, len: u64| -> Result<Vec<u8>, Stop> {
-            let mut bytes = Vec::with_capacity(len as usize);
-            for at in 0..len {
-                let byte = self.memory.read(args[i].raw.offset(at), 1)?;
-                bytes.push(byte.at as u8);
+    fn sweep(&mut self) {
+        if self.memory.borrow_count() > MAX_BORROWS {
+            let live_addrs = self
+                .frames
+                .iter()
+                .flat_map(|frame| frame.values.iter().map(|value| value.raw));
+            self.memory.sweep(live_addrs);
+        }
+    }
+
+    fn block(&mut self, stmts: &[Stmt<'db>]) -> Result<(), Stop> {
+        for stmt in stmts {
+            self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
+            self.exec_stmt(stmt)?;
+            if self.frame().leave.is_some() {
+                break;
             }
-            Ok(bytes)
+        }
+        Ok(())
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt<'db>) -> Result<(), Stop> {
+        match stmt {
+            Stmt::Assign(place, value) => {
+                if let Local::Scalar(_) = self.local_kind(place.local) {
+                    let value = self.eval_expr(value)?;
+                    self.set_local(place.local, value);
+                    return Ok(());
+                }
+                let addr = self.eval_address(place)?;
+                let ty = value.ty;
+                let value = self.eval_expr(value)?;
+                self.store_scalar(addr, ty, value)
+            }
+            Stmt::Copy { to, from, size } => {
+                let (to, from) = (self.eval_address(to)?, self.eval_address(from)?);
+                let apart = to.raw.addr.abs_diff(from.raw.addr);
+                if apart != 0 && apart < u64::from(*size) {
+                    return Err(Stop::Fault("a copy overlaps itself".into()));
+                }
+                Ok(self.memory.copy(to.raw, from.raw, (*size).into())?)
+            }
+            Stmt::Zero { at, size } => {
+                let addr = self.eval_address(at)?;
+                Ok(self.memory.zero(addr.raw, *size)?)
+            }
+            Stmt::Move { to, from, size } => {
+                let (to, from) = (self.eval_address(to)?, self.eval_address(from)?);
+                let size = self.eval_expr(size)?;
+                Ok(self.memory.copy(to.raw, from.raw, size.raw.addr)?)
+            }
+            Stmt::Point { to, address } => {
+                let address = self.eval_expr(address)?;
+                self.set_local(*to, address);
+                Ok(())
+            }
+            Stmt::Assert(test) => {
+                let test = self.eval_expr(test)?;
+                if test.raw.addr == 0 {
+                    return Err(Stop::Trap(OUT_OF_RANGE));
+                }
+                Ok(())
+            }
+            Stmt::Call { to, callee, args } => {
+                let dest = match to {
+                    None => CallDest::Nowhere,
+                    Some(place) => match self.local_kind(place.local) {
+                        Local::Scalar(_) => CallDest::Local(place.local),
+                        _ => CallDest::Address(self.eval_address(place)?),
+                    },
+                };
+                let mut arg_values = Vec::with_capacity(args.len() + 1);
+                if *callee == Callee::Record {
+                    arg_values.push(Value::address(self.log));
+                }
+                for arg in args {
+                    arg_values.push(self.eval_arg(arg)?);
+                }
+                self.exec_call(dest, *callee, arg_values)
+            }
+            Stmt::If { test, then, orelse } => {
+                let test = self.eval_expr(test)?;
+                self.block(if test.raw.addr != 0 { then } else { orelse })
+            }
+            Stmt::Loop(body) => loop {
+                self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
+                self.sweep();
+                self.block(body)?;
+                match self.frame().leave {
+                    None => {}
+                    Some(Leave::Continue) => self.frame().leave = None,
+                    Some(Leave::Break) => {
+                        self.frame().leave = None;
+                        return Ok(());
+                    }
+                    Some(Leave::Return(_)) => return Ok(()),
+                }
+            },
+            Stmt::Break => {
+                self.frame().leave = Some(Leave::Break);
+                Ok(())
+            }
+            Stmt::Continue => {
+                self.frame().leave = Some(Leave::Continue);
+                Ok(())
+            }
+            Stmt::Return(value) => {
+                let value = value.as_ref().map(|v| self.eval_expr(v)).transpose()?;
+                self.frame().leave = Some(Leave::Return(value));
+                Ok(())
+            }
+            Stmt::Note(note) => self.exec_note(note),
+        }
+    }
+
+    fn exec_note(&mut self, note: &Note) -> Result<(), Stop> {
+        match note {
+            Note::View { view, stride } => {
+                let len = self.get_local(view + 1)?.raw.addr;
+                let ptr = self.get_local(*view)?.raw;
+                let size = len * u64::from(*stride);
+                let borrowed_view = self.memory.borrow(ptr, size, Access::Shared, false)?;
+                self.set_local(*view, Value::address(borrowed_view));
+            }
+            Note::Exclusive { to, size } => {
+                let ptr = self.get_local(*to)?.raw;
+                let borrow = self
+                    .memory
+                    .borrow(ptr, (*size).into(), Access::Exclusive, false)?;
+                self.set_local(*to, Value::address(borrow));
+            }
+            Note::Changed { at, size } => {
+                let addr = self.eval_address(at)?;
+                self.memory.mark_mutated(addr.raw, (*size).into())?;
+            }
+            Note::Moved { at, size } => {
+                let addr = self.eval_address(at)?;
+                self.memory.deinit(addr.raw, (*size).into())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_arg(&mut self, arg: &Arg) -> Result<Value, Stop> {
+        match arg {
+            Arg::Value(value) => self.eval_expr(value),
+            Arg::Site(site) => Ok(self.log_site_index(site)),
+            Arg::Address(place) => self.eval_address(place),
+            Arg::Optional { place, tag } => {
+                let payload = self.eval_address(place)?;
+                let tag_addr = Value::address(payload.raw.offset((*tag).into()));
+                let present = self.load_scalar(tag_addr, Scalar::Bool)?;
+                Ok(if present.raw.addr != 0 {
+                    payload
+                } else {
+                    Value::new(ADDRESS, 0)
+                })
+            }
+            Arg::Pointer(local) => self.base_address(*local),
+            Arg::Null => Ok(Value::new(ADDRESS, 0)),
+        }
+    }
+
+    fn eval_address(&mut self, place: &Place) -> Result<Value, Stop> {
+        let mut addr = self.base_address(place.local)?;
+        if place.offset != 0 {
+            addr = Value::address(addr.raw.offset(place.offset.into()));
+        }
+        for index in &place.indices {
+            let i = self.eval_expr(&index.index)?;
+            if let Some(len) = &index.len {
+                let len = self.eval_expr(len)?;
+                if i.raw.addr >= len.raw.addr {
+                    return Err(Stop::Trap(OUT_OF_RANGE));
+                }
+            }
+            let by = i.raw.addr.wrapping_mul(u64::from(index.stride));
+            addr = Value::address(addr.raw.offset(by));
+        }
+        Ok(addr)
+    }
+
+    fn load_scalar(&mut self, addr: Value, ty: Scalar) -> Result<Value, Stop> {
+        let bits = ty.bits().max(8);
+        let raw = self.memory.read(addr.raw, bits / 8)?;
+        if ty == Scalar::Bool {
+            if raw.addr > 1 {
+                return Err(Stop::Fault(format!("a `bool` holds {}", raw.addr)));
+            }
+            return Ok(Value::bool(raw.addr != 0));
+        }
+        Ok(Value { bits, raw })
+    }
+
+    fn store_scalar(&mut self, addr: Value, ty: Scalar, mut value: Value) -> Result<(), Stop> {
+        let bits = ty.bits().max(8);
+        if ty == Scalar::Bool {
+            value = Value::new(8, value.raw.addr);
+        }
+        assert_eq!(bits, value.bits, "a store writes its type");
+        Ok(self.memory.write(addr.raw, bits / 8, value.raw)?)
+    }
+
+    fn eval_expr(&mut self, e: &Expr) -> Result<Value, Stop> {
+        Ok(match &*e.kind {
+            ExprKind::Int(value) => Value::new(e.ty.bits(), *value as u64),
+            ExprKind::Float(value) if value.0.is_nan() => match e.ty {
+                Scalar::Float(Float::F32) => Value::from_f32(f32::NAN),
+                _ => Value::from_f64(f64::NAN),
+            },
+            ExprKind::Float(value) => match e.ty {
+                Scalar::Float(Float::F32) => Value::from_f32(value.0 as f32),
+                _ => Value::from_f64(value.0),
+            },
+            ExprKind::Bool(value) => Value::bool(*value),
+            ExprKind::Load(place) => {
+                if let Local::Scalar(_) = self.local_kind(place.local) {
+                    self.get_local(place.local)?
+                } else {
+                    let addr = self.eval_address(place)?;
+                    self.load_scalar(addr, e.ty)?
+                }
+            }
+            ExprKind::Address(place) => self.eval_address(place)?,
+            ExprKind::Data(bytes) => Value::address(self.memory.constant(bytes)),
+            ExprKind::NotNull(local) => Value::bool(self.base_address(*local)?.raw.addr != 0),
+            ExprKind::Neg(value) => {
+                let value = self.eval_expr(value)?;
+                match e.ty {
+                    Scalar::Float(float) => {
+                        Value::new(value.bits, value.raw.addr ^ (1 << (float.bits() - 1)))
+                    }
+                    _ => Value::new(value.bits, 0_u64.wrapping_sub(value.raw.addr)),
+                }
+            }
+            ExprKind::Not(value) => Value::bool(self.eval_expr(value)?.raw.addr == 0),
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (self.eval_expr(a)?, self.eval_expr(b)?);
+                eval_binary(*op, e.ty, a, b)?
+            }
+            ExprKind::Compare(op, a, b) => {
+                let ty = a.ty;
+                let (a, b) = (self.eval_expr(a)?, self.eval_expr(b)?);
+                eval_compare(*op, ty, a, b)
+            }
+            ExprKind::And(a, b) => {
+                let a = self.eval_expr(a)?;
+                if a.raw.addr != 0 {
+                    self.eval_expr(b)?
+                } else {
+                    Value::bool(false)
+                }
+            }
+            ExprKind::Or(a, b) => {
+                let a = self.eval_expr(a)?;
+                if a.raw.addr != 0 {
+                    Value::bool(true)
+                } else {
+                    self.eval_expr(b)?
+                }
+            }
+            ExprKind::If(test, a, b) => {
+                let test = self.eval_expr(test)?;
+                if test.raw.addr != 0 {
+                    self.eval_expr(a)?
+                } else {
+                    self.eval_expr(b)?
+                }
+            }
+            ExprKind::Convert(value) => {
+                let from = value.ty;
+                let value = self.eval_expr(value)?;
+                eval_convert(from, e.ty, value)
+            }
+            ExprKind::Sqrt(value) => {
+                let value = self.eval_expr(value)?;
+                match e.ty {
+                    Scalar::Float(Float::F64) => {
+                        Value::from_f64(bits_to_f64(value.raw.addr).sqrt())
+                    }
+                    Scalar::Float(Float::F32) => {
+                        Value::from_f32(bits_to_f32(value.raw.addr).sqrt())
+                    }
+                    _ => unreachable!("lowering takes roots of floats only"),
+                }
+            }
+        })
+    }
+
+    fn log_site_index(&mut self, site: &Site) -> Value {
+        let def = self.frame().def;
+        let site = log_site(self.db, def, site);
+        let index = self
+            .manifest
+            .log
+            .iter()
+            .flat_map(|log| &log.sites)
+            .position(|other| *other == site);
+        Value::new(32, index.expect("the manifest has every site") as u64)
+    }
+
+    fn exec_call(
+        &mut self,
+        dest: CallDest,
+        callee: Callee<'db>,
+        mut values: Vec<Value>,
+    ) -> Result<(), Stop> {
+        self.sweep();
+        if let CallDest::Address(addr) = dest {
+            values.insert(0, addr);
+        }
+        let result = match callee {
+            Callee::Def(instance) => {
+                let body = &lower(self.db, instance).function;
+                self.run(body, instance.def(self.db), &values)?
+            }
+            Callee::Record => {
+                let def = self.frame().def;
+                self.run(&record(), def, &values)?
+            }
+            Callee::External { library, function } => {
+                let library = &Project::get(self.db).libraries(self.db)[library as usize];
+                let (name, _) = library
+                    .exports
+                    .iter()
+                    .find(|(_, index)| **index == function)
+                    .expect("`@extern` names an export");
+                if library.name != "nox" {
+                    return Err(Stop::Extern(format!("{}.{name}", library.name)));
+                }
+                self.call_kernel(name, &values)?
+            }
         };
-        let usize_ = |x: usize| Some(Some(Value::new(32, x as u64)));
+        match (dest, result) {
+            (CallDest::Local(local), Some(result)) => self.set_local(local, result),
+            (CallDest::Local(_), None) => {
+                return Err(Stop::Fault("a call returns nothing".into()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Calls a built-in text kernel on checked buffers, if `name` is one.
+    fn call_text_kernel(&mut self, name: &str, args: &[Value]) -> Result<KernelResult, Stop> {
+        let arg_u64 = |i: usize| args[i].raw.addr;
+        let usize_value = |x: usize| KernelResult::Handled(Some(Value::new(32, x as u64)));
         if name == "text_len" {
-            let bytes = read(0, int(1))?;
-            // SAFETY: `bytes` is borrowed for the call.
-            return Ok(usize_(unsafe {
+            let bytes = self.memory.read_bytes(args[0].raw, arg_u64(1) as usize)?;
+            // SAFETY: `bytes` is borrowed for the duration of the call.
+            return Ok(usize_value(unsafe {
                 text::text_len(bytes.as_ptr(), bytes.len())
             }));
         }
         if name.starts_with("parse_") {
-            let s = read(1, int(2))?;
+            let s = self.memory.read_bytes(args[1].raw, arg_u64(2) as usize)?;
             let Some((value, found)) = text::call_parse(name, &s) else {
-                return Ok(None);
+                return Ok(KernelResult::NotFound);
             };
             self.memory.fill(args[0].raw, &value)?;
-            return Ok(Some(Some(Value::new(1, found.into()))));
+            return Ok(KernelResult::Handled(Some(Value::bool(found))));
         }
         if !name.starts_with("write_") {
-            return Ok(None);
+            return Ok(KernelResult::NotFound);
         }
-        let size = int(args.len() - 1);
+        let size = arg_u64(args.len() - 1);
         let room = size.saturating_sub(1);
-        let before = int(1).min(room);
+        let before = arg_u64(1).min(room);
         if name == "write_end" {
-            let mut bytes = read(0, before)?;
+            let mut bytes = self.memory.read_bytes(args[0].raw, before as usize)?;
             bytes.resize(size as usize, 0xAA);
-            // SAFETY: `bytes` is borrowed for the call, and has `size` bytes.
-            unsafe { text::write_end(bytes.as_mut_ptr(), int(1) as usize, bytes.len()) };
+            // SAFETY: `bytes` is borrowed for the call and has `size` bytes.
+            unsafe { text::write_end(bytes.as_mut_ptr(), arg_u64(1) as usize, bytes.len()) };
             self.memory.fill(args[0].raw, &bytes)?;
-            return Ok(Some(None));
+            return Ok(KernelResult::Handled(None));
         }
         let mut bytes = vec![0; size as usize];
-        let (out, len) = (bytes.as_mut_ptr(), int(1) as usize);
-        let style = args.len() - 4;
-        let (fill, width) = (int(style) as u32, int(style + 1) as usize);
-        let (style, size) = (int(style + 2) as u32, bytes.len());
-        // SAFETY: `bytes` and `s` are borrowed for the calls, and `bytes` has
-        // `size` bytes.
+        let (out, len) = (bytes.as_mut_ptr(), arg_u64(1) as usize);
+        let style_idx = args.len() - 4;
+        let fill = arg_u64(style_idx) as u32;
+        let width = arg_u64(style_idx + 1) as usize;
+        let style = arg_u64(style_idx + 2) as u32;
+        let buf_len = bytes.len();
+        // SAFETY: `bytes` (and `s` for `write_text`) are borrowed for the call.
         let after = unsafe {
             match name {
                 "write_text" => {
-                    let s = read(2, int(3))?;
-                    text::write_text(out, len, s.as_ptr(), s.len(), fill, width, style, size)
+                    let s = self.memory.read_bytes(args[2].raw, arg_u64(3) as usize)?;
+                    text::write_text(out, len, s.as_ptr(), s.len(), fill, width, style, buf_len)
                 }
                 "write_number_f32" => {
-                    let x = f32::from_bits(int(2) as u32);
-                    text::write_number_f32(out, len, x, fill, width, style, size)
+                    let x = f32::from_bits(arg_u64(2) as u32);
+                    text::write_number_f32(out, len, x, fill, width, style, buf_len)
                 }
                 "write_number_f64" => {
-                    let x = f64::from_bits(int(2));
-                    text::write_number_f64(out, len, x, fill, width, style, size)
+                    let x = f64::from_bits(arg_u64(2));
+                    text::write_number_f64(out, len, x, fill, width, style, buf_len)
                 }
                 "write_number_i64" => {
-                    let x = int(2).cast_signed();
-                    text::write_number_i64(out, len, x, fill, width, style, size)
+                    let x = arg_u64(2).cast_signed();
+                    text::write_number_i64(out, len, x, fill, width, style, buf_len)
                 }
                 "write_number_u64" => {
-                    text::write_number_u64(out, len, int(2), fill, width, style, size)
+                    text::write_number_u64(out, len, arg_u64(2), fill, width, style, buf_len)
                 }
-                _ => return Ok(None),
+                _ => return Ok(KernelResult::NotFound),
             }
         };
-        let new = before..(after as u64).min(room);
-        if new.start < new.end {
-            let bytes = &bytes[new.start as usize..new.end as usize];
-            self.memory.fill(args[0].raw.offset(new.start), bytes)?;
+        let written_range = before..(after as u64).min(room);
+        if written_range.start < written_range.end {
+            let slice = &bytes[written_range.start as usize..written_range.end as usize];
+            self.memory
+                .fill(args[0].raw.offset(written_range.start), slice)?;
         }
-        Ok(usize_(after))
+        Ok(usize_value(after))
     }
 
-    /// Calls one of `nox`'s matrix kernels on copied buffers with checked bounds.
-    fn kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
-        let bits: Vec<u64> = args.iter().map(|arg| arg.raw.at).collect();
+    /// Calls a built-in `nox` math, text, or matrix kernel on checked buffers.
+    fn call_kernel(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, Stop> {
+        let bits: Vec<u64> = args.iter().map(|arg| arg.raw.addr).collect();
         if let Some(result) = kernels::call_math(name, &bits) {
             return Ok(Some(Value::new(args[0].bits, result)));
         }
-        if let Some(result) = self.text_kernel(name, args)? {
+        if let KernelResult::Handled(result) = self.call_text_kernel(name, args)? {
             return Ok(result);
         }
-        let Some((what, number)) = name.rsplit_once('_') else {
+        let Some((op_name, elem_ty)) = name.rsplit_once('_') else {
             return Err(Stop::Extern(name.into()));
         };
-        let stride: u32 = match (what, number) {
+        let stride: u32 = match (op_name, elem_ty) {
             (_, "f32") => 4,
             (_, "f64") => 8,
             ("matmul", "u8") => 1,
@@ -368,468 +780,340 @@ impl<'a, 'db> Interpreter<'a, 'db> {
             ("matmul", "u64") => 8,
             _ => return Err(Stop::Extern(name.into())),
         };
-        let min_args = match what {
+        let expected_args = match op_name {
             "matmul" => 6,
             "transpose" => 4,
             "inverse" | "cholesky" => 3,
             _ => return Err(Stop::Extern(name.into())),
         };
-        if args.len() != min_args {
+        if args.len() != expected_args {
             return Err(Stop::Fault(format!(
-                "kernel `{name}` received {} arguments, expected {min_args}",
+                "kernel `{name}` received {} arguments, expected {expected_args}",
                 args.len()
             )));
         }
-        let at = |i: usize| args[i].raw;
-        let sizes = |from: usize| -> Result<Vec<usize>, Stop> {
-            args[from..]
-                .iter()
-                .map(|arg| {
-                    usize::try_from(arg.raw.at)
-                        .map_err(|_| Stop::Fault("kernel dimension overflow".into()))
-                })
-                .collect()
-        };
-        let sizes: Vec<usize> = match what {
-            "matmul" => sizes(3)?,
-            _ => sizes(2)?,
-        };
-        let mul = |a: usize, b: usize| {
+        let dim_start = if op_name == "matmul" { 3 } else { 2 };
+        let dims: Vec<usize> = args[dim_start..]
+            .iter()
+            .map(|arg| {
+                usize::try_from(arg.raw.addr)
+                    .map_err(|_| Stop::Fault("kernel dimension overflow".into()))
+            })
+            .collect::<Result<_, _>>()?;
+        let checked_mul = |a: usize, b: usize| {
             a.checked_mul(b)
                 .ok_or_else(|| Stop::Fault("kernel element count overflow".into()))
         };
-        let (out, inputs) = match (what, &sizes[..]) {
+        let (out_elems, inputs) = match (op_name, &dims[..]) {
             ("matmul", [rows, inner, cols]) => (
-                mul(*rows, *cols)?,
-                vec![(at(1), mul(*rows, *inner)?), (at(2), mul(*inner, *cols)?)],
+                checked_mul(*rows, *cols)?,
+                vec![
+                    (args[1].raw, checked_mul(*rows, *inner)?),
+                    (args[2].raw, checked_mul(*inner, *cols)?),
+                ],
             ),
-            ("transpose", [rows, cols]) => (mul(*rows, *cols)?, vec![(at(1), mul(*rows, *cols)?)]),
-            ("inverse" | "cholesky", [n]) => (mul(*n, *n)?, vec![(at(1), mul(*n, *n)?)]),
+            ("transpose", [rows, cols]) => (
+                checked_mul(*rows, *cols)?,
+                vec![(args[1].raw, checked_mul(*rows, *cols)?)],
+            ),
+            ("inverse" | "cholesky", [n]) => (
+                checked_mul(*n, *n)?,
+                vec![(args[1].raw, checked_mul(*n, *n)?)],
+            ),
             _ => return Err(Stop::Extern(name.into())),
         };
-        let byte_len = mul(out, stride as usize)?;
-        let bytes = u64::try_from(byte_len)
+        let byte_len = checked_mul(out_elems, stride as usize)?;
+        let out_bytes = u64::try_from(byte_len)
             .map_err(|_| Stop::Fault("kernel byte length overflow".into()))?;
-        let to = self.memory.borrow(at(0), bytes, Access::Exclusive, true)?;
-        let mut words = Vec::new();
-        for (from, len) in inputs {
-            let mut buf = Vec::with_capacity(len);
-            for i in 0..len {
-                match self
-                    .memory
-                    .read(from.offset(i as u64 * u64::from(stride)), stride)
-                {
-                    Ok(word) => buf.push(word.at),
-                    Err(err) => {
-                        self.memory.release(to);
-                        return Err(err.into());
-                    }
+        let out_borrow = self
+            .memory
+            .borrow(args[0].raw, out_bytes, Access::Exclusive, true)?;
+        let mut input_bytes = Vec::with_capacity(inputs.len());
+        for (src, elems) in inputs {
+            let src_bytes = match checked_mul(elems, stride as usize) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.memory.release(out_borrow);
+                    return Err(err);
+                }
+            };
+            match self.memory.read_bytes(src, src_bytes) {
+                Ok(bytes) => input_bytes.push(bytes),
+                Err(err) => {
+                    self.memory.release(out_borrow);
+                    return Err(err.into());
                 }
             }
-            words.push(buf);
         }
-        macro_rules! run {
-            ($float:ty, $bits:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {{
-                let floats = |words: &Vec<u64>| -> Vec<$float> {
-                    words
-                        .iter()
-                        .map(|word| <$float>::from_bits(*word as $bits))
-                        .collect()
-                };
-                let inputs: Vec<_> = words.iter().map(floats).collect();
-                let mut result = vec![<$float>::NAN; out];
-                let (to_ptr, from_ptr) = (result.as_mut_ptr(), inputs[0].as_ptr());
-                // SAFETY: `result` and `inputs` were allocated with checked
-                // lengths matching the exact dimensions passed to the kernel.
-                let found = unsafe {
-                    match (what, &sizes[..]) {
-                        ("matmul", [rows, inner, cols]) => {
-                            kernels::$matmul(
-                                to_ptr,
-                                from_ptr,
-                                inputs[1].as_ptr(),
-                                *rows,
-                                *inner,
-                                *cols,
-                            );
-                            None
-                        }
-                        ("transpose", [rows, cols]) => {
-                            kernels::$transpose(to_ptr, from_ptr, *rows, *cols);
-                            None
-                        }
-                        ("inverse", [n]) => Some(kernels::$inverse(to_ptr, from_ptr, *n)),
-                        (_, sizes) => Some(kernels::$cholesky(to_ptr, from_ptr, sizes[0])),
-                    }
-                };
-                let result = result.iter().flat_map(|x| x.to_le_bytes());
-                (found, result.collect::<Vec<u8>>())
-            }};
-        }
-        macro_rules! run_integers {
-            ($int:ty, $matmul:ident) => {{
-                let ints =
-                    |words: &Vec<u64>| words.iter().map(|word| *word as $int).collect::<Vec<_>>();
-                let (left, right) = (ints(&words[0]), ints(&words[1]));
-                let mut result = vec![0; out];
-                // SAFETY: as for floats, and only `matmul` gets here.
-                unsafe {
-                    kernels::$matmul(
-                        result.as_mut_ptr(),
-                        left.as_ptr(),
-                        right.as_ptr(),
-                        sizes[0],
-                        sizes[1],
-                        sizes[2],
-                    );
-                }
-                let result = result.iter().flat_map(|x: &$int| x.to_le_bytes());
-                (None, result.collect::<Vec<u8>>())
-            }};
-        }
-        let (found, result) = match number {
-            "u8" => run_integers!(u8, matmul_u8),
-            "u16" => run_integers!(u16, matmul_u16),
-            "u32" => run_integers!(u32, matmul_u32),
-            "u64" => run_integers!(u64, matmul_u64),
-            "f32" => run!(
-                f32,
-                u32,
-                matmul_f32,
-                transpose_f32,
-                inverse_f32,
-                cholesky_f32
-            ),
-            _ => run!(
-                f64,
-                u64,
-                matmul_f64,
-                transpose_f64,
-                inverse_f64,
-                cholesky_f64
-            ),
-        };
-        let fill_res = self.memory.fill(to, &result);
-        self.memory.release(to);
+        let (status, result_bytes) =
+            run_matrix_kernel(op_name, elem_ty, &dims, out_elems, &input_bytes);
+        let fill_res = self.memory.fill(out_borrow, &result_bytes);
+        self.memory.release(out_borrow);
         fill_res?;
-        Ok(found.map(|found| Value::new(1, found.into())))
+        Ok(status.map(Value::bool))
     }
 }
 
-impl<'db> Machine<'db> for Interpreter<'_, 'db> {
-    type Value = Value;
-    type Halt = Stop;
-
-    fn kind(&self, local: u32) -> Local {
-        self.frames.last().expect("a call is running").locals[local as usize]
-    }
-
-    fn constant(&mut self, bits: u32, value: u64) -> Value {
-        Value::new(bits, value)
-    }
-
-    fn prim(&mut self, prim: Prim, args: &[Value]) -> Value {
-        compute(prim, args)
-    }
-
-    fn get(&mut self, local: u32) -> Eval<'db, Self> {
-        let frame = self.frame();
-        if !frame.initialized[local as usize] {
-            return Err(Stop::Fault(format!("read of unset local {local}")));
-        }
-        Ok(frame.values[local as usize])
-    }
-
-    fn set(&mut self, local: u32, value: Value) {
-        let frame = self.frame();
-        let slot = &mut frame.values[local as usize];
-        assert_eq!(slot.bits, value.bits, "a local holds one type");
-        *slot = value;
-        frame.initialized[local as usize] = true;
-    }
-
-    fn slot(&mut self, local: u32) -> Value {
-        self.frame().values[local as usize]
-    }
-
-    fn offset(&mut self, address: Value, by: Value) -> Value {
-        Value::address(address.raw.offset(by.raw.at))
-    }
-
-    fn read(&mut self, at: &Value, ty: Scalar) -> Eval<'db, Self> {
-        let bits = ty.bits().max(8);
-        let raw = self.memory.read(at.raw, bits / 8)?;
-        if ty == Scalar::Bool && raw.at > 1 {
-            return Err(Stop::Fault(format!("a `bool` holds {}", raw.at)));
-        }
-        Ok(Value { bits, raw })
-    }
-
-    fn write(&mut self, at: &Value, ty: Scalar, value: Value) -> Done<'db, Self> {
-        let bits = ty.bits().max(8);
-        assert_eq!(bits, value.bits, "a store writes its type");
-        Ok(self.memory.write(at.raw, bits / 8, value.raw)?)
-    }
-
-    fn copy(&mut self, to: &Value, from: &Value, size: u32) -> Done<'db, Self> {
-        let apart = to.raw.at.abs_diff(from.raw.at);
-        if apart != 0 && apart < size.into() {
-            return Err(Stop::Fault("a copy overlaps itself".into()));
-        }
-        Ok(self.memory.copy(to.raw, from.raw, size.into())?)
-    }
-
-    fn shift(&mut self, to: &Value, from: &Value, size: &Value) -> Done<'db, Self> {
-        Ok(self.memory.copy(to.raw, from.raw, size.raw.at)?)
-    }
-
-    fn zero(&mut self, at: &Value, size: u32) -> Done<'db, Self> {
-        Ok(self.memory.fill(at.raw, &vec![0; size as usize])?)
-    }
-
-    fn require(&mut self, test: &Value, status: i32) -> Done<'db, Self> {
-        if test.raw.at == 0 {
-            return Err(Stop::Trap(status));
-        }
-        Ok(())
-    }
-
-    fn choose(
-        &mut self,
-        test: Value,
-        then: impl FnOnce(&mut Self) -> Eval<'db, Self>,
-        orelse: impl FnOnce(&mut Self) -> Eval<'db, Self>,
-    ) -> Eval<'db, Self> {
-        if test.raw.at != 0 {
-            then(self)
-        } else {
-            orelse(self)
-        }
-    }
-
-    fn site(&mut self, site: &Site) -> Value {
-        let def = self.frame().def;
-        let site = log_site(self.db, def, site);
-        let mut sites = self.manifest.log.iter().flat_map(|log| &log.sites);
-        let index = sites.position(|other| *other == site);
-        Value::new(32, index.expect("the manifest has every site") as u64)
-    }
-
-    fn data(&mut self, bytes: &[u8]) -> Value {
-        Value::address(self.memory.constant(bytes))
-    }
-
-    fn log(&mut self) -> Value {
-        Value::address(self.log)
-    }
-
-    fn call(
-        &mut self,
-        to: To<Value>,
-        callee: Callee<'db>,
-        args: Vec<(Value, Scalar)>,
-    ) -> Done<'db, Self> {
-        self.sweep();
-        let mut values: Vec<Value> = args.into_iter().map(|(value, _)| value).collect();
-        if let To::Address(to) = to {
-            values.insert(0, to);
-        }
-        let result = match callee {
-            Callee::Def(instance) => {
-                let body = match self.bodies.get(&instance) {
-                    Some(body) => Cow::Borrowed(*body),
-                    None => Cow::Borrowed(&lower(self.db, instance).function),
-                };
-                self.run(&body, instance.def(self.db), &values)?
-            }
-            Callee::Record => {
-                let def = self.frame().def;
-                self.run(&record(), def, &values)?
-            }
-            Callee::External { library, function } => {
-                let library = &Project::get(self.db).libraries(self.db)[library as usize];
-                let mut exports = library.exports.iter();
-                let export = exports.find(|(_, index)| **index == function);
-                let (name, _) = export.expect("`@extern` names an export");
-                if library.name != "nox" {
-                    return Err(Stop::Extern(format!("{}.{name}", library.name)));
+fn run_matrix_kernel(
+    op_name: &str,
+    elem_ty: &str,
+    dims: &[usize],
+    out_elems: usize,
+    inputs: &[Vec<u8>],
+) -> (Option<bool>, Vec<u8>) {
+    macro_rules! run_floats {
+        ($float:ty, $matmul:ident, $transpose:ident, $inverse:ident, $cholesky:ident) => {{
+            let decode = |bytes: &[u8]| -> Vec<$float> {
+                bytes
+                    .chunks_exact(size_of::<$float>())
+                    .map(|chunk| <$float>::from_le_bytes(chunk.try_into().expect("exact chunk")))
+                    .collect()
+            };
+            let decoded: Vec<_> = inputs.iter().map(|b| decode(b)).collect();
+            let mut result = vec![<$float>::NAN; out_elems];
+            let (to_ptr, from_ptr) = (result.as_mut_ptr(), decoded[0].as_ptr());
+            // SAFETY: `result` and `decoded` were allocated with checked
+            // lengths matching `dims`.
+            let found = unsafe {
+                match (op_name, dims) {
+                    ("matmul", [rows, inner, cols]) => {
+                        kernels::$matmul(
+                            to_ptr,
+                            from_ptr,
+                            decoded[1].as_ptr(),
+                            *rows,
+                            *inner,
+                            *cols,
+                        );
+                        None
+                    }
+                    ("transpose", [rows, cols]) => {
+                        kernels::$transpose(to_ptr, from_ptr, *rows, *cols);
+                        None
+                    }
+                    ("inverse", [n]) => Some(kernels::$inverse(to_ptr, from_ptr, *n)),
+                    (_, dims) => Some(kernels::$cholesky(to_ptr, from_ptr, dims[0])),
                 }
-                self.kernel(name, &values)?
-            }
-        };
-        match (to, result) {
-            (To::Local(to), Some(result)) => self.set(to, result),
-            (To::Local(_), None) => {
-                return Err(Stop::Fault("a call returns nothing".into()));
-            }
-            _ => {}
-        }
-        Ok(())
+            };
+            let bytes = result.iter().flat_map(|x| x.to_le_bytes()).collect();
+            (found, bytes)
+        }};
     }
-
-    fn block(&mut self, stmts: &[Stmt<'db>]) -> Done<'db, Self> {
-        for stmt in stmts {
-            self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
-            semantics::stmt(self, stmt)?;
-            if self.frame().leave.is_some() {
-                break;
+    macro_rules! run_integers {
+        ($int:ty, $matmul:ident) => {{
+            let decode = |bytes: &[u8]| -> Vec<$int> {
+                bytes
+                    .chunks_exact(size_of::<$int>())
+                    .map(|chunk| <$int>::from_le_bytes(chunk.try_into().expect("exact chunk")))
+                    .collect()
+            };
+            let (left, right) = (decode(&inputs[0]), decode(&inputs[1]));
+            let mut result = vec![0; out_elems];
+            // SAFETY: `result`, `left`, and `right` have checked lengths matching `dims`.
+            unsafe {
+                kernels::$matmul(
+                    result.as_mut_ptr(),
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    dims[0],
+                    dims[1],
+                    dims[2],
+                );
             }
-        }
-        Ok(())
+            let bytes = result.iter().flat_map(|x: &$int| x.to_le_bytes()).collect();
+            (None, bytes)
+        }};
     }
-
-    fn branch(&mut self, test: Value, then: &[Stmt<'db>], orelse: &[Stmt<'db>]) -> Done<'db, Self> {
-        self.block(if test.raw.at != 0 { then } else { orelse })
-    }
-
-    fn repeat(&mut self, body: &[Stmt<'db>]) -> Done<'db, Self> {
-        loop {
-            self.steps = self.steps.checked_sub(1).ok_or(Stop::Steps)?;
-            self.sweep();
-            self.block(body)?;
-            match self.frame().leave {
-                None => {}
-                Some(Leave::Continue) => self.frame().leave = None,
-                Some(Leave::Break) => {
-                    self.frame().leave = None;
-                    return Ok(());
-                }
-                Some(Leave::Return(_)) => return Ok(()),
-            }
-        }
-    }
-
-    fn leave(&mut self, how: Leave<Value>) -> Done<'db, Self> {
-        self.frame().leave = Some(how);
-        Ok(())
-    }
-
-    fn note(&mut self, note: &Note) -> Done<'db, Self> {
-        match note {
-            Note::View { view, stride } => {
-                let len = self.get(view + 1)?.raw.at;
-                let at = self.get(*view)?.raw;
-                let size = len * u64::from(*stride);
-                let view_ = self.memory.borrow(at, size, Access::Shared, false)?;
-                self.set(*view, Value::address(view_));
-            }
-            Note::Exclusive { to, size } => {
-                let at = self.get(*to)?.raw;
-                let size = (*size).into();
-                let borrow = self.memory.borrow(at, size, Access::Exclusive, false)?;
-                self.set(*to, Value::address(borrow));
-            }
-            Note::Changed { at, size } => {
-                let at = semantics::address(self, at)?;
-                self.memory.change(at.raw, (*size).into())?;
-            }
-            Note::Moved { at, size } => {
-                let at = semantics::address(self, at)?;
-                self.memory.forget(at.raw, (*size).into())?;
-            }
-        }
-        Ok(())
+    match elem_ty {
+        "u8" => run_integers!(u8, matmul_u8),
+        "u16" => run_integers!(u16, matmul_u16),
+        "u32" => run_integers!(u32, matmul_u32),
+        "u64" => run_integers!(u64, matmul_u64),
+        "f32" => run_floats!(f32, matmul_f32, transpose_f32, inverse_f32, cholesky_f32),
+        _ => run_floats!(f64, matmul_f64, transpose_f64, inverse_f64, cholesky_f64),
     }
 }
 
-/// The log's size in memory.
-pub(super) const LOG_BYTES: u32 = LOG_HEADER + LOG_SIZE;
-
-/// Applies an operation.
-pub(super) fn compute(prim: Prim, args: &[Value]) -> Value {
-    let x = args[0];
-    let a = x.raw.at;
-    let b = args.get(1).map_or(0, |b| b.raw.at);
-    let same = |value| Value::new(x.bits, value);
-    let truth = |value: bool| Value::new(1, value.into());
-    if !matches!(prim, Prim::Select) && args.len() == 2 {
-        assert_eq!(x.bits, args[1].bits, "{prim:?} takes one type");
+fn eval_binary(op: Op, ty: Scalar, a: Value, b: Value) -> Result<Value, Stop> {
+    assert_eq!(a.bits, b.bits, "{op:?} requires matching operand widths");
+    if let Scalar::Float(float) = ty {
+        return Ok(eval_float_binary(op, float, a.raw.addr, b.raw.addr));
     }
-    match prim {
-        Prim::Add => same(a.wrapping_add(b)),
-        Prim::Sub => same(a.wrapping_sub(b)),
-        Prim::Mul => same(a.wrapping_mul(b)),
-        Prim::And => same(a & b),
-        Prim::Or => same(a | b),
-        Prim::Xor => same(a ^ b),
-        Prim::Shl => same(if b < x.bits.into() { a << b } else { 0 }),
-        Prim::LShr => same(if b < x.bits.into() { a >> b } else { 0 }),
-        Prim::AShr => {
-            let by = b.min(u64::from(x.bits) - 1);
-            same((x.signed() >> by).cast_unsigned())
+    let (ua, ub) = (a.raw.addr, b.raw.addr);
+    let bits = a.bits;
+    let same = |value| Value::new(bits, value);
+    let is_signed = matches!(ty, Scalar::Int(int) if int.signed());
+    Ok(match op {
+        Op::Add => same(ua.wrapping_add(ub)),
+        Op::Sub => same(ua.wrapping_sub(ub)),
+        Op::Mul => same(ua.wrapping_mul(ub)),
+        Op::And => same(ua & ub),
+        Op::Or => same(ua | ub),
+        Op::Xor => same(ua ^ ub),
+        Op::Shl => {
+            let by = ub & (u64::from(bits) - 1);
+            same(ua << by)
         }
-        Prim::UDiv => same(a / b),
-        Prim::URem => same(a % b),
-        Prim::SDiv => same((x.signed() / args[1].signed()).cast_unsigned()),
-        Prim::SRem => same((x.signed() % args[1].signed()).cast_unsigned()),
-        Prim::Eq => truth(a == b),
-        Prim::ULt => truth(a < b),
-        Prim::SLt => truth(x.signed() < args[1].signed()),
-        Prim::Select => args[if a != 0 { 1 } else { 2 }],
-        Prim::Trunc(bits) | Prim::ZExt(bits) => Value::new(bits, a),
-        Prim::SExt(bits) => Value::new(bits, x.signed().cast_unsigned()),
-        Prim::FNeg(float) => same(a ^ (1 << (float.bits() - 1))),
-        Prim::FAdd(Float::F64) => of(f(a) + f(b)),
-        Prim::FSub(Float::F64) => of(f(a) - f(b)),
-        Prim::FMul(Float::F64) => of(f(a) * f(b)),
-        Prim::FDiv(Float::F64) => of(f(a) / f(b)),
-        Prim::FMin(Float::F64) => of(least(f(a), f(b))),
-        Prim::FMax(Float::F64) => of(-least(-f(a), -f(b))),
-        Prim::FSqrt(Float::F64) => of(f(a).sqrt()),
-        Prim::FAdd(Float::F32) => of32(f32_(a) + f32_(b)),
-        Prim::FSub(Float::F32) => of32(f32_(a) - f32_(b)),
-        Prim::FMul(Float::F32) => of32(f32_(a) * f32_(b)),
-        Prim::FDiv(Float::F32) => of32(f32_(a) / f32_(b)),
-        // `f64` holds every `f32`.
-        Prim::FMin(Float::F32) => of32(least(f32_(a).into(), f32_(b).into()) as f32),
-        Prim::FMax(Float::F32) => of32(-least((-f32_(a)).into(), (-f32_(b)).into()) as f32),
-        Prim::FSqrt(Float::F32) => of32(f32_(a).sqrt()),
-        Prim::FEq(float) => truth(wide(float, a) == wide(float, b)),
-        Prim::FLt(float) => truth(wide(float, a) < wide(float, b)),
-        Prim::FLe(float) => truth(wide(float, a) <= wide(float, b)),
-        Prim::FToS(float, bits) => {
-            let limit = i64::MAX >> (64 - bits);
-            let value = wide(float, a) as i64;
-            Value::new(bits, value.clamp(-limit - 1, limit).cast_unsigned())
+        Op::Shr => {
+            let by = ub & (u64::from(bits) - 1);
+            if is_signed {
+                same((a.signed() >> by).cast_unsigned())
+            } else {
+                same(ua >> by)
+            }
         }
-        Prim::FToU(float, bits) => {
-            let value = wide(float, a) as u64;
-            Value::new(bits, value.min(u64::MAX >> (64 - bits)))
+        Op::FloorDiv | Op::Mod => {
+            if ub == 0 {
+                return Err(Stop::Trap(DIVIDED_BY_ZERO));
+            }
+            let is_div = op == Op::FloorDiv;
+            if !is_signed {
+                return Ok(same(if is_div { ua / ub } else { ua % ub }));
+            }
+            let (sa, sb) = (a.signed(), b.signed());
+            if sb == -1 {
+                return Ok(same(if is_div { 0_u64.wrapping_sub(ua) } else { 0 }));
+            }
+            let mut quot = sa / sb;
+            let mut rem = sa % sb;
+            if rem != 0 && (rem ^ sb) < 0 {
+                quot -= 1;
+                rem += sb;
+            }
+            same((if is_div { quot } else { rem }).cast_unsigned())
         }
-        Prim::SToF(_, Float::F64) => of(x.signed() as f64),
-        Prim::SToF(_, Float::F32) => of32(x.signed() as f32),
-        Prim::UToF(_, Float::F64) => of(a as f64),
-        Prim::UToF(_, Float::F32) => of32(a as f32),
-        Prim::FToF(Float::F32, _) => of(f32_(a).into()),
-        Prim::FToF(Float::F64, _) => of32(f(a) as f32),
+        Op::Div | Op::Min | Op::Max => unreachable!("integer operand with float operator {op:?}"),
+    })
+}
+
+fn eval_float_binary(op: Op, float: Float, a: u64, b: u64) -> Value {
+    match float {
+        Float::F64 => {
+            let (fa, fb) = (bits_to_f64(a), bits_to_f64(b));
+            Value::from_f64(match op {
+                Op::Add => fa + fb,
+                Op::Sub => fa - fb,
+                Op::Mul => fa * fb,
+                Op::Div => fa / fb,
+                Op::Min => min_ieee(fa, fb),
+                Op::Max => -min_ieee(-fa, -fb),
+                _ => unreachable!("float operand with integer operator {op:?}"),
+            })
+        }
+        Float::F32 => {
+            let (fa, fb) = (bits_to_f32(a), bits_to_f32(b));
+            Value::from_f32(match op {
+                Op::Add => fa + fb,
+                Op::Sub => fa - fb,
+                Op::Mul => fa * fb,
+                Op::Div => fa / fb,
+                // `f64` represents every `f32` value exactly.
+                Op::Min => min_ieee(fa.into(), fb.into()) as f32,
+                Op::Max => -min_ieee((-fa).into(), (-fb).into()) as f32,
+                _ => unreachable!("float operand with integer operator {op:?}"),
+            })
+        }
     }
 }
 
-fn f(bits: u64) -> f64 {
+fn eval_compare(op: CompareOp, ty: Scalar, a: Value, b: Value) -> Value {
+    let result = match ty {
+        Scalar::Float(float) => {
+            let (fa, fb) = (
+                bits_to_f64_widened(float, a.raw.addr),
+                bits_to_f64_widened(float, b.raw.addr),
+            );
+            match op {
+                CompareOp::Eq => fa == fb,
+                CompareOp::Ne => fa != fb,
+                CompareOp::Lt => fa < fb,
+                CompareOp::Le => fa <= fb,
+                CompareOp::Gt => fa > fb,
+                CompareOp::Ge => fa >= fb,
+            }
+        }
+        Scalar::Int(int) if int.signed() => {
+            let (sa, sb) = (a.signed(), b.signed());
+            match op {
+                CompareOp::Eq => sa == sb,
+                CompareOp::Ne => sa != sb,
+                CompareOp::Lt => sa < sb,
+                CompareOp::Le => sa <= sb,
+                CompareOp::Gt => sa > sb,
+                CompareOp::Ge => sa >= sb,
+            }
+        }
+        _ => {
+            let (ua, ub) = (a.raw.addr, b.raw.addr);
+            match op {
+                CompareOp::Eq => ua == ub,
+                CompareOp::Ne => ua != ub,
+                CompareOp::Lt => ua < ub,
+                CompareOp::Le => ua <= ub,
+                CompareOp::Gt => ua > ub,
+                CompareOp::Ge => ua >= ub,
+            }
+        }
+    };
+    Value::bool(result)
+}
+
+fn eval_convert(from: Scalar, to: Scalar, value: Value) -> Value {
+    let (old_bits, new_bits) = (from.bits(), to.bits());
+    match (from, to) {
+        (Scalar::Float(a), Scalar::Float(b)) if a == b => value,
+        (Scalar::Float(Float::F32), Scalar::Float(Float::F64)) => {
+            Value::from_f64(bits_to_f32(value.raw.addr).into())
+        }
+        (Scalar::Float(Float::F64), Scalar::Float(Float::F32)) => {
+            Value::from_f32(bits_to_f64(value.raw.addr) as f32)
+        }
+        (Scalar::Float(float), Scalar::Int(int)) if int.signed() => {
+            let limit = i64::MAX >> (64 - new_bits);
+            let converted = bits_to_f64_widened(float, value.raw.addr) as i64;
+            Value::new(new_bits, converted.clamp(-limit - 1, limit).cast_unsigned())
+        }
+        (Scalar::Float(float), Scalar::Int(_)) => {
+            let converted = bits_to_f64_widened(float, value.raw.addr) as u64;
+            Value::new(new_bits, converted.min(mask(new_bits)))
+        }
+        (Scalar::Int(int), Scalar::Float(Float::F64)) if int.signed() => {
+            Value::from_f64(value.signed() as f64)
+        }
+        (Scalar::Int(int), Scalar::Float(Float::F32)) if int.signed() => {
+            Value::from_f32(value.signed() as f32)
+        }
+        (_, Scalar::Float(Float::F64)) => Value::from_f64(value.raw.addr as f64),
+        (_, Scalar::Float(Float::F32)) => Value::from_f32(value.raw.addr as f32),
+        _ if new_bits < old_bits => Value::new(new_bits, value.raw.addr),
+        (Scalar::Int(int), _) if int.signed() && new_bits > old_bits => {
+            Value::new(new_bits, value.signed().cast_unsigned())
+        }
+        _ => Value::new(new_bits, value.raw.addr),
+    }
+}
+
+fn mask(bits: u32) -> u64 {
+    u64::MAX >> (64 - bits)
+}
+
+fn bits_to_f64(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
 
-fn f32_(bits: u64) -> f32 {
+fn bits_to_f32(bits: u64) -> f32 {
     f32::from_bits(bits as u32)
 }
 
-fn wide(float: Float, bits: u64) -> f64 {
+fn bits_to_f64_widened(float: Float, bits: u64) -> f64 {
     match float {
-        Float::F32 => f32_(bits).into(),
-        Float::F64 => f(bits),
+        Float::F32 => bits_to_f32(bits).into(),
+        Float::F64 => bits_to_f64(bits),
     }
 }
 
-fn of(value: f64) -> Value {
-    Value::new(64, value.to_bits())
-}
-
-fn of32(value: f32) -> Value {
-    Value::new(32, value.to_bits().into())
-}
-
-/// The smaller one, or NaN if either is. -0 is below 0.
-fn least(a: f64, b: f64) -> f64 {
+/// Returns the smaller value, propagating NaN and ordering `-0.0 < +0.0`.
+fn min_ieee(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else if a < b || a == b && a.is_sign_negative() {
