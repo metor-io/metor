@@ -74,7 +74,7 @@ impl<'db> Lower<'db> {
             ExprKind::Error => return Value::error(),
             _ => return self.error(func.span, "only a function or a method can be called"),
         };
-        if self.vars.iter().any(|var| var.name == *name) {
+        if self.var_named(name).is_some() {
             return self.error(func.span, format!("`{name}` is a variable, not a function"));
         }
         let to = to.zip(want);
@@ -100,7 +100,7 @@ impl<'db> Lower<'db> {
     /// Whether `func` is the builtin of this name, and nothing else is.
     pub(super) fn is_builtin(&self, func: &syntax::Expr, name: &str) -> bool {
         matches!(&func.kind, ExprKind::Name(found) if found == name)
-            && self.vars.iter().all(|var| var.name != name)
+            && self.var_named(name).is_none()
             && resolve(self.db, self.file, name.into()).is_none()
     }
 
@@ -122,7 +122,7 @@ impl<'db> Lower<'db> {
             return false;
         };
         let is_class = |def: Def<'db>| matches!(def.head(self.db), Head::Class(_));
-        self.vars.iter().all(|var| var.name != *name)
+        self.var_named(name).is_none()
             && resolve(self.db, self.file, name.clone()).is_some_and(is_class)
     }
 
@@ -239,7 +239,7 @@ impl<'db> Lower<'db> {
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
         if let ExprKind::Name(ty) = &base.kind
-            && self.vars.iter().all(|var| var.name != *ty)
+            && self.var_named(ty).is_none()
         {
             match resolve(self.db, self.file, ty.clone()) {
                 None if conversion(ty).is_some() => {
@@ -423,11 +423,7 @@ impl<'db> Lower<'db> {
                 return self.lent_place((**ty).clone(), view.at, &call.from, lends);
             }
             self.hold(view.root, &call.from);
-            return Value {
-                ty,
-                kind: Kind::View(view),
-                path: None,
-            };
+            return Value::view(ty, view);
         }
         if ty.is_scalar() {
             return self.read(ty, place, None);
@@ -898,12 +894,7 @@ impl<'db> Lower<'db> {
             }
             self.fill_default(field, &to.at(*offset));
         }
-        for &(offset, size) in &layout.padding {
-            self.out.push(Stmt::Zero {
-                at: to.at(offset),
-                size,
-            });
-        }
+        self.zero_padding(to, layout);
         from
     }
 
@@ -956,12 +947,7 @@ impl<'db> Lower<'db> {
             callee: Callee::Def(init),
             args: call.passed.into_iter().map(|(arg, ..)| arg).collect(),
         });
-        for &(offset, size) in &layout(self.db, class).padding {
-            self.out.push(Stmt::Zero {
-                at: to.at(offset),
-                size,
-            });
-        }
+        self.zero_padding(to, layout(self.db, class));
         call.from
     }
 

@@ -187,12 +187,7 @@ pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Fu
             lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
         }
     }
-    for &(offset, size) in &layout.padding {
-        lower.out.push(Stmt::Zero {
-            at: Place::local(0).at(offset),
-            size,
-        });
-    }
+    lower.zero_padding(&Place::local(0), layout);
     lower.finish(1).function
 }
 
@@ -380,6 +375,14 @@ impl<'db> Value<'db> {
         Value {
             ty,
             kind: Kind::Scalar(expr),
+            path: None,
+        }
+    }
+
+    fn view(ty: Ty<'db>, view: View) -> Self {
+        Value {
+            ty,
+            kind: Kind::View(view),
             path: None,
         }
     }
@@ -671,6 +674,25 @@ impl<'db> Lower<'db> {
             then: then.stmts,
             orelse: orelse.stmts,
         });
+    }
+
+    /// The variable of this name, by index into `vars`.
+    fn var_named(&self, name: &str) -> Option<usize> {
+        self.vars.iter().position(|var| var.name == name)
+    }
+
+    /// Sets the pointer local `to` to where `place` is.
+    fn point_at(&mut self, to: u32, place: Place) {
+        let address = Expr::address(place);
+        self.out.push(Stmt::Point { to, address });
+    }
+
+    /// Fills in what is between the fields of a class at `to`.
+    fn zero_padding(&mut self, to: &Place, layout: &Layout) {
+        for &(offset, size) in &layout.padding {
+            let at = to.at(offset);
+            self.out.push(Stmt::Zero { at, size });
+        }
     }
 
     fn mark(&self) -> Mark {
@@ -1212,18 +1234,14 @@ impl<'db> Lower<'db> {
         self.hold(view.root, &[self.within(path.root)]);
         self.events.push(Event::Read(path, span));
         self.note_view(view.at.local, view.root);
-        Value {
-            ty,
-            kind: Kind::View(view),
-            path: None,
-        }
+        Value::view(ty, view)
     }
 
     /// The same, but what is a view in memory stays one.
     fn unread(&mut self, e: &syntax::Expr) -> Loc<'db> {
         match &e.kind {
             ExprKind::Name(name) => {
-                if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
+                if let Some(var) = self.var_named(name) {
                     return self.variable(var, e.span);
                 }
             }
@@ -1380,7 +1398,7 @@ impl<'db> Lower<'db> {
         let ExprKind::Name(base) = &base.kind else {
             return None;
         };
-        if self.vars.iter().any(|var| var.name == *base) {
+        if self.var_named(base).is_some() {
             return None;
         }
         let Some(def) = resolve(self.db, self.file, base.clone()) else {
@@ -1431,7 +1449,7 @@ impl<'db> Lower<'db> {
         match &test.kind {
             ExprKind::IsNone { value, negated } if *negated == truth => {
                 if let ExprKind::Name(name) = &value.kind
-                    && let Some(var) = self.vars.iter().position(|var| var.name == *name)
+                    && let Some(var) = self.var_named(name)
                 {
                     self.flow.present.insert(var);
                 }
@@ -1485,7 +1503,7 @@ impl<'db> Lower<'db> {
         // Checking again what is already known is fine, so ask the variable
         // for its declared type.
         let known = match &value.kind {
-            ExprKind::Name(name) => self.vars.iter().position(|var| var.name == *name),
+            ExprKind::Name(name) => self.var_named(name),
             _ => None,
         };
         let known = known.filter(|var| self.flow.present.remove(var));
@@ -1495,17 +1513,12 @@ impl<'db> Lower<'db> {
             self.events.push(Event::Read(path.clone(), value.span));
         }
         let value = loc;
-        let is_some = match (&value.ty, value.kind) {
-            (Ty::Error, _) => return Value::error(),
-            (Ty::Option(_), Kind::Nullable(pointer)) => Expr::not_null(pointer),
-            (Ty::Option(inner), Kind::Memory { place, .. }) => {
-                let tag = place.at(self.size(inner).size);
-                Expr::load(Scalar::Bool, tag)
-            }
-            (ty, _) => {
-                let message = format!("a `{}` is never `None`", ty.display(self.db));
-                return self.error(span, message);
-            }
+        if value.ty == Ty::Error {
+            return Value::error();
+        }
+        let Some(is_some) = self.is_some(&value) else {
+            let message = format!("a `{}` is never `None`", value.ty.display(self.db));
+            return self.error(span, message);
         };
         Value::scalar(Ty::Bool, if negated { is_some } else { Expr::not(is_some) })
     }

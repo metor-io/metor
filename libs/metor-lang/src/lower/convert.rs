@@ -254,10 +254,7 @@ impl<'db> Lower<'db> {
             return self.out.push(Stmt::Copy { to, from, size });
         }
         let start = self.local(Local::Pointer);
-        self.out.push(Stmt::Point {
-            to: start,
-            address: Expr::address(from),
-        });
+        self.point_at(start, from);
         let from = Place::local(start);
         for i in 0..size {
             let byte = Expr::load(Scalar::Int(Int::U8), from.at(size - 1 - i));

@@ -337,8 +337,7 @@ impl<'db> Lower<'db> {
                 (Ty::Array(element, dims), Kind::Memory { place, .. }) => {
                     let scalar = self.scalar_of(&element)?;
                     let start = self.local(Local::Pointer);
-                    let address = Expr::address(place);
-                    self.out.push(Stmt::Point { to: start, address });
+                    self.point_at(start, place);
                     // A size that is not known yet is checked once it is.
                     let dims: Vec<u32> = dims.iter().map(|dim| dim.known().unwrap_or(1)).collect();
                     let stride = self.size(&element).size;

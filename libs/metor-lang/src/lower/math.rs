@@ -45,9 +45,7 @@ fn float(ty: Scalar, value: f64) -> Expr {
 impl<'db> Lower<'db> {
     /// The value of `name`, if it is a constant from `math`.
     pub(super) fn math_constant(&self, name: &str) -> Option<f64> {
-        if self.vars.iter().any(|var| var.name == name)
-            || resolve(self.db, self.file, name.into()).is_some()
-        {
+        if self.var_named(name).is_some() || resolve(self.db, self.file, name.into()).is_some() {
             return None;
         }
         let name = math_name(self.db, self.file, name.into())?;

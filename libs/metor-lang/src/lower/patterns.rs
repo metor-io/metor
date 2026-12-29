@@ -46,11 +46,7 @@ impl<'db> Lower<'db> {
             let Some(view) = self.coerce_at(value, &Ty::Str, subject.span, before) else {
                 return;
             };
-            value = Value {
-                ty: Ty::Str,
-                kind: Kind::View(view),
-                path: None,
-            };
+            value = Value::view(Ty::Str, view);
         }
         if let Kind::View(view) = &value.kind {
             self.events
@@ -303,7 +299,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Whether an optional value is there, or `None` if it is not optional.
-    fn is_some(&self, value: &Value<'db>) -> Option<Expr> {
+    pub(super) fn is_some(&self, value: &Value<'db>) -> Option<Expr> {
         match (&value.ty, &value.kind) {
             (Ty::Option(_), Kind::Nullable(pointer)) => Some(Expr::not_null(*pointer)),
             (Ty::Option(inner), Kind::Memory { place, .. }) => {

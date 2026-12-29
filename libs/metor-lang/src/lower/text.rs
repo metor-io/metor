@@ -268,10 +268,7 @@ impl<'db> Lower<'db> {
         };
         let root = self.lend_all(value.ty, value.path, Ty::Str, false, span, before);
         let at = self.local(Local::Pointer);
-        self.out.push(Stmt::Point {
-            to: at,
-            address: Expr::address(place),
-        });
+        self.point_at(at, place);
         let at = Place::local(at);
         let len = self.text_len(&at, &size);
         Some(View { at, len, root })
@@ -363,11 +360,7 @@ impl<'db> Lower<'db> {
                 let Some(view) = self.coerce_at(receiver.value, &Ty::Str, at, before) else {
                     return Value::error();
                 };
-                Value {
-                    ty: Ty::Slice(Box::new(U8)),
-                    kind: Kind::View(view),
-                    path: None,
-                }
+                Value::view(Ty::Slice(Box::new(U8)), view)
             }
             "split" => self.error(span, "`split` only works in a `for`"),
             _ => self.no_attribute(&receiver.0.value.ty, name, span),
@@ -439,8 +432,7 @@ impl<'db> Lower<'db> {
             let ends = l.once(ends);
             l.out.push(Stmt::Assign(more, ends.clone()));
             let start = l.local(Local::Pointer);
-            let address = Expr::address(rest.at.clone());
-            l.out.push(Stmt::Point { to: start, address });
+            l.point_at(start, rest.at.clone());
             let part_root = l.root(Label::Temp, &Ty::Str, RootKind::View);
             l.events.push(Event::View(part_root));
             l.events.push(Event::Join {
@@ -461,11 +453,7 @@ impl<'db> Lower<'db> {
                 l.set_view(rest.at.local, root, View { at, len, root });
             });
             l.push_if(ends, skip, Aside::default());
-            let part = Value {
-                ty: Ty::Str,
-                kind: Kind::View(part),
-                path: None,
-            };
+            let part = Value::view(Ty::Str, part);
             l.set(name, name_span, None, part, span);
             l.block(body);
         });

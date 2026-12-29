@@ -28,7 +28,7 @@ impl<'db> Lower<'db> {
             None => {
                 // Already reported, so that nothing in the body is about this.
                 if let Some((name, span)) = name
-                    && self.vars.iter().all(|var| var.name != *name)
+                    && self.var_named(name).is_none()
                 {
                     self.declare(name, *span, Ty::Error, Place::local(0));
                 }
@@ -124,7 +124,7 @@ impl<'db> Lower<'db> {
         };
         let named = match (lends, name) {
             (Some(lends), Some((name, span))) => {
-                if self.vars.iter().any(|var| var.name == *name) {
+                if self.var_named(name).is_some() {
                     let message = format!("`{name}` is something else already; use another name");
                     self.error(*span, message);
                     return None;
@@ -183,10 +183,7 @@ impl<'db> Lower<'db> {
                 self.flow.fields.remove(&(var, at));
             }
         }
-        for &(offset, size) in &layout.padding {
-            let at = to.at(offset);
-            self.out.push(Stmt::Zero { at, size });
-        }
+        self.zero_padding(&to, layout);
         self.vars[var].filled = true;
         Some(())
     }

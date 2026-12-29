@@ -50,11 +50,7 @@ impl<'db> Lower<'db> {
             len: Expr::usize(1),
             root,
         };
-        Some(Value {
-            ty,
-            kind: Kind::View(view),
-            path: None,
-        })
+        Some(Value::view(ty, view))
     }
 
     fn shown_at(&mut self, types::Size { size, align }: types::Size) -> Place {

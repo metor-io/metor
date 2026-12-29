@@ -182,7 +182,7 @@ impl<'db> Lower<'db> {
             return self.stmt_borrow(name, target.span, declared, args, value.span);
         }
         let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
-        match (self.vars.iter().position(|var| var.name == *name), declared) {
+        match (self.var_named(name), declared) {
             // Only construct in-place outside loops; inside a loop a reused
             // stack slot may still be borrowed by a view read in `value`.
             (None, Some(ty))
@@ -370,7 +370,7 @@ impl<'db> Lower<'db> {
         value: Value<'db>,
         value_span: Span,
     ) {
-        let Some(var) = self.vars.iter().position(|var| var.name == *name) else {
+        let Some(var) = self.var_named(name) else {
             return self.declare_value(name, span, declared, value, value_span);
         };
         if self.vars[var].param.is_some() {
@@ -477,7 +477,7 @@ impl<'db> Lower<'db> {
         from: u32,
         borrow: Option<Span>,
     ) {
-        let (local, root) = match self.vars.iter().position(|var| var.name == *name) {
+        let (local, root) = match self.var_named(name) {
             // What is put in it could go to either of two things, and each
             // would have to borrow it.
             Some(var)
@@ -550,10 +550,7 @@ impl<'db> Lower<'db> {
     ) {
         self.hold(root, &[from]);
         let size = self.size(ty).size;
-        self.out.push(Stmt::Point {
-            to: local,
-            address: Expr::address(place),
-        });
+        self.point_at(local, place);
         if mutable {
             let note = Note::Exclusive { to: local, size };
             self.out.push(Stmt::Note(note));
@@ -626,7 +623,7 @@ impl<'db> Lower<'db> {
         };
         let span = ty.span;
         let ty = self.type_of(ty);
-        if let Some(var) = self.vars.iter().position(|var| var.name == *name) {
+        if let Some(var) = self.var_named(name) {
             // As in Python, this changes nothing.
             let known = self.vars[var].ty.clone();
             if known != ty && ![&known, &ty].contains(&&Ty::Error) {

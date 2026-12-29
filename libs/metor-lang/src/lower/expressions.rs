@@ -156,7 +156,7 @@ impl<'db> Lower<'db> {
         to: Option<&Place>,
         span: Span,
     ) -> Value<'db> {
-        if let Some(var) = self.vars.iter().position(|var| var.name == name) {
+        if let Some(var) = self.var_named(name) {
             let value = self.variable(var, span).value;
             let value = self.loaded(value, span);
             self.touch(&value, span);
@@ -1154,11 +1154,7 @@ impl<'db> Lower<'db> {
             a_stmts.append(self.aside(|l| l.set_view(local, view.root, a.clone())).1);
             b_stmts.append(self.aside(|l| l.set_view(local, view.root, b.clone())).1);
             self.push_if(cond, a_stmts, b_stmts);
-            return Value {
-                ty,
-                kind: Kind::View(view),
-                path: None,
-            };
+            return Value::view(ty, view);
         }
         if ty == Ty::None {
             if !a_stmts.stmts.is_empty()

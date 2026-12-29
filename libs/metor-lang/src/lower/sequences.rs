@@ -134,10 +134,7 @@ impl<'db> Lower<'db> {
         } else {
             view.len
         };
-        self.out.push(Stmt::Point {
-            to: local,
-            address: Expr::address(view.at),
-        });
+        self.point_at(local, view.at);
         self.out.push(Stmt::Assign(Place::local(local + 1), len));
         self.note_view(local, root);
     }
@@ -257,11 +254,7 @@ impl<'db> Lower<'db> {
             }
         };
         self.branch(test, arm(then), arm(orelse));
-        Value {
-            ty: ty.clone(),
-            kind: Kind::View(view),
-            path: None,
-        }
+        Value::view(ty.clone(), view)
     }
 
     /// How far before the end `index` is, if it is a negative constant.
@@ -352,11 +345,7 @@ impl<'db> Lower<'db> {
             len: arithmetic(Op::Sub, &end, &from),
             root,
         };
-        Value {
-            ty,
-            kind: Kind::View(view),
-            path: None,
-        }
+        Value::view(ty, view)
     }
 
     /// Lowers `base[index]` to a place.
