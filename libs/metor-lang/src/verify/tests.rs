@@ -1,21 +1,14 @@
-//! Tests the MIR semantics, prover, and term simplifier on synthetic MIR.
+//! Tests what MIR means, and both backends, on MIR that no source makes.
 
-use std::collections::HashSet;
-
-use inkwell::OptimizationLevel;
-use inkwell::context::Context;
-use inkwell::memory_buffer::MemoryBuffer;
 use wasmi::{Engine, Linker, MemoryType, Module, Store, Val};
 
-use super::interpret::{Bodies, Interpreter, LOG_BYTES, Stop, Value, compute};
+use super::interpret::{Bodies, Interpreter, LOG_BYTES, Stop, Value};
 use super::memory::Memory;
-use super::prove::{Origin, Proof, prove, text};
-use super::semantics::{self, Prim, width};
-use super::terms::{Node, Sort, Term, Terms};
+use super::semantics::{self, width};
 use crate::Compiler;
 use crate::compiler::Db;
 use crate::db::{Def, Instance, Project, resolve};
-use crate::llvm::{self, Machine};
+use crate::llvm;
 use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind, Function, Index, Local, Op, Place, Scalar, Stmt,
 };
@@ -191,6 +184,12 @@ fn run<'db>(db: &'db Db, body: &Function<'db>, args: &[u64]) -> Result<Option<u6
 
 /// Every operation, with the types it takes.
 fn rules() -> Vec<(Vec<Scalar>, Expr)> {
+    rules_from(0)
+}
+
+/// The same, of the locals from `first` on.
+fn rules_from(first: u32) -> Vec<(Vec<Scalar>, Expr)> {
+    let load = |ty, local| load(ty, first + local);
     use CompareOp::{Eq, Ge, Gt, Le, Lt, Ne};
     let ints = [
         Op::Add,
@@ -385,45 +384,86 @@ fn rules_are_right() {
     assert!(checked > 1_000_000, "only {checked}");
 }
 
-/// LLVM's code for a body, and what it came from.
-fn with_ir<'db, T>(
-    db: &'db Db,
-    body: Function<'db>,
-    triple: &str,
-    then: impl FnOnce(&Origin<'db>, String) -> T,
-) -> T {
-    let machine = Machine {
-        triple: triple.into(),
-        optimize: false,
+/// Each operation does the same everywhere, near the limits of its types.
+#[test]
+fn rules_agree() {
+    let first = PARAMS.len() as u32;
+    let rules = rules_from(first);
+    assert!(rules.len() > 250, "only {}", rules.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let check = |db: &Db, seed: u64, (params, result): &(Vec<Scalar>, Expr)| {
+        let bytes_at = |offset| Place::local(first - 1).at(offset);
+        let mut locals = PARAMS.to_vec();
+        locals.extend(params.iter().map(|ty| Local::Scalar(*ty)));
+        let mut body = Vec::new();
+        for (i, ty) in (0..).zip(params) {
+            let value = expr(*ty, ExprKind::Load(bytes_at(8 * i)));
+            body.push(Stmt::Assign(Place::local(first + i), value));
+        }
+        body.push(Stmt::Assign(bytes_at(RESULT), result.clone()));
+        let done = expr(Scalar::Int(Int::I64), ExprKind::Int(0));
+        body.push(Stmt::Return(Some(done)));
+        let mut borrows = vec![Borrow::None; PARAMS.len() - 1];
+        borrows.push(Borrow::Exclusive(SIZE));
+        let body = Function {
+            locals,
+            params: PARAMS.len(),
+            borrows,
+            result: Some(Scalar::Int(Int::I64)),
+            body,
+        };
+        let mut everywhere = Everywhere::new(db, &body);
+        let mut random = Random::new(seed + 1);
+        for _ in 0..100 {
+            let mut bytes = [0; SIZE as usize];
+            for (at, ty) in bytes.as_chunks_mut().0.iter_mut().zip(params) {
+                *at = random.scalar(*ty).to_le_bytes();
+            }
+            let ours = interpreted(db, &body, def(db, "mix"), [0; 4], bytes);
+            let mut ours = ours.unwrap_or_else(|why| panic!("{result:?}: {why}"));
+            one_nan(result.ty, &mut ours);
+            for (place, mut theirs) in everywhere.run([0; 4], bytes) {
+                one_nan(result.ty, &mut theirs);
+                let what = format!("{result:?} of {bytes:x?}: {place}");
+                assert_eq!(theirs, seen_in(place, &ours), "{what}");
+            }
+        }
     };
-    let context = Context::create();
-    let target = machine.target().expect("LLVM knows it");
-    let raw = def(db, "mix");
-    let built = llvm::build_body(db, &context, body, raw, &machine, &target);
-    let built = built.expect("LLVM compiles it");
-    then(&Origin::new(db, &built), text(&built))
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let compiler = compiler();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rule) = rules.get(i) else { break };
+                    check(&compiler.db, i as u64, rule);
+                }
+            });
+        }
+    });
 }
 
-const X86: &str = "x86_64-unknown-linux-gnu";
-const ARM: &str = "aarch64-unknown-linux-gnu";
+/// Where [`rules_agree`] puts what an operation gives.
+const RESULT: u32 = 32;
 
-/// Each operation is translated right for every value of every type.
-#[test]
-fn every_rule_is_proven() {
-    let compiler = compiler();
-    let rules = rules();
-    for (params, result) in &rules {
-        for triple in [X86, ARM] {
-            let body = rule(params, result.clone());
-            let proof = with_ir(&compiler.db, body, triple, |origin, text| {
-                prove(origin, &text)
-            });
-            let proof = proof.unwrap_or_else(|why| panic!("{result:?}: {why}"));
-            assert_eq!(proof.unproven, [], "{result:?}");
-            assert_eq!(proof.proven, ["raw"]);
+/// Which NaN a result is may differ, so this makes them one.
+fn one_nan(ty: Scalar, (_, bytes): &mut Outcome) {
+    let at = RESULT as usize;
+    match ty {
+        Scalar::Float(Float::F64) => {
+            let bytes = bytes[at..].first_chunk_mut().expect("it is inside");
+            if f64::from_le_bytes(*bytes).is_nan() {
+                *bytes = f64::NAN.to_le_bytes();
+            }
         }
+        Scalar::Float(Float::F32) => {
+            let bytes = bytes[at..].first_chunk_mut().expect("it is inside");
+            if f32::from_le_bytes(*bytes).is_nan() {
+                *bytes = f32::NAN.to_le_bytes();
+            }
+        }
+        _ => {}
     }
-    assert!(rules.len() > 250, "only {}", rules.len());
 }
 
 /// Makes random MIR that breaks no rule.
@@ -887,7 +927,7 @@ fn arguments(random: &mut Random) -> ([u64; 4], [u8; SIZE as usize]) {
 }
 
 /// Raw MIR does the same in the interpreter, WASM, and machine code, optimized
-/// or not. And LLVM's IR for it is proven.
+/// or not.
 #[test]
 fn raw_bodies_agree() {
     let finished = std::sync::atomic::AtomicU32::new(0);
@@ -896,35 +936,14 @@ fn raw_bodies_agree() {
         let db = &compiler.db;
         let raw = def(db, "mix");
         let body = Generator::new(db, seed).function();
-        for triple in [X86, ARM] {
-            let proof = with_ir(db, body.clone(), triple, |origin, text| {
-                prove(origin, &text)
-            });
-            let proof = proof.unwrap_or_else(|why| panic!("seed {seed}: {why}"));
-            assert_eq!(proof.unproven, [], "seed {seed}");
-        }
-        let code = Box::leak(Box::new(crate::wasm::emit(&body)));
-        // SAFETY: the compiler outlives every use of this, which ends below.
-        let code: &'static crate::wasm::Code<'static> = unsafe { std::mem::transmute(code) };
-        let linked = crate::link::link_body(db, code, raw);
-        let jits = [false, true].map(|optimize| {
-            llvm::jit_body(db, body.clone(), raw, optimize).expect("LLVM compiles it")
-        });
+        let mut everywhere = Everywhere::new(db, &body);
         let mut random = Random::new(seed ^ 0xABCD);
         for _ in 0..4 {
             let (args, bytes) = arguments(&mut random);
             let ours = interpreted(db, &body, raw, args, bytes);
             let ours = ours.unwrap_or_else(|why| panic!("seed {seed}: {why}"));
-            let wasm = in_wasm(&linked.wasm, args, bytes);
-            let same = match (&ours.0, &wasm.0) {
-                (Ok(a), Ok(b)) => a == b,
-                (Err(_), Err(_)) => true,
-                _ => false,
-            };
-            assert!(same && ours.1 == wasm.1, "seed {seed}: {ours:x?} {wasm:x?}");
-            for jit in &jits {
-                let native = in_native(jit, args, bytes);
-                assert_eq!(ours, native, "seed {seed}");
+            for (place, theirs) in everywhere.run(args, bytes) {
+                assert_eq!(theirs, seen_in(place, &ours), "seed {seed}: {place}");
             }
             let count = |of: &std::sync::atomic::AtomicU32| {
                 of.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -974,23 +993,93 @@ fn interpreted<'db>(
     Ok((result, bytes.ok_or("it leaves bytes without a value")?))
 }
 
-fn in_wasm(wasm: &[u8], args: [u64; 4], bytes: [u8; SIZE as usize]) -> Outcome {
-    let engine = Engine::default();
-    let module = Module::new(&engine, wasm).expect("the module is valid");
-    let mut store = Store::new(&engine, ());
-    let memory = wasmi::Memory::new(&mut store, MemoryType::new(32, None)).expect("a memory");
-    let mut linker = Linker::new(&engine);
-    linker.define("env", "memory", memory).expect("a new name");
-    let instance = linker.instantiate_and_start(&mut store, &module);
+const WASM: &str = "WASM";
+
+/// A raw body from every backend.
+struct Everywhere {
+    wasm: Wasm,
+    natives: [(&'static str, llvm::Jit); 2],
+}
+
+impl Everywhere {
+    fn new<'db>(db: &'db Db, body: &Function<'db>) -> Self {
+        let raw = def(db, "mix");
+        let code = Box::leak(Box::new(crate::wasm::emit(body)));
+        // SAFETY: the database outlives every use of this, which ends below.
+        let code: &'static crate::wasm::Code<'static> = unsafe { std::mem::transmute(code) };
+        let native =
+            |optimize| llvm::jit_body(db, body.clone(), raw, optimize).expect("LLVM compiles it");
+        let linked = crate::link::link_body(db, code, raw);
+        Everywhere {
+            wasm: Wasm::new(&linked.wasm),
+            natives: [("machine code", native(false)), ("optimized", native(true))],
+        }
+    }
+
+    /// What a call does in each, by its name.
+    fn run(&mut self, args: [u64; 4], bytes: [u8; SIZE as usize]) -> Vec<(&'static str, Outcome)> {
+        let mut all = vec![(WASM, in_wasm(&mut self.wasm, args, bytes))];
+        for (name, jit) in &self.natives {
+            all.push((name, in_native(jit, args, bytes)));
+        }
+        all
+    }
+}
+
+/// What the interpreter found, as `place` would tell it: a trap in WASM does
+/// not say why.
+fn seen_in(place: &str, (result, bytes): &Outcome) -> Outcome {
+    let result = match result {
+        Err(_) if place == WASM => Err(-1),
+        result => *result,
+    };
+    (result, bytes.clone())
+}
+
+/// A module, and a memory that its calls share: a new one takes a while.
+struct Wasm {
+    module: Module,
+    linker: Linker<()>,
+    store: Store<()>,
+    memory: wasmi::Memory,
+}
+
+impl Wasm {
+    fn new(wasm: &[u8]) -> Self {
+        let engine = Engine::default();
+        let module = Module::new(&engine, wasm).expect("the module is valid");
+        let mut store = Store::new(&engine, ());
+        let memory = wasmi::Memory::new(&mut store, MemoryType::new(32, None));
+        let memory = memory.expect("a memory");
+        let mut linker = Linker::new(&engine);
+        linker.define("env", "memory", memory).expect("a new name");
+        Wasm {
+            module,
+            linker,
+            store,
+            memory,
+        }
+    }
+}
+
+/// Each call has an instance of its own, since a trap leaves the stack full.
+fn in_wasm(wasm: &mut Wasm, args: [u64; 4], bytes: [u8; SIZE as usize]) -> Outcome {
+    let Wasm {
+        module,
+        linker,
+        store,
+        memory,
+    } = wasm;
+    let instance = linker.instantiate_and_start(&mut *store, module);
     let instance = instance.expect("the module instantiates");
     let heap = instance
-        .get_global(&store, "heap_base")
+        .get_global(&*store, "heap_base")
         .expect("a heap base");
-    let at = heap.get(&store).i32().expect("an address") + 16;
+    let at = heap.get(&*store).i32().expect("an address") + 16;
     memory
-        .write(&mut store, at as usize, &bytes)
+        .write(&mut *store, at as usize, &bytes)
         .expect("in bounds");
-    let function = instance.get_func(&store, "raw").expect("an export");
+    let function = instance.get_func(&*store, "raw").expect("an export");
     let args = [
         Val::I32(args[0] as i32),
         Val::I64(args[1].cast_signed()),
@@ -999,14 +1088,14 @@ fn in_wasm(wasm: &[u8], args: [u64; 4], bytes: [u8; SIZE as usize]) -> Outcome {
         Val::I32(at),
     ];
     let mut results = [Val::I64(0)];
-    let result = function.call(&mut store, &args, &mut results);
+    let result = function.call(&mut *store, &args, &mut results);
     let result = match result {
         Ok(()) => Ok(results[0].i64().expect("its type").cast_unsigned()),
         Err(_) => Err(-1),
     };
     let mut bytes = bytes;
     memory
-        .read(&store, at as usize, &mut bytes)
+        .read(&*store, at as usize, &mut bytes)
         .expect("in bounds");
     (result, bytes.to_vec())
 }
@@ -1048,282 +1137,6 @@ fn call_native(
         Err(status)
     };
     (result, bytes.to_vec())
-}
-
-/// Ways to spoil a line of LLVM's IR.
-fn spoil(line: &str) -> Vec<String> {
-    let swaps = [
-        (" add i", " sub i"),
-        (" sub i", " add i"),
-        (" mul i", " add i"),
-        (" and i", " or i"),
-        (" or i", " and i"),
-        (" xor i", " or i"),
-        (" sdiv ", " udiv "),
-        (" udiv ", " sdiv "),
-        (" ashr ", " lshr "),
-        (" lshr ", " ashr "),
-        (" shl ", " lshr "),
-        (" srem ", " urem "),
-        (" urem ", " srem "),
-        (" fadd ", " fsub "),
-        (" fsub ", " fadd "),
-        (" fmul ", " fdiv "),
-        (" fdiv ", " fmul "),
-        (" icmp eq ", " icmp ne "),
-        (" icmp ne ", " icmp eq "),
-        (" icmp slt ", " icmp sle "),
-        (" icmp slt ", " icmp ult "),
-        (" icmp ult ", " icmp ule "),
-        (" icmp ule ", " icmp ult "),
-        (" icmp sgt ", " icmp sge "),
-        (" icmp uge ", " icmp ugt "),
-        (" fcmp olt ", " fcmp ole "),
-        (" fcmp une ", " fcmp one "),
-        (" fcmp oge ", " fcmp uge "),
-        (" zext i8", " sext i8"),
-        (" zext i32", " sext i32"),
-        (" sext ", " zext "),
-        (" sitofp ", " uitofp "),
-        (" uitofp ", " sitofp "),
-        ("fptosi.sat", "fptoui.sat"),
-        ("minimum", "maximum"),
-        (" add i", " add nsw i"),
-        (" mul i", " mul nuw i"),
-        ("getelementptr i8", "getelementptr inbounds i8"),
-        (", align 1", ", align 8"),
-        (" signext ", " zeroext "),
-        ("ret i32 2", "ret i32 3"),
-        ("ret i32 3", "ret i32 0"),
-        ("ret i32 0", "ret i32 1"),
-    ];
-    let mut spoiled = Vec::new();
-    // What is declared follows from what is called.
-    if line.starts_with("declare") {
-        return spoiled;
-    }
-    for (from, to) in swaps {
-        // The slot of a local may have any alignment.
-        if line.contains(from) && !(from == ", align 1" && line.contains("%scalar")) {
-            spoiled.push(line.replacen(from, to, 1));
-        }
-    }
-    // One that is left out, if nothing else needs it.
-    if line.starts_with("  store ") || line.starts_with("  call void @llvm") {
-        spoiled.push(String::new());
-    }
-    // Constants that are off by one.
-    if let Some((before, last)) = line.rsplit_once(", ")
-        && let Ok(value) = last.parse::<i64>()
-        && line.starts_with("  %")
-    {
-        spoiled.push(format!("{before}, {}", value.wrapping_add(1)));
-    }
-    if let Some((test, labels)) = line.split_once(", label ")
-        && let Some((yes, no)) = labels.split_once(", label ")
-    {
-        spoiled.push(format!("{test}, label {no}, label {yes}"));
-    }
-    spoiled
-}
-
-fn is_proven(proof: &Result<Proof, String>) -> bool {
-    matches!(proof, Ok(Proof { unproven, .. }) if unproven.is_empty())
-}
-
-/// Spoiled IR has no proof, unless it does the same anyway. Such as after a
-/// change to something that nothing uses.
-#[test]
-fn spoiled_ir_is_not_proven() {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    let [spoiled, refused, ran] = [(); 3].map(|()| AtomicU32::new(0));
-    each(40, |compiler, seed| {
-        let db = &compiler.db;
-        let mut random = Random::new(seed ^ 0x5555);
-        let body = Generator::new(db, seed + 9_000_000).function();
-        with_ir(db, body.clone(), X86, |origin, text| {
-            let lines: Vec<&str> = text.lines().collect();
-            for _ in 0..10 {
-                let at = random.below(lines.len() as u32) as usize;
-                for line in spoil(lines[at]) {
-                    let mut lines = lines.clone();
-                    let before = std::mem::replace(&mut lines[at], &line);
-                    let text = lines.join("\n");
-                    spoiled.fetch_add(1, Relaxed);
-                    if !is_proven(&prove(origin, &text)) {
-                        refused.fetch_add(1, Relaxed);
-                        continue;
-                    }
-                    let what = format!("seed {seed}: `{before}` became `{line}`");
-                    // LLVM itself refuses some, such as one intrinsic that is
-                    // declared twice.
-                    ran.fetch_add(same_anyway(db, &body, &text, &mut random, &what), Relaxed);
-                }
-            }
-        });
-    });
-    let [spoiled, refused, ran] = [spoiled, refused, ran].map(AtomicU32::into_inner);
-    eprintln!("{refused} of {spoiled} refused, and {ran} calls of the others agree");
-    assert!(refused * 2 > spoiled && ran > 0);
-}
-
-/// Runs spoiled IR that was proven beside the MIR it came from.
-fn same_anyway(db: &Db, body: &Function<'_>, text: &str, random: &mut Random, what: &str) -> u32 {
-    let context = Context::create();
-    let text = std::ffi::CString::new(text).expect("it has no nulls");
-    let buffer = MemoryBuffer::create_from_memory_range_copy(text.as_bytes_with_nul(), "raw");
-    let Ok(module) = context.create_module_from_ir(buffer) else {
-        return 0;
-    };
-    let engine = module.create_jit_execution_engine(OptimizationLevel::None);
-    let engine = engine.expect("LLVM compiles it");
-    let address = engine.get_function_address("raw").expect("an export");
-    for _ in 0..10 {
-        let (args, bytes) = arguments(random);
-        let ours = interpreted(db, body, def(db, "mix"), args, bytes);
-        let theirs = call_native(address, &crate::manifest::Manifest::default(), args, bytes);
-        assert_eq!(ours, Ok(theirs), "{what}");
-    }
-    10
-}
-
-/// The same for each operation alone, where every change matters more.
-#[test]
-fn spoiled_rules_are_not_proven() {
-    let rules = rules();
-    let (mut spoiled, mut kept) = (0, HashSet::new());
-    std::thread::scope(|scope| {
-        let parts = rules.chunks(rules.len().div_ceil(8));
-        let parts: Vec<_> = parts
-            .map(|rules| scope.spawn(|| spoil_rules(rules)))
-            .collect();
-        for part in parts {
-            let (count, proven) = part.join().expect("it does not panic");
-            spoiled += count;
-            kept.extend(proven);
-        }
-    });
-    eprintln!("{} of {spoiled} proven: {kept:#?}", kept.len());
-    assert!(kept.len() * 20 < spoiled, "{} of {spoiled}", kept.len());
-}
-
-/// How many ways there are to spoil these rules, and those that were proven.
-fn spoil_rules(rules: &[(Vec<Scalar>, Expr)]) -> (usize, HashSet<String>) {
-    let compiler = compiler();
-    let (mut spoiled, mut kept) = (0, HashSet::new());
-    for (params, result) in rules {
-        with_ir(
-            &compiler.db,
-            rule(params, result.clone()),
-            X86,
-            |origin, text| {
-                let lines: Vec<&str> = text.lines().collect();
-                let inside = lines.iter().position(|line| line.starts_with("define"));
-                for at in inside.expect("a function")..lines.len() {
-                    for line in spoil(lines[at]) {
-                        let mut lines = lines.clone();
-                        let before = std::mem::replace(&mut lines[at], &line);
-                        spoiled += 1;
-                        if is_proven(&prove(origin, &lines.join("\n"))) {
-                            kept.insert(format!("{before} -> {line}"));
-                        }
-                    }
-                }
-            },
-        );
-    }
-    (spoiled, kept)
-}
-
-/// The rules that simplify terms keep their values.
-#[test]
-fn simplifying_keeps_values() {
-    let mut random = Random::new(1);
-    let widths = [1, 8, 16, 32, 64];
-    for _ in 0..20_000 {
-        let mut terms = Terms::default();
-        // Each term, and its value if the symbols have some random ones.
-        let mut known: Vec<(Term, Value)> = Vec::new();
-        for (i, bits) in widths.into_iter().cycle().take(10).enumerate() {
-            let value = random.bits(bits);
-            known.push((
-                terms.symbol(format!("s{i}"), Sort::Bits(bits)),
-                Value::new(bits, value),
-            ));
-            let value = random.bits(bits);
-            known.push((terms.constant(bits, value), Value::new(bits, value)));
-        }
-        for _ in 0..30 {
-            let bits = random.of(&widths);
-            let mut pick = |bits| {
-                let suits = known.iter().filter(|(_, value)| value.bits == bits);
-                let all: Vec<_> = suits.copied().collect();
-                random.of(&all)
-            };
-            let (a, b, test) = (pick(bits), pick(bits), pick(1));
-            let to = random.of(&widths);
-            let (prim, args) = match random.below(17) {
-                14 => (Prim::Shl, vec![a, b]),
-                15 => (Prim::LShr, vec![a, b]),
-                16 => (Prim::AShr, vec![a, b]),
-                0 => (Prim::Add, vec![a, b]),
-                1 => (Prim::Sub, vec![a, b]),
-                2 => (Prim::Mul, vec![a, b]),
-                3 => (Prim::And, vec![a, b]),
-                4 => (Prim::Or, vec![a, b]),
-                5 => (Prim::Xor, vec![a, b]),
-                6 => (Prim::Eq, vec![a, b]),
-                7 => (Prim::ULt, vec![a, b]),
-                8 => (Prim::SLt, vec![a, b]),
-                9 | 10 => (Prim::Select, vec![test, a, b]),
-                11 if to <= bits => (Prim::Trunc(to), vec![a]),
-                12 if to >= bits => (Prim::SExt(to), vec![a]),
-                _ if to >= bits => (Prim::ZExt(to), vec![a]),
-                _ => continue,
-            };
-            let (args, values): (Vec<_>, Vec<_>) = args.into_iter().unzip();
-            let term = terms.prim(prim, &args);
-            let value = compute(prim, &values);
-            assert_eq!(terms.sort(term), Sort::Bits(value.bits), "{prim:?}");
-            if let Node::Constant(_, constant) = terms.node(term) {
-                assert_eq!(*constant, value.raw.at, "{prim:?} {values:?}");
-            }
-            // The same term must not stand for two values.
-            for (other, theirs) in &known {
-                if *other == term {
-                    assert_eq!(theirs.raw.at, value.raw.at, "{prim:?} {values:?}");
-                }
-            }
-            assert_eq!(
-                evaluate(&terms, term, &known),
-                value.raw.at,
-                "{prim:?} {values:?}"
-            );
-            known.push((term, value));
-        }
-    }
-}
-
-/// Works a term out from the values of its symbols.
-fn evaluate(terms: &Terms, term: Term, known: &[(Term, Value)]) -> u64 {
-    match terms.node(term) {
-        Node::Constant(_, value) => *value,
-        Node::Symbol(..) => {
-            let (_, value) = known
-                .iter()
-                .find(|(other, _)| *other == term)
-                .expect("known");
-            value.raw.at
-        }
-        Node::Apply(super::terms::Function::Prim(prim), args) => {
-            let args = args.iter().map(|arg| {
-                let bits = terms.bits(*arg);
-                Value::new(bits, evaluate(terms, *arg, known))
-            });
-            compute(*prim, &args.collect::<Vec<_>>()).raw.at
-        }
-        Node::Apply(..) => unreachable!("only operations are made here"),
-    }
 }
 
 const _: () = assert!(semantics::ADDRESS == 64);

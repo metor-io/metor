@@ -82,8 +82,6 @@ in rec {
       libffi
       libxml2
       zlib
-      # Decides what the proofs of machine code cannot see by themselves.
-      z3
       cargo-fuzz
       cargo-mutants
     ];

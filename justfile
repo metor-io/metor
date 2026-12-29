@@ -66,7 +66,7 @@ test:
   cargo test --workspace --exclude adcs-fsw3 --no-fail-fast
   cargo test -p adcs-fsw3 --no-fail-fast
 
-# The Python dialect's machine code and proofs, which CI also checks. Needs `nix develop .#native`.
+# The Python dialect's machine code, which CI also checks. Needs `nix develop .#native`.
 test-lang:
   cargo test -p metor-lang --features native,verify --no-fail-fast
   cargo test -p metor-fsw-3 --features lang-native --test lang --test pack_dev --no-fail-fast
@@ -75,7 +75,7 @@ test-lang:
 lang-repl *FILES:
   cargo run -q -p metor-lang --features repl -- {{FILES}}
 
-# Run every check that metor-lang has: tests, proofs, lints, and whether its kernels are stale. `--quick` leaves out the longest.
+# Run every check that metor-lang has: tests, lints, and whether its kernels are stale. `--quick` leaves out the longest.
 lang-check *ARGS:
   nix develop .#native --command libs/metor-lang/scripts/check.sh {{ARGS}}
 

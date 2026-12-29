@@ -1,8 +1,7 @@
 //! What MIR means.
 //!
-//! This is the only definition of it, and both users share it: the interpreter
-//! gives it real values, and the prover gives it symbols. A [`Machine`] says
-//! what values and memory are. The order of its calls is the order in which
+//! This is the only definition of it. A [`Machine`] says what values and memory
+//! are, which the interpreter is. The order of its calls is the order in which
 //! things happen.
 
 use crate::mir::{Arg, Callee, Expr, ExprKind, Local, Note, Op, Place, Scalar, Site, Stmt};

@@ -2,7 +2,7 @@
 
 This document is a concrete engineering backlog for preventing and automatically detecting the classes of bugs surfaced during the `metor-lang` branch review. Each workstream is self-contained and ordered roughly by return on investment.
 
-All commands below assume the repo root `/home/sphw/code/metor-lang` and the Nix native shell (`nix develop .#native --command ...`) when LLVM 21, `wasm32-unknown-unknown`, or `z3` is required.
+All commands below assume the repo root `/home/sphw/code/metor-lang` and the Nix native shell (`nix develop .#native --command ...`) when LLVM 21 or `wasm32-unknown-unknown` is required.
 
 ---
 
@@ -12,10 +12,9 @@ All commands below assume the repo root `/home/sphw/code/metor-lang` and the Nix
 |---|---|---|---|
 | **Lowering / evaluation order** (`xs.append(next(c))`, keyword arg order, `ls[i.n][bump(i)]`, `mk(c).rows`, mark-shift bug) | All backends share `lower/` MIR; retroactive `out.insert(mark.at, ...)` shifts indices | Workstream 2 (remove raw `mark`/`settle` splicing) + Workstream 3 (`mir::verify`) | Workstream 1 (**CPython 3.14 differential oracle** on `tests/generated.rs`) |
 | **Unsafe / FFI / ABI / UB** (`Guest::instantiate` drop-order UAF, `Context` Stacked Borrows, unaligned kernel pointers, LLVM inlining past stack check) | Raw pointers, manual drop order, LLVM optimization vs stack budget | `unsafe fn` boundaries, `offset_of!` const asserts, `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` | Workstream 4 (**Miri** on `kernels` & `Context`, **ASan/UBSan** + small-stack threads) |
-| **Prover soundness holes** (`State.locals` overloaded for `out`/phis, `Unknown` masking IR bugs, Z3 desync, non-ASCII names) | Weakly typed symbolic state, permissive error classification | Typed `State.out`, strict `Differs` vs `Unknown`, SMT-LIB2 quoting | Workstream 5 (**Strict IR mutation tests** + mock-Z3 chaos tests) |
 | **Untrusted binary / manifest parsing** (unvalidated `.wasm`, nested-array OOM, 0-dim tensor, enum overflow, corrupt log header) | Trusting external bytes/JSON before bounding allocations | Parse-don't-validate boundary (`wasmparser::Validator` + leaf/byte budgets) | Workstream 6 (**`cargo-fuzz`** on `Library::read`, manifest/frame/params, `Logs::drain`, compiler) |
 | **Algorithmic blowups & silent limits** (cubic `borrow.rs`, quadratic `Memory::sweep`, deep AST stack overflow, `MAX_SIZE` clamping) | LIFO worklist, $O(N^2)$ sweep, unbounded recursion | Typed `Dim`/`SizeError` enums, bounded recursion depth, checked offset newtypes | Workstream 7 (**Deterministic op-count & deep-AST tests**) |
-| **Feature, API & artifact drift** (`kernels.wasm` staleness, `host`-only warnings, `METOR_Z3` silently absent, `Result<_, String>`) | No CI gate enforcing matrix, freshness, or public API | Crate lints (`unreachable_pub`, `missing_debug_implementations`, `missing_docs`) | Workstream 8 (**CI / Nix flake checks**, `kernels.wasm` freshness check, `public-api` diff) |
+| **Feature, API & artifact drift** (`kernels.wasm` staleness, `host`-only warnings, `Result<_, String>`) | No CI gate enforcing matrix, freshness, or public API | Crate lints (`unreachable_pub`, `missing_debug_implementations`, `missing_docs`) | Workstream 8 (**CI / Nix flake checks**, `kernels.wasm` freshness check, `public-api` diff) |
 
 ---
 
@@ -116,41 +115,9 @@ All commands below assume the repo root `/home/sphw/code/metor-lang` and the Nix
 
 ---
 
-## Workstream 5: Tighten Prover Mutation Testing & Z3 Failure-Mode Tests
+## Workstream 5: Dropped
 
-**Problem:** `spoiled_ir_is_not_proven` previously allowed `Unknown` to count as rejection, letting 400 of 1,916 broken IR variants pass with only a warning in `metor pack dev`. Additionally, Z3 hangs/crashes/garbage replies were untested, and prover tests could silently pass with `METOR_Z3=/nonexistent`.
-
-**Target files:**
-- `libs/metor-lang/src/verify/tests.rs`
-- `libs/metor-lang/src/verify/solver.rs`
-- `libs/metor-lang/src/verify/prove.rs`
-- `libs/metor-fsw-3/src/cli/pack_lang.rs`
-
-**Tasks:**
-1. **Tighten `spoiled_ir_is_not_proven`:**
-   - Assert that structural/behavioral spoilers produce `Err(...)` (i.e., `Failure::Differs` / parse error / walk error), **not** `Ok(Proof { unproven: [..] })`.
-   - Add targeted IR mutation tests covering every invariant we hardened:
-     - Removing the stack check in a function with `Local::Memory` or a library call.
-     - Removing `noinline` from a function with `Local::Memory`.
-     - Changing `load`/`store` alignment on a slot or memory access (`align 1` → `align 8`).
-     - Omitting the store to `*out` on a normal return path.
-     - Hoisting a memory load ahead of a memory store (stale `Read.memory`).
-     - Corrupting a `declare` signature or intrinsic attributes.
-     - Mutating an internal function's ABI extension vs an exported function's ABI extension.
-2. **Mock-`METOR_Z3` reliability unit tests (in `verify/solver.rs`):**
-   - Spawn a tiny shell/Python helper via `METOR_Z3` that simulates:
-     - Unexpected output (e.g., `(error "boom")`) on query 1, followed by `unsat` on query 2 → verify `Solver` kills the bad process and returns `Holds` on query 2 (no shifted replies).
-     - Early EOF / process crash → verify clean error + recovery on next query.
-     - Hanging process (sleeps past `time + WALL_GRACE_MS` with a short test timeout) → verify process is killed and `Ok(Answer::Unknown)` is returned without hanging the test suite.
-     - Symbol names containing `|`, `\`, `"`, `%`, spaces, and non-ASCII UTF-8 → verify real `z3` parses the SMT-LIB2 script cleanly without syntax errors.
-3. **Eliminate silent Z3 absence in CI:**
-   - Add a test under `#[cfg(feature = "verify")]` that asserts `Solver::holds` actually talks to `z3` on a non-trivial query (not simplified away by `terms.rs`) and gets `Ok(Answer::Holds)` / `Ok(Answer::Fails)`.
-4. **Consider making `unproven` configurable or fatal in `pack_lang.rs`:**
-   - Decide whether `metor pack dev` should fail (or require an explicit `--allow-unproven` flag) when `proof.unproven` is non-empty, matching `docs/design.md`.
-
-**Acceptance criteria:**
-- All targeted IR mutations fail with hard errors (not `Unknown`).
-- Mock-Z3 tests verify crash, garbage, and hang recovery in < 5 seconds.
+This was about the LLVM prover, which has been removed.
 
 ---
 
@@ -200,7 +167,7 @@ Create a `fuzz/` crate (or `libs/metor-lang/fuzz` + `libs/metor-fsw-3/fuzz`) wit
 1. **Artifact freshness check (`kernels.wasm` and `tests/library.wasm`):**
    - Add a CI step (or integration test gated by `#[ignore]` / CI env var) that runs `libs/metor-lang/scripts/regen-kernels.sh` into a temporary output directory and asserts `cmp` equality against committed `libs/metor-lang/src/kernels.wasm` (and `tests/library.wasm`).
 2. **Feature-matrix CI workflow (`.github/workflows/metor-lang.yml` or `flake.nix` checks):**
-   - `cargo test -p metor-lang --features native,verify` (with `z3` installed and verified)
+   - `cargo test -p metor-lang --features native,verify`
    - `cargo test -p metor-lang` (default features)
    - `cargo check -p metor-lang --no-default-features`
    - `cargo check -p metor-lang --no-default-features --features run`
@@ -221,7 +188,7 @@ Create a `fuzz/` crate (or `libs/metor-lang/fuzz` + `libs/metor-fsw-3/fuzz`) wit
 
 ## Recommended Execution Order for Another Agent
 
-1. **Quick wins first (1–2 PRs):** Workstream 3 (`mir::verify`), Workstream 5 (strict `spoiled_ir_is_not_proven` + mock-Z3 tests), and Workstream 8 (`kernels.wasm` freshness + CI workflow).
+1. **Quick wins first (1–2 PRs):** Workstream 3 (`mir::verify`) and Workstream 8 (`kernels.wasm` freshness + CI workflow).
 2. **Highest bug-finding leverage:** Workstream 1 (CPython 3.14 differential oracle + expanded `generated.rs`).
 3. **Memory-safety & hardening:** Workstream 4 (Miri + small-stack tests + `unsafe_op_in_unsafe_fn`) and Workstream 6 (`cargo-fuzz` targets).
 4. **Structural refactors:** Workstream 2 (eliminate raw `mark`/`settle` splicing) and Workstream 7 (recursion depth limits + WASM matrix scratch bounds).

@@ -194,7 +194,7 @@ fn the_stubs_repeat_the_prelude() {
     }
 }
 
-/// What the interpreter and the prover may take for granted about parameters.
+/// What the interpreter may take for granted about parameters.
 #[test]
 fn parameters_say_what_is_lent() {
     use crate::mir::Borrow;

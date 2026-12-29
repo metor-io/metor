@@ -242,18 +242,3 @@ type Call = unsafe extern "C" fn(
     u64,
     u64,
 ) -> i32;
-
-/// Proves that LLVM is given what the program says, for two machines that pass
-/// arguments differently.
-#[cfg(feature = "verify")]
-pub fn prove(compiler: &Compiler, name: &str) {
-    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        let machine = metor_lang::Machine {
-            triple: triple.into(),
-            optimize: false,
-        };
-        let proven = compiler.compile_proven(name, &machine);
-        let (_, proof) = proven.unwrap_or_else(|why| panic!("{why:?}"));
-        assert_eq!(proof.unproven, [], "{} proven", proof.proven.len());
-    }
-}

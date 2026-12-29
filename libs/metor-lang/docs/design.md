@@ -568,7 +568,7 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 **Both take the same MIR.** `usize` is 32 bits on every machine, and an address in memory takes 8 bytes, so layouts and results do not depend on the target. `step` and the log's record function are MIR too, in `entry.rs`.
 
-**They agree.** With the `native` feature, every call in the tests runs in wasmi, unoptimized, optimized, and from the object that a pack ships, linked and loaded. The proof stops before LLVM optimizes, so this is what checks the rest. The results, memory, logs, and traps must match to the bit. Four things may differ: which NaN it is, padding, how deep a recursion can go, and the last bits of what faer computes, because it picks its instructions for each machine. Code the compiler emits has no fast-math and no fused multiply-add.
+**They agree.** With the `native` feature, every call in the tests runs in wasmi, unoptimized, optimized, and from the object that a pack ships, linked and loaded. The results, memory, logs, and traps must match to the bit. Four things may differ: which NaN it is, padding, how deep a recursion can go, and the last bits of what faer computes, because it picks its instructions for each machine. Code the compiler emits has no fast-math and no fused multiply-add.
 
 **A trap is a status.** In WASM a trap is `unreachable`. A machine's trap would stop the whole flight process, so each native function returns a status that its callers pass on: an index or length out of range, a division by zero, or a full stack. Neither backend says where yet, because MIR does not record it.
 
@@ -578,30 +578,17 @@ It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A funct
 
 ### Checking the compiler
 
-The compiler emits memory accesses that nothing checks at run time, so several things check the compiler. Most are in `src/verify/`, behind the `verify` feature, which neither backend needs. The proof also needs `native`.
+The compiler emits memory accesses that nothing checks at run time, so several things check the compiler. Most are in `src/verify/`, behind the `verify` feature, which neither backend needs.
 
-**MIR has one definition.** `semantics.rs` says what each statement and operation does, once, for real values and for symbols. Its arithmetic is tested against exact arithmetic: every pair of 8-bit values, and near the limits of the wider types.
+**MIR has one definition.** `semantics.rs` says what each statement and operation does. Its arithmetic is tested against exact arithmetic: every pair of 8-bit values, and near the limits of the wider types.
 
 **Every function's MIR is checked before any code is made from it.** `check.rs` runs in every build: each local is set before it is read, types match, places known when compiling are inside their value, and every path returns. A failure is reported as a compiler bug.
 
 **An interpreter finds unsound programs.** It runs MIR as Miri runs Rust's. Each address knows the value it points into and the borrow it came through. Lowering notes in the MIR what the borrow checker promised, which compiles to nothing, and the interpreter stops if that is not so: an access outside a value, a read of bytes that nothing wrote, a use after a move or after a call ended, or a borrow that conflicts with another. The rules are a small part of Tree Borrows. Every call in the tests runs in it beside WASM.
 
-**Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. Everything here shares one lowering, so CPython also runs each of them and must agree: `tests/common/oracle.py` adds fixed widths, value copies, and traps, and leaves the order of evaluation to CPython. `src/verify/tests.rs` writes MIR directly, for what lowering never makes.
+**Random programs look for holes.** `tests/generated.rs` writes source without knowing about borrows, and drops what the borrow checker refuses, which leaves programs at the edge of what it accepts. They must break no rule and do the same everywhere. Everything here shares one lowering, so CPython also runs each of them and must agree: `tests/common/oracle.py` adds fixed widths, value copies, and traps, and leaves the order of evaluation to CPython. `src/verify/tests.rs` writes MIR directly, for what lowering never makes. It also runs each operation alone on every backend, near the limits of its types.
 
-**A proof covers MIR to LLVM.** For each function, `prove.rs` works out what the MIR does and what LLVM's IR does, before LLVM optimizes it, for every argument and everything in memory. Both must return the same status and output value, leave the same memory state, and read the same addresses in the same memory states. A loop is covered by one iteration from arbitrary state, and a call by the proof of what it calls. z3 decides whether two results are equal if algebraic simplification does not already reduce them to the same term. The parser rejects any IR construct or flag that it does not understand, such as `nsw`.
-
-`Compiler::compile_proven` proves a module before LLVM optimizes it, and `metor pack dev` does so for native packs. Any parse error, unsupported IR construct, missing stack check, or behavioral mismatch fails the build. A function that it cannot decide about, because z3 is missing or takes too long, fails the build too, unless the pack sets `allow-unproven = true`.
-
-The prover is tested by spoiling IR in small ways. It must refuse each change, or the changed code must still behave identically when run.
-
-This does not prove everything:
-
-- WASM is tested, not proven.
-- LLVM's own optimizer and code generation are trusted, as are z3, nox, Rust libraries, and the `Origin` metadata emitted by the LLVM backend.
-- Memory operations and floating-point arithmetic are modeled as uninterpreted functions in z3, so a solver `sat` result can be a conservative false positive rather than a concrete miscompile.
-- The borrow checker and lowering are tested by running programs (and by the interpreter's borrow/initialization checks), so an uncovered program shape is not proven sound.
-- Addresses are modeled as 64-bit bitvectors without pointer provenance.
-- A call can fail because the stack is full. The proof shows that a function checks for this first, but counts only its stack-allocated memory locals, not spilled registers or host call frames.
+**Nothing is proven.** Tests cover what they run. A prover once compared MIR with LLVM's IR for every input. It was 2.5 times the size of the backend, saw neither WASM nor what LLVM's optimizer does, and the history records no bug in the LLVM backend that it found, so it was removed. Tests run machine code only for the machine they are on, so test aarch64 on aarch64.
 
 ### Rust FFI
 
@@ -729,7 +716,7 @@ Run from this directory. `uv` provides ty, ruff, and Python.
 | `cargo test -p metor-fsw-3 --test lang` | Dialect packs in the real host: frames against Rust ones, parameters, faults, limits, slots, and `metor pack dev` |
 | `cargo test -p metor-lang` | The compiler: samples against Rust, integers against exact arithmetic, evaluation order, refused programs, and what an edit reruns |
 | `cargo test -p metor-lang --features verify` | The same, with every call also run by the interpreter, and random programs |
-| `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code, and every function proven |
+| `cargo test -p metor-lang --features native,verify`, in `nix develop .#native` | The same, with every call also compared with machine code |
 | `just lang-check`, from the repository's root | Everything above, lints, each feature set, and whether `src/kernels.wasm` is stale |
 | `cargo test -p metor-lang --features repl --test repl` | What the prompt answers |
 | `scripts/fuzz.sh [SECONDS]` | Any source, library, or manifest is refused or works, and an edit gives what a new compiler would |

@@ -89,6 +89,6 @@ The compiler knows nothing of metor: what a system is, and `Frame`, `State`, `In
 - [ ] Refuse, when compiling, matrices that always trap on WASM. By the design doc, an `f64` `inverse` works to about 72×72 and is refused from about 90×90. ✓ 86×86 compiles.
 - [ ] Replace the hand-paired `mark` and `settle` calls in `src/lower/`, which caused several miscompiles (`VERIFICATION_PLAN.md`, workstream 2).
 - [ ] Fuzz the host's log reader. The other three planned fuzz targets exist.
-- [ ] Prove or otherwise check the WASM backend. It is the default for flight, but only native code is proven.
+- [ ] Run the native tests on aarch64, on hardware or in qemu. They cover only the machine they run on.
 - [ ] Delete or update `REVIEW.md` and `VERIFICATION_PLAN.md`. Much of both is done, and `REVIEW.md` still says not to merge.
 - [ ] Write a README, and choose the final name. `metor-lang` is a placeholder.

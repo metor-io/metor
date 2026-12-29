@@ -117,18 +117,6 @@ pub enum PackDevError {
     #[error("LLVM did not compile the pack: {0}")]
     #[diagnostic(code(M0418))]
     Llvm(String),
-    #[error("the machine code of {} was not proven right: {reason}", functions.join(", "))]
-    #[diagnostic(
-        code(M0430),
-        help(
-            "install z3 if it is missing; to accept this code anyway, set `allow-unproven = true` in `[tool.metor.pack]`"
-        )
-    )]
-    Unproven {
-        functions: Vec<String>,
-        /// Why the first of them was not.
-        reason: String,
-    },
     #[error("running the linker: {0}")]
     #[diagnostic(code(M0419), help("install a C compiler, or name one in `CC`"))]
     NoLinker(#[source] std::io::Error),

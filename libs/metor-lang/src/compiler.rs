@@ -13,8 +13,6 @@ use crate::link::{self, Linked};
 use crate::llvm::{self, Jit, Machine, Object};
 use crate::manifest::Manifest;
 use crate::syntax::{Error, Head, Span};
-#[cfg(all(feature = "native", feature = "verify"))]
-use crate::verify::prove::{Origin, Proof, prove, text};
 use crate::{check, lower, types};
 
 /// Incremental compiler backed by Salsa.
@@ -448,7 +446,7 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_native(&self, name: &str, machine: &Machine) -> Result<Object, NativeError> {
         let file = self.check_module(name)?;
-        deep(|| llvm::object(&self.db, Some(file), machine, |_| Ok(()))).map_err(NativeError::Llvm)
+        deep(|| llvm::object(&self.db, Some(file), machine)).map_err(NativeError::Llvm)
     }
 
     /// Compiles what `@export` marks in every module to native machine code.
@@ -459,56 +457,7 @@ impl Compiler {
     #[cfg(feature = "native")]
     pub fn compile_project_native(&self, machine: &Machine) -> Result<Object, NativeError> {
         self.check_project()?;
-        deep(|| llvm::object(&self.db, None, machine, |_| Ok(()))).map_err(NativeError::Llvm)
-    }
-
-    /// Compiles the module `name` to native machine code and verifies that the
-    /// emitted LLVM IR matches MIR semantics before optimization.
-    ///
-    /// # Errors
-    ///
-    /// Returns source diagnostics, proof failures, or an LLVM error.
-    #[cfg(all(feature = "native", feature = "verify"))]
-    pub fn compile_proven(
-        &self,
-        name: &str,
-        machine: &Machine,
-    ) -> Result<(Object, Proof), NativeError> {
-        let file = self.check_module(name)?;
-        self.compile_and_prove(Some(file), machine)
-    }
-
-    /// Compiles what `@export` marks in every module to native machine code and verifies
-    /// the emitted LLVM IR against MIR before optimization.
-    ///
-    /// # Errors
-    ///
-    /// Returns source diagnostics, repeated names, proof failures, or
-    /// an LLVM error.
-    #[cfg(all(feature = "native", feature = "verify"))]
-    pub fn compile_project_proven(
-        &self,
-        machine: &Machine,
-    ) -> Result<(Object, Proof), NativeError> {
-        self.check_project()?;
-        self.compile_and_prove(None, machine)
-    }
-
-    #[cfg(all(feature = "native", feature = "verify"))]
-    fn compile_and_prove(
-        &self,
-        file: Option<SourceFile>,
-        machine: &Machine,
-    ) -> Result<(Object, Proof), NativeError> {
-        let mut proof = Proof::default();
-        let object = deep(|| {
-            llvm::object(&self.db, file, machine, |built| {
-                proof = prove(&Origin::new(&self.db, built), &text(built))?;
-                Ok(())
-            })
-        })
-        .map_err(NativeError::Llvm)?;
-        Ok((object, proof))
+        deep(|| llvm::object(&self.db, None, machine)).map_err(NativeError::Llvm)
     }
 
     /// JIT-compiles the module `name` into the current process. `externs`

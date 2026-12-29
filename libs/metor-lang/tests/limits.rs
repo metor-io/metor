@@ -114,10 +114,9 @@ fn long_chains_compile_and_run() {
     assert_eq!(run(elifs(800), 799), 800);
 }
 
-/// The proof takes time quadratic in the number of paths.
 #[test]
 #[ignore = "takes a minute"]
-fn the_longest_chains_are_proven() {
+fn the_longest_chains_compile_and_run() {
     assert_eq!(run(cases(3_900), 3_899), 3_900);
     assert_eq!(run(elifs(3_900), 3_899), 3_900);
 }

@@ -139,18 +139,14 @@ impl Drop for Jit {
 
 /// Compiles what `@export` marks in `file`, or, without one, in the project.
 /// The project must have no errors.
-///
-/// `check` sees the module before LLVM optimizes it, and can refuse it.
-pub(crate) fn object<'db>(
-    db: &'db dyn Database,
+pub(crate) fn object(
+    db: &dyn Database,
     file: Option<SourceFile>,
     machine: &Machine,
-    check: impl FnOnce(&Built<'_, 'db>) -> Result<(), String>,
 ) -> Result<Object, String> {
     let context = Context::create();
     let target = machine.target()?;
     let built = build(db, &context, file, machine, &target)?;
-    check(&built)?;
     built.optimize(machine, &target)?;
     let bytes = target
         .write_to_memory_buffer(&built.module, FileType::Object)
@@ -187,14 +183,10 @@ pub(crate) fn jit_body<'db>(
     })
 }
 
-fn load<'db>(
+fn load(
     optimize: bool,
     externs: &dyn Fn(&str) -> Option<usize>,
-    build: impl FnOnce(
-        &'static Context,
-        &Machine,
-        &TargetMachine,
-    ) -> Result<Built<'static, 'db>, String>,
+    build: impl FnOnce(&'static Context, &Machine, &TargetMachine) -> Result<Built<'static>, String>,
 ) -> Result<Jit, String> {
     struct ContextGuard(*mut Context);
 
@@ -239,31 +231,14 @@ fn load<'db>(
     })
 }
 
-/// How the names of the blocks that begin loops start. LLVM adds a number to
-/// all but the first.
-pub(crate) const LOOP: &str = "loop";
-
 /// A module that LLVM has not optimized yet.
-pub(crate) struct Built<'ctx, 'db> {
-    pub module: Module<'ctx>,
-    pub manifest: Manifest,
+struct Built<'ctx> {
+    module: Module<'ctx>,
+    manifest: Manifest,
     externs: BTreeMap<String, String>,
-    #[allow(dead_code, reason = "only what checks the module reads it")]
-    pub origin: Origin<'ctx, 'db>,
 }
 
-/// Which MIR a module came from.
-#[allow(dead_code, reason = "only what checks the module reads it")]
-pub(crate) struct Origin<'ctx, 'db> {
-    /// Every function that has a body.
-    pub units: Vec<Unit<'ctx, 'db>>,
-    /// The function of each that is called.
-    pub functions: HashMap<Callee<'db>, FunctionValue<'ctx>>,
-    /// Whether calls extend narrow integers.
-    pub extends: bool,
-}
-
-impl Built<'_, '_> {
+impl Built<'_> {
     fn optimize(&self, machine: &Machine, target: &TargetMachine) -> Result<(), String> {
         if !machine.optimize {
             return Ok(());
@@ -274,13 +249,13 @@ impl Built<'_, '_> {
     }
 }
 
-fn build<'ctx, 'db>(
-    db: &'db dyn Database,
+fn build<'ctx>(
+    db: &dyn Database,
     context: &'ctx Context,
     file: Option<SourceFile>,
     machine: &Machine,
     target: &TargetMachine,
-) -> Result<Built<'ctx, 'db>, String> {
+) -> Result<Built<'ctx>, String> {
     let mut backend = Backend::new(db, context, machine, target);
     let files = match file {
         Some(file) => vec![file],
@@ -308,14 +283,14 @@ fn build<'ctx, 'db>(
 
 /// Builds a body that is not from any source, called `raw`.
 #[cfg(all(test, feature = "verify"))]
-pub(crate) fn build_body<'ctx, 'db>(
+fn build_body<'ctx, 'db>(
     db: &'db dyn Database,
     context: &'ctx Context,
     body: Function<'db>,
     def: Def<'db>,
     machine: &Machine,
     target: &TargetMachine,
-) -> Result<Built<'ctx, 'db>, String> {
+) -> Result<Built<'ctx>, String> {
     let mut backend = Backend::new(db, context, machine, target);
     let function = backend.declare("raw", Cow::Owned(body), def);
     function.set_linkage(Linkage::External);
@@ -334,14 +309,11 @@ fn embed<'ctx>(context: &'ctx Context, module: &Module<'ctx>, manifest: &Manifes
 }
 
 /// A function and the MIR for its body.
-pub(crate) struct Unit<'ctx, 'db> {
-    pub value: FunctionValue<'ctx>,
-    pub body: Cow<'db, Function<'db>>,
+struct Unit<'ctx, 'db> {
+    value: FunctionValue<'ctx>,
+    body: Cow<'db, Function<'db>>,
     /// Whose text its log sites are in.
-    pub def: Def<'db>,
-    /// Its result is its status.
-    /// The number of its first log site, once it has a body.
-    pub first_site: usize,
+    def: Def<'db>,
 }
 
 struct Backend<'ctx, 'db> {
@@ -402,15 +374,12 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         mut self,
         functions: Vec<manifest::Function>,
         constructors: Vec<manifest::Function>,
-    ) -> Result<Built<'ctx, 'db>, String> {
-        let mut units = Vec::new();
+    ) -> Result<Built<'ctx>, String> {
         // Emitting a call can add another function. This is the linker's order,
         // so that both backends number log sites alike.
-        while let Some(mut unit) = self.waiting.pop_front() {
-            unit.first_site = self.sites.len();
+        while let Some(unit) = self.waiting.pop_front() {
             self.emit(&unit)
                 .map_err(|e| format!("in `{}`: {e}", unit.def.name(self.db)))?;
-            units.push(unit);
         }
         if let Some(name) = self.clash {
             return Err(format!("two libraries export `{name}`; rename one"));
@@ -433,11 +402,6 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             module: self.module,
             manifest,
             externs: self.externs,
-            origin: Origin {
-                units,
-                functions: self.functions,
-                extends: self.extends,
-            },
         })
     }
 
@@ -543,12 +507,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
                 value.add_attribute(AttributeLoc::Param((first + i) as u32), attribute);
             }
         }
-        self.waiting.push_back(Unit {
-            value,
-            body,
-            def,
-            first_site: 0,
-        });
+        self.waiting.push_back(Unit { value, body, def });
         value
     }
 
@@ -775,7 +734,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
             }
             Stmt::Loop(body) => {
                 let context = self.backend.context;
-                let head = context.append_basic_block(self.value, LOOP);
+                let head = context.append_basic_block(self.value, "loop");
                 let after = self.new_block();
                 self.builder.build_unconditional_branch(head)?;
                 self.at(head);

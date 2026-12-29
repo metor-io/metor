@@ -1212,25 +1212,6 @@ uses, and this host uses another one.
 
 Run `metor pack dev` in the pack with the `metor` that runs it.
 
-## M0430
-
-**The pack's machine code was not proven right**
-
-`metor pack dev` proves that the machine code of a pack with `native = true`
-does what its Python says, before LLVM optimizes it. It could not decide
-about the functions that the message names. That does not mean that they are
-wrong; a difference that it finds is M0418.
-
-Most often z3 is missing. `nix develop .#native` has it, or the `METOR_Z3`
-environment variable names one. To run the code without a proof, say so in
-the pack's `pyproject.toml`:
-
-```toml
-[tool.metor.pack]
-native = true
-allow-unproven = true
-```
-
 ## M0501
 
 **Systems latched off**

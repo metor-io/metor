@@ -1,26 +1,11 @@
-//! Verification tools for checking the compiler's lowering, borrow checker,
-//! and LLVM backend.
+//! Looks for the compiler's own mistakes.
 //!
 //! [`Program`] executes MIR under a borrow- and initialization-tracking
-//! interpreter to catch unsoundness in lowering or the borrow checker. With
-//! the `native` feature, [`Compiler::compile_proven`] symbolically verifies
-//! that emitted LLVM IR preserves MIR semantics before optimization.
+//! interpreter to catch unsoundness in lowering or the borrow checker.
 
-#[cfg(feature = "native")]
-mod emitted;
 mod interpret;
-#[cfg(feature = "native")]
-mod ir;
 mod memory;
-#[cfg(feature = "native")]
-mod paths;
-#[cfg(feature = "native")]
-pub(crate) mod prove;
 mod semantics;
-#[cfg(feature = "native")]
-mod solver;
-#[cfg(feature = "native")]
-mod terms;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 
@@ -35,8 +20,6 @@ use crate::mir::Local;
 pub use interpret::Stop;
 use interpret::{Bodies, Interpreter, LOG_BYTES, Value};
 use memory::{Address, Memory};
-#[cfg(feature = "native")]
-pub use prove::Proof;
 
 /// All that a host can call in `file`.
 #[salsa::tracked(returns(ref))]

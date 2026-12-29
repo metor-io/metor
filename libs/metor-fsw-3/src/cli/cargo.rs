@@ -289,9 +289,6 @@ pub struct PackConfig {
     /// Whether such a pack is also compiled to machine code, from
     /// `[tool.metor.pack] native`. Any other pack always is.
     pub native: bool,
-    /// Whether to accept machine code that could not be proven to do what the
-    /// Python says, from `[tool.metor.pack] allow-unproven`.
-    pub allow_unproven: bool,
     /// What `@extern` functions in the Python name, from
     /// `[tool.metor.pack.libraries]`.
     pub libraries: BTreeMap<String, ExternLibrary>,
@@ -339,7 +336,6 @@ impl PackConfig {
             id: pack.id.unwrap_or_else(|| module.clone()),
             wasm: pack.wasm,
             native: pack.native,
-            allow_unproven: pack.allow_unproven,
             source: pack.source.map(|source| root.join(source)),
             libraries: pack
                 .libraries
@@ -390,8 +386,6 @@ struct PackTable {
     wasm: bool,
     #[serde(default)]
     native: bool,
-    #[serde(default, rename = "allow-unproven")]
-    allow_unproven: bool,
     source: Option<PathBuf>,
     #[serde(default)]
     libraries: BTreeMap<String, ExternLibrary>,
@@ -571,7 +565,6 @@ mod tests {
                 module: "adcs_pack".into(),
                 wasm: false,
                 native: false,
-                allow_unproven: false,
                 source: None,
                 libraries: BTreeMap::new(),
             }
@@ -595,7 +588,6 @@ mod tests {
                 module: "adcs_mod".into(),
                 wasm: true,
                 native: false,
-                allow_unproven: false,
                 source: None,
                 libraries: BTreeMap::new(),
             }

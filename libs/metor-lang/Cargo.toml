@@ -24,8 +24,7 @@ compiler = [
 native = ["compiler", "run", "dep:inkwell"]
 # Calls machine code that the above compiled, which needs no LLVM.
 run = ["dep:faer", "dep:libm", "dep:nox"]
-# Looks for the compiler's own mistakes: runs programs in an interpreter and,
-# with `native`, proves machine code.
+# Looks for the compiler's own mistakes: runs programs in an interpreter.
 verify = ["compiler", "run"]
 # The `metor-lang` command, a prompt to try the language at.
 repl = ["compiler", "dep:rustyline", "dep:wasmi"]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Everything that must hold before metor-lang is merged. Run it in
-# `nix develop .#native`, which has LLVM, z3, and the wasm32 target.
+# `nix develop .#native`, which has LLVM and the wasm32 target.
 #
 # `--quick` leaves out the longest tests and the other feature sets.
 set -euo pipefail
@@ -29,9 +29,6 @@ step() {
 all() {
     for pid in "$@"; do wait "$pid" || failed=1; done
 }
-
-# Without z3 the proofs that need it would fail, which looks like a bug.
-step z3 z3 --version
 
 lang=(-p metor-lang --features native,verify)
 host=(-p metor-fsw-3 --features lang-native)

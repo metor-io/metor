@@ -1,5 +1,5 @@
 //! Structured mid-level IR (MIR) produced by lowering and consumed by the
-//! WebAssembly backend, LLVM backend, interpreter, and prover.
+//! WebAssembly backend, LLVM backend, and interpreter.
 //!
 //! Control flow is structured (`If`, `Loop`, `Break`, `Continue`, `Return`),
 //! and source types are erased to machine scalars, byte offsets, and sizes.

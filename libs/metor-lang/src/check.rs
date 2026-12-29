@@ -1,6 +1,6 @@
 //! Checks that MIR is well formed.
 //!
-//! Both backends, the interpreter, and the prover take lowering's word for
+//! Both backends and the interpreter take lowering's word for
 //! this. A mistake there is wrong in all of them alike, so comparing them does
 //! not find it. This runs on every function before any code is made for it.
 //!

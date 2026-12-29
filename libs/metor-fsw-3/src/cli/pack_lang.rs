@@ -187,15 +187,14 @@ mod lang {
                 triple: triple(),
                 optimize: true,
             };
-            let proven = compiler.compile_project_proven(&machine);
-            let (object, proof) = proven.map_err(|error| match error {
+            let compiled = compiler.compile_project_native(&machine);
+            let object = compiled.map_err(|error| match error {
                 NativeError::Source(errors) => {
                     format_python_errors(config.source.as_deref().unwrap_or(to), &errors)
                 }
                 NativeError::Llvm(reason) => PackDevError::Llvm(reason),
                 other => PackDevError::Llvm(other.to_string()),
             })?;
-            accept(proof.unproven, config.allow_unproven, &mut watch.warnings)?;
             let used: BTreeSet<_> = object.externs.values().collect();
             let archives = used
                 .into_iter()
@@ -217,50 +216,6 @@ mod lang {
             let work = work_dir(to)?;
             let linked = link(&work.0, &object.bytes, &archives)?;
             copy_atomic(&linked, to).map_err(PackDevError::write(to))
-        }
-
-        /// Refuses functions that were not proven, given why, unless the pack
-        /// allows them. Then each is a warning.
-        fn accept(
-            unproven: Vec<(String, String)>,
-            allowed: bool,
-            warnings: &mut Vec<String>,
-        ) -> Result<(), PackDevError> {
-            match unproven.first() {
-                Some((_, reason)) if !allowed => {
-                    return Err(PackDevError::Unproven {
-                        reason: reason.clone(),
-                        functions: unproven
-                            .iter()
-                            .map(|(name, _)| format!("`{name}`"))
-                            .collect(),
-                    });
-                }
-                _ => {}
-            }
-            warnings.extend(unproven.into_iter().map(|(name, why)| {
-                format!("the machine code of `{name}` was not proven right: {why}")
-            }));
-            Ok(())
-        }
-
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-
-            #[test]
-            fn test_unproven_code_is_refused_unless_allowed() {
-                let unproven = || vec![("f".to_string(), "z3 is missing".to_string())];
-                let mut warnings = Vec::new();
-                let refused = accept(unproven(), false, &mut warnings);
-                let message = refused.expect_err("no proof").to_string();
-                assert!(message.contains("`f`") && message.contains("z3 is missing"));
-                assert!(warnings.is_empty());
-
-                accept(unproven(), true, &mut warnings).expect("it is allowed");
-                assert!(warnings[0].contains("`f`"), "{warnings:?}");
-                accept(Vec::new(), false, &mut Vec::new()).expect("all is proven");
-            }
         }
 
         /// A directory beside `to`, removed when this is dropped.
