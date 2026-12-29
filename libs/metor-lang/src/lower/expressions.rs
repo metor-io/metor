@@ -1058,7 +1058,8 @@ impl<'db> Lower<'db> {
             _ => Vec::new(),
         };
         let parts = parts.iter();
-        let parts = parts.map(|(ty, offset)| self.equal(ty, &a.at(*offset), &b.at(*offset)));
+        let parts =
+            parts.map(|(ty, offset)| self.equal(ty, &a.offset_by(*offset), &b.offset_by(*offset)));
         let all = parts.reduce(Expr::and);
         all.unwrap_or_else(|| Expr::bool(true))
     }
@@ -1103,7 +1104,7 @@ impl<'db> Lower<'db> {
         let mut from = Vec::new();
         let typed = types.iter().zip(offsets);
         for ((value, part), (ty, offset)) in values.into_iter().zip(parts).zip(typed) {
-            from.extend(self.keep(&to.at(offset), ty, value, part.span));
+            from.extend(self.keep(&to.offset_by(offset), ty, value, part.span));
         }
         self.made(ty, to, &from, parts[0].span)
     }

@@ -141,13 +141,16 @@ pub(crate) fn local_type(local: &Local) -> Type {
 
 pub(crate) fn emit<'db>(function: &Function<'db>) -> Code<'db> {
     let ty = local_type;
-    let params: Vec<Type> = function.locals[..function.params].iter().map(ty).collect();
+    let params: Vec<Type> = function.locals[..function.param_count]
+        .iter()
+        .map(ty)
+        .collect();
     let mut locals = Vec::new();
     let mut frame = 0_u32;
     let mut homes = Vec::with_capacity(function.locals.len());
     for (i, local) in function.locals.iter().enumerate() {
         homes.push(match local {
-            _ if i < function.params => Home::Local(i as u32),
+            _ if i < function.param_count => Home::Local(i as u32),
             Local::Memory { size, align } => {
                 let at = frame
                     .checked_next_multiple_of(*align)
@@ -226,7 +229,7 @@ impl<'db> Emitter<'_, 'db> {
             return self.free.swap_remove(i).1;
         }
         self.locals.push(ty);
-        (self.function.params + self.locals.len() - 1) as u32
+        (self.function.param_count + self.locals.len() - 1) as u32
     }
 
     fn release(&mut self, ty: Type, local: u32) {

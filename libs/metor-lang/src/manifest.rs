@@ -1,11 +1,11 @@
-//! What a compiled module tells the host that runs it.
+//! Host-facing metadata schema describing a compiled module's ABI.
 
 use serde::{Deserialize, Serialize};
 
-/// The custom section that holds a module's [`Manifest`] as JSON.
+/// Custom WASM section and native symbol holding a module's [`Manifest`] as JSON.
 pub const SECTION: &str = "lang.manifest";
 
-/// Changes when a host must treat a module differently.
+/// Manifest schema version; incremented on breaking ABI or format changes.
 pub const VERSION: u32 = 9;
 
 /// Metadata embedded in a compiled module describing what a host can call, the
@@ -15,12 +15,12 @@ pub const VERSION: u32 = 9;
 pub struct Manifest {
     /// Format version matching [`VERSION`].
     pub version: u32,
-    /// What `@export` marks, in the order of the files and then of the source.
+    /// Exported functions, ordered by module name and source position.
     pub functions: Vec<Function>,
-    /// How to make each class that one of the `functions` takes, unless one of
-    /// its fields has no default and it has no `__init__`.
+    /// Constructors for classes accepted by `functions`, unless a field lacks
+    /// a default and the class defines no `__init__`.
     pub constructors: Vec<Function>,
-    /// Absent if nothing in the module logs.
+    /// Log buffer descriptor, or `None` if nothing in the module logs.
     pub log: Option<Log>,
     /// Built-in `nox` kernel names required by native machine code via
     /// [`Context`](crate::native::Context). WebAssembly modules bundle their
@@ -91,6 +91,17 @@ pub enum Level {
     Info,
     Warn,
     Error,
+}
+
+impl std::fmt::Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        })
+    }
 }
 
 /// A function that a host can call.
@@ -182,7 +193,7 @@ pub struct Class {
     pub full_name: String,
     /// What each of its type parameters is.
     pub args: Vec<ClassArg>,
-    /// The names of the class it extends, of the one that extends, and so on.
+    /// Fully qualified ancestor class names from immediate base to root.
     pub bases: Vec<String>,
     pub size: u32,
     pub align: u32,

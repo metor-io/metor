@@ -63,7 +63,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     let def = instance.def(db);
     let sig = signature(db, instance);
     let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
-    lower.generics = instance.names(db);
+    lower.generics = instance.generic_bindings(db);
     lower.lends = sig.lends;
     for param in &sig.params {
         let kind = match lower.scalar_of(&param.ty) {
@@ -92,9 +92,11 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
         };
         let root = lower.root(Label::Var(param.name.clone()), &param.ty, kind);
         if param.ty.borrows(db) && param.mode != Mode::Init {
-            lower.events.push(Event::Given(root));
+            lower.events.push(Event::ParamLoan(root));
             if let Some(holder) = lower.roots[root as usize].inner {
-                lower.events.push(Event::Join { holder, from: root });
+                lower
+                    .events
+                    .push(Event::PropagateLoans { holder, from: root });
             }
         }
         lower.flow.assigned.insert(lower.vars.len());
@@ -179,12 +181,12 @@ pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Fu
         instance.def(db).file(db),
         Ty::Array(Box::new(F64), vec![Dim::Known(1)]),
     );
-    lower.generics = instance.names(db);
+    lower.generics = instance.generic_bindings(db);
     lower.borrows = vec![Borrow::Out(layout.size.size)];
     let params = &signature(db, instance).params;
     for (param, offset) in params.iter().zip(offsets) {
         if let (Some(default), Some(offset)) = (&param.default, offset) {
-            lower.lower_into(default, &param.ty, &Place::local(0).at(*offset));
+            lower.lower_into(default, &param.ty, &Place::local(0).offset_by(*offset));
         }
     }
     lower.zero_padding(&Place::local(0), layout);
@@ -209,7 +211,7 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
         }
         Head::Function(_) => {
             for instance in checked_as(db, def) {
-                lower.generics = instance.names(db);
+                lower.generics = instance.generic_bindings(db);
                 let params = signature(db, *instance).params.clone();
                 let before = lower.errors.len();
                 for param in &params {
@@ -227,7 +229,7 @@ pub fn check_values<'db>(db: &'db dyn Database, def: Def<'db>) -> Lowered<'db> {
         Head::Class(_) => {
             let versions = checked_as(db, def).iter();
             for instance in versions.filter(|_| !reaches_itself(db, def)) {
-                lower.generics = instance.names(db);
+                lower.generics = instance.generic_bindings(db);
                 let before = lower.errors.len();
                 let fields = class(db, *instance).fields.iter();
                 for field in fields.filter(|field| field.owner == *instance) {
@@ -563,7 +565,7 @@ impl<'db> Lower<'db> {
                 result: self.scalar_of(&self.returns),
                 locals: self.locals,
                 borrows: self.borrows,
-                params,
+                param_count: params,
                 body: self.out,
             },
             hid: self.hid,
@@ -682,7 +684,7 @@ impl<'db> Lower<'db> {
     /// Fills in what is between the fields of a class at `to`.
     fn zero_padding(&mut self, to: &Place, layout: &Layout) {
         for &(offset, size) in &layout.padding {
-            let at = to.at(offset);
+            let at = to.offset_by(offset);
             self.out.push(Stmt::Zero { at, size });
         }
     }
@@ -874,14 +876,14 @@ impl<'db> Lower<'db> {
     }
 
     fn set_tag(&mut self, to: &Place, inner: &Ty<'db>, present: bool) {
-        let tag = to.at(self.size(inner).size);
+        let tag = to.offset_by(self.size(inner).size);
         self.out.push(Stmt::Assign(tag, Expr::bool(present)));
     }
 
     fn set_union_tag(&mut self, to: &Place, all: &[Ty<'db>], one: &Ty<'db>) {
         let index = all.iter().position(|ty| ty == one).unwrap_or_default();
         let tag = Expr::int(Scalar::Int(Int::U8), index as i128);
-        let at = to.at(union_tag(self.db, all));
+        let at = to.offset_by(union_tag(self.db, all));
         self.out.push(Stmt::Assign(at, tag));
     }
 
@@ -928,7 +930,8 @@ impl<'db> Lower<'db> {
     fn store_view(&mut self, to: &Place, view: View) {
         let address = Expr::address(view.at);
         self.out.push(Stmt::Assign(to.clone(), address));
-        self.out.push(Stmt::Assign(to.at(VIEW_LEN), view.len));
+        self.out
+            .push(Stmt::Assign(to.offset_by(VIEW_LEN), view.len));
     }
 
     /// Stores a value of any type. Returns what has its loans, which whatever
@@ -981,7 +984,7 @@ impl<'db> Lower<'db> {
         }
         if let ExprKind::If { test, then, orelse } = &expr.kind {
             let root = self.root(Label::Temp, ty, RootKind::Owned);
-            self.events.push(Event::View(root));
+            self.events.push(Event::ClearLoans(root));
             let arm = |arm| {
                 move |l: &mut Self| {
                     let from = l.keep_expr(arm, ty, to);
@@ -1023,12 +1026,12 @@ impl<'db> Lower<'db> {
             self.give(from, span);
         } else if self.roots[holder as usize].kind != RootKind::Owned {
             for &from in from {
-                self.events.push(Event::Keep { holder, from, span });
+                self.events.push(Event::EscapeInto { holder, from, span });
             }
             return;
         }
         for &from in from {
-            self.events.push(Event::Join { holder, from });
+            self.events.push(Event::PropagateLoans { holder, from });
         }
     }
 
@@ -1036,7 +1039,7 @@ impl<'db> Lower<'db> {
     fn give(&mut self, from: &[u32], span: Span) {
         // Where a default or a constant is defined reports this.
         if !self.hiding {
-            let give = |from: &u32| Event::Give(*from, span);
+            let give = |from: &u32| Event::Escape(*from, span);
             self.events.extend(from.iter().map(give));
         }
     }
@@ -1052,10 +1055,10 @@ impl<'db> Lower<'db> {
     /// Makes `root` hold the loans that `from` have, and no others.
     fn hold(&mut self, root: u32, from: &[u32]) {
         if !from.contains(&root) {
-            self.events.push(Event::View(root));
+            self.events.push(Event::ClearLoans(root));
         }
         for from in from.iter().filter(|from| **from != root) {
-            self.events.push(Event::Join {
+            self.events.push(Event::PropagateLoans {
                 holder: root,
                 from: *from,
             });
@@ -1071,7 +1074,7 @@ impl<'db> Lower<'db> {
         let mut value = Value::owned(ty, place);
         if value.ty.borrows(self.db) {
             let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
-            self.events.push(Event::Write(root, span));
+            self.events.push(Event::Overwrite(root, span));
             self.hold(root, from);
             value.path = Some(Path::root(root));
         }
@@ -1225,7 +1228,7 @@ impl<'db> Lower<'db> {
             to: view.at.local,
             address: Expr::load(Scalar::Address, place.clone()),
         });
-        let len = Expr::load(USIZE, place.at(VIEW_LEN));
+        let len = Expr::load(USIZE, place.offset_by(VIEW_LEN));
         let to = Place::local(view.at.local + 1);
         self.out.push(Stmt::Assign(to, len));
         self.hold(view.root, &[self.within(path.root)]);
@@ -1317,7 +1320,11 @@ impl<'db> Lower<'db> {
         let value = match layout(self.db, def).offsets.get(field) {
             Some(offset) => {
                 let path = base.value.path.clone().map(|path| path.field(field));
-                Value::memory(class.fields[field].ty.clone(), place.at(*offset), path)
+                Value::memory(
+                    class.fields[field].ty.clone(),
+                    place.offset_by(*offset),
+                    path,
+                )
             }
             None => Value::error(),
         };

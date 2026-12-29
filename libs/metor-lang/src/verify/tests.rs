@@ -147,7 +147,7 @@ fn load(ty: Scalar, local: u32) -> Expr {
 fn rule<'db>(params: &[Scalar], result: Expr) -> Function<'db> {
     Function {
         locals: params.iter().map(|ty| Local::Scalar(*ty)).collect(),
-        params: params.len(),
+        param_count: params.len(),
         borrows: vec![Borrow::None; params.len()],
         result: Some(result.ty),
         body: vec![Stmt::Return(Some(result))],
@@ -383,7 +383,7 @@ fn mir_ops_agree_across_backends() {
     assert!(rules.len() > 250, "only {}", rules.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let check = |db: &Db, seed: u64, (params, result): &(Vec<Scalar>, Expr)| {
-        let bytes_at = |offset| Place::local(first - 1).at(offset);
+        let bytes_at = |offset| Place::local(first - 1).offset_by(offset);
         let mut locals = PARAMS.to_vec();
         locals.extend(params.iter().map(|ty| Local::Scalar(*ty)));
         let mut body = Vec::new();
@@ -398,7 +398,7 @@ fn mir_ops_agree_across_backends() {
         borrows.push(Borrow::Exclusive(SIZE));
         let body = Function {
             locals,
-            params: PARAMS.len(),
+            param_count: PARAMS.len(),
             borrows,
             result: Some(Scalar::I64),
             body,
@@ -863,7 +863,7 @@ impl<'db> Generator<'db> {
         borrows[last as usize] = Borrow::Exclusive(SIZE);
         Function {
             locals: self.locals,
-            params: PARAMS.len(),
+            param_count: PARAMS.len(),
             borrows,
             result: Some(Scalar::I64),
             body: start,

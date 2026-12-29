@@ -7,7 +7,7 @@ use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum Int {
+pub(crate) enum Int {
     I8,
     I16,
     I32,
@@ -30,7 +30,7 @@ impl Float {
 }
 
 impl Int {
-    pub fn bits(self) -> u32 {
+    pub(crate) fn bits(self) -> u32 {
         match self {
             Int::I8 | Int::U8 => 8,
             Int::I16 | Int::U16 => 16,
@@ -39,7 +39,7 @@ impl Int {
         }
     }
 
-    pub fn signed(self) -> bool {
+    pub(crate) fn signed(self) -> bool {
         matches!(self, Int::I8 | Int::I16 | Int::I32 | Int::I64)
     }
 
@@ -54,7 +54,7 @@ impl Int {
         }
     }
 
-    pub fn contains(self, value: i128) -> bool {
+    pub(crate) fn contains(self, value: i128) -> bool {
         let bits = self.bits();
         let (min, max) = if self.signed() {
             (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
@@ -80,7 +80,7 @@ impl Int {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum Float {
+pub(crate) enum Float {
     F32,
     F64,
 }
@@ -960,7 +960,7 @@ fn is_name(expr: &Expr, expected: &str) -> bool {
 #[salsa::tracked]
 pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signature<'db> {
     let def = instance.def(db);
-    let generics = instance.names(db);
+    let generics = instance.generic_bindings(db);
     let mut reader = Reader::new(db, def.file(db), &generics);
     let mut signature = Signature {
         params: Vec::new(),
@@ -1335,7 +1335,7 @@ pub(crate) fn bounds<'db>(
 #[salsa::tracked]
 pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> {
     let def = instance.def(db);
-    let generics = instance.names(db);
+    let generics = instance.generic_bindings(db);
     let mut reader = Reader::new(db, def.file(db), &generics);
     let mut class = Class {
         kind: ClassKind::Dataclass,
@@ -2014,7 +2014,7 @@ pub fn patterns<'db>(db: &'db dyn Database, def: Def<'db>) -> Patterns<'db> {
             returns: Ty::None,
         };
     };
-    let names = own.names(db);
+    let names = own.generic_bindings(db);
     let mut reader = Reader::new(db, def.file(db), &names);
     reader.patterns = true;
     let params = head.params.iter().map(|param| {
@@ -2034,7 +2034,7 @@ fn field_patterns<'db>(db: &'db dyn Database, class: Instance<'db>) -> Vec<(Stri
     let Head::Class(head) = def.head(db) else {
         return Vec::new();
     };
-    let names = class.names(db);
+    let names = class.generic_bindings(db);
     let mut reader = Reader::new(db, def.file(db), &names);
     reader.patterns = true;
     // This also refuses one that extends itself.

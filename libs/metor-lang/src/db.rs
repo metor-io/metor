@@ -85,22 +85,32 @@ impl<'db> Instance<'db> {
         Instance::new(db, def, Vec::new())
     }
 
-    /// What each type parameter is, by name.
-    pub(crate) fn names(self, db: &'db dyn Database) -> Vec<(String, GenericArg<'db>)> {
-        let generics = generics(self.def(db).head(db)).iter();
-        let names = generics.map(|param| param.name.clone());
-        names.zip(self.args(db).iter().cloned()).collect()
+    /// Pairs each generic parameter name with its concrete argument.
+    pub(crate) fn generic_bindings(self, db: &'db dyn Database) -> Vec<(String, GenericArg<'db>)> {
+        generics(self.def(db).head(db))
+            .iter()
+            .map(|param| param.name.clone())
+            .zip(self.args(db).iter().cloned())
+            .collect()
     }
 
-    /// Formats the instantiated function name, e.g. `inverse[T=f64, N=6]`.
+    /// Formats the instantiated definition name, e.g. `inverse[T=f64, N=6]`
+    /// (or just `inverse` when non-generic).
     pub(crate) fn display(self, db: &'db dyn Database) -> String {
-        let args = self.names(db).into_iter().map(|(name, arg)| match arg {
-            GenericArg::Type(ty) => format!("{name}={}", ty.display(db)),
-            GenericArg::Size(Dim::Known(size)) => format!("{name}={size}"),
-            GenericArg::Size(Dim::Param(param)) => format!("{name}={param}"),
-        });
-        let args: Vec<_> = args.collect();
-        format!("{}[{}]", self.def(db).name(db), args.join(", "))
+        let name = self.def(db).name(db);
+        let bindings = self.generic_bindings(db);
+        if bindings.is_empty() {
+            return name.into();
+        }
+        let args: Vec<_> = bindings
+            .into_iter()
+            .map(|(param, arg)| match arg {
+                GenericArg::Type(ty) => format!("{param}={}", ty.display(db)),
+                GenericArg::Size(Dim::Known(size)) => format!("{param}={size}"),
+                GenericArg::Size(Dim::Param(sym)) => format!("{param}={sym}"),
+            })
+            .collect();
+        format!("{name}[{}]", args.join(", "))
     }
 }
 
@@ -158,20 +168,32 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
     }
 }
 
-/// A file's definitions, without the positions that `items` also holds.
-#[salsa::tracked]
+/// A file's definitions, without the source positions held by [`Items`].
+#[salsa::tracked(returns(deref))]
 pub fn defs<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
     items(db, file).defs.clone()
 }
 
-/// Position-free import bindings `(local, module, name)` so moving imports does
-/// not invalidate name resolution queries.
-#[salsa::tracked]
-pub fn imports(db: &dyn Database, file: SourceFile) -> Vec<(String, String, String)> {
+/// Position-free import binding so moving imports does not invalidate name
+/// resolution queries.
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct ImportBinding {
+    pub local: String,
+    pub module: String,
+    pub name: String,
+}
+
+/// Position-free import bindings for `file`.
+#[salsa::tracked(returns(deref))]
+pub fn imports(db: &dyn Database, file: SourceFile) -> Vec<ImportBinding> {
     items(db, file)
         .imports
         .iter()
-        .map(|i| (i.local.clone(), i.module.clone(), i.name.clone()))
+        .map(|i| ImportBinding {
+            local: i.local.clone(),
+            module: i.module.clone(),
+            name: i.name.clone(),
+        })
         .collect()
 }
 
@@ -201,12 +223,11 @@ fn is_math(db: &dyn Database, module: &str) -> bool {
     module == "math" && find_file(db, module).is_none()
 }
 
-/// What `name` was called in `math`, if `file` imports it from there.
+/// Returns the original symbol name in `math` if `file` imports `name` from `math`.
 #[salsa::tracked(returns(as_deref))]
 pub fn math_name(db: &dyn Database, file: SourceFile, name: String) -> Option<String> {
-    let all = imports(db, file);
-    let (_, module, found) = all.iter().find(|(local, _, _)| *local == name)?;
-    is_math(db, module).then(|| found.clone())
+    let binding = imports(db, file).iter().find(|b| b.local == name)?;
+    is_math(db, &binding.module).then(|| binding.name.clone())
 }
 
 /// Resolves `name` in `file` through local definitions and imports (not prelude).
@@ -220,10 +241,9 @@ fn resolve_local<'db>(
         if let Some(def) = defs(db, file).iter().find(|def| def.name(db) == name) {
             return Some(*def);
         }
-        let file_imports = imports(db, file);
-        let (_, module, target_name) = file_imports.iter().find(|(local, _, _)| *local == name)?;
-        file = find_file(db, module)?;
-        name = target_name.clone();
+        let binding = imports(db, file).iter().find(|b| b.local == name)?;
+        file = find_file(db, &binding.module)?;
+        name = binding.name.clone();
     }
     None
 }
@@ -237,7 +257,7 @@ pub fn resolve<'db>(db: &'db dyn Database, file: SourceFile, name: String) -> Op
     let local_imports = imports(db, file);
     if !name.starts_with('_')
         && !local_defs.iter().any(|def| def.name(db) == name)
-        && !local_imports.iter().any(|(local, _, _)| *local == name)
+        && !local_imports.iter().any(|b| b.local == name)
     {
         return defs(db, prelude)
             .iter()
@@ -267,41 +287,50 @@ pub(crate) fn decorator_tag(head: &Head) -> Option<&str> {
     }
 }
 
-/// What a decorator exports a function with, or `None` if it does not.
-fn exported_with(
-    db: &dyn Database,
-    file: SourceFile,
-    decorator: &Decorator,
-) -> Option<Option<String>> {
+/// Export metadata attached to a function via `@export` or a custom export decorator.
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct Export {
+    pub tag: Option<String>,
+}
+
+/// Resolves export metadata for `decorator`, or `None` if it is not an export decorator.
+fn exported_with(db: &dyn Database, file: SourceFile, decorator: &Decorator) -> Option<Export> {
     match resolve(db, file, decorator.name.clone()) {
-        Some(def) => decorator_tag(def.head(db)).map(|tag| Some(tag.into())),
-        None => (decorator.name == "export").then(|| decorator.tag.clone()),
+        Some(def) => decorator_tag(def.head(db)).map(|tag| Export {
+            tag: Some(tag.into()),
+        }),
+        None => (decorator.name == "export").then(|| Export {
+            tag: decorator.tag.clone(),
+        }),
     }
 }
 
-/// Whether a host can call `def`, and what its decorator calls that.
+/// Returns export metadata if `def` is an exported function.
 #[salsa::tracked]
-pub fn export<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Option<String>> {
+pub fn export<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Export> {
     let Head::Function(head) = def.head(db) else {
         return None;
     };
-    let mut decorators = head.decorators.iter();
-    decorators.find_map(|decorator| exported_with(db, def.file(db), decorator))
+    head.decorators
+        .iter()
+        .find_map(|decorator| exported_with(db, def.file(db), decorator))
 }
 
 pub(crate) fn is_exported<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
     export(db, def).is_some()
 }
 
-/// What is wrong with how a function is exported.
+/// Validates export decorators and constraints on `def`.
 pub(crate) fn export_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let Head::Function(head) = def.head(db) else {
         return Vec::new();
     };
     let mut errors = Vec::new();
     let mut error = |span, message: &str| {
-        let message = message.into();
-        errors.push(Error { span, message });
+        errors.push(Error {
+            span,
+            message: message.into(),
+        });
     };
     for (i, decorator) in head.decorators.iter().enumerate() {
         if exported_with(db, def.file(db), decorator).is_none() {
@@ -313,15 +342,15 @@ pub(crate) fn export_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Er
     if !is_exported(db, def) {
         return errors;
     }
-    let name = def.name_span(db);
+    let name_span = def.name_span(db);
     if !head.generics.is_empty() {
-        error(name, "a generic function cannot be exported");
+        error(name_span, "a generic function cannot be exported");
     }
     if head.external.is_some() {
-        error(name, "an extern function cannot be exported");
+        error(name_span, "an extern function cannot be exported");
     }
     if def.name(db) == "heap_base" {
-        error(name, "`heap_base` is a reserved export name");
+        error(name_span, "`heap_base` is a reserved export name");
     }
     errors
 }
@@ -333,7 +362,7 @@ fn find_file(db: &dyn Database, module: &str) -> Option<SourceFile> {
 
 /// Validates a file's imports (missing modules/symbols, duplicates, and
 /// collisions with local definitions). Positions are absolute.
-#[salsa::tracked]
+#[salsa::tracked(returns(deref))]
 pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
     let file_items = items(db, file);
     let local_names: HashSet<&str> = file_items.defs.iter().map(|def| def.name(db)).collect();

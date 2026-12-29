@@ -419,8 +419,10 @@ impl<'db> Lower<'db> {
                 address: Expr::load(Scalar::Address, place.clone()),
             });
             let len = Place::local(view.at.local + 1);
-            self.out
-                .push(Stmt::Assign(len, Expr::load(USIZE, place.at(VIEW_LEN))));
+            self.out.push(Stmt::Assign(
+                len,
+                Expr::load(USIZE, place.offset_by(VIEW_LEN)),
+            ));
             if let (Some(lends), Ty::Slice(ty)) = (sig.lends, &ty) {
                 return self.lent_place((**ty).clone(), view.at, &call.from, lends);
             }
@@ -526,7 +528,7 @@ impl<'db> Lower<'db> {
                 self.pass_after(call, &mut passed, idx + 1, |l, call| {
                     l.expand(def, |l| {
                         l.elsewhere(def.file(l.db), |l| {
-                            l.generics = callee.names(l.db);
+                            l.generics = callee.generic_bindings(l.db);
                             l.pass(call, default, param);
                         });
                     });
@@ -710,7 +712,7 @@ impl<'db> Lower<'db> {
             None if call.returns.borrows(self.db) => {
                 let root = self.root(Label::Temp, &value.ty, RootKind::Owned);
                 let at = before.min(self.events.len());
-                self.events.insert(at, Event::Write(root, span));
+                self.events.insert(at, Event::Overwrite(root, span));
                 Path::root(root)
             }
             None => return,
@@ -718,7 +720,7 @@ impl<'db> Lower<'db> {
         // It looks at where the value is, even if that is a view itself.
         let looks = Ty::Slice(Box::new(value.ty.clone()));
         let holder = self.root(Label::Argument, &looks, RootKind::View);
-        self.events.push(Event::View(holder));
+        self.events.push(Event::ClearLoans(holder));
         if let Some(inner) = self.roots[holder as usize].inner {
             self.hold(inner, &[self.within(path.root)]);
         }
@@ -894,14 +896,14 @@ impl<'db> Lower<'db> {
         for (idx, arg) in order {
             let field = &class.fields[idx];
             self.check_private(field.owner, &field.name, arg.span);
-            let to = to.at(layout.offsets[idx]);
+            let to = to.offset_by(layout.offsets[idx]);
             from.extend(self.keep_expr(arg, &field.ty, &to));
         }
         for ((field, bound), offset) in class.fields.iter().zip(bound).zip(&layout.offsets) {
             if bound.is_some() {
                 continue;
             }
-            self.fill_default(field, &to.at(*offset));
+            self.fill_default(field, &to.offset_by(*offset));
         }
         self.zero_padding(to, layout);
         from
@@ -915,7 +917,7 @@ impl<'db> Lower<'db> {
         let def = field.owner.def(self.db);
         self.expand(def, |l| {
             l.elsewhere(def.file(l.db), |l| {
-                l.generics = field.owner.names(l.db);
+                l.generics = field.owner.generic_bindings(l.db);
                 l.lower_into(default, &field.ty, to);
             });
         });
@@ -1023,7 +1025,7 @@ impl<'db> Lower<'db> {
         let ty = Ty::Array(Box::new(F64), vec![Dim::Known(3)]);
         let to = self.target(&ty, to);
         for (i, value) in (0..).zip(values) {
-            self.out.push(Stmt::Assign(to.at(i * 8), value));
+            self.out.push(Stmt::Assign(to.offset_by(i * 8), value));
         }
         Value::owned(ty, to)
     }

@@ -134,7 +134,7 @@ impl<'db> Lower<'db> {
                 address: at.clone(),
             });
             for ((ty, offset), (value, span)) in typed.zip(values) {
-                l.store(&Place::local(record).at(*offset), ty, value, span);
+                l.store(&Place::local(record).offset_by(*offset), ty, value, span);
             }
         });
         let null = Expr::int(Scalar::Address, 0);

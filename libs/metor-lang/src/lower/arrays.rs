@@ -438,7 +438,7 @@ impl<'db> Lower<'db> {
         let mut from = Vec::new();
         for (i, e) in (0..).zip(parts) {
             let offset = first.saturating_add(stride.saturating_mul(i));
-            from.extend(self.keep_expr(e, &part, &to.at(offset)));
+            from.extend(self.keep_expr(e, &part, &to.offset_by(offset)));
         }
         if !is_array {
             // Last, so that a part that stops this leaves no length behind.
@@ -504,7 +504,7 @@ impl<'db> Lower<'db> {
                 Ok(from)
             }
         };
-        let items = to.at(first);
+        let items = to.offset_by(first);
         self.each(count, count <= MAX_UNROLLED, &mut |l, i| {
             let to = advance(&items, i, stride);
             match &from {
@@ -574,7 +574,7 @@ impl<'db> Lower<'db> {
         }
         let (left, right) = (place(left), place(right));
         let stride = self.size(element).size;
-        let at = |place: &Place, i| Expr::load(scalar, place.at(i * stride));
+        let at = |place: &Place, i| Expr::load(scalar, place.offset_by(i * stride));
         let product = |i| Expr::binary(Op::Mul, at(&left, i), at(&right, i));
         let sum = (1..len).fold(product(0), |sum, i| Expr::binary(Op::Add, sum, product(i)));
         Value::scalar(element.clone(), sum)

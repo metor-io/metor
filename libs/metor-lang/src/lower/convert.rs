@@ -257,8 +257,8 @@ impl<'db> Lower<'db> {
         self.point_at(start, from);
         let from = Place::local(start);
         for i in 0..size {
-            let byte = Expr::load(Scalar::Int(Int::U8), from.at(size - 1 - i));
-            self.out.push(Stmt::Assign(to.at(i), byte));
+            let byte = Expr::load(Scalar::Int(Int::U8), from.offset_by(size - 1 - i));
+            self.out.push(Stmt::Assign(to.offset_by(i), byte));
         }
     }
 

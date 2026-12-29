@@ -43,19 +43,19 @@ impl salsa::Database for Db {}
 
 impl Default for Compiler {
     fn default() -> Self {
-        Compiler::from_db(Db::default())
+        Compiler::new()
     }
 }
 
-/// A compiled module.
+/// A compiled WebAssembly module and its host-facing manifest.
 #[derive(Clone, Copy, Debug)]
 pub struct Module<'a> {
     pub wasm: &'a [u8],
     pub manifest: &'a Manifest,
 }
 
-/// Refuses a module with functions that could never run.
-fn fits(linked: &Linked) -> Result<Module<'_>, Vec<Diagnostic>> {
+/// Rejects a linked module if any function's stack frame exceeds the WASM stack.
+fn validate_linked(linked: &Linked) -> Result<Module<'_>, Vec<Diagnostic>> {
     if linked.cramped.is_empty() {
         Ok(linked.into())
     } else {
@@ -72,16 +72,17 @@ impl<'a> From<&'a Linked> for Module<'a> {
     }
 }
 
-/// One reason the project was refused.
+/// A source-level compilation diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub struct Diagnostic {
     pub file: String,
-    /// From 1.
+    /// 1-based line number.
     pub line: u32,
-    /// From 1, in bytes.
+    /// 1-based column offset in UTF-8 bytes.
     pub column: u32,
-    /// The byte range in the file.
+    /// Start byte offset in the source file.
     pub start: u32,
+    /// End byte offset in the source file.
     pub end: u32,
     pub message: String,
 }
@@ -95,8 +96,8 @@ impl std::fmt::Display for Diagnostic {
             message,
             ..
         } = self;
-        let suffix = if file.ends_with(".py") { "" } else { ".py" };
-        write!(f, "{file}{suffix}:{line}:{column}: {message}")
+        let file = format_file_name(file);
+        write!(f, "{file}:{line}:{column}: {message}")
     }
 }
 
@@ -178,6 +179,12 @@ pub(crate) fn deep<R>(f: impl FnOnce() -> R) -> R {
 }
 
 impl Compiler {
+    /// Creates an empty incremental compiler initialized with the built-in
+    /// prelude and `nox` kernel library.
+    pub fn new() -> Self {
+        Compiler::from_db(Db::default())
+    }
+
     pub(crate) fn from_db(db: Db) -> Self {
         let prelude = include_str!("prelude.py").into();
         let prelude = SourceFile::builder("prelude".into(), prelude)
@@ -262,8 +269,8 @@ impl Compiler {
     }
 
     fn check_all(&self) -> Vec<Diagnostic> {
-        let files = Project::get(&self.db).files(&self.db).to_vec();
-        let mut errors: Vec<_> = files
+        let mut errors: Vec<_> = Project::get(&self.db)
+            .files(&self.db)
             .iter()
             .flat_map(|file| self.check_file(*file))
             .collect();
@@ -276,37 +283,39 @@ impl Compiler {
     /// Checks each concrete instantiation of a generic function reached by the project.
     fn check_instances(&self) -> Vec<Diagnostic> {
         let db = &self.db;
-        let files = Project::get(db).files(db).to_vec();
-        let mut waiting: Vec<Instance<'_>> = Vec::new();
-        for file in files {
-            for def in defs(db, file) {
-                waiting.extend(&lower::check_values(db, *def).instances);
+        let mut worklist: Vec<Instance<'_>> = Vec::new();
+        for file in Project::get(db).files(db) {
+            for def in defs(db, *file) {
+                worklist.extend(&lower::check_values(db, *def).instances);
                 if let (Head::Function(_), [plain]) =
                     (def.head(db), &types::checked_as(db, *def)[..])
                     && plain.args(db).is_empty()
                 {
-                    waiting.extend(&lower::lower(db, *plain).instances);
+                    worklist.extend(&lower::lower(db, *plain).instances);
                     if is_exported(db, *def) {
                         // A host makes the classes that it passes.
-                        let params = types::signature(db, *plain).params.iter();
-                        let made = params.filter_map(|param| match param.ty {
-                            types::Ty::Struct(class) => types::init(db, class),
-                            _ => None,
-                        });
-                        waiting.extend(made.filter(|init| !init.args(db).is_empty()));
+                        let param_inits =
+                            types::signature(db, *plain)
+                                .params
+                                .iter()
+                                .filter_map(|param| match param.ty {
+                                    types::Ty::Struct(class) => types::init(db, class),
+                                    _ => None,
+                                });
+                        worklist.extend(param_inits.filter(|init| !init.args(db).is_empty()));
                     }
                 }
             }
         }
         let mut seen = HashSet::new();
         let mut errors = Vec::new();
-        while let Some(instance) = waiting.pop() {
+        while let Some(instance) = worklist.pop() {
             if !seen.insert(instance) {
                 continue;
             }
             let sig = types::signature(db, instance);
             let lowered = lower::lower(db, instance);
-            waiting.extend(&lowered.instances);
+            worklist.extend(&lowered.instances);
             let (def, name) = (instance.def(db), instance.display(db));
             let file = def.file(db);
             for error in sig.errors.iter().chain(&lowered.errors) {
@@ -366,17 +375,17 @@ impl Compiler {
 
     pub(crate) fn check_file(&self, file: SourceFile) -> Vec<Diagnostic> {
         let db = &self.db;
-        let items = items(db, file);
+        let file_items = items(db, file);
         let mut errors: Vec<(u32, &Error)> = Vec::new();
-        errors.extend(items.errors.iter().map(|error| (0, error)));
+        errors.extend(file_items.errors.iter().map(|error| (0, error)));
         errors.extend(import_errors(db, file).iter().map(|error| (0, error)));
-        let checked: Vec<_> = items
+        let checked: Vec<_> = file_items
             .defs
             .iter()
             .map(|def| (def, def_errors(db, *def)))
             .collect();
-        for (def, found) in &checked {
-            errors.extend(found.iter().map(|error| (def.start(db), error)));
+        for (def, def_errs) in &checked {
+            errors.extend(def_errs.iter().map(|error| (def.start(db), error)));
         }
         let text = file.text(db);
         let mut diagnostics: Vec<_> = errors
@@ -406,7 +415,7 @@ impl Compiler {
     fn check_project(&self) -> Result<(), Vec<Diagnostic>> {
         let mut errors = self.check();
         if errors.is_empty() {
-            errors = self.repeated_exports();
+            errors = self.duplicate_export_errors();
         }
         if !errors.is_empty() {
             return Err(errors);
@@ -414,7 +423,8 @@ impl Compiler {
         Ok(())
     }
 
-    /// Compiles what `@export` marks in the module `name`, and all that calls, to WebAssembly.
+    /// Compiles all `@export` functions in `name` and their transitive
+    /// dependencies to WebAssembly.
     ///
     /// # Errors
     ///
@@ -422,17 +432,18 @@ impl Compiler {
     /// if no module named `name` exists.
     pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
         let file = self.check_module(name)?;
-        fits(deep(|| link::link(&self.db, file)))
+        validate_linked(deep(|| link::link(&self.db, file)))
     }
 
-    /// Compiles what `@export` marks in every module into one WebAssembly module.
+    /// Compiles all `@export` functions across every module into one WebAssembly
+    /// module.
     ///
     /// # Errors
     ///
-    /// Returns diagnostics for any project error or repeated names.
+    /// Returns diagnostics for any project error or duplicate export names.
     pub fn compile_project(&self) -> Result<Module<'_>, Vec<Diagnostic>> {
         self.check_project()?;
-        fits(deep(|| {
+        validate_linked(deep(|| {
             link::link_project(&self.db, Project::get(&self.db))
         }))
     }
@@ -477,20 +488,22 @@ impl Compiler {
         deep(|| llvm::jit(&self.db, Some(file), optimize, externs)).map_err(NativeError::Llvm)
     }
 
-    /// Finds functions that would be exported by the same name.
-    fn repeated_exports(&self) -> Vec<Diagnostic> {
+    /// Finds functions exported under the same name across different modules.
+    fn duplicate_export_errors(&self) -> Vec<Diagnostic> {
         let db = &self.db;
-        let mut names = HashMap::new();
+        let mut seen = HashMap::new();
         let mut errors = Vec::new();
         for file in Project::get(db).files(db) {
-            let defs = defs(db, *file).iter();
-            for def in defs.filter(|def| is_exported(db, **def)) {
-                let first = *names.entry(def.name(db)).or_insert(*file);
-                if first != *file {
-                    let (name, first) = (def.name(db), first.name(db));
+            for def in defs(db, *file).iter().filter(|def| is_exported(db, **def)) {
+                let first_file = *seen.entry(def.name(db)).or_insert(*file);
+                if first_file != *file {
                     let error = Error {
                         span: def.name_span(db),
-                        message: format!("`{first}` already exports `{name}`"),
+                        message: format!(
+                            "`{}` already exports `{}`",
+                            first_file.name(db),
+                            def.name(db)
+                        ),
                     };
                     errors.push(locate(file.name(db), file.text(db), def.start(db), &error));
                 }
@@ -511,21 +524,25 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
             errors.extend(export_errors(db, def));
             errors.extend(types::generics_errors(db, def));
             for instance in types::checked_as(db, def) {
-                let mut found = types::signature(db, *instance).errors.clone();
-                found.extend_from_slice(&lower::lower(db, *instance).errors);
-                if found.is_empty() {
+                let mut instance_errs = types::signature(db, *instance).errors.clone();
+                instance_errs.extend_from_slice(&lower::lower(db, *instance).errors);
+                if instance_errs.is_empty() {
                     continue;
                 }
-                errors.append(&mut found);
+                errors.append(&mut instance_errs);
                 // Remaining type instantiations would mostly repeat these errors.
                 break;
             }
         }
         Head::Class(_) => {
             errors.extend(types::generics_errors(db, def));
-            let versions = types::checked_as(db, def).iter();
-            let mut found = versions.map(|of| types::class_errors(db, *of));
-            errors.extend(found.find(|found| !found.is_empty()).unwrap_or_default());
+            let class_errs = types::checked_as(db, def)
+                .iter()
+                .map(|instance| types::class_errors(db, *instance))
+                .find(|errs| !errs.is_empty());
+            if let Some(class_errs) = class_errs {
+                errors.extend(class_errs);
+            }
         }
         Head::Alias(_) => errors.extend(types::alias_errors(db, def)),
         Head::Const { .. } => {}
@@ -539,17 +556,35 @@ fn def_errors<'db>(db: &'db Db, def: Def<'db>) -> Vec<Error> {
     errors
 }
 
-pub(crate) fn locate(file: &str, text: &str, base: u32, error: &Error) -> Diagnostic {
-    let start = base.saturating_add(error.span.start);
-    let end = base.saturating_add(error.span.end);
-    let clamped = (start as usize).min(text.len());
+/// Ensures a module name has a `.py` extension for display in diagnostics and
+/// manifests.
+pub(crate) fn format_file_name(name: &str) -> String {
+    if name.ends_with(".py") {
+        name.into()
+    } else {
+        format!("{name}.py")
+    }
+}
+
+/// Computes 1-based `(line, column)` (column in UTF-8 bytes) for `offset` in `text`.
+pub(crate) fn line_col(text: &str, offset: u32) -> (u32, u32) {
+    let clamped = (offset as usize).min(text.len());
     let boundary = text.floor_char_boundary(clamped);
     let before = &text[..boundary];
     let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let line = before.matches('\n').count() as u32 + 1;
+    let column = (before.len() - line_start) as u32 + 1;
+    (line, column)
+}
+
+pub(crate) fn locate(file: &str, text: &str, base: u32, error: &Error) -> Diagnostic {
+    let start = base.saturating_add(error.span.start);
+    let end = base.saturating_add(error.span.end);
+    let (line, column) = line_col(text, start);
     Diagnostic {
         file: file.into(),
-        line: before.matches('\n').count() as u32 + 1,
-        column: (before.len() - line_start) as u32 + 1,
+        line,
+        column,
         start,
         end,
         message: error.message.clone(),

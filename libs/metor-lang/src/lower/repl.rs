@@ -35,7 +35,8 @@ impl<'db> Lower<'db> {
                 let place = self.shown_at(bytes);
                 let address = Expr::address(view.at);
                 self.out.push(Stmt::Assign(place.clone(), address));
-                self.out.push(Stmt::Assign(place.at(VIEW_LEN), view.len));
+                self.out
+                    .push(Stmt::Assign(place.offset_by(VIEW_LEN), view.len));
                 place
             }
         };
@@ -44,7 +45,7 @@ impl<'db> Lower<'db> {
         // reads it before anything else runs.
         let ty = Ty::Slice(Box::new(Ty::Int(Int::U8)));
         let root = self.root(Label::Temp, &ty, RootKind::View);
-        self.events.push(Event::View(root));
+        self.events.push(Event::ClearLoans(root));
         let view = View {
             at: place,
             len: Expr::usize(1),

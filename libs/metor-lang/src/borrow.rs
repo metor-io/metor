@@ -8,6 +8,7 @@
 //!
 //! It tracks fields but not elements: lending `xs[0]` lends `xs`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use salsa::Database;
@@ -15,20 +16,20 @@ use salsa::Database;
 use crate::syntax::{Error, Span};
 use crate::types::{Ty, class};
 
-/// A variable, or a value that has no name.
+/// A variable, or an unnamed temporary/argument value tracked for borrows.
+#[derive(Debug)]
 pub(crate) struct Root<'db> {
     pub label: Label,
     pub ty: Ty<'db>,
     pub kind: RootKind,
-    /// Whether it holds loans: a view, or something that has one inside.
+    /// Whether this root can hold loans (a view or a value containing one).
     pub holds: bool,
-    /// For what looks at something that borrows, a root with only the loans of
-    /// that, and not the one of what it is in. What is read from a view of a
-    /// list of text borrows the text, and not the list.
+    /// For a view of something that itself borrows, a root tracking only the
+    /// inner loans rather than the outer view's loan.
     pub inner: Option<u32>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Label {
     Var(String),
     /// What a `for` loop goes over.
@@ -85,15 +86,16 @@ pub(crate) enum Moved {
     Other,
 }
 
+#[derive(Debug)]
 pub(crate) enum Event {
     Read(Path, Span),
-    /// Changes part of something.
-    Change(Path, Span),
-    /// Replaces the whole of a root, even one that moved.
-    Write(u32, Span),
+    /// Mutates part of a root in place.
+    Mutate(Path, Span),
+    /// Overwrites an entire root, reinitializing it even if previously moved.
+    Overwrite(u32, Span),
     Move(u32, Moved, Span),
-    /// Makes `0`, which can hold loans, hold none.
-    View(u32),
+    /// Clears all loans currently held by `0`.
+    ClearLoans(u32),
     /// Lends `path` to the view `holder`.
     Lend {
         holder: u32,
@@ -101,18 +103,17 @@ pub(crate) enum Event {
         mutable: bool,
         span: Span,
     },
-    /// Gives `holder` the loans `from` has too.
-    Join {
+    /// Propagates all loans held by `from` into `holder`.
+    PropagateLoans {
         holder: u32,
         from: u32,
     },
-    /// Makes `0`, a parameter, hold what its caller lent it.
-    Given(u32),
-    /// Lets what `0` borrows outlive this call.
-    Give(u32, Span),
-    /// Puts what borrows as `from` does in `holder`, which a caller has. The
-    /// caller only knows of what `holder` borrowed before.
-    Keep {
+    /// Records that parameter `0` starts with an opaque loan from its caller.
+    ParamLoan(u32),
+    /// Allows loans held by `0` to escape the current function (e.g. via return).
+    Escape(u32, Span),
+    /// Stores loans from `from` into caller-visible `holder`.
+    EscapeInto {
         holder: u32,
         from: u32,
         span: Span,
@@ -124,23 +125,35 @@ pub(crate) enum Event {
     Return,
 }
 
+#[derive(Debug)]
 enum Loan<'a> {
     Lent {
         path: &'a Path,
         mutable: bool,
     },
-    /// Whatever the caller lent to this parameter.
+    /// Opaque loan supplied by a caller to this parameter.
     Given(u32),
 }
 
-#[derive(Default)]
+#[derive(Debug)]
+struct BlockEvent<'a> {
+    event: &'a Event,
+    loan: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopBlocks {
+    head: usize,
+    exit: usize,
+}
+
+#[derive(Debug, Default)]
 struct Block<'a> {
-    /// Each event, and the loan it makes.
-    events: Vec<(&'a Event, Option<usize>)>,
+    events: Vec<BlockEvent<'a>>,
     next: Vec<usize>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Graph<'a> {
     blocks: Vec<Block<'a>>,
     loans: Vec<Loan<'a>>,
@@ -158,13 +171,13 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// Adds `events` after the block `at`, returning the block they end in.
-    /// Nothing runs after a `return`, `break`, or `continue`.
+    /// Appends `events` after block `at`, returning the block they end in (or
+    /// `None` if control unconditionally diverges).
     fn add(
         &mut self,
         events: &'a [Event],
         mut at: Option<usize>,
-        around: Option<(usize, usize)>,
+        enclosing_loop: Option<LoopBlocks>,
     ) -> Option<usize> {
         for event in events {
             let here = at?;
@@ -174,8 +187,8 @@ impl<'a> Graph<'a> {
                     self.edge(at, a);
                     self.edge(at, b);
                     let ends = [
-                        self.add(then, Some(a), around),
-                        self.add(orelse, Some(b), around),
+                        self.add(then, Some(a), enclosing_loop),
+                        self.add(orelse, Some(b), enclosing_loop),
                     ];
                     at = ends.iter().any(Option::is_some).then(|| self.block());
                     if let Some(after) = at {
@@ -183,15 +196,22 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Event::Loop(body) => {
-                    let (head, exit) = (self.block(), self.block());
-                    self.edge(at, head);
-                    let end = self.add(body, Some(head), Some((head, exit)));
-                    self.edge(end, head);
-                    at = Some(exit);
+                    let loop_blocks = LoopBlocks {
+                        head: self.block(),
+                        exit: self.block(),
+                    };
+                    self.edge(at, loop_blocks.head);
+                    let end = self.add(body, Some(loop_blocks.head), Some(loop_blocks));
+                    self.edge(end, loop_blocks.head);
+                    at = Some(loop_blocks.exit);
                 }
                 Event::Break | Event::Continue => {
-                    if let Some((head, exit)) = around {
-                        let to = if let Event::Break = event { exit } else { head };
+                    if let Some(loop_blocks) = enclosing_loop {
+                        let to = if matches!(event, Event::Break) {
+                            loop_blocks.exit
+                        } else {
+                            loop_blocks.head
+                        };
                         self.edge(at, to);
                     }
                     at = None;
@@ -203,14 +223,16 @@ impl<'a> Graph<'a> {
                         mutable: *mutable,
                     });
                     let loan = Some(self.loans.len() - 1);
-                    self.blocks[here].events.push((event, loan));
+                    self.blocks[here].events.push(BlockEvent { event, loan });
                 }
-                Event::Given(param) => {
+                Event::ParamLoan(param) => {
                     self.loans.push(Loan::Given(*param));
                     let loan = Some(self.loans.len() - 1);
-                    self.blocks[here].events.push((event, loan));
+                    self.blocks[here].events.push(BlockEvent { event, loan });
                 }
-                _ => self.blocks[here].events.push((event, None)),
+                _ => self.blocks[here]
+                    .events
+                    .push(BlockEvent { event, loan: None }),
             }
         }
         at
@@ -219,8 +241,8 @@ impl<'a> Graph<'a> {
 
 type Live = BTreeSet<u32>;
 
-/// What holds at a point, on some path to it.
-#[derive(Clone, Default)]
+/// Active loans and moved roots along at least one incoming CFG path.
+#[derive(Clone, Debug, Default)]
 struct State<'a> {
     loans: BTreeMap<u32, BTreeSet<usize>>,
     moved: BTreeMap<u32, &'a Moved>,
@@ -255,27 +277,37 @@ impl<'db> Checker<'_, 'db> {
         let mut graph = Graph::default();
         let entry = graph.block();
         graph.add(events, Some(entry), None);
-        let matters = |(event, _): &(&Event, _)| {
-            use Event::{Give, Keep, Lend, Move};
-            matches!(event, Lend { .. } | Move(..) | Give(..) | Keep { .. })
+        let matters = |entry: &BlockEvent<'_>| {
+            use Event::{Escape, EscapeInto, Lend, Move};
+            matches!(
+                entry.event,
+                Lend { .. } | Move(..) | Escape(..) | EscapeInto { .. }
+            )
         };
-        let mut blocks = graph.blocks.iter();
-        if !blocks.any(|block| block.events.iter().any(matters)) {
+        if !graph
+            .blocks
+            .iter()
+            .any(|block| block.events.iter().any(matters))
+        {
             return Vec::new();
         }
 
         let mut live_in = vec![Live::new(); graph.blocks.len()];
         let live_out = |live_in: &[Live], block: usize| {
-            let next = graph.blocks[block].next.iter();
-            next.flat_map(|next| &live_in[*next]).copied().collect()
+            graph.blocks[block]
+                .next
+                .iter()
+                .flat_map(|next| &live_in[*next])
+                .copied()
+                .collect()
         };
         let mut changed = true;
         while changed {
             changed = false;
             for block in (0..graph.blocks.len()).rev() {
                 let mut live = live_out(&live_in, block);
-                for (event, _) in graph.blocks[block].events.iter().rev() {
-                    self.live_before(event, &mut live);
+                for entry in graph.blocks[block].events.iter().rev() {
+                    self.live_before(entry.event, &mut live);
                 }
                 if live != live_in[block] {
                     live_in[block] = live;
@@ -291,8 +323,8 @@ impl<'db> Checker<'_, 'db> {
         let mut work = BTreeSet::from([entry]);
         while let Some(block) = work.pop_first() {
             let mut state = states[block].clone().expect("queued with a state");
-            for (event, loan) in &graph.blocks[block].events {
-                step(&mut state, event, *loan);
+            for entry in &graph.blocks[block].events {
+                step(&mut state, entry.event, entry.loan);
             }
             for &next in &graph.blocks[block].next {
                 // Drop loans held only by views dead on entry to `next`.
@@ -319,15 +351,15 @@ impl<'db> Checker<'_, 'db> {
             let events = &graph.blocks[block].events;
             let mut live: Live = live_out(&live_in, block);
             let mut after = Vec::with_capacity(events.len());
-            for (event, _) in events.iter().rev() {
+            for entry in events.iter().rev() {
                 after.push(live.clone());
-                self.live_before(event, &mut live);
+                self.live_before(entry.event, &mut live);
             }
-            for ((event, loan), live) in events.iter().zip(after.iter().rev()) {
-                if let Some(error) = self.error(&graph.loans, &state, live, event) {
+            for (entry, live) in events.iter().zip(after.iter().rev()) {
+                if let Some(error) = self.error(&graph.loans, &state, live, entry.event) {
                     errors.push(error);
                 }
-                step(&mut state, event, *loan);
+                step(&mut state, entry.event, entry.loan);
             }
         }
         // A block can be reached with one mistake along many paths.
@@ -336,17 +368,17 @@ impl<'db> Checker<'_, 'db> {
         errors
     }
 
-    /// Turns the views live after `event` into those live before it.
+    /// Updates `live` from the views live after `event` to those live before it.
     fn live_before(&self, event: &Event, live: &mut Live) {
         let used = match event {
-            Event::View(holder) => {
+            Event::ClearLoans(holder) => {
                 live.remove(holder);
                 return;
             }
-            Event::Read(path, _) | Event::Change(path, _) | Event::Lend { path, .. } => path.root,
+            Event::Read(path, _) | Event::Mutate(path, _) | Event::Lend { path, .. } => path.root,
             // Useful only if the view it goes to is.
-            Event::Join { holder, from } if live.contains(holder) => *from,
-            Event::Give(view, _) | Event::Keep { from: view, .. } => *view,
+            Event::PropagateLoans { holder, from } if live.contains(holder) => *from,
+            Event::Escape(view, _) | Event::EscapeInto { from: view, .. } => *view,
             _ => return,
         };
         if self.roots[used as usize].holds {
@@ -355,27 +387,27 @@ impl<'db> Checker<'_, 'db> {
     }
 
     fn error(&self, loans: &[Loan], state: &State, live: &Live, event: &Event) -> Option<Error> {
-        let whole;
         let (path, writes, holder, span) = match event {
-            Event::Read(path, span) => (path, false, None, *span),
-            Event::Change(path, span) => (path, true, None, *span),
-            Event::Write(root, span) | Event::Move(root, _, span) => {
-                whole = Path::root(*root);
-                (&whole, true, None, *span)
+            Event::Read(path, span) => (Cow::Borrowed(path), false, None, *span),
+            Event::Mutate(path, span) => (Cow::Borrowed(path), true, None, *span),
+            Event::Overwrite(root, span) | Event::Move(root, _, span) => {
+                (Cow::Owned(Path::root(*root)), true, None, *span)
             }
             Event::Lend {
                 holder,
                 path,
                 mutable,
                 span,
-            } => (path, *mutable, Some(holder), *span),
-            Event::Give(view, span) => {
+            } => (Cow::Borrowed(path), *mutable, Some(holder), *span),
+            Event::Escape(view, span) => {
                 let held = state.loans.get(view)?;
-                let mut roots = held.iter().filter_map(|loan| match loans[*loan] {
-                    Loan::Lent { path, .. } => Some(path.root),
-                    Loan::Given(_) => None,
-                });
-                let root = roots.find(|root| self.kind(*root) == RootKind::Owned)?;
+                let root = held
+                    .iter()
+                    .filter_map(|loan| match loans[*loan] {
+                        Loan::Lent { path, .. } => Some(path.root),
+                        Loan::Given(_) => None,
+                    })
+                    .find(|root| self.root_kind(*root) == RootKind::Owned)?;
                 let message = match &self.roots[root as usize].label {
                     Label::Var(name) => format!("`{name}` does not outlive this call"),
                     _ => "this borrows a value that does not outlive the call".into(),
@@ -385,22 +417,25 @@ impl<'db> Checker<'_, 'db> {
                     message,
                 });
             }
-            Event::Keep { holder, from, span } => {
+            Event::EscapeInto { holder, from, span } => {
                 // A local that is a borrow knows what the original borrowed.
                 let inner = self.roots[*holder as usize].inner;
                 let known = inner.and_then(|inner| state.loans.get(&inner));
-                let mut held = state.loans.get(from)?.iter();
-                let new = held.find(|loan| match &loans[**loan] {
-                    Loan::Given(root) if root == holder => false,
-                    _ => !known.is_some_and(|known| known.contains(loan)),
-                })?;
+                let new = state
+                    .loans
+                    .get(from)?
+                    .iter()
+                    .find(|loan| match &loans[**loan] {
+                        Loan::Given(root) if root == holder => false,
+                        _ => !known.is_some_and(|known| known.contains(loan)),
+                    })?;
                 let new = &loans[*new];
                 let lent = match new {
-                    Loan::Lent { path, .. } => self.display(path),
-                    Loan::Given(root) => self.display(&Path::root(*root)),
+                    Loan::Lent { path, .. } => self.format_path(path),
+                    Loan::Given(root) => self.format_path(&Path::root(*root)),
                 };
-                let name = self.display(&Path::root(*holder));
-                let message = match self.kind(*holder) {
+                let name = self.format_path(&Path::root(*holder));
+                let message = match self.root_kind(*holder) {
                     RootKind::View => {
                         format!("{name} is a borrow, so it cannot be made to borrow {lent}")
                     }
@@ -415,7 +450,7 @@ impl<'db> Checker<'_, 'db> {
         };
         let error = |message| Some(Error { span, message });
         if let Some(moved) = state.moved.get(&path.root)
-            && !matches!(event, Event::Write(..))
+            && !matches!(event, Event::Overwrite(..))
         {
             let Label::Var(name) = &self.roots[path.root as usize].label else {
                 return None;
@@ -442,13 +477,13 @@ impl<'db> Checker<'_, 'db> {
                 else {
                     continue;
                 };
-                if (writes || *mutable) && lent.overlaps(path) {
-                    let lent = self.display(lent);
+                if (writes || *mutable) && lent.overlaps(&path) {
+                    let lent = self.format_path(lent);
                     return error(match &self.roots[*view as usize].label {
                         Label::Var(name) => format!("`{name}` still borrows {lent}"),
                         Label::Loop => format!("the loop borrows {lent}"),
                         Label::With => format!("the `with` borrows {lent}"),
-                        Label::Temp if self.is_entered(path) => {
+                        Label::Temp if self.is_with_binding(&path) => {
                             "this still borrows what the `with` entered, and `__exit__` changes that"
                                 .into()
                         }
@@ -462,16 +497,16 @@ impl<'db> Checker<'_, 'db> {
         None
     }
 
-    fn is_entered(&self, path: &Path) -> bool {
+    fn is_with_binding(&self, path: &Path) -> bool {
         matches!(self.roots[path.root as usize].label, Label::With)
     }
 
-    fn kind(&self, root: u32) -> RootKind {
+    fn root_kind(&self, root: u32) -> RootKind {
         self.roots[root as usize].kind
     }
 
-    /// Writes `path` as the source would, in backticks.
-    fn display(&self, path: &Path) -> String {
+    /// Formats `path` as source syntax in backticks.
+    fn format_path(&self, path: &Path) -> String {
         let root = &self.roots[path.root as usize];
         let mut text = match &root.label {
             Label::Var(name) => name.clone(),
@@ -497,13 +532,13 @@ impl<'db> Checker<'_, 'db> {
 
 fn step<'a>(state: &mut State<'a>, event: &'a Event, loan: Option<usize>) {
     match event {
-        Event::Write(root, _) => {
+        Event::Overwrite(root, _) => {
             state.moved.remove(root);
         }
         Event::Move(root, to, _) => {
             state.moved.entry(*root).or_insert(to);
         }
-        Event::View(holder) => {
+        Event::ClearLoans(holder) => {
             state.loans.remove(holder);
         }
         Event::Lend { holder, path, .. } => {
@@ -513,10 +548,10 @@ fn step<'a>(state: &mut State<'a>, event: &'a Event, loan: Option<usize>) {
             held.extend(inherited);
             held.extend(loan);
         }
-        Event::Given(param) => {
+        Event::ParamLoan(param) => {
             state.loans.entry(*param).or_default().extend(loan);
         }
-        Event::Join { holder, from } => {
+        Event::PropagateLoans { holder, from } => {
             let more = state.loans.get(from).cloned().unwrap_or_default();
             state.loans.entry(*holder).or_default().extend(more);
         }

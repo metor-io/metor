@@ -150,7 +150,7 @@ impl<'db> Lower<'db> {
                         len: Expr::usize(text.len() as u32),
                         root: self.root(Label::Temp, &Ty::Str, RootKind::View),
                     };
-                    self.events.push(Event::View(view.root));
+                    self.events.push(Event::ClearLoans(view.root));
                     self.write_view(out, size, len, view, Style::default(), Span::default())
                 }
                 Step::View(view, style, span) => self.write_view(out, size, len, view, style, span),
@@ -340,7 +340,7 @@ impl<'db> Lower<'db> {
                     let stride = self.size(&element).size;
                     let mut next = 0;
                     let mut number = || {
-                        let at = Place::local(start).at(next);
+                        let at = Place::local(start).offset_by(next);
                         next += stride;
                         Expr::load(scalar, at)
                     };

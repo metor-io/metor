@@ -9,7 +9,7 @@ use crate::lower::{VIEW_LEN, default_layout};
 #[cfg(any(feature = "native", feature = "verify"))]
 use crate::lower::{default_fields, default_params, lower};
 use crate::manifest;
-use crate::mir::{Arg, Borrow, Callee, Expr, Function, Local, Op, Place, Scalar, Stmt};
+use crate::mir::{Arg, Borrow, Callee, Expr, Function, Index, Local, Op, Place, Scalar, Stmt};
 use crate::syntax::CompareOp;
 use crate::types::{Ty, init, signature};
 
@@ -19,22 +19,22 @@ pub(crate) const LOG_HEADER: u32 = 8;
 /// Bytes of records it holds.
 pub(crate) const LOG_SIZE: u32 = 4096 - LOG_HEADER;
 
-/// A function that a host can call.
-#[derive(Clone, PartialEq, SalsaValue)]
+/// A host-callable entry point.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Entry<'db> {
-    /// What WebAssembly exports it as.
+    /// Export name in WebAssembly.
     pub name: String,
     pub code: EntryCode<'db>,
-    /// Where errors about it go.
+    /// Definition where diagnostics for this entry point are reported.
     pub def: Def<'db>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, SalsaValue)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) enum EntryCode<'db> {
     Function(Instance<'db>),
-    /// Writes the defaults of a function's parameters.
+    /// Writes default values of a function's parameters.
     Defaults(Instance<'db>),
-    /// Makes a class whose fields all have defaults.
+    /// Initializes a class whose fields all have defaults.
     Fields(Instance<'db>),
 }
 
@@ -43,14 +43,14 @@ impl<'db> EntryCode<'db> {
     pub(crate) fn body(self, db: &'db dyn Database) -> &'db Function<'db> {
         match self {
             EntryCode::Function(instance) => &lower(db, instance).function,
-            EntryCode::Defaults(def) => default_params(db, def),
-            EntryCode::Fields(def) => default_fields(db, def),
+            EntryCode::Defaults(instance) => default_params(db, instance),
+            EntryCode::Fields(instance) => default_fields(db, instance),
         }
     }
 }
 
-/// All that a host can call, and what the manifest says of it.
-#[derive(Default)]
+/// All host-callable entry points and their manifest descriptors.
+#[derive(Debug, Default)]
 pub(crate) struct Entries<'db> {
     pub all: Vec<Entry<'db>>,
     pub functions: Vec<manifest::Function>,
@@ -58,13 +58,13 @@ pub(crate) struct Entries<'db> {
 }
 
 impl<'db> Entries<'db> {
-    /// Adds what fills in the defaults of the function `def`, if it has any.
-    fn add_defaults(&mut self, db: &'db dyn Database, name: &str, of: Instance<'db>) {
-        if default_layout(db, of).1.size.size > 0 {
+    /// Adds a `<name>.defaults` entry point if `instance` has any parameter defaults.
+    fn add_defaults(&mut self, db: &'db dyn Database, name: &str, instance: Instance<'db>) {
+        if default_layout(db, instance).1.size.size > 0 {
             self.all.push(Entry {
                 name: format!("{name}.defaults"),
-                code: EntryCode::Defaults(of),
-                def: of.def(db),
+                code: EntryCode::Defaults(instance),
+                def: instance.def(db),
             });
         }
     }
@@ -99,37 +99,35 @@ pub(crate) fn entries<'db>(db: &'db dyn Database, files: &[SourceFile]) -> Entri
         let Some(constructor) = describe::constructor(db, class) else {
             continue;
         };
-        let init = init(db, class);
+        let init_fn = init(db, class);
         entries.all.push(Entry {
             name: constructor.name.clone(),
-            code: match init {
-                Some(init) => EntryCode::Function(init),
+            code: match init_fn {
+                Some(init_fn) => EntryCode::Function(init_fn),
                 None => EntryCode::Fields(class),
             },
-            def: init.unwrap_or(class).def(db),
+            def: init_fn.unwrap_or(class).def(db),
         });
-        if let Some(init) = init {
-            entries.add_defaults(db, &constructor.name, init);
+        if let Some(init_fn) = init_fn {
+            entries.add_defaults(db, &constructor.name, init_fn);
         }
         entries.constructors.push(constructor);
     }
     entries
 }
 
-/// Writes a function that makes a direct call from addresses.
-///
-/// `(result, args)`, where `args` points to the address of each argument, on a
-/// machine whose addresses have `pointer` bytes.
+/// Generates an indirect wrapper calling `instance` from an array of argument
+/// pointers: `(result_ptr, args_ptr)` for targets with `pointer_size`-byte pointers.
 pub(crate) fn invoke<'db>(
     db: &'db dyn Database,
     instance: Instance<'db>,
-    pointer: u32,
+    pointer_size: u32,
 ) -> Function<'db> {
-    let [result, list] = [0, 1];
+    let [result_local, args_ptr] = [0, 1];
     let mut locals = vec![Local::Pointer; 2];
     let mut body = Vec::new();
     let mut args = Vec::new();
-    let mut read = |body: &mut Vec<Stmt<'db>>, place: Place| {
+    let mut load_ptr = |body: &mut Vec<Stmt<'db>>, place: Place| {
         locals.push(Local::Pointer);
         let to = locals.len() as u32 - 1;
         let address = Expr::load(Scalar::Address, place);
@@ -137,38 +135,41 @@ pub(crate) fn invoke<'db>(
         to
     };
     let sig = signature(db, instance);
-    for (slot, param) in (0..).zip(&sig.params) {
-        let at = read(&mut body, Place::local(list).at(slot * pointer));
+    for (slot, param) in sig.params.iter().enumerate() {
+        let arg_ptr = load_ptr(
+            &mut body,
+            Place::local(args_ptr).offset_by(slot as u32 * pointer_size),
+        );
         if param.ty.is_view() {
-            let len = Place::local(at).at(VIEW_LEN);
-            args.push(Arg::Pointer(read(&mut body, Place::local(at))));
+            let len = Place::local(arg_ptr).offset_by(VIEW_LEN);
+            args.push(Arg::Pointer(load_ptr(&mut body, Place::local(arg_ptr))));
             args.push(Arg::Value(Expr::load(Scalar::USIZE, len)));
         } else {
             args.push(match param.ty.scalar(db) {
-                Some(scalar) => Arg::Value(Expr::load(scalar, Place::local(at))),
-                None => Arg::Pointer(at),
+                Some(scalar) => Arg::Value(Expr::load(scalar, Place::local(arg_ptr))),
+                None => Arg::Pointer(arg_ptr),
             });
         }
     }
-    let result = Place::local(result);
-    let scalar = sig.returns.scalar(db).map(|scalar| {
+    let result_place = Place::local(result_local);
+    let scalar_ret = sig.returns.scalar(db).map(|scalar| {
         locals.push(Local::Scalar(scalar));
         (scalar, Place::local(locals.len() as u32 - 1))
     });
     body.push(Stmt::Call {
-        to: match &scalar {
+        to: match &scalar_ret {
             Some((_, place)) => Some(place.clone()),
-            None => (sig.returns != Ty::None).then(|| result.clone()),
+            None => (sig.returns != Ty::None).then(|| result_place.clone()),
         },
         callee: Callee::Def(instance),
         args,
     });
-    if let Some((scalar, place)) = scalar {
-        body.push(Stmt::Assign(result, Expr::load(scalar, place)));
+    if let Some((scalar, place)) = scalar_ret {
+        body.push(Stmt::Assign(result_place, Expr::load(scalar, place)));
     }
     Function {
         locals,
-        params: 2,
+        param_count: 2,
         borrows: vec![Borrow::None; 2],
         result: None,
         body,
@@ -177,20 +178,20 @@ pub(crate) fn invoke<'db>(
 
 /// Generates MIR for [`Callee::Record`]: `(log, site, size) -> address`.
 pub(crate) fn record<'db>() -> Function<'db> {
-    let [log, site, size, used, at] = [0, 1, 2, 3, 4];
+    let [log, site, record_size, used, record_ptr] = [0, 1, 2, 3, 4];
     let load_u32 = |local| Expr::load(Scalar::U32, Place::local(local));
     let add = |a, b| Expr::binary(Op::Add, a, b);
     let sub = |a, b| Expr::binary(Op::Sub, a, b);
-    let dropped = Place::local(log).at(4);
-    let end = add(load_u32(used), load_u32(size));
-    // Check `used > LOG_SIZE || size > LOG_SIZE - used` to prevent wrapping `used + size`.
+    let dropped = Place::local(log).offset_by(4);
+    let next_used = add(load_u32(used), load_u32(record_size));
+    // Check `used > LOG_SIZE || record_size > LOG_SIZE - used` to prevent wrapping `used + record_size`.
     let limit = Expr::int(Scalar::U32, LOG_SIZE.into());
     let used_oob = Expr::compare(CompareOp::Gt, load_u32(used), limit.clone());
     let remaining = sub(limit, load_u32(used));
-    let too_large = Expr::compare(CompareOp::Gt, load_u32(size), remaining);
+    let too_large = Expr::compare(CompareOp::Gt, load_u32(record_size), remaining);
     let full = Expr::or(used_oob, too_large);
-    let mut start = Place::local(log).at(LOG_HEADER);
-    start.indices.push(crate::mir::Index {
+    let mut start = Place::local(log).offset_by(LOG_HEADER);
+    start.indices.push(Index {
         index: load_u32(used),
         stride: 1,
         len: None,
@@ -203,7 +204,7 @@ pub(crate) fn record<'db>() -> Function<'db> {
             Local::Scalar(Scalar::U32),
             Local::Pointer,
         ],
-        params: 3,
+        param_count: 3,
         borrows: vec![Borrow::None; 3],
         result: Some(Scalar::Address),
         body: vec![
@@ -223,12 +224,12 @@ pub(crate) fn record<'db>() -> Function<'db> {
                 orelse: Vec::new(),
             },
             Stmt::Point {
-                to: at,
+                to: record_ptr,
                 address: Expr::address(start),
             },
-            Stmt::Assign(Place::local(log), end),
-            Stmt::Assign(Place::local(at), load_u32(site)),
-            Stmt::Return(Some(Expr::address(Place::local(at)))),
+            Stmt::Assign(Place::local(log), next_used),
+            Stmt::Assign(Place::local(record_ptr), load_u32(site)),
+            Stmt::Return(Some(Expr::address(Place::local(record_ptr)))),
         ],
     }
 }

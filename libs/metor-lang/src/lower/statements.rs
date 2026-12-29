@@ -302,8 +302,8 @@ impl<'db> Lower<'db> {
             let path = if moves_whole { None } else { all.path.clone() };
             let mut part = match ty.borrows(self.db) {
                 // The whole may be gone, but what it borrowed is not.
-                true => self.made(ty, place.at(offset), from.as_slice(), span),
-                false => self.read(ty, place.at(offset), path),
+                true => self.made(ty, place.offset_by(offset), from.as_slice(), span),
+                false => self.read(ty, place.offset_by(offset), path),
             };
             if let Kind::Memory { owned: part, .. } = &mut part.kind {
                 *part = owned && self.loops.is_empty();
@@ -357,7 +357,7 @@ impl<'db> Lower<'db> {
         }
         let from = self.keep(&place, &loc.value.ty, value, span);
         if let Some(path) = loc.value.path {
-            self.events.push(Event::Change(path.clone(), target.span));
+            self.events.push(Event::Mutate(path.clone(), target.span));
             self.gain(&path, &from, span);
         }
         self.flow.fields.extend(field);
@@ -407,7 +407,7 @@ impl<'db> Lower<'db> {
         let present = value.ty == *payload(&ty) && matches!(ty, Ty::Option(_));
         let from = self.keep(&Place::local(local), &ty, value, value_span);
         if !ty.is_scalar() {
-            self.events.push(Event::Write(root, span));
+            self.events.push(Event::Overwrite(root, span));
         }
         if ty.borrows(self.db) {
             self.hold(root, &from);
@@ -589,7 +589,7 @@ impl<'db> Lower<'db> {
         let mut from = Vec::new();
         let place = match &value.kind {
             // Outside loops, adopt an owned temporary slot directly. Inside
-            // loops, copy into a dedicated local so `Event::Write` cannot alias
+            // loops, copy into a dedicated local so `Event::Overwrite` cannot alias
             // a view read during RHS evaluation.
             Kind::Memory { place, owned: true }
                 if self.loops.is_empty()
@@ -667,7 +667,7 @@ impl<'db> Lower<'db> {
         let root = self.root(Label::Var(name.into()), &ty, kind);
         if kind == RootKind::Owned && !ty.is_scalar() {
             // In a loop this replaces the last one.
-            self.events.push(Event::Write(root, span));
+            self.events.push(Event::Overwrite(root, span));
         }
         self.flow.assigned.insert(self.vars.len());
         self.vars.push(Var {

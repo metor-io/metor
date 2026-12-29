@@ -303,7 +303,7 @@ impl<'db> Lower<'db> {
         match (&value.ty, &value.kind) {
             (Ty::Option(_), Kind::Nullable(pointer)) => Some(Expr::not_null(*pointer)),
             (Ty::Option(inner), Kind::Memory { place, .. }) => {
-                let tag = place.at(self.size(inner).size);
+                let tag = place.offset_by(self.size(inner).size);
                 Some(Expr::load(Scalar::Bool, tag))
             }
             _ => None,
@@ -342,7 +342,7 @@ impl<'db> Lower<'db> {
                     return None;
                 };
                 let u8_ = Scalar::Int(Int::U8);
-                let tag = Expr::load(u8_, place.at(union_tag(self.db, all)));
+                let tag = Expr::load(u8_, place.offset_by(union_tag(self.db, all)));
                 let index = Expr::int(u8_, index as i128);
                 let test = Expr::compare(CompareOp::Eq, tag, index);
                 value.ty = ty;
@@ -407,7 +407,7 @@ impl<'db> Lower<'db> {
             // Never propagate `owned = true` to field captures: a field at
             // offset 0 shares `Place::local` with the enclosing temporary and
             // would alias other captures if stolen.
-            let inner = self.read(ty.clone(), place.at(offsets[field]), path);
+            let inner = self.read(ty.clone(), place.offset_by(offsets[field]), path);
             let all = self.ask(pattern, &inner, asked);
             if self.shapes(&ty).iter().any(|shape| !all.contains(shape)) {
                 covered.clear();

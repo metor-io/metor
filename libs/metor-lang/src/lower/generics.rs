@@ -342,7 +342,7 @@ impl<'db> Lower<'db> {
             callee,
             args,
         });
-        let tag = place.at(self.size(payload).size);
+        let tag = place.offset_by(self.size(payload).size);
         let found = Expr::load(Scalar::Bool, found);
         self.out.push(Stmt::Assign(tag, found));
     }

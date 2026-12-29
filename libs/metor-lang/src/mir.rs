@@ -12,19 +12,19 @@ use crate::syntax::{CompareOp, Real, Span};
 use crate::types::{Float, Int};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
-pub enum Scalar {
+pub(crate) enum Scalar {
     Int(Int),
     Float(Float),
     Bool,
-    /// As wide as the machine's pointers. In memory it takes 8 bytes anywhere,
-    /// so that layouts do not depend on the machine.
+    /// Pointer-sized integer in registers; always stored as 8 bytes in memory
+    /// so struct layouts are target-independent.
     Address,
 }
 
 impl Scalar {
-    pub const U32: Scalar = Scalar::Int(Int::U32);
-    pub const I64: Scalar = Scalar::Int(Int::I64);
-    pub const USIZE: Scalar = Scalar::Int(Int::Usize);
+    pub(crate) const U32: Scalar = Scalar::Int(Int::U32);
+    pub(crate) const I64: Scalar = Scalar::Int(Int::I64);
+    pub(crate) const USIZE: Scalar = Scalar::Int(Int::Usize);
 
     pub(crate) fn bits(self) -> u32 {
         match self {
@@ -35,7 +35,7 @@ impl Scalar {
         }
     }
 
-    /// How many it takes in memory.
+    /// Byte size in memory.
     pub(crate) fn bytes(self) -> u32 {
         self.bits().div_ceil(8)
     }
@@ -70,11 +70,18 @@ impl Place {
         }
     }
 
-    pub(crate) fn at(&self, offset: u32) -> Self {
+    /// Returns a place shifted forward by `bytes` from `self`.
+    pub(crate) fn offset_by(&self, bytes: u32) -> Self {
         Place {
-            offset: self.offset.saturating_add(offset),
+            offset: self.offset.saturating_add(bytes),
             ..self.clone()
         }
+    }
+
+    /// Returns whether this place refers directly to the base of a local with
+    /// no byte offset or dynamic indices.
+    pub(crate) fn is_direct_local(&self) -> bool {
+        self.offset == 0 && self.indices.is_empty()
     }
 }
 
@@ -93,7 +100,6 @@ pub(crate) struct Expr {
     pub kind: Box<ExprKind>,
 }
 
-/// Of two operands, the first says what type the result has.
 impl Expr {
     pub(crate) fn new(ty: Scalar, kind: ExprKind) -> Self {
         Expr {
@@ -130,6 +136,7 @@ impl Expr {
         Expr::new(Scalar::Bool, ExprKind::NotNull(pointer))
     }
 
+    /// Constructs a binary expression whose result type matches `a.ty`.
     pub(crate) fn binary(op: Op, a: Expr, b: Expr) -> Self {
         Expr::new(a.ty, ExprKind::Binary(op, a, b))
     }
@@ -337,14 +344,14 @@ pub(crate) enum Borrow {
     View(u32),
 }
 
-/// A checked function.
+/// A lowered function body in MIR.
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Function<'db> {
-    /// The first `params` are the parameters. A function whose result lives in
-    /// memory takes the address to write it to as its first.
+    /// The first `param_count` locals are the parameters. A function whose
+    /// result lives in memory takes its output address as local 0.
     pub locals: Vec<Local>,
-    pub params: usize,
-    /// One for each parameter.
+    pub param_count: usize,
+    /// Borrow contract for each parameter (length equals `param_count`).
     pub borrows: Vec<Borrow>,
     pub result: Option<Scalar>,
     pub body: Vec<Stmt<'db>>,

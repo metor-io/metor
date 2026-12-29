@@ -95,7 +95,7 @@ impl<'db> Lower<'db> {
                 (Ty::row(element, dims), place.clone(), len)
             }
             (Ty::FixedList(element, _), Kind::Memory { place, .. }) => {
-                let items = place.at(list_items(self.size(element)));
+                let items = place.offset_by(list_items(self.size(element)));
                 let len = Expr::load(USIZE, place.clone());
                 ((**element).clone(), items, len)
             }
@@ -154,7 +154,7 @@ impl<'db> Lower<'db> {
 
     /// Views all of `value`, if it is something a `Slice` can view.
     /// `before` is the index in `self.events` before `value` was evaluated so a
-    /// reused temporary's `Event::Write` runs before any views read by `value`.
+    /// reused temporary's `Event::Overwrite` runs before any views read by `value`.
     fn view_all(
         &mut self,
         value: Value<'db>,
@@ -192,10 +192,10 @@ impl<'db> Lower<'db> {
         let path = path.unwrap_or_else(|| {
             let temp = self.root(Label::Temp, &of, RootKind::Owned);
             let at = before.min(self.events.len());
-            self.events.insert(at, Event::Write(temp, span));
+            self.events.insert(at, Event::Overwrite(temp, span));
             Path::root(temp)
         });
-        self.events.push(Event::View(root));
+        self.events.push(Event::ClearLoans(root));
         self.events.push(Event::Lend {
             holder: root,
             path,
@@ -376,7 +376,7 @@ impl<'db> Lower<'db> {
                 Some(at) => {
                     let offset = crate::types::struct_layout(self.db, parts.iter()).offsets[at];
                     let path = base.value.path.clone();
-                    Value::memory(parts[at].clone(), place.at(offset), path)
+                    Value::memory(parts[at].clone(), place.offset_by(offset), path)
                 }
                 None => {
                     let message = format!(
@@ -612,7 +612,7 @@ impl<'db> Lower<'db> {
         let room = self.dim_expr(&room);
         let stride = self.size(&element).size;
         let first = list_items(self.size(&element));
-        let parts = |place: &Place| (place.at(first), Expr::load(USIZE, place.clone()));
+        let parts = |place: &Place| (place.offset_by(first), Expr::load(USIZE, place.clone()));
         if !matches!(name, "append" | "extend" | "remove_prefix" | "clear") {
             return self.no_attribute(&value.ty, name, span);
         }
@@ -647,7 +647,7 @@ impl<'db> Lower<'db> {
                     size,
                 }));
                 if let Some(path) = &value.path {
-                    self.events.push(Event::Change(path.clone(), list_span));
+                    self.events.push(Event::Mutate(path.clone(), list_span));
                 }
                 let fits = compare(CompareOp::Lt, &len, &room);
                 self.out.push(Stmt::Assign(result.clone(), fits));
@@ -678,7 +678,7 @@ impl<'db> Lower<'db> {
                     size,
                 }));
                 if let Some(path) = &value.path {
-                    self.events.push(Event::Change(path.clone(), list_span));
+                    self.events.push(Event::Mutate(path.clone(), list_span));
                 }
                 self.events
                     .push(Event::Read(Path::root(more.root), arg.span));
@@ -713,7 +713,7 @@ impl<'db> Lower<'db> {
                     size,
                 }));
                 if let Some(path) = &value.path {
-                    self.events.push(Event::Change(path.clone(), list_span));
+                    self.events.push(Event::Mutate(path.clone(), list_span));
                 }
                 self.out
                     .push(Stmt::Assert(compare(CompareOp::Le, &count, &len)));
@@ -735,7 +735,7 @@ impl<'db> Lower<'db> {
                     size,
                 }));
                 if let Some(path) = &value.path {
-                    self.events.push(Event::Change(path.clone(), list_span));
+                    self.events.push(Event::Mutate(path.clone(), list_span));
                 }
                 self.out.push(Stmt::Assign(place, Expr::usize(0)));
                 return Value::none();

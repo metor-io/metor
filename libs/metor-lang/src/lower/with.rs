@@ -176,7 +176,7 @@ impl<'db> Lower<'db> {
         let layout = layout(self.db, of);
         let fields = class(self.db, of).fields.iter().zip(&layout.offsets);
         for (at, (field, offset)) in fields.enumerate() {
-            if self.fill_default(field, &to.at(*offset)) {
+            if self.fill_default(field, &to.offset_by(*offset)) {
                 self.flow.fields.insert((var, at));
             } else {
                 // From an earlier turn of a loop.

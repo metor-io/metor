@@ -482,7 +482,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             params.push(self.pointer().into());
         }
         let first = params.len();
-        for local in &body.locals[..body.params] {
+        for local in &body.locals[..body.param_count] {
             params.push(match local {
                 Local::Scalar(scalar) => self.scalar(*scalar).into(),
                 _ => self.pointer().into(),
@@ -500,7 +500,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
             // and bypassing the per-function stack budget check.
             value.add_attribute(AttributeLoc::Function, self.attribute("noinline"));
         }
-        for (i, local) in body.locals[..body.params].iter().enumerate() {
+        for (i, local) in body.locals[..body.param_count].iter().enumerate() {
             if let Local::Scalar(scalar) = local
                 && let Some(attribute) = self.extension(*scalar)
             {
@@ -555,7 +555,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         for (i, local) in function.locals.iter().enumerate() {
             let slot = emitter.slots[i];
             let start = match local {
-                _ if i < function.params => param(i + 1 + usize::from(has_out)),
+                _ if i < function.param_count => param(i + 1 + usize::from(has_out)),
                 Local::Scalar(scalar) => emitter.backend.scalar(*scalar).const_zero(),
                 Local::Pointer => emitter.backend.pointer().const_zero(),
                 Local::Memory { .. } => continue,

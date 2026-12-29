@@ -36,7 +36,7 @@ impl<'db> Lower<'db> {
     pub(super) fn constant_view(&mut self, bytes: &[u8], ty: Ty<'db>) -> Value<'db> {
         let at = self.data(bytes);
         let root = self.root(Label::Temp, &ty, RootKind::View);
-        self.events.push(Event::View(root));
+        self.events.push(Event::ClearLoans(root));
         Value {
             ty,
             kind: Kind::View(View {
@@ -75,7 +75,7 @@ impl<'db> Lower<'db> {
                 if len > 0 {
                     let from = self.data(bytes);
                     self.out.push(Stmt::Copy {
-                        to: to.at(list_items(self.size(&U8))),
+                        to: to.offset_by(list_items(self.size(&U8))),
                         from,
                         size: len,
                     });
@@ -432,8 +432,8 @@ impl<'db> Lower<'db> {
             let start = l.local(Local::Pointer);
             l.point_at(start, rest.at.clone());
             let part_root = l.root(Label::Temp, &Ty::Str, RootKind::View);
-            l.events.push(Event::View(part_root));
-            l.events.push(Event::Join {
+            l.events.push(Event::ClearLoans(part_root));
+            l.events.push(Event::PropagateLoans {
                 holder: part_root,
                 from: rest.root,
             });

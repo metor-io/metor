@@ -23,18 +23,19 @@ use crate::mir::{
 };
 use crate::types::{Ty, init, signature};
 
-/// What is wrong with a function's MIR, which is a bug in the compiler.
+/// Returns a compiler-bug message if `instance`'s MIR is malformed.
 #[salsa::tracked]
 pub fn fault<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<String> {
     let lowered = lower(db, instance);
     if lowered.hid {
-        return Some(HID.into());
+        return Some(HIDDEN_ERROR_MSG.into());
     }
     check(db, &lowered.function).err()
 }
 
-/// Only what has no errors is checked, so nothing reported the hidden one.
-const HID: &str = "an error in a constant or a default was not reported";
+/// Only functions without user errors are verified, so a hidden error means no
+/// definition reported it.
+const HIDDEN_ERROR_MSG: &str = "an error in a constant or a default was not reported";
 
 /// The same for the functions that the compiler writes for one that is exported,
 /// and to make the classes it takes.
@@ -61,71 +62,84 @@ pub fn export_fault<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<String>
     all().err()
 }
 
-type Check<T = ()> = Result<T, String>;
+type CheckResult<T = ()> = Result<T, String>;
 
-/// Checks one function.
-pub(crate) fn check<'db>(db: &'db dyn Database, function: &Function<'db>) -> Check {
-    if function.params > function.locals.len() || function.borrows.len() != function.params {
-        return Err("its parameters are not among its locals".into());
+/// Checks one function's MIR invariants.
+pub(crate) fn check<'db>(db: &'db dyn Database, function: &Function<'db>) -> CheckResult {
+    if function.param_count > function.locals.len()
+        || function.borrows.len() != function.param_count
+    {
+        return Err("parameter count does not match locals or borrows".into());
     }
     for local in &function.locals {
         if let Local::Memory { align, .. } = local
             && !align.is_power_of_two()
         {
-            return Err(format!("an alignment of {align}"));
+            return Err(format!("non-power-of-two alignment: {align}"));
         }
     }
     let mut set = vec![false; function.locals.len()];
-    set[..function.params].fill(true);
+    set[..function.param_count].fill(true);
     let mut checker = Checker {
         db,
         function,
-        set: Some(set),
+        init: InitState::Reachable(set),
         implied: Vec::new(),
         loops: Vec::new(),
     };
     checker.block(&function.body)?;
-    if checker.set.is_some() && function.result.is_some() {
+    if matches!(checker.init, InitState::Reachable(_)) && function.result.is_some() {
         return Err("a path returns nothing".into());
     }
     Ok(())
 }
 
-/// Which locals have a value, or `None` where nothing gets to.
-type Set = Option<Vec<bool>>;
+/// Initialization state of locals at a program point.
+#[derive(Clone)]
+enum InitState {
+    Unreachable,
+    Reachable(Vec<bool>),
+}
 
-fn join(a: Set, b: Set) -> Set {
-    match (a, b) {
-        (Some(mut a), Some(b)) => {
-            a.iter_mut().zip(b).for_each(|(a, b)| *a &= b);
-            Some(a)
+impl InitState {
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, InitState::Unreachable)
+    }
+
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (InitState::Reachable(mut a), InitState::Reachable(b)) => {
+                a.iter_mut().zip(b).for_each(|(a, b)| *a &= b);
+                InitState::Reachable(a)
+            }
+            (InitState::Unreachable, other) | (other, InitState::Unreachable) => other,
         }
-        (a, b) => a.or(b),
     }
 }
 
 struct Checker<'a, 'db> {
     db: &'db dyn Database,
     function: &'a Function<'db>,
-    set: Set,
-    /// What is set as well wherever each of these locals is true. A `case` with
-    /// a guard needs this: it tests one twice, and the first time sets the
-    /// names that the second uses.
+    init: InitState,
+    /// Locals implied initialized whenever a boolean guard flag is true.
     implied: Vec<(u32, Vec<bool>)>,
-    /// Per enclosing loop, what is set where it ends.
-    loops: Vec<Set>,
+    /// Per enclosing loop, initialization state at loop exit (`break`).
+    loops: Vec<InitState>,
 }
 
 impl<'db> Checker<'_, 'db> {
-    fn local(&self, local: u32) -> Check<Local> {
-        let found = self.function.locals.get(local as usize).copied();
-        found.ok_or_else(|| format!("no local {local}"))
+    fn local(&self, local: u32) -> CheckResult<Local> {
+        self.function
+            .locals
+            .get(local as usize)
+            .copied()
+            .ok_or_else(|| format!("no local {local}"))
     }
 
-    /// Checks that a scalar or pointer local has a value here.
-    fn is_set(&self, local: u32) -> Check {
-        match &self.set {
-            Some(set) if !set[local as usize] => {
+    /// Verifies that a scalar or pointer local is initialized at this point.
+    fn check_initialized(&self, local: u32) -> CheckResult {
+        match &self.init {
+            InitState::Reachable(set) if !set[local as usize] => {
                 Err(format!("local {local} is read before it is set"))
             }
             _ => Ok(()),
@@ -134,16 +148,16 @@ impl<'db> Checker<'_, 'db> {
 
     fn assign(&mut self, local: u32) {
         self.implied.retain(|(flag, _)| *flag != local);
-        if let Some(set) = &mut self.set {
+        if let InitState::Reachable(set) = &mut self.init {
             set[local as usize] = true;
         }
     }
 
-    fn block(&mut self, stmts: &[Stmt<'db>]) -> Check {
+    fn block(&mut self, stmts: &[Stmt<'db>]) -> CheckResult {
         stmts.iter().try_for_each(|stmt| self.stmt(stmt))
     }
 
-    fn stmt(&mut self, stmt: &Stmt<'db>) -> Check {
+    fn stmt(&mut self, stmt: &Stmt<'db>) -> CheckResult {
         match stmt {
             Stmt::Assign(place, value) => {
                 self.expr(value)?;
@@ -163,82 +177,82 @@ impl<'db> Checker<'_, 'db> {
             Stmt::Move { to, from, size } => {
                 self.place(to, 0)?;
                 self.place(from, 0)?;
-                self.int(size)
+                self.check_int(size)
             }
             Stmt::Point { to, address } => {
-                self.typed(address, Scalar::Address)?;
-                if self.local(*to)? != Local::Pointer {
-                    return Err(format!("local {to} is no pointer"));
+                self.expect_type(address, Scalar::Address)?;
+                let kind = self.local(*to)?;
+                if kind != Local::Pointer {
+                    return Err(format!("expected pointer local {to}, found {kind:?}"));
                 }
                 self.assign(*to);
                 Ok(())
             }
-            Stmt::Assert(test) => self.typed(test, Scalar::Bool),
+            Stmt::Assert(test) => self.expect_type(test, Scalar::Bool),
             Stmt::Call { to, callee, args } => self.call(to.as_ref(), *callee, args),
             Stmt::If { test, then, orelse } => {
-                self.typed(test, Scalar::Bool)?;
+                self.expect_type(test, Scalar::Bool)?;
                 let flag = match &*test.kind {
                     ExprKind::Load(place) => Some(place.local),
                     _ => None,
                 };
-                let (before, implied) = (self.set.clone(), self.implied.clone());
+                let (before, implied) = (self.init.clone(), self.implied.clone());
                 let more = implied.iter().find(|(local, _)| Some(*local) == flag);
-                if let (Some(set), Some((_, more))) = (&mut self.set, more) {
+                if let (InitState::Reachable(set), Some((_, more))) = (&mut self.init, more) {
                     set.iter_mut()
                         .zip(more)
                         .for_each(|(set, more)| *set |= more);
                 }
                 self.block(then)?;
-                let after_then = std::mem::replace(&mut self.set, before);
+                let after_then = std::mem::replace(&mut self.init, before);
                 let implied_then = std::mem::replace(&mut self.implied, implied);
                 self.block(orelse)?;
-                let after_else = self.set.take();
+                let after_else = self.init.take();
                 // What was implied still is, if neither side set the flag.
-                self.implied.retain(|(flag, _)| {
-                    let mut kept = implied_then.iter();
-                    kept.any(|(other, _)| other == flag)
-                });
+                self.implied
+                    .retain(|(flag, _)| implied_then.iter().any(|(other, _)| other == flag));
                 // If the flag is true now, it was then too, so `then` ran.
-                if let (Some(flag), true, Some(set)) = (flag, orelse.is_empty(), &after_then)
+                if orelse.is_empty()
+                    && let (Some(flag), InitState::Reachable(set)) = (flag, &after_then)
                     && let Local::Scalar(_) = self.local(flag)?
                 {
                     self.implied.retain(|(other, _)| *other != flag);
                     self.implied.push((flag, set.clone()));
                 }
-                self.set = join(after_then, after_else);
+                self.init = after_then.join(after_else);
                 Ok(())
             }
             Stmt::Loop(body) => {
                 // Going around again only sets more, so once through is enough.
                 // But it can also change a flag.
                 self.implied.clear();
-                self.loops.push(None);
+                self.loops.push(InitState::Unreachable);
                 self.block(body)?;
                 self.implied.clear();
-                self.set = self.loops.pop().ok_or("a loop ends twice")?;
+                self.init = self.loops.pop().ok_or("a loop ends twice")?;
                 Ok(())
             }
             Stmt::Break => {
-                let set = self.set.take();
+                let init = self.init.take();
                 let end = self.loops.last_mut().ok_or("a `break` is in no loop")?;
-                *end = join(end.take(), set);
+                *end = end.take().join(init);
                 Ok(())
             }
             Stmt::Continue => {
-                self.set = None;
+                self.init = InitState::Unreachable;
                 self.loops.last().ok_or("a `continue` is in no loop")?;
                 Ok(())
             }
             Stmt::Return(value) => {
                 match (value, self.function.result) {
-                    (Some(value), Some(result)) => self.typed(value, result)?,
+                    (Some(value), Some(result)) => self.expect_type(value, result)?,
                     (None, None) => {}
                     (value, result) => {
                         let found = value.as_ref().map(|value| value.ty);
                         return Err(format!("it returns {found:?}, not {result:?}"));
                     }
                 }
-                self.set = None;
+                self.init = InitState::Unreachable;
                 Ok(())
             }
             Stmt::Note(note) => match note {
@@ -247,14 +261,14 @@ impl<'db> Checker<'_, 'db> {
                         return Err(format!("local {view} is no view"));
                     }
                     self.local(view + 1)?;
-                    self.is_set(*view)?;
-                    self.is_set(view + 1)
+                    self.check_initialized(*view)?;
+                    self.check_initialized(view + 1)
                 }
                 Note::Exclusive { to, .. } => {
                     if self.local(*to)? != Local::Pointer {
                         return Err(format!("local {to} is no pointer"));
                     }
-                    self.is_set(*to)
+                    self.check_initialized(*to)
                 }
                 Note::Changed { at, size } | Note::Moved { at, size } => {
                     self.place(at, (*size).into())
@@ -263,12 +277,12 @@ impl<'db> Checker<'_, 'db> {
         }
     }
 
-    /// Checks that a `ty` can be written to `place`, which it then holds.
-    fn write(&mut self, place: &Place, ty: Scalar) -> Check {
+    /// Verifies that a `ty` can be written to `place` and marks it initialized.
+    fn write(&mut self, place: &Place, ty: Scalar) -> CheckResult {
         let Local::Scalar(own) = self.local(place.local)? else {
             return self.place(place, ty.bytes().into());
         };
-        self.whole(place)?;
+        self.check_whole_scalar(place)?;
         if own != ty {
             return Err(format!("local {} is {own:?}, not {ty:?}", place.local));
         }
@@ -276,22 +290,22 @@ impl<'db> Checker<'_, 'db> {
         Ok(())
     }
 
-    /// Checks that `place` is all of a scalar local.
-    fn whole(&self, place: &Place) -> Check {
-        if place.offset != 0 || !place.indices.is_empty() {
+    /// Verifies that `place` refers to an entire scalar local without offset/indices.
+    fn check_whole_scalar(&self, place: &Place) -> CheckResult {
+        if !place.is_direct_local() {
             return Err(format!("part of scalar local {}", place.local));
         }
         Ok(())
     }
 
-    /// Checks a place in memory of which `size` bytes are used.
-    fn place(&self, place: &Place, size: u64) -> Check {
+    /// Verifies a memory access of `size` bytes at `place`.
+    fn place(&self, place: &Place, size: u64) -> CheckResult {
         let local = place.local;
         let room = match self.local(local)? {
             Local::Scalar(_) => return Err(format!("scalar local {local} is not in memory")),
             Local::Memory { size, .. } => Some(size),
             Local::Pointer => {
-                self.is_set(local)?;
+                self.check_initialized(local)?;
                 match self.function.borrows.get(local as usize) {
                     Some(
                         Borrow::Shared(size)
@@ -306,16 +320,18 @@ impl<'db> Checker<'_, 'db> {
         // The furthest that the first byte can be, unless only running says.
         let mut furthest = Some(u64::from(place.offset));
         for index in &place.indices {
-            self.int(&index.index)?;
-            let mut most = constant(&index.index);
+            self.check_int(&index.index)?;
+            let mut most = const_u64(&index.index);
             if let Some(len) = &index.len {
-                self.int(len)?;
+                self.check_int(len)?;
                 if len.ty != index.index.ty {
-                    let (index, len) = (index.index.ty, len.ty);
-                    return Err(format!("an index is {index:?}, and its limit {len:?}"));
+                    let (index_ty, len_ty) = (index.index.ty, len.ty);
+                    return Err(format!(
+                        "an index is {index_ty:?}, and its limit {len_ty:?}"
+                    ));
                 }
                 // One that is out of range traps.
-                most = match (most, constant(len)) {
+                most = match (most, const_u64(len)) {
                     (Some(index), Some(len)) if index >= len => return Ok(()),
                     (Some(index), _) => Some(index),
                     (None, Some(0)) => return Ok(()),
@@ -336,26 +352,27 @@ impl<'db> Checker<'_, 'db> {
         Ok(())
     }
 
-    fn int(&self, e: &Expr) -> Check {
+    fn check_int(&self, e: &Expr) -> CheckResult {
         self.expr(e)?;
         match e.ty {
             Scalar::Int(_) => Ok(()),
-            ty => Err(format!("an integer is {ty:?}")),
+            ty => Err(format!("expected integer scalar, found {ty:?}")),
         }
     }
 
-    fn typed(&self, e: &Expr, ty: Scalar) -> Check {
+    fn expect_type(&self, e: &Expr, ty: Scalar) -> CheckResult {
         self.expr(e)?;
         if e.ty != ty {
-            return Err(format!("a value is {:?}, not {ty:?}", e.ty));
+            return Err(format!("expected {ty:?}, found {:?}", e.ty));
         }
         Ok(())
     }
 
-    fn expr(&self, e: &Expr) -> Check {
-        let is = |right: bool| {
-            let wrong = || format!("{:?} cannot be {:?}", e.kind, e.ty);
-            right.then_some(()).ok_or_else(wrong)
+    fn expr(&self, e: &Expr) -> CheckResult {
+        let ensure = |valid: bool| {
+            valid
+                .then_some(())
+                .ok_or_else(|| format!("{:?} cannot be {:?}", e.kind, e.ty))
         };
         let (int, float) = (
             matches!(e.ty, Scalar::Int(_)),
@@ -363,43 +380,43 @@ impl<'db> Checker<'_, 'db> {
         );
         match &*e.kind {
             ExprKind::Int(value) => match e.ty {
-                Scalar::Int(ty) => is(ty.contains(*value)),
-                ty => is(ty == Scalar::Address && *value == 0),
+                Scalar::Int(ty) => ensure(ty.contains(*value)),
+                ty => ensure(ty == Scalar::Address && *value == 0),
             },
-            ExprKind::Float(_) => is(float),
-            ExprKind::Bool(_) => is(e.ty == Scalar::Bool),
+            ExprKind::Float(_) => ensure(float),
+            ExprKind::Bool(_) => ensure(e.ty == Scalar::Bool),
             ExprKind::Load(place) => match self.local(place.local)? {
                 Local::Scalar(ty) => {
-                    self.whole(place)?;
-                    self.is_set(place.local)?;
-                    is(e.ty == ty)
+                    self.check_whole_scalar(place)?;
+                    self.check_initialized(place.local)?;
+                    ensure(e.ty == ty)
                 }
                 _ => self.place(place, e.ty.bytes().into()),
             },
             ExprKind::Address(place) => {
                 self.place(place, 0)?;
-                is(e.ty == Scalar::Address)
+                ensure(e.ty == Scalar::Address)
             }
-            ExprKind::Data(bytes) => is(e.ty == Scalar::Address && !bytes.is_empty()),
+            ExprKind::Data(bytes) => ensure(e.ty == Scalar::Address && !bytes.is_empty()),
             ExprKind::NotNull(local) => {
                 if self.local(*local)? != Local::Pointer {
                     return Err(format!("local {local} is no pointer"));
                 }
-                self.is_set(*local)?;
-                is(e.ty == Scalar::Bool)
+                self.check_initialized(*local)?;
+                ensure(e.ty == Scalar::Bool)
             }
             ExprKind::Neg(a) => {
-                self.typed(a, e.ty)?;
-                is(int || float)
+                self.expect_type(a, e.ty)?;
+                ensure(int || float)
             }
             ExprKind::Not(a) => {
-                self.typed(a, Scalar::Bool)?;
-                is(e.ty == Scalar::Bool)
+                self.expect_type(a, Scalar::Bool)?;
+                ensure(e.ty == Scalar::Bool)
             }
             ExprKind::Binary(op, a, b) => {
-                self.typed(a, e.ty)?;
-                self.typed(b, e.ty)?;
-                is(match op {
+                self.expect_type(a, e.ty)?;
+                self.expect_type(b, e.ty)?;
+                ensure(match op {
                     Op::Add | Op::Sub | Op::Mul => int || float,
                     Op::Div | Op::Min | Op::Max => float,
                     Op::FloorDiv | Op::Mod | Op::Shl | Op::Shr => int,
@@ -408,34 +425,34 @@ impl<'db> Checker<'_, 'db> {
             }
             ExprKind::Compare(_, a, b) => {
                 self.expr(a)?;
-                self.typed(b, a.ty)?;
-                is(e.ty == Scalar::Bool)
+                self.expect_type(b, a.ty)?;
+                ensure(e.ty == Scalar::Bool)
             }
             ExprKind::And(a, b) | ExprKind::Or(a, b) => {
-                self.typed(a, Scalar::Bool)?;
-                self.typed(b, Scalar::Bool)?;
-                is(e.ty == Scalar::Bool)
+                self.expect_type(a, Scalar::Bool)?;
+                self.expect_type(b, Scalar::Bool)?;
+                ensure(e.ty == Scalar::Bool)
             }
             ExprKind::If(test, a, b) => {
-                self.typed(test, Scalar::Bool)?;
-                self.typed(a, e.ty)?;
-                self.typed(b, e.ty)
+                self.expect_type(test, Scalar::Bool)?;
+                self.expect_type(a, e.ty)?;
+                self.expect_type(b, e.ty)
             }
             ExprKind::Convert(a) => {
                 self.expr(a)?;
-                is((int || float) && a.ty != Scalar::Address)
+                ensure((int || float) && a.ty != Scalar::Address)
             }
             ExprKind::Sqrt(a) => {
-                self.typed(a, e.ty)?;
-                is(float)
+                self.expect_type(a, e.ty)?;
+                ensure(float)
             }
         }
     }
 
-    fn call(&mut self, to: Option<&Place>, callee: Callee<'db>, args: &[Arg]) -> Check {
-        let mut given = Vec::new();
+    fn call(&mut self, to: Option<&Place>, callee: Callee<'db>, args: &[Arg]) -> CheckResult {
+        let mut actual_args = Vec::with_capacity(args.len());
         for arg in args {
-            given.push(match arg {
+            actual_args.push(match arg {
                 Arg::Value(value) => {
                     self.expr(value)?;
                     value.ty
@@ -450,7 +467,7 @@ impl<'db> Checker<'_, 'db> {
                 }
                 Arg::Pointer(local) => {
                     match self.local(*local)? {
-                        Local::Pointer => self.is_set(*local)?,
+                        Local::Pointer => self.check_initialized(*local)?,
                         other => return Err(format!("it passes on local {local}, {other:?}")),
                     }
                     Scalar::Address
@@ -463,28 +480,32 @@ impl<'db> Checker<'_, 'db> {
         let Callee::Def(instance) = callee else {
             return self.receive(to, None);
         };
-        let callee = &lower(self.db, instance).function;
-        let takes = callee.locals[..callee.params]
+        let target_fn = &lower(self.db, instance).function;
+        let expected_all: Vec<_> = target_fn.locals[..target_fn.param_count]
             .iter()
             .map(|local| match local {
                 Local::Scalar(ty) => *ty,
                 _ => Scalar::Address,
-            });
-        let mut takes: Vec<_> = takes.collect();
+            })
+            .collect();
         // Where to write the result comes first.
-        if callee.result.is_none() && to.is_some() {
-            takes.splice(..takes.len().min(1), []);
-        }
-        if takes != given {
+        let expected_args = if target_fn.result.is_none() && to.is_some() {
+            expected_all.get(1..).unwrap_or(&[])
+        } else {
+            &expected_all
+        };
+        if expected_args != actual_args {
             let name = instance.display(self.db);
-            return Err(format!("`{name}` takes {takes:?}, not {given:?}"));
+            return Err(format!(
+                "`{name}` takes {expected_args:?}, not {actual_args:?}"
+            ));
         }
-        self.receive(to, callee.result)
+        self.receive(to, target_fn.result)
     }
 
     /// Checks where a call leaves its result, whose type is known if it is a
     /// scalar that dialect code returns.
-    fn receive(&mut self, to: Option<&Place>, result: Option<Scalar>) -> Check {
+    fn receive(&mut self, to: Option<&Place>, result: Option<Scalar>) -> CheckResult {
         match (to, result) {
             (None, _) => Ok(()),
             (Some(to), Some(result)) => self.write(to, result),
@@ -496,8 +517,8 @@ impl<'db> Checker<'_, 'db> {
     }
 }
 
-/// What `e` is, if that is a constant that counts something.
-fn constant(e: &Expr) -> Option<u64> {
+/// Returns `e`'s constant unsigned value if it is a non-negative integer literal.
+fn const_u64(e: &Expr) -> Option<u64> {
     match &*e.kind {
         ExprKind::Int(value) => u64::try_from(*value).ok(),
         _ => None,
@@ -544,7 +565,7 @@ mod tests {
     const LEN: u32 = 6;
     const LAST: u32 = 7;
 
-    fn run(body: Vec<Stmt<'_>>) -> Check {
+    fn run(body: Vec<Stmt<'_>>) -> CheckResult {
         let compiler = Compiler::default();
         let locals = vec![
             Local::Pointer,
@@ -558,7 +579,7 @@ mod tests {
         ];
         let function = Function {
             locals,
-            params: 2,
+            param_count: 2,
             borrows: vec![Borrow::Shared(8), Borrow::None],
             result: Some(I32),
             body,
@@ -597,7 +618,7 @@ mod tests {
     fn copy(from: u32) -> Stmt<'static> {
         Stmt::Copy {
             to: Place::local(BYTES),
-            from: Place::local(BYTES).at(from),
+            from: Place::local(BYTES).offset_by(from),
             size: 8,
         }
     }
@@ -624,7 +645,7 @@ mod tests {
         let compiler = Compiler::default();
         let mut function = Function {
             locals: vec![Local::Scalar(I32)],
-            params: 1,
+            param_count: 1,
             borrows: vec![Borrow::None],
             result: None,
             body: Vec::new(),
@@ -632,7 +653,7 @@ mod tests {
         assert_eq!(check(&compiler.db, &function), Ok(()));
         function.borrows.push(Borrow::None);
         assert!(check(&compiler.db, &function).is_err());
-        function.params = 2;
+        function.param_count = 2;
         assert!(check(&compiler.db, &function).is_err());
     }
 
@@ -713,9 +734,12 @@ mod tests {
             (vec![give(load(I32, Place::local(POINTER)))], "read before"),
             // Types.
             (vec![set(N, test()), give(int(0))], "not Bool"),
-            (vec![give(test())], "not Int"),
+            (vec![give(test())], "expected Int"),
             (vec![give(int(1 << 40))], "cannot be"),
-            (vec![when(int(1), Vec::new()), give(int(0))], "not Bool"),
+            (
+                vec![when(int(1), Vec::new()), give(int(0))],
+                "expected Bool",
+            ),
             (
                 vec![Stmt::Point {
                     to: POINTER,
@@ -751,7 +775,10 @@ mod tests {
                 "4 bytes at 20",
             ),
             (
-                vec![set(N, int(1)), give(load(I32, Place::local(N).at(4)))],
+                vec![
+                    set(N, int(1)),
+                    give(load(I32, Place::local(N).offset_by(4))),
+                ],
                 "part of scalar",
             ),
             (vec![copy(4), give(int(0))], "overlaps"),

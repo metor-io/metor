@@ -180,11 +180,11 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         def: Def<'db>,
         args: &[Value],
     ) -> Result<Option<Value>, Stop> {
-        if args.len() != function.params {
+        if args.len() != function.param_count {
             return Err(Stop::Fault(format!(
                 "call passed {} arguments, expected {}",
                 args.len(),
-                function.params
+                function.param_count
             )));
         }
         let mut held = Vec::new();
@@ -228,13 +228,18 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         frame_size: &mut u32,
     ) -> Result<Option<Value>, Stop> {
         let mut values = Vec::with_capacity(function.locals.len());
-        let mut initialized = vec![true; function.params];
-        initialized.reserve(function.locals.len().saturating_sub(function.params));
+        let mut initialized = vec![true; function.param_count];
+        initialized.reserve(function.locals.len().saturating_sub(function.param_count));
         for (i, borrow) in function.borrows.iter().enumerate() {
             let len = args.get(i + 1).map_or(0, |len| len.raw.addr);
             values.push(self.enter_borrow(*borrow, args[i], len, held)?);
         }
-        for (i, local) in function.locals.iter().enumerate().skip(function.params) {
+        for (i, local) in function
+            .locals
+            .iter()
+            .enumerate()
+            .skip(function.param_count)
+        {
             let (val, init) = match local {
                 Local::Scalar(scalar) => (Value::new(scalar.bits(), 0), false),
                 Local::Pointer => (Value::new(ADDRESS, 0), false),
