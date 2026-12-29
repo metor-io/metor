@@ -394,3 +394,24 @@ def f(v: Vec3) -> i32:
         "division by zero at N=3 must trap at runtime"
     );
 }
+
+/// The version of `C` for `f64` lacks what `B` has.
+#[test]
+fn a_base_can_be_refused_at_one_type() {
+    let source = "
+type Items = FixedList[i32, Literal[2]]
+
+@dataclass
+class B[T: (Items, u8)]:
+    y: T
+    z: T
+
+@derive(Copy)
+@dataclass
+class C[T: (Items, f64)](B[T]):
+    x: T
+";
+    let errors = errors(source);
+    let refused = "`B` works on `FixedList[i32, Literal[2]]` or `u8`, not on `f64`";
+    assert_eq!(errors, [format!("11: {refused}")]);
+}

@@ -1575,13 +1575,18 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
             error(field.span, message);
         }
     }
-    // One version of a generic class that is Copy is enough.
-    let never_copy = |field: usize| {
+    // One version of a generic class that is Copy is enough. A version whose
+    // base is refused lacks its fields, and that is reported already.
+    let never_copy = |name: &str| {
         let mut all = checked_as(db, def).iter();
-        all.all(|of| !could_copy(db, &self::class(db, *of).fields[field].ty))
+        all.all(|of| {
+            let mut fields = self::class(db, *of).fields.iter();
+            let field = fields.find(|field| field.name == name);
+            field.is_some_and(|field| !could_copy(db, &field.ty))
+        })
     };
-    for (i, field) in class.fields.iter().enumerate() {
-        if class.copy && never_copy(i) {
+    for field in &class.fields {
+        if class.copy && never_copy(&field.name) {
             let message = format!("`{}.{}` is not Copy", def.name(db), field.name);
             error(copy.unwrap_or_default(), message);
         }
