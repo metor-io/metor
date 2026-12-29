@@ -915,9 +915,7 @@ impl<'db> Lower<'db> {
         let ExprKind::Call(func, args) = &iter.kind else {
             return None;
         };
-        let is_builtin = matches!(&func.kind, ExprKind::Name(found) if found == name)
-            && crate::db::resolve(self.db, self.file, name.into()).is_none();
-        is_builtin.then_some(&args[..])
+        self.is_builtin(func, name).then_some(&args[..])
     }
 
     /// Views what a loop goes over, and gives the type of its elements.

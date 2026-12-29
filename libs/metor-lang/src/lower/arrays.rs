@@ -638,9 +638,7 @@ impl<'db> Lower<'db> {
             _ if is_list(e) => true,
             ExprKind::Neg(inner) => self.is_filler(inner),
             ExprKind::Call(func, _) => {
-                matches!(&func.kind, ExprKind::Name(name)
-                    if matches!(name.as_str(), "eye" | "zeros")
-                        && resolve(self.db, self.file, name.clone()).is_none())
+                self.is_builtin(func, "eye") || self.is_builtin(func, "zeros")
             }
             _ => false,
         }

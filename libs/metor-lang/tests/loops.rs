@@ -386,6 +386,22 @@ fn bad_loops_are_refused() {
             "expected `usize`, found `i64`",
         ),
         ("t = (1, 2)\n    x = t[-3]", "this one has 2 parts"),
+        (
+            "range = 1\n    for i in range(3): pass",
+            "`range` is a variable, not a function",
+        ),
+        (
+            "zip = 1\n    for x in zip([1], [2]): pass",
+            "`zip` is a variable, not a function",
+        ),
+        (
+            "enumerate = 1\n    for x in enumerate([1]): pass",
+            "`enumerate` is a variable, not a function",
+        ),
+        (
+            "eye = 1\n    x: Mat3 = 2.0 * eye()",
+            "`eye` is a variable, not a function",
+        ),
         ("x: i32\n    y = x", "`x` may not have a value here"),
         (
             "x: i32\n    if True == False:\n        x = 1\n    y = x",
