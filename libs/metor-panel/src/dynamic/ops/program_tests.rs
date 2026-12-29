@@ -1,10 +1,9 @@
-//! Runtime tests for compiled streaming systems.
+//! Runtime tests for compiled expressions.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use metor_db::{ComponentSchema, DB};
-use metor_expr::Ty;
 use metor_proto::types::{ComponentId, PrimType, Timestamp};
 
 use super::program::{self, Compiled, DEFAULT_FUEL};
@@ -75,11 +74,11 @@ impl Bench {
         ops::db_source::from_db(&self.db, self.id(name)).unwrap()
     }
 
-    pub(super) fn compile(&self, source: &str) -> Arc<Compiled> {
+    pub(super) fn compile(&self, text: &str) -> Arc<Compiled> {
         let resolver = DbResolver::snapshot(&self.db);
-        match Compiled::module(source, &resolver) {
+        match Compiled::expression(text, &resolver) {
             Ok(compiled) => Arc::new(compiled),
-            Err(diags) => panic!("expected {source:?} to compile, got:\n{diags}"),
+            Err(diags) => panic!("expected {text:?} to compile, got:\n{diags}"),
         }
     }
 }
@@ -116,32 +115,46 @@ pub(super) async fn settle() {
     stellarator::sleep(Duration::from_millis(5)).await;
 }
 
-/// Build one system over db-backed ports, in the manifest's port order.
-pub(super) fn wire(bench: &Bench, compiled: &Arc<Compiled>, index: usize) -> program::System {
-    let ports: Vec<program::PortSource> = compiled.manifest.systems[index]
-        .inputs
-        .iter()
-        .map(|port| match &port.bindings[0] {
-            metor_expr::Binding::Component(path) => program::PortSource::live(bench.source(path)),
-            other => panic!("this helper wires components, not {other:?}"),
-        })
-        .collect();
-    program::system(compiled, index, ports, DEFAULT_FUEL).unwrap()
+/// Start an expression over inputs that have said nothing yet.
+pub(super) fn wire(bench: &Bench, compiled: &Arc<Compiled>) -> program::Evaluator {
+    let inputs = compiled.program.inputs.iter();
+    let sources = inputs.map(|input| program::InputSource::live(bench.source(&input.path)));
+    program::spawn(compiled, sources.collect(), DEFAULT_FUEL).unwrap()
+}
+
+/// Start an expression as the panel does, from what its inputs last said.
+fn wire_seeded(bench: &Bench, compiled: &Arc<Compiled>) -> program::Evaluator {
+    let inputs = compiled.program.inputs.iter();
+    let sources = inputs.map(|input| program::InputSource {
+        node: bench.source(&input.path),
+        seed: program::latest_sample(&bench.db, input.id),
+    });
+    program::spawn(compiled, sources.collect(), DEFAULT_FUEL).unwrap()
+}
+
+/// Wait for an expression to stop, and say why.
+async fn fault(evaluator: &program::Evaluator) -> String {
+    for _ in 0..200 {
+        if let Some(fault) = evaluator.health.fault() {
+            return fault;
+        }
+        settle().await;
+    }
+    panic!("the expression never faulted");
 }
 
 #[stellarator::test]
 async fn an_expression_publishes_what_it_computes() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("scaled = wheels.rpm * 2.0 + 1.0\n");
-    let system = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let compiled = bench.compile("wheels.rpm * 2.0 + 1.0");
+    let evaluator = wire(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     for step in 0..4 {
         bench.push("wheels.rpm", step + 1, &[f64::from(step as i32)]);
     }
     assert_eq!(take(&mut out, 4).await, vec![1.0, 3.0, 5.0, 7.0]);
-    assert_eq!(system.health.fault(), None);
+    assert_eq!(evaluator.health.fault(), None);
 }
 
 /// A component's own element type is not the language's. Everything numeric
@@ -153,10 +166,9 @@ async fn narrower_components_widen_on_the_way_in() {
         ("sensor.temp", PrimType::F32, &[]),
         ("counter.ticks", PrimType::I32, &[]),
     ]);
-    let compiled = bench.compile("total = sensor.temp + counter.ticks\n");
-    let system = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let compiled = bench.compile("sensor.temp + counter.ticks");
+    let evaluator = wire(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     bench.push("counter.ticks", 1, &[10.0]);
     settle().await;
@@ -164,20 +176,17 @@ async fn narrower_components_widen_on_the_way_in() {
     assert_eq!(take(&mut out, 1).await, vec![10.5]);
 }
 
-/// The run rule: fire on the driving input, read the latest of the rest, and
+/// The run rule: fire on the first input, read the latest of the rest, and
 /// skip the cycle while anything else has never published.
 #[stellarator::test]
-async fn a_system_fires_on_its_driving_input_and_holds_the_rest() {
+async fn an_expression_fires_on_its_first_input_and_holds_the_rest() {
     let bench = Bench::new(&[
         ("adcs.rate", PrimType::F64, &[]),
         ("wheels.rpm", PrimType::F64, &[]),
     ]);
-    let compiled = bench.compile(
-        "@system(\"adcs.rate\", \"wheels.rpm\")\ndef both(rate, rpm) -> f64:\n    return rate * 100.0 + rpm\n",
-    );
-    let system = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let compiled = bench.compile("adcs.rate * 100.0 + wheels.rpm");
+    let evaluator = wire(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     // `wheels.rpm` has never published, so these are skipped rather than
     // evaluated against a zero nobody wrote.
@@ -198,82 +207,66 @@ async fn a_system_fires_on_its_driving_input_and_holds_the_rest() {
     assert_eq!(take(&mut out, 1).await, vec![509.0]);
 }
 
-/// The output frame is several fields of several types, and each becomes an
-/// ordinary value node with the schema it really has.
+/// A result keeps the type it has, unlike an input.
 #[stellarator::test]
-async fn every_output_field_becomes_its_own_node() {
-    let bench = Bench::new(&[("imu.omega", PrimType::F64, &[3])]);
-    let compiled = bench.compile(
-        "class Omega(Frame):\n\
-         \x20   omega: Tensor[f64, 3]\n\
-         \n\
-         class Rate(Frame):\n\
-         \x20   magnitude: f64\n\
-         \x20   spinning: bool\n\
-         \n\
-         @system(bind={\"o\": \"imu\"})\n\
-         def rate(o: Omega) -> Rate:\n\
-         \x20   return Rate(magnitude=o.omega @ o.omega, spinning=o.omega[0] > 0.5)\n",
-    );
-    let system = &compiled.manifest.systems[0];
-    assert_eq!(system.publishes, vec!["rate.magnitude", "rate.spinning"]);
-    assert_eq!(system.output.fields[0].ty, Ty::F64);
-    assert_eq!(system.output.fields[1].ty, Ty::Bool);
-
-    let running = wire(&bench, &compiled, 0);
-    let magnitude = program::field(&compiled, 0, 0, running.node.clone()).unwrap();
-    let spinning = program::field(&compiled, 0, 1, running.node.clone()).unwrap();
-    assert_eq!(
-        spinning.value_type().schema().unwrap(),
-        &ComponentSchema::new(PrimType::Bool, &[][..])
-    );
-
-    let mut flags = watch(&spinning);
-    let mut out = watch(&magnitude);
-    bench.push("imu.omega", 1, &[1.0, 2.0, 3.0]);
-    assert_eq!(take(&mut out, 1).await, vec![14.0]);
-    let grant = flags.next().await;
-    assert_eq!(grant.sample_at(0).1, &[1u8]);
+async fn a_result_has_the_type_it_computes() {
+    for (text, prim, bytes) in [
+        ("rpm > 2.0", PrimType::Bool, &[1u8][..]),
+        ("i64(rpm) - 5", PrimType::I64, &(-2i64).to_le_bytes()),
+        ("i32(rpm)", PrimType::I32, &3i32.to_le_bytes()),
+        ("i16(rpm) - 5", PrimType::I16, &(-2i16).to_le_bytes()),
+        ("u8(rpm)", PrimType::U8, &[3]),
+        ("f32(rpm)", PrimType::F32, &3f32.to_le_bytes()),
+        (
+            "now() if rpm > 0.0 else now()",
+            PrimType::I64,
+            &7i64.to_le_bytes(),
+        ),
+    ] {
+        let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
+        let evaluator = wire(&bench, &bench.compile(text));
+        assert_eq!(
+            evaluator.node.schema(),
+            &ComponentSchema::new(prim, &[][..]),
+            "{text}"
+        );
+        let mut out = watch(&evaluator.node);
+        bench.push("wheels.rpm", 7, &[3.0]);
+        let grant = out.next().await;
+        assert_eq!(grant.sample_at(0).1, bytes, "{text}");
+    }
 }
 
-/// An output field is a value node like any other, so publishing it is the
-/// existing `persist` and nothing new.
+/// What an expression computes is a node like any other, so publishing it is
+/// the existing `persist` and nothing new.
 #[stellarator::test]
-async fn an_output_field_persists_as_a_real_component() {
+async fn a_result_persists_as_a_real_component() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("doubled = wheels.rpm * 2.0\n");
-    let running = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, running.node.clone()).unwrap();
-    let name = compiled.manifest.systems[0].publishes[0].clone();
-    let published = ops::persist::persist(&bench.db, name.clone(), field).unwrap();
+    let running = wire(&bench, &bench.compile("wheels.rpm * 2.0"));
+    let published =
+        ops::persist::persist(&bench.db, "doubled".to_string(), running.node.clone()).unwrap();
     let mut out = watch(&published);
 
     bench.push("wheels.rpm", 1, &[21.0]);
     assert_eq!(take(&mut out, 1).await, vec![42.0]);
+    let component = bench.id("doubled");
     assert!(
         bench
             .db
-            .with_state(|s| s.get_component(bench.id(&name)).is_some())
+            .with_state(|s| s.get_component(component).is_some())
     );
 }
 
-/// A runaway loop burns its grant and the system parks — it does not stall the
-/// panel, and it does not take anything else down with it.
+/// Too much work burns the grant and the expression parks — it does not stall
+/// the panel, and it does not take anything else down with it.
 #[stellarator::test]
-async fn a_runaway_body_parks_the_system() {
+async fn too_much_work_parks_the_expression() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile(
-        "@system(\"wheels.rpm\")\ndef spin(rpm) -> f64:\n    x = rpm\n    while True:\n        x = x + 1.0\n    return x\n",
-    );
-    let system = wire(&bench, &compiled, 0);
+    let compiled = bench.compile("mean(wheels.rpm, 1000)");
+    let source = program::InputSource::live(bench.source("wheels.rpm"));
+    let evaluator = program::spawn(&compiled, vec![source], 1_000).unwrap();
     bench.push("wheels.rpm", 1, &[1.0]);
-    for _ in 0..200 {
-        if system.health.fault().is_some() {
-            break;
-        }
-        settle().await;
-    }
-    let fault = system.health.fault().expect("a runaway body must park");
+    let fault = fault(&evaluator).await;
     assert!(fault.contains("fuel"), "{fault}");
 
     // Its inputs keep being read, so nothing upstream backs up behind it.
@@ -283,51 +276,34 @@ async fn a_runaway_body_parks_the_system() {
     settle().await;
 }
 
-/// An edit to one system leaves the others' identities alone, which is what
-/// makes "rebuild only what changed" a property rather than an intention.
+/// Expressions share a node, and keep their history, when they compute the
+/// same thing over the same inputs.
 #[stellarator::test]
-async fn an_edit_only_changes_the_system_it_touched() {
-    let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let before = bench.compile("a = wheels.rpm * 2.0\nb = wheels.rpm * 3.0\n");
-    let after = bench.compile("a = wheels.rpm * 2.0\nb = wheels.rpm * 4.0\n");
-    let port = vec![bench.source("wheels.rpm").id()];
-    assert_eq!(before.system_hash(0, &port), after.system_hash(0, &port));
-    assert_ne!(before.system_hash(1, &port), after.system_hash(1, &port));
-}
-
-#[stellarator::test]
-async fn editing_a_helper_changes_each_dependent_system() {
-    let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let before =
-        bench.compile("def gain(x: f64) -> f64:\n    return x * 2.0\n\nout = gain(wheels.rpm)\n");
-    let after =
-        bench.compile("def gain(x: f64) -> f64:\n    return x * 3.0\n\nout = gain(wheels.rpm)\n");
-    let port = vec![bench.source("wheels.rpm").id()];
-    assert_ne!(before.system_hash(0, &port), after.system_hash(0, &port));
-}
-
-#[stellarator::test]
-async fn source_positions_and_canvas_layout_do_not_change_system_identity() {
-    let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let before = bench.compile("# short\nout = wheels.rpm * 2.0  # @node(x=1, y=2)\n");
-    let after = bench
-        .compile("# a longer unrelated comment\nout = wheels.rpm * 2.0  # @node(x=30, y=40)\n");
-    let port = vec![bench.source("wheels.rpm").id()];
-    assert_eq!(before.system_hash(0, &port), after.system_hash(0, &port));
+async fn identity_is_what_is_computed() {
+    let bench = Bench::new(&[
+        ("wheels.rpm", PrimType::F64, &[]),
+        ("motor.speed", PrimType::F64, &[]),
+    ]);
+    let id = |text: &str, input: &str| bench.compile(text).id(&[bench.source(input).id()]);
+    let double = id("wheels.rpm * 2.0", "wheels.rpm");
+    // However much of the path was typed.
+    assert_eq!(double, id("rpm * 2.0", "wheels.rpm"));
+    assert_ne!(double, id("rpm * 3.0", "wheels.rpm"));
+    assert_ne!(double, id("speed * 2.0", "motor.speed"));
 }
 
 /// A channel that has published and gone quiet must still show its value.
 ///
-/// A disruptor reader begins at the write head, so without seeding, a system
+/// A disruptor reader begins at the write head, so without seeding, one
 /// over a slow channel waits for a sample that may be minutes off and the plot
 /// of it looks broken rather than idle. The host hands the last committed
-/// sample in, and the system fires from it once.
+/// sample in, and the expression computes from it once.
 #[stellarator::test]
 async fn a_quiet_channel_still_yields_its_current_value() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("scaled = wheels.rpm * 2.0\n");
+    let compiled = bench.compile("wheels.rpm * 2.0");
 
-    // Everything this channel will ever say, said before the system exists.
+    // Everything this channel will ever say, said before the expression exists.
     bench.push("wheels.rpm", 1, &[21.0]);
     stellarator::sleep(Duration::from_millis(20)).await;
 
@@ -338,51 +314,26 @@ async fn a_quiet_channel_still_yields_its_current_value() {
         "the component must have history to seed from"
     );
 
-    let system = program::system(
-        &compiled,
-        0,
-        vec![program::PortSource {
-            node: bench.source("wheels.rpm"),
-            seed,
-        }],
-        DEFAULT_FUEL,
-    )
-    .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let evaluator = wire_seeded(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     // Nothing more is ever pushed, and a value arrives anyway.
     assert_eq!(take(&mut out, 1).await, vec![42.0]);
 }
 
 #[stellarator::test]
-async fn a_fault_in_the_opening_sample_parks_the_system() {
+async fn a_fault_in_the_opening_sample_parks_the_expression() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("out = [1.0, 2.0][int(wheels.rpm)]\n");
+    let compiled = bench.compile("[1.0, 2.0][usize(wheels.rpm)]");
     bench.push("wheels.rpm", 1, &[2.0]);
     settle().await;
-    let id = bench.id("wheels.rpm");
-    let system = program::system(
-        &compiled,
-        0,
-        vec![program::PortSource {
-            node: bench.source("wheels.rpm"),
-            seed: program::latest_sample(&bench.db, id),
-        }],
-        DEFAULT_FUEL,
-    )
-    .unwrap();
-    for _ in 0..200 {
-        if system.health.fault().is_some() {
-            break;
-        }
-        settle().await;
-    }
-    assert!(system.health.fault().is_some());
+    let evaluator = wire_seeded(&bench, &compiled);
+    let fault = fault(&evaluator).await;
+    assert!(fault.contains("out of range"), "{fault}");
 }
 
-/// The same seeding, for an input the system merely holds: a system whose
-/// driving channel is live must not sit skipping cycles because a *second*
+/// The same seeding, for an input that is merely held: an expression whose
+/// first channel is live must not sit skipping cycles because a *second*
 /// channel published before it existed.
 #[stellarator::test]
 async fn a_held_input_is_seeded_from_what_it_already_published() {
@@ -390,24 +341,14 @@ async fn a_held_input_is_seeded_from_what_it_already_published() {
         ("adcs.rate", PrimType::F64, &[]),
         ("wheels.rpm", PrimType::F64, &[]),
     ]);
-    let compiled = bench.compile(
-        "@system(\"adcs.rate\", \"wheels.rpm\")\ndef both(rate, rpm) -> f64:\n    return rate * 100.0 + rpm\n",
-    );
+    let compiled = bench.compile("adcs.rate * 100.0 + wheels.rpm");
 
     // The held input speaks once, before anything is watching it.
     bench.push("wheels.rpm", 1, &[7.0]);
     stellarator::sleep(Duration::from_millis(20)).await;
 
-    let ports: Vec<program::PortSource> = ["adcs.rate", "wheels.rpm"]
-        .iter()
-        .map(|name| program::PortSource {
-            node: bench.source(name),
-            seed: program::latest_sample(&bench.db, bench.id(name)),
-        })
-        .collect();
-    let system = program::system(&compiled, 0, ports, DEFAULT_FUEL).unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let evaluator = wire_seeded(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     // Without the seed this cycle would be skipped as "rpm has never
     // published" and nothing would ever come out.
@@ -421,27 +362,16 @@ async fn a_held_input_is_seeded_from_what_it_already_published() {
 /// current value immediately AND keep following the channel afterwards. One
 /// point and then silence is the symptom this pins.
 #[stellarator::test]
-async fn a_seeded_system_keeps_following_its_input() {
+async fn a_seeded_expression_keeps_following_its_input() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("scaled = wheels.rpm + 1.0\n");
+    let compiled = bench.compile("wheels.rpm + 1.0");
 
     // History, before anything is watching.
     bench.push("wheels.rpm", 1, &[10.0]);
     stellarator::sleep(Duration::from_millis(20)).await;
 
-    let id = bench.id("wheels.rpm");
-    let system = program::system(
-        &compiled,
-        0,
-        vec![program::PortSource {
-            node: bench.source("wheels.rpm"),
-            seed: program::latest_sample(&bench.db, id),
-        }],
-        DEFAULT_FUEL,
-    )
-    .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let evaluator = wire_seeded(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     // The seed, then a live tail.
     for step in 2..=5 {
@@ -452,7 +382,7 @@ async fn a_seeded_system_keeps_following_its_input() {
         vec![11.0, 21.0, 31.0, 41.0, 51.0],
         "the seed must be followed by every later sample"
     );
-    assert_eq!(system.health.fault(), None);
+    assert_eq!(evaluator.health.fault(), None);
 }
 
 /// The same, through the whole panel path: the expression's own hidden
@@ -461,24 +391,14 @@ async fn a_seeded_system_keeps_following_its_input() {
 #[stellarator::test]
 async fn a_seeded_expression_accumulates_history() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("scaled = wheels.rpm + 1.0\n");
+    let compiled = bench.compile("wheels.rpm + 1.0");
 
     bench.push("wheels.rpm", 1, &[10.0]);
     stellarator::sleep(Duration::from_millis(20)).await;
 
-    let id = bench.id("wheels.rpm");
-    let system = program::system(
-        &compiled,
-        0,
-        vec![program::PortSource {
-            node: bench.source("wheels.rpm"),
-            seed: program::latest_sample(&bench.db, id),
-        }],
-        DEFAULT_FUEL,
-    )
-    .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let published = ops::persist::persist(&bench.db, "scaled".to_string(), field).unwrap();
+    let evaluator = wire_seeded(&bench, &compiled);
+    let published =
+        ops::persist::persist(&bench.db, "scaled".to_string(), evaluator.node.clone()).unwrap();
     let mut out = watch(&published);
 
     for step in 2..=5 {
@@ -510,43 +430,24 @@ async fn a_seeded_expression_accumulates_history() {
     );
 }
 
-/// A system feeding another system, tailing live.
+/// An expression over another one, tailing live.
 ///
-/// The downstream system reads what the upstream *publishes*, so this is the
-/// whole chain — system, field, persist, back through `from_db` into the next
-/// system — and every link has to keep following rather than stopping after
-/// the first sample.
+/// The downstream one reads what the upstream *publishes*, so this is the
+/// whole chain — evaluate, persist, back through `from_db` into the next — and
+/// every link has to keep following rather than stopping after the first
+/// sample.
 #[stellarator::test]
-async fn a_chain_of_systems_keeps_following_its_input() {
-    let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let compiled = bench.compile("doubled = wheels.rpm * 2.0\nplus = doubled + 1.0\n");
-    assert_eq!(compiled.manifest.systems.len(), 2);
+async fn a_chain_of_expressions_keeps_following_its_input() {
+    let bench = Bench::new(&[
+        ("wheels.rpm", PrimType::F64, &[]),
+        ("doubled", PrimType::F64, &[]),
+    ]);
+    let first = wire(&bench, &bench.compile("wheels.rpm * 2.0"));
+    let upstream =
+        ops::persist::persist(&bench.db, "doubled".to_string(), first.node.clone()).unwrap();
+    let second = wire(&bench, &bench.compile("doubled + 1.0"));
 
-    // Upstream, published so the downstream port can read it.
-    let first = wire(&bench, &compiled, 0);
-    let first_field = program::field(&compiled, 0, 0, first.node.clone()).unwrap();
-    let upstream = ops::persist::persist(
-        &bench.db,
-        compiled.manifest.systems[0].publishes[0].clone(),
-        first_field,
-    )
-    .unwrap();
-
-    // Downstream, reading the component the upstream just created.
-    let upstream_id = ComponentId::new(&compiled.manifest.systems[0].publishes[0]);
-    let second = program::system(
-        &compiled,
-        1,
-        vec![program::PortSource {
-            node: ops::db_source::from_db(&bench.db, upstream_id).unwrap(),
-            seed: program::latest_sample(&bench.db, upstream_id),
-        }],
-        DEFAULT_FUEL,
-    )
-    .unwrap();
-    let second_field = program::field(&compiled, 1, 0, second.node.clone()).unwrap();
-
-    let mut out = watch(&second_field);
+    let mut out = watch(&second.node);
     let mut mid = watch(&upstream);
     for step in 1..=4 {
         bench.push("wheels.rpm", step, &[f64::from(step as i32)]);
@@ -556,7 +457,7 @@ async fn a_chain_of_systems_keeps_following_its_input() {
     assert_eq!(
         take(&mut out, 4).await,
         vec![3.0, 5.0, 7.0, 9.0],
-        "the downstream system stopped following its producer"
+        "the downstream expression stopped following its producer"
     );
     assert_eq!(first.health.fault(), None);
     assert_eq!(second.health.fault(), None);
@@ -571,25 +472,16 @@ async fn a_chain_of_systems_keeps_following_its_input() {
 #[stellarator::test]
 async fn a_scalar_broadcasts_over_a_vector_component() {
     let bench = Bench::new(&[("xyz", PrimType::F64, &[3])]);
-    let compiled = bench.compile("out = xyz + 1.0\n");
+    let compiled = bench.compile("xyz + 1.0");
+    let evaluator = wire(&bench, &compiled);
     assert_eq!(
-        compiled.manifest.systems[0].output.fields[0].ty,
-        Ty::Tensor {
-            dtype: metor_expr::Dtype::F64,
-            shape: vec![3],
-        },
-        "the inferred output must keep the broadcast shape"
-    );
-
-    let system = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    assert_eq!(
-        field.value_type().schema().unwrap(),
+        evaluator.node.schema(),
         &ComponentSchema::new(PrimType::F64, &[3][..]),
         "and so must the component it publishes as"
     );
 
-    let published = ops::persist::persist(&bench.db, "out".to_string(), field).unwrap();
+    let published =
+        ops::persist::persist(&bench.db, "out".to_string(), evaluator.node.clone()).unwrap();
     let mut reader = published.subscribe();
     bench.push("xyz", 1, &[1.0, 2.0, 3.0]);
 
@@ -607,68 +499,25 @@ async fn a_scalar_broadcasts_over_a_vector_component() {
         }
         stellarator::sleep(Duration::from_millis(5)).await;
     }
-    panic!("nothing published; fault = {:?}", system.health.fault());
+    panic!("nothing published; fault = {:?}", evaluator.health.fault());
 }
 
-/// A source system is driven by its declared clock.
+/// The generator is seeded per instance, so two expressions drawing at once do
+/// not draw the same numbers.
 #[stellarator::test]
-async fn a_source_system_clocks_itself() {
-    let bench = Bench::new(&[]);
-    let compiled =
-        bench.compile("@system(rate=200.0)\ndef sig() -> f64:\n    return sine(1.0, 2.0)\n");
-    assert_eq!(compiled.manifest.systems[0].rate, Some(200.0));
-
-    let system = program::system(&compiled, 0, Vec::new(), DEFAULT_FUEL).unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut reader = watch(&field);
-    let seen = take(&mut reader, 4).await;
-    assert!(
-        seen.iter().all(|v| (-2.0..=2.0).contains(v)),
-        "a 2.0-amplitude sine stays inside its amplitude: {seen:?}"
-    );
-    assert!(
-        seen.windows(2).any(|w| w[0] != w[1]),
-        "a sine of the timestamp varies: {seen:?}"
-    );
-}
-
-/// The generator's state is seeded per instance, so two sources drawing at
-/// once do not draw the same numbers.
-#[stellarator::test]
-async fn two_random_sources_draw_different_sequences() {
-    let bench = Bench::new(&[]);
-    let compiled = bench.compile(
-        "@system(rate=200.0)\ndef a() -> f64:\n    return random()\n\
-         @system(rate=200.0)\ndef b() -> f64:\n    return random()\n",
-    );
-
-    let mut drawn = Vec::new();
-    let mut held = Vec::new();
-    for index in 0..2 {
-        let system = program::system(&compiled, index, Vec::new(), DEFAULT_FUEL).unwrap();
-        let field = program::field(&compiled, index, 0, system.node.clone()).unwrap();
-        let mut reader = watch(&field);
-        held.push(system);
-        drawn.push(take(&mut reader, 6).await);
+async fn two_random_expressions_draw_different_sequences() {
+    let bench = Bench::new(&[("tick", PrimType::F64, &[])]);
+    let running = ["tick * 0.0 + random()", "random() + tick * 0.0"]
+        .map(|text| wire(&bench, &bench.compile(text)));
+    let mut readers = running.each_ref().map(|running| watch(&running.node));
+    for step in 1..=6 {
+        bench.push("tick", step, &[1.0]);
     }
-    assert!(
-        drawn[0].iter().all(|v| (0.0..1.0).contains(v)),
-        "random() is uniform in [0, 1): {:?}",
-        drawn[0]
-    );
-    assert_ne!(drawn[0], drawn[1], "two generators must not share a seed");
-}
-
-/// A system with no inputs and no rate has nothing to fire it, and says so
-/// rather than sitting silent.
-#[stellarator::test]
-async fn an_unclocked_system_with_no_inputs_is_refused() {
-    let bench = Bench::new(&[]);
-    let compiled = bench.compile("@system\ndef sig() -> f64:\n    return 1.0\n");
-    let Err(err) = program::system(&compiled, 0, Vec::new(), DEFAULT_FUEL) else {
-        panic!("nothing fires it, so it must not build");
-    };
-    assert!(format!("{err}").contains("rate="), "{err}");
+    let a = take(&mut readers[0], 6).await;
+    let b = take(&mut readers[1], 6).await;
+    assert!(a.iter().all(|v| (0.0..1.0).contains(v)), "{a:?}");
+    assert!(a.windows(2).all(|pair| pair[0] != pair[1]), "{a:?}");
+    assert_ne!(a, b, "two generators must not share a seed");
 }
 
 /// Two seeded vector inputs contracted with `@`: the product must follow
@@ -679,22 +528,14 @@ async fn a_dot_of_two_seeded_inputs_keeps_following_both() {
         ("imu.a", PrimType::F64, &[3]),
         ("imu.b", PrimType::F64, &[3]),
     ]);
-    let compiled = bench.compile("d = imu.a @ imu.b\n");
+    let compiled = bench.compile("imu.a @ imu.b");
 
     bench.push("imu.a", 1, &[1.0, 0.0, 0.0]);
     bench.push("imu.b", 1, &[2.0, 0.0, 0.0]);
     stellarator::sleep(Duration::from_millis(20)).await;
 
-    let ports: Vec<program::PortSource> = ["imu.a", "imu.b"]
-        .iter()
-        .map(|name| program::PortSource {
-            node: bench.source(name),
-            seed: program::latest_sample(&bench.db, bench.id(name)),
-        })
-        .collect();
-    let system = program::system(&compiled, 0, ports, DEFAULT_FUEL).unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let mut out = watch(&field);
+    let evaluator = wire_seeded(&bench, &compiled);
+    let mut out = watch(&evaluator.node);
 
     for step in 2..=5 {
         let v = f64::from(step as i32);
@@ -702,5 +543,5 @@ async fn a_dot_of_two_seeded_inputs_keeps_following_both() {
         bench.push("imu.b", step, &[2.0, 0.0, 0.0]);
     }
     assert_eq!(take(&mut out, 5).await, vec![2.0, 4.0, 6.0, 8.0, 10.0]);
-    assert_eq!(system.health.fault(), None);
+    assert_eq!(evaluator.health.fault(), None);
 }

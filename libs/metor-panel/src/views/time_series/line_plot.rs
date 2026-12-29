@@ -46,7 +46,7 @@ struct TraceTracking {
     lod_node_bounds: NodeBoundsCache,
     lod_cache_key: Option<ComponentId>,
     /// How to compute the history this component lacks, when it is an
-    /// expression's. Its ports also size the window while the component
+    /// expression's. Its inputs also size the window while the component
     /// itself is still empty.
     plan: Option<crate::dynamic::ops::replay::ReplayPlan>,
 }
@@ -535,8 +535,8 @@ impl LinePlot {
             // what *could* be is bounded by its inputs, and that is the
             // window a backfill fills.
             if let Some(plan) = &tracking.plan {
-                for port in &plan.ports {
-                    extend(port);
+                for input in &plan.inputs {
+                    extend(input);
                 }
             }
             let ai = cfg.axis_index.min(axis_count - 1);

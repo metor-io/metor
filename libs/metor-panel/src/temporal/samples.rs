@@ -985,17 +985,9 @@ fn query_selected(
     if result.missing.is_some() {
         return result;
     }
-    let desc = &plan.compiled.manifest.systems[plan.system];
-    let Some(driving_port) = desc.driving.and_then(|i| plan.ports.get(i)) else {
-        if result.sample.is_none() {
-            result.error =
-                Some("Historical reconstruction unavailable: no recorded driving sample".into());
-        }
-        return result;
-    };
-    let driving = at_or_before(driving_port, t, &[]);
+    let driving = at_or_before(plan.driving(), t, &[]);
     result.dependencies = plan
-        .ports
+        .inputs
         .iter()
         .map(|c| {
             (
@@ -1022,7 +1014,8 @@ fn query_selected(
     {
         return result;
     }
-    if !desc.state.is_empty() {
+    let state = plan.compiled.program.state.as_ref();
+    if state.is_some_and(|state| state.remembers) {
         result.error = Some(
             "Historical reconstruction unavailable: stateful expression requires a checkpoint"
                 .into(),
@@ -1031,8 +1024,8 @@ fn query_selected(
     }
     // Held inputs must be complete at the driving instant, which can precede
     // view time. A later held sample cannot prove that earlier coverage exists.
-    for port in &plan.ports {
-        let input = at_or_before(port, driving.timestamp, &[]);
+    for input in &plan.inputs {
+        let input = at_or_before(input, driving.timestamp, &[]);
         if let Some(missing) = input.missing {
             result.missing = Some(missing);
             return result;
@@ -1043,21 +1036,15 @@ fn query_selected(
             return result;
         }
     }
-    let Some((field, _)) = plan
-        .outputs
-        .iter()
-        .find(|(_, id)| *id == component.component_id)
-    else {
+    if plan.output != component.component_id {
         return result;
-    };
+    }
     let start = driving.timestamp;
     let replay = crate::dynamic::ops::replay::replay(
         plan,
         start..Timestamp(start.0.saturating_add(1)),
         crate::dynamic::ops::program::DEFAULT_FUEL,
-        &mut |timestamp, frame| {
-            let mut bytes = Vec::new();
-            plan.field(*field, frame, &mut bytes);
+        &mut |timestamp, bytes| {
             result.sample = Some(SelectedSample {
                 timestamp,
                 bytes: bytes.into(),
@@ -1258,9 +1245,8 @@ mod tests {
             compiled: Arc::new(
                 crate::dynamic::ops::program::Compiled::expression(expr, &resolver).unwrap(),
             ),
-            system: 0,
-            ports: vec![input.clone()],
-            outputs: vec![(0, id)],
+            inputs: vec![input.clone()],
+            output: id,
         };
         let selected = query_selected(&out, Timestamp(99), &[], Some(&plan("sensor * 2.0")));
         assert!(selected.error.is_none(), "{:?}", selected.error);
@@ -1320,15 +1306,7 @@ mod tests {
                 &crate::dynamic::resolver::DbResolver::snapshot(&db),
             )
             .unwrap();
-            let system = compiled.system_hash(
-                0,
-                &[crate::dynamic::ops::db_source::from_db_id(
-                    input.component_id,
-                )],
-            );
-            let id = ComponentId::new(&crate::dynamic::expressions::component_name(
-                crate::dynamic::ops::program::field_id(system, 0),
-            ));
+            let id = ComponentId::new(&crate::dynamic::expressions::target(&compiled));
             db.with_state_mut(|state| {
                 state
                     .insert_component(id, ComponentSchema::new(PrimType::F64, &[][..]), &db.path)

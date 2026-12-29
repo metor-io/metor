@@ -42,7 +42,7 @@ struct SourceTracking {
     /// Over [`ELEMENT_SCAN_BUDGET`] element reads, the grid comes from an
     /// LoD companion.
     lod: LodTracking,
-    /// How to compute the history an expression's component lacks. Its ports
+    /// How to compute the history an expression's component lacks. Its inputs
     /// also size the window while the component itself is still empty.
     plan: Option<crate::dynamic::ops::replay::ReplayPlan>,
 }
@@ -288,8 +288,8 @@ impl SpectrogramPlot {
         // *could* be is bounded by its inputs, and that is the window a
         // backfill fills.
         if let Some(plan) = &tracking.plan {
-            for port in &plan.ports {
-                extend(port);
+            for input in &plan.inputs {
+                extend(input);
             }
         }
         if !any || start >= end {

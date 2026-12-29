@@ -1,4 +1,4 @@
-//! Replaying history through a system must give what the live loop would
+//! Replaying history through an expression must give what the live loop would
 //! have published.
 
 use std::time::Duration;
@@ -6,9 +6,9 @@ use std::time::Duration;
 use metor_db::Component;
 use metor_proto::types::{PrimType, Timestamp};
 
-use super::program::{self, DEFAULT_FUEL};
+use super::program::DEFAULT_FUEL;
 use super::program_tests::{Bench, settle, take, watch, wire};
-use super::replay::{ReplayPlan, ReplayStats, replay, ticks};
+use super::replay::{ReplayPlan, ReplayStats, replay};
 use crate::dynamic::ops;
 
 impl Bench {
@@ -35,36 +35,26 @@ impl Bench {
         panic!("{name} never persisted its sample at {ts}");
     }
 
-    fn plan(&self, source: &str) -> ReplayPlan {
-        let compiled = self.compile(source);
-        let ports = compiled.manifest.systems[0]
-            .inputs
-            .iter()
-            .map(|port| match &port.bindings[0] {
-                metor_expr::Binding::Component(path) => self.component(path),
-                other => panic!("this helper wires components, not {other:?}"),
-            })
-            .collect();
+    fn plan(&self, text: &str) -> ReplayPlan {
+        let compiled = self.compile(text);
+        let inputs = compiled.program.inputs.iter();
         ReplayPlan {
+            inputs: inputs.map(|input| self.component(&input.path)).collect(),
+            output: self.id("out"),
             compiled,
-            system: 0,
-            ports,
-            outputs: Vec::new(),
         }
     }
 }
 
-/// Replay a plan, collecting each frame's first f64 by timestamp.
+/// Replay a plan, collecting each value by timestamp.
 fn run(plan: &ReplayPlan, range: std::ops::Range<i64>) -> (Vec<(i64, f64)>, ReplayStats) {
     let mut out = Vec::new();
-    let mut field = Vec::new();
     let stats = replay(
         plan,
         Timestamp(range.start)..Timestamp(range.end),
         DEFAULT_FUEL,
-        &mut |ts, frame| {
-            plan.field(0, frame, &mut field);
-            out.push((ts.0, f64::from_le_bytes(field[..8].try_into().unwrap())));
+        &mut |ts, value| {
+            out.push((ts.0, f64::from_le_bytes(value.try_into().unwrap())));
             true
         },
     )
@@ -89,11 +79,11 @@ fn history(component: &Component) -> Vec<(i64, f64)> {
 #[stellarator::test]
 async fn a_replay_reproduces_what_the_live_loop_computed() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
-    let source = "scaled = wheels.rpm * 2.0 + 1.0\n";
+    let source = "wheels.rpm * 2.0 + 1.0";
     let compiled = bench.compile(source);
-    let system = wire(&bench, &compiled, 0);
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let published = ops::persist::persist(&bench.db, "scaled".to_string(), field).unwrap();
+    let evaluator = wire(&bench, &compiled);
+    let published =
+        ops::persist::persist(&bench.db, "scaled".to_string(), evaluator.node.clone()).unwrap();
     let mut out = watch(&published);
 
     for step in 1..=10 {
@@ -111,7 +101,7 @@ async fn a_replay_reproduces_what_the_live_loop_computed() {
 }
 
 #[stellarator::test]
-async fn a_replay_fires_on_the_driving_port_and_holds_the_rest() {
+async fn a_replay_fires_on_the_first_input_and_holds_the_rest() {
     let bench = Bench::new(&[
         ("adcs.rate", PrimType::F64, &[]),
         ("wheels.rpm", PrimType::F64, &[]),
@@ -123,15 +113,13 @@ async fn a_replay_fires_on_the_driving_port_and_holds_the_rest() {
     bench.persisted("wheels.rpm", 3).await;
     bench.persisted("adcs.rate", 4).await;
 
-    let plan = bench.plan(
-        "@system(\"adcs.rate\", \"wheels.rpm\")\ndef both(rate, rpm) -> f64:\n    return rate * 100.0 + rpm\n",
-    );
+    let plan = bench.plan("adcs.rate * 100.0 + wheels.rpm");
     let (replayed, _) = run(&plan, 0..10);
     assert_eq!(replayed, vec![(2, 307.0), (4, 108.0)]);
 }
 
 #[stellarator::test]
-async fn a_replay_seeds_held_ports_from_before_the_gap() {
+async fn a_replay_seeds_held_inputs_from_before_the_gap() {
     let bench = Bench::new(&[
         ("adcs.rate", PrimType::F64, &[]),
         ("wheels.rpm", PrimType::F64, &[]),
@@ -142,9 +130,7 @@ async fn a_replay_seeds_held_ports_from_before_the_gap() {
     bench.persisted("wheels.rpm", 2).await;
     bench.persisted("adcs.rate", 5).await;
 
-    let plan = bench.plan(
-        "@system(\"adcs.rate\", \"wheels.rpm\")\ndef both(rate, rpm) -> f64:\n    return rate * 100.0 + rpm\n",
-    );
+    let plan = bench.plan("adcs.rate * 100.0 + wheels.rpm");
     // The rpm samples sit before the range; the newest of them is what the
     // evaluation at 5 must see.
     let (replayed, stats) = run(&plan, 5..6);
@@ -156,7 +142,7 @@ async fn a_replay_seeds_held_ports_from_before_the_gap() {
 }
 
 #[stellarator::test]
-async fn a_replay_skips_until_every_held_port_has_a_value() {
+async fn a_replay_skips_until_every_held_input_has_a_value() {
     let bench = Bench::new(&[
         ("adcs.rate", PrimType::F64, &[]),
         ("wheels.rpm", PrimType::F64, &[]),
@@ -168,26 +154,9 @@ async fn a_replay_skips_until_every_held_port_has_a_value() {
     bench.persisted("adcs.rate", 4).await;
     bench.persisted("wheels.rpm", 3).await;
 
-    let plan = bench.plan(
-        "@system(\"adcs.rate\", \"wheels.rpm\")\ndef both(rate, rpm) -> f64:\n    return rate * 100.0 + rpm\n",
-    );
+    let plan = bench.plan("adcs.rate * 100.0 + wheels.rpm");
     let (replayed, _) = run(&plan, 0..10);
     assert_eq!(replayed, vec![(4, 507.0)]);
-}
-
-#[stellarator::test]
-async fn a_rate_clocked_system_replays_on_an_aligned_grid() {
-    let bench = Bench::new(&[]);
-    let plan = bench.plan("@system(rate=10.0)\ndef sig() -> f64:\n    return 2.0\n");
-    let (replayed, stats) = run(&plan, 1_000_001..2_000_000);
-    let grid: Vec<i64> = (1..10).map(|k| 1_000_000 + k * 100_000).collect();
-    assert_eq!(replayed.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(), grid);
-    assert!(replayed.iter().all(|(_, v)| *v == 2.0));
-    assert_eq!(stats.read, 0);
-
-    // The grid is the epoch's, so a stretch starting on a tick includes it.
-    let on_tick: Vec<_> = ticks(10.0, Timestamp(1_000_000)..Timestamp(1_200_000)).collect();
-    assert_eq!(on_tick, vec![Timestamp(1_000_000), Timestamp(1_100_000)]);
 }
 
 #[stellarator::test]
@@ -198,19 +167,26 @@ async fn stateful_expressions_cold_start_at_the_gap() {
     }
     bench.persisted("wheels.rpm", 4).await;
 
-    let plan = bench.plan(
-        "class Lp(State):\n\
-         \x20   filtered: f64 = 0.0\n\
-         \n\
-         @system(\"wheels.rpm\")\n\
-         def lp(rpm, s: Lp) -> f64:\n\
-         \x20   s.filtered = 0.5 * rpm + 0.5 * s.filtered\n\
-         \x20   return s.filtered\n",
-    );
-    // Whatever came before 3 is not carried: the filter starts from its
-    // declared default at the gap.
+    let plan = bench.plan("mean(wheels.rpm, 4)");
+    // Whatever came before 3 is not carried: the window is empty at the gap.
     let (replayed, _) = run(&plan, 3..5);
-    assert_eq!(replayed, vec![(3, 50.0), (4, 75.0)]);
+    assert_eq!(replayed, vec![(3, 25.0), (4, 50.0)]);
+}
+
+/// Two replays of one stretch must agree, or a plot would change as it is
+/// scrolled.
+#[stellarator::test]
+async fn a_replay_draws_the_same_random_numbers_again() {
+    let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
+    for step in 1..=4 {
+        bench.push("wheels.rpm", step, &[0.0]);
+    }
+    bench.persisted("wheels.rpm", 4).await;
+
+    let plan = bench.plan("wheels.rpm + random()");
+    let (first, _) = run(&plan, 1..5);
+    assert_eq!(first, run(&plan, 1..5).0);
+    assert!(first.windows(2).all(|pair| pair[0].1 != pair[1].1));
 }
 
 #[stellarator::test]
@@ -221,7 +197,7 @@ async fn a_replay_stops_when_the_sink_says_so() {
     }
     bench.persisted("wheels.rpm", 10).await;
 
-    let plan = bench.plan("scaled = wheels.rpm * 2.0\n");
+    let plan = bench.plan("wheels.rpm * 2.0");
     let mut seen = 0;
     let stats = replay(
         &plan,
@@ -239,21 +215,14 @@ async fn a_replay_stops_when_the_sink_says_so() {
 }
 
 #[stellarator::test]
-async fn a_faulting_body_ends_the_replay_with_an_error() {
+async fn a_fault_ends_the_replay_with_an_error() {
     let bench = Bench::new(&[("wheels.rpm", PrimType::F64, &[])]);
     bench.push("wheels.rpm", 1, &[1.0]);
     bench.persisted("wheels.rpm", 1).await;
 
-    let plan = bench.plan(
-        "@system(\"wheels.rpm\")\ndef spin(rpm) -> f64:\n    x = rpm\n    while True:\n        x = x + 1.0\n    return x\n",
-    );
-    let err = replay(
-        &plan,
-        Timestamp(0)..Timestamp(10),
-        DEFAULT_FUEL,
-        &mut |_, _| true,
-    )
-    .expect_err("a runaway body must fault");
+    let plan = bench.plan("mean(wheels.rpm, 1000)");
+    let err = replay(&plan, Timestamp(0)..Timestamp(10), 1_000, &mut |_, _| true)
+        .expect_err("it must run out of fuel");
     assert!(format!("{err}").contains("fuel"), "{err}");
 }
 
@@ -266,7 +235,7 @@ async fn a_replay_reads_only_the_range_it_was_given() {
     bench.persisted("wheels.rpm", 10).await;
     stellarator::sleep(Duration::from_millis(5)).await;
 
-    let plan = bench.plan("scaled = wheels.rpm * 2.0\n");
+    let plan = bench.plan("wheels.rpm * 2.0");
     let (replayed, _) = run(&plan, 4..8);
     assert_eq!(
         replayed,

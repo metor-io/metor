@@ -13,6 +13,7 @@
 //! only what actually changed.
 
 pub mod expressions;
+pub mod language;
 mod node;
 pub mod ops;
 pub mod resolver;
@@ -23,7 +24,7 @@ pub mod worker;
 mod expression_tests;
 
 pub use node::{
-    BuildError, Node, NodeGrant, NodeId, NodeReader, ValueType, default_ring_bytes, hash_id,
-    op_tag, require_value, write_sample,
+    BuildError, Node, NodeGrant, NodeId, NodeReader, default_ring_bytes, hash_id, op_tag,
+    write_sample,
 };
 pub use tensor::TypedScalar;

@@ -19,46 +19,10 @@ impl From<NodeId> for ComponentId {
     }
 }
 
-/// A node either carries values (a real component-shaped sample) or just
-/// timestamps (a clock).
-#[derive(Clone, Debug, PartialEq)]
-pub enum ValueType {
-    Clock,
-    Value(ComponentSchema),
-}
-
-impl ValueType {
-    pub fn schema(&self) -> Option<&ComponentSchema> {
-        match self {
-            ValueType::Clock => None,
-            ValueType::Value(s) => Some(s),
-        }
-    }
-
-    /// Per-sample value byte size on the wire (excludes the timestamp).
-    pub fn value_bytes(&self) -> usize {
-        match self {
-            ValueType::Clock => 0,
-            ValueType::Value(s) => s.size(),
-        }
-    }
-}
-
-/// Validate that `node` is value-typed (any prim type, any shape) and return
-/// a clone of its schema.
-pub fn require_value(node: &Node) -> Result<ComponentSchema, BuildError> {
-    match node.value_type() {
-        ValueType::Clock => Err(BuildError::ExpectedValue),
-        ValueType::Value(s) => Ok(s.clone()),
-    }
-}
-
 /// Errors surfaced when *building* a node — schema mismatches, missing
 /// components, or a program that does not fit its inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("expected a value input, got Clock")]
-    ExpectedValue,
     #[error("schema mismatch: {a:?} vs {b:?}")]
     SchemaMismatch {
         a: ComponentSchema,
@@ -162,7 +126,7 @@ pub fn write_sample(disruptor: &Disruptor, ts: Timestamp, value_bytes: &[u8]) {
 /// `JoinHandleDropGuard` which calls `cancel` on drop.
 pub struct Node {
     id: NodeId,
-    value_type: ValueType,
+    schema: ComponentSchema,
     output: Disruptor,
     _task: JoinHandleDropGuard<()>,
 }
@@ -175,7 +139,7 @@ impl Node {
     /// `stellarator::spawn` and is cancelled when the node is dropped.
     pub fn spawn<F, Fut>(
         id: NodeId,
-        value_type: ValueType,
+        schema: ComponentSchema,
         capacity: usize,
         build_task: F,
     ) -> Arc<Self>
@@ -183,7 +147,7 @@ impl Node {
         F: FnOnce(Disruptor) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        Self::spawn_with_output(id, value_type, Disruptor::new(capacity), build_task)
+        Self::spawn_with_output(id, schema, Disruptor::new(capacity), build_task)
     }
 
     /// Variant of [`spawn`](Self::spawn) that adopts an existing [`Disruptor`]
@@ -191,7 +155,7 @@ impl Node {
     /// output is the underlying db Component's WAL.
     pub fn spawn_with_output<F, Fut>(
         id: NodeId,
-        value_type: ValueType,
+        schema: ComponentSchema,
         output: Disruptor,
         build_task: F,
     ) -> Arc<Self>
@@ -202,7 +166,7 @@ impl Node {
         let task = stellarator::spawn(build_task(output.clone()));
         Arc::new(Self {
             id,
-            value_type,
+            schema,
             output,
             _task: task.drop_guard(),
         })
@@ -212,18 +176,19 @@ impl Node {
         self.id
     }
 
-    pub fn value_type(&self) -> &ValueType {
-        &self.value_type
+    /// What each of its samples is.
+    pub fn schema(&self) -> &ComponentSchema {
+        &self.schema
     }
 
     /// Output ring. Subscribers read framed `[Timestamp][value bytes]`
-    /// messages; clock nodes emit zero value bytes.
+    /// messages.
     pub fn output(&self) -> &Disruptor {
         &self.output
     }
 
     pub fn subscribe(&self) -> NodeReader {
-        NodeReader::new(&self.output, self.value_type.value_bytes())
+        NodeReader::new(&self.output, self.schema.size())
     }
 }
 
@@ -232,11 +197,9 @@ impl Node {
 /// different (still stable) `NodeId`, but distinct tags keep debug logs
 /// readable.
 pub mod op_tag {
-    pub const FIXED_RATE_CLOCK: &[u8] = b"clock.fixed_rate";
     pub const PERSIST: &[u8] = b"persist";
     pub const FROM_DB: &[u8] = b"db_source";
-    pub const EXPR_SYSTEM: &[u8] = b"expr.system";
-    pub const EXPR_FIELD: &[u8] = b"expr.field";
+    pub const EXPRESSION: &[u8] = b"expression";
 }
 
 /// Default ring capacity in bytes. Sized per-node from the value byte size

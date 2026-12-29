@@ -34,7 +34,7 @@ faer = { version = "0.24.4", default-features = false, features = ["linalg"], op
 libm = { version = "=0.2.16", optional = true }
 nox = { workspace = true, optional = true }
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
-# Pinned exactly, matching metor-expr: ruff's parser crates do not promise API stability.
+# Pinned exactly, as in metor-panel: ruff's parser crates do not promise API stability.
 ruff_python_ast = { version = "=0.0.8", optional = true }
 ruff_python_parser = { version = "=0.0.8", optional = true }
 ruff_text_size = { version = "=0.0.8", optional = true }

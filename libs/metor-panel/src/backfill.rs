@@ -244,14 +244,10 @@ pub fn ceiling(component: &Component, plan: &ReplayPlan) -> Option<Timestamp> {
     if let Some(head) = component.time_series.list().head() {
         return head.timestamps().first().copied();
     }
-    let desc = &plan.compiled.manifest.systems[plan.system];
-    match desc.rate {
-        Some(_) => Some(Timestamp::now()),
-        None => plan.ports[desc.driving.unwrap_or(0)]
-            .time_series
-            .latest()
-            .map(|latest| latest.timestamp()),
-    }
+    plan.driving()
+        .time_series
+        .latest()
+        .map(|latest| latest.timestamp())
 }
 
 /// The stretches of `range` a backfill of `component` should compute now:
@@ -272,21 +268,14 @@ pub fn wanted(
     if range.start >= end {
         return;
     }
-    let desc = &plan.compiled.manifest.systems[plan.system];
-    let driving = desc
-        .rate
-        .is_none()
-        .then(|| &plan.ports[desc.driving.unwrap_or(0)]);
     let from = out.len();
     component.time_series.uncovered(range.start..end, out);
-    if let Some(driving) = driving {
-        let mut at = from;
-        while at < out.len() {
-            if has_sample(driving, &out[at]) {
-                at += 1;
-            } else {
-                out.remove(at);
-            }
+    let mut at = from;
+    while at < out.len() {
+        if has_sample(plan.driving(), &out[at]) {
+            at += 1;
+        } else {
+            out.remove(at);
         }
     }
 }
@@ -301,7 +290,7 @@ fn has_sample(component: &Component, range: &Range<Timestamp>) -> bool {
 }
 
 /// Compute `range` of `component` under `plan`, landing chunks as it goes.
-/// Returns how many frames were emitted; zero means the inputs had nothing
+/// Returns how many values were emitted; zero means the inputs had nothing
 /// for this stretch.
 pub fn fill(
     db: &DB,
@@ -327,41 +316,27 @@ fn fill_until(
     let mut wanted_ranges = RangeVec::new();
     wanted(&output, plan, range, &mut wanted_ranges);
 
-    let sizes: Vec<usize> = plan
-        .outputs
-        .iter()
-        .map(|(field, _)| plan.field_schema(*field).size())
-        .collect();
-    let targets: Vec<Option<Component>> = plan
-        .outputs
-        .iter()
-        .map(|(_, id)| db.with_state(|s| s.get_component(*id).cloned()))
-        .collect();
-    let mut chunks: Vec<Chunk> = sizes.iter().map(|_| Chunk::default()).collect();
+    let size = plan.compiled.program.output.schema().size();
+    let target = db.with_state(|s| s.get_component(plan.output).cloned());
+    let mut chunk = Chunk::default();
     let mut emitted = 0;
-    let mut scratch = Vec::new();
 
     for range in wanted_ranges {
         if stopped() {
             break;
         }
-        let stats = replay(plan, range, DEFAULT_FUEL, &mut |ts, frame| {
+        let stats = replay(plan, range, DEFAULT_FUEL, &mut |ts, value| {
             emitted += 1;
-            for (i, (field, _)) in plan.outputs.iter().enumerate() {
-                plan.field(*field, frame, &mut scratch);
-                // A chunk closes only at a timestamp change: the install
-                // path's overlap test is inclusive, so two nodes may never
-                // share an instant.
-                if chunks[i].len() >= CHUNK_SAMPLES && chunks[i].last != Some(ts) {
-                    land(db, &targets[i], sizes[i], &mut chunks[i]);
-                }
-                chunks[i].push(ts, &scratch);
+            // A chunk closes only at a timestamp change: the install path's
+            // overlap test is inclusive, so two nodes may never share an
+            // instant.
+            if chunk.len() >= CHUNK_SAMPLES && chunk.last != Some(ts) {
+                land(db, &target, size, &mut chunk);
             }
+            chunk.push(ts, value);
             emitted < JOB_BUDGET && !stopped()
         })?;
-        for (i, chunk) in chunks.iter_mut().enumerate() {
-            land(db, &targets[i], sizes[i], chunk);
-        }
+        land(db, &target, size, &mut chunk);
         if stats.stopped {
             break;
         }

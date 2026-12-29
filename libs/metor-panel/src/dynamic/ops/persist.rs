@@ -13,7 +13,7 @@ use std::sync::{Arc, atomic};
 use metor_db::DB;
 use metor_proto::types::ComponentId;
 
-use crate::dynamic::node::{BuildError, Node, ValueType, hash_id, op_tag};
+use crate::dynamic::node::{BuildError, Node, hash_id, op_tag};
 
 /// Promote `input` to a real db Component named `name`. Returns a
 /// passthrough node whose output mirrors the Component's WAL.
@@ -33,11 +33,7 @@ pub fn persist(db: &DB, name: String, input: Arc<Node>) -> Result<Arc<Node>, Bui
             reason: "name must not be empty",
         });
     }
-    let schema = input
-        .value_type()
-        .schema()
-        .cloned()
-        .ok_or(BuildError::ExpectedValue)?;
+    let schema = input.schema().clone();
     let id = hash_id(op_tag::PERSIST, &[input.id()], |h| {
         name.hash(h);
     });
@@ -91,7 +87,7 @@ pub fn persist(db: &DB, name: String, input: Arc<Node>) -> Result<Arc<Node>, Bui
     let component_for_task = component.clone();
     Ok(Node::spawn_with_output(
         id,
-        ValueType::Value(schema),
+        schema,
         component.wal.clone(),
         move |_output| async move {
             let _input = input;

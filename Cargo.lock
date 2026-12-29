@@ -9006,23 +9006,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "metor-expr"
-version = "0.14.2"
-dependencies = [
- "libm",
- "nox",
- "postcard",
- "ruff_python_ast",
- "ruff_python_parser",
- "ruff_text_size",
- "rustfft",
- "serde",
- "wasm-encoder",
- "wasmi",
- "wasmparser 0.256.0",
-]
-
-[[package]]
 name = "metor-fsw-3"
 version = "0.14.2"
 dependencies = [
@@ -9247,8 +9230,8 @@ dependencies = [
  "js-sys",
  "mdns-sd",
  "metor-db",
- "metor-expr",
  "metor-gpui",
+ "metor-lang",
  "metor-proto",
  "metor-proto-wkt",
  "nox",
@@ -9267,6 +9250,9 @@ dependencies = [
  "postcard-schema",
  "regex",
  "reqwest",
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
  "serde",
  "serde_json",
  "sha2 0.10.9",

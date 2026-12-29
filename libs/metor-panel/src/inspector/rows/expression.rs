@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, SharedString, Window, div, prelude::*, px};
-use metor_expr::Resolver;
-use metor_expr::complete::{CompletionItem, CompletionKind, Scope};
 use metor_proto::types::ComponentId;
 
 use super::{InspectorRow, RowAction, row_base};
 use crate::dynamic::expressions::{self, SIGIL};
+use crate::dynamic::language;
+use crate::dynamic::language::complete::{CompletionItem, CompletionKind, complete};
 use crate::inspector::completion;
 use metor_gpui::theme;
 
@@ -136,13 +136,7 @@ impl InspectorRow for ExpressionRow {
         let cursor = cursor.saturating_sub(off).min(body.len());
 
         let resolver = completion::resolver(self.session.db());
-        let mut comps = metor_expr::complete::complete(
-            body,
-            cursor as u32,
-            Scope::Expression,
-            resolver.as_ref(),
-            None,
-        );
+        let mut comps = complete(body, cursor, resolver.as_ref());
 
         // A query made only of name characters and spaces is a search —
         // spaces are how fuzzy queries narrow, not how expressions start.
@@ -157,7 +151,7 @@ impl InspectorRow for ExpressionRow {
         let mut ids: std::collections::HashMap<String, ComponentId> = Default::default();
         let mut compute = None;
         if searching {
-            // The engine offers only what the language can read (f64-shaped
+            // The engine offers only what the language can read (numeric
             // components); a search must keep offering everything, so the
             // component candidates are rebuilt from the full list.
             comps
@@ -166,7 +160,7 @@ impl InspectorRow for ExpressionRow {
             for (id, name) in crate::inspector::trace_picker::list_components(self.session.db()) {
                 let detail = resolver
                     .component(&name)
-                    .map(|s| s.ty.to_string())
+                    .map(|(_, ty)| ty.to_string())
                     .unwrap_or_default();
                 ids.insert(name.clone(), id);
                 comps.items.push(CompletionItem {
@@ -349,7 +343,7 @@ impl InspectorRow for Completing {
 
 /// The pinned commit line of an expression query.
 ///
-/// Checked — not started — on every keystroke: `compile_expr` is the real
+/// Checked — not started — on every keystroke: `language::compile` is the real
 /// gate and cheap without a wasm engine behind it, so the row always knows
 /// whether Enter would work and can show the compiler's first complaint
 /// while it would not. Activating a compiling expression starts it through
@@ -367,16 +361,12 @@ impl ComputeRow {
     fn new(session: crate::Session, query: String, on_select: OnExpression) -> Self {
         let resolver = completion::resolver(session.db());
         let body = expressions::body(&query);
-        let complaint =
-            match body.is_empty() {
-                true => Some("an empty expression".to_string()),
-                false => metor_expr::compile_expr(body, resolver.as_ref())
-                    .err()
-                    .map(|diags| match diags.iter().next() {
-                        Some(first) => first.message.clone(),
-                        None => "this expression could not be compiled".to_string(),
-                    }),
-            };
+        let complaint = match body.is_empty() {
+            true => Some("an empty expression".to_string()),
+            false => language::compile(body, resolver.as_ref())
+                .err()
+                .map(|diags| diags.first().message.clone()),
+        };
         Self {
             session,
             query,
@@ -436,7 +426,7 @@ impl InspectorRow for ComputeRow {
         // One component needs no computing: bind it as itself, with its own
         // name as the serialized text.
         let resolver = completion::resolver(self.session.db());
-        if let Some(id) = resolver.id_of(body.trim()) {
+        if let Some((id, _)) = resolver.component(body.trim()) {
             return (self.on_select)(id, body.trim().to_string(), window, cx);
         }
         match expressions::resolve(&self.query, &self.session, cx) {
@@ -444,7 +434,7 @@ impl InspectorRow for ComputeRow {
                 let text = format!("{SIGIL}{body}");
                 (self.on_select)(expression.component_id(), text, window, cx)
             }
-            // Compiled a moment ago but would not start — a port stopped
+            // Compiled a moment ago but would not start — an input stopped
             // publishing, or the worker is gone. Stay open with the reason.
             Err(why) => {
                 self.complaint = Some(why.to_string());

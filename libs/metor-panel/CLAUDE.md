@@ -34,9 +34,9 @@ Views bind a `ComponentId` (resolved from saved text by `data_binding::Binding`)
 
 User-defined components are computed lazily as a graph of producer tasks. Each `Node` writes `[Timestamp][value]` samples into its own `Disruptor`. Identity is a content hash, so the same program always yields the same `NodeId` — recompiling an unchanged expression reuses the running node instead of starting a second one.
 
-There are no hand-written ops anymore: user computation is metor-expr source, compiled to wasm and run by `ops/program.rs`. The remaining `ops/` modules are infrastructure (`clock`, `db_source`, `persist`, `replay`). Dropping the last `Arc<Node>` cancels the task. Downstream program tasks iterate every sample with `NodeReader`; views read the component a node publishes like any other.
+There are no hand-written ops anymore: user computation is a metor-lang expression, compiled to wasm and run by `ops/program.rs`. The remaining `ops/` modules are infrastructure (`db_source`, `persist`, `replay`). Dropping the last `Arc<Node>` cancels the task. Downstream program tasks iterate every sample with `NodeReader`; views read the component a node publishes like any other.
 
-`expressions.rs` is the `=` one-liner tier: `bind`/`binding_text` turn saved picker text into a component either way, and a compiled expression publishes into a hidden hash-named component every view reads ordinarily. `resolver.rs` (`DbResolver`) answers the compiler's and the completion engine's name questions from a snapshot of the component tree.
+`expressions.rs` is the `=` one-liner tier: `bind`/`binding_text` turn saved picker text into a component either way, and a compiled expression publishes into a hidden hash-named component every view reads ordinarily. `language/` is what separates that from plain metor-lang: `rewrite.rs` turns the text into a module where components are parameters and each call that remembers something (`delta(x)`, `window(x, 64)`) is a field of a state class, and `library.py` holds those classes and the other functions metor-lang lacks, in metor-lang. A new function goes there and in the table in `functions.rs`, which completion reads too. `resolver.rs` (`DbResolver`) answers the language's and the completion engine's name questions from a snapshot of the component tree.
 
 ### Tiles (`src/tiles/`)
 
@@ -50,7 +50,7 @@ A unified row-list overlay that serves as both command palette (centered) and ri
 - Field rendering is driven by **facet attributes** (`#[facet(inspect::label = "…")]`, `inspect::range(min=…,max=…)`, and `inspect::variants = "…"`). The grammar is defined in `src/inspect.rs` via `facet::define_attr_grammar!`. The grammar lives outside the derive crate because the macro needs to resolve `Attr` at the call site.
 - `registry/` chooses a row builder based on the facet type + attributes.
 - Inspector requests cross pane boundaries via the `InspectEntity` gpui action and a global `OpenInspectorCallback`.
-- A page's provider row can reinterpret the query (`InspectorRow::query_rows`): the component pickers' `ExpressionRow` swaps in completion candidates from `metor_expr::complete` (ranked in `completion.rs`), which is how every picker searches components and builds `=`-free expressions with one field.
+- A page's provider row can reinterpret the query (`InspectorRow::query_rows`): the component pickers' `ExpressionRow` swaps in completion candidates from `dynamic::language::complete` (ranked in `completion.rs`), which is how every picker searches components and builds `=`-free expressions with one field.
 
 ### Views (`src/views/`)
 

@@ -1,6 +1,6 @@
 //! The host's half of expression completion: ranking and display.
 //!
-//! `metor_expr::complete` collects broadly and does not rank — matching what
+//! `dynamic::language::complete` collects broadly and does not rank — matching what
 //! the operator typed against what is legal is the host's job, with the same
 //! nucleo matcher the rest of the panel filters by. This module is that
 //! half, shared by the picker rows and the canvas popup so a candidate looks
@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui::{App, Pixels, SharedString, Window, div, prelude::*, px};
 use metor_db::DB;
-use metor_expr::complete::{CompletionItem, CompletionKind, Completions};
 
+use crate::dynamic::language::complete::{CompletionItem, CompletionKind, Completions};
 use crate::dynamic::resolver::DbResolver;
 use metor_gpui::theme;
 
@@ -110,10 +110,9 @@ fn rank_by(
 /// last.
 fn tier(kind: CompletionKind) -> u8 {
     match kind {
-        CompletionKind::Component | CompletionKind::Field | CompletionKind::Local => 0,
+        CompletionKind::Component => 0,
         CompletionKind::Function => 1,
-        CompletionKind::Builtin => 2,
-        CompletionKind::Keyword => 3,
+        CompletionKind::Constant => 2,
     }
 }
 
@@ -132,9 +131,8 @@ pub(crate) fn candidate_content(
         .map(|b| b - crate::inspector::rows::measure(&item.detail, px(11.0), window) - px(36.0));
     let glyph = match item.kind {
         CompletionKind::Component => "◆",
-        CompletionKind::Field | CompletionKind::Local => "▪",
-        CompletionKind::Function | CompletionKind::Builtin => "ƒ",
-        CompletionKind::Keyword => "∘",
+        CompletionKind::Function => "ƒ",
+        CompletionKind::Constant => "∘",
     };
     div()
         .flex()
@@ -167,7 +165,7 @@ pub(crate) fn candidate_content(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metor_expr::Span;
+    use crate::dynamic::language::Span;
 
     fn item(label: &str, kind: CompletionKind) -> CompletionItem {
         CompletionItem {
@@ -185,7 +183,7 @@ mod tests {
             replace: Span { start: 0, end: 2 },
             prefix: "om".to_string(),
             items: vec![
-                item("round", CompletionKind::Builtin),
+                item("round", CompletionKind::Function),
                 item("adcs.omega_b", CompletionKind::Component),
                 item("power.bus_v", CompletionKind::Component),
             ],
@@ -201,7 +199,7 @@ mod tests {
             replace: Span { start: 0, end: 0 },
             prefix: String::new(),
             items: vec![
-                item("sqrt", CompletionKind::Builtin),
+                item("sqrt", CompletionKind::Function),
                 item("adcs.omega_b", CompletionKind::Component),
             ],
         };
@@ -231,9 +229,9 @@ mod tests {
             replace: Span { start: 0, end: 3 },
             prefix: "sin".to_string(),
             items: vec![
-                item("asin", CompletionKind::Builtin),
-                item("sin", CompletionKind::Builtin),
-                item("sinh", CompletionKind::Builtin),
+                item("asin", CompletionKind::Function),
+                item("sin", CompletionKind::Function),
+                item("sinh", CompletionKind::Function),
             ],
         };
         rank(&mut c);

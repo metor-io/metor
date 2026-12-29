@@ -194,7 +194,7 @@ impl SampleSource {
                         return;
                     };
                     let watched: Vec<Component> = std::iter::once(component)
-                        .chain(plan.into_iter().flat_map(|p| p.ports))
+                        .chain(plan.into_iter().flat_map(|p| p.inputs))
                         .collect();
                     loop {
                         if table.update(cx, |view, cx| view.refresh(cx)).is_err() {

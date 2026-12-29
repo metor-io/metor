@@ -303,7 +303,7 @@ impl BoundHistory {
 
     pub fn extent(&self) -> Option<std::ops::Range<metor_proto::types::Timestamp>> {
         let mut ranges = std::iter::once(&self.component)
-            .chain(self.plan.iter().flat_map(|p| p.ports.iter()))
+            .chain(self.plan.iter().flat_map(|p| p.inputs.iter()))
             .filter_map(component_extent);
         let mut extent = ranges.next()?;
         for range in ranges {
@@ -367,16 +367,16 @@ impl BoundHistory {
         let Some(plan) = &self.plan else {
             return uncovered;
         };
-        for port in &plan.ports {
+        for input in &plan.inputs {
             hydrate(
                 self.session.hydrators(),
-                port,
+                input,
                 range.clone(),
                 HydratePriority::Visible,
                 cx,
             );
             // Held inputs seed from their last value before the requested range.
-            if let Some(span) = port
+            if let Some(span) = input
                 .time_series
                 .manifest()
                 .spans
@@ -386,7 +386,7 @@ impl BoundHistory {
             {
                 hydrate(
                     self.session.hydrators(),
-                    port,
+                    input,
                     span.cover_start..range.start,
                     HydratePriority::Visible,
                     cx,
@@ -420,7 +420,7 @@ impl BoundHistory {
             return uncovered;
         };
         let Some(inputs_start) = plan
-            .ports
+            .inputs
             .iter()
             .filter_map(component_extent)
             .map(|extent| extent.start)
@@ -502,7 +502,7 @@ pub(crate) fn watch_history<E: 'static>(
             .ok()
             .flatten();
         let components: Vec<_> = std::iter::once(component)
-            .chain(plan.into_iter().flat_map(|p| p.ports))
+            .chain(plan.into_iter().flat_map(|p| p.inputs))
             .collect();
         loop {
             let mut waits: Vec<_> = components

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use metor_db::DB;
 use metor_proto::types::ComponentId;
 
-use crate::dynamic::node::{BuildError, Node, NodeId, ValueType, hash_id, op_tag};
+use crate::dynamic::node::{BuildError, Node, NodeId, hash_id, op_tag};
 
 /// The node id [`from_db`] will give this component.
 ///
@@ -25,7 +25,7 @@ pub fn from_db_id(component_id: ComponentId) -> NodeId {
 
 /// Mirror `component_id` from the DB into a node. The component must be
 /// registered before this is called — its schema is read upfront so the
-/// node has a stable [`ValueType`]. To wait for a component that may not
+/// node has a stable [`ComponentSchema`](metor_db::ComponentSchema). To wait for a component that may not
 /// be registered yet, await [`crate::wait_for_component`] first.
 pub fn from_db(db: &DB, component_id: ComponentId) -> Result<Arc<Node>, BuildError> {
     let component = db
@@ -35,7 +35,7 @@ pub fn from_db(db: &DB, component_id: ComponentId) -> Result<Arc<Node>, BuildErr
     let id = from_db_id(component_id);
     Ok(Node::spawn_with_output(
         id,
-        ValueType::Value(schema),
+        schema,
         component.wal,
         |_| async {},
     ))

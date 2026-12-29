@@ -46,8 +46,12 @@ peg = "0.8.5"
 zerocopy = "0.8"
 jiff = "0.2"
 stellarator.path = "../stellarator"
-metor-expr.path = "../metor-expr"
-wasmi = { version = "1.1", default-features = false, features = ["std"] }
+metor-lang.path = "../metor-lang"
+# The versions that metor-lang pins.
+ruff_python_ast = "=0.0.8"
+ruff_python_parser = "=0.0.8"
+ruff_text_size = "=0.0.8"
+wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
 # Shares a device with Bevy, so it must be the wgpu (and glam) the Bevy rev
 # below is built on. See CLAUDE.md, "wgpu and Bevy".
 wgpu = "31"

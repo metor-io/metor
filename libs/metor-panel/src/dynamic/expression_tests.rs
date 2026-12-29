@@ -1,10 +1,10 @@
 //! Expression binding and identity tests.
 
 use metor_db::{ComponentSchema, DB};
-use metor_expr::{Binding, Resolver, Ty};
 use metor_proto::types::{ComponentId, PrimType};
 
 use crate::dynamic::expressions;
+use crate::dynamic::language::{self, Ty};
 use crate::dynamic::resolver::DbResolver;
 
 fn db_with(components: &[(&str, PrimType, &[usize])]) -> (DB, tempfile::TempDir) {
@@ -40,13 +40,13 @@ fn the_resolver_offers_the_component_tree_as_the_language_sees_it() {
     ]);
     let resolver = DbResolver::snapshot(&db);
 
-    assert_eq!(resolver.component("wheels.rpm").unwrap().ty, Ty::F64);
-    assert_eq!(resolver.component("counter.ticks").unwrap().ty, Ty::F64);
-    assert_eq!(resolver.component("adcs.safe").unwrap().ty, Ty::Bool);
+    assert_eq!(*resolver.component("wheels.rpm").unwrap().1, Ty::F64);
+    assert_eq!(*resolver.component("counter.ticks").unwrap().1, Ty::F64);
+    assert_eq!(*resolver.component("adcs.safe").unwrap().1, Ty::BOOL);
     assert_eq!(
-        resolver.component("adcs.omega_b").unwrap().ty,
-        Ty::Tensor {
-            dtype: metor_expr::Dtype::F64,
+        *resolver.component("adcs.omega_b").unwrap().1,
+        Ty {
+            prim: PrimType::F64,
             shape: vec![3],
         }
     );
@@ -60,23 +60,17 @@ fn the_resolver_offers_the_component_tree_as_the_language_sees_it() {
 #[test]
 fn a_bare_name_is_recorded_as_the_path_it_resolved_to() {
     let (db, _temp) = db_with(&[("wheels.rpm", PrimType::F64, &[])]);
-    let program =
-        metor_expr::compile_expr("rpm * 2.0", &DbResolver::snapshot(&db)).expect("compiles");
-    assert_eq!(
-        program.manifest.systems[0].inputs[0].bindings[0],
-        Binding::Component("wheels.rpm".into())
-    );
+    let program = language::compile("rpm * 2.0", &DbResolver::snapshot(&db)).expect("compiles");
+    assert_eq!(program.inputs[0].path, "wheels.rpm");
 }
 
 /// A saved resolved path is unaffected by later suffix ambiguity.
 #[test]
 fn a_later_ambiguity_does_not_disturb_what_was_already_resolved() {
     let (db, _temp) = db_with(&[("wheels.rpm", PrimType::F64, &[])]);
-    let saved = metor_expr::compile_expr("rpm * 2.0", &DbResolver::snapshot(&db))
+    let saved = language::compile("rpm * 2.0", &DbResolver::snapshot(&db))
         .expect("compiles while the name is unique");
-    let Binding::Component(recorded) = &saved.manifest.systems[0].inputs[0].bindings[0] else {
-        panic!("a bare name resolves to a component");
-    };
+    let recorded = &saved.inputs[0].path;
     assert_eq!(recorded, "wheels.rpm");
 
     // A second component ending in `.rpm` arrives.
@@ -99,8 +93,8 @@ fn a_later_ambiguity_does_not_disturb_what_was_already_resolved() {
     let crowded = DbResolver::snapshot(&db);
 
     // Typing it fresh is now a diagnostic that lists the candidates...
-    let diags = metor_expr::compile_expr("rpm * 2.0", &crowded)
-        .expect_err("the bare name is ambiguous now");
+    let diags =
+        language::compile("rpm * 2.0", &crowded).expect_err("the bare name is ambiguous now");
     let text = format!("{diags}");
     assert!(text.contains("ambiguous"), "{text}");
     assert!(
@@ -110,11 +104,8 @@ fn a_later_ambiguity_does_not_disturb_what_was_already_resolved() {
 
     // ...while the saved binding still reads exactly what it always read.
     let reloaded =
-        metor_expr::compile_expr(recorded, &crowded).expect("the recorded path is never ambiguous");
-    assert_eq!(
-        reloaded.manifest.systems[0].inputs[0].bindings[0],
-        Binding::Component("wheels.rpm".into())
-    );
+        language::compile(recorded, &crowded).expect("the recorded path is never ambiguous");
+    assert_eq!(reloaded.inputs[0].path, "wheels.rpm");
 }
 
 /// A saved binding is a string, and its first character is what says whether
@@ -151,17 +142,17 @@ fn node_ids_are_stable_across_builds() {
 }
 
 /// Two views typing the same expression against the same components reach the
-/// same content hash, and therefore share one running system rather than each
+/// same content hash, and therefore share one evaluator rather than each
 /// starting a copy of it.
 #[test]
 fn the_same_expression_hashes_the_same_way() {
     let (db, _temp) = db_with(&[("wheels.rpm", PrimType::F64, &[])]);
     let resolver = DbResolver::snapshot(&db);
     let compile = |text: &str| {
-        let program = metor_expr::compile_expr(text, &resolver).expect("compiles");
+        let program = language::compile(text, &resolver).expect("compiles");
         crate::dynamic::ops::program::Compiled::expression(text, &resolver)
-            .map(|c| c.system_hash(0, &[]))
-            .map(|h| (h, program.manifest.systems[0].inputs.len()))
+            .map(|c| c.id(&[]))
+            .map(|h| (h, program.inputs.len()))
             .expect("builds")
     };
     assert_eq!(compile("rpm * 2.0"), compile("rpm * 2.0"));
@@ -186,23 +177,19 @@ async fn an_expression_publishes_a_real_but_hidden_component() {
         std::sync::Arc::new(program::Compiled::expression("wheels.rpm * 2.0", &resolver).unwrap());
 
     let source_id = ComponentId::new("wheels.rpm");
-    let name = expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    ));
+    let name = expressions::target(&compiled);
     let component = ComponentId::new(&name);
 
-    let system = program::system(
+    let evaluator = program::spawn(
         &compiled,
-        0,
-        vec![program::PortSource::live(
+        vec![program::InputSource::live(
             db_source::from_db(&db, source_id).unwrap(),
         )],
         program::DEFAULT_FUEL,
     )
     .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let _published = expressions::publish(&db, &name, field, "wheels.rpm * 2.0").unwrap();
+    let _published =
+        expressions::publish(&db, &name, evaluator.node.clone(), "wheels.rpm * 2.0").unwrap();
 
     // The component exists, with the schema the expression computes.
     let live = db
@@ -269,7 +256,7 @@ fn a_components_id_is_carried_not_rederived() {
     let resolver = DbResolver::snapshot(&db);
 
     assert!(resolver.component(name).is_some(), "it must still type");
-    assert_eq!(resolver.id_of(name), Some(assigned));
+    assert_eq!(resolver.component(name).map(|(id, _)| id), Some(assigned));
     assert!(
         db.with_state(|s| s.get_component(assigned).is_some()),
         "the carried id must find the component"
@@ -305,20 +292,19 @@ fn db_with_ids(components: &[(&str, ComponentId, PrimType, &[usize])]) -> (DB, t
     (db, temp)
 }
 
-/// Expression ports retain the component id supplied by the resolver.
+/// Expression inputs retain the component id supplied by the resolver.
 #[test]
 fn an_expression_finds_the_components_it_names() {
     for name in ["imu.omega", "sensor.temp", "adcs.q_b_eci", "wheels.rpm"] {
         let (db, _temp) = db_with_ids(&[(name, ComponentId::new(name), PrimType::F64, &[])]);
         let resolver = DbResolver::snapshot(&db);
-        let program = metor_expr::compile_expr(&format!("{name} * 2.0"), &resolver)
+        let program = language::compile(&format!("{name} * 2.0"), &resolver)
             .unwrap_or_else(|d| panic!("`{name}` should compile, got:\n{d}"));
 
-        let ports = expressions::port_components(&program.manifest, &resolver)
-            .unwrap_or_else(|e| panic!("`{name}` should resolve to a component, got: {e}"));
-        assert_eq!(ports, vec![ComponentId::new(name)]);
+        let id = program.inputs[0].id;
+        assert_eq!(id, ComponentId::new(name));
         assert!(
-            db.with_state(|s| s.get_component(ports[0]).is_some()),
+            db.with_state(|s| s.get_component(id).is_some()),
             "`{name}` must be found under the id the expression resolved to"
         );
     }
@@ -336,7 +322,7 @@ fn an_unknown_component_says_so() {
     )]);
     let resolver = DbResolver::snapshot(&db);
     // It cannot even compile, because the resolver never offered the name.
-    let diags = metor_expr::compile_expr("nothing.here * 2.0", &resolver).unwrap_err();
+    let diags = language::compile("nothing.here * 2.0", &resolver).unwrap_err();
     assert!(format!("{diags}").contains("no component"), "{diags}");
 }
 
@@ -368,23 +354,19 @@ async fn a_published_expression_seeds_then_tails() {
     let resolver = DbResolver::snapshot(&db);
     let compiled =
         std::sync::Arc::new(program::Compiled::expression("adcs.rate + 1.0", &resolver).unwrap());
-    let name = expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    ));
+    let name = expressions::target(&compiled);
 
-    let system = program::system(
+    let evaluator = program::spawn(
         &compiled,
-        0,
-        vec![program::PortSource {
+        vec![program::InputSource {
             node: db_source::from_db(&db, source_id).unwrap(),
             seed: program::latest_sample(&db, source_id),
         }],
         program::DEFAULT_FUEL,
     )
     .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let _published = expressions::publish(&db, &name, field, "adcs.rate + 1.0").unwrap();
+    let _published =
+        expressions::publish(&db, &name, evaluator.node.clone(), "adcs.rate + 1.0").unwrap();
 
     // Then the channel keeps publishing, as the user says it does.
     for step in 1..=4 {
@@ -439,35 +421,29 @@ async fn the_registry_does_not_keep_an_unused_expression_alive() {
     let resolver = DbResolver::snapshot(&db);
     let compiled =
         std::sync::Arc::new(program::Compiled::expression("adcs.rate + 1.0", &resolver).unwrap());
-    let name = expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    ));
+    let name = expressions::target(&compiled);
 
     let mut registry = expressions::Expressions::default();
     let expression = {
-        let system = program::system(
+        let evaluator = program::spawn(
             &compiled,
-            0,
-            vec![program::PortSource {
+            vec![program::InputSource {
                 node: db_source::from_db(&db, source_id).unwrap(),
                 seed: program::latest_sample(&db, source_id),
             }],
             program::DEFAULT_FUEL,
         )
         .unwrap();
-        let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-        let published = expressions::publish(&db, &name, field.clone(), "adcs.rate + 1.0").unwrap();
+        let published =
+            expressions::publish(&db, &name, evaluator.node.clone(), "adcs.rate + 1.0").unwrap();
         let plan = crate::dynamic::ops::replay::ReplayPlan {
             compiled: compiled.clone(),
-            system: 0,
-            ports: vec![source.clone()],
-            outputs: vec![(0, ComponentId::new(&name))],
+            inputs: vec![source.clone()],
+            output: ComponentId::new(&name),
         };
         expressions::Expression::new(
             published,
-            system,
-            field,
+            evaluator,
             plan,
             crate::dynamic::worker::DynamicWorker::new()
                 .handle()
@@ -537,22 +513,17 @@ async fn an_expression_fills_a_list_trace_element_by_element() {
     let text = "xyz * 2.0";
     let resolver = DbResolver::snapshot(&db);
     let compiled = std::sync::Arc::new(program::Compiled::expression(text, &resolver).unwrap());
-    let name = expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    ));
-    let system = program::system(
+    let name = expressions::target(&compiled);
+    let evaluator = program::spawn(
         &compiled,
-        0,
-        vec![program::PortSource {
+        vec![program::InputSource {
             node: db_source::from_db(&db, source_id).unwrap(),
             seed: program::latest_sample(&db, source_id),
         }],
         program::DEFAULT_FUEL,
     )
     .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let _published = expressions::publish(&db, &name, field, text).unwrap();
+    let _published = expressions::publish(&db, &name, evaluator.node.clone(), text).unwrap();
 
     let out = ComponentId::new(&name);
     let component = db
@@ -642,7 +613,7 @@ async fn wait_for_bounds(
 /// stays empty.
 #[gpui::test]
 fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::ops::{db_source, program};
+    use crate::dynamic::ops::program;
     use crate::views::AttitudeConfig;
     use gpui::AppContext;
     use std::sync::Arc;
@@ -656,10 +627,7 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
     let source_id = ComponentId::new("xyz");
     let resolver = DbResolver::snapshot(&db);
     let compiled = Arc::new(program::Compiled::expression("xyz * 2.0", &resolver).unwrap());
-    let published = ComponentId::new(&expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    )));
+    let published = ComponentId::new(&expressions::target(&compiled));
 
     // The binding must use the expression's published component.
     assert_ne!(
@@ -799,7 +767,7 @@ fn a_view_bound_to_an_expression_rehydrates_onto_what_it_publishes(cx: &mut gpui
 /// dead panel one layer along.
 #[gpui::test]
 fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::ops::{db_source, program};
+    use crate::dynamic::ops::program;
     use crate::views::MeterConfig;
     use gpui::AppContext;
     use std::sync::Arc;
@@ -808,13 +776,9 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
     let db = Arc::new(db);
     let typed = "=rpm * 2.0";
 
-    let source_id = ComponentId::new("rpm");
     let resolver = DbResolver::snapshot(&db);
     let compiled = Arc::new(program::Compiled::expression("rpm * 2.0", &resolver).unwrap());
-    let published = ComponentId::new(&expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    )));
+    let published = ComponentId::new(&expressions::target(&compiled));
 
     let saved = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -881,7 +845,7 @@ fn rebinding_to_an_expression_survives_the_save(cx: &mut gpui::TestAppContext) {
 /// only one of the two carries text, and the other must be untouched.
 #[gpui::test]
 fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
-    use crate::dynamic::ops::{db_source, program};
+    use crate::dynamic::ops::program;
     use crate::views::xy_plot::{XyPlot, XyPlotPanelConfig, XyTraceConfig};
     use gpui::AppContext;
     use std::sync::Arc;
@@ -893,13 +857,9 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
     let db = Arc::new(db);
     let typed = "=torque * 2.0";
 
-    let source_id = ComponentId::new("torque");
     let resolver = DbResolver::snapshot(&db);
     let compiled = Arc::new(program::Compiled::expression("torque * 2.0", &resolver).unwrap());
-    let published = ComponentId::new(&expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    )));
+    let published = ComponentId::new(&expressions::target(&compiled));
 
     let saved = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -947,14 +907,11 @@ fn an_xy_axis_binds_an_expression_independently(cx: &mut gpui::TestAppContext) {
 
 /// Compile an expression over `source` and report the component it will
 /// publish into, without starting it.
-fn expression_target(db: &std::sync::Arc<DB>, body: &str, source: ComponentId) -> ComponentId {
-    use crate::dynamic::ops::{db_source, program};
+fn expression_target(db: &std::sync::Arc<DB>, body: &str) -> ComponentId {
+    use crate::dynamic::ops::program;
     let resolver = DbResolver::snapshot(db);
     let compiled = std::sync::Arc::new(program::Compiled::expression(body, &resolver).unwrap());
-    ComponentId::new(&expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source)]),
-        0,
-    )))
+    ComponentId::new(&expressions::target(&compiled))
 }
 
 /// Push one `f64` and wait for the expression's component to carry a sample
@@ -1006,7 +963,7 @@ fn a_time_series_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::
     let db = Arc::new(db);
     let source = ComponentId::new("rpm");
     let typed = "=rpm * 2.0";
-    let published = expression_target(&db, "rpm * 2.0", source);
+    let published = expression_target(&db, "rpm * 2.0");
 
     let (saved, plot) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -1065,7 +1022,7 @@ fn a_list_trace_bound_to_an_expression_restarts_on_reload(cx: &mut gpui::TestApp
     let db = Arc::new(db);
     let source = ComponentId::new("rpm");
     let typed = "=rpm * 3.0";
-    let published = expression_target(&db, "rpm * 3.0", source);
+    let published = expression_target(&db, "rpm * 3.0");
 
     let (saved, plot) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -1128,30 +1085,25 @@ async fn a_self_dot_seeds_then_tails() {
     let text = format!("({path} @ {path})");
     let resolver = DbResolver::snapshot(&db);
     let compiled = std::sync::Arc::new(program::Compiled::expression(&text, &resolver).unwrap());
-    let inputs = &compiled.manifest.systems[0].inputs;
+    let inputs = &compiled.program.inputs;
     assert_eq!(
         inputs.len(),
         1,
         "{:?}",
-        inputs.iter().map(|p| &p.bindings).collect::<Vec<_>>()
+        inputs.iter().map(|input| &input.path).collect::<Vec<_>>()
     );
-    let name = expressions::component_name(program::field_id(
-        compiled.system_hash(0, &[db_source::from_db_id(source_id)]),
-        0,
-    ));
+    let name = expressions::target(&compiled);
 
-    let system = program::system(
+    let evaluator = program::spawn(
         &compiled,
-        0,
-        vec![program::PortSource {
+        vec![program::InputSource {
             node: db_source::from_db(&db, source_id).unwrap(),
             seed: program::latest_sample(&db, source_id),
         }],
         program::DEFAULT_FUEL,
     )
     .unwrap();
-    let field = program::field(&compiled, 0, 0, system.node.clone()).unwrap();
-    let _published = expressions::publish(&db, &name, field, &text).unwrap();
+    let _published = expressions::publish(&db, &name, evaluator.node.clone(), &text).unwrap();
 
     for step in 1..=4 {
         let v = 1.0 + step as f64;
@@ -1178,7 +1130,7 @@ async fn a_self_dot_seeds_then_tails() {
         latest.timestamp(),
         Timestamp(104),
         "fault: {:?}; the expression stopped at {:?}",
-        system.health.fault(),
+        evaluator.health.fault(),
         latest.timestamp()
     );
     assert_eq!(f64::from_le_bytes(latest.data().try_into().unwrap()), 25.0);
@@ -1256,7 +1208,7 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
         )
         .unwrap();
 
-    let published = expression_target(&db, "rpm * 2.0", source);
+    let published = expression_target(&db, "rpm * 2.0");
     // Held as a view would hold it: dropping the binding stops the expression.
     let (bound, plan) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -1308,8 +1260,8 @@ fn an_expression_backfills_the_history_its_inputs_already_have(cx: &mut gpui::Te
         expressions::replay_plan(published, &later, cx)
     });
     let reloaded = reloaded.expect("the recorded text recompiles to this component");
-    assert_eq!(reloaded.outputs, vec![(0, published)]);
-    assert_eq!(reloaded.ports[0].component_id, source);
+    assert_eq!(reloaded.output, published);
+    assert_eq!(reloaded.inputs[0].component_id, source);
 }
 
 /// A plot too wide to replay must not pull its expression's inputs: the
@@ -1339,7 +1291,7 @@ fn a_window_too_wide_to_replay_shows_its_gap_without_computing(cx: &mut gpui::Te
         )
         .unwrap();
 
-    let published = expression_target(&db, "rpm * 2.0", source);
+    let published = expression_target(&db, "rpm * 2.0");
     let (_bound, plan, session) = cx.update(|cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
         let session = crate::Session::live(db.clone(), cx);
@@ -1429,7 +1381,7 @@ fn an_inspector_rebind_retains_the_expression_before_the_next_render(
     let (db, _temp) = db_with(&[("rpm", PrimType::F64, &[])]);
     let db = Arc::new(db);
     let session = cx.update(|cx| crate::Session::new(db.clone(), cx));
-    let published = expression_target(&db, "rpm * 2.0", ComponentId::new("rpm"));
+    let published = expression_target(&db, "rpm * 2.0");
     let window = cx.add_empty_window();
     let meter = window.update(|window, cx| {
         metor_gpui::set_theme(cx, Arc::new(metor_gpui::DARK.clone()));
@@ -1772,7 +1724,7 @@ fn a_faulting_expression_reports_through_its_binding(cx: &mut gpui::TestAppConte
     let db = Arc::new(db);
     let binding = cx.update(|cx| {
         let session = crate::Session::new(db.clone(), cx);
-        crate::data_binding::Binding::from_text("=[1.0, 2.0][int(rpm)]", &session, cx)
+        crate::data_binding::Binding::from_text("=[1.0, 2.0][usize(rpm)]", &session, cx)
     });
     assert!(binding.error().is_none(), "it compiles and starts");
 

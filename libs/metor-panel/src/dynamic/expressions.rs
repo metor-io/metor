@@ -5,10 +5,10 @@ use std::sync::{Arc, Weak};
 
 use gpui::{App, AppContext, Entity};
 use metor_db::DB;
-use metor_expr::Diagnostics;
 use metor_proto::types::ComponentId;
 
 use crate::Session;
+use crate::dynamic::language::{Diagnostics, Program};
 use crate::dynamic::ops::program::{self, Compiled, DEFAULT_FUEL};
 use crate::dynamic::ops::replay::ReplayPlan;
 use crate::dynamic::resolver::DbResolver;
@@ -145,17 +145,16 @@ struct ExpressionInner {
     /// The hidden component this expression publishes into. Views bind to
     /// this and take the ordinary path — history, LoD, alarms and all.
     pub component: ComponentId,
-    /// Held for their drop: the published node, the system feeding it, and
-    /// the field node between them. Cancelling their tasks is what stops an
-    /// expression.
+    /// Held for their drop: the published node, and the one that evaluates and
+    /// feeds it. Cancelling their tasks is what stops an expression.
     nodes: Vec<Arc<Node>>,
     /// Where `nodes` go to be dropped: their tasks may hold timers owned by
     /// the worker's executor, and cancelling one from the gpui thread can
     /// deadlock in `maitake`'s `Sleep::drop`.
     worker: WorkerHandle,
-    /// The same wiring, for computing the history the live system never saw.
+    /// The same wiring, for computing the history the live evaluator never saw.
     plan: ReplayPlan,
-    /// Set when the system stops evaluating, so the binding can say why its
+    /// Set when it stops evaluating, so the binding can say why its
     /// component went quiet.
     health: program::Health,
 }
@@ -171,21 +170,20 @@ impl Drop for ExpressionInner {
 impl Expression {
     /// Assemble the parts of a running expression.
     ///
-    /// `system`'s node and `field` are held only for their drop, so they are
-    /// taken here rather than exposed as fields nobody should read.
+    /// `evaluator`'s node is held only for its drop, so it is taken here
+    /// rather than exposed as a field nobody should read.
     pub fn new(
         node: Arc<Node>,
-        system: program::System,
-        field: Arc<Node>,
+        evaluator: program::Evaluator,
         plan: ReplayPlan,
         worker: WorkerHandle,
     ) -> Self {
         Expression(Arc::new(ExpressionInner {
-            component: plan.outputs[0].1,
-            nodes: vec![node, system.node, field],
+            component: plan.output,
+            nodes: vec![node, evaluator.node],
             worker,
             plan,
-            health: system.health,
+            health: evaluator.health,
         }))
     }
 
@@ -213,32 +211,6 @@ pub fn component_name(hash: NodeId) -> String {
     format!("expr.{:016x}", hash.0)
 }
 
-/// The component each port of a compiled expression reads.
-///
-/// Ids are taken from the resolver that found them, never re-derived from the
-/// path. A component's id belongs to whoever created it, and hashing the name
-/// a second time agrees with the real id for only about half of all names —
-/// which fails as "not publishing" for a component that is publishing
-/// perfectly well.
-pub(crate) fn port_components(
-    manifest: &metor_expr::Manifest,
-    resolver: &DbResolver,
-) -> Result<Vec<ComponentId>, ExprError> {
-    let mut sources = Vec::new();
-    for port in &manifest.systems[0].inputs {
-        let metor_expr::Binding::Component(path) = &port.bindings[0] else {
-            return Err(ExprError::Unbound(
-                "an expression reads components, not systems".into(),
-            ));
-        };
-        let id = resolver
-            .id_of(path)
-            .ok_or_else(|| ExprError::Unbound(format!("`{path}` is not a known component")))?;
-        sources.push(id);
-    }
-    Ok(sources)
-}
-
 /// Why an expression is not running.
 #[derive(Debug)]
 pub enum ExprError {
@@ -251,62 +223,62 @@ pub enum ExprError {
 impl std::fmt::Display for ExprError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExprError::Compile(diags) => match diags.iter().next() {
-                Some(first) => write!(f, "{}", first.message),
-                None => write!(f, "this expression could not be compiled"),
-            },
+            ExprError::Compile(diags) => f.write_str(&diags.first().message),
             ExprError::Unbound(what) => write!(f, "{what}"),
         }
     }
 }
 
 /// What compiling an expression's text against the component tree decided:
-/// the program, the components its ports read, and the component it
-/// publishes into. Starting it and replaying it both begin here.
+/// the program, and the component it publishes into. Starting it and replaying
+/// it both begin here.
 struct Resolved {
     compiled: Arc<Compiled>,
-    sources: Vec<ComponentId>,
     name: String,
     component: ComponentId,
 }
 
-fn resolve_text(text: &str, db: &DB) -> Result<Resolved, ExprError> {
-    let resolver = DbResolver::snapshot(db);
-    let compiled =
-        Arc::new(Compiled::expression(body(text), &resolver).map_err(ExprError::Compile)?);
-
-    // Which components the ports read is decided here; the nodes that read
-    // them are built on the worker thread. A source node's identity follows
-    // from its component id alone, so the hash below needs nothing built.
-    let sources = port_components(&compiled.manifest, &resolver)?;
-    let port_ids: Vec<NodeId> = sources
-        .iter()
-        .map(|id| crate::dynamic::ops::db_source::from_db_id(*id))
+/// The name of the component that an expression publishes into.
+///
+/// An input's node takes its identity from its component id alone, so this
+/// needs nothing built.
+pub(crate) fn target(compiled: &Compiled) -> String {
+    let inputs = compiled.program.inputs.iter();
+    let ids: Vec<NodeId> = inputs
+        .map(|input| crate::dynamic::ops::db_source::from_db_id(input.id))
         .collect();
-    let system_id = compiled.system_hash(0, &port_ids);
-    let name = component_name(program::field_id(system_id, 0));
+    component_name(compiled.id(&ids))
+}
+
+fn resolve_text(text: &str, db: &DB) -> Result<Resolved, ExprError> {
+    let compiled =
+        Compiled::expression(body(text), &DbResolver::snapshot(db)).map_err(ExprError::Compile)?;
+    let name = target(&compiled);
     Ok(Resolved {
-        compiled,
-        sources,
+        compiled: Arc::new(compiled),
         component: ComponentId::new(&name),
         name,
     })
 }
 
 impl Resolved {
-    /// The replay wiring, once every port's component is known to the db.
+    fn program(&self) -> &Program {
+        &self.compiled.program
+    }
+
+    /// The replay wiring, once every input's component is known to the db.
     fn plan(&self, db: &DB) -> Result<ReplayPlan, ExprError> {
-        let ports = db.with_state(|state| {
-            self.sources
-                .iter()
-                .map(|id| state.get_component(*id).cloned())
+        let inputs = db.with_state(|state| {
+            let inputs = self.program().inputs.iter();
+            inputs
+                .map(|input| state.get_component(input.id).cloned())
                 .collect::<Option<Vec<_>>>()
         });
         Ok(ReplayPlan {
             compiled: self.compiled.clone(),
-            system: 0,
-            ports: ports.ok_or_else(|| ExprError::Unbound("a port's component is gone".into()))?,
-            outputs: vec![(0, self.component)],
+            inputs: inputs
+                .ok_or_else(|| ExprError::Unbound("an input's component is gone".into()))?,
+            output: self.component,
         })
     }
 }
@@ -320,7 +292,7 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
     let resolved = resolve_text(text, db)?;
 
     // Two views typing the same expression against the same components reach
-    // the same hash, and therefore share one running system rather than each
+    // the same hash, and therefore share one evaluator rather than each
     // starting a copy of it.
     if let Some(running) = running(resolved.component, session, cx) {
         return Ok(running);
@@ -332,21 +304,19 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
         let compiled = resolved.compiled.clone();
         let db = db.clone();
         let name = resolved.name.clone();
-        let sources = resolved.sources;
         let label = body(text).to_string();
         let disposer = worker.clone();
         worker.call(move || -> Result<Expression, BuildError> {
-            let mut ports = Vec::with_capacity(sources.len());
-            for id in &sources {
-                ports.push(program::PortSource {
-                    node: crate::dynamic::ops::db_source::from_db(&db, *id)?,
-                    seed: program::latest_sample(&db, *id),
+            let mut sources = Vec::with_capacity(compiled.program.inputs.len());
+            for input in &compiled.program.inputs {
+                sources.push(program::InputSource {
+                    node: crate::dynamic::ops::db_source::from_db(&db, input.id)?,
+                    seed: program::latest_sample(&db, input.id),
                 });
             }
-            let system = program::system(&compiled, 0, ports, DEFAULT_FUEL)?;
-            let field = program::field(&compiled, 0, 0, system.node.clone())?;
-            let node = publish(&db, &name, field.clone(), &label)?;
-            Ok(Expression::new(node, system, field, plan, disposer))
+            let evaluator = program::spawn(&compiled, sources, DEFAULT_FUEL)?;
+            let node = publish(&db, &name, evaluator.node.clone(), &label)?;
+            Ok(Expression::new(node, evaluator, plan, disposer))
         })
     };
     let built = built

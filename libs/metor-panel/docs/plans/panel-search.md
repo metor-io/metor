@@ -102,7 +102,7 @@ the chips and the row builders take a `&Query`:
 ## Left alone
 
 Plots, dashboards, 3D, traffic lights, value strips and monitors bind through
-pickers whose `ExpressionRow` already searches via `metor_expr::complete`;
+pickers whose `ExpressionRow` already searches via `language::complete`;
 the inspector/palette is already fuzzy. Nothing to add there.
 
 ## Order and size

@@ -150,8 +150,8 @@ Design `docs/plans/18-io.md`, plan `18-io-plan.md`, chunk plans
   with it. Give the cycle a monotonic clock for deadlines, kept beside the
   wall timestamp that records carry, so a sim run stays deterministic.
 - Layers from config. Target files install layers (fault injection over
-  real hardware for HIL, transport faults in sims) through metor-expr or
-  WASM rather than a built-in rule language. The layer mechanism itself
+  real hardware for HIL, transport faults in sims) through metor-lang
+  or WASM rather than a built-in rule language. The layer mechanism itself
   (the stack, its verdicts, and a counting layer) returns with this work.
   Until then faults are injected through models.
 - stellarator on the one op type. Its executor, ops, and backends move
