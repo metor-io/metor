@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
@@ -164,8 +165,8 @@ impl Session {
             let _ = writeln!(source, "{item}");
         }
         let _ = writeln!(source, "@export\ndef {ENTRY}(){returns}:");
-        for line in run.iter().flat_map(|stmt| stmt.lines()) {
-            let _ = writeln!(source, "    {line}");
+        for stmt in &run {
+            let _ = writeln!(source, "{}", indented(stmt));
         }
         self.read_files()?;
         self.compiler.set_file(MODULE, &*source);
@@ -208,6 +209,26 @@ const SHOWN: &str = "))";
 /// The expression in a statement that shows it.
 fn shown(line: &str) -> Option<&str> {
     line.strip_prefix(SHOW)?.strip_suffix(SHOWN)
+}
+
+/// A statement as it is in a function. Lines that begin inside a string stay
+/// as they are, since spaces would be part of it.
+fn indented(stmt: &str) -> String {
+    const INDENT: &str = "    ";
+    let parsed = parse_unchecked_source(stmt, PySourceType::Python);
+    let strings = parsed.tokens().iter().filter(|token| {
+        use TokenKind::{FStringMiddle, String, TStringMiddle};
+        matches!(token.kind(), String | FStringMiddle | TStringMiddle)
+    });
+    let strings: Vec<_> = strings.map(|token| token.range().to_std_range()).collect();
+    let mut all = INDENT.to_string();
+    for (at, char) in stmt.char_indices() {
+        all.push(char);
+        if char == '\n' && !strings.iter().any(|string| string.contains(&at)) {
+            all.push_str(INDENT);
+        }
+    }
+    all
 }
 
 /// Whether to wait for more lines: `text` ends too early, or in a block that

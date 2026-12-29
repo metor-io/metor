@@ -199,3 +199,12 @@ fn blocks_wait_for_an_empty_line() {
         assert!(!is_incomplete(text), "{text}");
     }
 }
+
+#[test]
+fn strings_keep_their_lines() {
+    assert_eq!(value(&["\"\"\"a\n  b\"\"\""]), "\"a\\n  b\" : str");
+    assert_eq!(value(&["s = \"\"\"a\n  b\"\"\"", "len(s)"]), "5 : usize");
+    assert_eq!(value(&["len(\n  \"\"\"a\nb\"\"\"\n)"]), "3 : usize");
+    let text = "n = 1\ns: FrameStr[Literal[8]] = f\"\"\"{n}\n {n}\"\"\"";
+    assert_eq!(value(&[text, "len(s)"]), "4 : usize");
+}
