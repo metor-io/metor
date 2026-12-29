@@ -781,3 +781,47 @@ def f() -> i32:
     many_ifs.push_str("    return n\n");
     assert_eq!(errors(&many_ifs), Vec::<String>::new());
 }
+
+/// A list takes its type from the other side, which still runs after it.
+#[test]
+fn a_list_runs_before_what_gives_its_type() {
+    let source = "
+@dataclass
+class S:
+    n: i32
+    v: Array[i32, Literal[2]]
+
+def bump(s: mut[S]) -> Array[i32, Literal[2]]:
+    s.n += 10
+    s.v[0] += 10
+    return s.v
+
+def next(s: mut[S]) -> i32:
+    s.n += 1
+    return s.n
+
+def reads() -> i32:
+    s = S(1, [0, 0])
+    r = [s.n, 1] + bump(s)
+    return r[0]
+
+def calls() -> i32:
+    s = S(1, [0, 0])
+    r = [next(s), 1] - bump(s)
+    return r[0]
+
+def later() -> i32:
+    s = S(1, [5, 5])
+    r = [bump(s)[0], 1] + s.v
+    return r[0]
+
+def same() -> i32:
+    s = S(15, [5, 5])
+    return 1 if [s.n, 5] == bump(s) else 0
+";
+    let mut host = compile(&[("test", source)], "test");
+    for (name, want) in [("reads", 11), ("calls", -8), ("later", 30), ("same", 1)] {
+        let result = host.call(name, &[]).expect("no trap");
+        assert_eq!(result.and_then(|v| v.i32()), Some(want), "{name}");
+    }
+}

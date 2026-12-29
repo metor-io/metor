@@ -532,9 +532,16 @@ impl<'db> Lower<'db> {
         };
         if (self.is_literal(a) || a_fills) && !self.is_literal(b) && !b_fills {
             let wanted = hint(self, b, false, None);
-            let b = self.value(b, wanted.as_ref(), None);
+            // Lowered first for its type, but it runs second.
+            let effects = self.effects;
+            let (b, code) = self.aside(|l| l.value(b, wanted.as_ref(), None));
+            let changes = self.effects != effects;
             let wanted = hint(self, a, a_fills, Some(&b.ty));
-            let a = self.value(a, wanted.as_ref(), None);
+            let mut a = self.value(a, wanted.as_ref(), None);
+            if changes {
+                self.freeze(&mut a);
+            }
+            self.append(code);
             (a, b)
         } else {
             let wanted = hint(self, a, a_fills, None);
