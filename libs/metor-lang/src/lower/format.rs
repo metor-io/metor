@@ -60,6 +60,24 @@ struct Braced<'db> {
     before: usize,
 }
 
+/// An evaluated f-string segment before text values are coerced to views.
+enum FormatPart<'a, 'db> {
+    Text(&'a str),
+    Value(Braced<'db>),
+}
+
+/// An f-string segment after text values have been coerced to `str` views.
+enum ResolvedPart<'a, 'db> {
+    Text(&'a str),
+    TextView {
+        view: View,
+        longest: Option<u64>,
+        style: Style,
+        span: Span,
+    },
+    Value(Braced<'db>),
+}
+
 impl<'db> Lower<'db> {
     /// Lowers `f".."`.
     pub(super) fn format(&mut self, parts: &[syntax::Part], room: Room, span: Span) -> Value<'db> {
@@ -104,7 +122,7 @@ impl<'db> Lower<'db> {
                             before,
                             value,
                         };
-                        self.steps_of(vec![(None, Some(braced))])
+                        self.steps_of(vec![FormatPart::Value(braced)])
                     }
                     ty => {
                         let ty = ty.display(self.db);
@@ -175,9 +193,10 @@ impl<'db> Lower<'db> {
             Scalar::Int(int) if int.is_signed() => (Ty::Int(Int::I64), Scalar::I64),
             _ => (Ty::Int(Int::U64), Scalar::Int(Int::U64)),
         };
-        let number = match number.ty == scalar {
-            true => number,
-            false => Expr::convert(scalar, number),
+        let number = if number.ty == scalar {
+            number
+        } else {
+            Expr::convert(scalar, number)
         };
         let mut args = vec![
             Arg::Address(out.clone()),
@@ -191,30 +210,34 @@ impl<'db> Lower<'db> {
         Expr::load(USIZE, after)
     }
 
-    fn steps(&mut self, parts: &[syntax::Part]) -> Option<Steps> {
-        let mut all = Vec::with_capacity(parts.len());
+    fn steps<'a>(&mut self, parts: &'a [syntax::Part]) -> Option<Steps> {
+        let mut all: Vec<FormatPart<'a, 'db>> = Vec::with_capacity(parts.len());
         let mut is_fine = true;
         for part in parts {
             match part {
-                syntax::Part::Text(text) => all.push((Some(text.as_str()), None)),
+                syntax::Part::Text(text) => all.push(FormatPart::Text(text.as_str())),
                 syntax::Part::Value(e, spec) => {
                     let before = self.events.len();
-                    let earlier = all.iter_mut().filter_map(|(_, braced)| braced.as_mut());
                     let value = self.after(
                         |l| {
-                            earlier.for_each(|braced: &mut Braced<'db>| l.freeze(&mut braced.value))
+                            for part in &mut all {
+                                if let FormatPart::Value(braced) = part {
+                                    l.freeze(&mut braced.value);
+                                }
+                            }
                         },
                         |l| l.value(e, None, None),
                     );
-                    let style = self.style_of(&value.ty, spec, e.span);
-                    is_fine &= style.is_some();
-                    let braced = style.map(|style| Braced {
-                        value,
-                        style,
-                        span: e.span,
-                        before,
-                    });
-                    all.push((None, braced));
+                    if let Some(style) = self.style_of(&value.ty, spec, e.span) {
+                        all.push(FormatPart::Value(Braced {
+                            value,
+                            style,
+                            span: e.span,
+                            before,
+                        }));
+                    } else {
+                        is_fine = false;
+                    }
                 }
             }
         }
@@ -261,52 +284,65 @@ impl<'db> Lower<'db> {
         }
     }
 
-    fn steps_of(&mut self, mut all: Vec<(Option<&str>, Option<Braced<'db>>)>) -> Option<Steps> {
-        let mut views = Vec::new();
-        for braced in all
-            .iter_mut()
-            .rev()
-            .filter_map(|(_, braced)| braced.as_mut())
-        {
-            if braced.value.ty.is_text() {
-                let longest = match (&braced.value.ty, &braced.value.kind) {
-                    (Ty::FrameStr(size), _) => Some(u64::from(size.known().unwrap_or(1)) - 1),
-                    (_, Kind::View(view)) => match *view.len.kind {
-                        M::Int(len) => Some(len as u64),
+    fn steps_of(&mut self, all: Vec<FormatPart<'_, 'db>>) -> Option<Steps> {
+        // Coerce text parts from right to left so each `coerce_at(..., before)`
+        // inserts its temporary `Overwrite` before earlier event indices shift.
+        let mut resolved = Vec::with_capacity(all.len());
+        for part in all.into_iter().rev() {
+            let next = match part {
+                FormatPart::Text(text) => ResolvedPart::Text(text),
+                FormatPart::Value(braced) if braced.value.ty.is_text() => {
+                    let longest = match (&braced.value.ty, &braced.value.kind) {
+                        (Ty::FrameStr(size), _) => Some(u64::from(size.known().unwrap_or(1)) - 1),
+                        (_, Kind::View(view)) => match *view.len.kind {
+                            M::Int(len) => Some(len as u64),
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                };
-                let value = std::mem::replace(&mut braced.value, Value::error());
-                let view = self.coerce_at(value, &Ty::Str, braced.span, braced.before)?;
-                views.push((view, longest));
-            }
+                    };
+                    let view =
+                        self.coerce_at(braced.value, &Ty::Str, braced.span, braced.before)?;
+                    ResolvedPart::TextView {
+                        view,
+                        longest,
+                        style: braced.style,
+                        span: braced.span,
+                    }
+                }
+                FormatPart::Value(braced) => ResolvedPart::Value(braced),
+            };
+            resolved.push(next);
         }
+        resolved.reverse();
         let mut steps = Steps {
             all: Vec::new(),
             longest: 0,
             endless: None,
         };
-        for (text, braced) in all {
-            if let Some(text) = text {
-                steps.text(text);
-            }
-            let Some(Braced {
+        for part in resolved {
+            let Braced {
                 value, style, span, ..
-            }) = braced
-            else {
-                continue;
-            };
-            match (value.ty, value.kind) {
-                // What was text is a view by now.
-                (Ty::Error, _) => {
-                    let (view, longest) = views.pop()?;
+            } = match part {
+                ResolvedPart::Text(text) => {
+                    steps.text(text);
+                    continue;
+                }
+                ResolvedPart::TextView {
+                    view,
+                    longest,
+                    style,
+                    span,
+                } => {
                     match style.longest_text(longest) {
                         Some(longest) => steps.longest += longest,
                         None => steps.endless = steps.endless.or(Some(span)),
                     }
                     steps.all.push(Step::View(view, style, span));
+                    continue;
                 }
+                ResolvedPart::Value(braced) => braced,
+            };
+            match (value.ty, value.kind) {
                 (Ty::Bool, Kind::Scalar(test)) => {
                     let view = self.choose(vec![(test, "True".into())], "False");
                     steps.longest += 5;
@@ -314,16 +350,15 @@ impl<'db> Lower<'db> {
                 }
                 (Ty::Enum(def), Kind::Scalar(value)) => {
                     let value = self.once(value);
-                    let mut names =
-                        enumeration(self.db, def)
-                            .members
-                            .iter()
-                            .map(|(name, member)| {
-                                let member = Expr::int(value.ty, *member);
-                                let test = Expr::compare(CompareOp::Eq, value.clone(), member);
-                                (test, name.to_string())
-                            });
-                    let mut names: Vec<_> = names.by_ref().collect();
+                    let mut names: Vec<_> = enumeration(self.db, def)
+                        .members
+                        .iter()
+                        .map(|(name, member)| {
+                            let member = Expr::int(value.ty, *member);
+                            let test = Expr::compare(CompareOp::Eq, value.clone(), member);
+                            (test, name.to_string())
+                        })
+                        .collect();
                     let longest = names.iter().map(|(_, name)| style.padded(name)).max();
                     let (_, last) = names.pop()?;
                     let view = self.choose(names, &last);
@@ -519,7 +554,7 @@ impl Style {
     }
 
     /// How many bytes fill what `chars` characters leave of the width.
-    fn filled(self, chars: u64) -> u64 {
+    fn padding_bytes(self, chars: u64) -> u64 {
         u64::from(self.width).saturating_sub(chars) * self.fill.len_utf8() as u64
     }
 
@@ -530,7 +565,7 @@ impl Style {
         let (count, len) = chars.fold((0, 0), |(count, len), c| {
             (count + 1, len + c.len_utf8() as u64)
         });
-        len + self.filled(count)
+        len + self.padding_bytes(count)
     }
 
     /// The most bytes that text of up to `len` takes.
@@ -541,7 +576,7 @@ impl Style {
             (Some(len), Some(cut)) => len.min(cut),
             (len, cut) => len.or(cut)?,
         };
-        Some((len + self.filled(len.div_ceil(4))).max(self.filled(0)))
+        Some((len + self.padding_bytes(len.div_ceil(4))).max(self.padding_bytes(0)))
     }
 
     /// The most bytes that a number takes.
@@ -578,7 +613,7 @@ impl Style {
         };
         let has_sign = is_signed || self.bits >> 3 & 3 != 0;
         let prefix = if self.bits & PREFIX != 0 { 2 } else { 0 };
-        (len + u64::from(has_sign) + prefix).max(self.filled(0))
+        (len + u64::from(has_sign) + prefix).max(self.padding_bytes(0))
     }
 }
 

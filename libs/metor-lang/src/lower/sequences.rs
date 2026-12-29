@@ -1,12 +1,15 @@
 //! Lowers slices, `FixedList`, indexing, and `for`.
 
-use super::{Access, Aside, Kind, Loc, Lower, M, USIZE, Value, View, is_const};
+use super::{Access, Aside, I64_TY, Kind, Loc, Lower, M, USIZE, USIZE_TY, Value, View, is_const};
 use crate::borrow::{Event, Label, Path, RootKind};
 use crate::mir::{Expr, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
 use crate::types::{Int, Ty, is_host_made, list_items};
 
-pub(super) const USIZE_TY: Ty<'static> = Ty::Int(Int::Usize);
+enum SliceBound {
+    FromStart(Expr),
+    FromEnd(u32),
+}
 
 pub(super) fn compare(op: CompareOp, a: &Expr, b: &Expr) -> Expr {
     if let (M::Int(a), M::Int(b)) = (&*a.kind, &*b.kind) {
@@ -78,7 +81,7 @@ impl<'db> Lower<'db> {
         let M::Load(place) = &*expr.kind else {
             return None;
         };
-        if place.offset != 0 || !place.indices.is_empty() {
+        if !place.is_direct_local() {
             return None;
         }
         self.symbolic_dims
@@ -262,7 +265,7 @@ impl<'db> Lower<'db> {
         if !self.is_literal(index) || self.has_float(index) {
             return None;
         }
-        let value = self.attempt(|l| l.scalar(index, &Ty::Int(Int::I64)));
+        let value = self.attempt(|l| l.scalar(index, &I64_TY));
         match *value.kind {
             M::Int(at) if at < 0 => u32::try_from(-at).ok(),
             _ => None,
@@ -290,10 +293,10 @@ impl<'db> Lower<'db> {
         // Counted from the start, or else from the end.
         let bound = |l: &mut Self, bound: Option<&syntax::Expr>| {
             bound.map(|bound| match l.distance_from_end(bound) {
-                Some(back) => Err(back),
+                Some(back) => SliceBound::FromEnd(back),
                 None => {
                     let bound = l.scalar(bound, &USIZE_TY);
-                    Ok(l.once(bound))
+                    SliceBound::FromStart(l.once(bound))
                 }
             })
         };
@@ -302,16 +305,17 @@ impl<'db> Lower<'db> {
             |l| (bound(l, from), bound(l, to)),
         );
         let len = self.once(view.len.clone());
-        let mut bound = |bound: Option<Result<Expr, u32>>| {
-            bound.map(|bound| {
+        let mut bound = |bound: Option<SliceBound>| {
+            bound.map(|bound| match bound {
+                SliceBound::FromStart(expr) => expr,
                 // Before the start this wraps, to a bound past the end.
-                bound.unwrap_or_else(|back| {
+                SliceBound::FromEnd(back) => {
                     let bound = match *len.kind {
                         M::Int(len) if len < back.into() => Expr::int(USIZE, i128::from(u32::MAX)),
                         _ => arithmetic(Op::Sub, &len, &Expr::usize(back)),
                     };
                     self.once(bound)
-                })
+                }
             })
         };
         let (from, to) = (bound(from), bound(to));
@@ -398,7 +402,7 @@ impl<'db> Lower<'db> {
         };
         let stride = self.size(&element).size;
         self.index_place(&mut place, index, len, stride);
-        let mut path = base.value.path.take().map(|p| p.field(u32::MAX as usize));
+        let mut path = base.value.path.take().map(Path::element);
         if let Kind::View(view) = &base.value.kind {
             base.access = Access::View;
             path = Some(Path::root(view.root));
@@ -497,8 +501,8 @@ impl<'db> Lower<'db> {
 
 /// Library functions on sequences.
 impl<'db> Lower<'db> {
-    /// The one unnamed argument of `name`.
-    pub(super) fn only<'a>(
+    /// The single unnamed argument of `name`, or an error.
+    pub(super) fn single_unnamed_arg<'a>(
         &mut self,
         name: &str,
         args: &'a [syntax::Arg],
@@ -514,7 +518,7 @@ impl<'db> Lower<'db> {
     }
 
     pub(super) fn length(&mut self, args: &[syntax::Arg], span: Span) -> Value<'db> {
-        let Some(arg) = self.only("len", args, span) else {
+        let Some(arg) = self.single_unnamed_arg("len", args, span) else {
             return Value::error();
         };
         let value = self.loc(arg).value;
@@ -548,7 +552,7 @@ impl<'db> Lower<'db> {
         span: Span,
         want: Option<&Ty<'db>>,
     ) -> Value<'db> {
-        let Some(arg) = self.only("copy", args, span) else {
+        let Some(arg) = self.single_unnamed_arg("copy", args, span) else {
             return Value::error();
         };
         let mut value = self.value(arg, want, None);
@@ -625,7 +629,7 @@ impl<'db> Lower<'db> {
             }
             None
         } else {
-            match self.only(name, args, span) {
+            match self.single_unnamed_arg(name, args, span) {
                 Some(arg) => Some(arg),
                 None => return Value::error(),
             }
@@ -640,15 +644,7 @@ impl<'db> Lower<'db> {
                 // It may be read from this list.
                 self.freeze(&mut new);
                 let (items, len) = parts(&place);
-                self.effects += 1;
-                let size = self.size(&value.ty).size;
-                self.out.push(Stmt::Note(Note::Changed {
-                    at: place.clone(),
-                    size,
-                }));
-                if let Some(path) = &value.path {
-                    self.events.push(Event::Mutate(path.clone(), list_span));
-                }
+                self.mark_list_changed(&place, &value.ty, value.path.as_ref(), list_span);
                 let fits = compare(CompareOp::Lt, &len, &room);
                 self.out.push(Stmt::Assign(result.clone(), fits));
                 let ((), add) = self.aside(|l| {
@@ -671,15 +667,7 @@ impl<'db> Lower<'db> {
                     return Value::error();
                 };
                 let (items, len) = parts(&place);
-                self.effects += 1;
-                let size = self.size(&value.ty).size;
-                self.out.push(Stmt::Note(Note::Changed {
-                    at: place.clone(),
-                    size,
-                }));
-                if let Some(path) = &value.path {
-                    self.events.push(Event::Mutate(path.clone(), list_span));
-                }
+                self.mark_list_changed(&place, &value.ty, value.path.as_ref(), list_span);
                 self.events
                     .push(Event::Read(Path::root(more.root), arg.span));
                 if let Some(path) = value.path.as_ref().filter(|_| element.borrows(self.db)) {
@@ -706,15 +694,7 @@ impl<'db> Lower<'db> {
                 let count = self.after(freeze, |l| l.scalar(arg, &USIZE_TY));
                 let count = self.once(count);
                 let (items, len) = parts(&place);
-                self.effects += 1;
-                let size = self.size(&value.ty).size;
-                self.out.push(Stmt::Note(Note::Changed {
-                    at: place.clone(),
-                    size,
-                }));
-                if let Some(path) = &value.path {
-                    self.events.push(Event::Mutate(path.clone(), list_span));
-                }
+                self.mark_list_changed(&place, &value.ty, value.path.as_ref(), list_span);
                 self.out
                     .push(Stmt::Assert(compare(CompareOp::Le, &count, &len)));
                 let left = Expr::binary(Op::Sub, len, count.clone());
@@ -728,20 +708,24 @@ impl<'db> Lower<'db> {
                 return Value::none();
             }
             _ => {
-                self.effects += 1;
-                let size = self.size(&value.ty).size;
-                self.out.push(Stmt::Note(Note::Changed {
-                    at: place.clone(),
-                    size,
-                }));
-                if let Some(path) = &value.path {
-                    self.events.push(Event::Mutate(path.clone(), list_span));
-                }
+                self.mark_list_changed(&place, &value.ty, value.path.as_ref(), list_span);
                 self.out.push(Stmt::Assign(place, Expr::usize(0)));
                 return Value::none();
             }
         }
         Value::scalar(Ty::Bool, Expr::load(Scalar::Bool, result))
+    }
+
+    fn mark_list_changed(&mut self, place: &Place, ty: &Ty<'db>, path: Option<&Path>, span: Span) {
+        self.effects += 1;
+        let size = self.size(ty).size;
+        self.out.push(Stmt::Note(Note::Changed {
+            at: place.clone(),
+            size,
+        }));
+        if let Some(path) = path {
+            self.events.push(Event::Mutate(path.clone(), span));
+        }
     }
 }
 
@@ -774,12 +758,12 @@ impl<'db> Lower<'db> {
             };
             return self.for_split((name, target.span), text, args, iter.span, body);
         }
-        if let Some(args) = self.loops_over("range", iter) {
+        if let Some(args) = self.builtin_call_args("range", iter) {
             return self.for_range(target, args, iter.span, body);
         }
         let (mut counter, mut target, mut iter) = (None, target, iter);
-        if let Some(args) = self.loops_over("enumerate", iter) {
-            let Some(inner) = self.only("enumerate", args, iter.span) else {
+        if let Some(args) = self.builtin_call_args("enumerate", iter) {
+            let Some(inner) = self.single_unnamed_arg("enumerate", args, iter.span) else {
                 return;
             };
             let ExprKind::Tuple(targets) = &target.kind else {
@@ -793,7 +777,7 @@ impl<'db> Lower<'db> {
             (counter, target, iter) = (Some(i), x, inner);
         }
         let single = std::slice::from_ref(target);
-        let (targets, iters) = match (self.loops_over("zip", iter), &target.kind) {
+        let (targets, iters) = match (self.builtin_call_args("zip", iter), &target.kind) {
             (Some(args), ExprKind::Tuple(targets)) if args.len() == targets.len() => {
                 if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
                     self.error(arg.value.span, "`zip` takes unnamed arguments");
@@ -869,17 +853,19 @@ impl<'db> Lower<'db> {
     /// Lowers a loop that runs `body` while `test` holds.
     fn count_loop(&mut self, test: Expr, body: impl FnOnce(&mut Self)) {
         self.stmt_loop(|l| {
-            let end = l.flow.clone();
-            let broken = l.loops.pop().expect("`stmt_loop` pushed it");
-            l.loops.push(broken.join(end));
+            l.join_loop_exit(l.flow.clone());
             l.break_unless(test);
             body(l);
         });
     }
 
-    /// The arguments of `iter`, if it calls the builtin `name`.
-    fn loops_over<'a>(&self, name: &str, iter: &'a syntax::Expr) -> Option<&'a [syntax::Arg]> {
-        let ExprKind::Call(func, args) = &iter.kind else {
+    /// Returns the argument slice if `expr` is a call to the builtin `name`.
+    fn builtin_call_args<'a>(
+        &self,
+        name: &str,
+        expr: &'a syntax::Expr,
+    ) -> Option<&'a [syntax::Arg]> {
+        let ExprKind::Call(func, args) = &expr.kind else {
             return None;
         };
         self.is_builtin(func, name).then_some(&args[..])
@@ -957,7 +943,7 @@ impl<'db> Lower<'db> {
         };
         let step = match args.get(2) {
             None => 1,
-            Some(arg) => match *self.scalar(&arg.value, &Ty::Int(Int::I64)).kind {
+            Some(arg) => match *self.scalar(&arg.value, &I64_TY).kind {
                 M::Int(0) => {
                     self.error(arg.value.span, "a step cannot be 0");
                     return;

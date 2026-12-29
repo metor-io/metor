@@ -43,7 +43,7 @@ impl<'db> Lower<'db> {
         self.shown = Some(value.ty);
         // It lends nothing, so that a local's can leave the function. The REPL
         // reads it before anything else runs.
-        let ty = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+        let ty = Ty::Slice(Box::new(U8_TY));
         let root = self.root(Label::Temp, &ty, RootKind::View);
         self.events.push(Event::ClearLoans(root));
         let view = View {

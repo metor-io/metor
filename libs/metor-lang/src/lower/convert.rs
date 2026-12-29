@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endian {
+    Little,
+    Big,
+}
+
 impl<'db> Lower<'db> {
     /// Lowers `u16(x)`.
     pub(super) fn convert(&mut self, arg: &syntax::Expr, ty: Ty<'db>, span: Span) -> Value<'db> {
@@ -54,7 +60,7 @@ impl<'db> Lower<'db> {
         span: Span,
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Value<'db> {
-        let Some(arg) = self.only(def.name(self.db), args, span) else {
+        let Some(arg) = self.single_unnamed_arg(def.name(self.db), args, span) else {
             return Value::error();
         };
         let value = self.value(arg, None, None);
@@ -108,10 +114,9 @@ impl<'db> Lower<'db> {
 
     /// Lowers `seconds(x)`, `millis(x)`, or `micros(x)`.
     pub(super) fn time_of(&mut self, name: &str, args: &[syntax::Arg], span: Span) -> Value<'db> {
-        let Some(arg) = self.only(name, args, span) else {
+        let Some(arg) = self.single_unnamed_arg(name, args, span) else {
             return Value::error();
         };
-        let i64_ = Ty::Int(Int::I64);
         let micros = if name == "seconds" {
             let x = self.scalar(arg, &F64);
             if let M::Float(x) = *x.kind {
@@ -125,12 +130,12 @@ impl<'db> Lower<'db> {
                 Expr::convert(Scalar::I64, micros)
             }
         } else {
-            let x = self.scalar(arg, &i64_);
+            let x = self.scalar(arg, &I64_TY);
             if name == "micros" {
                 x
             } else {
                 let thousand = Expr::int(Scalar::I64, 1_000);
-                let micros = self.arithmetic(BinaryOp::Mul, i64_, x, thousand, span);
+                let micros = self.arithmetic(BinaryOp::Mul, I64_TY, x, thousand, span);
                 let Kind::Scalar(micros) = micros.kind else {
                     return Value::error();
                 };
@@ -154,19 +159,18 @@ impl<'db> Lower<'db> {
         let Kind::Scalar(micros) = self.load_scalar(value).kind else {
             return Value::error();
         };
-        let i64_ = Ty::Int(Int::I64);
         match name {
             "seconds" => {
-                let f64_ = Scalar::Float(Float::F64);
-                let micros = Expr::convert(f64_, micros);
-                let million = Expr::float(f64_, 1e6);
+                let float_scalar = Scalar::Float(Float::F64);
+                let micros = Expr::convert(float_scalar, micros);
+                let million = Expr::float(float_scalar, 1e6);
                 Value::scalar(F64, Expr::binary(Op::Div, micros, million))
             }
             "millis" => {
                 let thousand = Expr::int(Scalar::I64, 1_000);
-                self.arithmetic(BinaryOp::FloorDiv, i64_, micros, thousand, span)
+                self.arithmetic(BinaryOp::FloorDiv, I64_TY, micros, thousand, span)
             }
-            _ => Value::scalar(i64_, micros),
+            _ => Value::scalar(I64_TY, micros),
         }
     }
 }
@@ -216,18 +220,18 @@ impl<'db> Lower<'db> {
             ("from_le_bytes" | "from_be_bytes", _) => {}
             ("from_bits", Ty::Float(float)) => {
                 let bits = bits_of(*float);
-                let Some(arg) = self.only(name, args, span) else {
+                let Some(arg) = self.single_unnamed_arg(name, args, span) else {
                     return Value::error();
                 };
                 let value = self.scalar(arg, &Ty::Int(bits));
-                return self.reread(value, number, size);
+                return self.bitcast_scalar(value, number, size);
             }
             _ => return self.error(span, format!("`{ty}` has no `{name}`")),
         }
-        let Some(arg) = self.only(name, args, span) else {
+        let Some(arg) = self.single_unnamed_arg(name, args, span) else {
             return Value::error();
         };
-        let byte_slice = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+        let byte_slice = Ty::Slice(Box::new(U8_TY));
         let Some(view) = self.view(arg, &byte_slice) else {
             return Value::error();
         };
@@ -243,13 +247,18 @@ impl<'db> Lower<'db> {
         }
         // Copied, because the bytes may not be aligned.
         let to = Place::local(self.local(Local::Memory { size, align: size }));
-        self.copy_bytes(&to, view.at, size, name == "from_be_bytes");
+        let endian = if name == "from_be_bytes" {
+            Endian::Big
+        } else {
+            Endian::Little
+        };
+        self.copy_bytes(&to, view.at, size, endian);
         self.read(number, to, None)
     }
 
-    /// Copies a number's bytes, or puts them in the opposite order.
-    fn copy_bytes(&mut self, to: &Place, from: Place, size: u32, reverse: bool) {
-        if !reverse {
+    /// Copies a number's bytes, reversing them when converting to/from big-endian.
+    fn copy_bytes(&mut self, to: &Place, from: Place, size: u32, endian: Endian) {
+        if endian == Endian::Little {
             let to = to.clone();
             return self.out.push(Stmt::Copy { to, from, size });
         }
@@ -262,8 +271,8 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Reads the bits of `value` as a `ty`, which is as large.
-    fn reread(&mut self, value: Expr, ty: Ty<'db>, size: u32) -> Value<'db> {
+    /// Reinterprets the raw bits of `value` as `ty` (which must have the same byte size).
+    fn bitcast_scalar(&mut self, value: Expr, ty: Ty<'db>, size: u32) -> Value<'db> {
         let at = Place::local(self.local(Local::Memory { size, align: size }));
         self.out.push(Stmt::Assign(at.clone(), value));
         self.read(ty, at, None)
@@ -290,13 +299,18 @@ impl<'db> Lower<'db> {
             let Ty::Float(float) = ty else {
                 return self.no_attribute(&ty, name, span);
             };
-            return self.reread(number, Ty::Int(bits_of(float)), size);
+            return self.bitcast_scalar(number, Ty::Int(bits_of(float)), size);
         }
         let from = Place::local(self.local(Local::Memory { size, align: size }));
         self.out.push(Stmt::Assign(from.clone(), number));
-        let ty = Ty::Array(Box::new(Ty::Int(Int::U8)), vec![Dim::Known(size)]);
+        let ty = Ty::Array(Box::new(U8_TY), vec![Dim::Known(size)]);
         let to = self.target(&ty, to);
-        self.copy_bytes(&to, from, size, name == "to_be_bytes");
+        let endian = if name == "to_be_bytes" {
+            Endian::Big
+        } else {
+            Endian::Little
+        };
+        self.copy_bytes(&to, from, size, endian);
         Value::owned(ty, to)
     }
 }

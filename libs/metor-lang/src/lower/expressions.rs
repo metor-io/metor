@@ -96,8 +96,8 @@ impl<'db> Lower<'db> {
                 negated,
             } => self.contains(part, whole, *negated, e.span),
             ExprKind::IsNone { value, negated } => self.is_none(value, *negated, e.span),
-            ExprKind::And(a, b) => self.logical(a, b, true),
-            ExprKind::Or(a, b) => self.logical(a, b, false),
+            ExprKind::And(a, b) => self.logical(a, b, LogicOp::And),
+            ExprKind::Or(a, b) => self.logical(a, b, LogicOp::Or),
             ExprKind::If { test, then, orelse } => self.ternary(test, then, orelse, want),
         }
     }
@@ -130,7 +130,7 @@ impl<'db> Lower<'db> {
             }
             None => {
                 self.defaulted = true;
-                self.int_literal(value, Some(&Ty::Int(Int::I64)), span)
+                self.int_literal(value, Some(&I64_TY), span)
             }
         }
     }
@@ -319,8 +319,7 @@ impl<'db> Lower<'db> {
         let (Kind::Scalar(a), Kind::Scalar(b)) = (&left.kind, &right.kind) else {
             return None;
         };
-        let micros = Ty::Int(Int::I64);
-        let sum = self.arithmetic(op, micros, a.clone(), b.clone(), span);
+        let sum = self.arithmetic(op, I64_TY, a.clone(), b.clone(), span);
         Some(match sum.ty {
             Ty::Error => sum,
             _ => Value { ty, ..sum },
@@ -583,7 +582,7 @@ impl<'db> Lower<'db> {
         match defaulted {
             _ if has_float => F64,
             Some(ty) => ty,
-            None => Ty::Int(Int::I64),
+            None => I64_TY,
         }
     }
 
@@ -597,8 +596,7 @@ impl<'db> Lower<'db> {
                 let ExprKind::List(parts) = &list.kind else {
                     return None;
                 };
-                let usize_ = Ty::Int(Int::Usize);
-                let times = self.attempt(|l| l.scalar(times, &usize_));
+                let times = self.attempt(|l| l.scalar(times, &USIZE_TY));
                 let M::Int(times @ 1..) = *times.kind else {
                     return None;
                 };
@@ -663,9 +661,10 @@ impl<'db> Lower<'db> {
             let mut wanted = wanted.filter(|ty| ty.is_number()).cloned();
             if wanted.is_none() && op == BinaryOp::Pow && self.is_literal(a) {
                 // Such as `2 ** x`, where only `x` says which float it is.
-                let ty = match self.is_literal(b) {
-                    true => self.has_float(b).then_some(F64),
-                    false => Some(element_of(&self.probe(b)).clone()),
+                let ty = if self.is_literal(b) {
+                    self.has_float(b).then_some(F64)
+                } else {
+                    Some(element_of(&self.probe(b)).clone())
                 };
                 wanted = ty.filter(|ty| matches!(ty, Ty::Float(_)));
             }
@@ -922,7 +921,7 @@ impl<'db> Lower<'db> {
             let Kind::Scalar(more) = more.kind else {
                 return Value::error();
             };
-            return Value::scalar(Ty::Bool, self.join(test, more, stmts, true));
+            return Value::scalar(Ty::Bool, self.join(test, more, stmts, LogicOp::And));
         }
         self.compare_values(*op, left, right, [left_span, e.span], span)
     }
@@ -1016,10 +1015,12 @@ impl<'db> Lower<'db> {
             Ty::Tuple(parts) => parts.iter().all(|ty| self.has_equality(ty)),
             Ty::Struct(def) => {
                 let class = class(self.db, *def);
-                let mut fields = class.fields.iter();
                 class.kind == ClassKind::Dataclass
                     && !layout(self.db, *def).is_recursive()
-                    && fields.all(|field| self.has_equality(&field.ty))
+                    && class
+                        .fields
+                        .iter()
+                        .all(|field| self.has_equality(&field.ty))
             }
             Ty::FrameStr(_) => true,
             ty => ty.is_scalar(),
@@ -1125,12 +1126,11 @@ impl<'db> Lower<'db> {
         let mut settled = None;
         if want.is_none() && bare(self, then) {
             self.assume(test, false);
-            settled = match bare(self, orelse) {
-                true => {
-                    let element = self.default_element(&[then, orelse]);
-                    self.bare_type(then, &element)
-                }
-                false => Some(self.probe(orelse)).filter(|ty| !matches!(ty, Ty::Error | Ty::None)),
+            settled = if bare(self, orelse) {
+                let element = self.default_element(&[then, orelse]);
+                self.bare_type(then, &element)
+            } else {
+                Some(self.probe(orelse)).filter(|ty| !matches!(ty, Ty::Error | Ty::None))
             };
             self.flow = before.clone();
         }

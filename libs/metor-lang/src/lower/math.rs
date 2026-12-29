@@ -29,8 +29,14 @@ fn takes(name: &str) -> Option<(std::ops::RangeInclusive<usize>, Domain)> {
     })
 }
 
-/// Which need no import.
-fn is_builtin(name: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extreme {
+    Min,
+    Max,
+}
+
+/// Math builtins that need no `from math import ...`.
+fn is_prelude_math_fn(name: &str) -> bool {
     matches!(name, "abs" | "min" | "max" | "clamp" | "round")
 }
 
@@ -49,14 +55,15 @@ impl<'db> Lower<'db> {
             return None;
         }
         let name = math_name(self.db, self.file, name.into())?;
-        let mut all = MATH_CONSTANTS.iter();
-        all.find(|(constant, _)| *constant == name)
+        MATH_CONSTANTS
+            .iter()
+            .find(|(constant, _)| *constant == name)
             .map(|(_, value)| *value)
     }
 
     /// Whether the compiler has a function that this file can call `name`.
     pub(super) fn is_function(&self, name: &str) -> bool {
-        is_builtin(name) || math_name(self.db, self.file, name.into()).is_some()
+        is_prelude_math_fn(name) || math_name(self.db, self.file, name.into()).is_some()
     }
 
     /// Lowers a call to `name`, or returns `None` if it is not one of these.
@@ -70,8 +77,7 @@ impl<'db> Lower<'db> {
     ) -> Option<Value<'db>> {
         let imported = math_name(self.db, self.file, name.into());
         let (called, name) = (name, imported.unwrap_or(name));
-        let imports = math_name(self.db, self.file, called.into()).is_some();
-        if !imports && !is_builtin(name) {
+        if imported.is_none() && !is_prelude_math_fn(name) {
             return MATH_FUNCTIONS.contains(&name).then(|| {
                 let message =
                     format!("no function is named `{name}`; write `from math import {name}`");
@@ -91,7 +97,7 @@ impl<'db> Lower<'db> {
             let message = format!("`{called}` takes {least}{more} unnamed argument{s}");
             return Some(self.error(span, message));
         }
-        let Some(values) = self.numbers(args, want, domain == Domain::Numbers) else {
+        let Some(values) = self.numbers(args, want, domain) else {
             return Some(Value::error());
         };
         let element = element_of(&values[0].ty).clone();
@@ -155,12 +161,12 @@ impl<'db> Lower<'db> {
 
     /// Lowers arguments that share a type of number, from left to right. That
     /// is the type of the first that has one of its own, or else the one
-    /// wanted, or else `f64`, or `i64` if it takes `integers` and all are.
+    /// wanted, or else `f64`, or `i64` if `domain` accepts integers and all are.
     fn numbers(
         &mut self,
         args: &[syntax::Arg],
         want: Option<&Ty<'db>>,
-        integers: bool,
+        domain: Domain,
     ) -> Option<Vec<Value<'db>>> {
         let own = |l: &Self, e| !l.is_literal(e) && !l.is_filler(e);
         let mut found: Option<Ty<'db>> = None;
@@ -181,10 +187,9 @@ impl<'db> Lower<'db> {
         let wanted = want.filter(|ty| element_of(ty).is_number());
         let ty = found.or(wanted.cloned()).unwrap_or_else(|| {
             let all: Vec<_> = args.iter().map(|arg| &arg.value).collect();
-            if integers {
-                self.default_element(&all)
-            } else {
-                F64
+            match domain {
+                Domain::Numbers => self.default_element(&all),
+                Domain::Floats => F64,
             }
         });
         let mut values: Vec<Value<'db>> = Vec::with_capacity(args.len());
@@ -228,14 +233,18 @@ impl<'db> Lower<'db> {
                 Expr::select(negative, Expr::new(ty, M::Neg(x.clone())), x.clone())
             }
             "min" | "max" => {
-                let least = name == "min";
+                let kind = if name == "min" {
+                    Extreme::Min
+                } else {
+                    Extreme::Max
+                };
                 let mut rest = args.iter().cloned();
                 let first = rest.next().expect("it takes two or more");
-                rest.fold(first, |all, next| self.extreme(least, all, next))
+                rest.fold(first, |all, next| self.extreme(kind, all, next))
             }
             "clamp" => {
-                let above = self.extreme(false, args[0].clone(), args[1].clone());
-                self.extreme(true, above, args[2].clone())
+                let above = self.extreme(Extreme::Max, args[0].clone(), args[1].clone());
+                self.extreme(Extreme::Min, above, args[2].clone())
             }
             "isnan" => {
                 let x = &twice(self)[0];
@@ -272,13 +281,19 @@ impl<'db> Lower<'db> {
     }
 
     /// The lesser of two numbers, or the greater. A NaN gives a NaN.
-    fn extreme(&mut self, least: bool, a: Expr, b: Expr) -> Expr {
+    fn extreme(&mut self, kind: Extreme, a: Expr, b: Expr) -> Expr {
         if let Scalar::Float(_) = a.ty {
-            let op = if least { Op::Min } else { Op::Max };
+            let op = match kind {
+                Extreme::Min => Op::Min,
+                Extreme::Max => Op::Max,
+            };
             return Expr::binary(op, a, b);
         }
         let (a, b) = (self.once(a), self.once(b));
-        let op = if least { CompareOp::Le } else { CompareOp::Ge };
+        let op = match kind {
+            Extreme::Min => CompareOp::Le,
+            Extreme::Max => CompareOp::Ge,
+        };
         Expr::select(Expr::compare(op, a.clone(), b.clone()), a, b)
     }
 }

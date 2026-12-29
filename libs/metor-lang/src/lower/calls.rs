@@ -2,13 +2,13 @@
 
 use super::convert::conversion;
 use super::text::BYTES_METHODS;
-use super::{Kind, Loc, Lower, USIZE, VIEW_LEN, Value, View, payload};
+use super::{Kind, Loc, Lower, Receiver, U8_TY, USIZE, VIEW_LEN, Value, View, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Expr, Local, Note, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
-    Dim, F64, Field, Int, Lends, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused,
+    Dim, F64, Field, Lends, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused,
     read_type, signature, static_of,
 };
 
@@ -20,9 +20,18 @@ struct Slot<'a> {
     keyword_only: bool,
 }
 
-/// An argument, and its type if it is a place that the callee must see as a
-/// copy.
-type Passed<'db> = (Arg, Option<Ty<'db>>);
+/// An argument ready to pass, together with its type if it is a place that the
+/// callee must see as a copy (so later mutations snapshot it).
+struct PassedArg<'db> {
+    arg: Arg,
+    copy_ty: Option<Ty<'db>>,
+}
+
+impl<'db> PassedArg<'db> {
+    fn direct(arg: Arg) -> Self {
+        Self { arg, copy_ty: None }
+    }
+}
 
 /// A call being lowered.
 struct Call<'a, 'db> {
@@ -32,7 +41,7 @@ struct Call<'a, 'db> {
     lends: bool,
     /// Has a `mut` parameter.
     changes: bool,
-    passed: Vec<Passed<'db>>,
+    passed: Vec<PassedArg<'db>>,
     /// What to lend to `mut` parameters, and to which views.
     mutable: Vec<(u32, Path, Span)>,
     /// Views that the call uses.
@@ -49,8 +58,9 @@ fn is_static(db: &dyn salsa::Database, def: Def<'_>) -> bool {
 /// Whether a callee may change something that its caller has. It may change
 /// what it owns where that is.
 fn can_change(params: &[Param<'_>]) -> bool {
-    let mut modes = params.iter().map(|param| param.mode);
-    modes.any(|mode| matches!(mode, Mode::Mut | Mode::Own))
+    params
+        .iter()
+        .any(|param| matches!(param.mode, Mode::Mut | Mode::Own))
 }
 
 impl<'db> Lower<'db> {
@@ -276,34 +286,22 @@ impl<'db> Lower<'db> {
         }
         let before = self.events.len();
         let receiver = self.loc(base);
+        let mk_receiver = |loc| Receiver {
+            loc,
+            span: base.span,
+            events_before: before,
+        };
         match &receiver.value.ty {
             ty if ty.is_text() => {
-                let receiver = (receiver, base.span, before);
-                self.text_method(receiver, name, args, span, want, to)
+                self.text_method(mk_receiver(receiver), name, args, span, want, to)
             }
             ty if BYTES_METHODS.contains(&name) && self.is_bytes(ty) => {
                 let def = self.prelude(&format!("_Bytes.{name}"));
-                self.invoke(
-                    def,
-                    &[],
-                    Some((receiver, base.span, before)),
-                    args,
-                    span,
-                    want,
-                    to,
-                )
+                self.invoke(def, &[], Some(mk_receiver(receiver)), args, span, want, to)
             }
             Ty::Struct(of) => {
                 let of = *of;
-                self.call_method(
-                    (receiver, base.span, before),
-                    of,
-                    name,
-                    args,
-                    span,
-                    want,
-                    to,
-                )
+                self.call_method(mk_receiver(receiver), of, name, args, span, want, to)
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
             Ty::Int(_) | Ty::Float(_)
@@ -348,7 +346,7 @@ impl<'db> Lower<'db> {
         &mut self,
         def: Def<'db>,
         class: &[GenericArg<'db>],
-        receiver: Option<(Loc<'db>, Span, usize)>,
+        receiver: Option<Receiver<'db>>,
         args: &[syntax::Arg],
         span: Span,
         want: Option<&Ty<'db>>,
@@ -375,16 +373,27 @@ impl<'db> Lower<'db> {
             from: Vec::new(),
         };
         let mut params = &sig.params[..];
-        if let Some((receiver, at, before)) = receiver
+        if let Some(receiver) = receiver
             && let Some((this, rest)) = params.split_first()
         {
             params = rest;
             if this.ty.is_view() {
-                if let Some(view) = self.coerce_at(receiver.value, &this.ty, at, before) {
+                if let Some(view) = self.coerce_at(
+                    receiver.loc.value,
+                    &this.ty,
+                    receiver.span,
+                    receiver.events_before,
+                ) {
                     self.pass_view(&mut call, view, &this.ty);
                 }
             } else {
-                self.pass_place(&mut call, receiver, this, at, before);
+                self.pass_place(
+                    &mut call,
+                    receiver.loc,
+                    this,
+                    receiver.span,
+                    receiver.events_before,
+                );
             }
         }
         self.pass_all(&mut call, instance, params, args, span);
@@ -396,7 +405,7 @@ impl<'db> Lower<'db> {
             _ if ty.is_scalar() => Some(self.temp(&ty)),
             _ => Some(self.target(&ty, to)),
         };
-        let args = call.passed.into_iter().map(|(arg, _)| arg).collect();
+        let args = call.passed.into_iter().map(|passed| passed.arg).collect();
         if matches!(def.head(self.db), Head::Function(head) if head.external.is_some()) {
             self.call_external(instance, result.clone(), args);
         } else {
@@ -455,7 +464,7 @@ impl<'db> Lower<'db> {
     #[expect(clippy::too_many_arguments, reason = "what a call is made of")]
     pub(super) fn call_method(
         &mut self,
-        (mut receiver, at, before): (Loc<'db>, Span, usize),
+        mut receiver: Receiver<'db>,
         of: Instance<'db>,
         name: &str,
         args: &[syntax::Arg],
@@ -475,11 +484,18 @@ impl<'db> Lower<'db> {
             Some((def, owner)) => {
                 self.check_private(owner, name, span);
                 // Its base is at its start.
-                receiver.value.ty = Ty::Struct(owner);
-                let receiver = Some((receiver, at, before));
-                self.invoke(def, owner.args(self.db), receiver, args, span, want, to)
+                receiver.loc.value.ty = Ty::Struct(owner);
+                self.invoke(
+                    def,
+                    owner.args(self.db),
+                    Some(receiver),
+                    args,
+                    span,
+                    want,
+                    to,
+                )
             }
-            None => self.no_attribute(&receiver.value.ty.clone(), name, span),
+            None => self.no_attribute(&receiver.loc.value.ty.clone(), name, span),
         }
     }
 
@@ -543,7 +559,7 @@ impl<'db> Lower<'db> {
     fn pass_after(
         &mut self,
         call: &mut Call<'_, 'db>,
-        passed: &mut Vec<(usize, Passed<'db>)>,
+        passed: &mut Vec<(usize, PassedArg<'db>)>,
         idx: usize,
         pass: impl FnOnce(&mut Self, &mut Call<'_, 'db>),
     ) {
@@ -555,10 +571,10 @@ impl<'db> Lower<'db> {
     }
 
     /// Reads what an argument is now, so that nothing after this changes it.
-    fn freeze_arg(&mut self, (arg, copied): &mut Passed<'db>) {
-        match arg {
+    fn freeze_arg(&mut self, passed: &mut PassedArg<'db>) {
+        match &mut passed.arg {
             Arg::Value(value) => self.freeze_expr(value),
-            Arg::Address(place) | Arg::Optional { place, .. } => match copied.take() {
+            Arg::Address(place) | Arg::Optional { place, .. } => match passed.copy_ty.take() {
                 Some(ty) => *place = self.snapshot(place.clone(), &ty),
                 None => self.freeze_place(place),
             },
@@ -603,7 +619,7 @@ impl<'db> Lower<'db> {
         }
         if ty.is_scalar() {
             let value = self.scalar(arg, ty);
-            call.passed.push((Arg::Value(value), None));
+            call.passed.push(PassedArg::direct(Arg::Value(value)));
             return;
         }
         if ty.is_view() {
@@ -617,22 +633,21 @@ impl<'db> Lower<'db> {
             let loc = self.loc(arg);
             return self.pass_place(call, loc, param, arg.span, before);
         }
-        let took = Moved::Call(call.name.into());
-        let outer = std::mem::replace(&mut self.destination, took);
-        let before = self.events.len();
-        let value = self.value_for(arg, ty);
-        if param.mode == Mode::Own {
-            self.pass_owned(call, value, ty, arg.span);
-        } else {
-            self.pass_borrowed(call, value, ty, arg.span, before);
-        }
-        self.destination = outer;
+        self.with_destination(Moved::Call(call.name.into()), |l| {
+            let before = l.events.len();
+            let value = l.value_for(arg, ty);
+            if param.mode == Mode::Own {
+                l.pass_owned(call, value, ty, arg.span);
+            } else {
+                l.pass_borrowed(call, value, ty, arg.span, before);
+            }
+        });
     }
 
     fn pass_view(&mut self, call: &mut Call<'_, 'db>, view: View, ty: &Ty<'db>) {
         let at = Arg::Value(Expr::address(view.at));
-        call.passed.push((at, None));
-        call.passed.push((Arg::Value(view.len), None));
+        call.passed.push(PassedArg::direct(at));
+        call.passed.push(PassedArg::direct(Arg::Value(view.len)));
         call.holders.push(view.root);
         if call.lends {
             return;
@@ -640,7 +655,7 @@ impl<'db> Lower<'db> {
         // It looks at as many of these as an array of any size would have.
         let run = match ty {
             Ty::Slice(element) => element.clone(),
-            _ => Box::new(Ty::Int(Int::U8)),
+            _ => Box::new(U8_TY),
         };
         self.lend_result(call, view.root, &Ty::FixedList(run, Dim::Known(1)));
     }
@@ -674,11 +689,10 @@ impl<'db> Lower<'db> {
         };
         match param.mode {
             Mode::Own => {
-                let took = Moved::Call(call.name.into());
-                let outer = std::mem::replace(&mut self.destination, took);
-                self.touch(&loc.value, span);
-                self.pass_owned(call, loc.value, ty, span);
-                self.destination = outer;
+                self.with_destination(Moved::Call(call.name.into()), |l| {
+                    l.touch(&loc.value, span);
+                    l.pass_owned(call, loc.value, ty, span);
+                });
                 return;
             }
             Mode::Mut if !owned => {
@@ -692,7 +706,8 @@ impl<'db> Lower<'db> {
             }
             _ => {}
         }
-        call.passed.push((Arg::Address(place.clone()), None));
+        call.passed
+            .push(PassedArg::direct(Arg::Address(place.clone())));
         self.lend(call, &loc.value, param.mode == Mode::Mut, span, before);
     }
 
@@ -751,9 +766,10 @@ impl<'db> Lower<'db> {
         span: Span,
     ) {
         // What it borrows stays lent, though it is gone itself.
-        let from = match ty.holds_view(self.db) && value.ty == *ty {
-            true => self.loans(&value, span),
-            false => None,
+        let from = if ty.holds_view(self.db) && value.ty == *ty {
+            self.loans(&value, span)
+        } else {
+            None
         };
         let mut from: Vec<u32> = from.into_iter().collect();
         let place = match &value.kind {
@@ -775,7 +791,7 @@ impl<'db> Lower<'db> {
             call.holders.push(holder);
             call.from.push(holder);
         }
-        call.passed.push((Arg::Address(place), None));
+        call.passed.push(PassedArg::direct(Arg::Address(place)));
     }
 
     /// Lends `value` to a read-only parameter.
@@ -826,14 +842,17 @@ impl<'db> Lower<'db> {
                 if !ty.is_copy(self.db) || ty.holds_view(self.db) {
                     self.lend(call, &temp_val, false, span, before);
                 }
-                call.passed.push((Arg::Address(place), None));
+                call.passed.push(PassedArg::direct(Arg::Address(place)));
                 return;
             }
         };
         if !ty.is_copy(self.db) || ty.holds_view(self.db) {
             self.lend(call, &value, false, span, before);
         }
-        call.passed.push((arg, copied));
+        call.passed.push(PassedArg {
+            arg,
+            copy_ty: copied,
+        });
     }
 
     /// Makes room for a `ty` in memory, even for a scalar.
@@ -945,7 +964,7 @@ impl<'db> Lower<'db> {
             returns: &made,
             lends: false,
             changes: can_change(&sig.params),
-            passed: vec![(Arg::Address(to.clone()), None)],
+            passed: vec![PassedArg::direct(Arg::Address(to.clone()))],
             mutable: Vec::new(),
             holders: Vec::new(),
             from: Vec::new(),
@@ -956,7 +975,7 @@ impl<'db> Lower<'db> {
         self.out.push(Stmt::Call {
             to: None,
             callee: Callee::Def(init),
-            args: call.passed.into_iter().map(|(arg, _)| arg).collect(),
+            args: call.passed.into_iter().map(|passed| passed.arg).collect(),
         });
         self.zero_padding(to, layout(self.db, class));
         call.from
@@ -1024,8 +1043,9 @@ impl<'db> Lower<'db> {
         }
         let ty = Ty::Array(Box::new(F64), vec![Dim::Known(3)]);
         let to = self.target(&ty, to);
-        for (i, value) in (0..).zip(values) {
-            self.out.push(Stmt::Assign(to.offset_by(i * 8), value));
+        for (i, value) in values.into_iter().enumerate() {
+            self.out
+                .push(Stmt::Assign(to.offset_by((i as u32) * 8), value));
         }
         Value::owned(ty, to)
     }

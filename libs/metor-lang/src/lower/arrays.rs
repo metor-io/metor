@@ -116,7 +116,8 @@ impl<'db> Lower<'db> {
             &mut |l, at| {
                 let values: Vec<_> = operands.iter().map(|operand| operand.at(at)).collect();
                 let value = f(l, &values);
-                l.out.push(Stmt::Assign(moved(&to, at, &to_strides), value));
+                l.out
+                    .push(Stmt::Assign(offset_place(&to, at, &to_strides), value));
             },
         );
         Value::owned(ty, to)
@@ -147,9 +148,10 @@ impl<'db> Lower<'db> {
             // Evaluated once, however many elements there are.
             Kind::Scalar(value) => Operand::Scalar(self.once(value)),
             Kind::Memory { place, .. } => {
-                let sizes: Vec<u32> = match flat {
-                    true => loops.to_vec(),
-                    false => dims.iter().map(|dim| dim.known().unwrap_or(1)).collect(),
+                let sizes: Vec<u32> = if flat {
+                    loops.to_vec()
+                } else {
+                    dims.iter().map(|dim| dim.known().unwrap_or(1)).collect()
                 };
                 let mut all = vec![0; loops.len() - sizes.len()];
                 let own = strides(&sizes, size).into_iter().zip(&sizes);
@@ -330,8 +332,7 @@ impl<'db> Lower<'db> {
             [] => *element,
             _ => Ty::Array(element, dims.to_vec()),
         };
-        let path = base.value.path.clone();
-        let path = path.map(|path| path.field(u32::MAX as usize));
+        let path = base.value.path.clone().map(Path::element);
         Loc {
             value: Value::memory(ty, place, path),
             ..base
@@ -348,7 +349,7 @@ fn strides(sizes: &[u32], size: u32) -> Vec<u32> {
     all
 }
 
-fn moved(place: &Place, at: &[Expr], strides: &[u32]) -> Place {
+fn offset_place(place: &Place, at: &[Expr], strides: &[u32]) -> Place {
     let steps = at.iter().zip(strides).filter(|(_, stride)| **stride != 0);
     steps.fold(place.clone(), |place, (i, stride)| {
         advance(&place, i, *stride)
@@ -363,7 +364,7 @@ impl Operand {
                 at: place,
                 ty,
                 strides,
-            } => Expr::load(*ty, moved(place, at, strides)),
+            } => Expr::load(*ty, offset_place(place, at, strides)),
         }
     }
 }
@@ -436,8 +437,8 @@ impl<'db> Lower<'db> {
         let to = self.target(ty, to.zip(want));
         let stride = self.size(&part).size;
         let mut from = Vec::new();
-        for (i, e) in (0..).zip(parts) {
-            let offset = first.saturating_add(stride.saturating_mul(i));
+        for (i, e) in parts.iter().enumerate() {
+            let offset = first.saturating_add(stride.saturating_mul(i as u32));
             from.extend(self.keep_expr(e, &part, &to.offset_by(offset)));
         }
         if !is_array {
@@ -471,7 +472,7 @@ impl<'db> Lower<'db> {
             );
         }
         let times_at = times.span;
-        let times = self.scalar(times, &Ty::Int(Int::Usize));
+        let times = self.scalar(times, &USIZE_TY);
         let is_array = matches!(ty, Ty::Array(..));
         let wanted = self.dim_expr(&room);
         let count = match (&*times.kind, &*wanted.kind) {
@@ -490,26 +491,30 @@ impl<'db> Lower<'db> {
                 return self.error(times_at, message);
             }
         };
+        enum RepeatSource {
+            Scalar(Expr),
+            Memory(Place),
+        }
         let to = self.target(ty, to.zip(want));
         let stride = self.size(&part).size;
         let mut loans = Vec::new();
-        let from = match self.scalar_of(&part) {
+        let source = match self.scalar_of(&part) {
             Some(_) => {
                 let value = self.scalar(value, &part);
-                Err(self.once(value))
+                RepeatSource::Scalar(self.once(value))
             }
             None => {
                 let from = self.temp(&part);
                 loans = self.keep_expr(value, &part, &from);
-                Ok(from)
+                RepeatSource::Memory(from)
             }
         };
         let items = to.offset_by(first);
         self.each(count, count <= MAX_UNROLLED, &mut |l, i| {
             let to = advance(&items, i, stride);
-            match &from {
-                Ok(from) => l.copy(&to, from.clone(), &part),
-                Err(value) => l.out.push(Stmt::Assign(to, value.clone())),
+            match &source {
+                RepeatSource::Memory(from) => l.copy(&to, from.clone(), &part),
+                RepeatSource::Scalar(value) => l.out.push(Stmt::Assign(to, value.clone())),
             }
         });
         if !is_array {
@@ -531,7 +536,7 @@ impl<'db> Lower<'db> {
         to: Option<(&Place, &Ty<'db>)>,
     ) -> Option<Value<'db>> {
         Some(match name {
-            "eye" | "zeros" => self.filled(name, args, span, want, to),
+            "eye" | "zeros" => self.lower_filled_array(name, args, span, want, to),
             "dot" => match args {
                 [left, right] if left.name.is_none() && right.name.is_none() => {
                     let want = want.filter(|ty| ty.is_number());
@@ -589,7 +594,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `eye()` or `zeros()`, whose size comes from where it is used.
-    fn filled(
+    fn lower_filled_array(
         &mut self,
         name: &str,
         args: &[syntax::Arg],
@@ -659,6 +664,6 @@ impl<'db> Lower<'db> {
             return Some(Value::error());
         }
         let size = if name == "rows" { rows } else { cols };
-        Some(Value::scalar(Ty::Int(Int::Usize), self.dim_expr(size)))
+        Some(Value::scalar(USIZE_TY, self.dim_expr(size)))
     }
 }

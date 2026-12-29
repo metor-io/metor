@@ -17,6 +17,20 @@ const MAX_TEXT: u32 = 128;
 /// Records start at a multiple of this, so that every field is aligned.
 const RECORD_ALIGN: u32 = 8;
 
+enum LogEntry<'db> {
+    Static(String),
+    Dynamic {
+        ty: Ty<'db>,
+        value: Value<'db>,
+        span: Span,
+    },
+}
+
+struct PendingField<'db> {
+    name: String,
+    entry: LogEntry<'db>,
+}
+
 impl<'db> Lower<'db> {
     pub(super) fn log_call(&mut self, name: &str, args: &[syntax::Arg], span: Span) -> Value<'db> {
         let level = match name {
@@ -27,48 +41,59 @@ impl<'db> Lower<'db> {
             _ => return self.error(span, format!("`log` has no `{name}`")),
         };
         let first = args.split_first().filter(|(arg, _)| arg.name.is_none());
-        let Some((message, args)) = first else {
+        let Some((message_arg, args)) = first else {
             return self.error(span, "this starts with its message, which is text");
         };
-        // The index of its call comes first in a record.
-        let mut types = vec![Ty::Int(Int::U32)];
-        let mut names = Vec::new();
-        let mut values: Vec<(Value<'db>, Span)> = Vec::new();
-        let at = message.value.span;
-        let message = match &message.value.kind {
-            ExprKind::Str(text) => Some(text.clone()),
+        let at = message_arg.value.span;
+        let mut message_entry = match &message_arg.value.kind {
+            ExprKind::Str(text) => LogEntry::Static(text.clone()),
             _ => {
-                let mut value = self.loggable(&message.value);
+                let mut value = self.loggable(&message_arg.value);
                 match logged_text(&value) {
                     Some(ty) => {
                         self.fix(&mut value);
-                        types.push(ty);
-                        values.push((value, at));
+                        LogEntry::Dynamic {
+                            ty,
+                            value,
+                            span: at,
+                        }
                     }
                     None if value.ty == Ty::Error => return Value::error(),
                     None => {
                         return self.error(at, "this starts with its message, which is text");
                     }
                 }
-                None
             }
         };
+        let mut pending: Vec<PendingField<'db>> = Vec::new();
         for arg in args {
             let at = arg.value.span;
             let Some(name) = &arg.name else {
                 self.error(at, "name this field, as in `rate=rate`");
                 continue;
             };
-            if names.iter().any(|(existing, _)| existing == name) {
+            if pending.iter().any(|existing| existing.name == *name) {
                 self.error(at, format!("`{name}` is logged twice"));
                 continue;
             }
             if let ExprKind::Str(text) = &arg.value.kind {
-                names.push((name.clone(), Some(text.clone())));
+                pending.push(PendingField {
+                    name: name.clone(),
+                    entry: LogEntry::Static(text.clone()),
+                });
                 continue;
             }
             let mut value = self.after(
-                |l| values.iter_mut().for_each(|(value, _)| l.freeze(value)),
+                |l| {
+                    if let LogEntry::Dynamic { value, .. } = &mut message_entry {
+                        l.freeze(value);
+                    }
+                    for field in &mut pending {
+                        if let LogEntry::Dynamic { value, .. } = &mut field.entry {
+                            l.freeze(value);
+                        }
+                    }
+                },
                 |l| l.loggable(&arg.value),
             );
             let short = match &value.ty {
@@ -86,30 +111,53 @@ impl<'db> Lower<'db> {
                 continue;
             }
             self.fix(&mut value);
-            types.push(ty);
-            names.push((name.clone(), None));
-            values.push((value, at));
+            pending.push(PendingField {
+                name: name.clone(),
+                entry: LogEntry::Dynamic {
+                    ty,
+                    value,
+                    span: at,
+                },
+            });
         }
-        let layout = struct_layout(self.db, types.iter());
-        let typed = types.iter().zip(&layout.offsets).skip(1);
-        let mut next = typed.clone();
-        let mut held = || {
-            let (ty, offset) = next.next()?;
-            Some(LogValue::At(*offset, describe::ty(self.db, ty)))
+        // The index of its call comes first in a record.
+        let mut record_types = vec![Ty::Int(Int::U32)];
+        if let LogEntry::Dynamic { ty, .. } = &message_entry {
+            record_types.push(ty.clone());
+        }
+        for field in &pending {
+            if let LogEntry::Dynamic { ty, .. } = &field.entry {
+                record_types.push(ty.clone());
+            }
+        }
+        let layout = struct_layout(self.db, record_types.iter());
+        let mut offsets = layout.offsets.iter().copied().skip(1);
+        let mut stores: Vec<(Ty<'db>, u32, Value<'db>, Span)> = Vec::new();
+        let message = match message_entry {
+            LogEntry::Static(text) => LogValue::Text(text),
+            LogEntry::Dynamic { ty, value, span } => {
+                let offset = offsets.next().expect("layout offset per dynamic entry");
+                let log_val = LogValue::At(offset, describe::ty(self.db, &ty));
+                stores.push((ty, offset, value, span));
+                log_val
+            }
         };
-        let message = match message {
-            Some(text) => LogValue::Text(text),
-            // An error was reported if there is none.
-            None => held().unwrap_or(LogValue::Text(String::new())),
-        };
-        let fields = names
+        let fields = pending
             .into_iter()
-            .filter_map(|(name, text)| {
-                let value = match text {
-                    Some(text) => LogValue::Text(text),
-                    None => held()?,
+            .map(|field| {
+                let value = match field.entry {
+                    LogEntry::Static(text) => LogValue::Text(text),
+                    LogEntry::Dynamic { ty, value, span } => {
+                        let offset = offsets.next().expect("layout offset per dynamic entry");
+                        let log_val = LogValue::At(offset, describe::ty(self.db, &ty));
+                        stores.push((ty, offset, value, span));
+                        log_val
+                    }
                 };
-                Some(LogField { name, value })
+                LogField {
+                    name: field.name,
+                    value,
+                }
             })
             .collect();
         let site = Site {
@@ -133,8 +181,8 @@ impl<'db> Lower<'db> {
                 to: record,
                 address: at.clone(),
             });
-            for ((ty, offset), (value, span)) in typed.zip(values) {
-                l.store(&Place::local(record).offset_by(*offset), ty, value, span);
+            for (ty, offset, value, span) in stores {
+                l.store(&Place::local(record).offset_by(offset), &ty, value, span);
             }
         });
         let null = Expr::int(Scalar::Address, 0);

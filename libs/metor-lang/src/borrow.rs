@@ -60,6 +60,9 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// Sentinel field index for an array or list element (never matches a struct field).
+    const ELEMENT_FIELD: u32 = u32::MAX;
+
     pub(crate) fn root(root: u32) -> Self {
         Path {
             root,
@@ -69,6 +72,11 @@ impl Path {
 
     pub(crate) fn field(mut self, field: usize) -> Self {
         self.fields.push(field as u32);
+        self
+    }
+
+    pub(crate) fn element(mut self) -> Self {
+        self.fields.push(Self::ELEMENT_FIELD);
         self
     }
 

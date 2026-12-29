@@ -58,8 +58,7 @@ impl<'db> Lower<'db> {
             }
             StmtKind::Break => {
                 self.leave(self.loops.len(), stmt.span);
-                let end = self.loops.pop().expect("checked by the guard");
-                self.loops.push(end.join(self.flow.clone()));
+                self.join_loop_exit(self.flow.clone());
                 self.out.push(Stmt::Break);
                 self.events.push(Event::Break);
                 self.flow.reachable = false;
@@ -81,8 +80,7 @@ impl<'db> Lower<'db> {
             std::mem::swap(&mut l.flow, &mut end);
             l.assume(test, false);
             std::mem::swap(&mut l.flow, &mut end);
-            let broken = l.loops.pop().expect("pushed above");
-            l.loops.push(broken.join(end));
+            l.join_loop_exit(end);
             l.break_unless(cond);
             l.assume(test, true);
             l.block(body);
@@ -137,9 +135,10 @@ impl<'db> Lower<'db> {
         } else if self.scalar_of(&returns).is_some() {
             let result = self.scalar(value, &returns);
             // Leaving a `with` could change what this reads.
-            Some(match self.scopes.is_empty() {
-                true => result,
-                false => self.once(result),
+            Some(if self.scopes.is_empty() {
+                result
+            } else {
+                self.once(result)
             })
         } else if returns.borrows(self.db) {
             let from = self.keep_expr(value, &returns, &Place::local(0));
@@ -181,34 +180,34 @@ impl<'db> Lower<'db> {
         {
             return self.stmt_borrow(name, target.span, declared, args, value.span);
         }
-        let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
-        match (self.var_named(name), declared) {
-            // Only construct in-place outside loops; inside a loop a reused
-            // stack slot may still be borrowed by a view read in `value`.
-            (None, Some(ty))
-                if self.loops.is_empty()
-                    && !matches!(ty, Ty::None | Ty::Error)
-                    && !ty.borrows(self.db) =>
-            {
-                let place = self.temp(&ty);
-                let present = self.lower_into(value, &ty, &place);
-                self.declare(name, target.span, ty, place);
-                if present {
-                    let var = self.vars.len() - 1;
-                    self.flow.present.insert(var);
+        self.with_destination(Moved::Var(name.clone()), |l| {
+            match (l.var_named(name), declared) {
+                // Only construct in-place outside loops; inside a loop a reused
+                // stack slot may still be borrowed by a view read in `value`.
+                (None, Some(ty))
+                    if l.loops.is_empty()
+                        && !matches!(ty, Ty::None | Ty::Error)
+                        && !ty.borrows(l.db) =>
+                {
+                    let place = l.temp(&ty);
+                    let present = l.lower_into(value, &ty, &place);
+                    l.declare(name, target.span, ty, place);
+                    if present {
+                        let var = l.vars.len() - 1;
+                        l.flow.present.insert(var);
+                    }
+                }
+                (var, declared) => {
+                    let known = var.map(|var| l.vars[var].ty.clone());
+                    // Lowered before it is stored, because it may read the old one.
+                    let new = match declared.as_ref().or(known.as_ref()) {
+                        Some(ty) => l.value_for(value, ty),
+                        None => l.value(value, None, None),
+                    };
+                    l.set(name, target.span, declared, new, value.span);
                 }
             }
-            (var, declared) => {
-                let known = var.map(|var| self.vars[var].ty.clone());
-                // Lowered before it is stored, because it may read the old one.
-                let new = match declared.as_ref().or(known.as_ref()) {
-                    Some(ty) => self.value_for(value, ty),
-                    None => self.value(value, None, None),
-                };
-                self.set(name, target.span, declared, new, value.span);
-            }
-        }
-        self.destination = outer;
+        });
     }
 
     pub(super) fn aug_assign(
@@ -289,9 +288,10 @@ impl<'db> Lower<'db> {
         let Kind::Memory { place, owned } = all.kind.clone() else {
             return;
         };
-        let from = match all.ty.borrows(self.db) {
-            true => self.loans(&all, span),
-            false => None,
+        let from = if all.ty.borrows(self.db) {
+            self.loans(&all, span)
+        } else {
+            None
         };
         let moves_whole = parts.iter().any(|ty| !ty.is_copy(self.db));
         if moves_whole {
@@ -300,10 +300,11 @@ impl<'db> Lower<'db> {
         let offsets = struct_layout(self.db, parts.iter()).offsets;
         for ((target, ty), offset) in targets.iter().zip(parts).zip(offsets) {
             let path = if moves_whole { None } else { all.path.clone() };
-            let mut part = match ty.borrows(self.db) {
+            let mut part = if ty.borrows(self.db) {
                 // The whole may be gone, but what it borrowed is not.
-                true => self.made(ty, place.offset_by(offset), from.as_slice(), span),
-                false => self.read(ty, place.offset_by(offset), path),
+                self.made(ty, place.offset_by(offset), from.as_slice(), span)
+            } else {
+                self.read(ty, place.offset_by(offset), path)
             };
             if let Kind::Memory { owned: part, .. } = &mut part.kind {
                 *part = owned && self.loops.is_empty();
@@ -333,9 +334,10 @@ impl<'db> Lower<'db> {
         }
         if self.effects != effects {
             let root = loc.value.path.as_ref().map(|path| path.root);
-            let message = match root.is_some_and(|root| self.lent.contains(&root)) {
-                true => "call this first, as in `x = borrow(..)`",
-                false => "call this first, in its own statement",
+            let message = if root.is_some_and(|root| self.lent.contains(&root)) {
+                "call this first, as in `x = borrow(..)`"
+            } else {
+                "call this first, in its own statement"
             };
             self.error(target.span, message);
         }
@@ -348,8 +350,12 @@ impl<'db> Lower<'db> {
         };
         let effects = self.effects;
         let value = value(self, &place, &loc.value.ty);
-        let mut indices = place.indices.iter();
-        if self.effects != effects && indices.any(|index| self.reads_memory(&index.index)) {
+        if self.effects != effects
+            && place
+                .indices
+                .iter()
+                .any(|index| self.reads_memory(&index.index))
+        {
             self.error(
                 target.span,
                 "work out this index first, in its own statement",
@@ -391,7 +397,8 @@ impl<'db> Lower<'db> {
         let ty = self.vars[var].ty.clone();
         if let Some(declared) = declared
             && declared != ty
-            && ![&declared, &ty].contains(&&Ty::Error)
+            && declared != Ty::Error
+            && ty != Ty::Error
         {
             let message = format!("`{name}` is already a `{}`", ty.display(self.db));
             self.error(span, message);
@@ -428,7 +435,7 @@ impl<'db> Lower<'db> {
         args: &[syntax::Arg],
         span: Span,
     ) {
-        let Some(arg) = self.only("borrow", args, span) else {
+        let Some(arg) = self.single_unnamed_arg("borrow", args, span) else {
             return;
         };
         let loc = self.unread(arg);
@@ -535,7 +542,7 @@ impl<'db> Lower<'db> {
             root,
             param: None,
             borrow,
-            filled: false,
+            needs_field_init: false,
         });
         var
     }
@@ -595,7 +602,7 @@ impl<'db> Lower<'db> {
                 if self.loops.is_empty()
                     && value.ty == ty
                     && !ty.borrows(self.db)
-                    && *place == Place::local(place.local) =>
+                    && place.is_direct_local() =>
             {
                 place.clone()
             }
@@ -628,7 +635,7 @@ impl<'db> Lower<'db> {
         if let Some(var) = self.var_named(name) {
             // As in Python, this changes nothing.
             let known = self.vars[var].ty.clone();
-            if known != ty && ![&known, &ty].contains(&&Ty::Error) {
+            if known != ty && known != Ty::Error && ty != Ty::Error {
                 let message = format!("`{name}` is already a `{}`", known.display(self.db));
                 self.error(target.span, message);
             }
@@ -655,7 +662,7 @@ impl<'db> Lower<'db> {
             root,
             param: None,
             borrow: None,
-            filled: false,
+            needs_field_init: false,
         });
     }
 
@@ -677,31 +684,37 @@ impl<'db> Lower<'db> {
             root,
             param: None,
             borrow: None,
-            filled: false,
+            needs_field_init: false,
         });
     }
 
     /// The variable and field that `target` is, if the variable started without
     /// its fields.
-    pub(super) fn init_field(&self, target: &syntax::Expr) -> Option<(usize, usize)> {
+    pub(super) fn init_field(&self, target: &syntax::Expr) -> Option<FieldSlot> {
         let ExprKind::Attr(base, field) = &target.kind else {
             return None;
         };
         let ExprKind::Name(name) = &base.kind else {
             return None;
         };
-        let mut vars = self.vars.iter();
-        let var = vars.position(|var| var.filled && var.name == *name)?;
+        let var = self
+            .vars
+            .iter()
+            .position(|var| var.needs_field_init && var.name == *name)?;
         let Ty::Struct(def) = self.vars[var].ty else {
             return None;
         };
-        Some((var, class(self.db, def).field_index(field)?))
+        let field = class(self.db, def).field_index(field)?;
+        Some(FieldSlot { var, field })
     }
 
     /// Reports a field that `__init__` has not set, if it can end here.
     pub(super) fn check_init(&mut self, span: Span) {
-        let mut vars = self.vars.iter();
-        if let Some(init) = vars.position(|var| var.param == Some(Mode::Init)) {
+        if let Some(init) = self
+            .vars
+            .iter()
+            .position(|var| var.param == Some(Mode::Init))
+        {
             self.check_filled(init, span);
         }
     }
@@ -712,7 +725,8 @@ impl<'db> Lower<'db> {
             return;
         };
         let fields = &class(self.db, def).fields;
-        let unset = (0..fields.len()).find(|field| !self.flow.fields.contains(&(var, *field)));
+        let unset =
+            (0..fields.len()).find(|&field| !self.flow.fields.contains(&FieldSlot { var, field }));
         if self.flow.reachable
             && let Some(field) = unset
         {

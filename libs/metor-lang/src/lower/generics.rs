@@ -218,8 +218,7 @@ impl<'db> Lower<'db> {
             }
         }
         if self.errors.len() == before {
-            let mut known = matcher.known.iter();
-            let unknown = known.find(|(_, arg)| arg.is_none());
+            let unknown = matcher.known.iter().find(|(_, arg)| arg.is_none());
             let unknown = unknown.map_or("", |(name, ..)| name);
             let message = format!(
                 "nothing here says what `{unknown}` is in `{}`",
@@ -298,11 +297,14 @@ impl<'db> Lower<'db> {
 
     fn symbol(&self, symbol: &str) -> Result<(u32, u32), String> {
         let (library, function) = symbol.split_once('.').unwrap_or_default();
-        let mut libraries = (0..).zip(Project::get(self.db).libraries(self.db));
-        let found = libraries.find(|(_, found)| found.name == library);
+        let found = Project::get(self.db)
+            .libraries(self.db)
+            .iter()
+            .enumerate()
+            .find(|(_, found)| found.name == library);
         let (index, found) = found.ok_or_else(|| format!("no library is named `{library}`"))?;
         match found.exports.get(function) {
-            Some(function) => Ok((index, *function)),
+            Some(function) => Ok((index as u32, *function)),
             None => Err(format!("`{library}` has no function `{function}`")),
         }
     }

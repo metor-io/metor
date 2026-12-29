@@ -107,7 +107,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             root,
             param: Some(param.mode),
             borrow: None,
-            filled: param.mode == Mode::Init,
+            needs_field_init: param.mode == Mode::Init,
         });
     }
     lower.is_method = def.name(db).contains('.');
@@ -175,14 +175,8 @@ pub fn default_layout<'db>(
 #[salsa::tracked]
 pub fn default_params<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Function<'db> {
     let (offsets, layout) = default_layout(db, instance);
-    // Any type that lives in memory makes local 0 the address to write to.
-    let mut lower = Lower::new(
-        db,
-        instance.def(db).file(db),
-        Ty::Array(Box::new(F64), vec![Dim::Known(1)]),
-    );
+    let mut lower = Lower::with_out_pointer(db, instance.def(db).file(db), layout.size.size);
     lower.generics = instance.generic_bindings(db);
-    lower.borrows = vec![Borrow::Out(layout.size.size)];
     let params = &signature(db, instance).params;
     for (param, offset) in params.iter().zip(offsets) {
         if let (Some(default), Some(offset)) = (&param.default, offset) {
@@ -270,7 +264,27 @@ struct Var<'db> {
     borrow: Option<Span>,
     /// Whether it starts with no fields, and has to be given them: `self` in
     /// `__init__`, or a `new[T]`.
-    filled: bool,
+    needs_field_init: bool,
+}
+
+/// Identifies a field of a variable that starts uninitialized (`__init__` or `new[T]`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FieldSlot {
+    var: usize,
+    field: usize,
+}
+
+/// A lowered method receiver together with its source span and event watermark.
+struct Receiver<'db> {
+    loc: Loc<'db>,
+    span: Span,
+    events_before: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogicOp {
+    And,
+    Or,
 }
 
 /// A `with` whose body is being lowered.
@@ -304,7 +318,7 @@ struct Flow {
     /// Optional variables known not to be `None`.
     present: BTreeSet<usize>,
     /// Fields that are set, of variables that start without them.
-    fields: BTreeSet<(usize, usize)>,
+    fields: BTreeSet<FieldSlot>,
 }
 
 impl Flow {
@@ -447,6 +461,9 @@ impl Aside<'_> {
 }
 
 const USIZE: Scalar = Scalar::USIZE;
+const U8_TY: Ty<'static> = Ty::Int(Int::U8);
+const I64_TY: Ty<'static> = Ty::Int(Int::I64);
+const USIZE_TY: Ty<'static> = Ty::Int(Int::Usize);
 /// Where a view in memory has its length. Its address comes first.
 pub(crate) const VIEW_LEN: u32 = 8;
 
@@ -553,6 +570,29 @@ impl<'db> Lower<'db> {
             lower.borrows.push(Borrow::Out(size));
         }
         lower
+    }
+
+    /// Creates a lowering context for a synthetic void function whose local 0 is
+    /// an out-pointer of `out_size` bytes.
+    fn with_out_pointer(db: &'db dyn Database, file: SourceFile, out_size: u32) -> Self {
+        let mut lower = Self::new(db, file, Ty::None);
+        lower.local(Local::Pointer);
+        lower.borrows.push(Borrow::Out(out_size));
+        lower
+    }
+
+    /// Runs `f` with `self.destination` temporarily set to `destination`.
+    fn with_destination<T>(&mut self, destination: Moved, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.destination, destination);
+        let result = f(self);
+        self.destination = outer;
+        result
+    }
+
+    /// Merges `end` into the exit flow of the innermost enclosing loop.
+    fn join_loop_exit(&mut self, end: Flow) {
+        let broken = self.loops.pop().expect("called inside an enclosing loop");
+        self.loops.push(broken.join(end));
     }
 
     fn finish(mut self, params: usize) -> Lowered<'db> {
@@ -1254,15 +1294,15 @@ impl<'db> Lower<'db> {
                     return Loc { value, access };
                 }
                 let base = match self.init_field(e) {
-                    Some(field) if self.flow.reachable && !self.flow.fields.contains(&field) => {
+                    Some(slot) if self.flow.reachable && !self.flow.fields.contains(&slot) => {
                         let message =
-                            format!("`{}.{name}` is not set yet", self.vars[field.0].name);
+                            format!("`{}.{name}` is not set yet", self.vars[slot.var].name);
                         Loc {
                             value: self.error(e.span, message),
                             access: Access::Write,
                         }
                     }
-                    Some((var, _)) => self.unfilled(var),
+                    Some(slot) => self.unfilled(slot.var),
                     None => self.loc(base),
                 };
                 return self.field(base, name, e.span);
@@ -1289,9 +1329,10 @@ impl<'db> Lower<'db> {
         };
         // What a call lends to be changed is no temporary.
         let root = value.path.as_ref().map(|path| path.root);
-        let access = match root.is_some_and(|root| self.lent.contains(&root)) {
-            true => Access::Write,
-            false => Access::Temp,
+        let access = if root.is_some_and(|root| self.lent.contains(&root)) {
+            Access::Write
+        } else {
+            Access::Temp
         };
         Loc { value, access }
     }
@@ -1359,7 +1400,7 @@ impl<'db> Lower<'db> {
             root,
             param,
             borrow,
-            filled,
+            needs_field_init,
         } = &self.vars[var];
         let access = match param {
             None if borrow.is_none() && self.is_borrow(var) => Access::Element(var),
@@ -1394,7 +1435,7 @@ impl<'db> Lower<'db> {
             }
             _ => {}
         }
-        if *filled {
+        if *needs_field_init {
             self.check_filled(var, span);
         }
         Loc { value, access }
@@ -1475,20 +1516,23 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `a and b`, or `a or b`. The right side runs only if needed.
-    fn logical(&mut self, a: &syntax::Expr, b: &syntax::Expr, and: bool) -> Value<'db> {
+    fn logical(&mut self, a: &syntax::Expr, b: &syntax::Expr, op: LogicOp) -> Value<'db> {
         let left = self.condition(a);
         let before = self.flow.clone();
-        self.assume(a, and);
+        self.assume(a, op == LogicOp::And);
         let (right, stmts) = self.aside(|l| l.condition(b));
         self.flow = before;
-        Value::scalar(Ty::Bool, self.join(left, right, stmts, and))
+        Value::scalar(Ty::Bool, self.join(left, right, stmts, op))
     }
 
     /// Joins two conditions, the second of which needs `stmts` run first.
-    fn join(&mut self, left: Expr, right: Expr, stmts: Aside<'db>, and: bool) -> Expr {
+    fn join(&mut self, left: Expr, right: Expr, stmts: Aside<'db>, op: LogicOp) -> Expr {
         if stmts.stmts.is_empty() {
             self.events.push(Event::If(stmts.events, Vec::new()));
-            let join = if and { Expr::and } else { Expr::or };
+            let join = match op {
+                LogicOp::And => Expr::and,
+                LogicOp::Or => Expr::or,
+            };
             join(left, right)
         } else {
             let result = self.temp(&Ty::Bool);
@@ -1496,11 +1540,10 @@ impl<'db> Lower<'db> {
             let mut run = stmts;
             run.stmts.push(Stmt::Assign(result.clone(), right));
             let value = Expr::load(Scalar::Bool, result);
-            let mut arms = [run, Aside::default()];
-            if !and {
-                arms.reverse();
-            }
-            let [then, orelse] = arms;
+            let (then, orelse) = match op {
+                LogicOp::And => (run, Aside::default()),
+                LogicOp::Or => (Aside::default(), run),
+            };
             self.push_if(value.clone(), then, orelse);
             value
         }
@@ -1523,7 +1566,7 @@ impl<'db> Lower<'db> {
         if value.ty == Ty::Error {
             return Value::error();
         }
-        let Some(is_some) = self.is_some(&value) else {
+        let Some(is_some) = self.option_is_some_expr(&value) else {
             let message = format!("a `{}` is never `None`", value.ty.display(self.db));
             return self.error(span, message);
         };

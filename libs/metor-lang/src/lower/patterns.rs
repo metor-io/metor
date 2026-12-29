@@ -95,8 +95,10 @@ impl<'db> Lower<'db> {
                     Shape::Class(def) => format!("{}()", def.name(self.db)),
                     Shape::Bool(value) => if *value { "True" } else { "False" }.into(),
                     Shape::Member(def, value) => {
-                        let mut members = enumeration(self.db, *def).members.iter();
-                        let member = members.find(|(_, member)| member == value);
+                        let member = enumeration(self.db, *def)
+                            .members
+                            .iter()
+                            .find(|(_, member)| member == value);
                         let member = member.map_or("_", |(name, _)| name);
                         format!("{}.{member}", def.name(self.db))
                     }
@@ -267,7 +269,7 @@ impl<'db> Lower<'db> {
                 asked.tests.extend(any);
                 covered
             }
-            PatternKind::None => match self.is_some(value) {
+            PatternKind::None => match self.option_is_some_expr(value) {
                 Some(present) => {
                     asked.tests.push(Expr::not(present));
                     vec![Shape::None]
@@ -299,7 +301,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Whether an optional value is there, or `None` if it is not optional.
-    pub(super) fn is_some(&self, value: &Value<'db>) -> Option<Expr> {
+    pub(super) fn option_is_some_expr(&self, value: &Value<'db>) -> Option<Expr> {
         match (&value.ty, &value.kind) {
             (Ty::Option(_), Kind::Nullable(pointer)) => Some(Expr::not_null(*pointer)),
             (Ty::Option(inner), Kind::Memory { place, .. }) => {
@@ -341,9 +343,9 @@ impl<'db> Lower<'db> {
                 let Kind::Memory { place, .. } = &value.kind else {
                     return None;
                 };
-                let u8_ = Scalar::Int(Int::U8);
-                let tag = Expr::load(u8_, place.offset_by(union_tag(self.db, all)));
-                let index = Expr::int(u8_, index as i128);
+                let tag_scalar = Scalar::Int(Int::U8);
+                let tag = Expr::load(tag_scalar, place.offset_by(union_tag(self.db, all)));
+                let index = Expr::int(tag_scalar, index as i128);
                 let test = Expr::compare(CompareOp::Eq, tag, index);
                 value.ty = ty;
                 Some((Some(test), value))
@@ -368,7 +370,7 @@ impl<'db> Lower<'db> {
         let Ty::Struct(def) = part.ty else {
             return Vec::new();
         };
-        asked.tests.extend(self.is_some(value));
+        asked.tests.extend(self.option_is_some_expr(value));
         asked.tests.extend(test);
         let mut covered = vec![Shape::Class(def.def(self.db))];
         let (class, offsets) = (class(self.db, def), &layout(self.db, def).offsets);
@@ -422,7 +424,7 @@ impl<'db> Lower<'db> {
         value: &Value<'db>,
         asked: &mut Asked<'db>,
     ) -> Vec<Shape<'db>> {
-        let present = self.is_some(value);
+        let present = self.option_is_some_expr(value);
         let value = self.inside(value);
         if value.ty.is_text() {
             asked.tests.extend(present);

@@ -1,12 +1,10 @@
 //! Lowers bytes and text.
 
-use super::sequences::{USIZE_TY, advance};
+use super::sequences::advance;
 use super::*;
 use crate::db::{GenericArg, Project, defs};
 use crate::mir::{Arg, Callee};
 use crate::types::{MAX_LEN, list_items};
-
-const U8: Ty<'static> = Ty::Int(Int::U8);
 
 /// Methods of anything that a `Slice[u8]` can view, which the prelude has.
 pub(super) const BYTES_METHODS: [&str; 4] = ["startswith", "endswith", "find", "strip"];
@@ -15,8 +13,9 @@ impl<'db> Lower<'db> {
     /// A function of the prelude.
     pub(super) fn prelude(&self, name: &str) -> Def<'db> {
         let prelude = Project::get(self.db).prelude(self.db);
-        let mut defs = defs(self.db, prelude).iter();
-        let def = defs.find(|def| def.name(self.db) == name);
+        let def = defs(self.db, prelude)
+            .iter()
+            .find(|def| def.name(self.db) == name);
         *def.unwrap_or_else(|| panic!("the prelude has `{name}`"))
     }
 
@@ -61,10 +60,10 @@ impl<'db> Lower<'db> {
             _ => return self.error(span, format!("an array holds at most {MAX_LEN} elements")),
         };
         match want {
-            Some(ty @ Ty::Slice(element)) if **element == U8 => {
+            Some(ty @ Ty::Slice(element)) if **element == U8_TY => {
                 return self.constant_view(bytes, ty.clone());
             }
-            Some(ty @ Ty::FixedList(element, room)) if **element == U8 => {
+            Some(ty @ Ty::FixedList(element, room)) if **element == U8_TY => {
                 // Every size is at least 1.
                 if room.known().unwrap_or(1) < len {
                     let ty = ty.display(self.db);
@@ -75,7 +74,7 @@ impl<'db> Lower<'db> {
                 if len > 0 {
                     let from = self.data(bytes);
                     self.out.push(Stmt::Copy {
-                        to: to.offset_by(list_items(self.size(&U8))),
+                        to: to.offset_by(list_items(self.size(&U8_TY))),
                         from,
                         size: len,
                     });
@@ -88,7 +87,7 @@ impl<'db> Lower<'db> {
         if len == 0 {
             return self.error(span, "an array has at least 1 element");
         }
-        let ty = Ty::Array(Box::new(U8), vec![Dim::Known(len)]);
+        let ty = Ty::Array(Box::new(U8_TY), vec![Dim::Known(len)]);
         let place = self.data(bytes);
         Value::memory(ty, place, None)
     }
@@ -96,8 +95,8 @@ impl<'db> Lower<'db> {
     /// Whether a `Slice[u8]` can view a `ty`.
     pub(super) fn is_bytes(&self, ty: &Ty<'db>) -> bool {
         match ty {
-            Ty::Array(element, dims) => **element == U8 && dims.len() == 1,
-            Ty::FixedList(element, _) | Ty::Slice(element) => **element == U8,
+            Ty::Array(element, dims) => **element == U8_TY && dims.len() == 1,
+            Ty::FixedList(element, _) | Ty::Slice(element) => **element == U8_TY,
             _ => false,
         }
     }
@@ -141,7 +140,7 @@ impl<'db> Lower<'db> {
         right: Value<'db>,
         spans: [Span; 2],
     ) -> Option<Expr> {
-        self.same(&Ty::Slice(Box::new(U8)), [left, right], spans)
+        self.same(&Ty::Slice(Box::new(U8_TY)), [left, right], spans)
     }
 
     /// Lowers `a == b` for text.
@@ -179,7 +178,7 @@ impl<'db> Lower<'db> {
         let ty = if value.ty.is_text() && all.ty.is_text() {
             Ty::Str
         } else if self.is_bytes(&value.ty) && self.is_bytes(&all.ty) {
-            Ty::Slice(Box::new(U8))
+            Ty::Slice(Box::new(U8_TY))
         } else {
             let (part, all) = (value.ty.display(self.db), all.ty.display(self.db));
             let message = format!("`in` looks for text in text, not a `{part}` in a `{all}`");
@@ -338,7 +337,7 @@ impl<'db> Lower<'db> {
     /// Lowers `text.name(..)`.
     pub(super) fn text_method(
         &mut self,
-        receiver: (Loc<'db>, Span, usize),
+        receiver: Receiver<'db>,
         name: &str,
         args: &[syntax::Arg],
         span: Span,
@@ -354,20 +353,24 @@ impl<'db> Lower<'db> {
                 if let Some(arg) = args.first() {
                     return self.error(arg.value.span, "`as_bytes` takes no arguments");
                 }
-                let (receiver, at, before) = receiver;
-                let Some(view) = self.coerce_at(receiver.value, &Ty::Str, at, before) else {
+                let Some(view) = self.coerce_at(
+                    receiver.loc.value,
+                    &Ty::Str,
+                    receiver.span,
+                    receiver.events_before,
+                ) else {
                     return Value::error();
                 };
-                Value::view(Ty::Slice(Box::new(U8)), view)
+                Value::view(Ty::Slice(Box::new(U8_TY)), view)
             }
             "split" => self.error(span, "`split` only works in a `for`"),
-            _ => self.no_attribute(&receiver.0.value.ty, name, span),
+            _ => self.no_attribute(&receiver.loc.value.ty, name, span),
         }
     }
 
     /// Lowers `i32.parse(s)`, which is `None` if `s` is not one.
     pub(super) fn parse(&mut self, ty: Ty<'db>, args: &[syntax::Arg], span: Span) -> Value<'db> {
-        let Some(arg) = self.only("parse", args, span) else {
+        let Some(arg) = self.single_unnamed_arg("parse", args, span) else {
             return Value::error();
         };
         let Some(view) = self.view(arg, &Ty::Str) else {
@@ -394,7 +397,7 @@ impl<'db> Lower<'db> {
         span: Span,
         body: &[syntax::Stmt],
     ) {
-        let Some(separator) = self.only("split", args, span) else {
+        let Some(separator) = self.single_unnamed_arg("split", args, span) else {
             return;
         };
         if matches!(&separator.kind, ExprKind::Str(text) if text.is_empty()) {
@@ -419,9 +422,7 @@ impl<'db> Lower<'db> {
         let more = Place::local(self.local(Local::Scalar(Scalar::Bool)));
         self.out.push(Stmt::Assign(more.clone(), Expr::bool(true)));
         self.stmt_loop(|l| {
-            let end = l.flow.clone();
-            let broken = l.loops.pop().expect("`stmt_loop` pushed it");
-            l.loops.push(broken.join(end));
+            l.join_loop_exit(l.flow.clone());
             l.break_unless(Expr::load(Scalar::Bool, more.clone()));
             let mut args = l.view_args(rest.clone(), span).to_vec();
             args.extend(l.view_args(by.clone(), separator.span));
@@ -479,11 +480,11 @@ impl Default for Style {
 
 impl Style {
     pub(super) fn args(self) -> [Arg; 3] {
-        let u32_ = |value: u32| Expr::int(Scalar::U32, value.into());
+        let u32_expr = |value: u32| Expr::int(Scalar::U32, value.into());
         [
-            Arg::Value(u32_(self.fill.into())),
+            Arg::Value(u32_expr(self.fill.into())),
             Arg::Value(Expr::usize(self.width)),
-            Arg::Value(u32_(self.bits)),
+            Arg::Value(u32_expr(self.bits)),
         ]
     }
 }

@@ -38,7 +38,7 @@ impl<'db> Lower<'db> {
         // It is of no use once that ran, so another `with` can take the name.
         if let Some(var) = named {
             self.vars[var].name.clear();
-            self.vars[var].filled = false;
+            self.vars[var].needs_field_init = false;
         }
     }
 
@@ -112,15 +112,14 @@ impl<'db> Lower<'db> {
             loops: self.loops.len(),
         };
         let root = got.path.as_ref().map(|path| path.root);
-        let lends = match root.is_some_and(|root| self.lent.contains(&root)) {
-            true => {
-                signature(
-                    self.db,
-                    Instance::new(self.db, enter.0, enter.1.args(self.db).to_vec()),
-                )
-                .lends
-            }
-            false => None,
+        let lends = if root.is_some_and(|root| self.lent.contains(&root)) {
+            signature(
+                self.db,
+                Instance::new(self.db, enter.0, enter.1.args(self.db).to_vec()),
+            )
+            .lends
+        } else {
+            None
         };
         let named = match (lends, name) {
             (Some(lends), Some((name, span))) => {
@@ -176,15 +175,16 @@ impl<'db> Lower<'db> {
         let layout = layout(self.db, of);
         let fields = class(self.db, of).fields.iter().zip(&layout.offsets);
         for (at, (field, offset)) in fields.enumerate() {
+            let slot = FieldSlot { var, field: at };
             if self.fill_default(field, &to.offset_by(*offset)) {
-                self.flow.fields.insert((var, at));
+                self.flow.fields.insert(slot);
             } else {
                 // From an earlier turn of a loop.
-                self.flow.fields.remove(&(var, at));
+                self.flow.fields.remove(&slot);
             }
         }
         self.zero_padding(&to, layout);
-        self.vars[var].filled = true;
+        self.vars[var].needs_field_init = true;
         Some(())
     }
 
@@ -212,9 +212,19 @@ impl<'db> Lower<'db> {
         let before = self.events.len();
         let receiver = self.variable(var, span);
         match receiver.value.ty {
-            Ty::Struct(of) => {
-                self.call_method((receiver, span, before), of, name, &[], span, None, None)
-            }
+            Ty::Struct(of) => self.call_method(
+                Receiver {
+                    loc: receiver,
+                    span,
+                    events_before: before,
+                },
+                of,
+                name,
+                &[],
+                span,
+                None,
+                None,
+            ),
             _ => Value::error(),
         }
     }
