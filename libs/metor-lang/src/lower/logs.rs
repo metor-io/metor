@@ -33,7 +33,7 @@ impl<'db> Lower<'db> {
         // The index of its call comes first in a record.
         let mut types = vec![Ty::Int(Int::U32)];
         let mut names = Vec::new();
-        let mut values = Vec::new();
+        let mut values: Vec<(Value<'db>, Span)> = Vec::new();
         let at = message.value.span;
         let message = match &message.value.kind {
             ExprKind::Str(text) => Some(text.clone()),
@@ -43,7 +43,7 @@ impl<'db> Lower<'db> {
                     Some(ty) => {
                         self.fix(&mut value);
                         types.push(ty);
-                        values.push((value, self.mark(), at));
+                        values.push((value, at));
                     }
                     None if value.ty == Ty::Error => return Value::error(),
                     None => {
@@ -67,7 +67,10 @@ impl<'db> Lower<'db> {
                 names.push((name.clone(), Some(text.clone())));
                 continue;
             }
-            let mut value = self.loggable(&arg.value);
+            let mut value = self.after(
+                |l| values.iter_mut().for_each(|(value, _)| l.freeze(value)),
+                |l| l.loggable(&arg.value),
+            );
             let short = match &value.ty {
                 Ty::Struct(def) => is_quat(self.db, *def),
                 ty => ty.numbers().is_some_and(|(_, dims)| {
@@ -85,10 +88,7 @@ impl<'db> Lower<'db> {
             self.fix(&mut value);
             types.push(ty);
             names.push((name.clone(), None));
-            values.push((value, self.mark(), at));
-        }
-        for (value, mark, _) in values.iter_mut().rev() {
-            self.settle(*mark, value);
+            values.push((value, at));
         }
         let layout = struct_layout(self.db, types.iter());
         let typed = types.iter().zip(&layout.offsets).skip(1);
@@ -133,7 +133,7 @@ impl<'db> Lower<'db> {
                 to: record,
                 address: at.clone(),
             });
-            for ((ty, offset), (value, _, span)) in typed.zip(values) {
+            for ((ty, offset), (value, span)) in typed.zip(values) {
                 l.store(&Place::local(record).at(*offset), ty, value, span);
             }
         });

@@ -2,7 +2,7 @@
 
 use super::convert::conversion;
 use super::text::BYTES_METHODS;
-use super::{Kind, Loc, Lower, Mark, USIZE, VIEW_LEN, Value, View, payload};
+use super::{Kind, Loc, Lower, USIZE, VIEW_LEN, Value, View, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, GenericArg, Instance, math_name, resolve};
 use crate::mir::{Arg, Callee, Expr, Local, Note, Place, Scalar, Stmt};
@@ -20,6 +20,10 @@ struct Slot<'a> {
     keyword_only: bool,
 }
 
+/// An argument, and its type if it is a place that the callee must see as a
+/// copy.
+type Passed<'db> = (Arg, Option<Ty<'db>>);
+
 /// A call being lowered.
 struct Call<'a, 'db> {
     name: &'db str,
@@ -28,9 +32,7 @@ struct Call<'a, 'db> {
     lends: bool,
     /// Has a `mut` parameter.
     changes: bool,
-    /// Each argument, where it was lowered, and its type if it is a place that
-    /// the callee must see as a copy.
-    passed: Vec<(Arg, Mark, Option<Ty<'db>>)>,
+    passed: Vec<Passed<'db>>,
     /// What to lend to `mut` parameters, and to which views.
     mutable: Vec<(u32, Path, Span)>,
     /// Views that the call uses.
@@ -394,7 +396,7 @@ impl<'db> Lower<'db> {
             _ if ty.is_scalar() => Some(self.temp(&ty)),
             _ => Some(self.target(&ty, to)),
         };
-        let args = call.passed.into_iter().map(|(arg, ..)| arg).collect();
+        let args = call.passed.into_iter().map(|(arg, _)| arg).collect();
         if matches!(def.head(self.db), Head::Function(head) if head.external.is_some()) {
             self.call_external(instance, result.clone(), args);
         } else {
@@ -500,11 +502,12 @@ impl<'db> Lower<'db> {
             .collect();
         let def = callee.def(self.db);
         let (bound, order) = self.bind_ordered(&slots, args, span);
-        let mut per_slot: Vec<Vec<(Arg, Mark, Option<Ty<'db>>)>> = vec![Vec::new(); params.len()];
+        // Each with its place in parameter order, after `self`.
+        let mut passed: Vec<_> = call.passed.drain(..).map(|arg| (0, arg)).collect();
         for (idx, arg) in order {
-            let start = call.passed.len();
-            self.pass(call, arg, &params[idx]);
-            per_slot[idx] = call.passed.drain(start..).collect();
+            self.pass_after(call, &mut passed, idx + 1, |l, call| {
+                l.pass(call, arg, &params[idx]);
+            });
         }
         for (idx, (param, bound)) in params.iter().zip(bound).enumerate() {
             if bound.is_none()
@@ -520,53 +523,60 @@ impl<'db> Lower<'db> {
                     );
                     continue;
                 }
-                let start = call.passed.len();
-                self.expand(def, |l| {
-                    l.elsewhere(def.file(l.db), |l| {
-                        l.generics = callee.names(l.db);
-                        l.pass(call, default, param);
+                self.pass_after(call, &mut passed, idx + 1, |l, call| {
+                    l.expand(def, |l| {
+                        l.elsewhere(def.file(l.db), |l| {
+                            l.generics = callee.names(l.db);
+                            l.pass(call, default, param);
+                        });
                     });
                 });
-                per_slot[idx] = call.passed.drain(start..).collect();
             }
         }
-        for passed in per_slot {
-            call.passed.extend(passed);
+        passed.sort_by_key(|(idx, _)| *idx);
+        call.passed = passed.into_iter().map(|(_, arg)| arg).collect();
+    }
+
+    /// Lowers the argument at `idx` with `pass`, after those in `passed`.
+    fn pass_after(
+        &mut self,
+        call: &mut Call<'_, 'db>,
+        passed: &mut Vec<(usize, Passed<'db>)>,
+        idx: usize,
+        pass: impl FnOnce(&mut Self, &mut Call<'_, 'db>),
+    ) {
+        self.after(
+            |l| passed.iter_mut().for_each(|(_, arg)| l.freeze_arg(arg)),
+            |l| pass(l, call),
+        );
+        passed.extend(call.passed.drain(..).map(|arg| (idx, arg)));
+    }
+
+    /// Reads what an argument is now, so that nothing after this changes it.
+    fn freeze_arg(&mut self, (arg, copied): &mut Passed<'db>) {
+        match arg {
+            Arg::Value(value) => self.freeze_expr(value),
+            Arg::Address(place) | Arg::Optional { place, .. } => match copied.take() {
+                Some(ty) => *place = self.snapshot(place.clone(), &ty),
+                None => self.freeze_place(place),
+            },
+            Arg::Pointer(_) | Arg::Null | Arg::Site(_) => {}
         }
     }
 
-    /// Settles arguments against each other, then lends out the `mut` ones.
+    /// Lends out the `mut` arguments, once all of them are lowered.
     ///
     /// These are lent last so that `d.skip(d.consumed)` can read `d` first.
     fn finish_args(&mut self, call: &mut Call<'_, 'db>, span: Span) {
         if call.changes {
             // The callee could change what was read or is lent as a copy.
             self.effects += 1;
-        }
-        let mut passed = std::mem::take(&mut call.passed);
-        // Settle in descending `mark.at` order so earlier insertions do not
-        // shift the insertion point of later arguments (including reordered
-        // keyword arguments).
-        let mut order: Vec<usize> = (0..passed.len()).collect();
-        order.sort_by(|&a, &b| passed[b].1.at.cmp(&passed[a].1.at).then_with(|| b.cmp(&a)));
-        for i in order {
-            let (arg, mark, copied) = &mut passed[i];
-            match arg {
-                Arg::Value(value) => self.settle_expr(*mark, value),
-                Arg::Address(place) | Arg::Optional { place, .. } => {
-                    if let Some(ty) = copied
-                        && self.effects != mark.effects
-                    {
-                        *place = self.snapshot(*mark, place.clone(), ty);
-                    }
-                    for index in place.indices.iter_mut().rev() {
-                        self.settle_expr(*mark, &mut index.index);
-                    }
-                }
-                Arg::Pointer(_) | Arg::Null | Arg::Site(_) => {}
+            let mut passed = std::mem::take(&mut call.passed);
+            for arg in &mut passed {
+                self.freeze_arg(arg);
             }
+            call.passed = passed;
         }
-        call.passed = passed;
         for (holder, path, at) in std::mem::take(&mut call.mutable) {
             self.events.push(Event::Lend {
                 holder,
@@ -591,7 +601,7 @@ impl<'db> Lower<'db> {
         }
         if ty.is_scalar() {
             let value = self.scalar(arg, ty);
-            call.passed.push((Arg::Value(value), self.mark(), None));
+            call.passed.push((Arg::Value(value), None));
             return;
         }
         if ty.is_view() {
@@ -619,8 +629,8 @@ impl<'db> Lower<'db> {
 
     fn pass_view(&mut self, call: &mut Call<'_, 'db>, view: View, ty: &Ty<'db>) {
         let at = Arg::Value(Expr::address(view.at));
-        call.passed.push((at, self.mark(), None));
-        call.passed.push((Arg::Value(view.len), self.mark(), None));
+        call.passed.push((at, None));
+        call.passed.push((Arg::Value(view.len), None));
         call.holders.push(view.root);
         if call.lends {
             return;
@@ -680,8 +690,7 @@ impl<'db> Lower<'db> {
             }
             _ => {}
         }
-        call.passed
-            .push((Arg::Address(place.clone()), self.mark(), None));
+        call.passed.push((Arg::Address(place.clone()), None));
         self.lend(call, &loc.value, param.mode == Mode::Mut, span, before);
     }
 
@@ -764,7 +773,7 @@ impl<'db> Lower<'db> {
             call.holders.push(holder);
             call.from.push(holder);
         }
-        call.passed.push((Arg::Address(place), self.mark(), None));
+        call.passed.push((Arg::Address(place), None));
     }
 
     /// Lends `value` to a read-only parameter.
@@ -815,14 +824,14 @@ impl<'db> Lower<'db> {
                 if !ty.is_copy(self.db) || ty.holds_view(self.db) {
                     self.lend(call, &temp_val, false, span, before);
                 }
-                call.passed.push((Arg::Address(place), self.mark(), None));
+                call.passed.push((Arg::Address(place), None));
                 return;
             }
         };
         if !ty.is_copy(self.db) || ty.holds_view(self.db) {
             self.lend(call, &value, false, span, before);
         }
-        call.passed.push((arg, self.mark(), copied));
+        call.passed.push((arg, copied));
     }
 
     /// Makes room for a `ty` in memory, even for a scalar.
@@ -934,7 +943,7 @@ impl<'db> Lower<'db> {
             returns: &made,
             lends: false,
             changes: can_change(&sig.params),
-            passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
+            passed: vec![(Arg::Address(to.clone()), None)],
             mutable: Vec::new(),
             holders: Vec::new(),
             from: Vec::new(),
@@ -945,7 +954,7 @@ impl<'db> Lower<'db> {
         self.out.push(Stmt::Call {
             to: None,
             callee: Callee::Def(init),
-            args: call.passed.into_iter().map(|(arg, ..)| arg).collect(),
+            args: call.passed.into_iter().map(|(arg, _)| arg).collect(),
         });
         self.zero_padding(to, layout(self.db, class));
         call.from
@@ -1003,16 +1012,17 @@ impl<'db> Lower<'db> {
         if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
             return self.error(span, "`vec3` takes 3 unnamed arguments");
         }
-        let mut values = Vec::with_capacity(args.len());
+        let mut values: Vec<Expr> = Vec::with_capacity(args.len());
         for arg in args {
-            values.push((self.scalar(&arg.value, &F64), self.mark()));
-        }
-        for (value, mark) in values.iter_mut().rev() {
-            self.settle_expr(*mark, value);
+            let value = self.after(
+                |l| values.iter_mut().for_each(|value| l.freeze_expr(value)),
+                |l| l.scalar(&arg.value, &F64),
+            );
+            values.push(value);
         }
         let ty = Ty::Array(Box::new(F64), vec![Dim::Known(3)]);
         let to = self.target(&ty, to);
-        for (i, (value, _)) in (0..).zip(values) {
+        for (i, value) in (0..).zip(values) {
             self.out.push(Stmt::Assign(to.at(i * 8), value));
         }
         Value::owned(ty, to)

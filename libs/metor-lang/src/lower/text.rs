@@ -171,10 +171,8 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         let before = self.events.len();
         let mut value = self.value(part, None, None);
-        let mark = self.mark();
         let within = self.events.len();
-        let all = self.value(whole, None, None);
-        self.settle(mark, &mut value);
+        let all = self.after(|l| l.freeze(&mut value), |l| l.value(whole, None, None));
         if value.ty == Ty::Error || all.ty == Ty::Error {
             return Value::error();
         }

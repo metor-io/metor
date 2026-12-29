@@ -430,14 +430,6 @@ enum Access {
     Temp,
 }
 
-/// A point in the code being lowered, and how many calls before it could have
-/// changed something.
-#[derive(Clone, Copy)]
-struct Mark {
-    at: usize,
-    effects: u32,
-}
-
 /// Code lowered apart from the code around it.
 #[derive(Default)]
 struct Aside<'db> {
@@ -695,66 +687,19 @@ impl<'db> Lower<'db> {
         }
     }
 
-    fn mark(&self) -> Mark {
-        Mark {
-            at: self.out.len(),
-            effects: self.effects,
-        }
-    }
-
-    /// Makes `value`, lowered before `mark`, safe from what came after it.
-    ///
-    /// Reads happen where a value is used, so in `x.n + bump(x)` the left side
-    /// has to be read into a temporary before the call.
-    fn settle(&mut self, mark: Mark, value: &mut Value<'db>) {
-        if self.effects == mark.effects {
-            return;
-        }
-        match &mut value.kind {
-            Kind::Scalar(expr) => self.settle_expr(mark, expr),
-            Kind::Memory { place, owned } if !*owned => {
-                *place = self.snapshot(mark, place.clone(), &value.ty);
-                *owned = true;
-            }
-            Kind::View(view) => {
-                for index in view.at.indices.iter_mut().rev() {
-                    self.settle_expr(mark, &mut index.index);
-                }
-                self.settle_expr(mark, &mut view.len);
-            }
-            _ => {}
-        }
-    }
-
-    fn settle_expr(&mut self, mark: Mark, expr: &mut Expr) {
-        if self.effects == mark.effects || is_const(expr) {
-            return;
-        }
-        let place = Place::local(self.local(Local::Scalar(expr.ty)));
-        let load = Expr::load(expr.ty, place.clone());
-        let value = std::mem::replace(expr, load);
-        self.out.insert(mark.at, Stmt::Assign(place, value));
-    }
-
-    /// Copies what is in memory at `from` to a temporary, back at `mark`.
-    fn snapshot(&mut self, mark: Mark, from: Place, ty: &Ty<'db>) -> Place {
-        let to = self.temp(ty);
-        let ((), copy) = self.aside(|l| l.copy(&to, from, ty));
-        self.out.splice(mark.at..mark.at, copy.stmts);
-        to
-    }
-
-    /// Lowers what comes after `earlier`, which `later` can change.
+    /// Lowers what `later` does, and before it `freeze`, if it changes anything.
     ///
     /// Reads happen where a value is used, so in `x.n + bump(x)` the left side
     /// has to be read before the call.
-    fn after<T>(&mut self, earlier: &mut [Value<'db>], later: impl FnOnce(&mut Self) -> T) -> T {
+    fn after<T>(
+        &mut self,
+        freeze: impl FnOnce(&mut Self),
+        later: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let effects = self.effects;
         let (result, code) = self.aside(later);
         if self.effects != effects {
-            for value in earlier {
-                self.freeze(value);
-            }
+            freeze(self);
         }
         self.append(code);
         result
@@ -763,20 +708,37 @@ impl<'db> Lower<'db> {
     /// Reads what `value` is now, so that nothing after this changes it.
     fn freeze(&mut self, value: &mut Value<'db>) {
         match &mut value.kind {
-            Kind::Scalar(expr) => *expr = self.once(expr.clone()),
+            Kind::Scalar(expr) => self.freeze_expr(expr),
             Kind::Memory { place, owned } if !*owned => {
-                let to = self.temp(&value.ty);
-                self.copy(&to, place.clone(), &value.ty);
-                (*place, *owned) = (to, true);
+                *place = self.snapshot(place.clone(), &value.ty);
+                *owned = true;
             }
-            Kind::View(view) => {
-                for index in &mut view.at.indices {
-                    index.index = self.once(index.index.clone());
-                }
-                view.len = self.once(view.len.clone());
-            }
+            Kind::View(view) => self.freeze_view(view),
             _ => {}
         }
+    }
+
+    fn freeze_expr(&mut self, expr: &mut Expr) {
+        *expr = self.once(expr.clone());
+    }
+
+    /// Settles which place this is, but not what is there.
+    fn freeze_place(&mut self, place: &mut Place) {
+        for index in &mut place.indices {
+            self.freeze_expr(&mut index.index);
+        }
+    }
+
+    fn freeze_view(&mut self, view: &mut View) {
+        self.freeze_place(&mut view.at);
+        self.freeze_expr(&mut view.len);
+    }
+
+    /// Copies what is in memory at `from` to a temporary.
+    fn snapshot(&mut self, from: Place, ty: &Ty<'db>) -> Place {
+        let to = self.temp(ty);
+        self.copy(&to, from, ty);
+        to
     }
 
     /// Evaluates `value` once, for something that uses it more often.

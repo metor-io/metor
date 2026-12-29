@@ -1,7 +1,5 @@
 //! Lowers operators, literals, and names.
 
-use std::slice::from_mut;
-
 use super::arrays::{element_of, place};
 use super::format::Room;
 use super::*;
@@ -504,7 +502,10 @@ impl<'db> Lower<'db> {
             let element = wanted.unwrap_or_else(|| self.default_element(&[a, b]));
             let hints = [a, b].map(|e| self.bare_type(e, &element));
             let mut a = self.value(a, hints[0].as_ref(), None);
-            let b = self.after(from_mut(&mut a), |l| l.value(b, hints[1].as_ref(), None));
+            let b = self.after(
+                |l| l.freeze(&mut a),
+                |l| l.value(b, hints[1].as_ref(), None),
+            );
             return (a, b);
         }
         let has_float = numeral && (self.has_float(a) || self.has_float(b));
@@ -547,7 +548,7 @@ impl<'db> Lower<'db> {
             let wanted = hint(self, a, a_fills, None);
             let mut a = self.value(a, wanted.as_ref(), None);
             let wanted = hint(self, b, b_fills, Some(&a.ty));
-            let b = self.after(from_mut(&mut a), |l| l.value(b, wanted.as_ref(), None));
+            let b = self.after(|l| l.freeze(&mut a), |l| l.value(b, wanted.as_ref(), None));
             (a, b)
         }
     }
@@ -670,7 +671,10 @@ impl<'db> Lower<'db> {
             }
             let mut left = self.value(a, wanted.as_ref(), None);
             let wanted = self.amount(&left.ty, b);
-            let right = self.after(from_mut(&mut left), |l| l.value(b, wanted.as_ref(), None));
+            let right = self.after(
+                |l| l.freeze(&mut left),
+                |l| l.value(b, wanted.as_ref(), None),
+            );
             return self.binary_values(op, left, right, span, want, to);
         }
         let (left, right) = self.sides(a, b, want, op == BinaryOp::MatMul);
@@ -1077,7 +1081,10 @@ impl<'db> Lower<'db> {
         let mut values: Vec<Value<'db>> = Vec::new();
         for (i, part) in parts.iter().enumerate() {
             let hint = hints.map(|hints| payload(&hints[i]));
-            let value = self.after(&mut values, |l| l.value(part, hint, None));
+            let value = self.after(
+                |l| values.iter_mut().for_each(|value| l.freeze(value)),
+                |l| l.value(part, hint, None),
+            );
             values.push(value);
         }
         let types: Vec<_> = match hints {

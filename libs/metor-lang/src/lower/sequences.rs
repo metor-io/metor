@@ -1,6 +1,6 @@
 //! Lowers slices, `FixedList`, indexing, and `for`.
 
-use super::{Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, is_const};
+use super::{Access, Aside, Kind, Loc, Lower, M, USIZE, Value, View, is_const};
 use crate::borrow::{Event, Label, Path, RootKind};
 use crate::mir::{Expr, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
@@ -287,22 +287,20 @@ impl<'db> Lower<'db> {
             return self.error(base.span, format!("a `{name}` cannot be sliced"));
         };
         let stride = self.stride(&ty);
-        let mark = self.mark();
         // Counted from the start, or else from the end.
-        let mut bound = |bound: Option<&syntax::Expr>| {
-            bound.map(|bound| match self.distance_from_end(bound) {
+        let bound = |l: &mut Self, bound: Option<&syntax::Expr>| {
+            bound.map(|bound| match l.distance_from_end(bound) {
                 Some(back) => Err(back),
                 None => {
-                    let bound = self.scalar(bound, &USIZE_TY);
-                    Ok(self.once(bound))
+                    let bound = l.scalar(bound, &USIZE_TY);
+                    Ok(l.once(bound))
                 }
             })
         };
-        let (from, to) = (bound(from), bound(to));
-        for index in &mut view.at.indices {
-            self.settle_expr(mark, &mut index.index);
-        }
-        self.settle_expr(mark, &mut view.len);
+        let (from, to) = self.after(
+            |l| l.freeze_view(&mut view),
+            |l| (bound(l, from), bound(l, to)),
+        );
         let len = self.once(view.len.clone());
         let mut bound = |bound: Option<Result<Expr, u32>>| {
             bound.map(|bound| {
@@ -419,12 +417,7 @@ impl<'db> Lower<'db> {
         mut len: Expr,
         stride: u32,
     ) {
-        let mark = self.mark();
         let from_end = self.distance_from_end(index);
-        let mut at = match from_end {
-            Some(_) => Expr::usize(0),
-            None => self.scalar(index, &USIZE_TY),
-        };
         // A list has its length beside its elements, and the index could have
         // called something that changed it. Any other length stays what it was.
         let list = match *len.kind {
@@ -433,19 +426,23 @@ impl<'db> Lower<'db> {
             }
             _ => None,
         };
-        for index in &mut place.indices {
-            self.settle_expr(mark, &mut index.index);
-        }
-        match list {
-            Some(offset) => {
-                let at = Place {
-                    offset,
-                    ..place.clone()
-                };
-                len = Expr::load(USIZE, at);
+        let freeze = |l: &mut Self| {
+            l.freeze_place(place);
+            match list {
+                Some(offset) => {
+                    let at = Place {
+                        offset,
+                        ..place.clone()
+                    };
+                    len = Expr::load(USIZE, at);
+                }
+                None => l.freeze_expr(&mut len),
             }
-            None => self.settle_expr(mark, &mut len),
-        }
+        };
+        let mut at = match from_end {
+            Some(_) => Expr::usize(0),
+            None => self.after(freeze, |l| l.scalar(index, &USIZE_TY)),
+        };
         if let Some(back) = from_end {
             if let M::Int(len) = *len.kind
                 && i128::from(back) > len
@@ -635,22 +632,14 @@ impl<'db> Lower<'db> {
         };
         // Which list this is, is known before the argument is worked out. How
         // long it is, is not: that can call something which also changes it.
-        let settle_receiver = |l: &mut Self, mark: Mark, place: &mut Place| {
-            for index in &mut place.indices {
-                l.settle_expr(mark, &mut index.index);
-            }
-        };
+        let freeze = |l: &mut Self| l.freeze_place(&mut place);
         let result = Place::local(self.local(Local::Scalar(Scalar::Bool)));
         match (name, arg) {
             ("append", Some(arg)) => {
-                let recv_mark = self.mark();
-                let mut new = self.value_for(arg, &element);
-                if let Kind::Scalar(e) = new.kind {
-                    new.kind = Kind::Scalar(self.once(e));
-                }
-                settle_receiver(self, recv_mark, &mut place);
+                let mut new = self.after(freeze, |l| l.value_for(arg, &element));
+                // It may be read from this list.
+                self.freeze(&mut new);
                 let (items, len) = parts(&place);
-                let arg_mark = self.mark();
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
                 self.out.push(Stmt::Note(Note::Changed {
@@ -660,7 +649,6 @@ impl<'db> Lower<'db> {
                 if let Some(path) = &value.path {
                     self.events.push(Event::Change(path.clone(), list_span));
                 }
-                self.settle(arg_mark, &mut new);
                 let fits = compare(CompareOp::Lt, &len, &room);
                 self.out.push(Stmt::Assign(result.clone(), fits));
                 let ((), add) = self.aside(|l| {
@@ -679,11 +667,9 @@ impl<'db> Lower<'db> {
                 if !element.is_copy(self.db) {
                     return self.no_operator("extend", &value.ty, span);
                 }
-                let recv_mark = self.mark();
-                let Some(more) = self.view(arg, &ty) else {
+                let Some(more) = self.after(freeze, |l| l.view(arg, &ty)) else {
                     return Value::error();
                 };
-                settle_receiver(self, recv_mark, &mut place);
                 let (items, len) = parts(&place);
                 self.effects += 1;
                 let size = self.size(&value.ty).size;
@@ -717,10 +703,8 @@ impl<'db> Lower<'db> {
                 self.push_if(fits, add, Aside::default());
             }
             ("remove_prefix", Some(arg)) => {
-                let recv_mark = self.mark();
-                let count = self.scalar(arg, &USIZE_TY);
+                let count = self.after(freeze, |l| l.scalar(arg, &USIZE_TY));
                 let count = self.once(count);
-                settle_receiver(self, recv_mark, &mut place);
                 let (items, len) = parts(&place);
                 self.effects += 1;
                 let size = self.size(&value.ty).size;

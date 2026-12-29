@@ -187,7 +187,7 @@ impl<'db> Lower<'db> {
                 F64
             }
         });
-        let mut values = Vec::with_capacity(args.len());
+        let mut values: Vec<Value<'db>> = Vec::with_capacity(args.len());
         for arg in args {
             let bare = (is_list(&arg.value) && ty.numbers().is_none())
                 .then(|| self.bare_type(&arg.value, &ty))
@@ -197,13 +197,12 @@ impl<'db> Lower<'db> {
                 None if self.is_filler(&arg.value) => &ty,
                 None => element_of(&ty),
             };
-            values.push((self.value(&arg.value, Some(hint), None), self.mark()));
+            let value = self.after(
+                |l| values.iter_mut().for_each(|value| l.freeze(value)),
+                |l| l.value(&arg.value, Some(hint), None),
+            );
+            values.push(value);
         }
-        for (value, mark) in values.iter_mut().rev() {
-            self.settle(*mark, value);
-        }
-        let values = values.into_iter().map(|(value, _)| value);
-        let values: Vec<_> = values.collect();
         values
             .iter()
             .all(|value| value.ty != Ty::Error)

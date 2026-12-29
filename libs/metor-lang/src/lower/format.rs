@@ -55,7 +55,6 @@ impl Steps {
 struct Braced<'db> {
     value: Value<'db>,
     style: Style,
-    mark: Mark,
     span: Span,
     /// Where the events of this value start.
     before: usize,
@@ -89,15 +88,9 @@ impl<'db> Lower<'db> {
         Value::owned(ty, out)
     }
 
-    /// Lowers `left += right`, where `left` was lowered before `mark`.
-    pub(super) fn add_text(
-        &mut self,
-        mut left: Value<'db>,
-        mark: Mark,
-        right: &syntax::Expr,
-        span: Span,
-    ) -> Value<'db> {
-        let steps = match &right.kind {
+    /// Lowers the right side of `left += right`.
+    fn steps_to_add(&mut self, right: &syntax::Expr) -> Option<Steps> {
+        match &right.kind {
             ExprKind::Format(parts) => self.steps(parts),
             _ => {
                 let before = self.events.len();
@@ -107,7 +100,6 @@ impl<'db> Lower<'db> {
                     ty if ty.is_text() => {
                         let braced = Braced {
                             style: Style::default(),
-                            mark: self.mark(),
                             span: right.span,
                             before,
                             value,
@@ -122,8 +114,17 @@ impl<'db> Lower<'db> {
                     }
                 }
             }
-        };
-        self.settle(mark, &mut left);
+        }
+    }
+
+    /// Lowers `left += right`, where `left` was just lowered.
+    pub(super) fn add_text(
+        &mut self,
+        mut left: Value<'db>,
+        right: &syntax::Expr,
+        span: Span,
+    ) -> Value<'db> {
+        let steps = self.after(|l| l.freeze(&mut left), |l| l.steps_to_add(right));
         let Some(steps) = steps else {
             return Value::error();
         };
@@ -198,14 +199,18 @@ impl<'db> Lower<'db> {
                 syntax::Part::Text(text) => all.push((Some(text.as_str()), None)),
                 syntax::Part::Value(e, spec) => {
                     let before = self.events.len();
-                    let value = self.value(e, None, None);
-                    let mark = self.mark();
+                    let earlier = all.iter_mut().filter_map(|(_, braced)| braced.as_mut());
+                    let value = self.after(
+                        |l| {
+                            earlier.for_each(|braced: &mut Braced<'db>| l.freeze(&mut braced.value))
+                        },
+                        |l| l.value(e, None, None),
+                    );
                     let style = self.style_of(&value.ty, spec, e.span);
                     is_fine &= style.is_some();
                     let braced = style.map(|style| Braced {
                         value,
                         style,
-                        mark,
                         span: e.span,
                         before,
                     });
@@ -257,14 +262,6 @@ impl<'db> Lower<'db> {
     }
 
     fn steps_of(&mut self, mut all: Vec<(Option<&str>, Option<Braced<'db>>)>) -> Option<Steps> {
-        // The later ones first, so that the places of the others still hold.
-        for braced in all
-            .iter_mut()
-            .rev()
-            .filter_map(|(_, braced)| braced.as_mut())
-        {
-            self.settle(braced.mark, &mut braced.value);
-        }
         let mut views = Vec::new();
         for braced in all
             .iter_mut()
