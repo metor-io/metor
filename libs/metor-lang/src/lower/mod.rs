@@ -1490,9 +1490,13 @@ impl<'db> Lower<'db> {
     fn is_none(&mut self, value: &syntax::Expr, negated: bool, span: Span) -> Value<'db> {
         // Checking again what is already known is fine, so ask the variable
         // for its declared type.
-        let present = std::mem::take(&mut self.flow.present);
+        let known = match &value.kind {
+            ExprKind::Name(name) => self.vars.iter().position(|var| var.name == *name),
+            _ => None,
+        };
+        let known = known.filter(|var| self.flow.present.remove(var));
         let loc = self.loc(value).value;
-        self.flow.present = present;
+        self.flow.present.extend(known);
         if let Some(path) = &loc.path {
             self.events.push(Event::Read(path.clone(), value.span));
         }

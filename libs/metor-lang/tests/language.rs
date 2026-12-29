@@ -370,6 +370,38 @@ def guarded(x: i32) -> bool:
     );
 }
 
+/// What is known of a variable still holds inside another test for `None`.
+#[test]
+fn an_optional_is_there_inside_another_test() {
+    let mut host = run("
+def kept(xs: Slice[i32], i: usize) -> i32 | None:
+    return xs[i] if i < len(xs) else None
+
+@derive(Copy)
+@dataclass
+class Cell:
+    at: usize | None
+
+def f(n: i32) -> i32:
+    i: usize | None = usize(n) if n < 2 else None
+    cells = [Cell(None), Cell(1)]
+    xs: Array[i32, Literal[2]] = [1, 2]
+    if i is not None and cells[i].at is not None:
+        return 1
+    if i is not None and i is not None and kept(xs, i) is None:
+        return 2
+    cell: Cell | None = cells[1] if n == 2 else None
+    if cell is not None and cell.at is not None:
+        return 3
+    return 0
+");
+    let found = [0, 1, 2, 3].map(|n| host.call("f", &[Val::I32(n)]).expect("no trap"));
+    assert_eq!(
+        found.map(|v| v.and_then(|v| v.i32())),
+        [0, 1, 3, 0].map(Some)
+    );
+}
+
 /// An optional can be used as a value only where it cannot be `None`. A
 /// mistake here would read memory that nothing set.
 #[test]
