@@ -249,3 +249,74 @@ fn bad_outputs_are_refused() {
         "{found:#?}"
     );
 }
+
+#[test]
+fn a_with_fills_in_a_frame() {
+    let source = "
+@system
+def split(
+    now: Timestamp,
+    one: mut[Output[Large]],
+    burst: mut[Output[Small, Literal[2]]],
+    *,
+    x: In,
+) -> None:
+    with one.frame() as o:
+        o.v = [1.0, f64(x.n), 3.0]
+        o.flag = o.v[1] > 1.0
+        if x.n == 9:
+            return
+    for i in range(x.n):
+        with burst.frame() as o:
+            o.n = i * 10
+            if i == 1:
+                o.timestamp = now + millis(1)
+    burst.write(Small(n=-1))
+";
+    let mut host = run(source);
+    let running = Running::new(&mut host, "split");
+    for (n, stamps) in [
+        (0, vec![]),
+        (1, vec![(7, 0)]),
+        (2, vec![(7, 0), (1007, 10)]),
+    ] {
+        let mut burst: Vec<_> = stamps.iter().map(|&(at, n)| small(at, n)).collect();
+        if n < 2 {
+            burst.push(small(7, -1));
+        }
+        let one = vec![large(7, [1.0, n as f64, 3.0], n > 1)];
+        let step = running.step(&mut host, 7, &[Some(&input(n))]);
+        assert_eq!(step, Step::WroteEach(vec![one, burst]), "{n}");
+        assert_eq!(running.dropped(&host), [0, u32::from(n == 2)], "{n}");
+    }
+    // Without room it goes nowhere, and leaving early publishes too.
+    let step = running.step(&mut host, 7, &[Some(&input(4))]);
+    let burst = vec![small(7, 0), small(1007, 10)];
+    let one = vec![large(7, [1.0, 4.0, 3.0], true)];
+    assert_eq!(step, Step::WroteEach(vec![one, burst]));
+    assert_eq!(running.dropped(&host), [0, 3]);
+    let step = running.step(&mut host, 7, &[Some(&input(9))]);
+    let one = vec![large(7, [1.0, 9.0, 3.0], true)];
+    assert_eq!(step, Step::WroteEach(vec![one, vec![]]));
+}
+
+#[test]
+fn a_frame_needs_every_field() {
+    let source = "
+@system
+def f(now: Timestamp, one: mut[Output[Large]], *, x: In) -> None:
+    with one.frame() as o:
+        o.flag = True
+    with one.frame() as o:
+        o.v = [1.0, 2.0, 3.0]
+        o.flag = True
+        one.write(o)
+";
+    let found = errors(&format!("{FRAMES}{source}"));
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("`o.v` is not set yet"), "{found:?}");
+    assert!(
+        found[1].contains("still borrows `one`") || found[1].contains("borrows `one`"),
+        "{found:?}"
+    );
+}

@@ -35,6 +35,12 @@ class Input[T](Protocol):
         """Returns a copy of the newest, and skips the others. It stays unread,
         so this returns it again until a newer one arrives."""
 
+class Room[T: Frame, N: int]:
+    """What `Output.frame` lends to a `with`."""
+
+    def __enter__(self: mut[Self]) -> new[T]: ...
+    def __exit__(self: mut[Self], *_: object) -> None: ...
+
 class Output[T: Frame, N: int = Literal[1]]:
     """Frames that a system publishes, at most `N` in each step.
 
@@ -44,6 +50,11 @@ class Output[T: Frame, N: int = Literal[1]]:
     def write(self: mut[Self], frame: T, /) -> bool:
         """Publishes a frame once the step ends. If there is no room, drops it
         and returns `False`."""
+
+    def frame(self: mut[Self]) -> mut[Room[T, N]]:
+        """Fills in a frame where it is, as in `with out.frame() as o:`. Every
+        field without a default has to be set by the end of the block, which
+        publishes it once the step ends. If there is no room, it is dropped."""
 
 class System[S, **P, Port, R]:
     """A system. Calling it builds a node; `metor.testing.run` steps it."""
