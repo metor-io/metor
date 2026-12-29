@@ -21,7 +21,7 @@ use crate::lower::{default_fields, default_params, lower};
 use crate::mir::{
     Arg, Borrow, Callee, Expr, ExprKind, Function, Local, Note, Op, Place, Scalar, Stmt,
 };
-use crate::types::{Float, Ty, init, signature};
+use crate::types::{Ty, init, signature};
 
 /// What is wrong with a function's MIR, which is a bug in the compiler.
 #[salsa::tracked]
@@ -114,16 +114,6 @@ struct Checker<'a, 'db> {
     implied: Vec<(u32, Vec<bool>)>,
     /// Per enclosing loop, what is set where it ends.
     loops: Vec<Set>,
-}
-
-/// Bytes that a scalar takes in memory.
-fn bytes(ty: Scalar) -> u64 {
-    match ty {
-        Scalar::Int(int) => u64::from(int.bits() / 8),
-        Scalar::Float(Float::F32) => 4,
-        Scalar::Float(Float::F64) | Scalar::Address => 8,
-        Scalar::Bool => 1,
-    }
 }
 
 impl<'db> Checker<'_, 'db> {
@@ -276,7 +266,7 @@ impl<'db> Checker<'_, 'db> {
     /// Checks that a `ty` can be written to `place`, which it then holds.
     fn write(&mut self, place: &Place, ty: Scalar) -> Check {
         let Local::Scalar(own) = self.local(place.local)? else {
-            return self.place(place, bytes(ty));
+            return self.place(place, ty.bytes().into());
         };
         self.whole(place)?;
         if own != ty {
@@ -384,7 +374,7 @@ impl<'db> Checker<'_, 'db> {
                     self.is_set(place.local)?;
                     is(e.ty == ty)
                 }
-                _ => self.place(place, bytes(e.ty)),
+                _ => self.place(place, e.ty.bytes().into()),
             },
             ExprKind::Address(place) => {
                 self.place(place, 0)?;
@@ -519,24 +509,16 @@ mod tests {
     use super::*;
     use crate::Compiler;
     use crate::mir::Index;
-    use crate::syntax::Real;
-    use crate::types::Int;
+    use crate::types::{Float, Int};
 
     const I32: Scalar = Scalar::Int(Int::I32);
 
     fn int(value: i128) -> Expr {
-        expr(I32, ExprKind::Int(value))
-    }
-
-    fn expr(ty: Scalar, kind: ExprKind) -> Expr {
-        Expr {
-            ty,
-            kind: Box::new(kind),
-        }
+        Expr::int(I32, value)
     }
 
     fn load(ty: Scalar, place: Place) -> Expr {
-        expr(ty, ExprKind::Load(place))
+        Expr::load(ty, place)
     }
 
     fn set(local: u32, value: Expr) -> Stmt<'static> {
@@ -604,7 +586,7 @@ mod tests {
     }
 
     fn point(to: u32) -> Stmt<'static> {
-        let address = expr(Scalar::Address, ExprKind::Address(Place::local(BYTES)));
+        let address = Expr::address(Place::local(BYTES));
         Stmt::Point { to, address }
     }
 
@@ -634,7 +616,7 @@ mod tests {
     }
 
     fn both(ty: Scalar, a: Expr, b: Expr) -> Expr {
-        expr(ty, ExprKind::Binary(Op::And, a, b))
+        Expr::new(ty, ExprKind::Binary(Op::And, a, b))
     }
 
     #[test]
@@ -737,22 +719,19 @@ mod tests {
             (
                 vec![Stmt::Point {
                     to: POINTER,
-                    address: expr(Scalar::Address, ExprKind::Int(5)),
+                    address: Expr::int(Scalar::Address, 5),
                 }],
                 "cannot be",
             ),
+            (vec![set(FLAG, Expr::int(Scalar::Bool, 0))], "cannot be"),
             (
-                vec![set(FLAG, expr(Scalar::Bool, ExprKind::Int(0)))],
-                "cannot be",
-            ),
-            (
-                vec![set(FLAG, expr(Scalar::Bool, ExprKind::Convert(int(1))))],
+                vec![set(FLAG, Expr::convert(Scalar::Bool, int(1)))],
                 "cannot be",
             ),
             (
                 vec![{
                     let ty = Scalar::Float(Float::F64);
-                    let one = expr(ty, ExprKind::Float(Real(1.0)));
+                    let one = Expr::float(ty, 1.0);
                     set(N, both(ty, one.clone(), one))
                 }],
                 "cannot be",

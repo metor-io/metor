@@ -4,7 +4,7 @@ use wasmi::{Engine, Linker, MemoryType, Module, Store, Val};
 
 use super::interpret::{Bodies, Interpreter, LOG_BYTES, Stop, Value};
 use super::memory::Memory;
-use super::semantics::{self, width};
+use super::semantics;
 use crate::Compiler;
 use crate::compiler::Db;
 use crate::db::{Def, Instance, Project, resolve};
@@ -123,7 +123,7 @@ impl Random {
         match ty {
             Scalar::Float(Float::F64) => self.float().to_bits(),
             Scalar::Float(Float::F32) => (self.float() as f32).to_bits().into(),
-            ty => self.bits(width(ty)),
+            ty => self.bits(ty.bits()),
         }
     }
 }
@@ -140,15 +140,8 @@ fn def<'db>(db: &'db Db, name: &str) -> Def<'db> {
     resolve(db, file, name.into()).expect("it is defined")
 }
 
-fn expr(ty: Scalar, kind: ExprKind) -> Expr {
-    Expr {
-        ty,
-        kind: Box::new(kind),
-    }
-}
-
 fn load(ty: Scalar, local: u32) -> Expr {
-    expr(ty, ExprKind::Load(Place::local(local)))
+    Expr::load(ty, Place::local(local))
 }
 
 /// A function of scalars that returns an expression of them.
@@ -174,7 +167,7 @@ fn run<'db>(db: &'db Db, body: &Function<'db>, args: &[u64]) -> Result<Option<u6
         .iter()
         .zip(args)
         .map(|(local, arg)| match local {
-            Local::Scalar(ty) => Value::new(width(*ty), *arg),
+            Local::Scalar(ty) => Value::new(ty.bits(), *arg),
             _ => unreachable!("a rule takes scalars"),
         });
     let args: Vec<_> = args.collect();
@@ -212,25 +205,25 @@ fn rules_from(first: u32) -> Vec<(Vec<Scalar>, Expr)> {
         let is_float = matches!(ty, Scalar::Float(_));
         for op in if is_float { &floats[..] } else { &ints[..] } {
             let kind = ExprKind::Binary(*op, a.clone(), b.clone());
-            rules.push((vec![ty, ty], expr(ty, kind)));
+            rules.push((vec![ty, ty], Expr::new(ty, kind)));
         }
         for op in [Eq, Ne, Lt, Le, Gt, Ge] {
             let kind = ExprKind::Compare(op, a.clone(), b.clone());
-            rules.push((vec![ty, ty], expr(Scalar::Bool, kind)));
+            rules.push((vec![ty, ty], Expr::new(Scalar::Bool, kind)));
         }
-        rules.push((vec![ty], expr(ty, ExprKind::Neg(a.clone()))));
+        rules.push((vec![ty], Expr::new(ty, ExprKind::Neg(a.clone()))));
         if is_float {
-            rules.push((vec![ty], expr(ty, ExprKind::Sqrt(a.clone()))));
+            rules.push((vec![ty], Expr::new(ty, ExprKind::Sqrt(a.clone()))));
         }
         for to in scalars.iter().copied() {
-            rules.push((vec![ty], expr(to, ExprKind::Convert(a.clone()))));
+            rules.push((vec![ty], Expr::convert(to, a.clone())));
         }
         let from_bool = ExprKind::Convert(load(Scalar::Bool, 0));
         if !is_float {
-            rules.push((vec![Scalar::Bool], expr(ty, from_bool)));
+            rules.push((vec![Scalar::Bool], Expr::new(ty, from_bool)));
         }
         let pick = ExprKind::If(load(Scalar::Bool, 2), a, b);
-        rules.push((vec![ty, ty, Scalar::Bool], expr(ty, pick)));
+        rules.push((vec![ty, ty, Scalar::Bool], Expr::new(ty, pick)));
     }
     let (a, b) = (load(Scalar::Bool, 0), load(Scalar::Bool, 1));
     let bools = [
@@ -240,7 +233,7 @@ fn rules_from(first: u32) -> Vec<(Vec<Scalar>, Expr)> {
         ExprKind::Compare(Eq, a.clone(), b.clone()),
         ExprKind::Compare(Ne, a, b),
     ];
-    let bools = bools.map(|kind| (vec![Scalar::Bool; 2], expr(Scalar::Bool, kind)));
+    let bools = bools.map(|kind| (vec![Scalar::Bool; 2], Expr::new(Scalar::Bool, kind)));
     rules.extend(bools);
     rules
 }
@@ -369,9 +362,9 @@ fn rules_are_right() {
             };
             assert_eq!(found, expected, "{result:?} of {args:x?}");
         };
-        if params.iter().all(|ty| width(*ty) <= 8) && params.len() == 2 {
+        if params.iter().all(|ty| ty.bits() <= 8) && params.len() == 2 {
             for (a, b) in (0..=255).flat_map(|a| (0..=255).map(move |b| (a, b))) {
-                if a >> width(params[0]) == 0 && b >> width(params[1]) == 0 {
+                if a >> params[0].bits() == 0 && b >> params[1].bits() == 0 {
                     check(&[a, b]);
                 }
             }
@@ -397,11 +390,11 @@ fn rules_agree() {
         locals.extend(params.iter().map(|ty| Local::Scalar(*ty)));
         let mut body = Vec::new();
         for (i, ty) in (0..).zip(params) {
-            let value = expr(*ty, ExprKind::Load(bytes_at(8 * i)));
+            let value = Expr::load(*ty, bytes_at(8 * i));
             body.push(Stmt::Assign(Place::local(first + i), value));
         }
         body.push(Stmt::Assign(bytes_at(RESULT), result.clone()));
-        let done = expr(Scalar::Int(Int::I64), ExprKind::Int(0));
+        let done = Expr::int(Scalar::I64, 0);
         body.push(Stmt::Return(Some(done)));
         let mut borrows = vec![Borrow::None; PARAMS.len() - 1];
         borrows.push(Borrow::Exclusive(SIZE));
@@ -409,7 +402,7 @@ fn rules_agree() {
             locals,
             params: PARAMS.len(),
             borrows,
-            result: Some(Scalar::Int(Int::I64)),
+            result: Some(Scalar::I64),
             body,
         };
         let mut everywhere = Everywhere::new(db, &body);
@@ -481,7 +474,7 @@ struct Generator<'db> {
 /// The parameters of a raw body.
 const PARAMS: [Local; 5] = [
     Local::Scalar(Scalar::Int(Int::I32)),
-    Local::Scalar(Scalar::Int(Int::I64)),
+    Local::Scalar(Scalar::I64),
     Local::Scalar(Scalar::Float(Float::F64)),
     Local::Scalar(Scalar::Bool),
     Local::Pointer,
@@ -565,12 +558,12 @@ impl<'db> Generator<'db> {
             let stride = 1 + self.random.below(8);
             let len = 1 + self.random.below(spare / stride + 1).min(spare / stride);
             place.offset = self.random.below(spare - stride * (len - 1) + 1);
-            let ty = Scalar::Int(Int::Usize);
-            let len = expr(ty, ExprKind::Int(len.into()));
+            let ty = Scalar::USIZE;
+            let len = Expr::int(ty, len.into());
             let mut index = self.expr(ty, depth - 1);
             // Most are inside, or little else would run.
             if self.random.below(16) != 0 {
-                index = expr(ty, ExprKind::Binary(Op::Mod, index, len.clone()));
+                index = Expr::binary(Op::Mod, index, len.clone());
             }
             let len = Some(len);
             place.indices.push(Index { index, stride, len });
@@ -597,7 +590,7 @@ impl<'db> Generator<'db> {
                 return load(ty, local);
             }
             (3..=4, Scalar::Bool) => ExprKind::Load(self.place(ty, 1, 0)),
-            (3..=4, _) => ExprKind::Load(self.place(ty, width(ty) / 8, depth.saturating_sub(1))),
+            (3..=4, _) => ExprKind::Load(self.place(ty, ty.bytes(), depth.saturating_sub(1))),
             (5, _) => {
                 let test = self.expr(Scalar::Bool, depth - 1);
                 ExprKind::If(test, self.expr(ty, depth - 1), self.expr(ty, depth - 1))
@@ -650,13 +643,13 @@ impl<'db> Generator<'db> {
                 let (a, mut b) = (self.expr(ty, depth - 1), self.expr(ty, depth - 1));
                 if matches!(op, Op::FloorDiv | Op::Mod) && self.random.below(16) != 0 {
                     // Most do not divide by zero, or little else would run.
-                    let one = expr(ty, ExprKind::Int(1));
-                    b = expr(ty, ExprKind::Binary(Op::Or, b, one));
+                    let one = Expr::int(ty, 1);
+                    b = Expr::binary(Op::Or, b, one);
                 }
                 ExprKind::Binary(op, a, b)
             }
         };
-        expr(ty, kind)
+        Expr::new(ty, kind)
     }
 
     /// An expression whose bits are the same everywhere, which NaN's are not.
@@ -665,9 +658,9 @@ impl<'db> Generator<'db> {
         let Scalar::Float(_) = ty else {
             return value;
         };
-        let zero = expr(ty, ExprKind::Float(Real(0.0)));
+        let zero = Expr::float(ty, 0.0);
         let test = ExprKind::Compare(CompareOp::Eq, value.clone(), value.clone());
-        expr(ty, ExprKind::If(expr(Scalar::Bool, test), value, zero))
+        Expr::select(Expr::new(Scalar::Bool, test), value, zero)
     }
 
     fn block(&mut self, depth: u32, most: u32) -> Vec<Stmt<'db>> {
@@ -690,7 +683,7 @@ impl<'db> Generator<'db> {
             }
             3..=5 => {
                 let ty = self.scalar_type();
-                let place = self.place(ty, width(ty).max(8) / 8, 2);
+                let place = self.place(ty, ty.bytes(), 2);
                 Stmt::Assign(place, self.stored(ty))
             }
             6 => {
@@ -702,8 +695,8 @@ impl<'db> Generator<'db> {
                     matches!(l.locals[p.local as usize], Local::Memory { .. })
                 };
                 if to.local == from.local || !whole(self, &to) || !whole(self, &from) {
-                    let ty = Scalar::Int(Int::Usize);
-                    let size = expr(ty, ExprKind::Int(size.into()));
+                    let ty = Scalar::USIZE;
+                    let size = Expr::int(ty, size.into());
                     Stmt::Move { to, from, size }
                 } else {
                     Stmt::Copy { to, from, size }
@@ -717,18 +710,18 @@ impl<'db> Generator<'db> {
             8 => {
                 let to = self.locals.len() as u32 - 1 - self.random.below(2);
                 let place = self.place(Scalar::Address, AHEAD, 1);
-                let address = expr(Scalar::Address, ExprKind::Address(place));
+                let address = Expr::address(place);
                 Stmt::Point { to, address }
             }
             9 => {
                 let often = self.expr(Scalar::Bool, 2);
                 let sure = load(Scalar::Bool, 3);
-                let either = expr(Scalar::Bool, ExprKind::Or(sure, often));
+                let either = Expr::or(sure, often);
                 let test = match self.random.below(4) {
                     0 => ExprKind::And(either, self.expr(Scalar::Bool, 1)),
                     _ => ExprKind::Or(either, self.expr(Scalar::Bool, 1)),
                 };
-                Stmt::Assert(expr(Scalar::Bool, test))
+                Stmt::Assert(Expr::new(Scalar::Bool, test))
             }
             10..=12 => self.call(),
             13..=14 => Stmt::If {
@@ -761,20 +754,20 @@ impl<'db> Generator<'db> {
         }
         let at = PARAMS.len() as u32 + self.counted;
         self.counted += 1;
-        let number = |value: u32| expr(ty, ExprKind::Int(value.into()));
+        let number = |value: u32| Expr::int(ty, value.into());
         let counter = || load(ty, at);
         stmts.push(Stmt::Assign(Place::local(at), number(0)));
         self.loops += 1;
         let most = number(1 + self.random.below(4));
-        let past = ExprKind::Compare(CompareOp::Ge, counter(), most);
-        let next = ExprKind::Binary(Op::Add, counter(), number(1));
+        let past = Expr::compare(CompareOp::Ge, counter(), most);
+        let next = Expr::binary(Op::Add, counter(), number(1));
         let mut body = vec![
             Stmt::If {
-                test: expr(Scalar::Bool, past),
+                test: past,
                 then: vec![Stmt::Break],
                 orelse: vec![],
             },
-            Stmt::Assign(Place::local(at), expr(ty, next)),
+            Stmt::Assign(Place::local(at), next),
         ];
         body.extend(self.block(depth - 1, 4));
         self.loops -= 1;
@@ -844,13 +837,13 @@ impl<'db> Generator<'db> {
                 }),
                 Local::Pointer => start.push(Stmt::Point {
                     to: i as u32,
-                    address: expr(Scalar::Address, ExprKind::Address(Place::local(last))),
+                    address: Expr::address(Place::local(last)),
                 }),
                 Local::Scalar(ty) => {
                     let zero = match ty {
-                        Scalar::Bool => expr(*ty, ExprKind::Bool(false)),
-                        Scalar::Float(_) => expr(*ty, ExprKind::Float(Real(0.0))),
-                        Scalar::Int(_) | Scalar::Address => expr(*ty, ExprKind::Int(0)),
+                        Scalar::Bool => Expr::bool(false),
+                        Scalar::Float(_) => Expr::float(*ty, 0.0),
+                        Scalar::Int(_) | Scalar::Address => Expr::int(*ty, 0),
                     };
                     start.push(Stmt::Assign(place, zero));
                 }
@@ -861,10 +854,10 @@ impl<'db> Generator<'db> {
         let mut sum = load(Scalar::I64, 1);
         for (i, local) in self.locals.iter().enumerate() {
             if let Local::Scalar(ty @ (Scalar::Int(_) | Scalar::Float(_))) = local {
-                let value = expr(Scalar::I64, ExprKind::Convert(load(*ty, i as u32)));
-                let more = expr(Scalar::I64, ExprKind::Int(31));
-                sum = expr(Scalar::I64, ExprKind::Binary(Op::Mul, sum, more));
-                sum = expr(Scalar::I64, ExprKind::Binary(Op::Add, sum, value));
+                let value = Expr::convert(Scalar::I64, load(*ty, i as u32));
+                let more = Expr::int(Scalar::I64, 31);
+                sum = Expr::binary(Op::Mul, sum, more);
+                sum = Expr::binary(Op::Add, sum, value);
             }
         }
         start.push(Stmt::Return(Some(sum)));
@@ -979,7 +972,7 @@ fn interpreted<'db>(
     let mut values = Vec::new();
     for (local, arg) in PARAMS.iter().zip(args) {
         if let Local::Scalar(ty) = local {
-            values.push(Value::new(width(*ty), arg));
+            values.push(Value::new(ty.bits(), arg));
         }
     }
     values.push(Value::address(at));

@@ -1,6 +1,6 @@
 //! Lowers bytes and text.
 
-use super::sequences::{USIZE_TY, advance, usize_};
+use super::sequences::{USIZE_TY, advance};
 use super::*;
 use crate::db::{GenericArg, Project, defs};
 use crate::mir::{Arg, Callee};
@@ -27,7 +27,7 @@ impl<'db> Lower<'db> {
         let bytes = if bytes.is_empty() { &[0] } else { bytes };
         self.out.push(Stmt::Point {
             to: local,
-            address: expr(Scalar::Address, M::Data(bytes.into())),
+            address: Expr::new(Scalar::Address, M::Data(bytes.into())),
         });
         Place::local(local)
     }
@@ -41,7 +41,7 @@ impl<'db> Lower<'db> {
             ty,
             kind: Kind::View(View {
                 at,
-                len: usize_(bytes.len() as u32),
+                len: Expr::usize(bytes.len() as u32),
                 root,
             }),
             path: None,
@@ -80,7 +80,7 @@ impl<'db> Lower<'db> {
                         size: len,
                     });
                 }
-                self.out.push(Stmt::Assign(to.clone(), usize_(len)));
+                self.out.push(Stmt::Assign(to.clone(), Expr::usize(len)));
                 return Value::owned(ty.clone(), to);
             }
             _ => {}
@@ -104,7 +104,7 @@ impl<'db> Lower<'db> {
 
     /// Calls a function of the prelude that borrows nothing past the call, and
     /// gives a scalar.
-    fn helper(&mut self, name: &str, args: Vec<Arg>, returns: &Ty<'db>) -> mir::Expr {
+    fn helper(&mut self, name: &str, args: Vec<Arg>, returns: &Ty<'db>) -> Expr {
         let to = self.temp(returns);
         self.out.push(Stmt::Call {
             to: Some(to.clone()),
@@ -112,22 +112,17 @@ impl<'db> Lower<'db> {
             args,
         });
         let scalar = self.scalar_of(returns).expect("the result is a scalar");
-        expr(scalar, M::Load(to))
+        Expr::load(scalar, to)
     }
 
     /// Passes a view, which has to be good until now.
     fn view_args(&mut self, view: View, span: Span) -> [Arg; 2] {
         self.events.push(Event::Read(Path::root(view.root), span));
-        let at = expr(Scalar::Address, M::Address(view.at));
+        let at = Expr::address(view.at);
         [Arg::Value(at), Arg::Value(view.len)]
     }
 
-    fn same(
-        &mut self,
-        ty: &Ty<'db>,
-        values: [Value<'db>; 2],
-        spans: [Span; 2],
-    ) -> Option<mir::Expr> {
+    fn same(&mut self, ty: &Ty<'db>, values: [Value<'db>; 2], spans: [Span; 2]) -> Option<Expr> {
         let mut views = Vec::with_capacity(2);
         for (value, span) in values.into_iter().zip(spans) {
             views.push((self.coerce(value, ty, span)?, span));
@@ -145,7 +140,7 @@ impl<'db> Lower<'db> {
         left: Value<'db>,
         right: Value<'db>,
         spans: [Span; 2],
-    ) -> Option<mir::Expr> {
+    ) -> Option<Expr> {
         self.same(&Ty::Slice(Box::new(U8)), [left, right], spans)
     }
 
@@ -155,15 +150,15 @@ impl<'db> Lower<'db> {
         left: Value<'db>,
         right: Value<'db>,
         spans: [Span; 2],
-    ) -> Option<mir::Expr> {
+    ) -> Option<Expr> {
         self.same(&Ty::Str, [left, right], spans)
     }
 
     /// Compares text inside two values that are being compared.
-    pub(super) fn equal_text(&mut self, ty: &Ty<'db>, a: &Place, b: &Place) -> mir::Expr {
+    pub(super) fn equal_text(&mut self, ty: &Ty<'db>, a: &Place, b: &Place) -> Expr {
         let [a, b] = [a, b].map(|place| Value::memory(ty.clone(), place.clone(), None));
         self.same_text(a, b, [Span::default(); 2])
-            .unwrap_or_else(|| bool_(true))
+            .unwrap_or_else(|| Expr::bool(true))
     }
 
     /// Lowers `part in whole`.
@@ -202,7 +197,7 @@ impl<'db> Lower<'db> {
         let mut args = self.view_args(all, whole.span).to_vec();
         args.extend(self.view_args(value, part.span));
         let found = self.helper("_Bytes.contains", args, &Ty::Bool);
-        Value::scalar(Ty::Bool, if negated { not(found) } else { found })
+        Value::scalar(Ty::Bool, if negated { Expr::not(found) } else { found })
     }
 }
 
@@ -275,7 +270,7 @@ impl<'db> Lower<'db> {
         let at = self.local(Local::Pointer);
         self.out.push(Stmt::Point {
             to: at,
-            address: expr(Scalar::Address, M::Address(place)),
+            address: Expr::address(place),
         });
         let at = Place::local(at);
         let len = self.text_len(&at, &size);
@@ -283,24 +278,24 @@ impl<'db> Lower<'db> {
     }
 
     /// How much of the `size` bytes at `at` is text.
-    pub(super) fn text_len(&mut self, at: &Place, size: &Dim) -> mir::Expr {
+    pub(super) fn text_len(&mut self, at: &Place, size: &Dim) -> Expr {
         let size = self.dim_expr(size);
         let len = Place::local(self.local(Local::Scalar(USIZE)));
-        let address = expr(Scalar::Address, M::Address(at.clone()));
+        let address = Expr::address(at.clone());
         let args = vec![Arg::Value(address), Arg::Value(size)];
         self.kernel("_text_len", Vec::new(), args, Some(len.clone()));
-        expr(USIZE, M::Load(len))
+        Expr::load(USIZE, len)
     }
 
     /// Stops unless `at` is between two characters of `text`, or at an end.
-    pub(super) fn check_edge(&mut self, text: &View, at: &mir::Expr) {
+    pub(super) fn check_edge(&mut self, text: &View, at: &Expr) {
         if let M::Int(0) = *at.kind {
             return;
         }
         if *at == text.len {
             return;
         }
-        let view = expr(Scalar::Address, M::Address(text.at.clone()));
+        let view = Expr::address(text.at.clone());
         let args = [view, text.len.clone(), at.clone()].map(Arg::Value);
         let test = self.helper("_Text.is_edge", args.into(), &Ty::Bool);
         self.out.push(Stmt::Assert(test));
@@ -314,7 +309,7 @@ impl<'db> Lower<'db> {
         // The text could be what `to` has now.
         let ty = Ty::FrameStr(size.clone());
         let temp = self.temp(&ty);
-        let len = self.write_view(&temp, size, usize_(0), view, Style::default(), span);
+        let len = self.write_view(&temp, size, Expr::usize(0), view, Style::default(), span);
         self.write_end(&temp, size, len);
         self.copy(to, temp, &ty);
     }
@@ -325,21 +320,21 @@ impl<'db> Lower<'db> {
         &mut self,
         out: &Place,
         size: &Dim,
-        len: mir::Expr,
+        len: Expr,
         view: View,
         style: Style,
         span: Span,
-    ) -> mir::Expr {
+    ) -> Expr {
         let mut args = vec![Arg::Address(out.clone()), Arg::Value(len)];
         args.extend(self.view_args(view, span));
         args.extend(style.args());
         let after = Place::local(self.local(Local::Scalar(USIZE)));
         let generics = vec![GenericArg::Size(size.clone())];
         self.kernel("_write_text", generics, args, Some(after.clone()));
-        expr(USIZE, M::Load(after))
+        Expr::load(USIZE, after)
     }
 
-    pub(super) fn write_end(&mut self, out: &Place, size: &Dim, len: mir::Expr) {
+    pub(super) fn write_end(&mut self, out: &Place, size: &Dim, len: Expr) {
         let args = vec![Arg::Address(out.clone()), Arg::Value(len)];
         let generics = vec![GenericArg::Size(size.clone())];
         self.kernel("_write_end", generics, args, None);
@@ -427,24 +422,24 @@ impl<'db> Lower<'db> {
         self.set_view(separator_view.at.local, separator_view.root, by);
         let by = separator_view;
         if !matches!(separator.kind, ExprKind::Str(_)) {
-            let some = M::Compare(CompareOp::Gt, by.len.clone(), usize_(0));
-            self.out.push(Stmt::Assert(expr(Scalar::Bool, some)));
+            let some = Expr::compare(CompareOp::Gt, by.len.clone(), Expr::usize(0));
+            self.out.push(Stmt::Assert(some));
         }
         let more = Place::local(self.local(Local::Scalar(Scalar::Bool)));
-        self.out.push(Stmt::Assign(more.clone(), bool_(true)));
+        self.out.push(Stmt::Assign(more.clone(), Expr::bool(true)));
         self.stmt_loop(|l| {
             let end = l.flow.clone();
             let broken = l.loops.pop().expect("`stmt_loop` pushed it");
             l.loops.push(broken.join(end));
-            l.break_unless(expr(Scalar::Bool, M::Load(more.clone())));
+            l.break_unless(Expr::load(Scalar::Bool, more.clone()));
             let mut args = l.view_args(rest.clone(), span).to_vec();
             args.extend(l.view_args(by.clone(), separator.span));
             let end = l.helper("_Bytes.until", args, &USIZE_TY);
-            let ends = M::Compare(CompareOp::Lt, end.clone(), rest.len.clone());
-            let ends = l.once(expr(Scalar::Bool, ends));
+            let ends = Expr::compare(CompareOp::Lt, end.clone(), rest.len.clone());
+            let ends = l.once(ends);
             l.out.push(Stmt::Assign(more, ends.clone()));
             let start = l.local(Local::Pointer);
-            let address = expr(Scalar::Address, M::Address(rest.at.clone()));
+            let address = Expr::address(rest.at.clone());
             l.out.push(Stmt::Point { to: start, address });
             let part_root = l.root(Label::Temp, &Ty::Str, RootKind::View);
             l.events.push(Event::View(part_root));
@@ -458,9 +453,9 @@ impl<'db> Lower<'db> {
                 root: part_root,
             };
             let ((), skip) = l.aside(|l| {
-                let next = M::Binary(Op::Add, end, by.len.clone());
-                let next = l.once(expr(USIZE, next));
-                let len = expr(USIZE, M::Binary(Op::Sub, rest.len.clone(), next.clone()));
+                let next = Expr::binary(Op::Add, end, by.len.clone());
+                let next = l.once(next);
+                let len = Expr::binary(Op::Sub, rest.len.clone(), next.clone());
                 let at = advance(&rest.at, &next, 1);
                 let root = rest.root;
                 l.set_view(rest.at.local, root, View { at, len, root });
@@ -498,10 +493,10 @@ impl Default for Style {
 
 impl Style {
     pub(super) fn args(self) -> [Arg; 3] {
-        let u32_ = |value: u32| expr(Scalar::Int(Int::U32), M::Int(value.into()));
+        let u32_ = |value: u32| Expr::int(Scalar::U32, value.into());
         [
             Arg::Value(u32_(self.fill.into())),
-            Arg::Value(usize_(self.width)),
+            Arg::Value(Expr::usize(self.width)),
             Arg::Value(u32_(self.bits)),
         ]
     }

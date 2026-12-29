@@ -147,7 +147,7 @@ impl Program {
         let locals = body.locals.iter().zip(args);
         let args: Vec<_> = locals
             .map(|(local, arg)| match local {
-                Local::Scalar(scalar) => Value::new(semantics::width(*scalar), *arg),
+                Local::Scalar(scalar) => Value::new(scalar.bits(), *arg),
                 _ => Value::address(self.at(*arg as u32)),
             })
             .collect();

@@ -34,20 +34,12 @@ fn is_builtin(name: &str) -> bool {
     matches!(name, "abs" | "min" | "max" | "clamp" | "round")
 }
 
-fn float(ty: Scalar, value: f64) -> mir::Expr {
+fn float(ty: Scalar, value: f64) -> Expr {
     let value = match ty {
         Scalar::Float(Float::F32) => f64::from(value as f32),
         _ => value,
     };
-    expr(ty, M::Float(Real(value)))
-}
-
-fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
-    expr(Scalar::Bool, M::Compare(op, a.clone(), b.clone()))
-}
-
-fn either(test: mir::Expr, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
-    expr(a.ty, M::If(test, a.clone(), b.clone()))
+    Expr::float(ty, value)
 }
 
 impl<'db> Lower<'db> {
@@ -159,7 +151,7 @@ impl<'db> Lower<'db> {
             let value = self.numeric(name, &values);
             return Value::scalar(result, value);
         }
-        let f = |l: &mut Self, values: &[mir::Expr]| l.numeric(name, values);
+        let f = |l: &mut Self, values: &[Expr]| l.numeric(name, values);
         self.map(values, dims, result, to, &f)
     }
 
@@ -221,23 +213,22 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `name` on scalars that `math_call` checked.
-    pub(super) fn numeric(&mut self, name: &str, args: &[mir::Expr]) -> mir::Expr {
+    pub(super) fn numeric(&mut self, name: &str, args: &[Expr]) -> Expr {
         let ty = args[0].ty;
         let is_float = matches!(ty, Scalar::Float(_));
         // Whatever uses an argument twice evaluates it once.
-        let twice = |l: &mut Self| -> Vec<mir::Expr> {
-            args.iter().map(|arg| l.once(arg.clone())).collect()
-        };
-        let scaled = |by: f64| expr(ty, M::Binary(Op::Mul, args[0].clone(), float(ty, by)));
+        let twice =
+            |l: &mut Self| -> Vec<Expr> { args.iter().map(|arg| l.once(arg.clone())).collect() };
+        let scaled = |by: f64| Expr::binary(Op::Mul, args[0].clone(), float(ty, by));
         match name {
-            "sqrt" => expr(ty, M::Sqrt(args[0].clone())),
+            "sqrt" => Expr::new(ty, M::Sqrt(args[0].clone())),
             // As CPython does it.
             "radians" => scaled(std::f64::consts::PI / 180.0),
             "degrees" => scaled(180.0 / std::f64::consts::PI),
             "abs" if !is_float => {
                 let x = &twice(self)[0];
-                let negative = compare(CompareOp::Lt, x, &expr(ty, M::Int(0)));
-                either(negative, &expr(ty, M::Neg(x.clone())), x)
+                let negative = Expr::compare(CompareOp::Lt, x.clone(), Expr::int(ty, 0));
+                Expr::select(negative, Expr::new(ty, M::Neg(x.clone())), x.clone())
             }
             "min" | "max" => {
                 let least = name == "min";
@@ -251,17 +242,19 @@ impl<'db> Lower<'db> {
             }
             "isnan" => {
                 let x = &twice(self)[0];
-                compare(CompareOp::Ne, x, x)
+                Expr::compare(CompareOp::Ne, x.clone(), x.clone())
             }
             "isinf" | "isfinite" => {
                 let x = &twice(self)[0];
                 let (low, high) = (float(ty, f64::NEG_INFINITY), float(ty, f64::INFINITY));
-                let (op, join): (_, fn(_, _) -> M) = match name {
-                    "isinf" => (CompareOp::Eq, M::Or),
-                    _ => (CompareOp::Lt, M::And),
+                let (op, join): (_, fn(_, _) -> Expr) = match name {
+                    "isinf" => (CompareOp::Eq, Expr::or),
+                    _ => (CompareOp::Lt, Expr::and),
                 };
-                let (low, high) = (compare(op, &low, x), compare(op, x, &high));
-                expr(Scalar::Bool, join(low, high))
+                join(
+                    Expr::compare(op, low, x.clone()),
+                    Expr::compare(op, x.clone(), high),
+                )
             }
             _ => {
                 let suffix = if ty == Scalar::Float(Float::F32) {
@@ -276,19 +269,19 @@ impl<'db> Lower<'db> {
                     callee,
                     args: args.iter().cloned().map(Arg::Value).collect(),
                 });
-                expr(ty, M::Load(result))
+                Expr::load(ty, result)
             }
         }
     }
 
     /// The lesser of two numbers, or the greater. A NaN gives a NaN.
-    fn extreme(&mut self, least: bool, a: mir::Expr, b: mir::Expr) -> mir::Expr {
+    fn extreme(&mut self, least: bool, a: Expr, b: Expr) -> Expr {
         if let Scalar::Float(_) = a.ty {
             let op = if least { Op::Min } else { Op::Max };
-            return expr(a.ty, M::Binary(op, a, b));
+            return Expr::binary(op, a, b);
         }
         let (a, b) = (self.once(a), self.once(b));
         let op = if least { CompareOp::Le } else { CompareOp::Ge };
-        either(compare(op, &a, &b), &a, &b)
+        Expr::select(Expr::compare(op, a.clone(), b.clone()), a, b)
     }
 }

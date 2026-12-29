@@ -840,7 +840,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
                     let at = AttributeLoc::Param(values.len() as u32);
                     attributes.push((at, attribute));
                 }
-                if is_usize(arg.ty) {
+                if arg.ty == Scalar::USIZE {
                     value = self.widen(value.into_int_value())?.into();
                 }
             }
@@ -852,7 +852,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
                 if let Some(attribute) = self.backend.extension(scalar) {
                     attributes.push((AttributeLoc::Return, attribute));
                 }
-                let ty = if is_usize(scalar) {
+                let ty = if scalar == Scalar::USIZE {
                     self.backend.size.into()
                 } else {
                     self.backend.scalar(scalar)
@@ -870,7 +870,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         }
         if let Some((slot, scalar)) = result {
             let mut value = call.try_as_basic_value().unwrap_basic();
-            if is_usize(scalar) {
+            if scalar == Scalar::USIZE {
                 let ty = self.backend.scalar(scalar).into_int_type();
                 let narrow = self
                     .builder
@@ -1334,10 +1334,6 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
             _ => value,
         })
     }
-}
-
-fn is_usize(ty: Scalar) -> bool {
-    ty == Scalar::Int(crate::types::Int::Usize)
 }
 
 /// Whether this calls anything.

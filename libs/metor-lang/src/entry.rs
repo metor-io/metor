@@ -9,32 +9,15 @@ use crate::lower::{VIEW_LEN, default_layout};
 #[cfg(any(feature = "native", feature = "verify"))]
 use crate::lower::{default_fields, default_params, lower};
 use crate::manifest;
-use crate::mir::{
-    Arg, Borrow, Callee, Expr, ExprKind as M, Function, Local, Op, Place, Scalar, Stmt,
-};
+use crate::mir::{Arg, Borrow, Callee, Expr, Function, Local, Op, Place, Scalar, Stmt};
 use crate::syntax::CompareOp;
-use crate::types::{Int, Ty, init, signature};
+use crate::types::{Ty, init, signature};
 
 /// Bytes of the log before its records: how many are used, and how many
 /// records did not fit.
 pub(crate) const LOG_HEADER: u32 = 8;
 /// Bytes of records it holds.
 pub(crate) const LOG_SIZE: u32 = 4096 - LOG_HEADER;
-
-fn expr(ty: Scalar, kind: M) -> Expr {
-    Expr {
-        ty,
-        kind: Box::new(kind),
-    }
-}
-
-fn int(ty: Scalar, value: i64) -> Expr {
-    expr(ty, M::Int(value.into()))
-}
-
-fn load(ty: Scalar, place: Place) -> Expr {
-    expr(ty, M::Load(place))
-}
 
 /// A function that a host can call.
 #[derive(Clone, PartialEq, SalsaValue)]
@@ -149,7 +132,7 @@ pub(crate) fn invoke<'db>(
     let mut read = |body: &mut Vec<Stmt<'db>>, place: Place| {
         locals.push(Local::Pointer);
         let to = locals.len() as u32 - 1;
-        let address = load(Scalar::Address, place);
+        let address = Expr::load(Scalar::Address, place);
         body.push(Stmt::Point { to, address });
         to
     };
@@ -159,10 +142,10 @@ pub(crate) fn invoke<'db>(
         if param.ty.is_view() {
             let len = Place::local(at).at(VIEW_LEN);
             args.push(Arg::Pointer(read(&mut body, Place::local(at))));
-            args.push(Arg::Value(load(Scalar::Int(Int::Usize), len)));
+            args.push(Arg::Value(Expr::load(Scalar::USIZE, len)));
         } else {
             args.push(match param.ty.scalar(db) {
-                Some(scalar) => Arg::Value(load(scalar, Place::local(at))),
+                Some(scalar) => Arg::Value(Expr::load(scalar, Place::local(at))),
                 None => Arg::Pointer(at),
             });
         }
@@ -181,7 +164,7 @@ pub(crate) fn invoke<'db>(
         args,
     });
     if let Some((scalar, place)) = scalar {
-        body.push(Stmt::Assign(result, load(scalar, place)));
+        body.push(Stmt::Assign(result, Expr::load(scalar, place)));
     }
     Function {
         locals,
@@ -195,23 +178,17 @@ pub(crate) fn invoke<'db>(
 /// Generates MIR for [`Callee::Record`]: `(log, site, size) -> address`.
 pub(crate) fn record<'db>() -> Function<'db> {
     let [log, site, size, used, at] = [0, 1, 2, 3, 4];
-    let load_u32 = |local| load(Scalar::U32, Place::local(local));
-    let add = |a, b| expr(Scalar::U32, M::Binary(Op::Add, a, b));
-    let sub = |a, b| expr(Scalar::U32, M::Binary(Op::Sub, a, b));
+    let load_u32 = |local| Expr::load(Scalar::U32, Place::local(local));
+    let add = |a, b| Expr::binary(Op::Add, a, b);
+    let sub = |a, b| Expr::binary(Op::Sub, a, b);
     let dropped = Place::local(log).at(4);
     let end = add(load_u32(used), load_u32(size));
     // Check `used > LOG_SIZE || size > LOG_SIZE - used` to prevent wrapping `used + size`.
-    let limit = int(Scalar::U32, LOG_SIZE.into());
-    let used_oob = expr(
-        Scalar::Bool,
-        M::Compare(CompareOp::Gt, load_u32(used), limit.clone()),
-    );
+    let limit = Expr::int(Scalar::U32, LOG_SIZE.into());
+    let used_oob = Expr::compare(CompareOp::Gt, load_u32(used), limit.clone());
     let remaining = sub(limit, load_u32(used));
-    let too_large = expr(
-        Scalar::Bool,
-        M::Compare(CompareOp::Gt, load_u32(size), remaining),
-    );
-    let full = M::Or(used_oob, too_large);
+    let too_large = Expr::compare(CompareOp::Gt, load_u32(size), remaining);
+    let full = Expr::or(used_oob, too_large);
     let mut start = Place::local(log).at(LOG_HEADER);
     start.indices.push(crate::mir::Index {
         index: load_u32(used),
@@ -230,25 +207,28 @@ pub(crate) fn record<'db>() -> Function<'db> {
         borrows: vec![Borrow::None; 3],
         result: Some(Scalar::Address),
         body: vec![
-            Stmt::Assign(Place::local(used), load(Scalar::U32, Place::local(log))),
+            Stmt::Assign(
+                Place::local(used),
+                Expr::load(Scalar::U32, Place::local(log)),
+            ),
             Stmt::If {
-                test: expr(Scalar::Bool, full),
+                test: full,
                 then: vec![
                     Stmt::Assign(
                         dropped.clone(),
-                        add(load(Scalar::U32, dropped), int(Scalar::U32, 1)),
+                        add(Expr::load(Scalar::U32, dropped), Expr::int(Scalar::U32, 1)),
                     ),
-                    Stmt::Return(Some(int(Scalar::Address, 0))),
+                    Stmt::Return(Some(Expr::int(Scalar::Address, 0))),
                 ],
                 orelse: Vec::new(),
             },
             Stmt::Point {
                 to: at,
-                address: expr(Scalar::Address, M::Address(start)),
+                address: Expr::address(start),
             },
             Stmt::Assign(Place::local(log), end),
             Stmt::Assign(Place::local(at), load_u32(site)),
-            Stmt::Return(Some(expr(Scalar::Address, M::Address(Place::local(at))))),
+            Stmt::Return(Some(Expr::address(Place::local(at)))),
         ],
     }
 }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use salsa::Database;
 
 use super::memory::{Access, Address, Fault, Memory};
-use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To, float_width, width};
+use super::semantics::{self, ADDRESS, Done, Eval, Leave, Machine, Prim, To};
 use crate::db::{Def, Instance, Project};
 use crate::describe::log_site;
 use crate::entry::{LOG_HEADER, LOG_SIZE, record};
@@ -150,7 +150,7 @@ impl<'a, 'db> Interpreter<'a, 'db> {
         let mut allocated = Vec::new();
         for (i, local) in function.locals.iter().enumerate().skip(function.params) {
             let (val, init) = match local {
-                Local::Scalar(scalar) => (Value::new(width(*scalar), 0), false),
+                Local::Scalar(scalar) => (Value::new(scalar.bits(), 0), false),
                 Local::Pointer => (Value::new(ADDRESS, 0), false),
                 Local::Memory { size, .. } => {
                     frame = frame.saturating_add(*size);
@@ -212,7 +212,7 @@ impl<'a, 'db> Interpreter<'a, 'db> {
             }
         };
         let bits = |value: Option<u32>| value.unwrap_or(0);
-        if bits(result.map(|value| value.bits)) != bits(function.result.map(width)) {
+        if bits(result.map(|value| value.bits)) != bits(function.result.map(Scalar::bits)) {
             for (address, _) in held {
                 self.memory.release(address);
             }
@@ -557,7 +557,7 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
     }
 
     fn read(&mut self, at: &Value, ty: Scalar) -> Eval<'db, Self> {
-        let bits = width(ty).max(8);
+        let bits = ty.bits().max(8);
         let raw = self.memory.read(at.raw, bits / 8)?;
         if ty == Scalar::Bool && raw.at > 1 {
             return Err(Stop::Fault(format!("a `bool` holds {}", raw.at)));
@@ -566,7 +566,7 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
     }
 
     fn write(&mut self, at: &Value, ty: Scalar, value: Value) -> Done<'db, Self> {
-        let bits = width(ty).max(8);
+        let bits = ty.bits().max(8);
         assert_eq!(bits, value.bits, "a store writes its type");
         Ok(self.memory.write(at.raw, bits / 8, value.raw)?)
     }
@@ -768,7 +768,7 @@ pub(super) fn compute(prim: Prim, args: &[Value]) -> Value {
         Prim::Select => args[if a != 0 { 1 } else { 2 }],
         Prim::Trunc(bits) | Prim::ZExt(bits) => Value::new(bits, a),
         Prim::SExt(bits) => Value::new(bits, x.signed().cast_unsigned()),
-        Prim::FNeg(float) => same(a ^ (1 << (float_width(float) - 1))),
+        Prim::FNeg(float) => same(a ^ (1 << (float.bits() - 1))),
         Prim::FAdd(Float::F64) => of(f(a) + f(b)),
         Prim::FSub(Float::F64) => of(f(a) - f(b)),
         Prim::FMul(Float::F64) => of(f(a) * f(b)),

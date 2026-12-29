@@ -1,6 +1,5 @@
 //! Lowers what turns one type into another: numbers, enums, bytes, and times.
 
-use super::sequences::usize_;
 use super::*;
 
 impl<'db> Lower<'db> {
@@ -19,7 +18,7 @@ impl<'db> Lower<'db> {
             let dims = dims.to_vec();
             let scalar = self.scalar_of(&ty).expect("a number is a scalar");
             return self.map(vec![value], dims, ty, None, &|_, values| {
-                expr(scalar, M::Convert(values[0].clone()))
+                Expr::convert(scalar, values[0].clone())
             });
         }
         // Integers only, as in Rust.
@@ -44,7 +43,7 @@ impl<'db> Lower<'db> {
         if scalar == inner.ty {
             return Value::scalar(ty, inner);
         }
-        Value::scalar(ty, expr(scalar, M::Convert(inner)))
+        Value::scalar(ty, Expr::convert(scalar, inner))
     }
 
     /// Lowers `Mode(x)`, which is `None` if no member has that number.
@@ -77,18 +76,18 @@ impl<'db> Lower<'db> {
         values.sort_unstable();
         let runs: Vec<_> = values.chunk_by(|a, b| a + 1 == *b).collect();
         let compare = |op, value| {
-            let value = expr(x.ty, M::Int(value));
-            expr(Scalar::Bool, M::Compare(op, x.clone(), value))
+            let value = Expr::int(x.ty, value);
+            Expr::compare(op, x.clone(), value)
         };
         let tests = runs.iter().map(|run| match run {
             [only] => compare(CompareOp::Eq, *only),
             run => {
                 let least = compare(CompareOp::Ge, run[0]);
                 let most = compare(CompareOp::Le, run[run.len() - 1]);
-                expr(Scalar::Bool, M::And(least, most))
+                Expr::and(least, most)
             }
         });
-        let test = either(tests.collect()).unwrap_or_else(|| bool_(false));
+        let test = either(tests.collect()).unwrap_or_else(|| Expr::bool(false));
         let member = Ty::Enum(def);
         let ty = Ty::Option(Box::new(member.clone()));
         let to = self.target(&ty, to);
@@ -97,7 +96,7 @@ impl<'db> Lower<'db> {
             let value = if scalar == x.ty {
                 x
             } else {
-                expr(scalar, M::Convert(x))
+                Expr::convert(scalar, x)
             };
             l.out.push(Stmt::Assign(to.clone(), value));
             l.set_tag(&to, &member, true);
@@ -118,19 +117,19 @@ impl<'db> Lower<'db> {
             if let M::Float(x) = *x.kind {
                 // As the code below does it.
                 let micros = (x.0 * 1e6).round_ties_even() as i64;
-                expr(Scalar::I64, M::Int(micros.into()))
+                Expr::int(Scalar::I64, micros.into())
             } else {
-                let million = expr(x.ty, M::Float(Real(1e6)));
-                let micros = expr(x.ty, M::Binary(Op::Mul, x, million));
+                let million = Expr::float(x.ty, 1e6);
+                let micros = Expr::binary(Op::Mul, x, million);
                 let micros = self.numeric("round", &[micros]);
-                expr(Scalar::I64, M::Convert(micros))
+                Expr::convert(Scalar::I64, micros)
             }
         } else {
             let x = self.scalar(arg, &i64_);
             if name == "micros" {
                 x
             } else {
-                let thousand = expr(Scalar::I64, M::Int(1_000));
+                let thousand = Expr::int(Scalar::I64, 1_000);
                 let micros = self.arithmetic(BinaryOp::Mul, i64_, x, thousand, span);
                 let Kind::Scalar(micros) = micros.kind else {
                     return Value::error();
@@ -159,12 +158,12 @@ impl<'db> Lower<'db> {
         match name {
             "seconds" => {
                 let f64_ = Scalar::Float(Float::F64);
-                let micros = expr(f64_, M::Convert(micros));
-                let million = expr(f64_, M::Float(Real(1e6)));
-                Value::scalar(F64, expr(f64_, M::Binary(Op::Div, micros, million)))
+                let micros = Expr::convert(f64_, micros);
+                let million = Expr::float(f64_, 1e6);
+                Value::scalar(F64, Expr::binary(Op::Div, micros, million))
             }
             "millis" => {
-                let thousand = expr(Scalar::I64, M::Int(1_000));
+                let thousand = Expr::int(Scalar::I64, 1_000);
                 self.arithmetic(BinaryOp::FloorDiv, i64_, micros, thousand, span)
             }
             _ => Value::scalar(i64_, micros),
@@ -174,12 +173,12 @@ impl<'db> Lower<'db> {
 
 /// Whether any of `tests` holds, or `None` if there are none. It is as shallow
 /// as it can be, because an enum can have any number of members.
-fn either(mut tests: Vec<mir::Expr>) -> Option<mir::Expr> {
+fn either(mut tests: Vec<Expr>) -> Option<Expr> {
     if tests.len() < 2 {
         return tests.pop();
     }
     let rest = either(tests.split_off(tests.len() / 2))?;
-    Some(expr(Scalar::Bool, M::Or(either(tests)?, rest)))
+    Some(Expr::or(either(tests)?, rest))
 }
 
 pub(super) fn conversion(name: &str) -> Option<Ty<'static>> {
@@ -234,7 +233,7 @@ impl<'db> Lower<'db> {
         };
         self.events
             .push(Event::Read(Path::root(view.root), arg.span));
-        let right = sequences::compare(CompareOp::Eq, &view.len, &usize_(size));
+        let right = sequences::compare(CompareOp::Eq, &view.len, &Expr::usize(size));
         match *right.kind {
             M::Bool(true) => {}
             M::Bool(false) => {
@@ -257,17 +256,17 @@ impl<'db> Lower<'db> {
         let start = self.local(Local::Pointer);
         self.out.push(Stmt::Point {
             to: start,
-            address: expr(Scalar::Address, M::Address(from)),
+            address: Expr::address(from),
         });
         let from = Place::local(start);
         for i in 0..size {
-            let byte = expr(Scalar::Int(Int::U8), M::Load(from.at(size - 1 - i)));
+            let byte = Expr::load(Scalar::Int(Int::U8), from.at(size - 1 - i));
             self.out.push(Stmt::Assign(to.at(i), byte));
         }
     }
 
     /// Reads the bits of `value` as a `ty`, which is as large.
-    fn reread(&mut self, value: mir::Expr, ty: Ty<'db>, size: u32) -> Value<'db> {
+    fn reread(&mut self, value: Expr, ty: Ty<'db>, size: u32) -> Value<'db> {
         let at = Place::local(self.local(Local::Memory { size, align: size }));
         self.out.push(Stmt::Assign(at.clone(), value));
         self.read(ty, at, None)

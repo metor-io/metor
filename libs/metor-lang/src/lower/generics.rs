@@ -316,7 +316,7 @@ impl<'db> Lower<'db> {
         };
         for arg in instance.args(self.db) {
             if let GenericArg::Size(size) = arg {
-                args.push(Arg::Value(sequences::usize_(size.known().unwrap_or(1))));
+                args.push(Arg::Value(Expr::usize(size.known().unwrap_or(1))));
             }
         }
         let callee = Callee::External { library, function };
@@ -332,7 +332,7 @@ impl<'db> Lower<'db> {
             args,
         });
         let tag = place.at(self.size(payload).size);
-        let found = expr(Scalar::Bool, M::Load(found));
+        let found = Expr::load(Scalar::Bool, found);
         self.out.push(Stmt::Assign(tag, found));
     }
 

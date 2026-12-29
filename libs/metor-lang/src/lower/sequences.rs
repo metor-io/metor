@@ -1,20 +1,16 @@
 //! Lowers slices, `FixedList`, indexing, and `for`.
 
-use super::{Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, bool_, expr, is_const};
+use super::{Access, Aside, Kind, Loc, Lower, M, Mark, USIZE, Value, View, is_const};
 use crate::borrow::{Event, Label, Path, RootKind};
-use crate::mir::{self, Index, Local, Note, Op, Place, Scalar, Stmt};
+use crate::mir::{Expr, Index, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{self, CompareOp, ExprKind, Span};
 use crate::types::{Int, Ty, is_host_made, list_items};
 
 pub(super) const USIZE_TY: Ty<'static> = Ty::Int(Int::Usize);
 
-pub(super) fn usize_(value: u32) -> mir::Expr {
-    expr(USIZE, M::Int(value.into()))
-}
-
-pub(super) fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
+pub(super) fn compare(op: CompareOp, a: &Expr, b: &Expr) -> Expr {
     if let (M::Int(a), M::Int(b)) = (&*a.kind, &*b.kind) {
-        return bool_(match op {
+        return Expr::bool(match op {
             CompareOp::Eq => a == b,
             CompareOp::Ne => a != b,
             CompareOp::Lt => a < b,
@@ -23,20 +19,20 @@ pub(super) fn compare(op: CompareOp, a: &mir::Expr, b: &mir::Expr) -> mir::Expr 
             CompareOp::Ge => a >= b,
         });
     }
-    expr(Scalar::Bool, M::Compare(op, a.clone(), b.clone()))
+    Expr::compare(op, a.clone(), b.clone())
 }
 
-fn arithmetic(op: Op, a: &mir::Expr, b: &mir::Expr) -> mir::Expr {
+fn arithmetic(op: Op, a: &Expr, b: &Expr) -> Expr {
     match (op, &*a.kind, &*b.kind) {
         // Only ever given a result that is in range.
-        (Op::Sub, M::Int(a), M::Int(b)) if a >= b => expr(USIZE, M::Int(a - b)),
+        (Op::Sub, M::Int(a), M::Int(b)) if a >= b => Expr::int(USIZE, a - b),
         (Op::Add | Op::Sub, _, M::Int(0)) => a.clone(),
-        _ => expr(USIZE, M::Binary(op, a.clone(), b.clone())),
+        _ => Expr::binary(op, a.clone(), b.clone()),
     }
 }
 
 /// `at` moved on by `index` elements, without a check.
-pub(super) fn advance(at: &Place, index: &mir::Expr, stride: u32) -> Place {
+pub(super) fn advance(at: &Place, index: &Expr, stride: u32) -> Place {
     if let M::Int(index) = *index.kind
         && let Some(off) = u32::try_from(index)
             .ok()
@@ -62,9 +58,9 @@ impl<'db> Lower<'db> {
     /// Converts a compile-time `Dim` to a MIR `usize` expression. Symbolic
     /// generic parameters map to one canonical local per parameter name so
     /// `a[len(a)]` is detected as out of bounds without magic sentinel numbers.
-    pub(super) fn dim_expr(&mut self, dim: &crate::types::Dim) -> mir::Expr {
+    pub(super) fn dim_expr(&mut self, dim: &crate::types::Dim) -> Expr {
         match dim {
-            crate::types::Dim::Known(n) => usize_(*n),
+            crate::types::Dim::Known(n) => Expr::usize(*n),
             crate::types::Dim::Param(name) => {
                 let local = if let Some(&local) = self.symbolic_dims.get(name) {
                     local
@@ -73,12 +69,12 @@ impl<'db> Lower<'db> {
                     self.symbolic_dims.insert(name.clone(), local);
                     local
                 };
-                expr(USIZE, M::Load(Place::local(local)))
+                Expr::load(USIZE, Place::local(local))
             }
         }
     }
 
-    fn symbolic_dim_name(&self, expr: &mir::Expr) -> Option<&str> {
+    fn symbolic_dim_name(&self, expr: &Expr) -> Option<&str> {
         let M::Load(place) = &*expr.kind else {
             return None;
         };
@@ -92,7 +88,7 @@ impl<'db> Lower<'db> {
     }
 
     /// The element type, first element, and length of a sequence.
-    fn sequence(&mut self, value: &Value<'db>) -> Option<(Ty<'db>, Place, mir::Expr)> {
+    fn sequence(&mut self, value: &Value<'db>) -> Option<(Ty<'db>, Place, Expr)> {
         Some(match (&value.ty, &value.kind) {
             (Ty::Array(element, dims), Kind::Memory { place, .. }) => {
                 let len = self.dim_expr(&dims[0]);
@@ -100,7 +96,7 @@ impl<'db> Lower<'db> {
             }
             (Ty::FixedList(element, _), Kind::Memory { place, .. }) => {
                 let items = place.at(list_items(self.size(element)));
-                let len = expr(USIZE, M::Load(place.clone()));
+                let len = Expr::load(USIZE, place.clone());
                 ((**element).clone(), items, len)
             }
             (Ty::Slice(element), Kind::View(view)) => {
@@ -116,7 +112,7 @@ impl<'db> Lower<'db> {
         self.local(Local::Scalar(USIZE));
         View {
             at: Place::local(local),
-            len: expr(USIZE, M::Load(Place::local(local + 1))),
+            len: Expr::load(USIZE, Place::local(local + 1)),
             root: self.root(label, ty, RootKind::View),
         }
     }
@@ -140,7 +136,7 @@ impl<'db> Lower<'db> {
         };
         self.out.push(Stmt::Point {
             to: local,
-            address: expr(Scalar::Address, M::Address(view.at)),
+            address: Expr::address(view.at),
         });
         self.out.push(Stmt::Assign(Place::local(local + 1), len));
         self.note_view(local, root);
@@ -315,15 +311,13 @@ impl<'db> Lower<'db> {
         }
         self.settle_expr(mark, &mut view.len);
         let len = self.once(view.len.clone());
-        let mut bound = |bound: Option<Result<mir::Expr, u32>>| {
+        let mut bound = |bound: Option<Result<Expr, u32>>| {
             bound.map(|bound| {
                 // Before the start this wraps, to a bound past the end.
                 bound.unwrap_or_else(|back| {
                     let bound = match *len.kind {
-                        M::Int(len) if len < back.into() => {
-                            expr(USIZE, M::Int(i128::from(u32::MAX)))
-                        }
-                        _ => arithmetic(Op::Sub, &len, &usize_(back)),
+                        M::Int(len) if len < back.into() => Expr::int(USIZE, i128::from(u32::MAX)),
+                        _ => arithmetic(Op::Sub, &len, &Expr::usize(back)),
                     };
                     self.once(bound)
                 })
@@ -331,7 +325,7 @@ impl<'db> Lower<'db> {
         };
         let (from, to) = (bound(from), bound(to));
         let ends = [from.clone(), to.clone()];
-        let from = from.unwrap_or_else(|| usize_(0));
+        let from = from.unwrap_or_else(|| Expr::usize(0));
         let end = to.clone().unwrap_or_else(|| len.clone());
         let ordered = compare(CompareOp::Le, &from, &end);
         let inside = to.map(|to| compare(CompareOp::Le, &to, &len));
@@ -433,13 +427,13 @@ impl<'db> Lower<'db> {
         &mut self,
         place: &mut Place,
         index: &syntax::Expr,
-        mut len: mir::Expr,
+        mut len: Expr,
         stride: u32,
     ) {
         let mark = self.mark();
         let from_end = self.distance_from_end(index);
         let mut at = match from_end {
-            Some(_) => usize_(0),
+            Some(_) => Expr::usize(0),
             None => self.scalar(index, &USIZE_TY),
         };
         // A list has its length beside its elements, and the index could have
@@ -459,7 +453,7 @@ impl<'db> Lower<'db> {
                     offset,
                     ..place.clone()
                 };
-                len = expr(USIZE, M::Load(at));
+                len = Expr::load(USIZE, at);
             }
             None => self.settle_expr(mark, &mut len),
         }
@@ -472,7 +466,7 @@ impl<'db> Lower<'db> {
                 return;
             }
             // Before the start this wraps, to an index past the end.
-            at = arithmetic(Op::Sub, &len, &usize_(back));
+            at = arithmetic(Op::Sub, &len, &Expr::usize(back));
         }
         match (&*at.kind, &*len.kind) {
             (M::Int(at_val), M::Int(len_val)) if at_val < len_val => {
@@ -607,7 +601,7 @@ impl<'db> Lower<'db> {
             return self.error(span, message);
         };
         let to = self.target(ty, to);
-        self.out.push(Stmt::Assign(to.clone(), usize_(0)));
+        self.out.push(Stmt::Assign(to.clone(), Expr::usize(0)));
         self.made(ty.clone(), to, &[], span)
     }
 
@@ -632,7 +626,7 @@ impl<'db> Lower<'db> {
         let room = self.dim_expr(&room);
         let stride = self.size(&element).size;
         let first = list_items(self.size(&element));
-        let parts = |place: &Place| (place.at(first), expr(USIZE, M::Load(place.clone())));
+        let parts = |place: &Place| (place.at(first), Expr::load(USIZE, place.clone()));
         if !matches!(name, "append" | "extend" | "remove_prefix" | "clear") {
             return self.no_attribute(&value.ty, name, span);
         }
@@ -682,13 +676,13 @@ impl<'db> Lower<'db> {
                 self.out.push(Stmt::Assign(result.clone(), fits));
                 let ((), add) = self.aside(|l| {
                     let from = l.keep(&advance(&items, &len, stride), &element, new, arg.span);
-                    let len = arithmetic(Op::Add, &len, &usize_(1));
+                    let len = arithmetic(Op::Add, &len, &Expr::usize(1));
                     l.out.push(Stmt::Assign(place, len));
                     if let Some(path) = &value.path {
                         l.gain(path, &from, arg.span);
                     }
                 });
-                let fits = expr(Scalar::Bool, M::Load(result.clone()));
+                let fits = Expr::load(Scalar::Bool, result.clone());
                 self.push_if(fits, add, Aside::default());
             }
             ("extend", Some(arg)) => {
@@ -718,7 +712,7 @@ impl<'db> Lower<'db> {
                 }
                 let count = self.once(more.len);
                 // Subtracted, because adding could wrap.
-                let left = expr(USIZE, M::Binary(Op::Sub, room, len.clone()));
+                let left = Expr::binary(Op::Sub, room, len.clone());
                 let fits = compare(CompareOp::Le, &count, &left);
                 self.out.push(Stmt::Assign(result.clone(), fits));
                 let ((), add) = self.aside(|l| {
@@ -730,7 +724,7 @@ impl<'db> Lower<'db> {
                     let len = arithmetic(Op::Add, &len, &count);
                     l.out.push(Stmt::Assign(place, len));
                 });
-                let fits = expr(Scalar::Bool, M::Load(result.clone()));
+                let fits = Expr::load(Scalar::Bool, result.clone());
                 self.push_if(fits, add, Aside::default());
             }
             ("remove_prefix", Some(arg)) => {
@@ -750,9 +744,9 @@ impl<'db> Lower<'db> {
                 }
                 self.out
                     .push(Stmt::Assert(compare(CompareOp::Le, &count, &len)));
-                let left = expr(USIZE, M::Binary(Op::Sub, len, count.clone()));
+                let left = Expr::binary(Op::Sub, len, count.clone());
                 self.out.push(Stmt::Assign(place.clone(), left));
-                let len = expr(USIZE, M::Load(place));
+                let len = Expr::load(USIZE, place);
                 self.out.push(Stmt::Move {
                     from: advance(&items, &count, stride),
                     to: items,
@@ -770,22 +764,22 @@ impl<'db> Lower<'db> {
                 if let Some(path) = &value.path {
                     self.events.push(Event::Change(path.clone(), list_span));
                 }
-                self.out.push(Stmt::Assign(place, usize_(0)));
+                self.out.push(Stmt::Assign(place, Expr::usize(0)));
                 return Value::none();
             }
         }
-        Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Load(result)))
+        Value::scalar(Ty::Bool, Expr::load(Scalar::Bool, result))
     }
 }
 
-fn bytes(count: &mir::Expr, stride: u32) -> mir::Expr {
+fn bytes(count: &Expr, stride: u32) -> Expr {
     match (stride, &*count.kind) {
         (1, _) => count.clone(),
         (_, M::Int(c)) => match u32::try_from(*c).ok().and_then(|c| c.checked_mul(stride)) {
-            Some(total) => usize_(total),
-            None => expr(USIZE, M::Binary(Op::Mul, count.clone(), usize_(stride))),
+            Some(total) => Expr::usize(total),
+            None => Expr::binary(Op::Mul, count.clone(), Expr::usize(stride)),
         },
-        _ => expr(USIZE, M::Binary(Op::Mul, count.clone(), usize_(stride))),
+        _ => Expr::binary(Op::Mul, count.clone(), Expr::usize(stride)),
     }
 }
 
@@ -850,7 +844,7 @@ impl<'db> Lower<'db> {
             names.push((name, target.span));
         }
         let mut items = Vec::with_capacity(iters.len());
-        let mut len: Option<mir::Expr> = None;
+        let mut len: Option<Expr> = None;
         for iter in iters {
             let Some((view, element)) = self.looped(iter) else {
                 return;
@@ -860,8 +854,8 @@ impl<'db> Lower<'db> {
                 // `zip` ends with the shortest.
                 Some(len) => {
                     let less = compare(CompareOp::Lt, &view.len, &len);
-                    let least = M::If(less, view.len.clone(), len);
-                    self.once(expr(USIZE, least))
+                    let least = Expr::select(less, view.len.clone(), len);
+                    self.once(least)
                 }
             });
             items.push((view, element, iter.span));
@@ -870,10 +864,10 @@ impl<'db> Lower<'db> {
             return;
         };
         let next = Place::local(self.local(Local::Scalar(USIZE)));
-        self.out.push(Stmt::Assign(next.clone(), usize_(0)));
-        let at = expr(USIZE, M::Load(next.clone()));
+        self.out.push(Stmt::Assign(next.clone(), Expr::usize(0)));
+        let at = Expr::load(USIZE, next.clone());
         let test = compare(CompareOp::Lt, &at, &len);
-        let after = arithmetic(Op::Add, &at, &usize_(1));
+        let after = arithmetic(Op::Add, &at, &Expr::usize(1));
         self.count_loop(test, |l| {
             for (view, _, span) in &items {
                 l.events.push(Event::Read(Path::root(view.root), *span));
@@ -900,7 +894,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers a loop that runs `body` while `test` holds.
-    fn count_loop(&mut self, test: mir::Expr, body: impl FnOnce(&mut Self)) {
+    fn count_loop(&mut self, test: Expr, body: impl FnOnce(&mut Self)) {
         self.stmt_loop(|l| {
             let end = l.flow.clone();
             let broken = l.loops.pop().expect("`stmt_loop` pushed it");
@@ -983,7 +977,7 @@ impl<'db> Lower<'db> {
             let end = self.scalar(bound, &ty);
             ends.push(self.constant_or_local(end));
         }
-        let number = |value: i128| expr(scalar, M::Int(value));
+        let number = |value: i128| Expr::int(scalar, value);
         let (start, stop) = match &ends[..] {
             [start, stop] => (start.clone(), stop.clone()),
             _ => (number(0), ends[0].clone()),
@@ -1004,41 +998,41 @@ impl<'db> Lower<'db> {
         };
         let next = Place::local(self.local(Local::Scalar(scalar)));
         self.out.push(Stmt::Assign(next.clone(), start));
-        let at = expr(scalar, M::Load(next.clone()));
+        let at = Expr::load(scalar, next.clone());
         let (test, op) = if step > 0 {
             (CompareOp::Lt, Op::Add)
         } else {
             (CompareOp::Gt, Op::Sub)
         };
-        let test = expr(Scalar::Bool, M::Compare(test, at.clone(), stop.clone()));
+        let test = Expr::compare(test, at.clone(), stop.clone());
         let by = step.abs();
         let after = if by == 1 {
             // This cannot pass `stop`, so it cannot wrap.
-            expr(scalar, M::Binary(op, at.clone(), number(1)))
+            Expr::binary(op, at.clone(), number(1))
         } else {
             // A larger step could wrap, so it stops short at `stop`. How far
             // that is fits the unsigned type, whatever the bounds are.
             let unsigned = Scalar::Int(int.unsigned());
             let most = i128::from(u64::MAX >> (64 - int.bits()));
             let (high, low) = if step > 0 { (&stop, &at) } else { (&at, &stop) };
-            let left = expr(scalar, M::Binary(Op::Sub, high.clone(), low.clone()));
+            let left = Expr::binary(Op::Sub, high.clone(), low.clone());
             let left = if unsigned == scalar {
                 left
             } else {
-                expr(unsigned, M::Convert(left))
+                Expr::convert(unsigned, left)
             };
             if by > most {
                 stop.clone()
             } else {
-                let step = expr(unsigned, M::Int(by));
-                let more = expr(Scalar::Bool, M::Compare(CompareOp::Gt, left, step.clone()));
+                let step = Expr::int(unsigned, by);
+                let more = Expr::compare(CompareOp::Gt, left, step.clone());
                 let step = if unsigned == scalar {
                     step
                 } else {
-                    expr(scalar, M::Convert(step))
+                    Expr::convert(scalar, step)
                 };
-                let after = expr(scalar, M::Binary(op, at.clone(), step));
-                expr(scalar, M::If(more, after, stop.clone()))
+                let after = Expr::binary(op, at.clone(), step);
+                Expr::select(more, after, stop.clone())
             }
         };
         self.count_loop(test, |l| {
@@ -1051,12 +1045,12 @@ impl<'db> Lower<'db> {
     }
 
     /// Reads `value` now, into a local nothing else changes.
-    fn constant_or_local(&mut self, value: mir::Expr) -> mir::Expr {
+    fn constant_or_local(&mut self, value: Expr) -> Expr {
         if is_const(&value) {
             return value;
         }
         let place = Place::local(self.local(Local::Scalar(value.ty)));
-        let load = expr(value.ty, M::Load(place.clone()));
+        let load = Expr::load(value.ty, place.clone());
         self.out.push(Stmt::Assign(place, value));
         load
     }

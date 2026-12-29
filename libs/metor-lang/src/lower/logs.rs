@@ -4,7 +4,6 @@
 //! and the values of its fields, so logging formats nothing but f-strings.
 
 use super::format::Room;
-use super::sequences::usize_;
 use super::*;
 use crate::describe;
 use crate::manifest::{Level, LogField, LogValue};
@@ -120,14 +119,14 @@ impl<'db> Lower<'db> {
             size: layout.size.size.next_multiple_of(RECORD_ALIGN),
             span,
         };
-        let size = Arg::Value(usize_(site.size));
+        let size = Arg::Value(Expr::usize(site.size));
         let at = Place::local(self.local(Local::Scalar(Scalar::Address)));
         self.out.push(Stmt::Call {
             to: Some(at.clone()),
             callee: Callee::Record,
             args: vec![Arg::Site(site), size],
         });
-        let at = expr(Scalar::Address, M::Load(at));
+        let at = Expr::load(Scalar::Address, at);
         let record = self.local(Local::Pointer);
         let ((), write) = self.aside(|l| {
             l.out.push(Stmt::Point {
@@ -138,9 +137,9 @@ impl<'db> Lower<'db> {
                 l.store(&Place::local(record).at(*offset), ty, value, span);
             }
         });
-        let null = expr(Scalar::Address, M::Int(0));
-        let fits = M::Compare(CompareOp::Ne, at, null);
-        self.push_if(expr(Scalar::Bool, fits), write, Aside::default());
+        let null = Expr::int(Scalar::Address, 0);
+        let fits = Expr::compare(CompareOp::Ne, at, null);
+        self.push_if(fits, write, Aside::default());
         Value::none()
     }
 

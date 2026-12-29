@@ -30,15 +30,15 @@ use salsa::{Database, SalsaValue};
 
 use crate::borrow::{Checker, Event, Label, Moved, Path, Root, RootKind};
 use crate::db::{Def, GenericArg, Instance, SourceFile, decorator_tag, resolve};
-use crate::mir::{Borrow, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
+use crate::mir::{Borrow, Expr, ExprKind as M, Function, Local, Note, Op, Place, Scalar, Stmt};
 use crate::syntax::{
     self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
 };
+use crate::types;
 use crate::types::{
     Dim, F64, Float, Int, Layout, Lends, Mode, Param, Ty, checked_as, class, enumeration, layout,
     reaches_itself, read_type, signature, size, struct_layout, union_tag,
 };
-use crate::{mir, types};
 
 /// The most elements an array can have and be compared.
 const MAX_COMPARED: u32 = 16;
@@ -338,7 +338,7 @@ struct Value<'db> {
 enum Kind {
     /// `None`, or an error's stand-in.
     Nothing,
-    Scalar(mir::Expr),
+    Scalar(Expr),
     Memory {
         place: Place,
         /// A temporary nothing else refers to.
@@ -354,7 +354,7 @@ enum Kind {
 struct View {
     /// Its first element.
     at: Place,
-    len: mir::Expr,
+    len: Expr,
     /// What holds its loans.
     root: u32,
 }
@@ -376,7 +376,7 @@ impl<'db> Value<'db> {
         }
     }
 
-    fn scalar(ty: Ty<'db>, expr: mir::Expr) -> Self {
+    fn scalar(ty: Ty<'db>, expr: Expr) -> Self {
         Value {
             ty,
             kind: Kind::Scalar(expr),
@@ -449,7 +449,7 @@ impl Aside<'_> {
     }
 }
 
-const USIZE: Scalar = Scalar::Int(Int::Usize);
+const USIZE: Scalar = Scalar::USIZE;
 /// Where a view in memory has its length. Its address comes first.
 pub(crate) const VIEW_LEN: u32 = 8;
 
@@ -664,7 +664,7 @@ impl<'db> Lower<'db> {
         self.events.append(&mut code.events);
     }
 
-    fn push_if(&mut self, test: mir::Expr, then: Aside<'db>, orelse: Aside<'db>) {
+    fn push_if(&mut self, test: Expr, then: Aside<'db>, orelse: Aside<'db>) {
         self.events.push(Event::If(then.events, orelse.events));
         self.out.push(Stmt::If {
             test,
@@ -704,12 +704,12 @@ impl<'db> Lower<'db> {
         }
     }
 
-    fn settle_expr(&mut self, mark: Mark, expr: &mut mir::Expr) {
+    fn settle_expr(&mut self, mark: Mark, expr: &mut Expr) {
         if self.effects == mark.effects || is_const(expr) {
             return;
         }
         let place = Place::local(self.local(Local::Scalar(expr.ty)));
-        let load = self::expr(expr.ty, M::Load(place.clone()));
+        let load = Expr::load(expr.ty, place.clone());
         let value = std::mem::replace(expr, load);
         self.out.insert(mark.at, Stmt::Assign(place, value));
     }
@@ -723,18 +723,18 @@ impl<'db> Lower<'db> {
     }
 
     /// Evaluates `value` once, for something that uses it more often.
-    fn once(&mut self, value: mir::Expr) -> mir::Expr {
+    fn once(&mut self, value: Expr) -> Expr {
         if is_const(&value) || matches!(*value.kind, M::Load(_)) && !self.reads_memory(&value) {
             return value;
         }
         let place = Place::local(self.local(Local::Scalar(value.ty)));
         let ty = value.ty;
         self.out.push(Stmt::Assign(place.clone(), value));
-        expr(ty, M::Load(place))
+        Expr::load(ty, place)
     }
 
     /// Whether a call could change what `value` is.
-    fn reads_memory(&self, value: &mir::Expr) -> bool {
+    fn reads_memory(&self, value: &Expr) -> bool {
         match &*value.kind {
             M::Int(_) | M::Float(_) | M::Bool(_) | M::Data(_) | M::NotNull(_) => false,
             M::Load(place) | M::Address(place) => {
@@ -856,12 +856,12 @@ impl<'db> Lower<'db> {
 
     fn set_tag(&mut self, to: &Place, inner: &Ty<'db>, present: bool) {
         let tag = to.at(self.size(inner).size);
-        self.out.push(Stmt::Assign(tag, bool_(present)));
+        self.out.push(Stmt::Assign(tag, Expr::bool(present)));
     }
 
     fn set_union_tag(&mut self, to: &Place, all: &[Ty<'db>], one: &Ty<'db>) {
         let index = all.iter().position(|ty| ty == one).unwrap_or_default();
-        let tag = expr(Scalar::Int(Int::U8), M::Int(index as i128));
+        let tag = Expr::int(Scalar::Int(Int::U8), index as i128);
         let at = to.at(union_tag(self.db, all));
         self.out.push(Stmt::Assign(at, tag));
     }
@@ -907,7 +907,7 @@ impl<'db> Lower<'db> {
 
     /// Stores a view as it is in memory.
     fn store_view(&mut self, to: &Place, view: View) {
-        let address = expr(Scalar::Address, M::Address(view.at));
+        let address = Expr::address(view.at);
         self.out.push(Stmt::Assign(to.clone(), address));
         self.out.push(Stmt::Assign(to.at(VIEW_LEN), view.len));
     }
@@ -1080,7 +1080,7 @@ impl<'db> Lower<'db> {
                     l.set_tag(to, &inner, true);
                 });
                 let ((), orelse) = self.aside(|l| l.set_tag(to, &inner, false));
-                self.push_if(expr(Scalar::Bool, M::NotNull(pointer)), then, orelse);
+                self.push_if(Expr::not_null(pointer), then, orelse);
             }
         }
     }
@@ -1088,7 +1088,7 @@ impl<'db> Lower<'db> {
     fn copy(&mut self, to: &Place, from: Place, ty: &Ty<'db>) {
         // An optional's payload can be a scalar even though it is in memory.
         if let Some(scalar) = self.scalar_of(ty) {
-            let value = expr(scalar, M::Load(from));
+            let value = Expr::load(scalar, from);
             return self.out.push(Stmt::Assign(to.clone(), value));
         }
         self.out.push(Stmt::Copy {
@@ -1104,8 +1104,8 @@ impl<'db> Lower<'db> {
         for index in &mut place.indices {
             index.index = self.once(index.index.clone());
             if let Some(len) = index.len.take() {
-                let test = M::Compare(CompareOp::Lt, index.index.clone(), len);
-                self.out.push(Stmt::Assert(expr(Scalar::Bool, test)));
+                let test = Expr::compare(CompareOp::Lt, index.index.clone(), len);
+                self.out.push(Stmt::Assert(test));
             }
         }
     }
@@ -1138,7 +1138,7 @@ impl<'db> Lower<'db> {
     /// Reads what is in memory at `place`.
     fn read(&self, ty: Ty<'db>, place: Place, path: Option<Path>) -> Value<'db> {
         match self.scalar_of(&ty) {
-            Some(scalar) => Value::scalar(ty, expr(scalar, M::Load(place))),
+            Some(scalar) => Value::scalar(ty, Expr::load(scalar, place)),
             None => Value::memory(ty, place, path),
         }
     }
@@ -1204,9 +1204,9 @@ impl<'db> Lower<'db> {
         let view = self.new_view(Label::Temp, &ty);
         self.out.push(Stmt::Point {
             to: view.at.local,
-            address: expr(Scalar::Address, M::Load(place.clone())),
+            address: Expr::load(Scalar::Address, place.clone()),
         });
-        let len = expr(USIZE, M::Load(place.at(VIEW_LEN)));
+        let len = Expr::load(USIZE, place.at(VIEW_LEN));
         let to = Place::local(view.at.local + 1);
         self.out.push(Stmt::Assign(to, len));
         self.hold(view.root, &[self.within(path.root)]);
@@ -1363,7 +1363,7 @@ impl<'db> Lower<'db> {
             ty if ty.is_view() && !present => {
                 value.kind = Kind::View(View {
                     at: Place::local(*local),
-                    len: expr(USIZE, M::Load(Place::local(local + 1))),
+                    len: Expr::load(USIZE, Place::local(local + 1)),
                     root: *root,
                 });
             }
@@ -1386,7 +1386,7 @@ impl<'db> Lower<'db> {
         let Some(def) = resolve(self.db, self.file, base.clone()) else {
             let is_min = base == "Timestamp" && name == "MIN";
             return is_min.then(|| {
-                let min = expr(Scalar::I64, M::Int(i64::MIN.into()));
+                let min = Expr::int(Scalar::I64, i64::MIN.into());
                 Value::scalar(Ty::Timestamp, min)
             });
         };
@@ -1398,7 +1398,7 @@ impl<'db> Lower<'db> {
         let Some((_, value)) = class.members.iter().find(|(member, _)| member == name) else {
             return Some(self.no_attribute(&ty, name, span));
         };
-        let value = expr(Scalar::Int(class.repr()), M::Int(*value));
+        let value = Expr::int(Scalar::Int(class.repr()), *value);
         Some(Value::scalar(ty, value))
     }
 
@@ -1422,7 +1422,7 @@ impl<'db> Lower<'db> {
 
 /// Conditions.
 impl<'db> Lower<'db> {
-    fn condition(&mut self, test: &syntax::Expr) -> mir::Expr {
+    fn condition(&mut self, test: &syntax::Expr) -> Expr {
         self.scalar(test, &Ty::Bool)
     }
 
@@ -1460,23 +1460,17 @@ impl<'db> Lower<'db> {
     }
 
     /// Joins two conditions, the second of which needs `stmts` run first.
-    fn join(
-        &mut self,
-        left: mir::Expr,
-        right: mir::Expr,
-        stmts: Aside<'db>,
-        and: bool,
-    ) -> mir::Expr {
+    fn join(&mut self, left: Expr, right: Expr, stmts: Aside<'db>, and: bool) -> Expr {
         if stmts.stmts.is_empty() {
             self.events.push(Event::If(stmts.events, Vec::new()));
-            let join = if and { M::And } else { M::Or };
-            expr(Scalar::Bool, join(left, right))
+            let join = if and { Expr::and } else { Expr::or };
+            join(left, right)
         } else {
             let result = self.temp(&Ty::Bool);
             self.out.push(Stmt::Assign(result.clone(), left));
             let mut run = stmts;
             run.stmts.push(Stmt::Assign(result.clone(), right));
-            let value = expr(Scalar::Bool, M::Load(result));
+            let value = Expr::load(Scalar::Bool, result);
             let mut arms = [run, Aside::default()];
             if !and {
                 arms.reverse();
@@ -1503,40 +1497,21 @@ impl<'db> Lower<'db> {
         let value = loc;
         let is_some = match (&value.ty, value.kind) {
             (Ty::Error, _) => return Value::error(),
-            (Ty::Option(_), Kind::Nullable(pointer)) => expr(Scalar::Bool, M::NotNull(pointer)),
+            (Ty::Option(_), Kind::Nullable(pointer)) => Expr::not_null(pointer),
             (Ty::Option(inner), Kind::Memory { place, .. }) => {
                 let tag = place.at(self.size(inner).size);
-                expr(Scalar::Bool, M::Load(tag))
+                Expr::load(Scalar::Bool, tag)
             }
             (ty, _) => {
                 let message = format!("a `{}` is never `None`", ty.display(self.db));
                 return self.error(span, message);
             }
         };
-        Value::scalar(Ty::Bool, if negated { is_some } else { not(is_some) })
+        Value::scalar(Ty::Bool, if negated { is_some } else { Expr::not(is_some) })
     }
 }
 
-fn expr(ty: Scalar, kind: M) -> mir::Expr {
-    mir::Expr {
-        ty,
-        kind: Box::new(kind),
-    }
-}
-
-fn bool_(value: bool) -> mir::Expr {
-    expr(Scalar::Bool, M::Bool(value))
-}
-
-fn not(value: mir::Expr) -> mir::Expr {
-    match *value.kind {
-        M::Not(inner) => inner,
-        M::Bool(value) => bool_(!value),
-        _ => expr(Scalar::Bool, M::Not(value)),
-    }
-}
-
-fn is_const(value: &mir::Expr) -> bool {
+fn is_const(value: &Expr) -> bool {
     matches!(*value.kind, M::Int(_) | M::Float(_) | M::Bool(_))
 }
 

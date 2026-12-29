@@ -24,6 +24,21 @@ pub enum Scalar {
 impl Scalar {
     pub const U32: Scalar = Scalar::Int(Int::U32);
     pub const I64: Scalar = Scalar::Int(Int::I64);
+    pub const USIZE: Scalar = Scalar::Int(Int::Usize);
+
+    pub(crate) fn bits(self) -> u32 {
+        match self {
+            Scalar::Int(int) => int.bits(),
+            Scalar::Float(float) => float.bits(),
+            Scalar::Bool => 1,
+            Scalar::Address => 64,
+        }
+    }
+
+    /// How many it takes in memory.
+    pub(crate) fn bytes(self) -> u32 {
+        self.bits().div_ceil(8)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
@@ -76,6 +91,78 @@ pub(crate) struct Index {
 pub(crate) struct Expr {
     pub ty: Scalar,
     pub kind: Box<ExprKind>,
+}
+
+/// Of two operands, the first says what type the result has.
+impl Expr {
+    pub(crate) fn new(ty: Scalar, kind: ExprKind) -> Self {
+        Expr {
+            ty,
+            kind: Box::new(kind),
+        }
+    }
+
+    pub(crate) fn int(ty: Scalar, value: i128) -> Self {
+        Expr::new(ty, ExprKind::Int(value))
+    }
+
+    pub(crate) fn usize(value: u32) -> Self {
+        Expr::int(Scalar::USIZE, value.into())
+    }
+
+    pub(crate) fn float(ty: Scalar, value: f64) -> Self {
+        Expr::new(ty, ExprKind::Float(Real(value)))
+    }
+
+    pub(crate) fn bool(value: bool) -> Self {
+        Expr::new(Scalar::Bool, ExprKind::Bool(value))
+    }
+
+    pub(crate) fn load(ty: Scalar, place: Place) -> Self {
+        Expr::new(ty, ExprKind::Load(place))
+    }
+
+    pub(crate) fn address(place: Place) -> Self {
+        Expr::new(Scalar::Address, ExprKind::Address(place))
+    }
+
+    pub(crate) fn not_null(pointer: u32) -> Self {
+        Expr::new(Scalar::Bool, ExprKind::NotNull(pointer))
+    }
+
+    pub(crate) fn binary(op: Op, a: Expr, b: Expr) -> Self {
+        Expr::new(a.ty, ExprKind::Binary(op, a, b))
+    }
+
+    pub(crate) fn compare(op: CompareOp, a: Expr, b: Expr) -> Self {
+        Expr::new(Scalar::Bool, ExprKind::Compare(op, a, b))
+    }
+
+    pub(crate) fn and(a: Expr, b: Expr) -> Self {
+        Expr::new(Scalar::Bool, ExprKind::And(a, b))
+    }
+
+    pub(crate) fn or(a: Expr, b: Expr) -> Self {
+        Expr::new(Scalar::Bool, ExprKind::Or(a, b))
+    }
+
+    /// The opposite of `value`, which undoes another `not`.
+    pub(crate) fn not(value: Expr) -> Self {
+        match *value.kind {
+            ExprKind::Not(inner) => inner,
+            ExprKind::Bool(value) => Expr::bool(!value),
+            _ => Expr::new(Scalar::Bool, ExprKind::Not(value)),
+        }
+    }
+
+    /// `then` if `test` holds, or else `orelse`.
+    pub(crate) fn select(test: Expr, then: Expr, orelse: Expr) -> Self {
+        Expr::new(then.ty, ExprKind::If(test, then, orelse))
+    }
+
+    pub(crate) fn convert(to: Scalar, value: Expr) -> Self {
+        Expr::new(to, ExprKind::Convert(value))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]

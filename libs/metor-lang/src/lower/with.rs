@@ -258,7 +258,7 @@ impl<'db> Lower<'db> {
         let root = self.lend_all(ty, Some(path), returns.clone(), true, value.span, before);
         let view = View {
             at: place,
-            len: expr(USIZE, M::Int(1)),
+            len: Expr::int(USIZE, 1),
             root,
         };
         self.store_view(&Place::local(0), view);

@@ -5,7 +5,7 @@
 //! Rust pack is built for WASM.
 
 use super::expressions::is_list;
-use super::sequences::{advance, usize_};
+use super::sequences::advance;
 use super::*;
 use crate::mir::Arg;
 use crate::types::{MAX_LEN, count};
@@ -13,19 +13,11 @@ use crate::types::{MAX_LEN, count};
 /// Loops over up to this many elements are unrolled.
 const MAX_UNROLLED: u32 = 16;
 
-fn load(scalar: Scalar, place: Place) -> mir::Expr {
-    expr(scalar, M::Load(place))
-}
-
-fn binary(op: Op, a: mir::Expr, b: mir::Expr) -> mir::Expr {
-    expr(a.ty, M::Binary(op, a, b))
-}
-
 /// A number of `ty`, which is a number's type.
-fn number(ty: &Ty<'_>, value: u8) -> mir::Expr {
+fn number(ty: &Ty<'_>, value: u8) -> Expr {
     match ty {
-        Ty::Int(int) => expr(Scalar::Int(*int), M::Int(value.into())),
-        Ty::Float(float) => expr(Scalar::Float(*float), M::Float(Real(value.into()))),
+        Ty::Int(int) => Expr::int(Scalar::Int(*int), value.into()),
+        Ty::Float(float) => Expr::float(Scalar::Float(*float), value.into()),
         _ => unreachable!("only a number's type gets here"),
     }
 }
@@ -59,7 +51,7 @@ fn broadcast(a: &[Dim], b: &[Dim]) -> Option<Vec<Dim>> {
 /// What work on each element reads.
 enum Operand {
     /// The same for every element.
-    Scalar(mir::Expr),
+    Scalar(Expr),
     Array {
         at: Place,
         ty: Scalar,
@@ -71,22 +63,24 @@ enum Operand {
 /// Work on each element.
 impl<'db> Lower<'db> {
     /// Runs `body` for each index below `len`.
-    fn each(&mut self, len: u32, unroll: bool, body: &mut dyn FnMut(&mut Self, &mir::Expr)) {
+    fn each(&mut self, len: u32, unroll: bool, body: &mut dyn FnMut(&mut Self, &Expr)) {
         if unroll {
             for i in 0..len {
-                body(self, &usize_(i));
+                body(self, &Expr::usize(i));
             }
             return;
         }
         let next = Place::local(self.local(Local::Scalar(USIZE)));
-        self.out.push(Stmt::Assign(next.clone(), usize_(0)));
-        let i = expr(USIZE, M::Load(next.clone()));
+        self.out.push(Stmt::Assign(next.clone(), Expr::usize(0)));
+        let i = Expr::load(USIZE, next.clone());
         let ((), code) = self.aside(|l| {
-            let test = M::Compare(CompareOp::Lt, i.clone(), usize_(len));
-            l.break_unless(expr(Scalar::Bool, test));
+            let test = Expr::compare(CompareOp::Lt, i.clone(), Expr::usize(len));
+            l.break_unless(test);
             body(l, &i);
-            l.out
-                .push(Stmt::Assign(next, binary(Op::Add, i.clone(), usize_(1))));
+            l.out.push(Stmt::Assign(
+                next,
+                Expr::binary(Op::Add, i.clone(), Expr::usize(1)),
+            ));
         });
         self.out.push(Stmt::Loop(code.stmts));
     }
@@ -99,7 +93,7 @@ impl<'db> Lower<'db> {
         dims: Vec<Dim>,
         element: Ty<'db>,
         to: Option<(&Place, &Ty<'db>)>,
-        f: &dyn Fn(&mut Self, &[mir::Expr]) -> mir::Expr,
+        f: &dyn Fn(&mut Self, &[Expr]) -> Expr,
     ) -> Value<'db> {
         let sizes: Vec<u32> = dims.iter().map(|dim| dim.known().unwrap_or(1)).collect();
         let len = count(&dims).unwrap_or(1);
@@ -132,8 +126,8 @@ impl<'db> Lower<'db> {
         &mut self,
         loops: &[u32],
         unroll: bool,
-        at: &mut Vec<mir::Expr>,
-        body: &mut dyn FnMut(&mut Self, &[mir::Expr]),
+        at: &mut Vec<Expr>,
+        body: &mut dyn FnMut(&mut Self, &[Expr]),
     ) {
         let Some((len, rest)) = loops.split_first() else {
             return body(self, at);
@@ -227,7 +221,7 @@ impl<'db> Lower<'db> {
         }
         let (dims, element) = (dims.to_vec(), element.clone());
         self.map(vec![value], dims, element, None, &|_, values| {
-            expr(values[0].ty, M::Neg(values[0].clone()))
+            Expr::new(values[0].ty, M::Neg(values[0].clone()))
         })
     }
 
@@ -277,7 +271,7 @@ impl<'db> Lower<'db> {
     ) -> Value<'db> {
         let to = self.target(&ty, to);
         let args = [&to, &place(left), &place(right)].map(|place| Arg::Address(place.clone()));
-        let sizes = [rows, inner, cols].map(|size| Arg::Value(usize_(size)));
+        let sizes = [rows, inner, cols].map(|size| Arg::Value(Expr::usize(size)));
         let callee = self.nox(match element_of(&ty) {
             Ty::Float(Float::F32) => "matmul_f32",
             Ty::Float(Float::F64) => "matmul_f64",
@@ -354,7 +348,7 @@ fn strides(sizes: &[u32], size: u32) -> Vec<u32> {
     all
 }
 
-fn moved(place: &Place, at: &[mir::Expr], strides: &[u32]) -> Place {
+fn moved(place: &Place, at: &[Expr], strides: &[u32]) -> Place {
     let steps = at.iter().zip(strides).filter(|(_, stride)| **stride != 0);
     steps.fold(place.clone(), |place, (i, stride)| {
         advance(&place, i, *stride)
@@ -362,14 +356,14 @@ fn moved(place: &Place, at: &[mir::Expr], strides: &[u32]) -> Place {
 }
 
 impl Operand {
-    fn at(&self, at: &[mir::Expr]) -> mir::Expr {
+    fn at(&self, at: &[Expr]) -> Expr {
         match self {
             Operand::Scalar(value) => value.clone(),
             Operand::Array {
                 at: place,
                 ty,
                 strides,
-            } => expr(*ty, M::Load(moved(place, at, strides))),
+            } => Expr::load(*ty, moved(place, at, strides)),
         }
     }
 }
@@ -448,7 +442,7 @@ impl<'db> Lower<'db> {
         }
         if !is_array {
             // Last, so that a part that stops this leaves no length behind.
-            self.out.push(Stmt::Assign(to.clone(), usize_(found)));
+            self.out.push(Stmt::Assign(to.clone(), Expr::usize(found)));
         }
         self.made(ty.clone(), to, &from, span)
     }
@@ -519,7 +513,7 @@ impl<'db> Lower<'db> {
             }
         });
         if !is_array {
-            self.out.push(Stmt::Assign(to.clone(), usize_(count)));
+            self.out.push(Stmt::Assign(to.clone(), Expr::usize(count)));
         }
         self.made(ty.clone(), to, &loans, span)
     }
@@ -576,13 +570,13 @@ impl<'db> Lower<'db> {
         if len > MAX_UNROLLED {
             let ty = Ty::Array(Box::new(element.clone()), vec![Dim::Known(1)]);
             let sum = self.product(left, right, [1, len, 1], ty, None);
-            return Value::scalar(element.clone(), load(scalar, place(&sum)));
+            return Value::scalar(element.clone(), Expr::load(scalar, place(&sum)));
         }
         let (left, right) = (place(left), place(right));
         let stride = self.size(element).size;
-        let at = |place: &Place, i| load(scalar, place.at(i * stride));
-        let product = |i| binary(Op::Mul, at(&left, i), at(&right, i));
-        let sum = (1..len).fold(product(0), |sum, i| binary(Op::Add, sum, product(i)));
+        let at = |place: &Place, i| Expr::load(scalar, place.at(i * stride));
+        let product = |i| Expr::binary(Op::Mul, at(&left, i), at(&right, i));
+        let sum = (1..len).fold(product(0), |sum, i| Expr::binary(Op::Add, sum, product(i)));
         Value::scalar(element.clone(), sum)
     }
 

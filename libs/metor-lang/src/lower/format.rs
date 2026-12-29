@@ -3,7 +3,6 @@
 //! Everything between braces is evaluated first. Then kernels write each part
 //! in turn, and cut the text at a character if it does not fit.
 
-use super::sequences::usize_;
 use super::text::Style;
 use super::*;
 use crate::db::GenericArg;
@@ -29,7 +28,7 @@ pub(super) enum Room {
 enum Step {
     Text(String),
     View(View, Style, Span),
-    Number(mir::Expr, Style),
+    Number(Expr, Style),
 }
 
 /// The parts of an f-string, once their values are known.
@@ -86,7 +85,7 @@ impl<'db> Lower<'db> {
         };
         let ty = Ty::FrameStr(size.clone());
         let out = self.temp(&ty);
-        self.write_steps(&out, &size, usize_(0), steps);
+        self.write_steps(&out, &size, Expr::usize(0), steps);
         Value::owned(ty, out)
     }
 
@@ -141,13 +140,13 @@ impl<'db> Lower<'db> {
         Value::owned(left.ty, out)
     }
 
-    fn write_steps(&mut self, out: &Place, size: &Dim, mut len: mir::Expr, steps: Steps) {
+    fn write_steps(&mut self, out: &Place, size: &Dim, mut len: Expr, steps: Steps) {
         for step in steps.all {
             len = match step {
                 Step::Text(text) => {
                     let view = View {
                         at: self.data(text.as_bytes()),
-                        len: usize_(text.len() as u32),
+                        len: Expr::usize(text.len() as u32),
                         root: self.root(Label::Temp, &Ty::Str, RootKind::View),
                     };
                     self.events.push(Event::View(view.root));
@@ -164,20 +163,20 @@ impl<'db> Lower<'db> {
         &mut self,
         out: &Place,
         size: &Dim,
-        len: mir::Expr,
-        number: mir::Expr,
+        len: Expr,
+        number: Expr,
         style: Style,
-    ) -> mir::Expr {
+    ) -> Expr {
         let is_float_style = matches!(style.kind(), b'f' | b'e');
         let (ty, scalar) = match number.ty {
             Scalar::Float(float) => (Ty::Float(float), number.ty),
             _ if is_float_style => (F64, Scalar::Float(Float::F64)),
-            Scalar::Int(int) if int.signed() => (Ty::Int(Int::I64), Scalar::Int(Int::I64)),
+            Scalar::Int(int) if int.signed() => (Ty::Int(Int::I64), Scalar::I64),
             _ => (Ty::Int(Int::U64), Scalar::Int(Int::U64)),
         };
         let number = match number.ty == scalar {
             true => number,
-            false => expr(scalar, M::Convert(number)),
+            false => Expr::convert(scalar, number),
         };
         let mut args = vec![
             Arg::Address(out.clone()),
@@ -188,7 +187,7 @@ impl<'db> Lower<'db> {
         let after = Place::local(self.local(Local::Scalar(USIZE)));
         let generics = vec![GenericArg::Type(ty), GenericArg::Size(size.clone())];
         self.kernel("_write_number", generics, args, Some(after.clone()));
-        expr(USIZE, M::Load(after))
+        Expr::load(USIZE, after)
     }
 
     fn steps(&mut self, parts: &[syntax::Part]) -> Option<Steps> {
@@ -323,9 +322,9 @@ impl<'db> Lower<'db> {
                             .members
                             .iter()
                             .map(|(name, member)| {
-                                let member = expr(value.ty, M::Int(*member));
-                                let test = M::Compare(CompareOp::Eq, value.clone(), member);
-                                (expr(Scalar::Bool, test), name.to_string())
+                                let member = Expr::int(value.ty, *member);
+                                let test = Expr::compare(CompareOp::Eq, value.clone(), member);
+                                (test, name.to_string())
                             });
                     let mut names: Vec<_> = names.by_ref().collect();
                     let longest = names.iter().map(|(_, name)| style.padded(name)).max();
@@ -338,7 +337,7 @@ impl<'db> Lower<'db> {
                 (Ty::Array(element, dims), Kind::Memory { place, .. }) => {
                     let scalar = self.scalar_of(&element)?;
                     let start = self.local(Local::Pointer);
-                    let address = expr(Scalar::Address, M::Address(place));
+                    let address = Expr::address(place);
                     self.out.push(Stmt::Point { to: start, address });
                     // A size that is not known yet is checked once it is.
                     let dims: Vec<u32> = dims.iter().map(|dim| dim.known().unwrap_or(1)).collect();
@@ -347,7 +346,7 @@ impl<'db> Lower<'db> {
                     let mut number = || {
                         let at = Place::local(start).at(next);
                         next += stride;
-                        expr(scalar, M::Load(at))
+                        Expr::load(scalar, at)
                     };
                     array_steps(&mut steps, &dims, style, &mut number);
                 }
@@ -358,7 +357,7 @@ impl<'db> Lower<'db> {
     }
 
     /// Views the text of the last test that holds, or else `otherwise`.
-    fn choose(&mut self, options: Vec<(mir::Expr, String)>, otherwise: &str) -> View {
+    fn choose(&mut self, options: Vec<(Expr, String)>, otherwise: &str) -> View {
         let view = self.new_view(Label::Temp, &Ty::Str);
         let (local, root) = (view.at.local, view.root);
         let set = |l: &mut Self, text: &str| {
@@ -376,18 +375,13 @@ impl<'db> Lower<'db> {
     }
 }
 
-fn number_step(steps: &mut Steps, number: mir::Expr, style: Style) {
+fn number_step(steps: &mut Steps, number: Expr, style: Style) {
     steps.longest += style.longest_number(number.ty);
     steps.all.push(Step::Number(number, style));
 }
 
 /// Writes an array as Python writes a list.
-fn array_steps(
-    steps: &mut Steps,
-    dims: &[u32],
-    style: Style,
-    number: &mut impl FnMut() -> mir::Expr,
-) {
+fn array_steps(steps: &mut Steps, dims: &[u32], style: Style, number: &mut impl FnMut() -> Expr) {
     let [len, rest @ ..] = dims else {
         return number_step(steps, number(), style);
     };

@@ -10,7 +10,7 @@ use crate::types::{MAX_LEN, count, is_quat};
 /// Expressions.
 impl<'db> Lower<'db> {
     /// Lowers `e` to a scalar of type `ty`.
-    pub(super) fn scalar(&mut self, e: &syntax::Expr, ty: &Ty<'db>) -> mir::Expr {
+    pub(super) fn scalar(&mut self, e: &syntax::Expr, ty: &Ty<'db>) -> Expr {
         let value = self.value(e, Some(ty), None);
         if value.ty == *ty
             && let Kind::Scalar(expr) = value.kind
@@ -22,8 +22,8 @@ impl<'db> Lower<'db> {
     }
 
     /// A value to go on with after an error.
-    pub(super) fn stand_in(&self, ty: &Ty<'db>) -> mir::Expr {
-        expr(self.scalar_of(ty).unwrap_or(Scalar::Bool), M::Int(0))
+    pub(super) fn stand_in(&self, ty: &Ty<'db>) -> Expr {
+        Expr::int(self.scalar_of(ty).unwrap_or(Scalar::Bool), 0)
     }
 
     /// Lowers `e`.
@@ -51,15 +51,15 @@ impl<'db> Lower<'db> {
                 };
                 self.format(parts, room, e.span)
             }
-            ExprKind::Bool(value) => Value::scalar(Ty::Bool, bool_(*value)),
+            ExprKind::Bool(value) => Value::scalar(Ty::Bool, Expr::bool(*value)),
             ExprKind::Int(value) => self.int_literal(*value, want, e.span),
             ExprKind::Float(value) => match want {
                 Some(Ty::Float(Float::F32)) => {
                     let value = M::Float(Real(f64::from(value.0 as f32)));
                     let float = Float::F32;
-                    Value::scalar(Ty::Float(float), expr(Scalar::Float(float), value))
+                    Value::scalar(Ty::Float(float), Expr::new(Scalar::Float(float), value))
                 }
-                _ => Value::scalar(F64, expr(Scalar::Float(Float::F64), M::Float(*value))),
+                _ => Value::scalar(F64, Expr::new(Scalar::Float(Float::F64), M::Float(*value))),
             },
             ExprKind::Name(name) => self.name(name, want, to, e.span),
             ExprKind::Attr(base, name) => match self.attribute(base, name, e.span) {
@@ -85,7 +85,7 @@ impl<'db> Lower<'db> {
             ExprKind::Invert(inner) => self.invert(inner, want, e.span),
             ExprKind::Not(inner) => {
                 let inner = self.condition(inner);
-                Value::scalar(Ty::Bool, not(inner))
+                Value::scalar(Ty::Bool, Expr::not(inner))
             }
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, e.span, want, to),
             ExprKind::Compare(op, a, b) => self.compare(*op, a, b, e.span),
@@ -114,14 +114,14 @@ impl<'db> Lower<'db> {
                     Float::F32 => f64::from(value as f32),
                     Float::F64 => value as f64,
                 }));
-                Value::scalar(Ty::Float(*float), expr(Scalar::Float(*float), value))
+                Value::scalar(Ty::Float(*float), Expr::new(Scalar::Float(*float), value))
             }
             Some(ty @ Ty::Int(int)) => {
                 if !int.contains(value) {
                     let ty = ty.display(self.db);
                     return self.error(span, format!("{value} does not fit `{ty}`"));
                 }
-                Value::scalar(ty.clone(), expr(Scalar::Int(*int), M::Int(value)))
+                Value::scalar(ty.clone(), Expr::int(Scalar::Int(*int), value))
             }
             Some(Ty::Error) => Value::error(),
             Some(ty) => {
@@ -289,16 +289,14 @@ impl<'db> Lower<'db> {
             return self.no_operator("-", &value.ty, span);
         };
         match (inner.ty, &*inner.kind) {
-            (Scalar::Float(_), M::Float(x)) => {
-                Value::scalar(value.ty, expr(inner.ty, M::Float(Real(-x.0))))
-            }
+            (Scalar::Float(_), M::Float(x)) => Value::scalar(value.ty, Expr::float(inner.ty, -x.0)),
             (Scalar::Int(int), _)
                 if !int.signed() || !matches!(value.ty, Ty::Int(_) | Ty::Duration) =>
             {
                 self.no_operator("-", &value.ty, span)
             }
             (Scalar::Bool, _) => self.no_operator("-", &value.ty, span),
-            _ => Value::scalar(value.ty, expr(inner.ty, M::Neg(inner))),
+            _ => Value::scalar(value.ty, Expr::new(inner.ty, M::Neg(inner))),
         }
     }
 
@@ -343,7 +341,7 @@ impl<'db> Lower<'db> {
         } else {
             (1 << int.bits()) - 1
         };
-        let ones = expr(x.ty, M::Int(ones));
+        let ones = Expr::int(x.ty, ones);
         self.arithmetic(BinaryOp::BitXor, value.ty, x, ones, span)
     }
 
@@ -377,10 +375,10 @@ impl<'db> Lower<'db> {
                 let message = format!("a `{ty}` shifts by 0 to {}, not by {by}", bits - 1);
                 return self.error(span, message);
             }
-            M::Int(by) => expr(a.ty, M::Int(by.rem_euclid(bits))),
+            M::Int(by) => Expr::int(a.ty, by.rem_euclid(bits)),
             _ if b.ty == a.ty => b,
             // The low bits are all that count.
-            _ => expr(a.ty, M::Convert(b)),
+            _ => Expr::convert(a.ty, b),
         };
         self.arithmetic(op, left.ty, a, by, span)
     }
@@ -439,13 +437,13 @@ impl<'db> Lower<'db> {
     }
 
     /// Lowers `x ** by` by multiplying.
-    fn whole_power(&mut self, ty: &Ty<'db>, x: mir::Expr, by: i128, span: Span) -> Value<'db> {
+    fn whole_power(&mut self, ty: &Ty<'db>, x: Expr, by: i128, span: Span) -> Value<'db> {
         let one = match (ty, x.ty) {
-            (Ty::Float(_), scalar) => expr(scalar, M::Float(Real(1.0))),
-            (_, scalar) => expr(scalar, M::Int(1)),
+            (Ty::Float(_), scalar) => Expr::float(scalar, 1.0),
+            (_, scalar) => Expr::int(scalar, 1),
         };
         let (mut square, mut rest) = (self.once(x), by.unsigned_abs());
-        let mut all: Option<mir::Expr> = None;
+        let mut all: Option<Expr> = None;
         while rest > 0 {
             if rest % 2 == 1 {
                 all = Some(match all {
@@ -737,10 +735,7 @@ impl<'db> Lower<'db> {
                 let (Kind::Scalar(a), Kind::Scalar(b)) = (left.kind, right.kind) else {
                     return Value::error();
                 };
-                Value::scalar(
-                    Ty::Bool,
-                    expr(Scalar::Bool, M::Compare(CompareOp::Ne, a, b)),
-                )
+                Value::scalar(Ty::Bool, Expr::compare(CompareOp::Ne, a, b))
             }
             (BinaryOp::BitAnd | BinaryOp::BitOr, Ty::Bool, _) => {
                 let word = if op == BinaryOp::BitAnd { "and" } else { "or" };
@@ -781,8 +776,8 @@ impl<'db> Lower<'db> {
         &mut self,
         op: BinaryOp,
         ty: Ty<'db>,
-        a: mir::Expr,
-        b: mir::Expr,
+        a: Expr,
+        b: Expr,
         span: Span,
     ) -> Value<'db> {
         let float = matches!(ty, Ty::Float(_));
@@ -844,7 +839,10 @@ impl<'db> Lower<'db> {
             }
             _ => None,
         };
-        Value::scalar(ty, expr(scalar, folded.unwrap_or(M::Binary(mir_op, a, b))))
+        Value::scalar(
+            ty,
+            Expr::new(scalar, folded.unwrap_or(M::Binary(mir_op, a, b))),
+        )
     }
 
     /// Where to build a `ty`: `to` if it holds one, or else a new temporary.
@@ -941,7 +939,11 @@ impl<'db> Lower<'db> {
             let Some(same) = self.same_text(left, right, spans) else {
                 return Value::error();
             };
-            let same = if op == CompareOp::Eq { same } else { not(same) };
+            let same = if op == CompareOp::Eq {
+                same
+            } else {
+                Expr::not(same)
+            };
             return Value::scalar(Ty::Bool, same);
         }
         // Arrays have to be of one length, so they compare as any others do.
@@ -954,7 +956,11 @@ impl<'db> Lower<'db> {
             let Some(same) = self.same_bytes(left, right, spans) else {
                 return Value::error();
             };
-            let same = if op == CompareOp::Eq { same } else { not(same) };
+            let same = if op == CompareOp::Eq {
+                same
+            } else {
+                Expr::not(same)
+            };
             return Value::scalar(Ty::Bool, same);
         }
         if left.ty != right.ty {
@@ -966,7 +972,7 @@ impl<'db> Lower<'db> {
         );
         match (left.kind, right.kind) {
             (Kind::Scalar(a), Kind::Scalar(b)) if numeric || !ordered => {
-                Value::scalar(Ty::Bool, expr(Scalar::Bool, M::Compare(op, a, b)))
+                Value::scalar(Ty::Bool, Expr::compare(op, a, b))
             }
             (Kind::Memory { place: x, .. }, Kind::Memory { place: y, .. })
                 if !ordered && self.has_equality(&left.ty) =>
@@ -977,7 +983,11 @@ impl<'db> Lower<'db> {
                     }
                 }
                 let same = self.equal(&left.ty, &x, &y);
-                let same = if op == CompareOp::Eq { same } else { not(same) };
+                let same = if op == CompareOp::Eq {
+                    same
+                } else {
+                    Expr::not(same)
+                };
                 Value::scalar(Ty::Bool, same)
             }
             _ => {
@@ -1010,11 +1020,11 @@ impl<'db> Lower<'db> {
     }
 
     /// Compares two values part by part, which skips any padding.
-    pub(super) fn equal(&mut self, ty: &Ty<'db>, a: &Place, b: &Place) -> mir::Expr {
+    pub(super) fn equal(&mut self, ty: &Ty<'db>, a: &Place, b: &Place) -> Expr {
         if let Some(scalar) = self.scalar_of(ty) {
-            let load = |place: &Place| expr(scalar, M::Load(place.clone()));
-            let same = M::Compare(CompareOp::Eq, load(a), load(b));
-            return expr(Scalar::Bool, same);
+            let load = |place: &Place| Expr::load(scalar, place.clone());
+            let same = Expr::compare(CompareOp::Eq, load(a), load(b));
+            return same;
         }
         if let Ty::FrameStr(_) = ty {
             return self.equal_text(ty, a, b);
@@ -1042,8 +1052,8 @@ impl<'db> Lower<'db> {
         };
         let parts = parts.iter();
         let parts = parts.map(|(ty, offset)| self.equal(ty, &a.at(*offset), &b.at(*offset)));
-        let all = parts.reduce(|all, part| expr(Scalar::Bool, M::And(all, part)));
-        all.unwrap_or_else(|| bool_(true))
+        let all = parts.reduce(Expr::and);
+        all.unwrap_or_else(|| Expr::bool(true))
     }
 
     /// Lowers `a, b`.
@@ -1135,7 +1145,7 @@ impl<'db> Lower<'db> {
             && b_stmts.stmts.is_empty()
         {
             self.events.push(Event::If(a_stmts.events, b_stmts.events));
-            let value = expr(a.ty, M::If(cond, a.clone(), b.clone()));
+            let value = Expr::select(cond, a.clone(), b.clone());
             return Value::scalar(ty, value);
         }
         if let (Kind::View(a), Kind::View(b)) = (&a.kind, &b.kind) {

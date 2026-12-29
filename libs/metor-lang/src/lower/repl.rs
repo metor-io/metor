@@ -1,6 +1,5 @@
 //! What only the REPL can call: it wraps what is typed in these.
 
-use super::sequences::usize_;
 use super::*;
 
 impl<'db> Lower<'db> {
@@ -34,7 +33,7 @@ impl<'db> Lower<'db> {
             }
             Kind::View(view) => {
                 let place = self.shown_at(bytes);
-                let address = expr(Scalar::Address, M::Address(view.at));
+                let address = Expr::address(view.at);
                 self.out.push(Stmt::Assign(place.clone(), address));
                 self.out.push(Stmt::Assign(place.at(VIEW_LEN), view.len));
                 place
@@ -48,7 +47,7 @@ impl<'db> Lower<'db> {
         self.events.push(Event::View(root));
         let view = View {
             at: place,
-            len: usize_(1),
+            len: Expr::usize(1),
             root,
         };
         Some(Value {

@@ -148,23 +148,6 @@ pub(super) trait Machine<'db>: Sized {
     fn note(&mut self, note: &Note) -> Done<'db, Self>;
 }
 
-/// How many bits a scalar has.
-pub(super) fn width(ty: Scalar) -> u32 {
-    match ty {
-        Scalar::Int(int) => int.bits(),
-        Scalar::Float(float) => float_width(float),
-        Scalar::Bool => 1,
-        Scalar::Address => ADDRESS,
-    }
-}
-
-pub(super) fn float_width(float: Float) -> u32 {
-    match float {
-        Float::F32 => 32,
-        Float::F64 => 64,
-    }
-}
-
 fn is_signed(ty: Scalar) -> bool {
     matches!(ty, Scalar::Int(int) if int.signed())
 }
@@ -313,7 +296,7 @@ fn not<'db, M: Machine<'db>>(m: &mut M, value: M::Value) -> M::Value {
 
 pub(super) fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
     Ok(match &*e.kind {
-        ExprKind::Int(value) => m.constant(width(e.ty), *value as u64),
+        ExprKind::Int(value) => m.constant(e.ty.bits(), *value as u64),
         // Which NaN it is means nothing.
         ExprKind::Float(value) if value.0.is_nan() => match e.ty {
             Scalar::Float(Float::F32) => m.constant(32, f32::NAN.to_bits().into()),
@@ -344,7 +327,7 @@ pub(super) fn expr<'db, M: Machine<'db>>(m: &mut M, e: &Expr) -> Eval<'db, M> {
             if let Scalar::Float(float) = e.ty {
                 m.prim(Prim::FNeg(float), &[value])
             } else {
-                let zero = m.constant(width(e.ty), 0);
+                let zero = m.constant(e.ty.bits(), 0);
                 m.prim(Prim::Sub, &[zero, value])
             }
         }
@@ -416,7 +399,7 @@ fn binary<'db, M: Machine<'db>>(
         Op::Xor => Prim::Xor,
         Op::FloorDiv | Op::Mod => return divide(m, op, ty, a, b),
         Op::Shl | Op::Shr => {
-            let bits = width(ty);
+            let bits = ty.bits();
             let most = m.constant(bits, u64::from(bits) - 1);
             let by = m.prim(Prim::And, &[b, most]);
             let prim = match op {
@@ -439,7 +422,7 @@ fn divide<'db, M: Machine<'db>>(
     a: M::Value,
     b: M::Value,
 ) -> Eval<'db, M> {
-    let bits = width(ty);
+    let bits = ty.bits();
     let zero = m.constant(bits, 0);
     let is_zero = m.prim(Prim::Eq, &[b.clone(), zero.clone()]);
     let nonzero = not(m, is_zero);
@@ -507,7 +490,7 @@ fn compare<'db, M: Machine<'db>>(
 }
 
 fn convert<'db, M: Machine<'db>>(m: &mut M, from: Scalar, to: Scalar, x: M::Value) -> M::Value {
-    let (old, new) = (width(from), width(to));
+    let (old, new) = (from.bits(), to.bits());
     let prim = match (from, to) {
         (Scalar::Float(from), Scalar::Float(to)) => Prim::FToF(from, to),
         (Scalar::Float(from), Scalar::Int(int)) if int.signed() => Prim::FToS(from, new),

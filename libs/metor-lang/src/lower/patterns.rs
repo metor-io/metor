@@ -1,9 +1,9 @@
 //! Lowers `match`.
 
-use super::{Aside, Flow, Kind, Lower, M, Value, bool_, expr, not, payload};
+use super::{Aside, Flow, Kind, Lower, M, Value, payload};
 use crate::borrow::{Event, Path};
 use crate::db::{Def, resolve};
-use crate::mir::{self, Local, Place, Scalar, Stmt};
+use crate::mir::{Expr, Local, Place, Scalar, Stmt};
 use crate::syntax::{self, Case, ClassKind, CompareOp, ExprKind, Head, Pattern, PatternKind, Span};
 use crate::types::{Int, Ty, class, enumeration, layout, union_tag};
 
@@ -23,9 +23,9 @@ enum Shape<'db> {
 #[derive(Default)]
 struct Asked<'db> {
     /// All of these must hold. Later ones may read what earlier ones check.
-    tests: Vec<mir::Expr>,
+    tests: Vec<Expr>,
     /// These also hold wherever any of `tests` is tried.
-    given: Vec<mir::Expr>,
+    given: Vec<Expr>,
     names: Vec<(String, Value<'db>, Span)>,
 }
 
@@ -127,11 +127,11 @@ impl<'db> Lower<'db> {
             left.retain(|shape| !covered.contains(shape));
         }
         let tests = asked.tests.into_iter();
-        let test = tests.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
+        let test = tests.reduce(Expr::and);
         let test = match test {
             // The last case needs no test if the others took everything else.
             Some(test) if !left.is_empty() || case.guard.is_some() => test,
-            _ => bool_(true),
+            _ => Expr::bool(true),
         };
         let before = self.flow.clone();
         let names = asked.names;
@@ -158,7 +158,7 @@ impl<'db> Lower<'db> {
         // the test and then tested again.
         let matched = Place::local(self.local(Local::Scalar(Scalar::Bool)));
         self.out.push(Stmt::Assign(matched.clone(), test));
-        let load = expr(Scalar::Bool, M::Load(matched.clone()));
+        let load = Expr::load(Scalar::Bool, matched.clone());
         let effects = self.effects;
         let ((), inside) = self.aside(|l| {
             bind(l);
@@ -184,7 +184,7 @@ impl<'db> Lower<'db> {
     fn otherwise(
         &mut self,
         value: &Value<'db>,
-        test: mir::Expr,
+        test: Expr,
         body: Aside<'db>,
         before: Flow,
         rest: &[Case],
@@ -250,7 +250,7 @@ impl<'db> Lower<'db> {
             }
             PatternKind::Or(all) => {
                 let mut covered = Vec::new();
-                let mut any: Option<mir::Expr> = None;
+                let mut any: Option<Expr> = None;
                 for one in all {
                     let mut asks = Asked {
                         given: [&asked.given[..], &asked.tests[..]].concat(),
@@ -261,10 +261,10 @@ impl<'db> Lower<'db> {
                         self.error(*span, "a name inside `|` is not supported yet");
                     }
                     let tests = asks.tests.into_iter();
-                    let test = tests.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
-                    let test = test.unwrap_or_else(|| bool_(true));
+                    let test = tests.reduce(Expr::and);
+                    let test = test.unwrap_or_else(|| Expr::bool(true));
                     any = Some(match any {
-                        Some(any) => expr(Scalar::Bool, M::Or(any, test)),
+                        Some(any) => Expr::or(any, test),
                         None => test,
                     });
                 }
@@ -273,7 +273,7 @@ impl<'db> Lower<'db> {
             }
             PatternKind::None => match self.is_some(value) {
                 Some(present) => {
-                    asked.tests.push(not(present));
+                    asked.tests.push(Expr::not(present));
                     vec![Shape::None]
                 }
                 None => {
@@ -303,14 +303,12 @@ impl<'db> Lower<'db> {
     }
 
     /// Whether an optional value is there, or `None` if it is not optional.
-    fn is_some(&self, value: &Value<'db>) -> Option<mir::Expr> {
+    fn is_some(&self, value: &Value<'db>) -> Option<Expr> {
         match (&value.ty, &value.kind) {
-            (Ty::Option(_), Kind::Nullable(pointer)) => {
-                Some(expr(Scalar::Bool, M::NotNull(*pointer)))
-            }
+            (Ty::Option(_), Kind::Nullable(pointer)) => Some(Expr::not_null(*pointer)),
             (Ty::Option(inner), Kind::Memory { place, .. }) => {
                 let tag = place.at(self.size(inner).size);
-                Some(expr(Scalar::Bool, M::Load(tag)))
+                Some(Expr::load(Scalar::Bool, tag))
             }
             _ => None,
         }
@@ -335,7 +333,7 @@ impl<'db> Lower<'db> {
 
     /// The `name` in a value that may be one, with its tag's test if there are
     /// other classes it could be.
-    fn part(&mut self, value: &Value<'db>, name: &str) -> Option<(Option<mir::Expr>, Value<'db>)> {
+    fn part(&mut self, value: &Value<'db>, name: &str) -> Option<(Option<Expr>, Value<'db>)> {
         let def = resolve(self.db, self.file, name.to_string())?;
         let mut value = self.inside(value);
         match &value.ty {
@@ -348,9 +346,9 @@ impl<'db> Lower<'db> {
                     return None;
                 };
                 let u8_ = Scalar::Int(Int::U8);
-                let tag = expr(u8_, M::Load(place.at(union_tag(self.db, all))));
-                let index = expr(u8_, M::Int(index as i128));
-                let test = expr(Scalar::Bool, M::Compare(CompareOp::Eq, tag, index));
+                let tag = Expr::load(u8_, place.at(union_tag(self.db, all)));
+                let index = Expr::int(u8_, index as i128);
+                let test = Expr::compare(CompareOp::Eq, tag, index);
                 value.ty = ty;
                 Some((Some(test), value))
             }
@@ -455,8 +453,8 @@ impl<'db> Lower<'db> {
             (M::Bool(value), _) => vec![Shape::Bool(*value)],
             _ => Vec::new(),
         };
-        let test = M::Compare(CompareOp::Eq, found, wanted);
-        asked.tests.push(expr(Scalar::Bool, test));
+        let test = Expr::compare(CompareOp::Eq, found, wanted);
+        asked.tests.push(test);
         shape
     }
 
@@ -468,9 +466,10 @@ impl<'db> Lower<'db> {
             return;
         };
         let matched = Place::local(self.local(Local::Scalar(Scalar::Bool)));
-        self.out.push(Stmt::Assign(matched.clone(), bool_(false)));
+        self.out
+            .push(Stmt::Assign(matched.clone(), Expr::bool(false)));
         let given = asked.given.iter().chain(&asked.tests).cloned();
-        let given = given.reduce(|all, test| expr(Scalar::Bool, M::And(all, test)));
+        let given = given.reduce(Expr::and);
         let ((), compare) = self.aside(|l| {
             let wanted = l.value(literal, Some(&Ty::Str), None);
             if let Some(same) = l.same_text(value, wanted, [literal.span; 2]) {
@@ -478,15 +477,15 @@ impl<'db> Lower<'db> {
             }
         });
         self.push_if(
-            given.unwrap_or_else(|| bool_(true)),
+            given.unwrap_or_else(|| Expr::bool(true)),
             compare,
             Aside::default(),
         );
-        asked.tests.push(expr(Scalar::Bool, M::Load(matched)));
+        asked.tests.push(Expr::load(Scalar::Bool, matched));
     }
 
     /// Lowers a pattern's literal, or reports that it is not one.
-    fn scalar_literal(&mut self, literal: &syntax::Expr, ty: &Ty<'db>) -> Option<mir::Expr> {
+    fn scalar_literal(&mut self, literal: &syntax::Expr, ty: &Ty<'db>) -> Option<Expr> {
         let is_member = |base: &syntax::Expr| {
             matches!(&base.kind, ExprKind::Name(name) if {
                 let def = resolve(self.db, self.file, name.clone());

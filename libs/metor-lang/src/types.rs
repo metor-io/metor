@@ -20,6 +20,15 @@ pub enum Int {
     Usize,
 }
 
+impl Float {
+    pub(crate) fn bits(self) -> u32 {
+        match self {
+            Float::F32 => 32,
+            Float::F64 => 64,
+        }
+    }
+}
+
 impl Int {
     pub fn bits(self) -> u32 {
         match self {

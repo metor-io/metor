@@ -2,10 +2,10 @@
 
 use super::convert::conversion;
 use super::text::BYTES_METHODS;
-use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
+use super::{Kind, Loc, Lower, Mark, USIZE, VIEW_LEN, Value, View, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, GenericArg, Instance, math_name, resolve};
-use crate::mir::{Arg, Callee, Local, Note, Place, Scalar, Stmt};
+use crate::mir::{Arg, Callee, Expr, Local, Note, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
     Dim, F64, Field, Int, Lends, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused,
@@ -412,14 +412,13 @@ impl<'db> Lower<'db> {
         };
         if ty.is_view() {
             let view = self.new_view(Label::Temp, &ty);
-            let load = |ty, place| expr(ty, M::Load(place));
             self.out.push(Stmt::Point {
                 to: view.at.local,
-                address: load(Scalar::Address, place.clone()),
+                address: Expr::load(Scalar::Address, place.clone()),
             });
             let len = Place::local(view.at.local + 1);
             self.out
-                .push(Stmt::Assign(len, load(USIZE, place.at(VIEW_LEN))));
+                .push(Stmt::Assign(len, Expr::load(USIZE, place.at(VIEW_LEN))));
             if let (Some(lends), Ty::Slice(ty)) = (sig.lends, &ty) {
                 return self.lent_place((**ty).clone(), view.at, &call.from, lends);
             }
@@ -623,7 +622,7 @@ impl<'db> Lower<'db> {
     }
 
     fn pass_view(&mut self, call: &mut Call<'_, 'db>, view: View, ty: &Ty<'db>) {
-        let at = Arg::Value(expr(Scalar::Address, M::Address(view.at)));
+        let at = Arg::Value(Expr::address(view.at));
         call.passed.push((at, self.mark(), None));
         call.passed.push((Arg::Value(view.len), self.mark(), None));
         call.holders.push(view.root);

@@ -101,7 +101,7 @@ impl<'db> Lower<'db> {
         self.flow = self.loops.pop().expect("pushed above");
     }
 
-    pub(super) fn break_unless(&mut self, test: mir::Expr) {
+    pub(super) fn break_unless(&mut self, test: Expr) {
         let end = Aside {
             stmts: vec![Stmt::Break],
             events: vec![Event::Break],
@@ -552,7 +552,7 @@ impl<'db> Lower<'db> {
         let size = self.size(ty).size;
         self.out.push(Stmt::Point {
             to: local,
-            address: expr(Scalar::Address, M::Address(place)),
+            address: Expr::address(place),
         });
         if mutable {
             let note = Note::Exclusive { to: local, size };
