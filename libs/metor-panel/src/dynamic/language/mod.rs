@@ -2,11 +2,12 @@
 //!
 //! What an operator types is one metor-lang expression, except for two things
 //! that the compiler does not know. A name such as `adcs.omega_b` is a
-//! component, and a call such as `delta(x)` remembers something between
-//! samples. [`rewrite`] turns the text into a module that needs neither:
-//! components become parameters, and each call that remembers gets a field of a
-//! state class. So metor-lang alone decides what every type and operator
-//! means, and `library.py` is written in it too.
+//! component, and a call such as `window(x, 64)` takes a number that is part of
+//! a type. [`rewrite`] turns the text into a module that needs neither:
+//! components become parameters, and each such call gets a field of a state
+//! class. What `delta(x)` remembers needs no rewriting, because that is a node.
+//! So metor-lang alone decides what every type and operator means, and
+//! `library.py` is written in it too.
 //!
 //! [`complete`] offers what could stand at the cursor, from the same table of
 //! [`functions`] that the rewriting uses.
@@ -19,7 +20,7 @@ mod tests;
 mod types;
 
 pub(crate) use rewrite::ENTRY;
-pub use rewrite::{Input, LIBRARY, Program, State, compile};
+pub use rewrite::{Input, LIBRARY, Memory, Program, State, compile};
 pub use types::Ty;
 
 /// A byte range in what was typed.

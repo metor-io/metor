@@ -110,22 +110,24 @@ fn assert_close(found: &[f64], wanted: &[f64], what: &str) {
 
 #[test]
 fn a_program_is_a_module_with_nothing_of_the_tree_in_it() {
-    let program = compiled("delta(adcs.rate) * 2.0");
+    let program = compiled("delta(adcs.rate) + mean(adcs.rate, 8)");
     assert_eq!(
         program.source,
         "from typing import Literal\n\
-         from library import Delta\n\
+         from library import Mean\n\
+         from metor.nodes import delta\n\
          \n\
          class State:\n    \
-             f0: Delta\n\
+             f0: Mean[Literal[8]]\n\
          \n    \
              def __init__(self, seed: u64) -> None:\n        \
-                 self.f0 = Delta()\n\
+                 self.f0 = Mean[Literal[8]]()\n\
          \n\
          @export\n\
+         @node\n\
          def expression(state: mut[State], now: Duration, in0: f64) -> f64:\n    \
              return (\n\
-         state.f0.step(in0) * 2.0\n\
+         delta(in0) + state.f0.step(in0)\n\
          )\n"
     );
 }
@@ -310,6 +312,30 @@ fn a_window_is_oldest_first_and_starts_empty() {
     );
 }
 
+/// Finding the type of a part, as `window` and `sum` need, must work whether or
+/// not that part is what calls a node.
+#[test]
+fn nodes_work_beside_and_inside_what_has_state() {
+    let samples = [1.0, 3.0, 6.0];
+    for text in [
+        "sum(window(delta(rpm), 2)) + delta(rpm) * 100.0",
+        "delta(rpm) * 100.0 + sum(window(delta(rpm), 2))",
+    ] {
+        assert_eq!(numbers(text, &samples), [0.0, 202.0, 305.0], "{text}");
+        let program = compiled(text);
+        assert!(program.remembers && program.state.is_some() && program.memory.is_some());
+    }
+    assert_eq!(
+        numbers("delta(sum(window(rpm, 2)))", &samples),
+        [0.0, 3.0, 5.0]
+    );
+    // Only the branch that is taken advances, as for any other call.
+    assert_eq!(
+        numbers("delta(rpm) if rpm > 2.0 else -1.0", &[3.0, 1.0, 9.0]),
+        [0.0, -1.0, 6.0]
+    );
+}
+
 #[test]
 fn deltat_is_the_time_between_samples_of_its_component() {
     // `rpm` keeps a sample for two steps, which is no new interval.
@@ -430,11 +456,12 @@ fn random_numbers_are_drawn_once_for_each_call() {
 
 #[test]
 fn only_what_remembers_needs_the_samples_before() {
-    let remembers = |text: &str| compiled(text).state.is_some_and(|state| state.remembers);
+    let remembers = |text: &str| compiled(text).remembers;
     assert!(!remembers("rpm * 2.0"));
     assert!(!remembers("fft(attitude)"));
     assert!(remembers("fft(window(rpm, 4))"));
     assert!(remembers("rpm + random()"));
+    assert!(remembers("delta(rpm)") && remembers("deltat(rpm)"));
 }
 
 /// Every function in the table can be called as it says.

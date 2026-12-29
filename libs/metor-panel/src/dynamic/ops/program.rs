@@ -56,6 +56,7 @@ impl Compiled {
     pub fn id(&self, inputs: &[NodeId]) -> NodeId {
         hash_id(op_tag::EXPRESSION, inputs, |h| {
             LIBRARY.hash(h);
+            metor_lang::NODES.1.hash(h);
             self.program.source.hash(h);
         })
     }
@@ -415,6 +416,10 @@ impl Running {
             .state
             .as_ref()
             .map(|state| (state, place(state.bytes as usize)));
+        let remembered = program
+            .memory
+            .as_ref()
+            .map(|memory| (memory, place(memory.bytes as usize)));
         let places: Vec<_> = program
             .inputs
             .iter()
@@ -481,6 +486,12 @@ impl Running {
             if input.timed {
                 args.push(Val::I64(0));
             }
+        }
+        if let Some((memory, at)) = remembered {
+            let init = export(&instance, &store, &memory.constructor)?;
+            init.call(&mut store, &[address(at)], &mut [])
+                .map_err(expr_error)?;
+            args.push(address(at));
         }
         let entry = export(&instance, &store, language::ENTRY)?;
         let returned = match program.output.prim {

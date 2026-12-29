@@ -1014,8 +1014,7 @@ fn query_selected(
     {
         return result;
     }
-    let state = plan.compiled.program.state.as_ref();
-    if state.is_some_and(|state| state.remembers) {
+    if plan.compiled.program.remembers {
         result.error = Some(
             "Historical reconstruction unavailable: stateful expression requires a checkpoint"
                 .into(),

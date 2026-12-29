@@ -1,6 +1,6 @@
 # Nodes: functions that remember
 
-Status: steps 1 to 3 are built, 2026-12-29. The panel is not.
+Status: built, 2026-12-29, except that the random programs do not call nodes yet.
 
 A `@node` is a function with memory. Each place that calls one has a memory of its own, which the compiler lays out and the host keeps. The idea is Zélus's `node`. The panel already does this for `delta(x)` by rewriting source, and flight code does it by hand.
 
@@ -102,7 +102,7 @@ pub struct Memory {
 ## The hosts
 
 - **metor.** `system.rs` reads `memory`. `LangStep::new` allocates it beside the state, calls the constructor, and passes the address last. `system` in `fsw.py` gets `node=True`. A system that calls no node changes in nothing but the manifest's version.
-- **The panel.** An expression becomes the body of an exported node, and `delta` and `deltat` become library nodes. The rewriter keeps what is not about memory: component names, the clock, and the versions of `sum` and `mean`. Three things need care:
+- **The panel.** An expression becomes the body of an exported node, and `delta` and `deltat` become library nodes. The rewriter keeps what is not about memory: component names, the clock, and the versions of `sum` and `mean`. `delta` is that of `metor.nodes`, and `deltat` is in the panel's own `library.py`. Three things need care:
   - `window(x, 4)` and `mean(x, 4)` have a size that no argument gives, and a call cannot name one. They stay as they are.
   - `random()` needs the host's seed, so it stays an explicit state.
   - `State::remembers` is false for `fft`, whose memory is only room to work in. The panel has to keep knowing that.

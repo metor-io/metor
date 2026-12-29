@@ -1,7 +1,9 @@
 """What an expression can use beside metor-lang's own names, in metor-lang.
 
-A function that has to remember something is a class here. The panel gives each
-call of one a field of its own, and calls `step` on it at every sample.
+A function that has to remember something is a node. If it needs more than its
+arguments, it is a class: a length, which is part of a type, or a seed. The panel
+gives each call of one a field of its own, and calls `step` on it at every sample.
+`delta` is in `metor.nodes`.
 """
 
 from math import copysign, cos, exp, floor, sin, sqrt, tau
@@ -99,25 +101,7 @@ def sawtooth(now: Duration, freq: f64, amp: f64, /) -> f64:
 # What remembers
 
 
-class Delta:
-    _last: f64
-    _started: bool
-
-    def __init__(self) -> None:
-        self._last = 0.0
-        self._started = False
-
-    def step(self: mut[Self], x: f64) -> f64:
-        change = x - self._last if self._started else 0.0
-        self._last = x
-        self._started = True
-        return change
-
-
-class Interval:
-    """The seconds between the newest two samples of an input. An input can stay
-    as it is for many steps, which the time of its sample shows."""
-
+class IntervalState:
     _newest: Duration
     _older: Duration
     _count: u8
@@ -127,14 +111,18 @@ class Interval:
         self._older = seconds(0.0)
         self._count = 0
 
-    def step(self: mut[Self], at: Duration) -> f64:
-        if self._count == 0 or at - self._newest != seconds(0.0):
-            self._older = self._newest
-            self._newest = at
-            self._count = min(self._count + 1, 2)
-        if self._count < 2:
-            return 0.0
-        return (self._newest - self._older).seconds()
+
+@node
+def deltat(at: Duration, /, *, state: mut[IntervalState] = IntervalState()) -> f64:
+    """The seconds between the newest two samples of an input. An input can stay
+    as it is for many steps, which the time of its sample shows."""
+    if state._count == 0 or at - state._newest != seconds(0.0):
+        state._older = state._newest
+        state._newest = at
+        state._count = min(state._count + 1, 2)
+    if state._count < 2:
+        return 0.0
+    return (state._newest - state._older).seconds()
 
 
 class Random:

@@ -1,20 +1,22 @@
 //! From what was typed to a compiled metor-lang module.
 //!
-//! `delta(adcs.rate) * 2.0` becomes this:
+//! `delta(adcs.rate) + mean(adcs.rate, 8)` becomes this:
 //!
 //! ```python
-//! from library import Delta
+//! from library import Mean
+//! from metor.nodes import delta
 //!
 //! class State:
-//!     f0: Delta
+//!     f0: Mean[Literal[8]]
 //!
 //!     def __init__(self, seed: u64) -> None:
-//!         self.f0 = Delta()
+//!         self.f0 = Mean[Literal[8]]()
 //!
 //! @export
+//! @node
 //! def expression(state: mut[State], now: Duration, in0: f64) -> f64:
 //!     return (
-//! state.f0.step(in0) * 2.0
+//! delta(in0) + state.f0.step(in0)
 //! )
 //! ```
 //!
@@ -75,8 +77,8 @@ pub struct Input {
 /// A compiled expression.
 ///
 /// Its module exports [`ENTRY`], which takes the address of the result if that
-/// is an array, the address of the state if there is one, the time, and then
-/// the inputs.
+/// is an array, the address of the state if there is one, the time, the inputs,
+/// and then the address of the memory if there is one.
 #[derive(Clone, Debug)]
 pub struct Program {
     /// The rewritten source, which holds nothing but what decides what it
@@ -87,7 +89,19 @@ pub struct Program {
     pub inputs: Vec<Input>,
     pub output: Ty,
     pub state: Option<State>,
+    pub memory: Option<Memory>,
+    /// Whether a result depends on the samples before it. Room that a function
+    /// only works in is state too, but does not make this so.
+    pub remembers: bool,
     pub wasm: Vec<u8>,
+}
+
+/// What the nodes in a program remember between samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Memory {
+    /// The export that fills it in, given its address.
+    pub constructor: String,
+    pub bytes: u32,
 }
 
 /// What a program keeps between samples.
@@ -96,9 +110,6 @@ pub struct State {
     /// The export that fills it in, given its address and a seed.
     pub constructor: String,
     pub bytes: u32,
-    /// Whether a result depends on the samples before it. Memory that a
-    /// function only works in is state too, but does not make this so.
-    pub remembers: bool,
 }
 
 /// Compiles one expression against the component tree.
@@ -291,6 +302,10 @@ struct Module<'a> {
     remembers: bool,
     math: BTreeSet<&'static str>,
     library: BTreeSet<&'static str>,
+    /// Those that are in `metor.nodes`.
+    nodes: BTreeSet<&'static str>,
+    /// Whether it calls any node.
+    is_node: bool,
 }
 
 impl<'a> Module<'a> {
@@ -304,6 +319,8 @@ impl<'a> Module<'a> {
             remembers: false,
             math: BTreeSet::new(),
             library: BTreeSet::new(),
+            nodes: BTreeSet::new(),
+            is_node: false,
         }
     }
 
@@ -488,7 +505,9 @@ impl<'a> Module<'a> {
             ("delta", [x]) => {
                 let x = self.rewrite(x)?;
                 self.remembers = true;
-                piece = self.step("Delta", "", x, from);
+                self.is_node = true;
+                self.nodes.insert("delta");
+                piece = surround("delta(", x, from);
             }
             ("deltat", [x]) => {
                 let written = self.rewrite(x)?;
@@ -498,9 +517,10 @@ impl<'a> Module<'a> {
                 };
                 self.inputs[input].timed = true;
                 self.remembers = true;
+                self.is_node = true;
                 let mut at = Piece::default();
                 at.push(&format!("in{input}_at"), x.range().into(), false);
-                piece = self.step("Interval", "", at, from);
+                piece = self.wrap("deltat", at, from);
             }
             ("window", [x, n]) => piece = self.window(x, n, from)?,
             ("mean", [x, n]) => {
@@ -613,6 +633,7 @@ impl<'a> Module<'a> {
         import("typing", &BTreeSet::from(["Literal"]));
         import("math", &self.math);
         import(LIBRARY_MODULE, &self.library);
+        import(metor_lang::NODES.0, &self.nodes);
         let mut params = vec!["now: Duration".to_string()];
         if !self.fields.is_empty() {
             params.insert(0, "state: mut[State]".into());
@@ -633,9 +654,10 @@ impl<'a> Module<'a> {
             }
         }
         let params = params.join(", ");
+        let node = if self.is_node { "@node\n" } else { "" };
         let _ = write!(
             out,
-            "\n@export\ndef {ENTRY}({params}) -> {returns}:\n    return (\n"
+            "\n@export\n{node}def {ENTRY}({params}) -> {returns}:\n    return (\n"
         );
         let at = out.len();
         // On a line of its own, the text can end in a comment.
@@ -666,8 +688,17 @@ impl<'a> Module<'a> {
                 .compile(MODULE)
                 .map_err(|errors| self.explain(&errors, body, at))?;
             let state = self.state(module.manifest);
+            let mut functions = module.manifest.functions.iter();
+            let memory = functions
+                .find(|function| function.name == ENTRY)
+                .and_then(|function| function.memory.as_ref());
             Ok(Program {
                 state,
+                memory: memory.map(|memory| Memory {
+                    constructor: memory.constructor.clone(),
+                    bytes: memory.size,
+                }),
+                remembers: self.remembers,
                 output,
                 wasm: module.wasm.to_vec(),
                 inputs: self.inputs.clone(),
@@ -688,7 +719,6 @@ impl<'a> Module<'a> {
         Some(State {
             constructor: class.constructor(),
             bytes: param.size,
-            remembers: self.remembers,
         })
     }
 
@@ -772,6 +802,7 @@ fn with_compiler<R>(f: impl FnOnce(&mut Compiler) -> R) -> R {
         let (mut compiler, used) = slot.take().unwrap_or_else(|| {
             let mut compiler = Compiler::default();
             compiler.set_file(LIBRARY_MODULE, LIBRARY);
+            compiler.set_file(metor_lang::NODES.0, metor_lang::NODES.1);
             (compiler, 0)
         });
         let result = f(&mut compiler);
