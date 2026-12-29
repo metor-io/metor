@@ -363,12 +363,18 @@ class Rewrite(ast.NodeTransformer):
     def visit_AnnAssign(self, node):
         if not self.returns:
             return node
+        if isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "borrow":
+            return self.visit_Assign(ast.Assign([node.target], node.value))
         self.types[node.target.id] = node.annotation
         return self.assign(node.target.id, self.call("convert", node.annotation, self.visit(node.value)))
 
     def visit_Assign(self, node):
-        value = self.visit(node.value)
         [target] = node.targets
+        if isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "borrow":
+            # The thing itself, where a call would copy it.
+            [arg] = node.value.args
+            return ast.Assign(node.targets, self.visit(arg))
+        value = self.visit(node.value)
         known = self.types.get(target.id) if isinstance(target, ast.Name) else None
         node.value = self.call("convert", known, value) if known else self.call("used", value)
         node.targets = [self.visit(target)]

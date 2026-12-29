@@ -713,6 +713,12 @@ impl<'db> Machine<'db> for Interpreter<'_, 'db> {
                 let view_ = self.memory.borrow(at, size, Access::Shared, false)?;
                 self.set(*view, Value::address(view_));
             }
+            Note::Exclusive { to, size } => {
+                let at = self.get(*to)?.raw;
+                let size = (*size).into();
+                let borrow = self.memory.borrow(at, size, Access::Exclusive, false)?;
+                self.set(*to, Value::address(borrow));
+            }
             Note::Changed { at, size } => {
                 let at = semantics::address(self, at)?;
                 self.memory.change(at.raw, (*size).into())?;

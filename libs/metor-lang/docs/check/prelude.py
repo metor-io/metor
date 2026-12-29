@@ -150,6 +150,7 @@ NAMES = {
     "ref": ref,
     "Self": Self,
     "Copy": object(),
+    "borrow": lambda x: x,
     "derive": lambda *_: lambda cls: cls,
     "extern": lambda *_: lambda f: f,
     "Slice": list,

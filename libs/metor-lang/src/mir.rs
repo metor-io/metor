@@ -224,6 +224,9 @@ pub(crate) enum Note {
     /// The pointer local `view` now borrows as many elements, each `stride`
     /// bytes long, as the local after it says.
     View { view: u32, stride: u32 },
+    /// The pointer local `to` now borrows this many bytes. Only what goes
+    /// through it reads or writes them, for as long as it is used.
+    Exclusive { to: u32, size: u32 },
     /// All of these bytes count as changed, even those that are not.
     Changed { at: Place, size: u32 },
     /// These bytes moved away, so nothing reads them again.

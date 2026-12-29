@@ -260,6 +260,12 @@ impl<'db> Checker<'_, 'db> {
                     self.is_set(*view)?;
                     self.is_set(view + 1)
                 }
+                Note::Exclusive { to, .. } => {
+                    if self.local(*to)? != Local::Pointer {
+                        return Err(format!("local {to} is no pointer"));
+                    }
+                    self.is_set(*to)
+                }
                 Note::Changed { at, size } | Note::Moved { at, size } => {
                     self.place(at, (*size).into())
                 }

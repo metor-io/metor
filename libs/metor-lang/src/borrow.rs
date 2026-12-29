@@ -384,16 +384,29 @@ impl<'db> Checker<'_, 'db> {
                 });
             }
             Event::Keep { holder, from, span } => {
-                let mut held = state.loans.get(from)?.iter().map(|loan| &loans[*loan]);
-                let new = held.find(|loan| !matches!(loan, Loan::Given(root) if root == holder))?;
+                // A local that is a borrow knows what the original borrowed.
+                let inner = self.roots[*holder as usize].inner;
+                let known = inner.and_then(|inner| state.loans.get(&inner));
+                let mut held = state.loans.get(from)?.iter();
+                let new = held.find(|loan| match &loans[**loan] {
+                    Loan::Given(root) if root == holder => false,
+                    _ => !known.is_some_and(|known| known.contains(loan)),
+                })?;
+                let new = &loans[*new];
                 let lent = match new {
                     Loan::Lent { path, .. } => self.display(path),
                     Loan::Given(root) => self.display(&Path::root(*root)),
                 };
-                let holder = self.display(&Path::root(*holder));
+                let name = self.display(&Path::root(*holder));
+                let message = match self.kind(*holder) {
+                    RootKind::View => {
+                        format!("{name} is a borrow, so it cannot be made to borrow {lent}")
+                    }
+                    _ => format!("a caller could not know that {name} now borrows {lent}"),
+                };
                 return Some(Error {
                     span: *span,
-                    message: format!("a caller could not know that {holder} now borrows {lent}"),
+                    message,
                 });
             }
             _ => return None,

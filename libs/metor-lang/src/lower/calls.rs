@@ -95,6 +95,13 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// Whether `func` is the builtin of this name, and nothing else is.
+    pub(super) fn is_builtin(&self, func: &syntax::Expr, name: &str) -> bool {
+        matches!(&func.kind, ExprKind::Name(found) if found == name)
+            && self.vars.iter().all(|var| var.name != name)
+            && resolve(self.db, self.file, name.into()).is_none()
+    }
+
     /// Reads a type that is written where a value could be.
     pub(super) fn type_of(&mut self, expr: &syntax::Expr) -> Ty<'db> {
         let ty = read_type(self.db, self.file, &self.generics, expr, &mut self.errors);
@@ -926,6 +933,7 @@ impl<'db> Lower<'db> {
         match name {
             "len" => self.length(args, span),
             "copy" => self.copy_of(args, span, want),
+            "borrow" => self.error(span, "`borrow` only works as in `name = borrow(x)`"),
             "FixedList" => self.empty_list(args, span, want, to),
             "range" => self.error(span, "`range` only works in a `for`"),
             "vec3" => self.vec3(args, span, to),

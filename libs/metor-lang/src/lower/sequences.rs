@@ -177,16 +177,18 @@ impl<'db> Lower<'db> {
         if let Kind::View(view) = value.kind {
             return Some((ty, view));
         }
-        let root = self.lend_all(value.ty, value.path, ty.clone(), span, before);
+        let root = self.lend_all(value.ty, value.path, ty.clone(), false, span, before);
         Some((ty, View { at, len, root }))
     }
 
-    /// Makes what holds the loan of a view of all of an `of`.
+    /// Makes what holds the loan of a view of all of an `of`, or of a borrow
+    /// that can change it.
     pub(super) fn lend_all(
         &mut self,
         of: Ty<'db>,
         path: Option<Path>,
         view: Ty<'db>,
+        mutable: bool,
         span: Span,
         before: usize,
     ) -> u32 {
@@ -204,7 +206,7 @@ impl<'db> Lower<'db> {
         self.events.push(Event::Lend {
             holder: root,
             path,
-            mutable: false,
+            mutable,
             span,
         });
         root
@@ -885,7 +887,7 @@ impl<'db> Lower<'db> {
             for ((name, name_span), (view, element, span)) in names.zip(items) {
                 let place = advance(&view.at, &at, l.size(&element).size);
                 if !element.is_copy(l.db) {
-                    l.set_element(name, name_span, element, place, view.root);
+                    l.set_borrow(name, name_span, element, place, view.root, None);
                     continue;
                 }
                 let path = element.borrows(l.db).then(|| Path::root(view.root));

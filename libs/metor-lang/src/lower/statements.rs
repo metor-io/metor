@@ -152,6 +152,11 @@ impl<'db> Lower<'db> {
             }
         };
         let declared = ty.map(|ty| self.type_of(ty));
+        if let ExprKind::Call(func, args) = &value.kind
+            && self.is_builtin(func, "borrow")
+        {
+            return self.stmt_borrow(name, target.span, declared, args, value.span);
+        }
         let outer = std::mem::replace(&mut self.destination, Moved::Var(name.clone()));
         match (self.vars.iter().position(|var| var.name == *name), declared) {
             // Only construct in-place outside loops; inside a loop a reused
@@ -336,8 +341,11 @@ impl<'db> Lower<'db> {
             self.error(span, message);
             return;
         }
-        if self.lends_element(var) {
-            let message = format!("`{name}` borrows an element; assign to a new name");
+        if self.is_borrow(var) {
+            let message = match self.vars[var].borrow {
+                Some(_) => format!("`{name}` is a borrow; change its parts, or use a new name"),
+                None => format!("`{name}` borrows an element; assign to a new name"),
+            };
             self.error(span, message);
             return;
         }
@@ -372,17 +380,83 @@ impl<'db> Lower<'db> {
         }
     }
 
+    /// Lowers `name = borrow(x)`, after which `name` stands for `x`.
+    fn stmt_borrow(
+        &mut self,
+        name: &str,
+        name_span: Span,
+        declared: Option<Ty<'db>>,
+        args: &[syntax::Arg],
+        span: Span,
+    ) {
+        let Some(arg) = self.only("borrow", args, span) else {
+            return;
+        };
+        let loc = self.unread(arg);
+        let ty = loc.value.ty.clone();
+        if ty == Ty::Error {
+            return;
+        }
+        let shown = ty.display(self.db);
+        if let Some(declared) = declared
+            && declared != ty
+        {
+            self.mismatch(span, &declared, &ty);
+            return;
+        }
+        let reason = match &ty {
+            ty if ty.is_view() => Some(format!("a `{shown}` is always a read-only borrow")),
+            ty if ty.is_scalar() => Some(format!(
+                "`borrow` works on what holds fields or elements, not on a `{shown}`"
+            )),
+            Ty::Option(_) => Some("`borrow` does not work on an optional yet".into()),
+            _ => match loc.access {
+                Access::Temp => Some("`borrow` needs something that has a name".into()),
+                _ => self.refusal(&loc),
+            },
+        };
+        if let Some(reason) = reason {
+            self.error(arg.span, reason);
+            return;
+        }
+        let (Kind::Memory { place, .. }, Some(path)) = (loc.value.kind, loc.value.path) else {
+            self.error(arg.span, "`borrow` needs something that has a name");
+            return;
+        };
+        let before = self.events.len();
+        let view = Ty::Slice(Box::new(ty.clone()));
+        let from = self.lend_all(ty.clone(), Some(path), view, true, span, before);
+        self.set_borrow(name, name_span, ty, place, from, Some(span));
+    }
+
     /// Makes `name` a borrow of the `ty` at `place`, which `from` looks at.
-    pub(super) fn set_element(
+    /// `borrow` says where, if it can change that.
+    pub(super) fn set_borrow(
         &mut self,
         name: &str,
         span: Span,
         ty: Ty<'db>,
         place: Place,
         from: u32,
+        borrow: Option<Span>,
     ) {
         let (local, root) = match self.vars.iter().position(|var| var.name == *name) {
-            Some(var) if self.lends_element(var) && self.vars[var].ty == ty => {
+            // What is put in it could go to either of two things, and each
+            // would have to borrow it.
+            Some(var)
+                if borrow.is_some()
+                    && self.vars[var].borrow.is_some_and(|at| Some(at) != borrow)
+                    && ty.borrows(self.db) =>
+            {
+                let message = format!("`{name}` already borrows something; use another name");
+                self.error(span, message);
+                return;
+            }
+            Some(var)
+                if self.is_borrow(var)
+                    && self.vars[var].ty == ty
+                    && self.vars[var].borrow.is_some() == borrow.is_some() =>
+            {
                 self.flow.assigned.insert(var);
                 self.flow.present.remove(&var);
                 (self.vars[var].local, self.vars[var].root)
@@ -399,19 +473,25 @@ impl<'db> Lower<'db> {
                 self.flow.assigned.insert(self.vars.len());
                 self.vars.push(Var {
                     name: name.into(),
-                    ty,
+                    ty: ty.clone(),
                     local,
                     root,
                     param: None,
+                    borrow,
                 });
                 (local, root)
             }
         };
         self.hold(root, &[from]);
+        let size = self.size(&ty).size;
         self.out.push(Stmt::Point {
             to: local,
             address: expr(Scalar::Address, M::Address(place)),
         });
+        if borrow.is_some() {
+            let note = Note::Exclusive { to: local, size };
+            self.out.push(Stmt::Note(note));
+        }
     }
 
     /// Makes a variable at its first assignment.
@@ -509,6 +589,7 @@ impl<'db> Lower<'db> {
             local,
             root,
             param: None,
+            borrow: None,
         });
     }
 
@@ -529,6 +610,7 @@ impl<'db> Lower<'db> {
             local: place.local,
             root,
             param: None,
+            borrow: None,
         });
     }
 

@@ -560,7 +560,29 @@ impl Generator {
         self.vars.truncate(vars);
     }
 
+    /// Lends a part of something to a new name, which then stands for it.
+    fn borrow(&mut self, indent: usize) {
+        let place = self.place();
+        let (reader, views) = (self.var(Reader), self.var(Views));
+        let (ty, of) = match (self.random.below(8), place, reader, views) {
+            (0..3, Some(place), ..) => (Type::Box, place),
+            (3, _, Some(reader), _) => (Reader, reader),
+            (4, _, _, Some(views)) => (Views, views),
+            (5, ..) if let Some(boxes) = self.var(Boxes) => (Boxes, boxes),
+            (6, ..) if let Some(trio) = self.var(Trio) => (Trio, trio),
+            (_, Some(place), ..) => (Type::Box, place),
+            _ => return,
+        };
+        let name = format!("v{}", self.names);
+        self.names += 1;
+        self.line(indent, &format!("{name} = borrow({of})"));
+        self.vars.push((name, ty));
+    }
+
     fn stmt(&mut self, indent: usize, depth: usize) {
+        if self.random.chance(6) {
+            return self.borrow(indent);
+        }
         let types = [
             Int,
             Byte,
@@ -844,6 +866,8 @@ fn is_about_borrows(message: &str) -> bool {
         // next assigned to it.
         "needs a type, as in",
         "an earlier case takes everything",
+        // Dropping what declares a borrow can leave another to do so.
+        "use another name",
         "expected `Point`, found `Tick`",
         "expected `Tick`, found `Point`",
         "a `Point` is never a `Tick`",

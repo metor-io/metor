@@ -285,6 +285,19 @@ A loan lasts until the last use of the view that holds it, so there are no lifet
 - `mut` arguments are lent after the others are read, so `d.skip(d.consumed)` works.
 - Operands and arguments are read left to right. In `p.x + bump(p)`, `p.x` is the value from before the call.
 
+`borrow` gives a part of something a short name, which can change it:
+
+```python
+f = borrow(self.filters[i])
+f.gain = 2.0
+f.taps.append(x)
+```
+
+- `f` is a mutable borrow until it is last used. Until then nothing else can use `self.filters`, not even another element, because lending one element lends them all.
+- `f` cannot be assigned as a whole, returned, or stored, and `x = f` copies or is refused. `f = borrow(..)` can lend it something else of the same type.
+- What `f` holds can borrow only what it did already, as with a `mut` parameter.
+- Scalars, optionals, and slices cannot be borrowed so. It is not spelled `mut(x)` because ty cannot see one name as a type and a function, and gave `f` no type.
+
 A `Slice` or a `str` can be stored: in a class, a list, an array, a tuple, or an optional, and in any of those inside another. Whatever holds one borrows what it does, for as long as it is used:
 
 ```python

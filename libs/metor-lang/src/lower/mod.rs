@@ -102,6 +102,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             local,
             root,
             param: Some(param.mode),
+            borrow: None,
         });
     }
     lower.is_method = def.name(db).contains('.');
@@ -261,6 +262,8 @@ struct Var<'db> {
     root: u32,
     /// How it was passed, if it was.
     param: Option<Mode>,
+    /// Where `borrow` made it, if it did.
+    borrow: Option<Span>,
 }
 
 /// What is known at a point in the function, by index into `vars`.
@@ -1267,8 +1270,8 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Whether a variable is only a borrow, which a loop made.
-    fn lends_element(&self, var: usize) -> bool {
+    /// Whether a variable is only a borrow, which a loop or `borrow` made.
+    fn is_borrow(&self, var: usize) -> bool {
         let Var { ty, root, .. } = &self.vars[var];
         self.roots[*root as usize].kind == RootKind::View && !ty.is_view()
     }
@@ -1280,9 +1283,10 @@ impl<'db> Lower<'db> {
             local,
             root,
             param,
+            borrow,
         } = &self.vars[var];
         let access = match param {
-            None if self.lends_element(var) => Access::Element(var),
+            None if borrow.is_none() && self.is_borrow(var) => Access::Element(var),
             None | Some(Mode::Mut | Mode::Own | Mode::Init) => Access::Write,
             Some(Mode::Read | Mode::Borrow) => Access::Param(var),
         };

@@ -271,7 +271,7 @@ impl<'db> Lower<'db> {
             (Ty::FrameStr(size), Kind::Memory { place, .. }) => (size.clone(), place),
             _ => return None,
         };
-        let root = self.lend_all(value.ty, value.path, Ty::Str, span, before);
+        let root = self.lend_all(value.ty, value.path, Ty::Str, false, span, before);
         let at = self.local(Local::Pointer);
         self.out.push(Stmt::Point {
             to: at,

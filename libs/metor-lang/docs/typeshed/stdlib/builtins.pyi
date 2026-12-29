@@ -165,6 +165,11 @@ def derive[C](*traits: object) -> Callable[[C], C]: ...
 
 def copy[T](x: T, /) -> T: ...
 
+def borrow[T](x: T, /) -> T:
+    """Makes a local that stands for `x` and can change it, as in
+    `f = borrow(self.filters[i])`. Nothing else can use `x` until the last use
+    of `f`."""
+
 # Names a function in a compiled library, as in `@extern("nox.inverse")`.
 def extern[F: Callable[..., object]](name: str, /) -> Callable[[F], F]: ...
 
