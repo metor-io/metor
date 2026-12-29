@@ -68,64 +68,7 @@ pub(crate) struct Lowered<'db> {
 pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db> {
     let def = instance.def(db);
     let sig = signature(db, instance);
-    let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
-    lower.generics = instance.generic_bindings(db);
-    lower.lends = sig.lends;
-    for param in &sig.params {
-        let kind = match lower.scalar_of(&param.ty) {
-            Some(scalar) => Local::Scalar(scalar),
-            None => Local::Pointer,
-        };
-        let local = lower.local(kind);
-        let size = lower.size(payload(&param.ty)).size;
-        lower.borrows.push(match param.mode {
-            _ if param.ty.is_scalar() => Borrow::None,
-            Mode::Read | Mode::Borrow => Borrow::Shared(size),
-            Mode::Mut => Borrow::Exclusive(size),
-            Mode::Own => Borrow::Owned(size),
-            Mode::Init => Borrow::Out(size),
-        });
-        let kind = match &param.ty {
-            ty if ty.is_view() => {
-                lower.local(Local::Scalar(USIZE));
-                let stride = lower.stride(ty);
-                lower.borrows.pop();
-                lower.borrows.extend([Borrow::View(stride), Borrow::None]);
-                RootKind::View
-            }
-            _ if param.is_borrow(db) || param.mode == Mode::Init => RootKind::Borrowed,
-            _ => RootKind::Owned,
-        };
-        let root = lower.root(Label::Var(param.name.clone()), &param.ty, kind);
-        if param.ty.borrows(db) && param.mode != Mode::Init {
-            lower.events.push(Event::ParamLoan(root));
-            if let Some(holder) = lower.roots[root as usize].inner {
-                lower
-                    .events
-                    .push(Event::PropagateLoans { holder, from: root });
-            }
-        }
-        lower.flow.assigned.insert(lower.vars.len());
-        lower.vars.push(Var {
-            name: param.name.clone(),
-            ty: param.ty.clone(),
-            local,
-            root,
-            param: Some(param.mode),
-            borrow: None,
-            needs_field_init: param.mode == Mode::Init,
-        });
-    }
-    lower.is_method = def.name(db).contains('.');
-    lower.memory = if node::takes_memory(db, def) {
-        // `finish` fills in how large it is.
-        lower.borrows.push(Borrow::Exclusive(0));
-        Memory::Param(lower.local(Local::Pointer))
-    } else if node::declares_memory(db, def) {
-        Memory::Declared
-    } else {
-        Memory::None
-    };
+    let mut lower = Lower::given(db, instance);
     let params = lower.locals.len();
     if matches!(def.head(db), Head::Function(head) if head.external.is_some()) {
         lower.check_external(instance, params);
@@ -159,6 +102,21 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     let borrows = checker.check(&lower.events);
     lower.errors.extend(borrows);
     lower.finish(params)
+}
+
+/// The type that the last `return` of a function's body has when nothing asks
+/// for one, whatever the function says it returns.
+#[salsa::tracked]
+pub fn returned<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Ty<'db> {
+    let [before @ .., last] = instance.def(db).body(db) else {
+        return Ty::None;
+    };
+    let StmtKind::Return(Some(value)) = &last.kind else {
+        return Ty::None;
+    };
+    let mut lower = Lower::given(db, instance);
+    lower.block(before);
+    lower.probe(value)
 }
 
 /// Lowers a function that writes the defaults of a class's fields to its one
@@ -645,6 +603,71 @@ impl<'db> Lower<'db> {
     fn join_loop_exit(&mut self, end: Flow) {
         let broken = self.loops.pop().expect("called inside an enclosing loop");
         self.loops.push(broken.join(end));
+    }
+
+    /// Starts on a function's body, with its parameters in scope.
+    fn given(db: &'db dyn Database, instance: Instance<'db>) -> Self {
+        let def = instance.def(db);
+        let sig = signature(db, instance);
+        let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
+        lower.generics = instance.generic_bindings(db);
+        lower.lends = sig.lends;
+        for param in &sig.params {
+            let kind = match lower.scalar_of(&param.ty) {
+                Some(scalar) => Local::Scalar(scalar),
+                None => Local::Pointer,
+            };
+            let local = lower.local(kind);
+            let size = lower.size(payload(&param.ty)).size;
+            lower.borrows.push(match param.mode {
+                _ if param.ty.is_scalar() => Borrow::None,
+                Mode::Read | Mode::Borrow => Borrow::Shared(size),
+                Mode::Mut => Borrow::Exclusive(size),
+                Mode::Own => Borrow::Owned(size),
+                Mode::Init => Borrow::Out(size),
+            });
+            let kind = match &param.ty {
+                ty if ty.is_view() => {
+                    lower.local(Local::Scalar(USIZE));
+                    let stride = lower.stride(ty);
+                    lower.borrows.pop();
+                    lower.borrows.extend([Borrow::View(stride), Borrow::None]);
+                    RootKind::View
+                }
+                _ if param.is_borrow(db) || param.mode == Mode::Init => RootKind::Borrowed,
+                _ => RootKind::Owned,
+            };
+            let root = lower.root(Label::Var(param.name.clone()), &param.ty, kind);
+            if param.ty.borrows(db) && param.mode != Mode::Init {
+                lower.events.push(Event::ParamLoan(root));
+                if let Some(holder) = lower.roots[root as usize].inner {
+                    lower
+                        .events
+                        .push(Event::PropagateLoans { holder, from: root });
+                }
+            }
+            lower.flow.assigned.insert(lower.vars.len());
+            lower.vars.push(Var {
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                local,
+                root,
+                param: Some(param.mode),
+                borrow: None,
+                needs_field_init: param.mode == Mode::Init,
+            });
+        }
+        lower.is_method = def.name(db).contains('.');
+        lower.memory = if node::takes_memory(db, def) {
+            // `finish` fills in how large it is.
+            lower.borrows.push(Borrow::Exclusive(0));
+            Memory::Param(lower.local(Local::Pointer))
+        } else if node::declares_memory(db, def) {
+            Memory::Declared
+        } else {
+            Memory::None
+        };
+        lower
     }
 
     fn finish(mut self, params: usize) -> Lowered<'db> {

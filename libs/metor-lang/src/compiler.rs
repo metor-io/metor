@@ -11,9 +11,9 @@ use crate::library::{Library, NOX};
 use crate::link::{self, Linked};
 #[cfg(feature = "native")]
 use crate::llvm::{self, Jit, Machine, Object};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Type};
 use crate::syntax::{Error, Head, Span};
-use crate::{check, lower, node, types};
+use crate::{check, describe, lower, node, types};
 
 /// Incremental compiler backed by Salsa.
 #[derive(Clone)]
@@ -52,6 +52,14 @@ impl Default for Compiler {
 pub struct Module<'a> {
     pub wasm: &'a [u8],
     pub manifest: &'a Manifest,
+}
+
+/// A type, as [`Compiler::returned`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Returned {
+    /// How the source writes it.
+    pub name: String,
+    pub ty: Type,
 }
 
 /// Rejects a linked module if any function's stack frame exceeds the WASM stack.
@@ -435,6 +443,26 @@ impl Compiler {
     pub fn compile(&self, name: &str) -> Result<Module<'_>, Vec<Diagnostic>> {
         let file = self.check_module(name)?;
         validate_linked(deep(|| link::link(&self.db, file)))
+    }
+
+    /// The type of what the last `return` in `function` gives, whatever the
+    /// function says it returns. A host that wraps an expression in a function
+    /// needs this to write that function's head.
+    ///
+    /// Returns `None` if there is no such function, or no type because of an
+    /// error, which [`check`](Self::check) reports.
+    pub fn returned(&self, module: &str, function: &str) -> Option<Returned> {
+        let db = &self.db;
+        let file = self.find_file(module)?;
+        let def = *defs(db, file).iter().find(|def| def.name(db) == function)?;
+        if !matches!(def.head(db), Head::Function(head) if head.generics.is_empty()) {
+            return None;
+        }
+        let ty = deep(|| lower::returned(db, Instance::plain(db, def)));
+        (*ty != types::Ty::Error).then(|| Returned {
+            name: ty.display(db),
+            ty: describe::ty(db, ty),
+        })
     }
 
     /// Compiles all `@export` functions across every module into one WebAssembly

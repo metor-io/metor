@@ -78,7 +78,7 @@ mod wasm;
 #[cfg(feature = "native")]
 pub use compiler::NativeError;
 #[cfg(feature = "compiler")]
-pub use compiler::{Compiler, Diagnostic, LibraryError, Module};
+pub use compiler::{Compiler, Diagnostic, LibraryError, Module, Returned};
 
 /// The name and source of `metor.nodes`, a small library of nodes. A host that
 /// offers it passes these to [`Compiler::set_file`], as for any module.

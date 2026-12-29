@@ -173,14 +173,28 @@ impl<'db> Lower<'db> {
                 return self.unpack(targets, all, value.span);
             }
             _ => {
-                let into_slice = SliceOf::new(target).is_some();
-                let lower = |l: &mut Self, ty: &Ty<'db>| match ty {
-                    Ty::Slice(element) if into_slice && is_list(value) => {
-                        l.list_for(value, element)
+                if let Some(slice) = SliceOf::new(target) {
+                    let lower = |l: &mut Self, ty: &Ty<'db>| match ty {
+                        Ty::Slice(element) if is_list(value) => l.list_for(value, element),
+                        _ => l.value_for(value, ty),
+                    };
+                    return self.assign_slice(target, slice, lower, value.span);
+                }
+                let store = |l: &mut Self, place: &Place, ty: &Ty<'db>| {
+                    // Nothing can read a field that `__init__` has not set yet,
+                    // so it can be made where it stays, however big it is.
+                    let unset = l.init_field(target);
+                    if unset.is_some_and(|field| !l.flow.fields.contains(&field))
+                        && l.loops.is_empty()
+                        && !matches!(ty, Ty::None | Ty::Error)
+                        && !ty.borrows(l.db)
+                    {
+                        l.lower_into(value, ty, place);
+                        return None;
                     }
-                    _ => l.value_for(value, ty),
+                    Some(l.value_for(value, ty))
                 };
-                return self.assign_part(target, lower, value.span);
+                return self.assign_place(target, store, value.span);
             }
         };
         let declared = ty.map(|ty| self.type_of(ty));
@@ -259,14 +273,14 @@ impl<'db> Lower<'db> {
             |l, place, target_ty| {
                 let mut left = l.read(target_ty.clone(), place.clone(), None);
                 if op == BinaryOp::Add && left.ty.is_text() {
-                    return l.add_text(left, value, span);
+                    return Some(l.add_text(left, value, span));
                 }
                 let hint = l.other_side(op, target_ty, value);
                 let right = l.after(
                     |l| l.freeze(&mut left),
                     |l| l.value(value, hint.as_ref(), None),
                 );
-                l.binary_values(op, left, right, span, None, None)
+                Some(l.binary_values(op, left, right, span, None, None))
             },
             span,
         );
@@ -415,15 +429,16 @@ impl<'db> Lower<'db> {
     ) {
         match SliceOf::new(target) {
             Some(slice) => self.assign_slice(target, slice, value, span),
-            None => self.assign_place(target, |l, _, ty| value(l, ty), span),
+            None => self.assign_place(target, |l, _, ty| Some(value(l, ty)), span),
         }
     }
 
-    /// Assigns to a field or an element.
+    /// Assigns to a field or an element, unless `value` put it there itself and
+    /// returns `None`.
     fn assign_place(
         &mut self,
         target: &syntax::Expr,
-        value: impl FnOnce(&mut Self, &Place, &Ty<'db>) -> Value<'db>,
+        value: impl FnOnce(&mut Self, &Place, &Ty<'db>) -> Option<Value<'db>>,
         span: Span,
     ) {
         let field = self.init_field(target);
@@ -457,7 +472,10 @@ impl<'db> Lower<'db> {
                 "work out this index first, in its own statement",
             );
         }
-        let from = self.keep(&place, &loc.value.ty, value, span);
+        let from = match value {
+            Some(value) => self.keep(&place, &loc.value.ty, value, span),
+            None => Vec::new(),
+        };
         if let Some(path) = loc.value.path {
             self.events.push(Event::Mutate(path.clone(), target.span));
             self.gain(&path, &from, span);

@@ -31,7 +31,7 @@ Everything in [`samples/`](samples) uses the syntax below. The samples pass stoc
 
 ## Goals and non-goals
 
-- Interactive WASM compiles. metor-expr is the bar: about 0.2 ms for a two-line function and 13 ms for 10,000 synthetic lines.
+- Interactive WASM compiles. metor-expr, which this replaced in the panel, was the bar: about 0.2 ms for a two-line function and 13 ms for 10,000 synthetic lines.
 - C-layout structs shared with Rust.
 - Memory safety without a collector or lifetime annotations.
 - A compiler small enough for a few people to hold in their heads.
@@ -72,7 +72,7 @@ class MessageId:
 - `for i, x in enumerate(xs)` and `for x, y in zip(xs, ys)` work in a `for` only. `zip` ends with the shortest.
 - `type Name = ...` names a type or a size.
 - `==` compares dataclasses, tuples, and arrays part by part, up to 16 elements.
-- A plain class has an `__init__`, which must set every field before it reads one or uses `self`. Without one, only a host can make the class, and nothing can copy it.
+- A plain class has an `__init__`, which must set every field before it reads one or uses `self`. Without one, only a host can make the class, and nothing can copy it. Each field is made where it stays, so an object can be larger than the stack.
 - A field or method whose name starts with `_` is private to the module that has the class.
 - `@staticmethod` makes a function of a class, called as `Quat.identity()`. Calling one on a value is an error.
 - Locals may be reassigned but not change type. `x: f64` alone declares one that gets its value later, on every path that reads it.
@@ -412,7 +412,9 @@ The compiler lays the memory out, so it has a fixed size, and nothing is allocat
 
 ### Systems
 
-metor is such a host. `metor.fsw` is a short module in the dialect, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
+A host that only has an expression can put it in a function. `Compiler::returned` gives the type of what a function returns, whatever it says it returns, which is what the host needs to write that function's head. metor-panel does this for the `=` expressions of its pickers: components become parameters, and calls that remember something, such as `delta(x)`, become methods of a state class that it writes. The compiler knows of neither.
+
+metor is a host with functions of its own. `metor.fsw` is a short module in the dialect, which `metor pack dev` gives to every pack, and all the rules below are checked when the pack loads.
 
 ```python
 from metor.fsw import system
@@ -721,7 +723,7 @@ Our checker may reject more than ty. ty must never reject what we accept. CI sho
 6. **Config.** Strings, lists, a heap, and `metor.config` in Rust. Done when `target.py` gives the same resolved config as today's.
 7. **Bundles.** `metor build` writes them and `metor run` accepts them. This does not depend on the dialect, so it can come at any time.
 
-`Pool`, `Handle`, `list`, and a heap wait until something needs them; milestones 1 to 4 do not. metor-expr stays as it is, and could later become a profile of this compiler without allocation or imports.
+`Pool`, `Handle`, `list`, and a heap wait until something needs them; milestones 1 to 4 do not.
 
 ## Trying it out
 

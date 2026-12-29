@@ -219,3 +219,69 @@ fn values_too_large_for_the_stack_are_refused() {
     let message = &errors[0].message;
     assert!(message.contains("KiB of stack"), "{message}");
 }
+
+/// `__init__` makes each field where it stays, not on the stack first.
+#[test]
+fn a_field_can_be_larger_than_the_stack() {
+    let source = "class Ring[N: int]:
+    items: Array[f64, N]
+    total: f64
+
+    def __init__(self, first: f64) -> None:
+        self.items = zeros()
+        self.items[0] = first
+        self.total = first
+
+class State:
+    small: Ring[Literal[4]]
+    large: Ring[Literal[60000]]
+    again: Ring[Literal[60000]]
+
+    def __init__(self, first: f64) -> None:
+        self.small = Ring[Literal[4]](first)
+        self.large = Ring[Literal[60000]](self.small.total + 1.0)
+        self.again = Ring[Literal[60000]](self.large.items[0] + 1.0)
+
+@export
+def read(s: State, i: usize) -> f64:
+    return s.small.items[0] + s.large.items[i] * 10.0 + s.again.items[i] * 100.0
+";
+    let mut host = common::compile(&[("test", source)], "test");
+    let size = 8 * (4 + 60_000 + 60_000 + 3);
+    let state = host.put(&vec![0xff; size]);
+    let address = Val::I32(state as i32);
+    let first = Val::F64(2.0.into());
+    host.call("test.State.__init__", &[address.clone(), first])
+        .expect("no trap");
+    for (i, value) in [(0, 432.0), (1, 2.0), (59_999, 2.0)] {
+        let result = host.call("read", &[address.clone(), Val::I32(i)]);
+        let found = result.expect("no trap").and_then(|value| value.f64());
+        assert_eq!(found.map(f64::from), Some(value), "{i}");
+    }
+}
+
+/// Only a field that is not set yet is made in place.
+#[test]
+fn making_a_field_again_can_read_the_old_one() {
+    let source = "class Pair:
+    ab: Array[f64, Literal[2]]
+
+    def __init__(self) -> None:
+        self.ab = [1.0, 2.0]
+        self.ab = [self.ab[1], self.ab[0]]
+
+    def swap(self: mut[Self]) -> None:
+        self.ab = [self.ab[1], self.ab[0]]
+
+@export
+def f() -> f64:
+    p = Pair()
+    once = p.ab[0] * 10.0 + p.ab[1]
+    p.swap()
+    return once * 100.0 + p.ab[0] * 10.0 + p.ab[1]
+";
+    let mut host = common::compile(&[("test", source)], "test");
+    assert_eq!(host.f64("f", &[]), 2112.0);
+    let early = source.replacen("[1.0, 2.0]", "[1.0, self.ab[0]]", 1);
+    assert!(!common::errors(&early).is_empty(), "it is not set yet");
+}
