@@ -161,17 +161,7 @@ impl<'db> Lower<'db> {
                 *e = self.once(e.clone());
             }
             Kind::Memory { place, .. } => {
-                for index in &mut place.indices {
-                    index.index = self.once(index.index.clone());
-                    if let Some(len) = &mut index.len {
-                        *len = self.once(len.clone());
-                        self.out.push(Stmt::Assert(expr(
-                            Scalar::Bool,
-                            M::Compare(CompareOp::Lt, index.index.clone(), len.clone()),
-                        )));
-                        index.len = None;
-                    }
-                }
+                self.check_place(place);
             }
             // Its place may be worked out again once the record is there.
             Kind::View(view) => {

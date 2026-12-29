@@ -549,7 +549,13 @@ impl<'db> Lower<'db> {
             return Value::scalar(USIZE_TY, view.len);
         }
         match self.sequence(&value) {
-            Some((_, _, len)) => Value::scalar(USIZE_TY, len),
+            Some((_, mut place, len)) => {
+                // An array's length is known without looking at it.
+                if let Ty::Array(..) = value.ty {
+                    self.check_place(&mut place);
+                }
+                Value::scalar(USIZE_TY, len)
+            }
             None => self.no_operator("len", &value.ty, arg.span),
         }
     }

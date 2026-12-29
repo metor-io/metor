@@ -62,6 +62,10 @@ impl<'db> Lower<'db> {
         if let Some(path) = &value.path {
             self.events.push(Event::Read(path.clone(), subject.span));
         }
+        // No case may look at it.
+        if let Kind::Memory { place, .. } = &mut value.kind {
+            self.check_place(place);
+        }
         let left = self.shapes(&value.ty);
         self.cases(&value, cases, left, span);
     }

@@ -22,10 +22,12 @@ impl<'db> Lower<'db> {
                 let value = self.value(expr, None, None);
                 // Force evaluation of pure-looking scalar expressions that may
                 // trap (e.g., `a // b` or indexed loads) even if their result is unused.
-                if let Kind::Scalar(e) = value.kind
-                    && !matches!(*e.kind, M::Int(_) | M::Float(_) | M::Bool(_))
-                {
-                    let _ = self.once(e);
+                match value.kind {
+                    Kind::Scalar(e) if !matches!(*e.kind, M::Int(_) | M::Float(_) | M::Bool(_)) => {
+                        let _ = self.once(e);
+                    }
+                    Kind::Memory { mut place, .. } => self.check_place(&mut place),
+                    _ => {}
                 }
             }
             StmtKind::Return(value) => {

@@ -1016,8 +1016,10 @@ impl<'db> Lower<'db> {
         match value.kind {
             Kind::Nothing | Kind::View(_) => {}
             Kind::Scalar(expr) => self.out.push(Stmt::Assign(to.clone(), expr)),
-            Kind::Memory { place, .. } => {
-                if place != *to {
+            Kind::Memory { mut place, .. } => {
+                if place == *to {
+                    self.check_place(&mut place);
+                } else {
                     self.copy(to, place.clone(), &ty);
                     self.moved(value.path.as_ref(), place, &ty);
                 }
@@ -1045,6 +1047,18 @@ impl<'db> Lower<'db> {
             from,
             size: self.size(ty).size,
         });
+    }
+
+    /// Checks the indices of `place` now, rather than when it is used, which it
+    /// may never be.
+    fn check_place(&mut self, place: &mut Place) {
+        for index in &mut place.indices {
+            index.index = self.once(index.index.clone());
+            if let Some(len) = index.len.take() {
+                let test = M::Compare(CompareOp::Lt, index.index.clone(), len);
+                self.out.push(Stmt::Assert(expr(Scalar::Bool, test)));
+            }
+        }
     }
 
     /// Notes that what was at `place` moved, if `path` names it.

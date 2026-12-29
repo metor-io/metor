@@ -1188,3 +1188,42 @@ def matrices(a: f64, b: f64) -> bool:
         }
     }
 }
+
+/// An index is checked even where nothing reads what is there.
+#[test]
+fn an_index_that_is_not_used_still_traps() {
+    let head = "
+from dataclasses import dataclass
+from typing import Literal
+
+@derive(Copy)
+@dataclass
+class P:
+    x: i64
+
+@dataclass
+class B:
+    p: P
+    maybe: P | None
+    all: Array[i64, Literal[3]]
+
+def test(i: usize) -> i64:
+    v: FixedList[B, Literal[2]] = [B(P(1), None, [1, 2, 3])]
+";
+    for body in [
+        "v[i].p = v[i].p",
+        "v[i].maybe = v[i].maybe",
+        "v[i].all = v[i].all",
+        "n = len(v[i].all)",
+        "v[i]",
+        "v[i].p",
+        "match v[i]:\n        case B():\n            pass",
+        "v[0].all[i + 2]",
+    ] {
+        let source = format!("{head}    {body}\n    return 1\n");
+        let mut host = compile(&[("test", &source)], "test");
+        let inside = host.call("test", &[Val::I32(0)]).expect(body);
+        assert_eq!(inside.and_then(|value| value.i64()), Some(1), "{body}");
+        assert!(trap(host.call("test", &[Val::I32(1)])), "{body}");
+    }
+}
