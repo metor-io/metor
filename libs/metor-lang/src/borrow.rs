@@ -33,6 +33,8 @@ pub(crate) enum Label {
     Var(String),
     /// What a `for` loop goes over.
     Loop,
+    /// What a `with` entered, until it leaves it.
+    With,
     /// An argument, until its call.
     Argument,
     /// A value built here.
@@ -445,6 +447,11 @@ impl<'db> Checker<'_, 'db> {
                     return error(match &self.roots[*view as usize].label {
                         Label::Var(name) => format!("`{name}` still borrows {lent}"),
                         Label::Loop => format!("the loop borrows {lent}"),
+                        Label::With => format!("the `with` borrows {lent}"),
+                        Label::Temp if self.is_entered(path) => {
+                            "this still borrows what the `with` entered, and `__exit__` changes that"
+                                .into()
+                        }
                         Label::Argument | Label::Temp => {
                             format!("this call already borrows {lent}")
                         }
@@ -455,6 +462,10 @@ impl<'db> Checker<'_, 'db> {
         None
     }
 
+    fn is_entered(&self, path: &Path) -> bool {
+        matches!(self.roots[path.root as usize].label, Label::With)
+    }
+
     fn kind(&self, root: u32) -> RootKind {
         self.roots[root as usize].kind
     }
@@ -462,10 +473,11 @@ impl<'db> Checker<'_, 'db> {
     /// Writes `path` as the source would, in backticks.
     fn display(&self, path: &Path) -> String {
         let root = &self.roots[path.root as usize];
-        let Label::Var(name) = &root.label else {
-            return "a value built here".into();
+        let mut text = match &root.label {
+            Label::Var(name) => name.clone(),
+            Label::With => return "what the `with` entered".into(),
+            _ => return "a value built here".into(),
         };
-        let mut text = name.clone();
         let mut ty = root.ty.clone();
         for field in &path.fields {
             if let Ty::Option(inner) = ty {

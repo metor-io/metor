@@ -65,6 +65,34 @@ class Box:
         self.n *= 3
         return self.n + total(self.items)
 
+    def __enter__(self: mut[Self]) -> Slice[i32]:
+        self.n += 1
+        return self.items
+
+    def __exit__(self: mut[Self], *_: object) -> None:
+        if not self.items.append(self.n):
+            self.items.clear()
+
+@dataclass
+class Desk:
+    count: i32
+    last: i32
+    boxes: Array[Box, Literal[2]]
+
+    def drawer(self: mut[Self], i: i32) -> mut[Box]:
+        self.last += 1
+        if i == 7:
+            return self.boxes[0]
+        one = borrow(self.boxes[usize(i & 1)])
+        return one
+
+    def __enter__(self: mut[Self]) -> new[Box]:
+        return self.boxes[usize(self.count & 1)]
+
+    def __exit__(self: mut[Self], *_: object) -> None:
+        self.last = self.last * 3 + self.boxes[usize(self.count & 1)].n
+        self.count += 1
+
 type Boxes = FixedList[Box, Literal[3]]
 
 def box(n: i32) -> Box:
@@ -72,6 +100,20 @@ def box(n: i32) -> Box:
     b.items.append(n)
     b.items.append(n + 1)
     return b
+
+def desk(n: i32) -> Desk:
+    return Desk(n, 0, [box(n), box(n + 1)])
+
+def fill(d: mut[Desk], n: i32) -> i32:
+    with d as b:
+        b.items = [n, n]
+        b.at = None
+        if n > 3:
+            b.n = n
+            return b.n + total(b.items)
+        b.n = 1
+        with b as v:
+            return total(v)
 
 def trio(a: i32, b: i32, c: i32) -> Trio:
     return [a, b, c]
@@ -233,10 +275,11 @@ enum Type {
     MaybeView,
     Views,
     Reader,
+    Desk,
 }
 
 use Type::{
-    Bool, Boxes, Byte, Event, Float, Int, Maybe, MaybeView, Point, Reader, Trio, View, Views,
+    Bool, Boxes, Byte, Desk, Event, Float, Int, Maybe, MaybeView, Point, Reader, Trio, View, Views,
 };
 
 impl Type {
@@ -257,6 +300,7 @@ impl Type {
             MaybeView => "Slice[i32] | None",
             Views => "Views",
             Reader => "Reader",
+            Desk => "Desk",
         }
     }
 }
@@ -300,6 +344,17 @@ impl Generator {
             }
             return Some(format!("{boxes}[{at}]"));
         }
+        if self.random.chance(30)
+            && let Some(desk) = self.var(Desk)
+        {
+            let at = self.random.below(2);
+            let index = self.known(Int, 50).unwrap_or_else(|| "7".into());
+            return Some(match self.random.below(3) {
+                0 => format!("{desk}.boxes[{at}]"),
+                1 => format!("{desk}.drawer({index})"),
+                _ => format!("{desk}.drawer({at})"),
+            });
+        }
         self.var(Type::Box)
     }
 
@@ -324,6 +379,7 @@ impl Generator {
                 MaybeView => "None".into(),
                 Views => "FixedList()".into(),
                 Reader => format!("Reader(box({n}).view())"),
+                Desk => format!("desk({n})"),
             };
         }
         let d = depth - 1;
@@ -365,6 +421,21 @@ impl Generator {
             },
             (MaybeView, 5, _) => format!("({} if {} else None)", e!(View), e!(Bool)),
             (MaybeView, _, _) => e!(View),
+            (Desk, 0..3, _) => match self.var(Desk) {
+                Some(desk) => format!("copy({desk})"),
+                None => format!("desk({})", e!(Int)),
+            },
+            (Desk, _, _) => format!("desk({})", e!(Int)),
+            (Int, 1, _)
+                if self.random.chance(50) && self.vars.iter().any(|(_, ty)| *ty == Desk) =>
+            {
+                let desk = self.var(Desk).expect("there is one");
+                match self.random.below(3) {
+                    0 => format!("{desk}.last"),
+                    1 => format!("{desk}.count"),
+                    _ => format!("fill({desk}, {})", e!(Int)),
+                }
+            }
             (Views, 0..3, _) => format!("[{}, {}]", e!(View), e!(View)),
             (Views, 3, _) => format!("[{}] * 2", e!(View)),
             (Views, 4..6, _) => match self.var(Views) {
@@ -579,9 +650,76 @@ impl Generator {
         self.vars.push((name, ty));
     }
 
+    /// Enters a desk, and fills in the box that it gives, or enters a box,
+    /// which gives a view of what leaving it changes.
+    fn with(&mut self, indent: usize, depth: usize) {
+        let name = format!("v{}", self.names);
+        self.names += 1;
+        let desk = self.known(Desk, 65);
+        let inner = indent + 1;
+        let Some(of) = desk.clone().or_else(|| self.place()) else {
+            return;
+        };
+        let vars = self.vars.len();
+        self.line(indent, &format!("with {of} as {name}:"));
+        if desk.is_some() {
+            if self.random.chance(30) {
+                self.block(inner, 0, 1);
+            }
+            let first = self.random.below(3);
+            for i in 0..3 {
+                let (field, ty) = [("n", Int), ("items", View), ("at", Maybe)][(first + i) % 3];
+                let value = |l: &mut Self| match ty {
+                    View => format!("copy({}.items)", l.expr(Type::Box, 0)),
+                    _ => l.expr(ty, 1),
+                };
+                let mut set = format!("{name}.{field} = {}", value(self));
+                if self.random.chance(25) {
+                    let test = self.expr(Bool, 1);
+                    self.line(inner, &format!("if {test}:"));
+                    self.line(inner + 1, &set);
+                    self.leave(inner + 1);
+                    self.line(inner, "else:");
+                    set = format!("    {name}.{field} = {}", value(self));
+                }
+                self.line(inner, &set);
+            }
+            self.vars.push((name.clone(), Type::Box));
+        } else {
+            self.vars.push((name.clone(), View));
+        }
+        self.block(inner, depth.saturating_sub(1), 3);
+        self.leave(inner);
+        self.line(inner, "h += 1");
+        self.vars.truncate(vars);
+        // The borrow checker refuses most uses of it from here on.
+        if desk.is_none() && self.random.chance(30) {
+            self.vars.push((name, View));
+        }
+    }
+
+    /// Perhaps leaves a loop, or the function.
+    fn leave(&mut self, indent: usize) {
+        if self.random.chance(25) {
+            let test = self.expr(Bool, 1);
+            self.line(indent, &format!("if {test}:"));
+            let how = match self.loops {
+                0 => 0,
+                _ => self.random.below(3),
+            };
+            let value = self.expr(Int, 1);
+            let how = ["return h + ", "break", "continue"][how];
+            let value = if how.ends_with(' ') { &value } else { "" };
+            self.line(indent + 1, &format!("{how}{value}"));
+        }
+    }
+
     fn stmt(&mut self, indent: usize, depth: usize) {
         if self.random.chance(6) {
             return self.borrow(indent);
+        }
+        if depth > 0 && self.random.chance(9) {
+            return self.with(indent, depth);
         }
         let types = [
             Int,
@@ -603,6 +741,8 @@ impl Generator {
             Views,
             Reader,
             Reader,
+            Desk,
+            Desk,
         ];
         let ty = types[self.random.below(types.len())];
         match self.random.below(if depth == 0 { 14 } else { 19 }) {
@@ -835,6 +975,7 @@ fn generate(seed: u64) -> String {
             Event => format!("size({name})"),
             Maybe => format!("look({name})"),
             Boxes => format!("i32(len({name}))"),
+            Desk => format!("{name}.last + {name}.boxes[0].n + total({name}.boxes[1].items)"),
             Bool => format!("(1 if {name} else 2)"),
             _ => format!("i32({name})"),
         };
@@ -896,6 +1037,7 @@ fn repair(source: &str) -> String {
             let about_name = error.message.contains("nothing is named `v")
                 || error.message.contains("is not defined")
                 || error.message.contains("may not have a value")
+                || error.message.contains("is not set yet")
                 // A constant index into a view of an array.
                 || error.message.contains("is past the end");
             assert!(

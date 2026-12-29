@@ -219,6 +219,10 @@ class Own(Mode):
     pass
 
 
+class New(Mode):
+    pass
+
+
 def clone(value):
     """`copy(value)`."""
     if isinstance(value, FixedList):
@@ -226,7 +230,7 @@ def clone(value):
         result.item, result.room = value.item, value.room
         return result
     if isinstance(value, Array):
-        result = Array(value)
+        result = Array(clone(item) for item in value)
         result.item = value.item
         return result
     if hasattr(value, "fields"):
@@ -254,7 +258,7 @@ def convert(ty, value):
         if len(members) == 1:
             return convert(members[0], value)
         return used(value)
-    if origin is Mut:
+    if origin in (Mut, New):
         return value
     if origin is Own:
         return convert(args[0], value)
@@ -421,7 +425,7 @@ class Rewrite(ast.NodeTransformer):
 
 
 NAMES = INTS | {
-    "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "mut": Mut, "own": Own,
+    "f32": f32, "f64": float, "Slice": Slice, "FixedList": FixedList, "mut": Mut, "own": Own, "new": New,
     "Copy": Copy, "derive": derive, "dataclass": dataclass, "copy": clone, "used": used,
     "convert": convert, "divide": divide, "floored": floored, "sqrt": sqrt,
     "Array": Array, "listed": listed, "repeated": lambda item, times: Literal([item] * times),

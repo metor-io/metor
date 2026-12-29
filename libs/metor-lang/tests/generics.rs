@@ -255,7 +255,7 @@ fn bad_calls_are_refused() {
         ("total(v, v[0], n)", "expected `f64`, found `i32`"),
         (
             "poke(n)",
-            "in `poke[T=i32]`: a `mut` parameter holds fields or elements; return a new value instead",
+            "in `poke[T=i32]`: a `mut` holds fields or elements; return a new value instead",
         ),
     ] {
         let source = format!(

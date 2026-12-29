@@ -78,7 +78,8 @@ pub fn exported(source: &str) -> String {
             .strip_prefix("def ")
             .and_then(|rest| rest.split('(').next());
         let decorated = lines.last().is_some_and(|line| line.starts_with('@'));
-        if head.is_some_and(|name| !name.contains('[')) && !decorated {
+        let lends = line.contains("-> mut[");
+        if head.is_some_and(|name| !name.contains('[')) && !decorated && !lends {
             lines.pop_if(|line| line.is_empty());
             lines.push("@export".into());
         }

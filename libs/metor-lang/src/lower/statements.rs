@@ -50,10 +50,14 @@ impl<'db> Lower<'db> {
             StmtKind::While { test, body } => self.stmt_while(test, body),
             StmtKind::For { target, iter, body } => self.stmt_for(target, iter, body),
             StmtKind::Match { subject, cases } => self.stmt_match(subject, cases, stmt.span),
+            StmtKind::With { value, name, body } => {
+                self.stmt_with(value, name.as_ref(), body, stmt.span);
+            }
             StmtKind::Break | StmtKind::Continue if self.loops.is_empty() => {
                 self.error(stmt.span, "not inside a loop");
             }
             StmtKind::Break => {
+                self.leave(self.loops.len(), stmt.span);
                 let end = self.loops.pop().expect("checked by the guard");
                 self.loops.push(end.join(self.flow.clone()));
                 self.out.push(Stmt::Break);
@@ -61,6 +65,7 @@ impl<'db> Lower<'db> {
                 self.flow.reachable = false;
             }
             StmtKind::Continue => {
+                self.leave(self.loops.len(), stmt.span);
                 self.out.push(Stmt::Continue);
                 self.events.push(Event::Continue);
                 self.flow.reachable = false;
@@ -108,6 +113,7 @@ impl<'db> Lower<'db> {
         self.check_init(span);
         let returns = self.returns.clone();
         let Some(value) = value else {
+            self.leave(0, span);
             if !matches!(returns, Ty::None | Ty::Option(_) | Ty::Error) {
                 self.mismatch(span, &returns, &Ty::None);
             } else if let Ty::Option(_) = returns {
@@ -115,6 +121,13 @@ impl<'db> Lower<'db> {
             }
             return self.out.push(Stmt::Return(None));
         };
+        if self.lends.is_some() {
+            if let Some(from) = self.lend_result_of(value, &returns) {
+                self.leave(0, span);
+                self.give(&[from], value.span);
+            }
+            return self.out.push(Stmt::Return(None));
+        }
         let result = if returns == Ty::None {
             let value_ty = self.value(value, None, None).ty;
             if value_ty != Ty::None {
@@ -122,12 +135,23 @@ impl<'db> Lower<'db> {
             }
             None
         } else if self.scalar_of(&returns).is_some() {
-            Some(self.scalar(value, &returns))
+            let result = self.scalar(value, &returns);
+            // Leaving a `with` could change what this reads.
+            Some(match self.scopes.is_empty() {
+                true => result,
+                false => self.once(result),
+            })
+        } else if returns.borrows(self.db) {
+            let from = self.keep_expr(value, &returns, &Place::local(0));
+            self.leave(0, span);
+            // After that, so that it cannot change what this looks at.
+            self.give(&from, value.span);
+            return self.out.push(Stmt::Return(None));
         } else {
-            // This also gives what it borrows, if it does.
             self.lower_into(value, &returns, &Place::local(0));
             None
         };
+        self.leave(0, span);
         self.out.push(Stmt::Return(result));
     }
 
@@ -306,7 +330,12 @@ impl<'db> Lower<'db> {
             self.flow.fields.remove(&field);
         }
         if self.effects != effects {
-            self.error(target.span, "call this first, in its own statement");
+            let root = loc.value.path.as_ref().map(|path| path.root);
+            let message = match root.is_some_and(|root| self.lent.contains(&root)) {
+                true => "call this first, as in `x = borrow(..)`",
+                false => "call this first, in its own statement",
+            };
+            self.error(target.span, message);
         }
         if let Some(reason) = self.refusal(&loc) {
             self.error(target.span, reason);
@@ -476,27 +505,56 @@ impl<'db> Lower<'db> {
                 return;
             }
             None => {
-                let local = self.local(Local::Pointer);
-                let root = self.root(Label::Var(name.into()), &ty, RootKind::View);
-                self.flow.assigned.insert(self.vars.len());
-                self.vars.push(Var {
-                    name: name.into(),
-                    ty: ty.clone(),
-                    local,
-                    root,
-                    param: None,
-                    borrow,
-                });
-                (local, root)
+                self.new_borrow(name, ty, place, from, borrow);
+                return;
             }
         };
+        self.point(local, root, &ty, place, from, borrow.is_some());
+    }
+
+    /// Makes a variable that is a borrow, and returns its index.
+    pub(super) fn new_borrow(
+        &mut self,
+        name: &str,
+        ty: Ty<'db>,
+        place: Place,
+        from: u32,
+        borrow: Option<Span>,
+    ) -> usize {
+        let local = self.local(Local::Pointer);
+        let root = self.root(Label::Var(name.into()), &ty, RootKind::View);
+        let var = self.vars.len();
+        self.flow.assigned.insert(var);
+        self.point(local, root, &ty, place, from, borrow.is_some());
+        self.vars.push(Var {
+            name: name.into(),
+            ty,
+            local,
+            root,
+            param: None,
+            borrow,
+            filled: false,
+        });
+        var
+    }
+
+    /// Makes `local` point at the `ty` at `place`, which `from` looks at.
+    fn point(
+        &mut self,
+        local: u32,
+        root: u32,
+        ty: &Ty<'db>,
+        place: Place,
+        from: u32,
+        mutable: bool,
+    ) {
         self.hold(root, &[from]);
-        let size = self.size(&ty).size;
+        let size = self.size(ty).size;
         self.out.push(Stmt::Point {
             to: local,
             address: expr(Scalar::Address, M::Address(place)),
         });
-        if borrow.is_some() {
+        if mutable {
             let note = Note::Exclusive { to: local, size };
             self.out.push(Stmt::Note(note));
         }
@@ -598,6 +656,7 @@ impl<'db> Lower<'db> {
             root,
             param: None,
             borrow: None,
+            filled: false,
         });
     }
 
@@ -619,11 +678,13 @@ impl<'db> Lower<'db> {
             root,
             param: None,
             borrow: None,
+            filled: false,
         });
     }
 
-    /// The field that `target` is, if it is one of `self` in `__init__`.
-    pub(super) fn init_field(&self, target: &syntax::Expr) -> Option<usize> {
+    /// The variable and field that `target` is, if the variable started without
+    /// its fields.
+    pub(super) fn init_field(&self, target: &syntax::Expr) -> Option<(usize, usize)> {
         let ExprKind::Attr(base, field) = &target.kind else {
             return None;
         };
@@ -631,26 +692,33 @@ impl<'db> Lower<'db> {
             return None;
         };
         let mut vars = self.vars.iter();
-        let var = vars.find(|var| var.param == Some(Mode::Init) && var.name == *name)?;
-        let Ty::Struct(def) = var.ty else {
+        let var = vars.position(|var| var.filled && var.name == *name)?;
+        let Ty::Struct(def) = self.vars[var].ty else {
             return None;
         };
-        class(self.db, def).field(field)
+        Some((var, class(self.db, def).field(field)?))
     }
 
     /// Reports a field that `__init__` has not set, if it can end here.
     pub(super) fn check_init(&mut self, span: Span) {
         let mut vars = self.vars.iter();
-        let init = vars.find(|var| var.param == Some(Mode::Init));
-        let Some(Ty::Struct(def)) = init.map(|var| &var.ty) else {
+        if let Some(init) = vars.position(|var| var.param == Some(Mode::Init)) {
+            self.check_filled(init, span);
+        }
+    }
+
+    /// Reports a field of `var` that is not set, if there is one.
+    pub(super) fn check_filled(&mut self, var: usize, span: Span) {
+        let Ty::Struct(def) = self.vars[var].ty else {
             return;
         };
-        let fields = &class(self.db, *def).fields;
-        let unset = (0..fields.len()).find(|field| !self.flow.fields.contains(field));
+        let fields = &class(self.db, def).fields;
+        let unset = (0..fields.len()).find(|field| !self.flow.fields.contains(&(var, *field)));
         if self.flow.reachable
             && let Some(field) = unset
         {
-            let message = format!("`self.{}` is not set yet", fields[field].name);
+            let name = &self.vars[var].name;
+            let message = format!("`{name}.{}` is not set yet", fields[field].name);
             self.error(span, message);
         }
     }

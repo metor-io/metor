@@ -5,11 +5,11 @@ use super::text::BYTES_METHODS;
 use super::{Kind, Loc, Lower, M, Mark, USIZE, VIEW_LEN, Value, View, expr, payload};
 use crate::borrow::{Event, Label, Moved, Path, RootKind};
 use crate::db::{Def, GenericArg, Instance, math_name, resolve};
-use crate::mir::{Arg, Callee, Local, Place, Scalar, Stmt};
+use crate::mir::{Arg, Callee, Local, Note, Place, Scalar, Stmt};
 use crate::syntax::{self, ClassKind, ExprKind, Head, Span};
 use crate::types::{
-    Dim, F64, Int, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused, read_type,
-    signature, static_of,
+    Dim, F64, Field, Int, Lends, Mode, Param, Ty, class, init, is_quat, layout, method_of, misused,
+    read_type, signature, static_of,
 };
 
 /// What a call binds arguments to: a parameter or a field.
@@ -24,6 +24,8 @@ struct Slot<'a> {
 struct Call<'a, 'db> {
     name: &'db str,
     returns: &'a Ty<'db>,
+    /// Lends what it returns, which can then only be in a `mut` argument.
+    lends: bool,
     /// Has a `mut` parameter.
     changes: bool,
     /// Each argument, where it was lowered, and its type if it is a place that
@@ -291,25 +293,15 @@ impl<'db> Lower<'db> {
             }
             Ty::Struct(of) => {
                 let of = *of;
-                match method_of(self.db, of, name) {
-                    Some(_) if name == "__init__" => {
-                        self.error(span, "only making a value calls `__init__`")
-                    }
-                    Some((def, owner)) if is_static(self.db, def) => {
-                        let class = owner.def(self.db).name(self.db);
-                        let message = format!("this has no `self`; write `{class}.{name}(..)`");
-                        self.error(span, message)
-                    }
-                    Some((def, owner)) => {
-                        self.check_private(owner, name, span);
-                        // Its base is at its start.
-                        let mut receiver = receiver;
-                        receiver.value.ty = Ty::Struct(owner);
-                        let receiver = Some((receiver, base.span, before));
-                        self.invoke(def, owner.args(self.db), receiver, args, span, want, to)
-                    }
-                    None => self.no_attribute(&receiver.value.ty.clone(), name, span),
-                }
+                self.call_method(
+                    (receiver, base.span, before),
+                    of,
+                    name,
+                    args,
+                    span,
+                    want,
+                    to,
+                )
             }
             Ty::FixedList(..) => self.list_method(receiver, base.span, name, args, span),
             Ty::Int(_) | Ty::Float(_)
@@ -365,11 +357,15 @@ impl<'db> Lower<'db> {
             return Value::error();
         };
         let sig = signature(self.db, instance);
+        if sig.lends == Some(Lends::New) && !std::mem::take(&mut self.entering) {
+            return self.error(span, "only a `with` can fill in what this returns");
+        }
         let name = def.name(self.db);
         let name = name.split_once('.').map_or(name, |(_, method)| method);
         let mut call = Call {
             name,
             returns: &sig.returns,
+            lends: sig.lends.is_some(),
             changes: can_change(&sig.params),
             passed: Vec::new(),
             mutable: Vec::new(),
@@ -424,6 +420,9 @@ impl<'db> Lower<'db> {
             let len = Place::local(view.at.local + 1);
             self.out
                 .push(Stmt::Assign(len, load(USIZE, place.at(VIEW_LEN))));
+            if let (Some(lends), Ty::Slice(ty)) = (sig.lends, &ty) {
+                return self.lent_place((**ty).clone(), view.at, &call.from, lends);
+            }
             self.hold(view.root, &call.from);
             return Value {
                 ty,
@@ -435,6 +434,54 @@ impl<'db> Lower<'db> {
             return self.read(ty, place, None);
         }
         self.made(ty, place, &call.from, span)
+    }
+
+    /// The `ty` that a call lent, which is where `at` points.
+    fn lent_place(&mut self, ty: Ty<'db>, at: Place, from: &[u32], lends: Lends) -> Value<'db> {
+        let root = self.root(Label::Temp, &ty, RootKind::View);
+        self.hold(root, from);
+        self.lent.insert(root);
+        let size = self.size(&ty).size;
+        let to = at.local;
+        self.out.push(Stmt::Note(Note::Exclusive { to, size }));
+        if lends == Lends::New {
+            // Whatever it had is gone.
+            let at = at.clone();
+            self.out.push(Stmt::Note(Note::Moved { at, size }));
+        }
+        Value::memory(ty, at, Some(Path::root(root)))
+    }
+
+    /// Calls a method of `of` on `receiver`, which is one.
+    #[expect(clippy::too_many_arguments, reason = "what a call is made of")]
+    pub(super) fn call_method(
+        &mut self,
+        (mut receiver, at, before): (Loc<'db>, Span, usize),
+        of: Instance<'db>,
+        name: &str,
+        args: &[syntax::Arg],
+        span: Span,
+        want: Option<&Ty<'db>>,
+        to: Option<(&Place, &Ty<'db>)>,
+    ) -> Value<'db> {
+        match method_of(self.db, of, name) {
+            Some(_) if name == "__init__" => {
+                self.error(span, "only making a value calls `__init__`")
+            }
+            Some((def, owner)) if is_static(self.db, def) => {
+                let class = owner.def(self.db).name(self.db);
+                let message = format!("this has no `self`; write `{class}.{name}(..)`");
+                self.error(span, message)
+            }
+            Some((def, owner)) => {
+                self.check_private(owner, name, span);
+                // Its base is at its start.
+                receiver.value.ty = Ty::Struct(owner);
+                let receiver = Some((receiver, at, before));
+                self.invoke(def, owner.args(self.db), receiver, args, span, want, to)
+            }
+            None => self.no_attribute(&receiver.value.ty.clone(), name, span),
+        }
     }
 
     /// Lowers a call's arguments after `self`, evaluating explicit arguments in
@@ -580,6 +627,9 @@ impl<'db> Lower<'db> {
         call.passed.push((at, self.mark(), None));
         call.passed.push((Arg::Value(view.len), self.mark(), None));
         call.holders.push(view.root);
+        if call.lends {
+            return;
+        }
         // It looks at as many of these as an array of any size would have.
         let run = match ty {
             Ty::Slice(element) => element.clone(),
@@ -669,7 +719,11 @@ impl<'db> Lower<'db> {
             self.hold(inner, &[self.within(path.root)]);
         }
         call.holders.push(holder);
-        self.lend_result(call, holder, &value.ty);
+        match (call.lends, mutable) {
+            (true, true) => call.from.push(holder),
+            (true, false) => {}
+            (false, _) => self.lend_result(call, holder, &value.ty),
+        }
         if mutable {
             call.mutable.push((holder, path, span));
         } else {
@@ -839,21 +893,11 @@ impl<'db> Lower<'db> {
             let to = to.at(layout.offsets[idx]);
             from.extend(self.keep_expr(arg, &field.ty, &to));
         }
-        let slots = slots.iter().zip(&class.fields);
-        for (((slot, field), bound), offset) in slots.zip(bound).zip(&layout.offsets) {
+        for ((field, bound), offset) in class.fields.iter().zip(bound).zip(&layout.offsets) {
             if bound.is_some() {
                 continue;
             }
-            let to = to.at(*offset);
-            if let Some(default) = slot.default {
-                let def = field.owner.def(self.db);
-                self.expand(def, |l| {
-                    l.elsewhere(def.file(l.db), |l| {
-                        l.generics = field.owner.names(l.db);
-                        l.lower_into(default, &field.ty, &to);
-                    });
-                });
-            }
+            self.fill_default(field, &to.at(*offset));
         }
         for &(offset, size) in &layout.padding {
             self.out.push(Stmt::Zero {
@@ -862,6 +906,21 @@ impl<'db> Lower<'db> {
             });
         }
         from
+    }
+
+    /// Writes a field's default to `to`, if it has one.
+    pub(super) fn fill_default(&mut self, field: &Field<'db>, to: &Place) -> bool {
+        let Some(default) = &field.default else {
+            return false;
+        };
+        let def = field.owner.def(self.db);
+        self.expand(def, |l| {
+            l.elsewhere(def.file(l.db), |l| {
+                l.generics = field.owner.names(l.db);
+                l.lower_into(default, &field.ty, to);
+            });
+        });
+        true
     }
 
     /// Builds a class by calling its `__init__`.
@@ -883,6 +942,7 @@ impl<'db> Lower<'db> {
         let mut call = Call {
             name: class.def(self.db).name(self.db),
             returns: &made,
+            lends: false,
             changes: can_change(&sig.params),
             passed: vec![(Arg::Address(to.clone()), self.mark(), None)],
             mutable: Vec::new(),

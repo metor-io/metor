@@ -263,6 +263,8 @@ log.info("mode changed", to=mode.mode)
 | `x: own[T]` | The callee takes `x` |
 | `-> T` | The caller owns the result |
 | `-> Slice[T]` | A view into some borrowed argument. `-> ref[T]` will be the same for one value |
+| `-> mut[T]` | A part of a `mut` argument, which the caller can change |
+| `-> new[T]` | A place for a `T` that the caller has to fill in. Only `__enter__` returns one |
 
 A method says the same of `self`, which is a read-only borrow without a type:
 
@@ -274,7 +276,7 @@ def push(self: mut[Self], data: Slice[u8]) -> bool: ...  # exclusive borrow
 def finish(self: own[Self]) -> Report: ...      # takes `self`
 ```
 
-`mut`, `own`, and `ref` are lowercase because they say how a value is passed, and are no types of their own. `Self` is a builtin. The `self` of `__init__` has no type either: it always writes to it.
+`mut`, `own`, `new`, and `ref` are lowercase because they say how a value is passed, and are no types of their own. `Self` is a builtin. The `self` of `__init__` has no type either: it always writes to it.
 
 `b = a` moves unless the type is `Copy`; using `a` afterwards is an error. Only whole values move: `b = a.part` is an error that suggests `copy(..)`. `copy(a)` copies explicitly. Values are dropped at the end of their scope.
 
@@ -297,6 +299,46 @@ f.taps.append(x)
 - `f` cannot be assigned as a whole, returned, or stored, and `x = f` copies or is refused. `f = borrow(..)` can lend it something else of the same type.
 - What `f` holds can borrow only what it did already, as with a `mut` parameter.
 - Scalars, optionals, and slices cannot be borrowed so. It is not spelled `mut(x)` because ty cannot see one name as a type and a function, and gave `f` no type.
+
+A function can lend a part of what it was lent, by returning a `mut[T]`:
+
+```python
+def pick(self: mut[Self], i: usize) -> mut[Filter]:
+    return self.filters[i]
+
+bank.pick(2).taps.append(x)
+f = borrow(bank.pick(i))
+f.gain = 2.0
+```
+
+- The result borrows every `mut` argument until it is last used, whatever their types.
+- `bank.pick(i).gain = 2.0` is refused, because Python would call `pick` after working out the value. Use `borrow` first.
+- `return` takes something with a name, or a part of it, that outlives the call. `f = bank.pick(i)` copies or is refused.
+- What a host calls cannot return one, because the host would not know how long it lasts.
+
+### `with`
+
+Any class with `__enter__` and `__exit__` can be in a `with`:
+
+```python
+class Table:
+    def __enter__(self: mut[Self]) -> new[Row]:
+        return self.rows[self.count]
+
+    def __exit__(self: mut[Self], *_: object) -> None:
+        self.count += 1
+
+with table as row:
+    row.x = 1.0
+    row.y = row.x * 2.0
+```
+
+- The `with` borrows `table` until the end of the block, and a value that has no name lives as long. If neither method takes `mut[Self]`, that borrow is read-only. Neither can take `own[Self]`.
+- What `as` names is whatever `__enter__` returns. If that is a `mut[T]` or a `new[T]`, the name ends with the block, and another `with` can then use it for something else.
+- A `new[T]` starts with only the fields that have a default. Reading another before it is set is an error, as in `__init__`, and so is any way out of the block that leaves one unset. `T` is a class without an `__init__` of its own.
+- `__exit__` runs at the end of the block, and at a `return`, `break`, or `continue` that leaves it. What is returned is worked out first, and cannot borrow something that `__exit__` changes. A trap ends the whole system, so nothing runs.
+- `__exit__` takes `*_: object`, because Python passes it three arguments and ty checks that. There are no exceptions here, so nothing can use them. It returns nothing.
+- `with a as x, b as y:` is one inside the other.
 
 A `Slice` or a `str` can be stored: in a class, a list, an array, a tuple, or an optional, and in any of those inside another. Whatever holds one borrows what it does, for as long as it is used:
 
@@ -386,12 +428,16 @@ def detumble(
       *,
       sensors: Sensors,
   ) -> None:
-      estimate.write(AttitudeEstimate(...))
+      with estimate.frame() as o:
+          o.q = state.q
+          o.rate = sensors.gyro - state.bias
       if state.n % 100 == 0:
           health.write(NavHealth(...))
   ```
 
-  Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. `write` copies the frame, and returns `False` if there was no room, which the host also counts and logs. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `mut[Output[..]]` as well.
+  `frame` gives a place for a frame, which is published if the block ends or returns. Every field without a default has to be set by then, and one field can use another. `write` publishes a whole frame, which it copies. Both are ordinary code in `metor.fsw`.
+
+  Each output publishes at its own rate. `Output[T, Literal[8]]` holds 8 frames per step, and `Output[T]` one. If there is no room, the frame is dropped, which the host counts and logs. `write` then returns `False`, and a `with` still runs its block, which fills in a spare frame. So each output takes memory for one more than it holds. Frames go out when the step ends, so a step that traps publishes none. Unlike Rust, what it wrote before the trap is lost too. A function can take a `mut[Output[..]]` as well.
 - A `Frame` starts with a `timestamp`, which is `Timestamp.MIN` unless the system gives another. metor replaces that with the time of the cycle when it publishes the frame. The compiler adds named, zeroed padding. metor refuses a frame that holds what others could not read, such as a `usize` or an optional value.
 
 ### Wiring
@@ -507,6 +553,8 @@ A new compiler parses the prelude first, which is about 0.05 ms of each cold tim
 Lowering records what a function does to each variable and field, in order: reads, changes, moves, and loans. `borrow.rs` turns that record into a control-flow graph and runs liveness backward and loans and moves forward. It is about 500 lines, against an estimate of 1,500–3,000, because there are no regions to infer: a variable has one set of loans, whatever its type.
 
 What a parameter borrowed before the call is a loan too, which names only the parameter. Storing something through a `mut` parameter is allowed if every loan of it is that parameter's own. A view of a list of text has two sets, one with the list and one with only what the text borrows, so that an element does not keep the list lent.
+
+A `with` needs no rules of its own. What it entered is a variable without a name that borrows the value, so a use of the value in the block conflicts with `__exit__`, which comes later. A `mut[T]` result is passed as a slice of one, so neither backend knows of it.
 
 It tracks fields but not elements, so lending `xs[0]` lends all of `xs`. A function with no loans or moves skips it.
 

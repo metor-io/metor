@@ -209,6 +209,12 @@ pub(crate) enum StmtKind {
         subject: Expr,
         cases: Vec<Case>,
     },
+    /// `with value as name:`
+    With {
+        value: Expr,
+        name: Option<(String, Span)>,
+        body: Vec<Stmt>,
+    },
     Break,
     Continue,
 }
@@ -647,7 +653,7 @@ impl Lower {
             }
             match (name_of(&decorator.expression).as_str(), method) {
                 ("staticmethod", true) => receiver = None,
-                (name @ ("mut" | "own"), _) => {
+                (name @ ("mut" | "own" | "new"), _) => {
                     let message = format!("not a decorator; write `self: {name}[Self]`");
                     self.error(decorator, message);
                 }
@@ -686,8 +692,18 @@ impl Lower {
             inherited = 0;
         }
         let p = &f.parameters;
+        let is_exit = method && f.name.as_str() == "__exit__";
         for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
-            self.error(&**extra, "`*args` and `**kwargs` are not supported");
+            let note = extra.annotation.as_deref();
+            let ignored = extra.name.as_str() == "_"
+                && matches!(note, Some(ast::Expr::Name(name)) if name.id.as_str() == "object")
+                && p.kwarg.is_none();
+            match is_exit {
+                // Python passes three arguments about an exception.
+                true if ignored => {}
+                true => self.error(&**extra, "`__exit__` takes `self` and `*_: object`"),
+                false => self.error(&**extra, "`*args` and `**kwargs` are not supported"),
+            }
         }
         let posonly = p.posonlyargs.iter().map(|p| (p, true, false));
         let regular = p.args.iter().map(|p| (p, false, false));
@@ -983,6 +999,10 @@ impl Lower {
                     .map_while(|case| self.deeper(case).then(|| self.case(case)))
                     .collect(),
             },
+            ast::Stmt::With(w) if !w.is_async => {
+                let mut all = self.with(&w.items, &w.body, stmt);
+                return all.pop();
+            }
             ast::Stmt::Raise(_) | ast::Stmt::Try(_) => {
                 return self.refuse(stmt, "there are no exceptions; return a union instead");
             }
@@ -997,6 +1017,31 @@ impl Lower {
     fn refuse(&mut self, stmt: &ast::Stmt, message: &str) -> Option<Stmt> {
         self.error(stmt, message);
         None
+    }
+
+    /// Reads `with a as x, b as y:` as one inside the other.
+    fn with(&mut self, items: &[ast::WithItem], body: &[ast::Stmt], stmt: &ast::Stmt) -> Vec<Stmt> {
+        let [item, rest @ ..] = items else {
+            return self.body(body);
+        };
+        // `stmt` restores the depth.
+        if !self.deeper(item) {
+            return Vec::new();
+        }
+        let value = self.expr(&item.context_expr);
+        let name = match item.optional_vars.as_deref() {
+            Some(ast::Expr::Name(name)) => Some((name.id.to_string(), self.span(name))),
+            Some(other) => {
+                self.error(other, "a `with` gives its value one name");
+                None
+            }
+            None => None,
+        };
+        let body = self.with(rest, body, stmt);
+        vec![Stmt {
+            span: self.span(stmt),
+            kind: StmtKind::With { value, name, body },
+        }]
     }
 
     fn elifs(&mut self, clauses: &[ast::ElifElseClause]) -> Vec<Stmt> {

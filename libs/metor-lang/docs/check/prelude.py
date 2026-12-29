@@ -137,6 +137,7 @@ def cross(a, b):
 
 type mut[T] = Annotated[T, "mut"]
 type own[T] = Annotated[T, "own"]
+type new[T] = Annotated[T, "new"]
 type ref[T] = Annotated[T, "ref"]
 
 NAMES = {
@@ -147,6 +148,7 @@ NAMES = {
     "f64": float,
     "mut": mut,
     "own": own,
+    "new": new,
     "ref": ref,
     "Self": Self,
     "Copy": object(),

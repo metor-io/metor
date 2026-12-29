@@ -157,6 +157,7 @@ def clamp[T, *S](x: Array[T, *S], lo: Array[T, *S] | T, hi: Array[T, *S] | T, /)
 
 type mut[T] = Annotated[T, "mut"]
 type own[T] = Annotated[T, "own"]
+type new[T] = Annotated[T, "new"]
 type ref[T] = Annotated[T, "ref"]
 
 class Copy: ...

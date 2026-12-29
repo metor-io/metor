@@ -2,7 +2,7 @@
 
 use salsa::{Database, SalsaValue};
 
-use crate::db::{Def, GenericArg, Instance, Project, SourceFile, generics, resolve};
+use crate::db::{Def, GenericArg, Instance, Project, SourceFile, export, generics, resolve};
 use crate::mir::Scalar;
 use crate::syntax::{BinaryOp, Bound, ClassKind, Error, Expr, ExprKind, Head, Receiver, Span};
 
@@ -393,10 +393,20 @@ impl<'db> Param<'db> {
     }
 }
 
+/// How a function lends what it returns, if that is a `mut[T]` or a `new[T]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) enum Lends {
+    Mut,
+    /// Whoever calls it has to set each field.
+    New,
+}
+
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Signature<'db> {
     pub params: Vec<Param<'db>>,
+    /// If it lends a `T`, a `Slice[T]` of that one.
     pub returns: Ty<'db>,
+    pub lends: Option<Lends>,
     pub errors: Vec<Error>,
 }
 
@@ -682,10 +692,9 @@ impl<'db> Reader<'_, 'db> {
                 }
                 Ty::Tuple(all)
             }
-            ("mut" | "own", _) => {
-                let message = format!("only a parameter can be `{name}`");
-                self.error(span, message)
-            }
+            ("mut", _) => self.error(span, "only a parameter or a result can be `mut`"),
+            ("own", _) => self.error(span, "only a parameter can be `own`"),
+            ("new", _) => self.error(span, "only what `__enter__` returns can be `new`"),
             ("ref" | "Pool" | "Handle" | "list", _) => {
                 self.error(span, format!("`{name}` is not supported yet"))
             }
@@ -822,21 +831,55 @@ impl<'db> Reader<'_, 'db> {
             ExprKind::Index(base, inner) if is_name(base, "own") => (&**inner, Mode::Own),
             _ => return (self.ty(expr), Mode::Read),
         };
-        let ty = match self.ty(inner) {
-            Ty::Option(_) => self.error(expr.span, "this cannot be optional yet"),
+        let ty = self.ty(inner);
+        (self.lendable(ty, mode == Mode::Mut, expr.span), mode)
+    }
+
+    /// Reports a `ty` that cannot be in a `mut` or an `own`.
+    fn lendable(&mut self, ty: Ty<'db>, is_mut: bool, span: Span) -> Ty<'db> {
+        match ty {
+            Ty::Option(_) => self.error(span, "this cannot be optional yet"),
             ty if ty.is_view() => {
                 let ty = ty.display(self.db);
-                self.error(expr.span, format!("a `{ty}` is always a read-only borrow"))
+                self.error(span, format!("a `{ty}` is always a read-only borrow"))
             }
-            ty if ty.is_scalar() && mode == Mode::Mut => {
-                let message =
-                    "a `mut` parameter holds fields or elements; return a new value instead";
-                self.error(expr.span, message)
+            ty if ty.is_scalar() && is_mut => {
+                let message = "a `mut` holds fields or elements; return a new value instead";
+                self.error(span, message)
             }
             ty => ty,
-        };
-        (ty, mode)
+        }
     }
+
+    /// Reads what a function returns, and `mut` or `new` around it.
+    fn returns(&mut self, expr: &Expr, def: Def<'db>) -> (Ty<'db>, Option<Lends>) {
+        let (inner, lends) = match &expr.kind {
+            ExprKind::Index(base, inner) if is_name(base, "mut") => (inner, Lends::Mut),
+            ExprKind::Index(base, inner)
+                if is_name(base, "new") && is_method_named(self.db, def, "__enter__") =>
+            {
+                (inner, Lends::New)
+            }
+            _ => return (self.ty(expr), None),
+        };
+        let ty = self.ty(inner);
+        let ty = self.lendable(ty, true, expr.span);
+        let is_external = matches!(def.head(self.db), Head::Function(f) if f.external.is_some());
+        if export(self.db, def).is_some() || is_external {
+            let message = "what a host calls cannot lend its result; return a value";
+            return (self.error(expr.span, message), None);
+        }
+        match ty {
+            Ty::Error | Ty::None => (Ty::Error, None),
+            ty => (Ty::Slice(Box::new(ty)), Some(lends)),
+        }
+    }
+}
+
+/// Whether `def` is a method of this name.
+fn is_method_named(db: &dyn Database, def: Def, name: &str) -> bool {
+    let method = def.name(db).split_once('.');
+    method.is_some_and(|(_, method)| method == name)
 }
 
 /// Whether `expr` denotes a size (`Literal[n]` or a chain of size aliases).
@@ -886,6 +929,7 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
     let mut signature = Signature {
         params: Vec::new(),
         returns: Ty::None,
+        lends: None,
         errors: Vec::new(),
     };
     let Head::Function(head) = def.head(db) else {
@@ -943,7 +987,7 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         });
     }
     if let Some(returns) = &head.returns {
-        signature.returns = reader.ty(returns);
+        (signature.returns, signature.lends) = reader.returns(returns, def);
         if matches!(
             checked_size(db, &signature.returns),
             Err(SizeError::TooLarge)
@@ -958,6 +1002,11 @@ pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signatu
         {
             reader.error(returns.span, "`__init__` returns nothing");
             signature.returns = Ty::Error;
+        }
+        if is_method_named(db, def, "__exit__")
+            && !matches!(signature.returns, Ty::None | Ty::Error)
+        {
+            reader.error(returns.span, "`__exit__` returns nothing");
         }
     }
     signature.errors = reader.errors;
@@ -2022,7 +2071,7 @@ impl<'db> Matcher<'_, 'db> {
                     return self.class(args, *of);
                 }
                 match (base.as_str(), args, ty) {
-                    ("mut" | "own", [inner], ty) => self.ty(inner, ty),
+                    ("mut" | "own" | "new", [inner], ty) => self.ty(inner, ty),
                     ("Array" | "Matrix", [element, dims @ ..], Ty::Array(e, all))
                         if dims.len() == all.len() =>
                     {

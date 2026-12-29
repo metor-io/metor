@@ -22,6 +22,7 @@ mod repl;
 mod sequences;
 mod statements;
 mod text;
+mod with;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -34,7 +35,7 @@ use crate::syntax::{
     self, BinaryOp, ClassKind, CompareOp, Error, ExprKind, Head, Real, Span, StmtKind,
 };
 use crate::types::{
-    Dim, F64, Float, Int, Layout, Mode, Param, Ty, checked_as, class, enumeration, layout,
+    Dim, F64, Float, Int, Layout, Lends, Mode, Param, Ty, checked_as, class, enumeration, layout,
     reaches_itself, read_type, signature, size, struct_layout, union_tag,
 };
 use crate::{mir, types};
@@ -63,6 +64,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
     let sig = signature(db, instance);
     let mut lower = Lower::new(db, def.file(db), sig.returns.clone());
     lower.generics = instance.names(db);
+    lower.lends = sig.lends;
     for param in &sig.params {
         let kind = match lower.scalar_of(&param.ty) {
             Some(scalar) => Local::Scalar(scalar),
@@ -103,6 +105,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             root,
             param: Some(param.mode),
             borrow: None,
+            filled: param.mode == Mode::Init,
         });
     }
     lower.is_method = def.name(db).contains('.');
@@ -123,7 +126,11 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Lowered<'db
             lower.store(&to, ty, Value::none(), Span::default());
         }
         ty if ends => {
-            let message = format!("not every path returns a `{}`", ty.display(db));
+            let shown = match (ty, sig.lends) {
+                (Ty::Slice(ty), Some(_)) => ty.display(db),
+                _ => ty.display(db),
+            };
+            let message = format!("not every path returns a `{shown}`");
             lower.error(Span::default(), message);
         }
         _ => {}
@@ -262,8 +269,22 @@ struct Var<'db> {
     root: u32,
     /// How it was passed, if it was.
     param: Option<Mode>,
-    /// Where `borrow` made it, if it did.
+    /// Where `borrow` or a `with` made it, if one did.
     borrow: Option<Span>,
+    /// Whether it starts with no fields, and has to be given them: `self` in
+    /// `__init__`, or a `new[T]`.
+    filled: bool,
+}
+
+/// A `with` whose body is being lowered.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// What it entered, by index into `vars`.
+    entered: usize,
+    /// The `new[T]` that it has to fill in.
+    new: Option<usize>,
+    /// How many loops it is in.
+    loops: usize,
 }
 
 /// What is known at a point in the function, by index into `vars`.
@@ -273,8 +294,8 @@ struct Flow {
     assigned: BTreeSet<usize>,
     /// Optional variables known not to be `None`.
     present: BTreeSet<usize>,
-    /// Fields `__init__` has set.
-    fields: BTreeSet<usize>,
+    /// Fields that are set, of variables that start without them.
+    fields: BTreeSet<(usize, usize)>,
 }
 
 impl Flow {
@@ -428,6 +449,8 @@ struct Lower<'db> {
     borrows: Vec<Borrow>,
     vars: Vec<Var<'db>>,
     returns: Ty<'db>,
+    /// How it returns that, if it is a borrow that can change something.
+    lends: Option<Lends>,
     out: Vec<Stmt<'db>>,
     roots: Vec<Root<'db>>,
     events: Vec<Event>,
@@ -439,6 +462,13 @@ struct Lower<'db> {
     flow: Flow,
     /// Per enclosing loop, what is known where it ends.
     loops: Vec<Flow>,
+    /// The `with`s around this, from the outermost.
+    scopes: Vec<Scope>,
+    /// Whether a `with` is about to call `__enter__`, which is all that can
+    /// take a `new[T]`.
+    entering: bool,
+    /// Roots of what calls returned as a `mut[T]`.
+    lent: BTreeSet<u32>,
     /// Constants or default-argument definitions currently being expanded.
     expanding: Vec<Def<'db>>,
     /// Whether one did, which `elsewhere` would otherwise hide.
@@ -477,6 +507,7 @@ impl<'db> Lower<'db> {
             borrows: Vec::new(),
             vars: Vec::new(),
             returns: returns.clone(),
+            lends: None,
             out: Vec::new(),
             roots: Vec::new(),
             events: Vec::new(),
@@ -488,6 +519,9 @@ impl<'db> Lower<'db> {
                 ..Flow::default()
             },
             loops: Vec::new(),
+            scopes: Vec::new(),
+            entering: false,
+            lent: BTreeSet::new(),
             expanding: Vec::new(),
             circular: false,
             expansions: 0,
@@ -1188,13 +1222,14 @@ impl<'db> Lower<'db> {
                 }
                 let base = match self.init_field(e) {
                     Some(field) if self.flow.reachable && !self.flow.fields.contains(&field) => {
-                        let message = format!("`self.{name}` is not set yet");
+                        let message =
+                            format!("`{}.{name}` is not set yet", self.vars[field.0].name);
                         Loc {
                             value: self.error(e.span, message),
                             access: Access::Write,
                         }
                     }
-                    Some(_) => self.init_self(),
+                    Some((var, _)) => self.unfilled(var),
                     None => self.loc(base),
                 };
                 return self.field(base, name, e.span);
@@ -1219,15 +1254,18 @@ impl<'db> Lower<'db> {
             }
             _ => value,
         };
-        let access = Access::Temp;
+        // What a call lends to be changed is no temporary.
+        let root = value.path.as_ref().map(|path| path.root);
+        let access = match root.is_some_and(|root| self.lent.contains(&root)) {
+            true => Access::Write,
+            false => Access::Temp,
+        };
         Loc { value, access }
     }
 
-    /// `self` in `__init__`, for reaching one of its fields.
-    fn init_self(&self) -> Loc<'db> {
-        let mut vars = self.vars.iter();
-        let var = vars.find(|var| var.param == Some(Mode::Init));
-        let var = var.expect("only `__init__` has such a field");
+    /// A variable that may not have all its fields, for reaching one of them.
+    fn unfilled(&self, var: usize) -> Loc<'db> {
+        let var = &self.vars[var];
         let path = Some(Path::root(var.root));
         Loc {
             value: Value::memory(var.ty.clone(), Place::local(var.local), path),
@@ -1284,6 +1322,7 @@ impl<'db> Lower<'db> {
             root,
             param,
             borrow,
+            filled,
         } = &self.vars[var];
         let access = match param {
             None if borrow.is_none() && self.is_borrow(var) => Access::Element(var),
@@ -1318,8 +1357,8 @@ impl<'db> Lower<'db> {
             }
             _ => {}
         }
-        if *param == Some(Mode::Init) {
-            self.check_init(span);
+        if *filled {
+            self.check_filled(var, span);
         }
         Loc { value, access }
     }
