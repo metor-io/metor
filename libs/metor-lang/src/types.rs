@@ -480,6 +480,9 @@ struct Reader<'a, 'db> {
     circular: bool,
     /// The type parameters in scope.
     generics: &'a [(String, GenericArg<'db>)],
+    /// Whether the types are only for a [`Matcher`], so that a class takes any
+    /// type parameters.
+    patterns: bool,
 }
 
 /// Reads the type `expr` names in `file`.
@@ -490,20 +493,30 @@ pub(crate) fn read_type<'db>(
     expr: &Expr,
     errors: &mut Vec<Error>,
 ) -> Ty<'db> {
-    let mut reader = Reader {
-        db,
-        file,
-        errors: std::mem::take(errors),
-        aliases: Vec::new(),
-        circular: false,
-        generics,
-    };
+    let mut reader = Reader::new(db, file, generics);
+    std::mem::swap(&mut reader.errors, errors);
     let ty = reader.ty(expr);
     *errors = reader.errors;
     ty
 }
 
-impl<'db> Reader<'_, 'db> {
+impl<'a, 'db> Reader<'a, 'db> {
+    fn new(
+        db: &'db dyn Database,
+        file: SourceFile,
+        generics: &'a [(String, GenericArg<'db>)],
+    ) -> Self {
+        Reader {
+            db,
+            file,
+            errors: Vec::new(),
+            aliases: Vec::new(),
+            circular: false,
+            generics,
+            patterns: false,
+        }
+    }
+
     fn error(&mut self, span: Span, message: impl Into<String>) -> Ty<'db> {
         self.errors.push(Error {
             span,
@@ -568,7 +581,12 @@ impl<'db> Reader<'_, 'db> {
         let inner = match &all[..] {
             [_] => all.remove(0),
             _ if all.len() > 255 => return self.error(span, "a union holds at most 255 classes"),
-            _ if all.iter().all(|ty| matches!(ty, Ty::Struct(_))) => Ty::Union(all),
+            _ if all.iter().all(|ty| {
+                matches!(ty, Ty::Struct(_)) || self.patterns && matches!(ty, Ty::Param(_))
+            }) =>
+            {
+                Ty::Union(all)
+            }
             _ => {
                 let message = "a union holds classes, or any one type and `None`";
                 return self.error(span, message);
@@ -720,7 +738,7 @@ impl<'db> Reader<'_, 'db> {
             let message = format!("`{name}` has only {} type parameters", params.len());
             return self.error(span, message);
         }
-        if reaches_itself(db, def) {
+        if !self.patterns && reaches_itself(db, def) {
             return Ty::Error;
         }
         let mut found = Vec::with_capacity(params.len());
@@ -750,6 +768,9 @@ impl<'db> Reader<'_, 'db> {
                 return Ty::Error;
             };
             found.push(arg);
+        }
+        if self.patterns {
+            return Ty::Struct(Instance::new(db, def, found));
         }
         match version(db, def, found) {
             Ok(Some(of)) => Ty::Struct(of),
@@ -844,6 +865,19 @@ impl<'db> Reader<'_, 'db> {
         (self.lendable(ty, mode == Mode::Mut, expr.span), mode)
     }
 
+    /// Reads the type in `mut[T]`, `own[T]`, or `new[T]`, or one that is in none
+    /// of them.
+    fn inside_mode(&mut self, expr: &Expr) -> Ty<'db> {
+        match &expr.kind {
+            ExprKind::Index(base, inner)
+                if ["mut", "own", "new"].iter().any(|mode| is_name(base, mode)) =>
+            {
+                self.ty(inner)
+            }
+            _ => self.ty(expr),
+        }
+    }
+
     /// Reports a `ty` that cannot be in a `mut` or an `own`.
     fn lendable(&mut self, ty: Ty<'db>, is_mut: bool, span: Span) -> Ty<'db> {
         match ty {
@@ -927,14 +961,7 @@ fn is_name(expr: &Expr, expected: &str) -> bool {
 pub fn signature<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Signature<'db> {
     let def = instance.def(db);
     let generics = instance.names(db);
-    let mut reader = Reader {
-        db,
-        file: def.file(db),
-        errors: Vec::new(),
-        aliases: Vec::new(),
-        circular: false,
-        generics: &generics,
-    };
+    let mut reader = Reader::new(db, def.file(db), &generics);
     let mut signature = Signature {
         params: Vec::new(),
         returns: Ty::None,
@@ -1185,14 +1212,8 @@ pub(crate) fn default_arg<'db>(
     let param = generics(def.head(db)).get(index)?;
     let expr = param.default.as_ref()?;
     if param.bound == Bound::Size {
-        let mut reader = Reader {
-            db,
-            file: def.file(db),
-            errors: std::mem::take(errors),
-            aliases: Vec::new(),
-            circular: false,
-            generics: &[],
-        };
+        let mut reader = Reader::new(db, def.file(db), &[]);
+        std::mem::swap(&mut reader.errors, errors);
         let size = reader.len(expr);
         *errors = reader.errors;
         return size.map(GenericArg::Size);
@@ -1315,14 +1336,7 @@ pub(crate) fn bounds<'db>(
 pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> {
     let def = instance.def(db);
     let generics = instance.names(db);
-    let mut reader = Reader {
-        db,
-        file: def.file(db),
-        errors: Vec::new(),
-        aliases: Vec::new(),
-        circular: false,
-        generics: &generics,
-    };
+    let mut reader = Reader::new(db, def.file(db), &generics);
     let mut class = Class {
         kind: ClassKind::Dataclass,
         copy: false,
@@ -1478,50 +1492,6 @@ pub(crate) fn static_of<'db>(
         class = base_def(db, class)?;
     }
     None
-}
-
-/// The type of a field that `class` has or gets from a base, as it would be
-/// written in `class`. Nothing, if it cannot be.
-pub(crate) fn field_type<'db>(db: &'db dyn Database, class: Def<'db>, name: &str) -> Option<Expr> {
-    let Head::Class(head) = class.head(db) else {
-        return None;
-    };
-    if let Some(own) = head.fields.iter().find(|field| field.name == name) {
-        return own.ty.clone();
-    }
-    let base = base_def(db, class)?;
-    let mut ty = field_type(db, base, name)?;
-    let args = match &head.base.as_ref()?.kind {
-        ExprKind::Index(_, args) => match &args.kind {
-            ExprKind::Tuple(all) => &all[..],
-            _ => std::slice::from_ref(&**args),
-        },
-        _ => &[],
-    };
-    let params = generics(base.head(db)).iter().map(|param| &param.name);
-    let args: Vec<_> = params.zip(args).collect();
-    let own = |name: &String| head.generics.iter().any(|param| param.name == *name);
-    replace(&mut ty, &args, &own).then_some(ty)
-}
-
-/// Puts an argument for each name in `args`. Returns whether that left no name
-/// that would then mean something else.
-fn replace(ty: &mut Expr, args: &[(&String, &Expr)], taken: &dyn Fn(&String) -> bool) -> bool {
-    let known = match &ty.kind {
-        ExprKind::Name(name) => args.iter().find(|(param, _)| *param == name),
-        _ => None,
-    };
-    if let Some((_, arg)) = known {
-        *ty = (*arg).clone();
-        return true;
-    }
-    match &mut ty.kind {
-        ExprKind::Name(name) => !taken(name),
-        ExprKind::Index(base, index) => replace(base, args, taken) && replace(index, args, taken),
-        ExprKind::Binary(_, a, b) => replace(a, args, taken) && replace(b, args, taken),
-        ExprKind::Tuple(all) => all.iter_mut().all(|e| replace(e, args, taken)),
-        _ => true,
-    }
 }
 
 /// The class that `def` says it extends, whatever is wrong with that.
@@ -1765,14 +1735,8 @@ pub(crate) fn union_tag<'db>(db: &'db dyn Database, all: &[Ty<'db>]) -> u32 {
 
 /// Checks a `type` alias, which may also name a size.
 pub(crate) fn alias_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
-    let mut reader = Reader {
-        db,
-        file: def.file(db),
-        errors: Vec::new(),
-        aliases: vec![def],
-        circular: false,
-        generics: &[],
-    };
+    let mut reader = Reader::new(db, def.file(db), &[]);
+    reader.aliases.push(def);
     if let Head::Alias(expr) = def.head(db) {
         if is_size(db, def.file(db), expr) {
             reader.len(expr);
@@ -2024,117 +1988,186 @@ pub(crate) fn bound_types<'db>(
     types
 }
 
-/// Works out what type parameters stand for, by comparing the types a head
-/// names with the types a call has.
+/// The types that a head names, in terms of its own type parameters: each is a
+/// [`Ty::Param`] or a [`Dim::Param`], whatever its bound is.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub(crate) struct Patterns<'db> {
+    /// The parameters of a function, or the fields of a class with those of its
+    /// bases. One that cannot be read is an error, which its own definition
+    /// reports.
+    pub params: Vec<(String, Ty<'db>)>,
+    pub returns: Ty<'db>,
+}
+
+/// Reads what a [`Matcher`] compares a call of `def` with.
+#[salsa::tracked]
+pub fn patterns<'db>(db: &'db dyn Database, def: Def<'db>) -> Patterns<'db> {
+    let head = def.head(db);
+    let args = generics(head).iter().map(|param| match param.bound {
+        Bound::Size => GenericArg::Size(Dim::Param(param.name.clone())),
+        _ => GenericArg::Type(Ty::Param(param.name.clone())),
+    });
+    let own = Instance::new(db, def, args.collect::<Vec<_>>());
+    let Head::Function(head) = head else {
+        return Patterns {
+            params: field_patterns(db, own),
+            returns: Ty::None,
+        };
+    };
+    let names = own.names(db);
+    let mut reader = Reader::new(db, def.file(db), &names);
+    reader.patterns = true;
+    let params = head.params.iter().map(|param| {
+        let ty = param.ty.as_ref().map(|ty| reader.inside_mode(ty));
+        (param.name.clone(), ty.unwrap_or(Ty::Error))
+    });
+    let params = params.collect();
+    let returns = head.returns.as_ref().map(|ty| reader.inside_mode(ty));
+    Patterns {
+        params,
+        returns: returns.unwrap_or(Ty::None),
+    }
+}
+
+fn field_patterns<'db>(db: &'db dyn Database, class: Instance<'db>) -> Vec<(String, Ty<'db>)> {
+    let def = class.def(db);
+    let Head::Class(head) = def.head(db) else {
+        return Vec::new();
+    };
+    let names = class.names(db);
+    let mut reader = Reader::new(db, def.file(db), &names);
+    reader.patterns = true;
+    // This also refuses one that extends itself.
+    let base = head.base.as_ref().and_then(|e| reader.base(def, e).ok());
+    let mut fields = base.map_or_else(Vec::new, |base| field_patterns(db, base));
+    for field in &head.fields {
+        let ty = field.ty.as_ref().map(|ty| reader.ty(ty));
+        fields.push((field.name.clone(), ty.unwrap_or(Ty::Error)));
+    }
+    fields
+}
+
+/// Works out what type parameters stand for, by comparing the [`Patterns`] of a
+/// head with the types that a call has.
 pub(crate) struct Matcher<'a, 'db> {
     pub db: &'db dyn Database,
-    /// Where the types that the head names are found.
-    pub file: SourceFile,
     /// Each parameter, and what it is once known.
-    pub known: Vec<(&'a str, &'a Bound, Option<GenericArg<'db>>)>,
+    pub known: Vec<(&'a str, Option<GenericArg<'db>>)>,
 }
 
 impl<'db> Matcher<'_, 'db> {
-    /// Whether `expr` names a parameter that is not known yet.
-    pub(crate) fn needs(&self, expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Name(name) => {
-                let mut known = self.known.iter();
-                known.any(|(param, _, arg)| param == name && arg.is_none())
+    /// Whether `pattern` has a parameter that is not known yet.
+    pub(crate) fn needs(&self, pattern: &Ty<'db>) -> bool {
+        match pattern {
+            Ty::Param(name) => self.is_unknown(name),
+            Ty::Array(element, dims) => {
+                self.needs(element) || dims.iter().any(|dim| self.needs_size(dim))
             }
-            ExprKind::Index(_, args) => self.needs(args),
-            ExprKind::Tuple(all) => all.iter().any(|e| self.needs(e)),
-            ExprKind::Binary(_, a, b) => self.needs(a) || self.needs(b),
+            Ty::FixedList(element, room) => self.needs(element) || self.needs_size(room),
+            Ty::FrameStr(size) => self.needs_size(size),
+            Ty::Option(inner) | Ty::Slice(inner) => self.needs(inner),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| self.needs(ty)),
+            Ty::Struct(of) => of.args(self.db).iter().any(|arg| match arg {
+                GenericArg::Type(ty) => self.needs(ty),
+                GenericArg::Size(size) => self.needs_size(size),
+            }),
             _ => false,
         }
     }
 
-    /// Learns from `ty` being passed where `expr` is wanted. What does not
+    fn needs_size(&self, pattern: &Dim) -> bool {
+        matches!(pattern, Dim::Param(name) if self.is_unknown(name))
+    }
+
+    fn is_unknown(&self, name: &str) -> bool {
+        let mut known = self.known.iter();
+        known.any(|(param, arg)| *param == name && arg.is_none())
+    }
+
+    fn set(&mut self, name: &str, found: GenericArg<'db>) {
+        let mut known = self.known.iter_mut();
+        if let Some((_, arg)) = known.find(|(param, _)| *param == name) {
+            arg.get_or_insert(found);
+        }
+    }
+
+    /// Learns from `ty` being passed where `pattern` is wanted. What does not
     /// match is reported later, against the types this finds.
-    pub(crate) fn ty(&mut self, expr: &Expr, ty: &Ty<'db>) {
-        match &expr.kind {
-            ExprKind::Name(name) => {
-                let usable = !matches!(ty, Ty::None | Ty::Error) && !ty.is_view();
-                for (param, bound, arg) in &mut self.known {
-                    if param == name && usable && arg.is_none() && **bound != Bound::Size {
-                        *arg = Some(GenericArg::Type(ty.clone()));
+    pub(crate) fn learn(&mut self, pattern: &Ty<'db>, ty: &Ty<'db>) {
+        match (pattern, ty) {
+            (Ty::Param(name), ty) => {
+                if !matches!(ty, Ty::None | Ty::Error) && !ty.is_view() {
+                    self.set(name, GenericArg::Type(ty.clone()));
+                }
+            }
+            (Ty::Option(pattern), Ty::Option(ty)) => self.learn(pattern, ty),
+            (Ty::Option(pattern), ty) => self.learn(pattern, ty),
+            (Ty::Union(patterns), Ty::Union(all)) => {
+                for ty in all {
+                    self.learn_one_of(patterns, ty);
+                }
+            }
+            (Ty::Union(patterns), ty) => self.learn_one_of(patterns, ty),
+            (Ty::Struct(pattern), Ty::Struct(of)) if pattern.def(self.db) == of.def(self.db) => {
+                let (patterns, args) = (pattern.args(self.db), of.args(self.db));
+                for pair in patterns.iter().zip(args) {
+                    match pair {
+                        (GenericArg::Type(pattern), GenericArg::Type(ty)) => {
+                            self.learn(pattern, ty);
+                        }
+                        (GenericArg::Size(pattern), GenericArg::Size(size)) => {
+                            self.learn_size(pattern, size);
+                        }
+                        _ => {}
                     }
                 }
             }
-            // The other side of `T | None`.
-            ExprKind::Binary(_, a, b) => {
-                let ty = match ty {
-                    Ty::Option(inner) => inner,
-                    ty => ty,
-                };
-                for side in [a, b] {
-                    self.ty(side, ty);
+            (Ty::Array(pattern, wanted), Ty::Array(element, dims))
+                if wanted.len() == dims.len() =>
+            {
+                self.learn(pattern, element);
+                for (pattern, dim) in wanted.iter().zip(dims) {
+                    self.learn_size(pattern, dim);
                 }
             }
-            ExprKind::Index(base, args) => {
-                let args = match &args.kind {
-                    ExprKind::Tuple(args) => &args[..],
-                    _ => std::slice::from_ref(&**args),
-                };
-                let ExprKind::Name(base) = &base.kind else {
-                    return;
-                };
-                if let Ty::Struct(of) = ty
-                    && resolve(self.db, self.file, base.clone()) == Some(of.def(self.db))
-                {
-                    return self.class(args, *of);
-                }
-                match (base.as_str(), args, ty) {
-                    ("mut" | "own" | "new", [inner], ty) => self.ty(inner, ty),
-                    ("Array" | "Matrix", [element, dims @ ..], Ty::Array(e, all))
-                        if dims.len() == all.len() =>
-                    {
-                        self.ty(element, e);
-                        for (dim, size) in dims.iter().zip(all) {
-                            self.size(dim, size);
-                        }
-                    }
-                    ("FixedList", [element, len], Ty::FixedList(e, n)) => {
-                        self.ty(element, e);
-                        self.size(len, n);
-                    }
-                    ("FrameStr", [len], Ty::FrameStr(n)) => self.size(len, n),
-                    ("Slice", [element], Ty::Array(e, dims)) => {
-                        self.ty(element, &Ty::row(e, dims));
-                    }
-                    ("Slice", [element], Ty::FixedList(e, _) | Ty::Slice(e)) => {
-                        self.ty(element, e);
-                    }
-                    ("tuple", all, Ty::Tuple(types)) if all.len() == types.len() => {
-                        for (expr, ty) in all.iter().zip(types) {
-                            self.ty(expr, ty);
-                        }
-                    }
-                    _ => {}
+            (Ty::FixedList(pattern, wanted), Ty::FixedList(element, room)) => {
+                self.learn(pattern, element);
+                self.learn_size(wanted, room);
+            }
+            (Ty::FrameStr(pattern), Ty::FrameStr(size)) => self.learn_size(pattern, size),
+            (Ty::Slice(pattern), Ty::Array(element, dims)) => {
+                self.learn(pattern, &Ty::row(element, dims));
+            }
+            (Ty::Slice(pattern), Ty::FixedList(element, _) | Ty::Slice(element)) => {
+                self.learn(pattern, element);
+            }
+            (Ty::Tuple(patterns), Ty::Tuple(all)) if patterns.len() == all.len() => {
+                for (pattern, ty) in patterns.iter().zip(all) {
+                    self.learn(pattern, ty);
                 }
             }
             _ => {}
         }
     }
 
-    /// Learns from what stands for the type parameters of a class.
-    fn class(&mut self, exprs: &[Expr], of: Instance<'db>) {
-        for (expr, arg) in exprs.iter().zip(of.args(self.db)) {
-            match arg {
-                GenericArg::Type(ty) => self.ty(expr, ty),
-                GenericArg::Size(size) => self.size(expr, size),
-            }
+    /// Learns from a `ty` that is one of a union: a version of a class in it,
+    /// or else what a parameter in it stands for.
+    fn learn_one_of(&mut self, patterns: &[Ty<'db>], ty: &Ty<'db>) {
+        let def = |ty: &Ty<'db>| match ty {
+            Ty::Struct(of) => Some(of.def(self.db)),
+            _ => None,
+        };
+        let same = |pattern: &&Ty<'db>| def(pattern).is_some() && def(pattern) == def(ty);
+        let is_param = |pattern: &&Ty<'db>| matches!(pattern, Ty::Param(_));
+        let mut all = patterns.iter();
+        if let Some(pattern) = all.find(same).or_else(|| patterns.iter().find(is_param)) {
+            self.learn(pattern, ty);
         }
     }
 
-    fn size(&mut self, expr: &Expr, size: &Dim) {
-        let ExprKind::Name(name) = &expr.kind else {
-            return;
-        };
-        for (param, bound, arg) in &mut self.known {
-            if param == name && arg.is_none() && **bound == Bound::Size {
-                *arg = Some(GenericArg::Size(size.clone()));
-            }
+    fn learn_size(&mut self, pattern: &Dim, size: &Dim) {
+        if let Dim::Param(name) = pattern {
+            self.set(name, GenericArg::Size(size.clone()));
         }
     }
 }

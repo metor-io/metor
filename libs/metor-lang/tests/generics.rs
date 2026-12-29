@@ -440,3 +440,58 @@ def f() -> i32:
 ";
     assert_eq!(i32_of(source, "f"), 27);
 }
+
+/// The type of a field from a base is what it is where the base is. Nothing
+/// here imports `Item`.
+#[test]
+fn types_are_inferred_through_a_base_from_elsewhere() {
+    let shapes = "
+@derive(Copy)
+@dataclass
+class Item[T: (i32, f64)]:
+    v: T
+
+@dataclass
+class Shelf[T: (i32, f64), N: int]:
+    first: Item[T]
+    rest: FixedList[Item[T], N]
+
+def item(v: i32) -> Item[i32]:
+    return Item(v)
+";
+    let source = "
+from shapes import Shelf, item
+
+@dataclass
+class Labeled[N: int, U: (i32, f64)](Shelf[U, N]):
+    label: i32
+
+def some(s: Shelf[i32, Literal[4]]) -> i32:
+    l = Labeled(item(20), copy(s.rest), 100)
+    return l.first.v + l.rest[0].v + l.label
+
+def f() -> i32:
+    return some(Shelf(item(0), [item(3)]))
+";
+    let mut host = compile(&[("shapes", shapes), ("test", source)], "test");
+    let result = host.call("f", &[]).expect("no trap");
+    assert_eq!(result.and_then(|v| v.i32()), Some(123));
+}
+
+#[test]
+fn making_a_class_that_extends_itself_is_refused() {
+    let source = "
+@dataclass
+class A[T](B[T]):
+    x: T
+
+@dataclass
+class B[T](A[T]):
+    y: T
+
+def f() -> None:
+    a = A(1, 2)
+";
+    let errors = errors(source);
+    assert!(errors.iter().any(|e| e.contains("itself")), "{errors:?}");
+}

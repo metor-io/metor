@@ -5,7 +5,7 @@ use crate::db::{GenericArg, Project, generics};
 use crate::mir::{Arg, Callee};
 use crate::syntax::FunctionHead;
 use crate::types::{
-    MAX_WEIGHT, Matcher, bounds, default_arg, field_type, misused, misused_args, version, weight,
+    MAX_WEIGHT, Matcher, bounds, default_arg, misused, misused_args, patterns, version, weight,
 };
 use crate::wasm::{Type, local_type};
 
@@ -30,12 +30,17 @@ impl<'db> Lower<'db> {
             return Some(Instance::plain(self.db, def));
         }
         let params = head.params.get(skip..).unwrap_or_default();
+        let patterns = patterns(self.db, def);
         let wanted = |matcher: &mut Matcher<'_, 'db>| {
-            if let (Some(returns), Some(want)) = (&head.returns, want) {
-                matcher.ty(returns, payload(want));
+            if let Some(want) = want {
+                matcher.learn(&patterns.returns, payload(want));
             }
         };
-        let found = self.infer(def, class, params, args, span, wanted)?;
+        let params = params.iter().zip(patterns.params.iter().skip(skip));
+        let params: Vec<_> = params
+            .map(|(param, (_, ty))| (param.clone(), ty.clone()))
+            .collect();
+        let found = self.infer(def, class, &params, args, span, wanted)?;
         let wrong = bounds(self.db, def, &found).err();
         if let Some(message) = wrong.or_else(|| misused_args(self.db, def, &found)) {
             self.error(span, message);
@@ -84,6 +89,7 @@ impl<'db> Lower<'db> {
         }
         let init = format!("{}.__init__", def.name(self.db));
         let init = resolve(self.db, def.file(self.db), init);
+        let types = &patterns(self.db, init.unwrap_or(def)).params;
         let params: Vec<_> = match init.map(|init| init.head(self.db)) {
             Some(Head::Function(init)) => init.params.get(1..).unwrap_or_default().to_vec(),
             _ => {
@@ -92,7 +98,7 @@ impl<'db> Lower<'db> {
                 let fields = class.fields.iter().map(|field| syntax::Param {
                     name: field.name.clone(),
                     span: field.span,
-                    ty: field_type(self.db, def, &field.name),
+                    ty: None,
                     default: field.default.clone(),
                     positional_only: false,
                     keyword_only: class.keyword_only,
@@ -100,11 +106,16 @@ impl<'db> Lower<'db> {
                 fields.collect()
             }
         };
+        let params = params.into_iter().map(|param| {
+            let ty = types.iter().find(|(name, _)| *name == param.name);
+            (param, ty.map_or(Ty::Error, |(_, ty)| ty.clone()))
+        });
+        let params: Vec<_> = params.collect();
         let wanted = |matcher: &mut Matcher<'_, 'db>| {
             if let Some(Ty::Struct(of)) = want.map(payload)
                 && of.def(self.db) == def
             {
-                for ((_, _, known), arg) in matcher.known.iter_mut().zip(of.args(self.db)) {
+                for ((_, known), arg) in matcher.known.iter_mut().zip(of.args(self.db)) {
                     known.get_or_insert_with(|| arg.clone());
                 }
             }
@@ -132,25 +143,24 @@ impl<'db> Lower<'db> {
         &mut self,
         def: Def<'db>,
         given: &[GenericArg<'db>],
-        params: &[syntax::Param],
+        params: &[(syntax::Param, Ty<'db>)],
         args: &[syntax::Arg],
         span: Span,
         wanted: impl FnOnce(&mut Matcher<'_, 'db>),
     ) -> Option<Vec<GenericArg<'db>>> {
         let known = generics(def.head(self.db)).iter().enumerate();
-        let known = known.map(|(i, param)| (&*param.name, &param.bound, given.get(i).cloned()));
+        let known = known.map(|(i, param)| (&*param.name, given.get(i).cloned()));
         let mut matcher = Matcher {
             db: self.db,
-            file: def.file(self.db),
             known: known.collect(),
         };
         let param_of = |i: usize, arg: &syntax::Arg| match &arg.name {
-            Some(name) => params.iter().find(|param| param.name == *name),
+            Some(name) => params.iter().find(|(param, _)| param.name == *name),
             None => params.get(i),
         };
         let pairs = || {
             let pairs = args.iter().enumerate();
-            pairs.filter_map(|(i, arg)| Some((&arg.value, param_of(i, arg)?.ty.as_ref()?)))
+            pairs.filter_map(|(i, arg)| Some((&arg.value, &param_of(i, arg)?.1)))
         };
         // A literal takes the type the others settle on.
         for (arg, ty) in pairs() {
@@ -158,7 +168,7 @@ impl<'db> Lower<'db> {
                 && matcher.needs(ty)
                 && let (found, false) = self.probe_all(arg)
             {
-                matcher.ty(ty, &found);
+                matcher.learn(ty, &found);
             }
         }
         wanted(&mut matcher);
@@ -166,18 +176,18 @@ impl<'db> Lower<'db> {
             if matcher.needs(ty) {
                 let (found, defaulted) = self.probe_all(arg);
                 self.defaulted |= defaulted || self.is_literal(arg);
-                matcher.ty(ty, &found);
+                matcher.learn(ty, &found);
             }
         }
         if matches!(def.head(self.db), Head::Class(_)) {
-            for (i, (_, _, arg)) in matcher.known.iter_mut().enumerate() {
+            for (i, (_, arg)) in matcher.known.iter_mut().enumerate() {
                 if arg.is_none() {
                     *arg = default_arg(self.db, def, i, &mut Vec::new());
                 }
             }
         }
         let known = matcher.known.iter();
-        let found: Option<Vec<_>> = known.map(|(_, _, arg)| arg.clone()).collect();
+        let found: Option<Vec<_>> = known.map(|(_, arg)| arg.clone()).collect();
         if found.is_none() {
             self.explain(def, params, &matcher, args, span);
         }
@@ -188,26 +198,27 @@ impl<'db> Lower<'db> {
     fn explain(
         &mut self,
         def: Def<'db>,
-        params: &[syntax::Param],
+        params: &[(syntax::Param, Ty<'db>)],
         matcher: &Matcher<'_, 'db>,
         args: &[syntax::Arg],
         span: Span,
     ) {
         let before = self.errors.len();
-        let bound = self.bind_params(params, args, span);
-        for (param, arg) in params.iter().zip(bound) {
-            let (Some(arg), Some(wanted)) = (arg, &param.ty) else {
+        let all: Vec<_> = params.iter().map(|(param, _)| param.clone()).collect();
+        let bound = self.bind_params(&all, args, span);
+        for ((_, wanted), arg) in params.iter().zip(bound) {
+            let Some(arg) = arg else {
                 continue;
             };
             let found = self.value(arg, None, None).ty;
             if matcher.needs(wanted) && !matches!(found, Ty::Error | Ty::None) {
-                let (wanted, found) = (spell(wanted), found.display(self.db));
+                let (wanted, found) = (wanted.display(self.db), found.display(self.db));
                 self.error(arg.span, format!("expected `{wanted}`, found `{found}`"));
             }
         }
         if self.errors.len() == before {
             let mut known = matcher.known.iter();
-            let unknown = known.find(|(_, _, arg)| arg.is_none());
+            let unknown = known.find(|(_, arg)| arg.is_none());
             let unknown = unknown.map_or("", |(name, ..)| name);
             let message = format!(
                 "nothing here says what `{unknown}` is in `{}`",
@@ -384,17 +395,4 @@ fn shape(params: &[Type], result: Option<Type>) -> String {
     let params: Vec<_> = params.iter().map(name).collect();
     let result = result.as_ref().map_or("()".into(), name);
     format!("({}) -> {result}", params.join(", "))
-}
-
-/// Writes a type as its source does.
-fn spell(ty: &syntax::Expr) -> String {
-    match &ty.kind {
-        ExprKind::Name(name) => name.clone(),
-        ExprKind::Int(value) => value.to_string(),
-        ExprKind::None => "None".into(),
-        ExprKind::Index(base, args) => format!("{}[{}]", spell(base), spell(args)),
-        ExprKind::Tuple(all) => all.iter().map(spell).collect::<Vec<_>>().join(", "),
-        ExprKind::Binary(_, a, b) => format!("{} | {}", spell(a), spell(b)),
-        _ => "?".into(),
-    }
 }
