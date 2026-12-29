@@ -647,7 +647,8 @@ def keeps(state: mut[Kept], now: Timestamp) -> Out:
 
 #[test]
 fn ownership_and_borrow_regressions() {
-    // `case O(inner=i) as o:` with Copy inner must not alias `o` when mutating `i`.
+    // `case O(inner=i) as o:` with Copy inner must not alias `o` when mutating a
+    // copy of `i`.
     let copy_as = "
 @derive(Copy)
 @dataclass
@@ -668,8 +669,9 @@ def test_as() -> i32:
     x: Outer | Other = Outer(Inner(10))
     match x:
         case Outer(inner=i) as o:
-            i.a = 50
-            return o.inner.a * 100 + i.a
+            j = copy(i)
+            j.a = 50
+            return o.inner.a * 100 + j.a
         case Other(_):
             return 0
 ";
@@ -823,5 +825,124 @@ def same() -> i32:
     for (name, want) in [("reads", 11), ("calls", -8), ("later", 30), ("same", 1)] {
         let result = host.call(name, &[]).expect("no trap");
         assert_eq!(result.and_then(|v| v.i32()), Some(want), "{name}");
+    }
+}
+
+/// In Python, a name in a `case` stands for what was matched, so a change to it
+/// changes that. Here it is a copy, so such a change is refused.
+#[test]
+fn a_case_does_not_change_a_copy() {
+    const HEAD: &str = "
+@derive(Copy)
+@dataclass
+class Idle:
+    n: i32
+
+    def bump(self: mut[Self]) -> None:
+        self.n += 1
+
+@derive(Copy)
+@dataclass
+class Spot:
+    at: Idle
+    xs: Vec3
+
+@dataclass
+class S:
+    mode: Idle | Spot
+
+def bump(a: mut[Idle]) -> None:
+    a.n += 1
+
+def make() -> Idle | Spot:
+    return Idle(1)
+
+";
+    let program = |body: &str| {
+        let body = body.replace('\n', "\n    ");
+        format!("{HEAD}def f(s: mut[S]) -> i32:\n    {body}\n    return 0\n")
+    };
+    let copy = |name: &str| {
+        format!("`{name}` is a copy that a `case` made, so this would not change the original")
+    };
+    for (body, name) in [
+        (
+            "match s.mode:\n    case Idle() as a:\n        a.n += 1\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        a.n = 1\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        a.bump()\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        bump(a)\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match s.mode:\n    case Spot(at=a):\n        a.n = 1\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match s.mode:\n    case Spot(xs=v):\n        v[0] = 1.0\n    case _:\n        pass",
+            "v",
+        ),
+        (
+            "match s.mode:\n    case Spot() as p:\n        p.at.n = 1\n    case _:\n        pass",
+            "p",
+        ),
+        // One of these is a part of the other.
+        (
+            "match make():\n    case Spot(at=a) as p:\n        a.n = 1\n    case _:\n        pass",
+            "a",
+        ),
+        (
+            "match make():\n    case Spot(at=a) as p:\n        p.at.n = 1\n    case _:\n        pass",
+            "p",
+        ),
+        // It may still be the copy.
+        (
+            "a = Idle(0)\nmatch s.mode:\n    case Idle() as a:\n        pass\n    case _:\n        pass\na.n = 1",
+            "a",
+        ),
+    ] {
+        let source = program(body);
+        let found = errors(&source);
+        let wanted = copy(name);
+        assert!(
+            found.len() == 1 && found[0].contains(&wanted),
+            "{body}\n{found:#?}"
+        );
+    }
+    for (body, wanted) in [
+        // A new value for the name changes nothing else in Python either.
+        (
+            "match s.mode:\n    case Idle(n=n):\n        n += 1\n        return n\n    case _:\n        pass",
+            6,
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        a = Idle(8)\n        a.n += 1\n        return a.n\n    case _:\n        pass",
+            9,
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        b = copy(a)\n        b.n += 1\n        return b.n\n    case _:\n        pass",
+            6,
+        ),
+        (
+            "match s.mode:\n    case Idle() as a:\n        s.mode = Idle(a.n * 2)\n        return a.n\n    case _:\n        pass",
+            5,
+        ),
+        // Nothing else has this one.
+        (
+            "match make():\n    case Idle() as a:\n        a.n += 1\n        return a.n\n    case _:\n        pass",
+            2,
+        ),
+    ] {
+        let source = program(body) + "\ndef g() -> i32:\n    s = S(Idle(5))\n    return f(s)\n";
+        let mut host = run(&source);
+        assert_eq!(int(&mut host, "g", &[]), Some(wanted), "{body}");
     }
 }

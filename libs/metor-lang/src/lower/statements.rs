@@ -500,6 +500,7 @@ impl<'db> Lower<'db> {
             self.error(span, message);
         }
         self.flow.assigned.insert(var);
+        self.flow.copies.remove(&var);
         let Var { local, root, .. } = self.vars[var];
         if ty.is_view() {
             if let Some(view) = self.coerce(value, &ty, value_span) {

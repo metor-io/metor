@@ -122,6 +122,6 @@ Steps 1 and 2 carry the risk. Step 4 depends on the branch that replaces metor-e
 
 1. **Comparing a bare `T`.** `changed(x)` for any type needs a bound that allows `==`. Until then it is one function per type.
 2. **Live reload.** Memory starts again, as `State` does. Keeping it would need names that survive an edit.
-3. **`mut` captures in `match`.** `case Idle() as a: a.n += 1` changes a copy, without a word. It is a separate fix, but state machines that hold nodes' memory need it.
+3. **`mut` captures in `match`.** `case Idle() as a: a.n += 1` is an error, because `a` is a copy. State machines that hold nodes' memory need a capture that borrows.
 
 This replaces the decision of 2026-12-29 that the compiler does not know of calls that remember.

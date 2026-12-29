@@ -26,7 +26,17 @@ struct Asked<'db> {
     tests: Vec<Expr>,
     /// These also hold wherever any of `tests` is tried.
     given: Vec<Expr>,
-    names: Vec<(String, Value<'db>, Span)>,
+    names: Vec<Capture<'db>>,
+}
+
+/// A name that a pattern gives to a part of the value.
+struct Capture<'db> {
+    name: String,
+    value: Value<'db>,
+    span: Span,
+    /// Whether something else still has that part, so that changing this one
+    /// would not do what it does in Python.
+    copied: bool,
 }
 
 impl<'db> Lower<'db> {
@@ -134,8 +144,17 @@ impl<'db> Lower<'db> {
         let before = self.flow.clone();
         let names = asked.names;
         let bind = |l: &mut Self| {
-            for (name, value, span) in names {
+            for Capture {
+                name,
+                value,
+                span,
+                copied,
+            } in names
+            {
                 l.set(&name, span, None, value, span);
+                if copied && let Some(var) = l.var_named(&name) {
+                    l.flow.copies.insert(var);
+                }
             }
         };
         let Some(guard) = &case.guard else {
@@ -237,13 +256,18 @@ impl<'db> Lower<'db> {
                     if let Kind::Memory { owned, .. } = &mut named.kind {
                         *owned = false;
                     }
-                    for (_, captured, _) in &mut asked.names[before..] {
-                        if let Kind::Memory { owned, .. } = &mut captured.kind {
+                    for captured in &mut asked.names[before..] {
+                        captured.copied = true;
+                        if let Kind::Memory { owned, .. } = &mut captured.value.kind {
                             *owned = false;
                         }
                     }
                 }
+                let overlaps = asked.names.len() > before;
                 self.capture(name, named, pattern.span, asked);
+                if overlaps && let Some(captured) = asked.names.last_mut() {
+                    captured.copied = true;
+                }
                 covered
             }
             PatternKind::Or(all) => {
@@ -255,7 +279,7 @@ impl<'db> Lower<'db> {
                         ..Asked::default()
                     };
                     covered.extend(self.ask(one, value, &mut asks));
-                    if let Some((_, _, span)) = asks.names.first() {
+                    if let Some(Capture { span, .. }) = asks.names.first() {
                         self.error(*span, "a name inside `|` is not supported yet");
                     }
                     let tests = asks.tests.into_iter();
@@ -297,7 +321,12 @@ impl<'db> Lower<'db> {
             );
             return;
         }
-        asked.names.push((name.into(), value, span));
+        asked.names.push(Capture {
+            name: name.into(),
+            copied: value.path.is_some(),
+            value,
+            span,
+        });
     }
 
     /// Whether an optional value is there, or `None` if it is not optional.

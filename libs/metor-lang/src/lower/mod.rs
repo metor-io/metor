@@ -359,6 +359,8 @@ struct Flow {
     present: BTreeSet<usize>,
     /// Fields that are set, of variables that start without them.
     fields: BTreeSet<FieldSlot>,
+    /// Variables that may hold what a `case` copied out of something else.
+    copies: BTreeSet<usize>,
 }
 
 impl Flow {
@@ -371,6 +373,7 @@ impl Flow {
                 assigned: &self.assigned & &other.assigned,
                 present: &self.present & &other.present,
                 fields: &self.fields & &other.fields,
+                copies: &self.copies | &other.copies,
             },
         }
     }
@@ -480,6 +483,9 @@ enum Access {
     View,
     /// It is in this variable, which a loop lends an element at a time.
     Element(usize),
+    /// It is in this variable, which a `case` copied out of something else. In
+    /// Python that would change too.
+    Copied(usize),
     /// It is an enum's member, or `Timestamp.MIN`.
     Attribute(String),
     /// It is a value that nothing names.
@@ -1282,6 +1288,13 @@ impl<'db> Lower<'db> {
                 let name = &self.vars[*var].name;
                 format!("`{name}` is a read-only borrow of an element; change a `copy({name})`")
             }
+            Access::Copied(var) => {
+                let name = &self.vars[*var].name;
+                format!(
+                    "`{name}` is a copy that a `case` made, so this would not change the \
+                     original; change a `copy({name})`"
+                )
+            }
             Access::Attribute(name) => format!("`{name}` cannot be assigned"),
             Access::Temp => "this cannot be assigned".into(),
         })
@@ -1455,6 +1468,7 @@ impl<'db> Lower<'db> {
         } = &self.vars[var];
         let access = match param {
             None if borrow.is_none() && self.is_borrow(var) => Access::Element(var),
+            None if self.flow.copies.contains(&var) => Access::Copied(var),
             None | Some(Mode::Mut | Mode::Own | Mode::Init) => Access::Write,
             Some(Mode::Read | Mode::Borrow) => Access::Param(var),
         };

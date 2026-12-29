@@ -64,6 +64,7 @@ class MessageId:
 - `x.to_le_bytes()` and `x.to_be_bytes()` give an array of bytes, and `u16.from_be_bytes(b)` reads one back, trapping if `b` has the wrong length. `f32.from_bits(n)` and `x.to_bits()` keep the bits of a float.
 - A union of structs is a tagged union, taken apart with `match`. `T | None` is the optional type.
 - A `match` must cover every class, member, or `None` its value could be. `case _` covers the rest.
+- What a `case` names is a copy. So that it never does less than in Python, changing part of one is an error; change a `copy(..)` of it, or assign to the original.
 - `Slice[T]` views any number of elements, `FixedList[T, Literal[N]]` holds up to `N` inline, and `xs[a:b]` is a slice. A range that is out of order or past the end traps, where Python would clamp it.
 - `xs[a:b] = ys` assigns to a slice of an `Array`, or of what is in a `FixedList`. It keeps its length, so `ys` must have as many elements: another number is an error if both are known when compiling, and otherwise traps, where a Python list would grow or shrink. `ys` is anything that a `Slice` can view, or a list, and can be part of `xs`: `xs[:-1] = xs[1:]` moves each element down by one. The elements must be `Copy`. One value does not fill a slice, so write `[0.0] * 3`, and `+=` does not work on one. A `Slice` itself stays read-only.
 - `xs[-1]` is the last element, and `xs[-4:]` the last four. Only a constant can count from the end. Any other index is a `usize`, so a sum that went wrong cannot quietly read the wrong end.
