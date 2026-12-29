@@ -150,6 +150,7 @@ fn unsound_programs_are_refused() {
         "class C:\n    n: i32\ndef f() -> None:\n    C()  # ERR `C` has neither `@dataclass` nor an `__init__`",
         "class C:\n    n: i32\n    m: i32\n    def __init__(self) -> None:  # ERR `self.m` is not set yet\n        self.n = 0",
         "class C:\n    n: i32\n    def __init__(self) -> None:\n        self.n = self.n + 1  # ERR `self.n` is not set yet",
+        "class C:\n    n: i32\n    def __init__(self) -> None:\n        self.n += 1  # ERR `self.n` is not set yet\n        self.n = 0",
         "class C:\n    n: i32\n    def __init__(self) -> None:\n        self.go()  # ERR `self.n` is not set yet\n        self.n = 0\n    def go(self) -> None:\n        pass",
         "class C:\n    n: i32\n    def __init__(self, c: bool) -> None:  # ERR `self.n` is not set yet\n        if c:\n            self.n = 0",
         "class C:\n    n: i32\n    def __init__(self) -> i32:  # ERR `__init__` returns nothing\n        self.n = 0\n        return 1",

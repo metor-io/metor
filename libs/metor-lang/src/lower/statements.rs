@@ -208,6 +208,14 @@ impl<'db> Lower<'db> {
             self.set(name, target.span, None, result, span);
             return;
         }
+        if let Some(field) = self.init_field(target)
+            && self.flow.reachable
+            && !self.flow.fields.contains(&field)
+        {
+            // This reports that it is not set yet.
+            self.unread(target);
+            return;
+        }
         self.assign_place(
             target,
             |l, place, target_ty| {
