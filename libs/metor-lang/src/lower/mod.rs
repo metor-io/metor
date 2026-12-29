@@ -615,7 +615,7 @@ impl<'db> Lower<'db> {
 
     /// A type that contains itself has no size; its class reports that.
     fn size(&self, ty: &Ty<'db>) -> types::Size {
-        size(self.db, ty).unwrap_or(types::Size { size: 0, align: 1 })
+        size(self.db, ty).unwrap_or(types::Size::ZERO)
     }
 
     fn scalar_of(&self, ty: &Ty<'db>) -> Option<Scalar> {
@@ -683,9 +683,12 @@ impl<'db> Lower<'db> {
 
     /// Fills in what is between the fields of a class at `to`.
     fn zero_padding(&mut self, to: &Place, layout: &Layout) {
-        for &(offset, size) in &layout.padding {
-            let at = to.offset_by(offset);
-            self.out.push(Stmt::Zero { at, size });
+        for padding in &layout.padding {
+            let at = to.offset_by(padding.offset);
+            self.out.push(Stmt::Zero {
+                at,
+                size: padding.len,
+            });
         }
     }
 
@@ -1312,7 +1315,7 @@ impl<'db> Lower<'db> {
             return base;
         };
         let class = class(self.db, def);
-        let Some(field) = class.field(name) else {
+        let Some(field) = class.field_index(name) else {
             let value = self.no_attribute(&Ty::Struct(def), name, span);
             return Loc { value, ..base };
         };

@@ -287,8 +287,7 @@ impl Compiler {
         for file in Project::get(db).files(db) {
             for def in defs(db, *file) {
                 worklist.extend(&lower::check_values(db, *def).instances);
-                if let (Head::Function(_), [plain]) =
-                    (def.head(db), &types::checked_as(db, *def)[..])
+                if let (Head::Function(_), [plain]) = (def.head(db), types::checked_as(db, *def))
                     && plain.args(db).is_empty()
                 {
                     worklist.extend(&lower::lower(db, *plain).instances);

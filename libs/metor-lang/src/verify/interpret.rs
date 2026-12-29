@@ -947,7 +947,7 @@ fn eval_binary(op: Op, ty: Scalar, a: Value, b: Value) -> Result<Value, Stop> {
     let (ua, ub) = (a.raw.addr, b.raw.addr);
     let bits = a.bits;
     let same = |value| Value::new(bits, value);
-    let is_signed = matches!(ty, Scalar::Int(int) if int.signed());
+    let is_signed = matches!(ty, Scalar::Int(int) if int.is_signed());
     Ok(match op {
         Op::Add => same(ua.wrapping_add(ub)),
         Op::Sub => same(ua.wrapping_sub(ub)),
@@ -1037,7 +1037,7 @@ fn eval_compare(op: CompareOp, ty: Scalar, a: Value, b: Value) -> Value {
                 CompareOp::Ge => fa >= fb,
             }
         }
-        Scalar::Int(int) if int.signed() => {
+        Scalar::Int(int) if int.is_signed() => {
             let (sa, sb) = (a.signed(), b.signed());
             match op {
                 CompareOp::Eq => sa == sb,
@@ -1073,7 +1073,7 @@ fn eval_convert(from: Scalar, to: Scalar, value: Value) -> Value {
         (Scalar::Float(Float::F64), Scalar::Float(Float::F32)) => {
             Value::from_f32(bits_to_f64(value.raw.addr) as f32)
         }
-        (Scalar::Float(float), Scalar::Int(int)) if int.signed() => {
+        (Scalar::Float(float), Scalar::Int(int)) if int.is_signed() => {
             let limit = i64::MAX >> (64 - new_bits);
             let converted = bits_to_f64_widened(float, value.raw.addr) as i64;
             Value::new(new_bits, converted.clamp(-limit - 1, limit).cast_unsigned())
@@ -1082,16 +1082,16 @@ fn eval_convert(from: Scalar, to: Scalar, value: Value) -> Value {
             let converted = bits_to_f64_widened(float, value.raw.addr) as u64;
             Value::new(new_bits, converted.min(mask(new_bits)))
         }
-        (Scalar::Int(int), Scalar::Float(Float::F64)) if int.signed() => {
+        (Scalar::Int(int), Scalar::Float(Float::F64)) if int.is_signed() => {
             Value::from_f64(value.signed() as f64)
         }
-        (Scalar::Int(int), Scalar::Float(Float::F32)) if int.signed() => {
+        (Scalar::Int(int), Scalar::Float(Float::F32)) if int.is_signed() => {
             Value::from_f32(value.signed() as f32)
         }
         (_, Scalar::Float(Float::F64)) => Value::from_f64(value.raw.addr as f64),
         (_, Scalar::Float(Float::F32)) => Value::from_f32(value.raw.addr as f32),
         _ if new_bits < old_bits => Value::new(new_bits, value.raw.addr),
-        (Scalar::Int(int), _) if int.signed() && new_bits > old_bits => {
+        (Scalar::Int(int), _) if int.is_signed() && new_bits > old_bits => {
             Value::new(new_bits, value.signed().cast_unsigned())
         }
         _ => Value::new(new_bits, value.raw.addr),

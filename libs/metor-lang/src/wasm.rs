@@ -693,7 +693,7 @@ impl<'db> Emitter<'_, 'db> {
                     self.op(I::I32Const(bits as i32 - 1));
                     self.op(I::I32And);
                 }
-                self.op(match (op, bits, int.signed()) {
+                self.op(match (op, bits, int.is_signed()) {
                     (Op::Shl, 64, _) => I::I64Shl,
                     (Op::Shl, ..) => I::I32Shl,
                     (_, 64, true) => I::I64ShrS,
@@ -723,7 +723,7 @@ impl<'db> Emitter<'_, 'db> {
 
     /// Extends the 32-bit integer on the stack to 64 bits.
     fn widen(&mut self, int: Int) {
-        self.op(if int.signed() {
+        self.op(if int.is_signed() {
             I::I64ExtendI32S
         } else {
             I::I64ExtendI32U
@@ -733,7 +733,7 @@ impl<'db> Emitter<'_, 'db> {
     /// Drops the bits of the result on the stack that an 8 or 16-bit `int` has
     /// no room for. Wider integers have none.
     fn wrap(&mut self, int: Int) {
-        match (int.bits(), int.signed()) {
+        match (int.bits(), int.is_signed()) {
             (8, true) => self.op(I::I32Extend8S),
             (16, true) => self.op(I::I32Extend16S),
             (bits @ (8 | 16), false) => {
@@ -748,7 +748,7 @@ impl<'db> Emitter<'_, 'db> {
     fn divide(&mut self, op: Op, int: Int, a: &Expr, b: &Expr) {
         let wide = int.bits() == 64;
         let pick = |narrow, if_64| if wide { if_64 } else { narrow };
-        if !int.signed() {
+        if !int.is_signed() {
             self.expr(a);
             self.expr(b);
             return self.op(match op {
@@ -824,7 +824,7 @@ impl<'db> Emitter<'_, 'db> {
                 if from.bits() < 64 {
                     self.widen(from);
                 }
-                self.op(match (to, from.bits() == 64 && !from.signed()) {
+                self.op(match (to, from.bits() == 64 && !from.is_signed()) {
                     (Float::F32, false) => I::F32ConvertI64S,
                     (Float::F32, true) => I::F32ConvertI64U,
                     (Float::F64, false) => I::F64ConvertI64S,
@@ -833,7 +833,7 @@ impl<'db> Emitter<'_, 'db> {
             }
             (Scalar::Float(from), Scalar::Int(to)) => {
                 // These clamp to the limits, and turn NaN into 0.
-                self.op(match (from, to.bits() == 64, to.signed()) {
+                self.op(match (from, to.bits() == 64, to.is_signed()) {
                     (Float::F32, false, true) => I::I32TruncSatF32S,
                     (Float::F32, false, false) => I::I32TruncSatF32U,
                     (Float::F32, true, true) => I::I64TruncSatF32S,
@@ -875,13 +875,17 @@ impl<'db> Emitter<'_, 'db> {
     /// sign as `int`.
     fn clamp(&mut self, int: Int) {
         let value = self.scratch(Type::I32);
-        let (low, high) = if int.signed() {
+        let (low, high) = if int.is_signed() {
             let half = 1 << (int.bits() - 1);
             (Some(-half), half - 1)
         } else {
             (None, (1 << int.bits()) - 1)
         };
-        let less = if int.signed() { I::I32LtS } else { I::I32LtU };
+        let less = if int.is_signed() {
+            I::I32LtS
+        } else {
+            I::I32LtU
+        };
         let greater = low.map(|low| (low, I::I32GtS));
         for (limit, keep) in [(high, less)].into_iter().chain(greater) {
             self.op(I::LocalTee(value));
@@ -925,7 +929,7 @@ fn compare(op: CompareOp, ty: Scalar) -> I<'static> {
                 CompareOp::Ge => pick(I::F32Ge, I::F64Ge),
             };
         }
-        Scalar::Int(int) => (int.bits() == 64, int.signed()),
+        Scalar::Int(int) => (int.bits() == 64, int.is_signed()),
         Scalar::Bool | Scalar::Address => (false, false),
     };
     match (op, wide, signed) {

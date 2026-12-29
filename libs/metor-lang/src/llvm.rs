@@ -455,7 +455,7 @@ impl<'ctx, 'db> Backend<'ctx, 'db> {
         let name = match scalar {
             Scalar::Bool => "zeroext",
             Scalar::Int(int) if int.bits() < 32 && self.extends => {
-                if int.signed() {
+                if int.is_signed() {
                     "signext"
                 } else {
                     "zeroext"
@@ -1107,7 +1107,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
                 if let Scalar::Float(_) = e.ty {
                     self.float_op(*op, left, right)?
                 } else {
-                    let signed = matches!(e.ty, Scalar::Int(int) if int.signed());
+                    let signed = matches!(e.ty, Scalar::Int(int) if int.is_signed());
                     let (left, right) = (left.into_int_value(), right.into_int_value());
                     self.int_op(*op, signed, left, right)?.into()
                 }
@@ -1263,7 +1263,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         a: BasicValueEnum<'ctx>,
         b: BasicValueEnum<'ctx>,
     ) -> BuildResult<IntValue<'ctx>> {
-        let signed = matches!(ty, Scalar::Int(int) if int.signed());
+        let signed = matches!(ty, Scalar::Int(int) if int.is_signed());
         let pick = |yes, no| if signed { yes } else { no };
         let int = match op {
             CompareOp::Eq => IntPredicate::EQ,
@@ -1301,14 +1301,14 @@ impl<'ctx> Emitter<'_, 'ctx, '_> {
         let value = self.expr(value)?;
         let ty = self.backend.scalar(to);
         let builder = &self.builder;
-        let from_signed = matches!(from, Scalar::Int(int) if int.signed());
+        let from_signed = matches!(from, Scalar::Int(int) if int.is_signed());
         Ok(match (from, to) {
             (Scalar::Float(_), Scalar::Float(_)) => builder
                 .build_float_cast(value.into_float_value(), ty.into_float_type(), "")?
                 .into(),
             (Scalar::Float(_), Scalar::Int(int)) => {
                 // These clamp to the limits, and turn NaN into 0.
-                let name = if int.signed() {
+                let name = if int.is_signed() {
                     "llvm.fptosi.sat"
                 } else {
                     "llvm.fptoui.sat"

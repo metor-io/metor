@@ -378,7 +378,7 @@ impl<'db> Lower<'db> {
         let mut seen_fields = Vec::new();
         for (i, (arg, pattern)) in args.iter().enumerate() {
             let field = match arg {
-                Some(arg) => class.field(arg),
+                Some(arg) => class.field_index(arg),
                 None => (i < class.fields.len()).then_some(i),
             };
             let Some(field) = field.filter(|field| *field < offsets.len()) else {

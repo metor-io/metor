@@ -695,7 +695,7 @@ impl<'db> Lower<'db> {
         let Ty::Struct(def) = self.vars[var].ty else {
             return None;
         };
-        Some((var, class(self.db, def).field(field)?))
+        Some((var, class(self.db, def).field_index(field)?))
     }
 
     /// Reports a field that `__init__` has not set, if it can end here.

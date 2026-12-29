@@ -172,7 +172,7 @@ impl<'db> Lower<'db> {
         let (ty, scalar) = match number.ty {
             Scalar::Float(float) => (Ty::Float(float), number.ty),
             _ if is_float_style => (F64, Scalar::Float(Float::F64)),
-            Scalar::Int(int) if int.signed() => (Ty::Int(Int::I64), Scalar::I64),
+            Scalar::Int(int) if int.is_signed() => (Ty::Int(Int::I64), Scalar::I64),
             _ => (Ty::Int(Int::U64), Scalar::Int(Int::U64)),
         };
         let number = match number.ty == scalar {
@@ -553,9 +553,9 @@ impl Style {
         let is_wide = ty == Scalar::Float(Float::F64);
         let (is_signed, bits, digits) = match ty {
             Scalar::Int(int) => {
-                let most = 1_u128 << (int.bits() - u32::from(int.signed()));
+                let most = 1_u128 << (int.bits() - u32::from(int.is_signed()));
                 let digits = u64::from(most.ilog10()) + 1;
-                (int.signed(), u64::from(int.bits()), digits)
+                (int.is_signed(), u64::from(int.bits()), digits)
             }
             _ => (true, 0, if is_wide { 309 } else { 39 }),
         };

@@ -119,7 +119,7 @@ fn describe_params<'db>(
 }
 
 fn size_of<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Size {
-    size(db, ty).unwrap_or(Size { size: 0, align: 1 })
+    size(db, ty).unwrap_or(Size::ZERO)
 }
 
 fn full_name<'db>(db: &'db dyn Database, def: Def<'db>) -> String {
@@ -228,14 +228,14 @@ impl<'db> Describer<'db> {
         let class_layout = layout(db, instance);
         let base_names = bases(db, instance)
             .skip(1)
-            .map(|base| Ty::Struct(base).spell(db, true));
+            .map(|base| Ty::Struct(base).qualified_name(db));
         let args = instance.args(db).iter().map(|arg| match arg {
             GenericArg::Type(ty) => ClassArg::Type(self.ty(ty)),
             GenericArg::Size(size) => ClassArg::Size(size.known().unwrap_or(1)),
         });
         manifest::Class {
             name: full_name(db, instance.def(db)),
-            full_name: Ty::Struct(instance).spell(db, true),
+            full_name: Ty::Struct(instance).qualified_name(db),
             args: args.collect(),
             bases: base_names.collect(),
             size: class_layout.size.size,

@@ -985,7 +985,7 @@ impl<'db> Lower<'db> {
         } else {
             // A larger step could wrap, so it stops short at `stop`. How far
             // that is fits the unsigned type, whatever the bounds are.
-            let unsigned = Scalar::Int(int.unsigned());
+            let unsigned = Scalar::Int(int.to_unsigned());
             let most = i128::from(u64::MAX >> (64 - int.bits()));
             let (high, low) = if step > 0 { (&stop, &at) } else { (&at, &stop) };
             let left = Expr::binary(Op::Sub, high.clone(), low.clone());

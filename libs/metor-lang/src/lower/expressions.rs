@@ -291,7 +291,7 @@ impl<'db> Lower<'db> {
         match (inner.ty, &*inner.kind) {
             (Scalar::Float(_), M::Float(x)) => Value::scalar(value.ty, Expr::float(inner.ty, -x.0)),
             (Scalar::Int(int), _)
-                if !int.signed() || !matches!(value.ty, Ty::Int(_) | Ty::Duration) =>
+                if !int.is_signed() || !matches!(value.ty, Ty::Int(_) | Ty::Duration) =>
             {
                 self.no_operator("-", &value.ty, span)
             }
@@ -336,7 +336,7 @@ impl<'db> Lower<'db> {
             }
             return self.no_operator("~", &value.ty, span);
         };
-        let ones = if int.signed() {
+        let ones = if int.is_signed() {
             -1
         } else {
             (1 << int.bits()) - 1
@@ -1018,7 +1018,7 @@ impl<'db> Lower<'db> {
                 let class = class(self.db, *def);
                 let mut fields = class.fields.iter();
                 class.kind == ClassKind::Dataclass
-                    && !layout(self.db, *def).recursive
+                    && !layout(self.db, *def).is_recursive()
                     && fields.all(|field| self.has_equality(&field.ty))
             }
             Ty::FrameStr(_) => true,

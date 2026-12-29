@@ -240,7 +240,7 @@ fn rules_from(first: u32) -> Vec<(Vec<Scalar>, Expr)> {
 fn exact(int: Int, bits: u64) -> i128 {
     let up = 128 - int.bits();
     let value = u128::from(bits) << up;
-    if int.signed() {
+    if int.is_signed() {
         value.cast_signed() >> up
     } else {
         (value >> up).cast_signed()
@@ -316,7 +316,7 @@ fn expected(result: &Expr, args: &[u64]) -> Option<Result<u64, i32>> {
             }
             // Clamped by hand, where `i128` holds every limit.
             let a = float(a)? as i128;
-            let (least, most) = if int.signed() {
+            let (least, most) = if int.is_signed() {
                 (-(1 << (int.bits() - 1)), (1 << (int.bits() - 1)) - 1)
             } else {
                 (0, (1 << int.bits()) - 1)

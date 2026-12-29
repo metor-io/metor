@@ -853,7 +853,7 @@ impl<'db> Lower<'db> {
         span: Span,
         to: &Place,
     ) -> Vec<u32> {
-        if init(self.db, of).is_some() && !layout(self.db, of).recursive {
+        if init(self.db, of).is_some() && !layout(self.db, of).is_recursive() {
             return self.construct_plain(of, args, span, to);
         }
         if class(self.db, of).kind == ClassKind::Plain {
@@ -877,7 +877,7 @@ impl<'db> Lower<'db> {
     ) -> Vec<u32> {
         let (class, layout) = (class(self.db, of), layout(self.db, of));
         let mut from = Vec::new();
-        if layout.recursive {
+        if layout.is_recursive() {
             return from;
         }
         // `Quat(x=.., y=.., z=.., w=..)` leaves no doubt about where `w` goes.

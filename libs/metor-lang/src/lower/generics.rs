@@ -5,7 +5,8 @@ use crate::db::{GenericArg, Project, generics};
 use crate::mir::{Arg, Callee};
 use crate::syntax::FunctionHead;
 use crate::types::{
-    MAX_WEIGHT, Matcher, bounds, default_arg, misused, misused_args, patterns, version, weight,
+    MAX_WEIGHT, Matcher, ResolveError, bounds, default_arg, misused, misused_args, patterns,
+    version, weight,
 };
 use crate::wasm::{Type, local_type};
 
@@ -122,15 +123,15 @@ impl<'db> Lower<'db> {
         };
         let found = self.infer(def, &[], &params, args, span, wanted)?;
         match version(self.db, def, found) {
-            Ok(Some(found)) => match misused(self.db, &Ty::Struct(found)) {
+            Ok(found) => match misused(self.db, &Ty::Struct(found)) {
                 Some(message) => {
                     self.error(span, message);
                     None
                 }
                 None => Some(found),
             },
-            Ok(None) => None,
-            Err(message) => {
+            Err(ResolveError::AlreadyReported) => None,
+            Err(ResolveError::Message(message)) => {
                 self.error(span, message);
                 None
             }

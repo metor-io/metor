@@ -20,15 +20,6 @@ pub(crate) enum Int {
     Usize,
 }
 
-impl Float {
-    pub(crate) fn bits(self) -> u32 {
-        match self {
-            Float::F32 => 32,
-            Float::F64 => 64,
-        }
-    }
-}
-
 impl Int {
     pub(crate) fn bits(self) -> u32 {
         match self {
@@ -39,12 +30,12 @@ impl Int {
         }
     }
 
-    pub(crate) fn signed(self) -> bool {
+    pub(crate) fn is_signed(self) -> bool {
         matches!(self, Int::I8 | Int::I16 | Int::I32 | Int::I64)
     }
 
-    /// The unsigned integer of the same width.
-    pub(crate) fn unsigned(self) -> Int {
+    /// Returns the unsigned integer type of the same bit width.
+    pub(crate) fn to_unsigned(self) -> Int {
         match self {
             Int::I8 => Int::U8,
             Int::I16 => Int::U16,
@@ -56,16 +47,18 @@ impl Int {
 
     pub(crate) fn contains(self, value: i128) -> bool {
         let bits = self.bits();
-        let (min, max) = if self.signed() {
+        let (min, max) = if self.is_signed() {
             (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
         } else {
             (0, (1 << bits) - 1)
         };
         (min..=max).contains(&value)
     }
+}
 
-    fn name(self) -> &'static str {
-        match self {
+impl std::fmt::Display for Int {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
             Int::I8 => "i8",
             Int::I16 => "i16",
             Int::I32 => "i32",
@@ -75,7 +68,7 @@ impl Int {
             Int::U32 => "u32",
             Int::U64 => "u64",
             Int::Usize => "usize",
-        }
+        })
     }
 }
 
@@ -83,6 +76,24 @@ impl Int {
 pub(crate) enum Float {
     F32,
     F64,
+}
+
+impl Float {
+    pub(crate) fn bits(self) -> u32 {
+        match self {
+            Float::F32 => 32,
+            Float::F64 => 64,
+        }
+    }
+}
+
+impl std::fmt::Display for Float {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Float::F32 => "f32",
+            Float::F64 => "f64",
+        })
+    }
 }
 
 /// A compile-time dimension: either a concrete positive length or a symbolic
@@ -100,11 +111,13 @@ impl Dim {
             Dim::Param(_) => None,
         }
     }
+}
 
-    pub(crate) fn display(&self) -> String {
+impl std::fmt::Display for Dim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Dim::Known(n) => format!("Literal[{n}]"),
-            Dim::Param(name) => name.clone(),
+            Dim::Known(n) => write!(f, "Literal[{n}]"),
+            Dim::Param(name) => f.write_str(name),
         }
     }
 }
@@ -177,7 +190,7 @@ impl<'db> Ty<'db> {
     /// Whether it lives in memory and has a view somewhere inside.
     pub(crate) fn holds_view(&self, db: &'db dyn Database) -> bool {
         match self {
-            Ty::Struct(of) => *class_borrows(db, *of),
+            Ty::Struct(instance) => class_borrows(db, *instance),
             Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => inner.borrows(db),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.borrows(db)),
             _ => false,
@@ -215,31 +228,39 @@ impl<'db> Ty<'db> {
                 inner.viewed(db, elements);
             }
             Ty::Tuple(all) | Ty::Union(all) => all.iter().for_each(|ty| ty.viewed(db, elements)),
-            Ty::Struct(of) if *class_borrows(db, *of) => {
-                let fields = class(db, *of).fields.iter();
-                fields.for_each(|field| field.ty.viewed(db, elements));
+            Ty::Struct(instance) if class_borrows(db, *instance) => {
+                for field in &class(db, *instance).fields {
+                    field.ty.viewed(db, elements);
+                }
             }
             _ => {}
         }
     }
 
-    /// Whether it has a run of `wanted` in its own memory.
+    /// Whether it has a contiguous run of `wanted` in its own memory.
     fn has_run(&self, db: &'db dyn Database, wanted: &Ty<'db>) -> bool {
         match self {
             Ty::Param(_) => true,
             Ty::FrameStr(_) => *wanted == Ty::Int(Int::U8),
             Ty::Array(element, dims) => {
-                let mut rows = (1..=dims.len()).map(|taken| Ty::row(element, &dims[taken - 1..]));
-                rows.any(|row| row == *wanted) || element.has_run(db, wanted)
+                **element == *wanted
+                    || matches!(
+                        wanted,
+                        Ty::Array(other_elem, other_dims)
+                            if other_elem == element
+                                && other_dims.len() < dims.len()
+                                && dims.ends_with(other_dims)
+                    )
+                    || element.has_run(db, wanted)
             }
             Ty::FixedList(element, _) => **element == *wanted || element.has_run(db, wanted),
             Ty::Option(inner) => inner.has_run(db, wanted),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| ty.has_run(db, wanted)),
-            Ty::Struct(of) if layout(db, *of).recursive => true,
-            Ty::Struct(of) => {
-                let mut fields = class(db, *of).fields.iter();
-                fields.any(|field| field.ty.has_run(db, wanted))
-            }
+            Ty::Struct(instance) if layout(db, *instance).is_recursive() => true,
+            Ty::Struct(instance) => class(db, *instance)
+                .fields
+                .iter()
+                .any(|field| field.ty.has_run(db, wanted)),
             _ => false,
         }
     }
@@ -275,38 +296,53 @@ impl<'db> Ty<'db> {
     }
 
     pub(crate) fn is_copy(&self, db: &'db dyn Database) -> bool {
+        self.is_copy_with(db, false)
+    }
+
+    fn is_copy_with(&self, db: &'db dyn Database, param_is_copy: bool) -> bool {
         match self {
-            // A generic one is only if what it holds is.
-            Ty::Struct(of) => {
-                let class = class(db, *of);
-                let mut fields = class.fields.iter();
-                class.copy && (of.args(db).is_empty() || fields.all(|f| f.ty.is_copy(db)))
+            // A generic struct is Copy only if all of its instantiated fields are Copy.
+            Ty::Struct(instance) => {
+                let class_def = class(db, *instance);
+                class_def.copy
+                    && (instance.args(db).is_empty()
+                        || class_def
+                            .fields
+                            .iter()
+                            .all(|f| f.ty.is_copy_with(db, param_is_copy)))
             }
-            Ty::Array(element, _) | Ty::Option(element) => element.is_copy(db),
-            Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| ty.is_copy(db)),
-            Ty::FixedList(..) | Ty::Param(_) => false,
+            Ty::Array(element, _) | Ty::Option(element) => element.is_copy_with(db, param_is_copy),
+            Ty::Tuple(all) | Ty::Union(all) => {
+                all.iter().all(|ty| ty.is_copy_with(db, param_is_copy))
+            }
+            Ty::FixedList(..) => false,
+            Ty::Param(_) => param_is_copy,
             _ => true,
         }
     }
 
     pub(crate) fn display(&self, db: &'db dyn Database) -> String {
-        self.spell(db, false)
+        self.format(db, TypeFormat::Short)
     }
 
-    /// Writes it, with the module of each class if this is to tell any two
-    /// types apart.
-    pub(crate) fn spell(&self, db: &'db dyn Database, full: bool) -> String {
-        let name = |def: Def<'db>| match full {
-            true => format!("{}.{}", def.file(db).name(db), def.name(db)),
-            false => def.name(db).into(),
-        };
-        let float = |f: &Float| match f {
-            Float::F32 => "f32",
-            Float::F64 => "f64",
+    /// Formats this type with fully qualified `module.Class` names and explicit
+    /// generic arguments.
+    pub(crate) fn qualified_name(&self, db: &'db dyn Database) -> String {
+        self.format(db, TypeFormat::Qualified)
+    }
+
+    fn format(&self, db: &'db dyn Database, style: TypeFormat) -> String {
+        let full = style == TypeFormat::Qualified;
+        let name = |def: Def<'db>| {
+            if full {
+                format!("{}.{}", def.file(db).name(db), def.name(db))
+            } else {
+                def.name(db).into()
+            }
         };
         match self {
-            Ty::Int(int) => int.name().into(),
-            Ty::Float(f) => float(f).into(),
+            Ty::Int(int) => int.to_string(),
+            Ty::Float(float) => float.to_string(),
             Ty::Bool => "bool".into(),
             Ty::Timestamp => "Timestamp".into(),
             Ty::Duration => "Duration".into(),
@@ -316,42 +352,46 @@ impl<'db> Ty<'db> {
                 (Ty::Float(Float::F64), [Dim::Known(3), Dim::Known(3)]) => "Mat3".into(),
                 (Ty::Float(Float::F64), [Dim::Known(6), Dim::Known(6)]) => "Mat6".into(),
                 _ => {
-                    let dims: Vec<_> = dims.iter().map(Dim::display).collect();
-                    format!("Array[{}, {}]", element.spell(db, full), dims.join(", "))
+                    let dims: Vec<_> = dims.iter().map(ToString::to_string).collect();
+                    format!("Array[{}, {}]", element.format(db, style), dims.join(", "))
                 }
             },
             Ty::FixedList(element, n) => {
-                format!("FixedList[{}, {}]", element.spell(db, full), n.display())
+                format!("FixedList[{}, {n}]", element.format(db, style))
             }
-            Ty::Slice(element) => format!("Slice[{}]", element.spell(db, full)),
+            Ty::Slice(element) => format!("Slice[{}]", element.format(db, style)),
             Ty::Str => "str".into(),
-            Ty::FrameStr(n) => format!("FrameStr[{}]", n.display()),
+            Ty::FrameStr(n) => format!("FrameStr[{n}]"),
             Ty::Tuple(all) => {
-                let all: Vec<_> = all.iter().map(|ty| ty.spell(db, full)).collect();
+                let all: Vec<_> = all.iter().map(|ty| ty.format(db, style)).collect();
                 format!("tuple[{}]", all.join(", "))
             }
             Ty::Union(all) => {
-                let all: Vec<_> = all.iter().map(|ty| ty.spell(db, full)).collect();
+                let all: Vec<_> = all.iter().map(|ty| ty.format(db, style)).collect();
                 all.join(" | ")
             }
-            Ty::Option(inner) => format!("{} | None", inner.spell(db, full)),
+            Ty::Option(inner) => format!("{} | None", inner.format(db, style)),
             Ty::Enum(def) => name(*def),
-            Ty::Struct(of) => {
-                let (def, args) = (of.def(db), of.args(db));
-                // As it would be written, without what its defaults say.
+            Ty::Struct(instance) => {
+                let (def, args) = (instance.def(db), instance.args(db));
+                // Omit trailing default arguments in short display mode.
                 let written = (0..args.len())
                     .rev()
                     .find(|i| {
                         full || default_arg(db, def, *i, &mut Vec::new()).as_ref() != args.get(*i)
                     })
                     .map_or(0, |last| last + 1);
-                let args = args[..written].iter().map(|arg| match arg {
-                    GenericArg::Type(ty) => ty.spell(db, full),
-                    GenericArg::Size(size) => size.display(),
-                });
-                match &args.collect::<Vec<_>>()[..] {
-                    [] => name(def),
-                    args => format!("{}[{}]", name(def), args.join(", ")),
+                let args: Vec<_> = args[..written]
+                    .iter()
+                    .map(|arg| match arg {
+                        GenericArg::Type(ty) => ty.format(db, style),
+                        GenericArg::Size(size) => size.to_string(),
+                    })
+                    .collect();
+                if args.is_empty() {
+                    name(def)
+                } else {
+                    format!("{}[{}]", name(def), args.join(", "))
                 }
             }
             Ty::Param(name) => name.clone(),
@@ -360,11 +400,20 @@ impl<'db> Ty<'db> {
     }
 }
 
-/// Whether a class has a view somewhere inside.
-#[salsa::tracked]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeFormat {
+    Short,
+    Qualified,
+}
+
+/// Whether a class contains a borrowed view anywhere in its fields.
+#[salsa::tracked(returns(copy))]
 pub fn class_borrows<'db>(db: &'db dyn Database, instance: Instance<'db>) -> bool {
-    let mut fields = class(db, instance).fields.iter();
-    !layout(db, instance).recursive && fields.any(|field| field.ty.borrows(db))
+    !layout(db, instance).is_recursive()
+        && class(db, instance)
+            .fields
+            .iter()
+            .any(|field| field.ty.borrows(db))
 }
 
 /// How a function takes a parameter.
@@ -446,7 +495,7 @@ pub(crate) struct Class<'db> {
 }
 
 impl<'db> Class<'db> {
-    pub(crate) fn field(&self, name: &str) -> Option<usize> {
+    pub(crate) fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|field| field.name == name)
     }
 
@@ -456,6 +505,18 @@ impl<'db> Class<'db> {
         let fits = |int: &Int| int.contains(max.unwrap_or(0));
         let sizes = [Int::U8, Int::U16, Int::U32];
         sizes.into_iter().find(fits).unwrap_or(Int::U64)
+    }
+}
+
+pub(crate) enum ResolveError {
+    /// Already reported by the target definition itself.
+    AlreadyReported,
+    Message(String),
+}
+
+impl From<String> for ResolveError {
+    fn from(message: String) -> Self {
+        ResolveError::Message(message)
     }
 }
 
@@ -773,36 +834,35 @@ impl<'a, 'db> Reader<'a, 'db> {
             return Ty::Struct(Instance::new(db, def, found));
         }
         match version(db, def, found) {
-            Ok(Some(of)) => Ty::Struct(of),
-            Ok(None) => Ty::Error,
-            Err(message) => self.error(span, message),
+            Ok(instance) => Ty::Struct(instance),
+            Err(ResolveError::AlreadyReported) => Ty::Error,
+            Err(ResolveError::Message(message)) => self.error(span, message),
         }
     }
 
-    /// Reads the class that `def` extends, or says what is wrong with it if
-    /// nothing else does.
-    fn base(&mut self, def: Def<'db>, expr: &Expr) -> Result<Instance<'db>, Option<String>> {
+    /// Reads the class that `def` extends, or returns why it cannot be extended.
+    fn base(&mut self, def: Def<'db>, expr: &Expr) -> Result<Instance<'db>, ResolveError> {
         let db = self.db;
         let mut seen = vec![def];
         while let Some(next) = seen.last().and_then(|last| base_def(db, *last)) {
             if next == def {
-                return Err(Some(format!("`{}` extends itself", def.name(db))));
+                return Err(format!("`{}` extends itself", def.name(db)).into());
             }
             if seen.contains(&next) {
                 // The classes in that circle report it.
-                return Err(None);
+                return Err(ResolveError::AlreadyReported);
             }
             seen.push(next);
         }
         let is_class = |def: Def<'db>| matches!(def.head(db), Head::Class(_));
         if base_def(db, def).is_some_and(|base| !is_class(base)) {
-            return Err(Some("only a class can be extended".into()));
+            return Err("only a class can be extended".to_string().into());
         }
         match self.ty(expr) {
             Ty::Struct(base) => Ok(base),
-            Ty::Error => Err(None),
-            Ty::Enum(_) => Err(Some("an enum cannot be extended".into())),
-            _ => Err(Some("only a class can be extended".into())),
+            Ty::Error => Err(ResolveError::AlreadyReported),
+            Ty::Enum(_) => Err("an enum cannot be extended".to_string().into()),
+            _ => Err("only a class can be extended".to_string().into()),
         }
     }
 
@@ -862,7 +922,7 @@ impl<'a, 'db> Reader<'a, 'db> {
             _ => return (self.ty(expr), Mode::Read),
         };
         let ty = self.ty(inner);
-        (self.lendable(ty, mode == Mode::Mut, expr.span), mode)
+        (self.lendable(ty, mode, expr.span), mode)
     }
 
     /// Reads the type in `mut[T]`, `own[T]`, or `new[T]`, or one that is in none
@@ -878,15 +938,15 @@ impl<'a, 'db> Reader<'a, 'db> {
         }
     }
 
-    /// Reports a `ty` that cannot be in a `mut` or an `own`.
-    fn lendable(&mut self, ty: Ty<'db>, is_mut: bool, span: Span) -> Ty<'db> {
+    /// Reports a `ty` that cannot be wrapped in `mut` or `own`.
+    fn lendable(&mut self, ty: Ty<'db>, mode: Mode, span: Span) -> Ty<'db> {
         match ty {
             Ty::Option(_) => self.error(span, "this cannot be optional yet"),
             ty if ty.is_view() => {
                 let ty = ty.display(self.db);
                 self.error(span, format!("a `{ty}` is always a read-only borrow"))
             }
-            ty if ty.is_scalar() && is_mut => {
+            ty if ty.is_scalar() && mode == Mode::Mut => {
                 let message = "a `mut` holds fields or elements; return a new value instead";
                 self.error(span, message)
             }
@@ -906,7 +966,7 @@ impl<'a, 'db> Reader<'a, 'db> {
             _ => return (self.ty(expr), None),
         };
         let ty = self.ty(inner);
-        let ty = self.lendable(ty, true, expr.span);
+        let ty = self.lendable(ty, Mode::Mut, expr.span);
         let is_external = matches!(def.head(self.db), Head::Function(f) if f.external.is_some());
         if export(self.db, def).is_some() || is_external {
             let message = "what a host calls cannot lend its result; return a value";
@@ -1129,17 +1189,19 @@ pub(crate) fn init<'db>(db: &'db dyn Database, class: Instance<'db>) -> Option<I
 /// says no way to make it.
 pub(crate) fn is_host_made<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
     match ty {
-        Ty::Struct(of) if layout(db, *of).recursive => false,
-        Ty::Struct(of) => {
-            let class = class(db, *of);
-            let mut fields = class.fields.iter();
-            // One that transforms is only there to extend.
+        Ty::Struct(instance) if layout(db, *instance).is_recursive() => false,
+        Ty::Struct(instance) => {
+            let class_def = class(db, *instance);
+            // A `@dataclass_transform` base class exists only to be extended.
             let is_base = matches!(
-                of.def(db).head(db),
-                Head::Class(head) if head.transforms.is_some()
+                instance.def(db).head(db),
+                Head::Class(head) if head.dataclass_transform.is_some()
             );
-            (class.kind == ClassKind::Plain && init(db, *of).is_none() && !is_base)
-                || fields.any(|field| is_host_made(db, &field.ty))
+            (class_def.kind == ClassKind::Plain && init(db, *instance).is_none() && !is_base)
+                || class_def
+                    .fields
+                    .iter()
+                    .any(|field| is_host_made(db, &field.ty))
         }
         Ty::Array(inner, _) | Ty::Option(inner) | Ty::FixedList(inner, _) => {
             is_host_made(db, inner)
@@ -1280,33 +1342,36 @@ pub(crate) fn misused_args<'db>(
     })
 }
 
-/// The version of a class that has these type parameters, or what is wrong with
-/// it. `None` is what the class itself reports.
+/// Instantiates `def` with `args`, returning an error if bounds/limits fail or
+/// if the class definition itself has errors.
 pub(crate) fn version<'db>(
     db: &'db dyn Database,
     def: Def<'db>,
     args: Vec<GenericArg<'db>>,
-) -> Result<Option<Instance<'db>>, String> {
+) -> Result<Instance<'db>, ResolveError> {
     if args.is_empty() {
-        return Ok(Some(Instance::plain(db, def)));
+        return Ok(Instance::plain(db, def));
     }
     if reaches_itself(db, def) {
-        return Ok(None);
+        return Err(ResolveError::AlreadyReported);
     }
     let name = def.name(db);
     if args.iter().map(|arg| weight(db, arg)).sum::<usize>() > MAX_WEIGHT {
-        return Err(format!("this `{name}` is made of too many types"));
+        return Err(format!("this `{name}` is made of too many types").into());
     }
     bounds(db, def, &args)?;
-    let of = Instance::new(db, def, args);
-    if let Some(error) = class(db, of).errors.first() {
-        let mut checks = checked_as(db, def).iter();
-        return match checks.all(|check| class(db, *check).errors.is_empty()) {
-            true => Err(format!("in `{}`: {}", of.display(db), error.message)),
-            false => Ok(None),
+    let instance = Instance::new(db, def, args);
+    if let Some(error) = class(db, instance).errors.first() {
+        return if checked_as(db, def)
+            .iter()
+            .all(|check| class(db, *check).errors.is_empty())
+        {
+            Err(format!("in `{}`: {}", instance.display(db), error.message).into())
+        } else {
+            Err(ResolveError::AlreadyReported)
         };
     }
-    Ok(Some(of))
+    Ok(instance)
 }
 
 /// Checks that each of `args` is one that `T: (f32, f64)` lists. [`misused_args`]
@@ -1388,10 +1453,10 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
         if let Some(expr) = &head.base {
             match reader.base(def, expr) {
                 Ok(base) => extend(&mut reader, &mut class, base, expr.span),
-                Err(Some(message)) => {
+                Err(ResolveError::Message(message)) => {
                     reader.error(expr.span, message);
                 }
-                Err(None) => {}
+                Err(ResolveError::AlreadyReported) => {}
             }
         }
         if makes_itself {
@@ -1405,11 +1470,12 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
             if makes_itself && field.default.is_some() {
                 reader.error(field.span, "set this in `__init__`");
             }
-            if let Some(other) = class.field(&field.name) {
+            if let Some(other) = class.field_index(&field.name) {
                 let owner = class.fields[other].owner.def(db);
-                let message = match owner == def {
-                    true => format!("`{}` is declared twice", field.name),
-                    false => format!("`{}` already has a `{}`", owner.name(db), field.name),
+                let message = if owner == def {
+                    format!("`{}` is declared twice", field.name)
+                } else {
+                    format!("`{}` already has a `{}`", owner.name(db), field.name)
                 };
                 reader.error(field.span, message);
             }
@@ -1426,10 +1492,10 @@ pub fn class<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Class<'db> 
     class
 }
 
-/// Adds what `class` gets from its base.
+/// Adds what `class_def` inherits from `base`.
 fn extend<'db>(
     reader: &mut Reader<'_, 'db>,
-    class: &mut Class<'db>,
+    class_def: &mut Class<'db>,
     base: Instance<'db>,
     span: Span,
 ) {
@@ -1440,15 +1506,14 @@ fn extend<'db>(
         reader.error(span, message);
         return;
     }
-    class.base = Some(base);
-    class.fields.clone_from(&self::class(db, base).fields);
-    let mut transforms = bases(db, base).filter_map(|base| match base.def(db).head(db) {
-        Head::Class(head) => head.transforms,
+    class_def.base = Some(base);
+    class_def.fields.clone_from(&class(db, base).fields);
+    if let Some(transform) = bases(db, base).find_map(|base| match base.def(db).head(db) {
+        Head::Class(head) => head.dataclass_transform,
         _ => None,
-    });
-    if let Some(keyword_only) = transforms.next() {
-        class.kind = ClassKind::Dataclass;
-        class.keyword_only = keyword_only;
+    }) {
+        class_def.kind = ClassKind::Dataclass;
+        class_def.keyword_only = transform.kw_only_default;
     }
 }
 
@@ -1523,33 +1588,39 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
             message: format!("`{}` contains itself", def.name(db)),
         }];
     }
-    let class = class(db, instance);
-    let mut errors = class.errors.clone();
+    let class_def = class(db, instance);
+    let mut errors = class_def.errors.clone();
     let mut error = |span, message| errors.push(Error { span, message });
-    let class_layout = layout(db, instance);
-    if class_layout.recursive {
-        error(
-            Span::default(),
-            format!("`{}` contains itself", def.name(db)),
-        );
-        return errors;
-    }
-    if class_layout.too_large {
-        error(
-            Span::default(),
-            format!("`{}` exceeds the maximum allowed size", def.name(db)),
-        );
+    match layout(db, instance).error {
+        Some(SizeError::Recursive) => {
+            error(
+                Span::default(),
+                format!("`{}` contains itself", def.name(db)),
+            );
+            return errors;
+        }
+        Some(SizeError::TooLarge) => {
+            error(
+                Span::default(),
+                format!("`{}` exceeds the maximum allowed size", def.name(db)),
+            );
+        }
+        None => {}
     }
     let (copy, base) = match def.head(db) {
         Head::Class(head) => (head.copy, head.base.as_ref()),
         _ => (None, None),
     };
-    if let (Some(expr), Some(base)) = (base, class.base)
+    if let (Some(expr), Some(base)) = (base, class_def.base)
         && let Some(message) = misused(db, &Ty::Struct(base))
     {
         error(expr.span, message);
     }
-    for field in class.fields.iter().filter(|field| field.owner == instance) {
+    for field in class_def
+        .fields
+        .iter()
+        .filter(|field| field.owner == instance)
+    {
         if let Some(message) = misused(db, &field.ty) {
             error(field.span, message);
         }
@@ -1557,35 +1628,21 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, instance: Instance<'db>) 
     // One version of a generic class that is Copy is enough. A version whose
     // base is refused lacks its fields, and that is reported already.
     let never_copy = |name: &str| {
-        let mut all = checked_as(db, def).iter();
-        all.all(|of| {
-            let mut fields = self::class(db, *of).fields.iter();
-            let field = fields.find(|field| field.name == name);
-            field.is_some_and(|field| !could_copy(db, &field.ty))
+        checked_as(db, def).iter().all(|inst| {
+            class(db, *inst)
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .is_some_and(|field| !field.ty.is_copy_with(db, true))
         })
     };
-    for field in &class.fields {
-        if class.copy && never_copy(&field.name) {
+    for field in &class_def.fields {
+        if class_def.copy && never_copy(&field.name) {
             let message = format!("`{}.{}` is not Copy", def.name(db), field.name);
             error(copy.unwrap_or_default(), message);
         }
     }
     errors
-}
-
-/// Whether a `ty` is Copy if every type parameter in it is.
-fn could_copy<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> bool {
-    match ty {
-        Ty::Param(_) => true,
-        Ty::Array(element, _) | Ty::Option(element) => could_copy(db, element),
-        Ty::Tuple(all) | Ty::Union(all) => all.iter().all(|ty| could_copy(db, ty)),
-        Ty::Struct(of) if !of.args(db).is_empty() => {
-            let class = class(db, *of);
-            let mut fields = class.fields.iter();
-            class.copy && fields.all(|field| could_copy(db, &field.ty))
-        }
-        ty => ty.is_copy(db),
-    }
 }
 
 /// The size and alignment of a type, as C lays it out.
@@ -1596,28 +1653,48 @@ pub(crate) struct Size {
 }
 
 impl Size {
+    pub(crate) const ZERO: Self = Size { size: 0, align: 1 };
+
     fn scalar(size: u32) -> Self {
         Size { size, align: size }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) enum SizeError {
     Recursive,
     TooLarge,
 }
 
+/// An alignment padding gap inside a struct or tuple layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct Padding {
+    pub offset: u32,
+    pub len: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) struct Layout {
     pub size: Size,
-    /// One per field, in order.
+    /// Byte offset of each field, in declaration order.
     pub offsets: Vec<u32>,
-    /// The offset and length of each gap.
-    pub padding: Vec<(u32, u32)>,
-    /// The class contains itself, so it has no size.
-    pub recursive: bool,
-    /// The layout overflowed [`MAX_SIZE`].
-    pub too_large: bool,
+    /// Alignment padding gaps within the layout.
+    pub padding: Vec<Padding>,
+    /// Set if the layout is recursive or overflows [`MAX_SIZE`].
+    pub error: Option<SizeError>,
+}
+
+impl Layout {
+    pub(crate) fn is_recursive(&self) -> bool {
+        self.error == Some(SizeError::Recursive)
+    }
+
+    fn checked_size(&self) -> Result<Size, SizeError> {
+        match self.error {
+            Some(err) => Err(err),
+            None => Ok(self.size),
+        }
+    }
 }
 
 /// Maximum total byte size permitted for any single value.
@@ -1644,25 +1721,26 @@ fn extended_layout<'a, 'db: 'a>(
         },
         mut offsets,
         mut padding,
-        mut recursive,
-        mut too_large,
+        mut error,
     } = base.cloned().unwrap_or(Layout {
-        size: Size { size: 0, align: 1 },
+        size: Size::ZERO,
         offsets: Vec::new(),
         padding: Vec::new(),
-        recursive: false,
-        too_large: false,
+        error: None,
     });
-    let mut pad = |at: u32, align: u32, too_large: &mut bool| -> u32 {
+    let mut pad = |at: u32, align: u32, error: &mut Option<SizeError>| -> u32 {
         match at.checked_next_multiple_of(align) {
             Some(next) if next <= MAX_SIZE => {
                 if next > at {
-                    padding.push((at, next - at));
+                    padding.push(Padding {
+                        offset: at,
+                        len: next - at,
+                    });
                 }
                 next
             }
             _ => {
-                *too_large = true;
+                error.get_or_insert(SizeError::TooLarge);
                 MAX_SIZE
             }
         }
@@ -1670,54 +1748,48 @@ fn extended_layout<'a, 'db: 'a>(
     for ty in types {
         let field = match checked_size(db, ty) {
             Ok(field) => field,
-            Err(SizeError::Recursive) => {
-                recursive = true;
-                break;
-            }
-            Err(SizeError::TooLarge) => {
-                too_large = true;
+            Err(err) => {
+                error = Some(err);
                 break;
             }
         };
-        at = pad(at, field.align, &mut too_large);
+        at = pad(at, field.align, &mut error);
         offsets.push(at);
         match at.checked_add(field.size) {
             Some(next) if next <= MAX_SIZE => at = next,
             _ => {
-                too_large = true;
+                error.get_or_insert(SizeError::TooLarge);
                 at = MAX_SIZE;
             }
         }
         align = align.max(field.align);
     }
-    let size = pad(at, align, &mut too_large);
+    let size = pad(at, align, &mut error);
     Layout {
         size: Size { size, align },
         offsets,
         padding,
-        recursive,
-        too_large,
+        error,
     }
 }
 
 #[salsa::tracked(cycle_result = recursive_layout)]
 pub fn layout<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Layout {
-    let class = class(db, instance);
+    let class_def = class(db, instance);
     // Its base is all of its start, with the padding at its end, so that what
     // writes a whole base cannot write to the fields after that.
-    let base = class.base.map(|base| layout(db, base));
+    let base = class_def.base.map(|base| layout(db, base));
     let inherited = base.map_or(0, |base| base.offsets.len());
-    let own = class.fields.iter().skip(inherited);
+    let own = class_def.fields.iter().skip(inherited);
     extended_layout(db, base, own.map(|field| &field.ty))
 }
 
 fn recursive_layout<'db>(_: &'db dyn Database, _: salsa::Id, _: Instance<'db>) -> Layout {
     Layout {
-        size: Size { size: 0, align: 1 },
+        size: Size::ZERO,
         offsets: Vec::new(),
         padding: Vec::new(),
-        recursive: true,
-        too_large: false,
+        error: Some(SizeError::Recursive),
     }
 }
 
@@ -1771,7 +1843,7 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
         Ty::Float(Float::F32) => Size::scalar(4),
         Ty::Float(Float::F64) | Ty::Timestamp | Ty::Duration => Size::scalar(8),
         Ty::Bool => Size::scalar(1),
-        Ty::None | Ty::Error => Size { size: 0, align: 1 },
+        Ty::None | Ty::Error => Size::ZERO,
         Ty::Param(_) => Size::scalar(8),
         Ty::Enum(def) => Size::scalar(enumeration(db, *def).repr().bits() / 8),
         Ty::Array(element, dims) => {
@@ -1803,18 +1875,9 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
                 align,
             }
         }
-        Ty::Tuple(all) => {
-            let layout = struct_layout(db, all.iter());
-            if layout.recursive {
-                return Err(SizeError::Recursive);
-            }
-            if layout.too_large {
-                return Err(SizeError::TooLarge);
-            }
-            layout.size
-        }
+        Ty::Tuple(all) => struct_layout(db, all.iter()).checked_size()?,
         Ty::Union(all) => {
-            let mut max_size = Size { size: 0, align: 1 };
+            let mut max_size = Size::ZERO;
             for ty in all {
                 let one = checked_size(db, ty)?;
                 max_size.size = max_size.size.max(one.size);
@@ -1832,16 +1895,7 @@ pub(crate) fn checked_size<'db>(db: &'db dyn Database, ty: &Ty<'db>) -> Result<S
             size: len.known().unwrap_or(1),
             align: 1,
         },
-        Ty::Struct(def) => {
-            let layout = layout(db, *def);
-            if layout.recursive {
-                return Err(SizeError::Recursive);
-            }
-            if layout.too_large {
-                return Err(SizeError::TooLarge);
-            }
-            layout.size
-        }
+        Ty::Struct(instance) => layout(db, *instance).checked_size()?,
     })
 }
 
@@ -1859,7 +1913,7 @@ const MAX_COMBINATIONS: usize = 16;
 /// Representative instances to check a function or class against: concrete
 /// choices for bounded type parameters, `Ty::Param` for unbounded types, and
 /// `Dim::Param` for size parameters.
-#[salsa::tracked]
+#[salsa::tracked(returns(deref))]
 pub fn checked_as<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Instance<'db>> {
     if let Head::Alias(_) | Head::Const { .. } = def.head(db) {
         return Vec::new();
@@ -1924,10 +1978,9 @@ pub(crate) fn generics_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
         }
     }
     let first = params.iter().position(|param| param.default.is_some());
-    if let Some(param) = first.and_then(|first| {
-        let mut rest = params[first..].iter();
-        rest.find(|param| param.default.is_none())
-    }) {
+    if let Some(param) =
+        first.and_then(|first| params[first..].iter().find(|param| param.default.is_none()))
+    {
         errors.push(Error {
             span: Span::default(),
             message: format!("`{}` needs a default, as those before it have", param.name),
@@ -2055,6 +2108,14 @@ pub(crate) struct Matcher<'a, 'db> {
     pub known: Vec<(&'a str, Option<GenericArg<'db>>)>,
 }
 
+impl std::fmt::Debug for Matcher<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Matcher")
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'db> Matcher<'_, 'db> {
     /// Whether `pattern` has a parameter that is not known yet.
     pub(crate) fn needs(&self, pattern: &Ty<'db>) -> bool {
@@ -2067,7 +2128,7 @@ impl<'db> Matcher<'_, 'db> {
             Ty::FrameStr(size) => self.needs_size(size),
             Ty::Option(inner) | Ty::Slice(inner) => self.needs(inner),
             Ty::Tuple(all) | Ty::Union(all) => all.iter().any(|ty| self.needs(ty)),
-            Ty::Struct(of) => of.args(self.db).iter().any(|arg| match arg {
+            Ty::Struct(instance) => instance.args(self.db).iter().any(|arg| match arg {
                 GenericArg::Type(ty) => self.needs(ty),
                 GenericArg::Size(size) => self.needs_size(size),
             }),
@@ -2080,13 +2141,13 @@ impl<'db> Matcher<'_, 'db> {
     }
 
     fn is_unknown(&self, name: &str) -> bool {
-        let mut known = self.known.iter();
-        known.any(|(param, arg)| *param == name && arg.is_none())
+        self.known
+            .iter()
+            .any(|(param, arg)| *param == name && arg.is_none())
     }
 
     fn set(&mut self, name: &str, found: GenericArg<'db>) {
-        let mut known = self.known.iter_mut();
-        if let Some((_, arg)) = known.find(|(param, _)| *param == name) {
+        if let Some((_, arg)) = self.known.iter_mut().find(|(param, _)| *param == name) {
             arg.get_or_insert(found);
         }
     }
@@ -2154,13 +2215,16 @@ impl<'db> Matcher<'_, 'db> {
     /// or else what a parameter in it stands for.
     fn learn_one_of(&mut self, patterns: &[Ty<'db>], ty: &Ty<'db>) {
         let def = |ty: &Ty<'db>| match ty {
-            Ty::Struct(of) => Some(of.def(self.db)),
+            Ty::Struct(instance) => Some(instance.def(self.db)),
             _ => None,
         };
         let same = |pattern: &&Ty<'db>| def(pattern).is_some() && def(pattern) == def(ty);
         let is_param = |pattern: &&Ty<'db>| matches!(pattern, Ty::Param(_));
-        let mut all = patterns.iter();
-        if let Some(pattern) = all.find(same).or_else(|| patterns.iter().find(is_param)) {
+        if let Some(pattern) = patterns
+            .iter()
+            .find(same)
+            .or_else(|| patterns.iter().find(is_param))
+        {
             self.learn(pattern, ty);
         }
     }
@@ -2174,19 +2238,19 @@ impl<'db> Matcher<'_, 'db> {
 
 /// How many types `arg` is made of.
 pub(crate) fn weight(db: &dyn Database, arg: &GenericArg<'_>) -> usize {
-    fn of(db: &dyn Database, ty: &Ty<'_>) -> usize {
+    fn type_weight(db: &dyn Database, ty: &Ty<'_>) -> usize {
         1 + match ty {
             Ty::Array(inner, _)
             | Ty::Option(inner)
             | Ty::FixedList(inner, _)
-            | Ty::Slice(inner) => of(db, inner),
-            Ty::Tuple(all) | Ty::Union(all) => all.iter().map(|ty| of(db, ty)).sum(),
+            | Ty::Slice(inner) => type_weight(db, inner),
+            Ty::Tuple(all) | Ty::Union(all) => all.iter().map(|ty| type_weight(db, ty)).sum(),
             Ty::Struct(class) => class.args(db).iter().map(|arg| weight(db, arg)).sum(),
             _ => 0,
         }
     }
     match arg {
-        GenericArg::Type(ty) => of(db, ty),
+        GenericArg::Type(ty) => type_weight(db, ty),
         GenericArg::Size(_) => 1,
     }
 }

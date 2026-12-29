@@ -216,7 +216,7 @@ impl<'db> Lower<'db> {
         let Some((element, dims)) = ty.numbers() else {
             return Value::error();
         };
-        if matches!(element, Ty::Int(int) if !int.signed()) {
+        if matches!(element, Ty::Int(int) if !int.is_signed()) {
             return self.no_operator("-", &ty, span);
         }
         let (dims, element) = (dims.to_vec(), element.clone());

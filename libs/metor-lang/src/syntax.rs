@@ -334,15 +334,20 @@ pub(crate) enum ClassKind {
     Enum,
 }
 
+/// `@dataclass_transform(...)` metadata attached to a base class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct DataclassTransform {
+    pub kw_only_default: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct ClassHead {
-    /// What its own decorators and base say. One of its bases may be
-    /// `transforms`, and then it is a `Dataclass` too.
+    /// What its own decorators and base say. One of its bases may carry
+    /// `dataclass_transform`, making subclasses dataclasses as well.
     pub kind: ClassKind,
     pub base: Option<Expr>,
-    /// From `@dataclass_transform(..)`, which makes dataclasses of the classes
-    /// that extend it: whether their arguments are keyword-only.
-    pub transforms: Option<bool>,
+    /// Present if decorated with `@dataclass_transform(..)`.
+    pub dataclass_transform: Option<DataclassTransform>,
     pub generics: Vec<TypeParam>,
     /// The span of `@derive(Copy)`.
     pub copy: Option<Span>,
@@ -359,6 +364,7 @@ pub(crate) struct Field {
 }
 
 /// A top-level definition, before Salsa tracks it.
+#[derive(Debug)]
 pub(crate) struct Definition {
     pub name: String,
     /// Where the definition starts in its file.
@@ -382,7 +388,7 @@ pub(crate) struct Import {
 }
 
 /// Everything at the top level of a file. Its own errors are absolute.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct File {
     pub definitions: Vec<Definition>,
     pub imports: Vec<Import>,
@@ -435,24 +441,24 @@ fn is_string(stmt: &ast::Stmt) -> bool {
 impl File {
     fn top_level(&mut self, stmt: &ast::Stmt, first: bool) {
         let start = u32::from(stmt.range().start());
-        let mut lower = Lower {
+        let mut builder = AstBuilder {
             base: start,
             depth: 0,
             too_deep: false,
             errors: Vec::new(),
         };
         let name_span = match stmt {
-            ast::Stmt::FunctionDef(f) => lower.span(&f.name),
-            ast::Stmt::ClassDef(c) => lower.span(&c.name),
-            _ => lower.span(stmt),
+            ast::Stmt::FunctionDef(f) => builder.span(&f.name),
+            ast::Stmt::ClassDef(c) => builder.span(&c.name),
+            _ => builder.span(stmt),
         };
         let (name, head, body) = match stmt {
             ast::Stmt::FunctionDef(f) => {
-                let head = Head::Function(lower.function_head(f, None));
-                (f.name.to_string(), head, lower.body(&f.body))
+                let head = Head::Function(builder.function_head(f, None));
+                (f.name.to_string(), head, builder.body(&f.body))
             }
             ast::Stmt::ClassDef(c) => {
-                let class_head = lower.class(c);
+                let class_head = builder.class(c);
                 if class_head.kind != ClassKind::Enum {
                     for method in c.body.iter().filter_map(ast::Stmt::as_function_def_stmt) {
                         self.method(&c.name, &class_head.generics, method);
@@ -462,9 +468,13 @@ impl File {
             }
             ast::Stmt::AnnAssign(a) if a.target.is_name_expr() => match &a.value {
                 Some(value) => {
-                    let ty = Some(lower.expr(&a.annotation));
-                    let value = lower.expr(value);
-                    (name_of(&a.target), Head::Const { ty, value }, Vec::new())
+                    let ty = Some(builder.expr(&a.annotation));
+                    let value = builder.expr(value);
+                    (
+                        ident_name(&a.target).unwrap_or_default().into(),
+                        Head::Const { ty, value },
+                        Vec::new(),
+                    )
                 }
                 None => {
                     return self.errors.push(Error {
@@ -474,19 +484,23 @@ impl File {
                 }
             },
             ast::Stmt::Assign(a) if matches!(&a.targets[..], [t] if t.is_name_expr()) => {
-                let value = lower.expr(&a.value);
+                let value = builder.expr(&a.value);
                 (
-                    name_of(&a.targets[0]),
+                    ident_name(&a.targets[0]).unwrap_or_default().into(),
                     Head::Const { ty: None, value },
                     Vec::new(),
                 )
             }
             ast::Stmt::TypeAlias(alias) => {
                 if let Some(params) = &alias.type_params {
-                    lower.error(&**params, "generic types are not supported yet");
+                    builder.error(&**params, "generic types are not supported yet");
                 }
-                let ty = lower.expr(&alias.value);
-                (name_of(&alias.name), Head::Alias(ty), Vec::new())
+                let ty = builder.expr(&alias.value);
+                (
+                    ident_name(&alias.name).unwrap_or_default().into(),
+                    Head::Alias(ty),
+                    Vec::new(),
+                )
             }
             ast::Stmt::ImportFrom(import) => return self.import(import),
             _ if first && is_string(stmt) => return,
@@ -510,13 +524,13 @@ impl File {
             },
             head,
             body,
-            errors: lower.errors,
+            errors: builder.errors,
         });
     }
 
     fn method(&mut self, class: &str, generics: &[TypeParam], f: &ast::StmtFunctionDef) {
         let start = u32::from(f.range().start());
-        let mut lower = Lower {
+        let mut builder = AstBuilder {
             base: start,
             depth: 0,
             too_deep: false,
@@ -525,11 +539,11 @@ impl File {
         self.definitions.push(Definition {
             name: format!("{class}.{}", f.name),
             start,
-            name_span: lower.span(&f.name),
+            name_span: builder.span(&f.name),
             doc: docstring(&f.body),
-            head: Head::Function(lower.function_head(f, Some(generics))),
-            body: lower.body(&f.body),
-            errors: lower.errors,
+            head: Head::Function(builder.function_head(f, Some(generics))),
+            body: builder.body(&f.body),
+            errors: builder.errors,
         });
     }
 
@@ -561,22 +575,20 @@ impl File {
     }
 }
 
-fn name_of(expr: &ast::Expr) -> String {
-    expr.as_name_expr()
-        .map(|n| n.id.to_string())
-        .unwrap_or_default()
+fn ident_name(expr: &ast::Expr) -> Option<&str> {
+    expr.as_name_expr().map(|n| n.id.as_str())
 }
 
-struct Lower {
+struct AstBuilder {
     base: u32,
-    /// How deeply nested this is, up to [`MAX_DEPTH`].
+    /// Current nesting depth, bounded by [`MAX_DEPTH`].
     depth: u32,
-    /// Whether that was reported.
+    /// Whether the nesting limit error has already been reported.
     too_deep: bool,
     errors: Vec<Error>,
 }
 
-impl Lower {
+impl AstBuilder {
     fn span(&self, node: &impl Ranged) -> Span {
         relative(node.range(), self.base)
     }
@@ -600,13 +612,14 @@ impl Lower {
         });
     }
 
-    /// `class` is the type parameters of a method's class.
+    /// Lowers a function or method header; `class_generics` holds the enclosing
+    /// class's type parameters when lowering a method.
     fn function_head(
         &mut self,
         f: &ast::StmtFunctionDef,
-        class: Option<&[TypeParam]>,
+        class_generics: Option<&[TypeParam]>,
     ) -> FunctionHead {
-        let method = class.is_some();
+        let method = class_generics.is_some();
         let mut decorators = Vec::new();
         let mut external = None;
         let is_init = method && f.name.as_str() == "__init__";
@@ -621,7 +634,7 @@ impl Lower {
                 continue;
             }
             if let ast::Expr::Call(call) = &decorator.expression
-                && name_of(&call.func) == "extern"
+                && ident_name(&call.func) == Some("extern")
                 && !method
             {
                 if external.is_some() {
@@ -632,7 +645,7 @@ impl Lower {
                 continue;
             }
             if let ast::Expr::Call(call) = &decorator.expression
-                && name_of(&call.func) == "export"
+                && ident_name(&call.func) == Some("export")
                 && !method
             {
                 let tag = match &call.arguments.args[..] {
@@ -651,14 +664,14 @@ impl Lower {
                 });
                 continue;
             }
-            match (name_of(&decorator.expression).as_str(), method) {
-                ("staticmethod", true) => receiver = None,
-                (name @ ("mut" | "own" | "new"), _) => {
+            match (ident_name(&decorator.expression), method) {
+                (Some("staticmethod"), true) => receiver = None,
+                (Some(name @ ("mut" | "own" | "new")), _) => {
                     let message = format!("not a decorator; write `self: {name}[Self]`");
                     self.error(decorator, message);
                 }
-                ("export", true) => self.error(decorator, "a method cannot be exported"),
-                (name, false) if !name.is_empty() => decorators.push(Decorator {
+                (Some("export"), true) => self.error(decorator, "a method cannot be exported"),
+                (Some(name), false) => decorators.push(Decorator {
                     name: name.into(),
                     tag: None,
                     span: self.span(decorator),
@@ -669,27 +682,28 @@ impl Lower {
         if f.is_async {
             self.error(&f.name, "`async` is not supported");
         }
-        let class = class.unwrap_or_default();
-        let mut generics = class.to_vec();
-        let mut inherited = generics.len();
+        let class_generics = class_generics.unwrap_or_default();
+        let mut generics = if receiver.is_some() {
+            class_generics.to_vec()
+        } else {
+            Vec::new()
+        };
+        let inherited = generics.len();
         match &f.type_params {
             Some(params) if receiver == Some(Receiver::Init) => {
                 self.error(&**params, "an `__init__` cannot be generic");
             }
             Some(params) => {
                 self.type_params(params, &mut generics);
-                let mut own = generics[inherited..].iter();
-                if own.any(|param| param.default.is_some()) {
+                if generics[inherited..]
+                    .iter()
+                    .any(|param| param.default.is_some())
+                {
                     let message = "only a class's type parameters can have defaults";
                     self.error(&**params, message);
                 }
             }
             None => {}
-        }
-        if method && receiver.is_none() {
-            // As for ty: nothing says which version of the class it is of.
-            generics.drain(..inherited);
-            inherited = 0;
         }
         let p = &f.parameters;
         let is_exit = method && f.name.as_str() == "__exit__";
@@ -698,11 +712,13 @@ impl Lower {
             let ignored = extra.name.as_str() == "_"
                 && matches!(note, Some(ast::Expr::Name(name)) if name.id.as_str() == "object")
                 && p.kwarg.is_none();
-            match is_exit {
+            if is_exit {
                 // Python passes three arguments about an exception.
-                true if ignored => {}
-                true => self.error(&**extra, "`__exit__` takes `self` and `*_: object`"),
-                false => self.error(&**extra, "`*args` and `**kwargs` are not supported"),
+                if !ignored {
+                    self.error(&**extra, "`__exit__` takes `self` and `*_: object`");
+                }
+            } else {
+                self.error(&**extra, "`*args` and `**kwargs` are not supported");
             }
         }
         let posonly = p.posonlyargs.iter().map(|p| (p, true, false));
@@ -730,18 +746,28 @@ impl Lower {
             returns: f.returns.as_deref().map(|e| self.expr(e)),
         };
         if method && receiver.is_none() {
+            let own = &head.generics;
             let types = head.params.iter_mut().filter_map(|param| param.ty.as_mut());
             for ty in types.chain(&mut head.returns) {
-                self.refuse_class_params(ty, class);
+                self.refuse_class_params(ty, class_generics, own);
             }
         }
         head
     }
 
-    /// Reports where a static method's types name its class's type parameters.
-    fn refuse_class_params(&mut self, ty: &mut Expr, class: &[TypeParam]) {
+    /// Reports where a static method's types name its class's type parameters
+    /// (unless shadowed by the static method's own type parameters).
+    fn refuse_class_params(
+        &mut self,
+        ty: &mut Expr,
+        class_generics: &[TypeParam],
+        own_generics: &[TypeParam],
+    ) {
         match &mut ty.kind {
-            ExprKind::Name(name) if class.iter().any(|param| param.name == *name) => {
+            ExprKind::Name(name)
+                if class_generics.iter().any(|param| param.name == *name)
+                    && !own_generics.iter().any(|param| param.name == *name) =>
+            {
                 let message = format!(
                     "a static method cannot use its class's `{name}`; give it its own, as in \
                      `def f[U](..)`"
@@ -753,12 +779,12 @@ impl Lower {
                 ty.kind = ExprKind::Error;
             }
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                self.refuse_class_params(a, class);
-                self.refuse_class_params(b, class);
+                self.refuse_class_params(a, class_generics, own_generics);
+                self.refuse_class_params(b, class_generics, own_generics);
             }
             ExprKind::Tuple(all) => {
                 for ty in all {
-                    self.refuse_class_params(ty, class);
+                    self.refuse_class_params(ty, class_generics, own_generics);
                 }
             }
             _ => {}
@@ -813,7 +839,7 @@ impl Lower {
             Some(ast::Expr::Tuple(all)) => {
                 Bound::OneOf(all.elts.iter().map(|ty| self.expr(ty)).collect())
             }
-            Some(bound) if name_of(bound) == "int" => Bound::Size,
+            Some(bound) if ident_name(bound) == Some("int") => Bound::Size,
             Some(bound) => Bound::Extends(Box::new(self.expr(bound))),
         };
         Some(TypeParam {
@@ -825,20 +851,20 @@ impl Lower {
 
     fn class(&mut self, c: &ast::StmtClassDef) -> ClassHead {
         let mut dataclass = false;
-        let mut transforms = None;
+        let mut dataclass_transform = None;
         let mut copy = None;
         for decorator in &c.decorator_list {
             match &decorator.expression {
                 ast::Expr::Name(n) if n.id == "dataclass" => dataclass = true,
                 ast::Expr::Call(call)
-                    if name_of(&call.func) == "derive"
+                    if ident_name(&call.func) == Some("derive")
                         && call.arguments.keywords.is_empty()
-                        && matches!(&call.arguments.args[..], [a] if name_of(a) == "Copy") =>
+                        && matches!(&call.arguments.args[..], [a] if ident_name(a) == Some("Copy")) =>
                 {
                     copy = Some(self.span(decorator));
                 }
-                ast::Expr::Call(call) if name_of(&call.func) == "dataclass_transform" => {
-                    let keyword_only =
+                ast::Expr::Call(call) if ident_name(&call.func) == Some("dataclass_transform") => {
+                    let kw_only_default =
                         match (&call.arguments.args[..], &call.arguments.keywords[..]) {
                             ([], []) => Some(false),
                             ([], [k]) if k.arg.as_deref() == Some("kw_only_default") => {
@@ -846,10 +872,11 @@ impl Lower {
                             }
                             _ => None,
                         };
-                    if keyword_only.is_none() {
+                    if let Some(kw_only_default) = kw_only_default {
+                        dataclass_transform = Some(DataclassTransform { kw_only_default });
+                    } else {
                         self.error(call, "this only takes `kw_only_default=True` or `False`");
                     }
-                    transforms = keyword_only;
                 }
                 ast::Expr::Name(n) if n.id == "export" => {
                     self.error(decorator, "only a function can be exported");
@@ -870,21 +897,27 @@ impl Lower {
         if let [_, second, ..] = bases {
             self.error(second, "a class has at most one base");
         }
-        let is_enum = bases.first().is_some_and(|base| name_of(base) == "Enum");
-        let kind = match dataclass {
-            _ if is_enum => ClassKind::Enum,
-            true => ClassKind::Dataclass,
-            false => ClassKind::Plain,
+        let is_enum = bases
+            .first()
+            .is_some_and(|base| ident_name(base) == Some("Enum"));
+        let kind = if is_enum {
+            ClassKind::Enum
+        } else if dataclass {
+            ClassKind::Dataclass
+        } else {
+            ClassKind::Plain
         };
-        let base = bases.first().filter(|_| !is_enum);
-        let base = base.map(|base| self.expr(base));
+        let base = bases
+            .first()
+            .filter(|_| !is_enum)
+            .map(|base| self.expr(base));
         let mut fields = Vec::new();
         let mut init = None;
         for stmt in &c.body {
             match stmt {
                 ast::Stmt::AnnAssign(a) if a.target.is_name_expr() && kind != ClassKind::Enum => {
                     fields.push(Field {
-                        name: name_of(&a.target),
+                        name: ident_name(&a.target).unwrap_or_default().into(),
                         span: self.span(stmt),
                         ty: Some(self.expr(&a.annotation)),
                         default: a.value.as_deref().map(|e| self.expr(e)),
@@ -895,7 +928,7 @@ impl Lower {
                         && matches!(&a.targets[..], [t] if t.is_name_expr()) =>
                 {
                     fields.push(Field {
-                        name: name_of(&a.targets[0]),
+                        name: ident_name(&a.targets[0]).unwrap_or_default().into(),
                         span: self.span(stmt),
                         ty: None,
                         default: Some(self.expr(&a.value)),
@@ -923,7 +956,7 @@ impl Lower {
         ClassHead {
             kind,
             base,
-            transforms,
+            dataclass_transform,
             generics,
             copy,
             fields,
@@ -1075,6 +1108,14 @@ impl Lower {
     }
 
     fn pattern(&mut self, pattern: &ast::Pattern) -> Pattern {
+        let span = self.span(pattern);
+        if !self.deeper(pattern) {
+            self.depth -= 1;
+            return Pattern {
+                span,
+                kind: PatternKind::Error,
+            };
+        }
         let kind = match pattern {
             ast::Pattern::MatchAs(m) => match (&m.pattern, &m.name) {
                 (None, None) => PatternKind::Wildcard,
@@ -1082,12 +1123,16 @@ impl Lower {
                 (Some(inner), Some(name)) => {
                     PatternKind::As(Box::new(self.pattern(inner)), name.to_string())
                 }
-                (Some(inner), None) => return self.pattern(inner),
+                (Some(inner), None) => {
+                    let result = self.pattern(inner);
+                    self.depth -= 1;
+                    return result;
+                }
             },
             ast::Pattern::MatchSingleton(m) => match m.value {
                 ast::Singleton::None => PatternKind::None,
                 ast::Singleton::True | ast::Singleton::False => PatternKind::Value(Expr {
-                    span: self.span(pattern),
+                    span,
                     kind: ExprKind::Bool(m.value == ast::Singleton::True),
                 }),
             },
@@ -1097,21 +1142,24 @@ impl Lower {
             }
             ast::Pattern::MatchClass(m) if m.cls.is_name_expr() => {
                 let positional = m.arguments.patterns.iter().map(|p| (None, p));
-                let named = m.arguments.keywords.iter();
-                let named = named.map(|k| (Some(k.attr.to_string()), &k.pattern));
-                let args = positional.chain(named);
-                let args = args.map(|(name, p)| (name, self.pattern(p))).collect();
-                PatternKind::Class(name_of(&m.cls), args)
+                let named = m
+                    .arguments
+                    .keywords
+                    .iter()
+                    .map(|k| (Some(k.attr.to_string()), &k.pattern));
+                let args = positional
+                    .chain(named)
+                    .map(|(name, p)| (name, self.pattern(p)))
+                    .collect();
+                PatternKind::Class(ident_name(&m.cls).unwrap_or_default().into(), args)
             }
             _ => {
                 self.error(pattern, "this pattern is not supported yet");
                 PatternKind::Error
             }
         };
-        Pattern {
-            span: self.span(pattern),
-            kind,
-        }
+        self.depth -= 1;
+        Pattern { span, kind }
     }
 
     fn operator(op: ast::Operator) -> BinaryOp {

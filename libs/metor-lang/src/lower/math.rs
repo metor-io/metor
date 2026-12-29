@@ -109,7 +109,7 @@ impl<'db> Lower<'db> {
                 return Some(self.mismatch(arg.value.span, &element, own));
             }
         }
-        if name == "abs" && matches!(element, Ty::Int(int) if !int.signed()) {
+        if name == "abs" && matches!(element, Ty::Int(int) if !int.is_signed()) {
             let ty = element.display(self.db);
             return Some(self.error(span, format!("a `{ty}` is never negative")));
         }
