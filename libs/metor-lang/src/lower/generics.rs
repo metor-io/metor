@@ -226,7 +226,12 @@ impl<'db> Lower<'db> {
     /// As `probe`, with whether that is only the default for a literal, which
     /// gives way to any other type.
     pub(super) fn probe_all(&mut self, e: &syntax::Expr) -> (Ty<'db>, bool) {
-        let key = (std::ptr::from_ref(e).addr(), e.span);
+        let key = Probed {
+            at: std::ptr::from_ref(e).addr(),
+            span: e.span,
+            generics: self.generics.clone(),
+            present: self.flow.present.clone(),
+        };
         if let Some(found) = self.probed.get(&key) {
             return found.clone();
         }
@@ -237,7 +242,8 @@ impl<'db> Lower<'db> {
         found
     }
 
-    /// Runs `f`, then forgets all that it lowered.
+    /// Runs `f`, then forgets all that it lowered. What it expanded still
+    /// counts, because that limits how much work there is.
     pub(super) fn attempt<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let (errors, locals) = (self.errors.len(), self.locals.len());
         let (roots, instances) = (self.roots.len(), self.instances.len());
@@ -249,6 +255,8 @@ impl<'db> Lower<'db> {
         self.flow = flow;
         (self.effects, self.circular, self.hid) = (effects, circular, hid);
         self.roots.truncate(roots);
+        // Later roots take their numbers.
+        self.lent.split_off(&(roots as u32));
         self.instances.truncate(instances);
         self.locals.truncate(locals);
         self.errors.truncate(errors);

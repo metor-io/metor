@@ -287,6 +287,18 @@ struct Scope {
     loops: usize,
 }
 
+/// An expression, and what its type can depend on.
+#[derive(PartialEq, Eq, Hash)]
+struct Probed<'db> {
+    /// Where it is in memory.
+    at: usize,
+    span: Span,
+    /// The type parameters in scope.
+    generics: Vec<(String, GenericArg<'db>)>,
+    /// The variables known not to be `None`, by index into `vars`.
+    present: BTreeSet<usize>,
+}
+
 /// What is known at a point in the function, by index into `vars`.
 #[derive(Clone, Default)]
 struct Flow {
@@ -489,8 +501,8 @@ struct Lower<'db> {
     instances: Vec<Instance<'db>>,
     #[cfg(feature = "repl")]
     shown: Option<Ty<'db>>,
-    /// What `probe` found, by where the expression is in memory.
-    probed: HashMap<(usize, Span), (Ty<'db>, bool)>,
+    /// What `probe` found.
+    probed: HashMap<Probed<'db>, (Ty<'db>, bool)>,
     /// Whether a literal just got a type that nothing asked for.
     defaulted: bool,
     /// Canonical dummy local per symbolic size parameter name (`N`), so

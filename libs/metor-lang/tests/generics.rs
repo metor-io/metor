@@ -415,3 +415,28 @@ class C[T: (Items, f64)](B[T]):
     let refused = "`B` works on `FixedList[i32, Literal[2]]` or `u8`, not on `f64`";
     assert_eq!(errors, [format!("11: {refused}")]);
 }
+
+/// A default is lowered once for each type that a call needs it at.
+#[test]
+fn defaults_are_typed_anew_for_each_version() {
+    let source = "
+@derive(Copy)
+@dataclass
+class Box[T: (i32, f64)]:
+    v: T
+
+def one[T: (i32, f64)](a: T, b: T) -> T:
+    return a * b
+
+def product[T: (i32, f64)](x: T, k: T = Box[T](2).v * Box[T](3).v) -> T:
+    return x + k
+
+def called[T: (i32, f64)](x: T, k: T = one(Box[T](2).v, Box[T](3).v)) -> T:
+    return x + k
+
+def f() -> i32:
+    a = product(i32(1)) + called(i32(1))
+    return a + i32(product(0.5) + called(0.5))
+";
+    assert_eq!(i32_of(source, "f"), 27);
+}
