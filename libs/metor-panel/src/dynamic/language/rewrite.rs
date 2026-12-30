@@ -85,7 +85,7 @@ pub struct Program {
     /// computes. So it is also what identifies the expression.
     pub source: String,
     /// In the order they were typed. A sample of the first is what makes it
-    /// compute.
+    /// compute. If there are none, the host computes it at a steady rate.
     pub inputs: Vec<Input>,
     pub output: Ty,
     pub state: Option<State>,
@@ -138,10 +138,6 @@ pub fn compile(text: &str, resolver: &DbResolver) -> Result<Program, Diagnostics
     let mut module = Module::new(text, resolver);
     let body = module.rewrite(&expression.body)?;
     let whole = expression.body.range();
-    if module.inputs.is_empty() {
-        let message = "an expression needs a component to read, which says when to compute it";
-        return Err(Diagnostics::one(whole, message));
-    }
     let found = module.type_of(&body)?;
     let output = Ty::of_result(&found.ty).ok_or_else(|| {
         let message = format!(

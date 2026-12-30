@@ -211,9 +211,6 @@ fn what_is_not_an_expression_is_refused_and_never_panics() {
         "random(rpm)",
         "delta(\"a\")",
         "\"text\" if safe else \"other\"",
-        "1.0",
-        "now()",
-        "random()",
         "None",
         "rpm.foo",
         "yield rpm",
@@ -247,9 +244,16 @@ fn what_is_not_an_expression_is_refused_and_never_panics() {
 }
 
 #[test]
-fn an_expression_needs_something_to_compute_at() {
-    let (_, message) = refused("sine(1.0, 2.0)");
-    assert!(message.contains("needs a component"), "{message}");
+fn an_expression_can_read_no_component() {
+    for text in [
+        "sine(1.0, 2.0)",
+        "random()",
+        "now()",
+        "1.0",
+        "window(random(), 4)",
+    ] {
+        assert!(compiled(text).inputs.is_empty(), "{text}");
+    }
 }
 
 #[test]

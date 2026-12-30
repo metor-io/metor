@@ -153,7 +153,8 @@ struct ExpressionInner {
     /// deadlock in `maitake`'s `Sleep::drop`.
     worker: WorkerHandle,
     /// The same wiring, for computing the history the live evaluator never saw.
-    plan: ReplayPlan,
+    /// `None` if it reads no component, and so began when it was started.
+    plan: Option<ReplayPlan>,
     /// Set when it stops evaluating, so the binding can say why its
     /// component went quiet.
     health: program::Health,
@@ -175,11 +176,12 @@ impl Expression {
     pub fn new(
         node: Arc<Node>,
         evaluator: program::Evaluator,
-        plan: ReplayPlan,
+        component: ComponentId,
+        plan: Option<ReplayPlan>,
         worker: WorkerHandle,
     ) -> Self {
         Expression(Arc::new(ExpressionInner {
-            component: plan.output,
+            component,
             nodes: vec![node, evaluator.node],
             worker,
             plan,
@@ -191,7 +193,7 @@ impl Expression {
         self.0.component
     }
 
-    pub fn replay_plan(&self) -> ReplayPlan {
+    pub fn replay_plan(&self) -> Option<ReplayPlan> {
         self.0.plan.clone()
     }
 
@@ -267,19 +269,23 @@ impl Resolved {
     }
 
     /// The replay wiring, once every input's component is known to the db.
-    fn plan(&self, db: &DB) -> Result<ReplayPlan, ExprError> {
+    /// `None` if there are no inputs to replay.
+    fn plan(&self, db: &DB) -> Result<Option<ReplayPlan>, ExprError> {
+        if self.program().inputs.is_empty() {
+            return Ok(None);
+        }
         let inputs = db.with_state(|state| {
             let inputs = self.program().inputs.iter();
             inputs
                 .map(|input| state.get_component(input.id).cloned())
                 .collect::<Option<Vec<_>>>()
         });
-        Ok(ReplayPlan {
+        Ok(Some(ReplayPlan {
             compiled: self.compiled.clone(),
             inputs: inputs
                 .ok_or_else(|| ExprError::Unbound("an input's component is gone".into()))?,
             output: self.component,
-        })
+        }))
     }
 }
 
@@ -298,6 +304,7 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
         return Ok(running);
     }
     let plan = resolved.plan(db)?;
+    let component = resolved.component;
 
     let worker = session.worker(cx);
     let built = {
@@ -316,7 +323,7 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
             }
             let evaluator = program::spawn(&compiled, sources, DEFAULT_FUEL)?;
             let node = publish(&db, &name, evaluator.node.clone(), &label)?;
-            Ok(Expression::new(node, evaluator, plan, disposer))
+            Ok(Expression::new(node, evaluator, component, plan, disposer))
         })
     };
     let built = built
@@ -331,6 +338,7 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
 }
 
 /// How to compute history for an expression's component, running or not.
+/// `None` if there is none to compute, because it reads no component.
 ///
 /// A running expression carries its wiring. One that only exists as a
 /// component — left by an earlier session, or bound by id from the picker —
@@ -340,7 +348,7 @@ pub fn resolve(text: &str, session: &Session, cx: &mut App) -> Result<Expression
 /// be written under this id.
 pub fn replay_plan(id: ComponentId, session: &Session, cx: &App) -> Option<ReplayPlan> {
     if let Some(running) = running(id, session, cx) {
-        return Some(running.replay_plan());
+        return running.replay_plan();
     }
     replay_plan_from_metadata(id, session.db())
 }
@@ -351,6 +359,7 @@ pub fn replay_plan_from_metadata(id: ComponentId, db: &DB) -> Option<ReplayPlan>
     let resolved = resolve_text(&text, db).ok()?;
     (resolved.component == id)
         .then(|| resolved.plan(db).ok())
+        .flatten()
         .flatten()
 }
 

@@ -276,6 +276,39 @@ async fn too_much_work_parks_the_expression() {
     settle().await;
 }
 
+/// With no input to say when, an expression makes evenly spaced samples of its
+/// own, stamped with the time that its waves were computed for.
+#[stellarator::test]
+async fn an_expression_without_inputs_runs_on_a_clock() {
+    let bench = Bench::new(&[]);
+    let start = Timestamp::now();
+    let evaluator = wire(&bench, &bench.compile("sine(1.0, 3.0)"));
+    let mut reader = watch(&evaluator.node);
+    let mut found: Vec<(i64, f64)> = Vec::new();
+    while found.len() < 10 {
+        for (at, value) in reader.next().await.samples() {
+            found.push((at.0, f64::from_le_bytes(value.try_into().unwrap())));
+        }
+    }
+    for (at, value) in &found {
+        let cycle = at.rem_euclid(1_000_000) as f64 / 1e6;
+        let wanted = 3.0 * (std::f64::consts::TAU * cycle).sin();
+        assert!((value - wanted).abs() < 1e-4, "{value} != {wanted}");
+    }
+    // A slow machine may skip some, but never comes early.
+    assert!(found[0].0 >= start.0);
+    assert!(found.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 10_000));
+}
+
+#[stellarator::test]
+async fn a_fault_stops_an_expression_without_inputs() {
+    let bench = Bench::new(&[]);
+    let compiled = bench.compile("mean(random(), 1000)");
+    let evaluator = program::spawn(&compiled, Vec::new(), 1_000).unwrap();
+    let fault = fault(&evaluator).await;
+    assert!(fault.contains("fuel"), "{fault}");
+}
+
 /// Expressions share a node, and keep their history, when they compute the
 /// same thing over the same inputs.
 #[stellarator::test]

@@ -33,7 +33,8 @@ use crate::dynamic::ops::program::{Compiled, Held, Running};
 #[derive(Clone)]
 pub struct ReplayPlan {
     pub compiled: Arc<Compiled>,
-    /// One component per input, in the program's order.
+    /// One component per input, in the program's order. There is at least one:
+    /// an expression that reads nothing has no history to compute.
     pub inputs: Vec<Component>,
     /// The component the expression publishes into.
     pub output: ComponentId,

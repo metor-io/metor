@@ -438,7 +438,7 @@ impl SelectedReader {
         self.busy = true;
         let component = self.component.clone().unwrap();
         let tail: Vec<_> = self.tail.iter().cloned().collect();
-        let running = running.map(|e| e.replay_plan());
+        let running = running.and_then(|e| e.replay_plan());
         let key = self
             .expression_text
             .as_ref()

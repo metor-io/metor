@@ -444,7 +444,8 @@ async fn the_registry_does_not_keep_an_unused_expression_alive() {
         expressions::Expression::new(
             published,
             evaluator,
-            plan,
+            plan.output,
+            Some(plan),
             crate::dynamic::worker::DynamicWorker::new()
                 .handle()
                 .clone(),
@@ -1172,6 +1173,40 @@ fn a_trace_added_from_the_picker_keeps_its_expression_alive(cx: &mut gpui::TestA
             expressions::running(id, &session, cx).is_none(),
             "and removing the trace is what stops the expression"
         );
+    });
+}
+
+/// A wave on its own is a signal like any other: it fills in a component while
+/// something shows it. There is nothing to replay, running or saved.
+#[gpui::test]
+fn an_expression_without_components_makes_a_signal(cx: &mut gpui::TestAppContext) {
+    use std::sync::Arc;
+
+    let (db, _temp) = db_with_ids(&[]);
+    let db = Arc::new(db);
+    cx.update(|cx| {
+        let session = crate::Session::new(db.clone(), cx);
+        let expression =
+            expressions::resolve("=sine(1.0, 3.0)", &session, cx).expect("compiles and starts");
+        let id = expression.component_id();
+        let component = db.with_state(|s| s.get_component(id).cloned()).unwrap();
+        let newest = || component.time_series.latest().map(|s| s.timestamp());
+        let wait = |after| {
+            for _ in 0..400 {
+                if newest() > after {
+                    return newest();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("no sample after {after:?}: {:?}", expression.fault());
+        };
+        let first = wait(None);
+        wait(first);
+
+        assert!(expressions::replay_plan(id, &session, cx).is_none());
+        assert!(expressions::replay_plan_from_metadata(id, &db).is_none());
+        let bound = expressions::bind("=sine(1.0, 3.0)", &session, cx).unwrap();
+        assert_eq!(bound.id, id, "a saved panel gets the same one");
     });
 }
 

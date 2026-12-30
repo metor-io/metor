@@ -2,6 +2,7 @@
 
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use metor_db::ComponentSchema;
 use metor_db::disruptor::Disruptor;
@@ -23,6 +24,9 @@ pub const DEFAULT_FUEL: u64 = 1_000_000;
 /// Fuel for filling in the state, which happens once. A spectrum's makes a
 /// table of angles then.
 const SETUP_FUEL: u64 = 100_000_000;
+
+/// How often an expression that reads no component is evaluated: 100 Hz.
+const PERIOD: Duration = Duration::from_millis(10);
 
 /// The most memory one expression can have.
 const MAX_MEMORY: u64 = 256 << 20;
@@ -108,7 +112,8 @@ impl InputSource {
 
 /// Spawn the task that evaluates one expression.
 ///
-/// `sources` supplies one per input of the program, in its order.
+/// `sources` supplies one per input of the program, in its order. With none,
+/// nothing says when to evaluate, so a clock of its own does.
 pub fn spawn(
     compiled: &Arc<Compiled>,
     sources: Vec<InputSource>,
@@ -122,6 +127,16 @@ pub fn spawn(
     // has, so two that draw random numbers at once do not draw the same ones.
     let seed = id.0 ^ Timestamp::now().0 as u64;
     let instance = Running::new(compiled, seed, fuel)?;
+    let schema = compiled.program.output.schema();
+    let health = Health::default();
+    if sources.is_empty() {
+        let capacity = default_ring_bytes(schema.size());
+        let node = Node::spawn(id, schema, capacity, {
+            let health = health.clone();
+            move |output| generate(instance, output, health)
+        });
+        return Ok(Evaluator { node, health });
+    }
 
     let mut readers = Vec::with_capacity(sources.len());
     for (i, source) in sources.iter().enumerate() {
@@ -144,8 +159,6 @@ pub fn spawn(
         held,
     };
 
-    let schema = compiled.program.output.schema();
-    let health = Health::default();
     let node = Node::spawn(id, schema.clone(), default_ring_bytes(schema.size()), {
         let health = health.clone();
         move |output| async move {
@@ -331,6 +344,25 @@ async fn run(
     parked(inputs).await;
 }
 
+/// Evaluate an expression without inputs every [`PERIOD`].
+///
+/// Samples are stamped with when they were due rather than when the timer
+/// fired, so a wave has none of its jitter. What was missed while the computer
+/// slept is skipped, not made up for.
+async fn generate(mut instance: Running, output: Disruptor, health: Health) {
+    let mut due = Timestamp::now();
+    loop {
+        match instance.evaluate(due) {
+            Ok(value) => write_sample(&output, due, value),
+            Err(why) => return health.park(why),
+        }
+        let now = Timestamp::now();
+        due = (due + PERIOD).max(now);
+        // The limit is for a clock that was set back.
+        stellarator::sleep((due - now).min(PERIOD)).await;
+    }
+}
+
 /// Evaluate once and publish what came out.
 fn evaluate(
     instance: &mut Running,
@@ -353,7 +385,7 @@ async fn parked(mut inputs: Inputs) -> ! {
         for (i, reader) in inputs.others.iter_mut().enumerate() {
             drain(reader, i + 1, &mut inputs.held);
         }
-        stellarator::sleep(std::time::Duration::from_millis(50)).await;
+        stellarator::sleep(Duration::from_millis(50)).await;
     }
 }
 
