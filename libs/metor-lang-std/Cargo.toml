@@ -9,14 +9,18 @@ description = "The Rust functions that the library of metor-lang calls"
 
 [features]
 # Adds the functions to the `Linker` of a host that runs WASM.
-wasmi = ["dep:smallvec", "dep:wasmi", "dep:zerocopy"]
+wasmi = ["dep:inplace_it", "dep:wasmi", "dep:zerocopy"]
 
 [dependencies]
+inplace_it = { version = "0.3.6", optional = true }
 libm = "0.2.16"
 nox = { workspace = true }
-smallvec = { version = "1", features = ["const_generics", "union"], optional = true }
 wasmi = { version = "1.1", default-features = false, features = ["std"], optional = true }
 zerocopy = { version = "0.8.56", optional = true }
+
+[[test]]
+name = "allocations"
+required-features = ["wasmi"]
 
 [lints]
 workspace = true

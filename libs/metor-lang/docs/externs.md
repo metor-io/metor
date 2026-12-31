@@ -91,7 +91,7 @@ The crate `metor-lang-std` has the Rust side:
 
 Each is a safe function on slices and numbers. Macros make the `extern "C"` function of it, and with the feature `wasmi`, the one for a `Linker`. `add_to_linker` adds them all. The one for wasmi checks that each address is inside the module's memory, or else it traps.
 
-nox needed no change, and faer is called nowhere else. An inverse allocates if the matrix is larger than 12x12, or if faer's scratch space does not fit the stack.
+All three work on the stack, since a step of flight software may not allocate. For `f64` that holds up to 21x21 for `inverse`, at least 24x24 for `cholesky`, and 16x16 for a product, where faer begins to allocate. A test counts it. nox has `lu_inverse` for this, which works on slices.
 
 Without `wasmi` the crate has no `std`, and it compiles for a Cortex-M4F. Whether faer fits there, or is fast, is not known.
 

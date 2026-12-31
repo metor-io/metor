@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use smallvec::SmallVec;
+use inplace_it::{UninitializedSliceMemoryGuard, inplace_or_alloc_array};
 use wasmi::errors::LinkerError;
 use wasmi::{AsContextMut, Caller, Error, Func, Linker, Memory, TrapCode};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -32,9 +32,6 @@ pub fn add_to_linker<T: 'static>(
     Ok(())
 }
 
-/// Has room for a 6x6 matrix without allocating.
-type Numbers<N> = SmallVec<[N; 36]>;
-
 /// A number whose bytes are the same here as in a module.
 pub(crate) trait Number: FromBytes + IntoBytes + Immutable + Copy + 'static {}
 
@@ -59,11 +56,18 @@ pub(crate) fn product<T: 'static, N: Number>(
         let out = part::<N>(bytes, out, [rows, cols], 0)?;
         let left = part::<N>(bytes, left, [rows, inner], 0)?;
         let right = part::<N>(bytes, right, [inner, cols], 0)?;
-        let mut result = zeros(&bytes[out.clone()]);
+        let len = out.len() / size_of::<N>();
         let shape = [rows, inner, cols].map(|size| size as usize);
-        let (left, right) = (numbers(&bytes[left]), numbers(&bytes[right]));
-        matmul(&mut result, &left, &right, shape);
-        bytes[out].copy_from_slice(result.as_bytes());
+        inplace_or_alloc_array(len, |result: UninitializedSliceMemoryGuard<'_, N>| {
+            let mut result = result.slice(..len).init(|_| N::new_zeroed());
+            matmul(
+                &mut result,
+                &numbers(&bytes[left]),
+                &numbers(&bytes[right]),
+                shape,
+            );
+            bytes[out].copy_from_slice(result.as_bytes());
+        });
         Ok::<_, Error>(())
     };
     Func::wrap(store, run)
@@ -80,11 +84,14 @@ pub(crate) fn square<T: 'static, N: Number>(
         let from = part::<N>(bytes, from, [n, n], 0)?;
         // After the matrix is a `bool`.
         let out = part::<N>(bytes, out, [n, n], 1)?;
-        let mut result = zeros(&bytes[from.clone()]);
-        let is_there = find(&mut result, &numbers(&bytes[from]), n as usize);
-        let (out, last) = bytes[out].split_at_mut(result.as_bytes().len());
-        out.copy_from_slice(result.as_bytes());
-        last[0] = is_there.into();
+        let len = from.len() / size_of::<N>();
+        inplace_or_alloc_array(len, |result: UninitializedSliceMemoryGuard<'_, N>| {
+            let mut result = result.slice(..len).init(|_| N::new_zeroed());
+            let is_there = find(&mut result, &numbers(&bytes[from]), n as usize);
+            let (out, last) = bytes[out].split_at_mut(result.as_bytes().len());
+            out.copy_from_slice(result.as_bytes());
+            last[0] = is_there.into();
+        });
         Ok::<_, Error>(())
     };
     Func::wrap(store, run)
@@ -112,11 +119,6 @@ fn numbers<N: Number>(bytes: &[u8]) -> Cow<'_, [N]> {
         },
         Cow::Borrowed,
     )
-}
-
-/// As many zeros as there are numbers in `bytes`.
-fn zeros<N: Number>(bytes: &[u8]) -> Numbers<N> {
-    SmallVec::from_elem(N::new_zeroed(), bytes.len() / size_of::<N>())
 }
 
 #[cfg(test)]

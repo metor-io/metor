@@ -845,26 +845,8 @@ impl<T: Elem, D: Dim, S: StorageMut<T, D>> Array<T, D, S> {
         if self.as_slice().len() != expected {
             return Err(Error::NonSquareMatrix);
         }
-        if !self.as_slice().iter().all(|x| x.is_finite()) {
-            return Err(Error::NonFinite);
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        let mut lu = self.to_owned();
         let mut inv = self.to_owned();
-        let mut perm = D::ipiv(shape);
-        let mut perm_inv = D::ipiv(shape);
-        lu_inverse_faer(
-            lu.as_mut_slice(),
-            inv.as_mut_slice(),
-            perm.as_mut(),
-            perm_inv.as_mut(),
-            n,
-        )?;
-        if !inv.as_slice().iter().all(|x| x.is_finite()) {
-            return Err(Error::SingularMatrix);
-        }
+        lu_inverse(inv.as_mut_slice(), self.as_slice(), n)?;
         self.as_mut_slice().copy_from_slice(inv.as_slice());
         Ok(())
     }
@@ -1743,6 +1725,49 @@ where
         // SAFETY: `StrideIteratorMut` terminates when indices wrap past axis 0, so each
         // distinct index tuple is visited at most once and never yields aliasing `&mut T`.
         unsafe { self.buf.get_mut(i).map(|p| &mut *(p as *mut T)) }
+    }
+}
+
+/// Writes the inverse of an `n x n` matrix to `out`, with both stored row by row. This
+/// is what `Array::try_inverse` does for any `n` above 3.
+///
+/// What it works with is on the stack, up to 21x21 for `f64`. Beyond that faer needs more
+/// than 4 KiB, which is on the heap.
+///
+/// # Errors
+///
+/// If `from` has something that is not finite, or has no inverse. `out` can have
+/// anything in it then.
+///
+/// # Panics
+///
+/// If the length of a slice is not `n * n`.
+pub fn lu_inverse<T: RealField>(out: &mut [T], from: &[T], n: usize) -> Result<(), Error> {
+    let len = n.checked_mul(n).ok_or(Error::SizeOverflow)?;
+    assert!(
+        out.len() == len && from.len() == len,
+        "the slices do not match their shapes"
+    );
+    if !from.iter().all(|x| x.is_finite()) {
+        return Err(Error::NonFinite);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    inplace_it::inplace_or_alloc_array(len, |lu: inplace_it::UninitializedSliceMemoryGuard<T>| {
+        let mut lu = lu.slice(..len).init(|i| from[i]);
+        inplace_it::inplace_or_alloc_array(
+            2 * n,
+            |perms: inplace_it::UninitializedSliceMemoryGuard<u32>| {
+                let mut perms = perms.slice(..2 * n).init(|_| 0);
+                let (perm, perm_inv) = perms.split_at_mut(n);
+                lu_inverse_faer(&mut lu, out, perm, perm_inv, n)
+            },
+        )
+    })?;
+    match out.iter().all(|x| x.is_finite()) {
+        true => Ok(()),
+        false => Err(Error::SingularMatrix),
     }
 }
 

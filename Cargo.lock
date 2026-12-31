@@ -9243,9 +9243,9 @@ dependencies = [
 name = "metor-lang-std"
 version = "0.14.2"
 dependencies = [
+ "inplace_it",
  "libm",
  "nox",
- "smallvec 1.16.0",
  "wasmi",
  "zerocopy",
 ]
