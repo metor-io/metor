@@ -13,9 +13,28 @@ use crate::syntax::{Span, name_of};
 use crate::types::{Instance, Mode, Param, class, init, signature};
 
 /// An argument, as source writes it.
-struct Arg<'a> {
+pub(super) struct Arg<'a> {
     name: Option<&'a str>,
-    value: &'a ast::Expr,
+    pub value: &'a ast::Expr,
+    /// Whether it is a `*xs` or a `**xs`.
+    unpacks: bool,
+}
+
+/// The arguments of a call, in the order of the source.
+pub(super) fn args(call: &ast::ExprCall) -> impl Iterator<Item = Arg<'_>> {
+    let all = call.arguments.iter_source_order();
+    all.map(|arg| match arg {
+        ast::ArgOrKeyword::Arg(value) => Arg {
+            name: None,
+            value,
+            unpacks: value.is_starred_expr(),
+        },
+        ast::ArgOrKeyword::Keyword(keyword) => Arg {
+            name: keyword.arg.as_ref().map(ast::Identifier::as_str),
+            value: &keyword.value,
+            unpacks: keyword.arg.is_none(),
+        },
+    })
 }
 
 impl<'db> Checker<'db> {
@@ -175,15 +194,23 @@ impl<'db> Checker<'db> {
         receiver: Option<Expr<'db>>,
         call: &ast::ExprCall,
     ) -> Expr<'db> {
+        let written = split_type_args(&call.func).1;
+        if let Some(written) = written.filter(|_| def.version(self.db).is_some()) {
+            let message = "leave this out; the arguments say which version this calls";
+            return self.error(written.range(), message);
+        }
+        let first = usize::from(receiver.is_some());
+        let Some((def, given)) = self.version(def, class_types, first, call) else {
+            return self.already_reported(call.range);
+        };
         let sig = signature(self.db, def);
-        let types = self.type_args(def, class_types, split_type_args(&call.func).1);
+        let types = self.type_args(def, class_types, written);
         let params = self.replaced(&sig.params, &types);
         let mut all = Vec::with_capacity(params.len());
         if let (Some(receiver), Some(param)) = (receiver, params.first()) {
             all.push((0, self.pass(receiver, param, def.called(self.db))));
         }
-        let first = all.len();
-        self.bind(def, &params, first, call, &mut all);
+        self.bind(def, &params, first, call, given, &mut all);
         match self.known_ty(sig.returns.replace(self.db, &types)) {
             Ty::Error => self.already_reported(call.range),
             ty => {
@@ -216,8 +243,11 @@ impl<'db> Checker<'db> {
         let mut all = Vec::new();
         if let Some(init) = init(self.db, def) {
             let types = of.types(self.db);
+            let Some((init, given)) = self.version(init, types, 1, call) else {
+                return self.already_reported(span);
+            };
             let params = self.replaced(&signature(self.db, init).params, types);
-            self.bind(init, &params, 1, call, &mut all);
+            self.bind(init, &params, 1, call, given, &mut all);
             let init = Instance::new(self.db, init, types.to_vec());
             return Expr::new(ty, span, ExprKind::Call(init, all));
         }
@@ -237,7 +267,8 @@ impl<'db> Checker<'db> {
             positional_only: false,
             keyword_only: false,
         });
-        self.bind(def, &fields.collect::<Vec<_>>(), 0, call, &mut all);
+        let fields: Vec<_> = fields.collect();
+        self.bind(def, &fields, 0, call, Vec::new(), &mut all);
         Expr::new(ty, span, ExprKind::Make(all))
     }
 
@@ -266,31 +297,21 @@ impl<'db> Checker<'db> {
     }
 
     /// Checks arguments for the parameters of `def` from `first` on, and adds
-    /// them to `all` in the order that they run in.
+    /// them to `all` in the order that they run in. Those that are `given` are checked
+    /// already, which is all or none.
     fn bind(
         &mut self,
         def: Def<'db>,
         params: &[Param<'db>],
         first: usize,
         call: &ast::ExprCall,
+        given: Vec<Expr<'db>>,
         all: &mut Vec<(usize, Expr<'db>)>,
     ) {
         let mut matched = true;
-        for (i, arg) in call.arguments.iter_source_order().enumerate() {
-            let arg = match arg {
-                ast::ArgOrKeyword::Arg(value) => Arg { name: None, value },
-                ast::ArgOrKeyword::Keyword(keyword) => Arg {
-                    name: keyword.arg.as_ref().map(ast::Identifier::as_str),
-                    value: &keyword.value,
-                },
-            };
-            let unpacks =
-                arg.value.is_starred_expr() || arg.name.is_none() && i >= call.arguments.args.len();
-            let found = match unpacks {
-                true => Err("`*` and `**` arguments are not supported".into()),
-                false => parameter(params, first, first + i, &arg),
-            };
-            match found {
+        let mut given = given.into_iter();
+        for (i, arg) in args(call).enumerate() {
+            match parameter(params, first, first + i, &arg) {
                 Ok(param) if all.iter().any(|(other, _)| *other == param) => {
                     matched = false;
                     let message = format!("`{}` is given twice", params[param].name);
@@ -302,8 +323,9 @@ impl<'db> Checker<'db> {
                     if def.kind(self.db) == DefKind::Class {
                         self.check_private(def, &param.name, arg.value.range());
                     }
-                    let value = match param.mode {
-                        Mode::Change => self.expr(arg.value),
+                    let value = match (given.next(), param.mode) {
+                        (Some(value), _) => value,
+                        (None, Mode::Change) => self.expr(arg.value),
                         _ => self.wanted(arg.value, self.known_ty(param.ty)),
                     };
                     all.push((i, self.pass(value, param, def.called(self.db))));
@@ -410,7 +432,15 @@ fn is_literal(e: &ast::Expr) -> bool {
 
 /// Finds which parameter an argument is for, which is the one at `i` if it has
 /// no name.
-fn parameter(params: &[Param<'_>], first: usize, i: usize, arg: &Arg<'_>) -> Result<usize, String> {
+pub(super) fn parameter(
+    params: &[Param<'_>],
+    first: usize,
+    i: usize,
+    arg: &Arg<'_>,
+) -> Result<usize, String> {
+    if arg.unpacks {
+        return Err("`*` and `**` arguments are not supported".into());
+    }
     if let Some(name) = arg.name {
         let mut found = (first..params.len()).filter(|i| params[*i].name == name);
         return match found.next() {

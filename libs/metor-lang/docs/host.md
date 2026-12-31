@@ -161,7 +161,7 @@ A state can have a `Slice` in it, as `Input` does. The borrow checker already re
 
 A class's `__init__` is exported as `DetumbleState_init`. It takes the address to fill, and then what `__init__` takes. If any of that has a default, there is a `DetumbleState_init_defaults` as well.
 
-This is there for each class that an exported function takes, if it has an `__init__` or a default for every field. A class that is generic, or has a `Slice` in it, or whose `__init__` takes what a host cannot pass, has none. That is no error, as a host may not need one. Two classes of the same name in different modules, which both have one, are an error.
+This is there for each class that an exported function takes, if it has an `__init__` or a default for every field. A class that is generic, or has a `Slice` in it, or whose `__init__` takes what a host cannot pass or has more than one version, has none. That is no error, as a host may not need one. Two classes of the same name in different modules, which both have one, are an error.
 
 ### The manifest
 

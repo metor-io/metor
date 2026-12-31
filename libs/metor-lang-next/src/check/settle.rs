@@ -59,6 +59,7 @@ impl<'db> Checker<'db> {
             return None;
         }
         self.unknowns[id] = Some((found, span));
+        self.set.push(id);
         Some(found)
     }
 

@@ -19,12 +19,8 @@ pub(crate) fn describe<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> Ma
         all: Vec::new(),
         ids: HashMap::new(),
     };
-    let mut described = |role| {
-        let entries = entries.iter().filter(|entry| entry.role == role);
-        entries.map(|entry| types.function(entry)).collect()
-    };
-    let functions = described(Role::Function);
-    let constructors = described(Role::Constructor);
+    let functions = types.functions(entries, Role::Function);
+    let constructors = types.functions(entries, Role::Constructor);
     Manifest {
         version: VERSION,
         functions,
@@ -40,6 +36,11 @@ struct Types<'db> {
 }
 
 impl<'db> Types<'db> {
+    fn functions(&mut self, entries: &[Entry<'db>], role: Role) -> Vec<Function> {
+        let entries = entries.iter().filter(|entry| entry.role == role);
+        entries.map(|entry| self.function(entry)).collect()
+    }
+
     fn function(&mut self, entry: &Entry<'db>) -> Function {
         let db = self.db;
         let def = match entry.runs {

@@ -181,6 +181,7 @@ Each step is a change that can be reviewed by itself.
    *Built 2026-12-31, and not reviewed yet.*
 5. **Operator methods and math.** Methods for `+` and the like, an inliner, and then `Quat` and array math on top.
    *The inliner is built 2026-12-31, and not reviewed yet.* See [Inlining](#inlining).
+   *Operator methods and `@overload` are built 2026-12-31, and not reviewed yet.* See [Versions and operators](#versions-and-operators). `Quat` and array math come next.
 6. **Text and logs.** With as much as possible in the prelude.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 8. **LLVM**, then the REPL.
@@ -457,6 +458,31 @@ Its first type parameter is `Self`. So `f.step(x)` calls `Filter.step[T]` in the
 By way of a protocol, a function can call itself with ever larger types where no source says so. So the types of one instance can have at most 200 names in them.
 
 Not there yet: fields, methods with a body or a type parameter, static methods, and enums that have one.
+
+### Versions and operators
+
+`@overload` marks each version of a function or a method. Unlike in Python, each has its own body, and nothing follows them:
+
+```python
+class Quat:
+    @overload
+    def __mul__(self, other: ref[Quat]) -> Quat: ...
+
+    @overload
+    def __mul__(self, v: ref[Vec3]) -> Vec3: ...
+```
+
+Each version is a definition of its own, with a number beside its name. So only the checker knows of them, in `check/overload.rs`: the tree says which one a call is for.
+
+- **The types of the arguments decide**, with how many there are and what they are called. The order of the versions never does. Two that one call could be for are an error where they are defined. Only names can still make a call fit two, as in `h(a=1, b=True)` for an `h(a, b)` and an `h(b, a)`, and that is an error at the call.
+- **A literal is an integer if a version takes that, and else a float.** If that leaves more than one, it is an `i64` or an `f64`. If that is none of them, it is an error. Adding a version can so change what `v * 2.0` calls, as in Rust.
+- **The arguments are checked by themselves first**, if more than one version has the right number of them. So the type of a parameter does not help with an argument there.
+- **To try a version, the checker runs unification, and undoes it.** `set` lists what got a type, so that nothing is copied.
+- **A protocol's method is met by one of the versions**, and generic code calls that one.
+
+A class has a method for `+ - * @ / // % ** << >> & | ^`, for the same with the class on the right, such as `__rmul__`, and for `-x`, `+x`, `~x`. The left side is tried first. `a += b` is `a = a + b`. None of them needs a protocol, unlike `xs[i]` or `len(xs)`, because their name says enough. None can change what it works on.
+
+Not there yet: versions of what a host calls, of a protocol's own method, and of `__getitem__` and the like, and types in brackets for a call of a version, as in `f[i32](x)`. A host gets no constructor for a class whose `__init__` has versions.
 
 ### What an editor sees
 

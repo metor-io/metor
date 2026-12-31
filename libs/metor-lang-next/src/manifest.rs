@@ -211,10 +211,6 @@ impl Manifest {
         if bytes.len() != ty.size as usize {
             return false;
         }
-        let part = |id: TypeId, at: u32| {
-            let (start, size) = (at as usize, self.ty(id).size as usize);
-            self.is_valid(id, &bytes[start..start + size])
-        };
         match &ty.kind {
             Kind::Number | Kind::Slice { .. } => true,
             Kind::Bool => bytes[0] < 2,
@@ -224,20 +220,29 @@ impl Manifest {
                 let value = u64::from_le_bytes(value);
                 members.iter().any(|(_, member)| *member == value)
             }
-            Kind::Class { fields, .. } => fields.iter().all(|field| part(field.ty, field.offset)),
+            Kind::Class { fields, .. } => fields
+                .iter()
+                .all(|field| self.is_part_valid(field.ty, bytes, field.offset)),
             Kind::Array { element, len } => {
                 let of = self.ty(*element);
-                of.kind == Kind::Number || (0..*len).all(|i| part(*element, i * of.size))
+                of.kind == Kind::Number
+                    || (0..*len).all(|i| self.is_part_valid(*element, bytes, i * of.size))
             }
             Kind::Option { inside, tag } => match bytes[*tag as usize] {
                 0 => true,
-                1 => part(*inside, 0),
+                1 => self.is_part_valid(*inside, bytes, 0),
                 _ => false,
             },
             Kind::Union { members, tag } => {
                 let member = members.get(usize::from(bytes[*tag as usize]));
-                member.is_some_and(|member| part(*member, 0))
+                member.is_some_and(|member| self.is_part_valid(*member, bytes, 0))
             }
         }
+    }
+
+    /// The same for the part of `bytes` that starts at `at`.
+    fn is_part_valid(&self, ty: TypeId, bytes: &[u8], at: u32) -> bool {
+        let (start, size) = (at as usize, self.ty(ty).size as usize);
+        self.is_valid(ty, &bytes[start..start + size])
     }
 }

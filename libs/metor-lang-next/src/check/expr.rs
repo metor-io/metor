@@ -275,6 +275,9 @@ impl<'db> Checker<'db> {
         {
             return Expr::new(ty, span, ExprKind::Int(-value));
         }
+        if let Some(call) = self.call_unary(e.op.as_str(), &inner, span) {
+            return call;
+        }
         match e.op {
             ast::UnaryOp::Invert if ty == Ty::Bool => {
                 self.error(span, "`~` is for integers; write `not`")
@@ -307,6 +310,9 @@ impl<'db> Checker<'db> {
         let symbol = op.as_str();
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return self.already_reported(span);
+        }
+        if let Some(call) = self.call_binary(symbol, &left, &right, span) {
+            return call;
         }
         // How far to shift can be any integer.
         let shifts = matches!(op, O::LShift | O::RShift);

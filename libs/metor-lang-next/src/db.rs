@@ -1,11 +1,12 @@
 //! The Salsa inputs, and what each name means.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
+use smallvec::{SmallVec, smallvec};
 
 use crate::syntax::{self, Error, Span, name_of};
 
@@ -36,7 +37,7 @@ impl Project {
     }
 }
 
-/// A definition, identified by its file and name.
+/// A definition, identified by its file and name, and by which version it is.
 ///
 /// What reads one tracked field does not run again when another changes.
 #[salsa::tracked(debug)]
@@ -50,6 +51,9 @@ pub(crate) struct Def<'db> {
     /// name means does not depend on the rest of the definition.
     #[returns(copy)]
     pub(crate) kind: DefKind,
+    /// How many of this name are before it, if `@overload` marks it.
+    #[returns(copy)]
+    pub(crate) version: Option<u32>,
     #[tracked]
     #[returns(copy)]
     pub(crate) name_span: Span,
@@ -92,6 +96,15 @@ impl<'db> Def<'db> {
                 let mut names = f.decorator_list.iter().map(|d| name_of(&d.expression));
                 names.any(|name| name == Some("intrinsic"))
             })
+    }
+
+    /// All that `@overload` marks as versions of this, or only this. What a name
+    /// means is the first of them.
+    pub(crate) fn versions(self, db: &'db dyn Database) -> SmallVec<[Def<'db>; 1]> {
+        match self.version(db) {
+            Some(_) => versions(db, self.file(db), self.name(db).clone()).into(),
+            None => smallvec![self],
+        }
     }
 
     /// Whether source says what it does, rather than the compiler, or each class
@@ -179,16 +192,48 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
             },
         }
     }
-    let mut names = HashSet::new();
+    let mut last = HashMap::new();
     for (name, kind, at, tree) in found {
-        if names.insert(name.clone()) {
-            items.defs.push(Def::new(db, file, name, kind, at, tree));
-        } else {
-            let message = format!("`{name}` is defined twice");
-            items.errors.push(Error::new(at, message));
-        }
+        let is_version = tree.as_function_def_stmt().is_some_and(is_overload);
+        let version = match last.get(&name) {
+            None => is_version.then_some(0),
+            Some(Some(version)) if is_version => Some(version + 1),
+            Some(version) => {
+                let hint = match is_version || version.is_some() {
+                    true => "; mark each version with `@overload`",
+                    false => "",
+                };
+                let message = format!("`{name}` is defined twice{hint}");
+                items.errors.push(Error::new(at, message));
+                continue;
+            }
+        };
+        last.insert(name.clone(), version);
+        let def = Def::new(db, file, name, kind, version, at, tree);
+        items.defs.push(def);
+    }
+    let defs = items.defs.iter();
+    let alone = defs.filter(|def| last[def.name(db)] == Some(0));
+    // One that does not say that it is another version is reported already.
+    if items.errors.is_empty() {
+        items.errors.extend(alone.map(|def| {
+            let message = "this is the only version, so it needs no `@overload`";
+            Error::new(def.name_span(db), message)
+        }));
     }
     items
+}
+
+fn is_overload(f: &ast::StmtFunctionDef) -> bool {
+    let mut names = f.decorator_list.iter().map(|d| name_of(&d.expression));
+    names.any(|name| name == Some("overload"))
+}
+
+/// The definitions of this name in a file.
+#[salsa::tracked(returns(deref))]
+fn versions<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Vec<Def<'db>> {
+    let all = defs(db, file).iter().copied();
+    all.filter(|def| *def.name(db) == name).collect()
 }
 
 /// What a method is called at the top level.

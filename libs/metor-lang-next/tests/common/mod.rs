@@ -118,10 +118,13 @@ pub fn canonical(ty: &str, bits: u64) -> u64 {
 /// call it.
 pub fn exported(source: &str) -> String {
     let mut text = String::new();
+    let mut is_version = false;
     for line in source.lines() {
-        if line.starts_with("def ") && !line.contains(" = ") && takes_scalars(line) {
+        // The host could not tell versions apart.
+        if !is_version && line.starts_with("def ") && !line.contains(" = ") && takes_scalars(line) {
             text += "@export\n";
         }
+        is_version = line == "@overload";
         text += line;
         text += "\n";
     }

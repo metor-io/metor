@@ -199,7 +199,9 @@ impl Compiler {
         let all = self.files().iter().flat_map(|file| defs(db, *file));
         let mut exported: Vec<Entry<'_>> = Vec::new();
         let mut names = HashMap::new();
-        for def in all.copied().filter(|def| export(db, *def).is_some()) {
+        // One with other versions cannot be exported, which is reported already.
+        let marked = all.filter(|def| export(db, **def).is_some() && def.version(db).is_none());
+        for &def in marked {
             for entry in entries(db, def) {
                 let Some((runs, by)) = names.insert(entry.name.clone(), (entry.runs, def)) else {
                     exported.push(entry);

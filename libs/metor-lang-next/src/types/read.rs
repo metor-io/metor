@@ -464,6 +464,7 @@ impl<'db> Reader<'db> {
                     }
                     "the compiler makes the body of an intrinsic"
                 }
+                Some("overload") => continue,
                 _ if is_init => "`__init__` always writes to `self`",
                 Some("mut") => "not a decorator; write `self: mut[Self]`",
                 Some("staticmethod") if in_class => {

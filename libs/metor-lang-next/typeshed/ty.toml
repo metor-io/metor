@@ -11,5 +11,8 @@ experimental-syntax = "ignore"
 invalid-type-form = "ignore"
 # ty takes `Mode(n)` to be a `Mode`, which can also be `None` here.
 redundant-condition = "ignore"
+# Here each `@overload` has a body, and nothing else follows them.
+missing-overload-implementation = "ignore"
+useless-overload-body = "ignore"
 # `rejected.py` relies on this.
 unused-ignore-comment = "error"

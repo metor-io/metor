@@ -1,7 +1,7 @@
 """What ty has to refuse. It also reports a `ty: ignore` that nothing needs."""
 
 from dataclasses import dataclass
-from typing import Literal, Protocol, Self
+from typing import Literal, Protocol, Self, overload
 
 
 class Filter(Protocol):
@@ -90,3 +90,26 @@ def sequences(xs: Array[i32, Literal[3]], ys: Slice[Gain], n: i32) -> None:
     for i, y in enumerate(ys):
         run(y, y.by)
         i + n  # ty: ignore[unsupported-operator]
+
+
+class Turn:
+    n: f64
+
+    def __init__(self, n: f64) -> None:
+        self.n = n
+
+    @overload
+    def __mul__(self, other: ref[Turn]) -> Turn:
+        return Turn(self.n + other.n)
+
+    @overload
+    def __mul__(self, by: ref[Gain]) -> Gain:
+        return by.nope  # ty: ignore[missing-attribute]
+
+
+def operators(q: ref[Turn], by: ref[Gain]) -> None:
+    turned: Turn = q * q
+    gained: Gain = q * by
+    wrong: Turn = q * by  # ty: ignore[invalid-assignment]
+    q * 1.5  # ty: ignore[unsupported-operator]
+    q + q  # ty: ignore[unsupported-operator]

@@ -14,6 +14,7 @@ mod expr;
 mod generic;
 mod index;
 mod loops;
+mod overload;
 mod pattern;
 mod place;
 mod settle;
@@ -154,6 +155,7 @@ pub(crate) fn type_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Erro
             let sig = signature(db, def);
             errors.extend_from_slice(&sig.errors);
             errors.extend_from_slice(&body(db, def).errors);
+            errors.extend(overload::errors(db, def));
             if export(db, def).is_some() {
                 errors.extend(host::errors(db, def));
             }
@@ -226,6 +228,8 @@ struct Checker<'db> {
     /// What each [`Ty::Unknown`] turned out to be, which can be another of them,
     /// and what said so.
     unknowns: Vec<Option<(Ty<'db>, Span)>>,
+    /// Which of those got a type, in order, so that an attempt can be undone.
+    set: Vec<usize>,
     returns: Ty<'db>,
     lends: Option<Mode>,
     is_method: bool,
@@ -246,6 +250,7 @@ impl<'db> Checker<'db> {
             vars: Vec::new(),
             captures: Vec::new(),
             unknowns: Vec::new(),
+            set: Vec::new(),
             returns: Ty::None,
             lends: None,
             is_method: false,

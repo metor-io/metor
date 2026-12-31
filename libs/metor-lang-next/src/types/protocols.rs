@@ -18,6 +18,28 @@ use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
 use crate::db::{Def, DefKind, Project, defs, method_name, resolve};
 use crate::syntax::{Error, Span, name_of};
 
+/// Each operator that a class can have a method for, with that, and with the one that
+/// the right side has.
+pub(crate) const BINARY: [(&str, &str, &str); 13] = [
+    ("+", "__add__", "__radd__"),
+    ("-", "__sub__", "__rsub__"),
+    ("*", "__mul__", "__rmul__"),
+    ("@", "__matmul__", "__rmatmul__"),
+    ("/", "__truediv__", "__rtruediv__"),
+    ("//", "__floordiv__", "__rfloordiv__"),
+    ("%", "__mod__", "__rmod__"),
+    ("**", "__pow__", "__rpow__"),
+    ("<<", "__lshift__", "__rlshift__"),
+    (">>", "__rshift__", "__rrshift__"),
+    ("&", "__and__", "__rand__"),
+    ("|", "__or__", "__ror__"),
+    ("^", "__xor__", "__rxor__"),
+];
+
+/// The same for operators with one side.
+pub(crate) const UNARY: [(&str, &str); 3] =
+    [("-", "__neg__"), ("+", "__pos__"), ("~", "__invert__")];
+
 impl<'db> Reader<'db> {
     /// Reads `Filter` or `Seq[f64]`, as an instance that has every type but the
     /// `Self`. Reports an error and returns nothing if it is no protocol.
@@ -111,7 +133,14 @@ impl<'db> Instance<'db> {
             Some(of) if protocol.kind(db) == DefKind::Protocol => {
                 let class = of.def(db);
                 let found = resolve(db, class.file(db), method_name(class.name(db), name));
-                match found.filter(|_| conforms(db, class)) {
+                let found = match found.filter(|_| conforms(db, class)) {
+                    Some(first) if first.version(db).is_some() => {
+                        let wanted = signature(db, self.def(db)).replace(db, self.types(db));
+                        wanted.met_by(db, first, of)
+                    }
+                    found => found,
+                };
+                match found {
                     Some(found) => Instance::new(db, found, of.types(db).to_vec()),
                     // Something else reports what is wrong.
                     None => self,
@@ -193,8 +222,9 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
     if def.kind(db) == DefKind::Protocol {
         return errors;
     }
-    let own = Instance::own(db, def).ty(db);
-    for protocol in &class(db, def).protocols {
+    let class = Instance::own(db, def);
+    let own = class.ty(db);
+    for protocol in &self::class(db, def).protocols {
         let of = protocol.of_class(db, own);
         for (declared, name) in methods_in(db, protocol.def(db)) {
             let found = resolve(db, def.file(db), method_name(def.name(db), name));
@@ -210,7 +240,7 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 continue;
             }
             let wanted = declared.replace(db, of.types(db));
-            if found.is_some_and(|found| wanted.is_met_by(db, found, def)) {
+            if found.is_some_and(|first| wanted.met_by(db, first, class).is_some()) {
                 continue;
             }
             let message = format!(
@@ -251,7 +281,8 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     }
     let named = &class(db, def).protocols;
     let own = methods_in(db, def).filter(|(_, name)| name.starts_with("__") && *name != "__init__");
-    let unnamed = own.filter(|(_, name)| {
+    let (arithmetic, own) = own.partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
+    let unnamed = own.into_iter().filter(|(_, name)| {
         let mut named = named.iter().map(|of| of.def(db));
         !named.any(|of| of.file(db) == prelude && declares(db, of, name))
     });
@@ -270,7 +301,29 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         };
         Error::new(method.name_span(db), message)
     });
-    errors.collect()
+    let wrong = arithmetic.into_iter().filter_map(|(method, name)| {
+        let sig = signature(db, method);
+        let mut params = sig.params.iter();
+        let is_right = sig.has_self
+            && Some(sig.params.len()) == sides(name)
+            && params.all(|p| p.mode != Mode::Change && !p.has_default && !p.keyword_only);
+        let message = match sides(name) {
+            _ if is_right => return None,
+            Some(1) => format!("`{name}` takes only `self`, and does not change it"),
+            _ => format!("`{name}` takes `self` and one value, and changes neither"),
+        };
+        Some(Error::new(method.name_span(db), message))
+    });
+    errors.chain(wrong).collect()
+}
+
+/// How many values the operator that calls a method of this name works on.
+fn sides(name: &str) -> Option<usize> {
+    let mut both = BINARY.iter();
+    if both.any(|(_, left, right)| name == *left || name == *right) {
+        return Some(2);
+    }
+    UNARY.iter().any(|(_, own)| name == *own).then_some(1)
 }
 
 impl<'db> Signature<'db> {
@@ -286,9 +339,23 @@ impl<'db> Signature<'db> {
         }
     }
 
-    /// Whether a method of `class` can be called as this says.
-    fn is_met_by(&self, db: &'db dyn Database, method: Def<'db>, class: Def<'db>) -> bool {
-        let found = signature(db, method);
+    /// The version of a method of `class` that can be called as this says.
+    fn met_by(
+        &self,
+        db: &'db dyn Database,
+        first: Def<'db>,
+        class: Instance<'db>,
+    ) -> Option<Def<'db>> {
+        let mut all = first.versions(db).into_iter();
+        all.find(|method| self.is_met_by(db, *method, class))
+    }
+
+    fn is_met_by(&self, db: &'db dyn Database, method: Def<'db>, class: Instance<'db>) -> bool {
+        // It has the type parameters of its class, and none of its own.
+        if type_params(db, method).len() != class.types(db).len() {
+            return false;
+        }
+        let found = signature(db, method).replace(db, class.types(db));
         let mut params = self.params.iter().zip(&found.params);
         let is_same = params.all(|(wanted, found)| {
             // A caller cannot use the name of one that is only positional, nor know
@@ -307,11 +374,10 @@ impl<'db> Signature<'db> {
             && self.params.len() == found.params.len()
             && (self.returns, self.lends) == (found.returns, found.lends)
             && found.has_self
-            && type_params(db, method).len() == type_params(db, class).len()
     }
 
     /// How source writes it.
-    fn show(&self, db: &'db dyn Database, name: &str) -> String {
+    pub(crate) fn show(&self, db: &'db dyn Database, name: &str) -> String {
         let mut all = Vec::new();
         for (i, param) in self.params.iter().enumerate() {
             if param.keyword_only && !self.params[i - 1].keyword_only {
@@ -319,10 +385,11 @@ impl<'db> Signature<'db> {
             }
             let ty = moded(db, param.ty, Some(param.mode));
             all.push(match (i, param.mode) {
-                (0, Mode::Read) => "self".into(),
-                (0, Mode::Change) => "self: mut[Self]".into(),
-                (0, _) => "self: Self".into(),
-                _ => format!("{}: {ty}", param.name),
+                (1.., _) => format!("{}: {ty}", param.name),
+                _ if !self.has_self => format!("{}: {ty}", param.name),
+                (_, Mode::Read) => "self".into(),
+                (_, Mode::Change) => "self: mut[Self]".into(),
+                _ => "self: Self".into(),
             });
             let next = self.params.get(i + 1);
             if param.positional_only && next.is_none_or(|next| !next.positional_only) {

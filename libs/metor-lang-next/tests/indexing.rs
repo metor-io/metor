@@ -350,7 +350,7 @@ fn a_class_names_what_operators_it_has() {
         "class C(IndexMut[bool, i32]):\n    n: i32\n    def __getitem__(self, key: bool) -> ref[i32]:\n        return self.n\n    def __getitem_mut__(self: mut[Self], other: ref[bool]) -> mut[i32]:\n        return self.n",
         "class C(Seq[i32]):\n    n: i32\n    def __getitem__(self, i: u32) -> ref[i32]:\n        return self.n\n    def __len__(self) -> u32:\n        return 1\n    def __slice__(self, a: u32, b: u32) -> Slice[i32]:  # ERR only a class that names `Sliced` has this\n        return self.__slice__(a, b)",
         "class C(SeqMut[i32], Seq[i32]):  # ERR this protocol is named twice\n    n: i32\n    def __getitem__(self, i: u32) -> ref[i32]:\n        return self.n\n    def __getitem_mut__(self: mut[Self], i: u32) -> mut[i32]:\n        return self.n\n    def __len__(self) -> u32:\n        return 1",
-        "class C:\n    n: i32\n    def __add__(self, x: i32) -> i32:  # ERR no operator calls a `__add__` yet\n        return x",
+        "class C:\n    n: i32\n    def __iadd__(self, x: i32) -> i32:  # ERR no operator calls a `__iadd__` yet\n        return x",
         // What uses one that is wrong says no more.
         "class C:\n    n: i32\n    def __len__(self) -> i32:  # ERR only a class that names `Seq` has this\n        return 1\ndef f(c: C) -> u32:\n    return len(c)",
     ];

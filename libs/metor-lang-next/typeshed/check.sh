@@ -8,7 +8,7 @@ trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/src"
 METOR_ACCEPTED="$dir/src" METOR_PROGRAMS=40 cargo test -q --features verify --tests >/dev/null
 # The compiler knows these names without an import, and ty does not.
-sed -i '1i from dataclasses import dataclass; from enum import Enum, auto; from typing import Literal, Protocol, Self' "$dir"/src/*.py
+sed -i '1i from dataclasses import dataclass; from enum import Enum, auto; from typing import Literal, Protocol, Self, overload' "$dir"/src/*.py
 cp rejected.py "$dir/src"
 sed "s|^typeshed = .*|typeshed = \"$PWD\"|" ty.toml > "$dir/ty.toml"
 echo "$(ls "$dir/src" | wc -l) programs"

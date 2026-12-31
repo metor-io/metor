@@ -206,7 +206,7 @@ fn wrong_uses_are_refused() {
         "class A(Protocol):\n    def __getitem__(self) -> i32: ...  # ERR `Seq` has this already; extend that\ndef f[T: A](x: ref[T]) -> i32:\n    return x[0]",
         "class A(Protocol):\n    def __getitem__(self) -> i32: ...  # ERR `Seq` has this already; extend that\n@dataclass\nclass B(A):\n    n: i32\n    def __getitem__(self) -> i32:  # ERR only a class that names `Seq` has this\n        return 1\ndef f(x: B) -> i32:\n    return x[0]",
         "class A(Protocol):\n    def __getitem_mut__(self: mut[Self]) -> i32: ...  # ERR `SeqMut` has this already; extend that\ndef f[T: A & Seq[i32]](x: mut[T]) -> None:\n    x[0] = 1  # ERR `T` is no `SeqMut` or `IndexMut`",
-        "class A(Protocol):\n    def __add__(self) -> i32: ...  # ERR no operator calls a `__add__` yet",
+        "class A(Protocol):\n    def __iadd__(self) -> i32: ...  # ERR no operator calls a `__iadd__` yet",
         // A scalar that is changed is no value.
         "@dataclass\nclass A(Filter):\n    n: i32\n    def step(self: mut[Self], x: mut[i32]) -> i32:  # ERR a `Filter` has a `def step(self: mut[Self], x: i32) -> i32`\n        return x",
         "@dataclass\nclass A(Filter):\n    n: i32\n    def step(self: mut[Self], x: i32, /) -> i32:  # ERR a `Filter` has a `def step(self: mut[Self], x: i32) -> i32`\n        return x",

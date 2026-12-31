@@ -70,19 +70,20 @@ impl<'db> Checker<'db> {
         found
     }
 
-    /// Calls a method for an operator, which looks as a protocol of the prelude says.
-    fn operate(
+    /// Calls a method for an operator, with what each parameter gets, in the order that
+    /// those run in.
+    pub(super) fn operate(
         &mut self,
         callee: Instance<'db>,
-        args: impl IntoIterator<Item = Expr<'db>>,
+        args: impl IntoIterator<Item = (usize, Expr<'db>)>,
         span: Span,
     ) -> Expr<'db> {
         let (method, types) = (callee.def(self.db), callee.types(self.db));
         let sig = signature(self.db, method);
         let params = self.replaced(&sig.params, types);
         let mut all = Vec::with_capacity(params.len());
-        for (i, (arg, param)) in args.into_iter().zip(&*params).enumerate() {
-            all.push((i, self.pass(arg, param, method.called(self.db))));
+        for (i, arg) in args {
+            all.push((i, self.pass(arg, &params[i], method.called(self.db))));
         }
         match self.known_ty(sig.returns.replace(self.db, types)) {
             Ty::Error => self.already_reported(span),
@@ -128,7 +129,7 @@ impl<'db> Checker<'db> {
             let ty = self.known_ty(param.ty.replace(self.db, read.types(self.db)));
             self.wanted(index, ty)
         };
-        self.operate(read, [xs, key], span)
+        self.operate(read, [(0, xs), (1, key)], span)
     }
 
     /// Checks `xs[start:end]`. Without an `end`, that is where `len(xs)` says.
@@ -155,7 +156,7 @@ impl<'db> Checker<'db> {
             start = self.position_in(&xs, start);
             end = self.position_in(&xs, end);
         }
-        self.operate(slice, [xs, start, end], span)
+        self.operate(slice, [(0, xs), (1, start), (2, end)], span)
     }
 
     /// Works out a position that counts from the end of `xs`.
@@ -176,7 +177,7 @@ impl<'db> Checker<'db> {
     /// Checks `len(xs)`, where `xs` has methods.
     pub(super) fn len_class(&mut self, xs: Expr<'db>, span: Span) -> Expr<'db> {
         match self.operator(self.known_ty(xs.ty), "__len__", span) {
-            Some(len) => self.operate(len, [xs], span),
+            Some(len) => self.operate(len, [(0, xs)], span),
             None => self.already_reported(span),
         }
     }
@@ -186,7 +187,7 @@ impl<'db> Checker<'db> {
         let Some(read) = self.operator(self.known_ty(xs.ty), READ, span) else {
             return self.already_reported(span);
         };
-        self.operate(read, [xs, at], span)
+        self.operate(read, [(0, xs), (1, at)], span)
     }
 
     /// Makes `place` one that can be changed, or says why that is not possible.
@@ -258,7 +259,7 @@ impl<'db> Checker<'db> {
                 return None;
             }
         }
-        let args = args.into_iter().map(|(_, arg)| arg).chain([value]);
+        args.push((3, value));
         let mut call = self.operate(set, args, span);
         // As in Python, the value is worked out first.
         if let ExprKind::Call(_, args) = &mut call.kind {
