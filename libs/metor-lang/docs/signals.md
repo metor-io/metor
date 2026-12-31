@@ -101,7 +101,7 @@ ty follows it as well, because `Signal[T]` is an alias of `T` there. It accepts 
 - **It is no monad.** That would allow a `Signal[Signal[T]]`: a step that makes a new machine, whose state has any size. So this type is an error, and which signal to run is chosen with `if`, or with an enum and `match`.
 - **A fixed parameter takes no signal.** `sin(x)` lifts, because an ordinary function runs at each step. `smooth(x, gain=d)` does not, because `gain` is needed when `smooth` starts. The error says to declare it a `Signal[f64]`.
 - **Only a body lifts.** In ordinary code a signal is a value that was started, `r(x)` is a `T`, and `r + r` is an error.
-- **This is the only functor of its kind.** Which state goes with the value is up to each signal, so `smooth` and `delta` are the wrappers that one defines. But nobody can define another type that lifts like this. `T | None` does not: `x + 1` stays an error until `x` is checked. Units do not either, since `sin` of metres has to be an error.
+- **Only a `Signal` works like this.** Its state goes with a place in the code, which no class can express. [Wrappers](wrappers.md) are the general case for values, such as derivatives and units.
 
 ## What it becomes
 
