@@ -36,6 +36,90 @@ pub fn add_to_linker<T: 'static>(
     Ok(())
 }
 
+/// How much a line that a program logs matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    /// Reads a member of the `Level` in `log.py`.
+    fn new(number: u32) -> Result<Self, Error> {
+        Ok(match number {
+            10 => Level::Debug,
+            20 => Level::Info,
+            30 => Level::Warn,
+            40 => Level::Error,
+            _ => return Err(Error::new(format!("no log level is {number}"))),
+        })
+    }
+}
+
+/// A line that a program logs, and where in its source that is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line<'a> {
+    pub level: Level,
+    pub text: &'a str,
+    /// The name of the module.
+    pub file: &'a str,
+    pub line: u32,
+}
+
+/// Adds what `import log` needs to a linker: `enabled` says whether the host wants lines
+/// of a level, and `write` gets each line at once.
+///
+/// # Errors
+///
+/// If the linker has one of their names already.
+pub fn add_log_to_linker<T: 'static>(
+    linker: &mut Linker<T>,
+    mut store: impl AsContextMut<Data = T>,
+    memory: Memory,
+    enabled: impl Fn(&T, Level) -> bool + Send + Sync + 'static,
+    write: impl Fn(&mut T, Line<'_>) + Send + Sync + 'static,
+) -> Result<(), LinkerError> {
+    let write = move |mut caller: Caller<'_, T>, level, text, file, line| {
+        let (bytes, data) = memory.data_and_store_mut(&mut caller);
+        let line = Line {
+            level: Level::new(level)?,
+            text: view(bytes, text)?,
+            file: view(bytes, file)?,
+            line,
+        };
+        write(data, line);
+        Ok::<_, Error>(())
+    };
+    let enabled = move |caller: Caller<'_, T>, level| {
+        let is_enabled = enabled(caller.data(), Level::new(level)?);
+        Ok::<_, Error>(u32::from(is_enabled))
+    };
+    let write = Func::wrap(&mut store, write);
+    let enabled = Func::wrap(&mut store, enabled);
+    linker.define("env", "metor_log", write)?;
+    linker.define("env", "metor_log_enabled", enabled)?;
+    Ok(())
+}
+
+/// The text that a `Slice` at `at` views.
+fn view(bytes: &[u8], at: u32) -> Result<&str, Error> {
+    let text = &bytes[viewed(bytes, at)?];
+    Ok(str::from_utf8(text).unwrap_or_default())
+}
+
+/// Where the bytes are that a `Slice` at `at` views.
+fn viewed(bytes: &[u8], at: u32) -> Result<Range<usize>, Error> {
+    let view = part::<[u32; 3]>(bytes, at, [1, 1], 0)?;
+    // The upper half of the address is 0.
+    let [address, _, size] = read(&bytes[view]);
+    match size {
+        0 => Ok(0..0),
+        _ => part::<u8>(bytes, address, [size, 1], 0),
+    }
+}
+
 /// A number whose bytes are the same here as in a module.
 pub(crate) trait Number: FromBytes + IntoBytes + Immutable + Copy + 'static {}
 
@@ -120,13 +204,7 @@ pub(crate) fn format<T: 'static, N: WasmTy + 'static>(
 fn text<T: 'static>(store: &mut impl AsContextMut<Data = T>, memory: Memory) -> Func {
     let run = move |mut caller: Caller<'_, T>, out: u32, len: u32, text: u32, style: u64, room| {
         let bytes = memory.data_mut(&mut caller);
-        let view = part::<[u32; 3]>(bytes, text, [1, 1], 0)?;
-        // The upper half of the address is 0.
-        let [address, _, size] = read(&bytes[view]);
-        let text = match size {
-            0 => 0..0,
-            _ => part::<u8>(bytes, address, [size, 1], 0)?,
-        };
+        let text = viewed(bytes, text)?;
         add(bytes, [out, len, room], text, |out, text| {
             format_text(out, text, Style(style))
         })

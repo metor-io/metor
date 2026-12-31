@@ -5,7 +5,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
 use super::{Checker, Expr, ExprKind, Mode, Ty, VarId, VarKind, class};
-use crate::db::{Def, DefKind, resolve};
+use crate::db::{Def, DefKind, SourceFile, member, module, named, resolve};
 use crate::syntax::{Span, literal_int, name_of};
 use crate::types::signature;
 
@@ -46,10 +46,25 @@ impl<'db> Checker<'db> {
         Expr::new(ty, whole.span, ExprKind::Inside(Box::new(whole)))
     }
 
+    /// The module that `expr` is the name of.
+    pub(super) fn module(&self, expr: &ast::Expr) -> Option<SourceFile> {
+        let name = name_of(expr).filter(|name| self.var(name).is_none())?;
+        module(self.db, self.file, name)
+    }
+
+    /// What `expr` is the name of, which can be a `module.name`.
+    pub(super) fn named(&self, expr: &ast::Expr) -> Option<Def<'db>> {
+        let first = match expr {
+            ast::Expr::Attribute(e) => &e.value,
+            expr => expr,
+        };
+        name_of(first).filter(|name| self.var(name).is_none())?;
+        named(self.db, self.file, expr)
+    }
+
     /// The enum that `expr` is the name of.
     pub(super) fn enum_named(&self, expr: &ast::Expr) -> Option<Def<'db>> {
-        let name = name_of(expr).filter(|name| self.var(name).is_none())?;
-        let def = resolve(self.db, self.file, name.into())?;
+        let def = self.named(expr)?;
         (def.kind(self.db) == DefKind::Enum).then_some(def)
     }
 
@@ -60,6 +75,12 @@ impl<'db> Checker<'db> {
             return match members.iter().find(|(member, _)| member == name) {
                 Some((_, value)) => Expr::new(Ty::Enum(def), span, ExprKind::Int(*value)),
                 None => self.no_attribute(Ty::Enum(def), name, span),
+            };
+        }
+        if let Some(module) = self.module(base) {
+            return match member(self.db, module, name.into()) {
+                Some(def) => self.constant(def, span),
+                None => self.not_in(module, name, span),
             };
         }
         let base = self.expr(base);
@@ -220,8 +241,24 @@ impl<'db> Checker<'db> {
             };
         }
         let Some(def) = resolve(self.db, self.file, name.into()) else {
-            return self.error(span, format!("nothing is named `{name}`"));
+            let message = match module(self.db, self.file, name) {
+                Some(_) => format!("`{name}` is a module; name what is in it, as in `{name}.x`"),
+                None => format!("nothing is named `{name}`"),
+            };
+            return self.error(span, message);
         };
+        self.constant(def, span)
+    }
+
+    /// Reports that a module does not have this name.
+    pub(super) fn not_in(&mut self, module: SourceFile, name: &str, span: Span) -> Expr<'db> {
+        let module = module.name(self.db);
+        self.error(span, format!("`{module}` has no `{name}`"))
+    }
+
+    /// The value of a constant, or an error if this is none.
+    fn constant(&mut self, def: Def<'db>, span: Span) -> Expr<'db> {
+        let name = def.name(self.db);
         match def.kind(self.db) {
             DefKind::Const => match &super::constant(self.db, def).found {
                 // An error about it is about where it is used.

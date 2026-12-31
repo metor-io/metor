@@ -35,9 +35,26 @@ impl<'db> Checker<'db> {
             let params = &signature(self.db, *version).params;
             found.extend(places(params, first, call).map(|places| (*version, places)));
         }
+        // An f-string only goes where there is room for its text.
+        for (i, _) in args(call)
+            .enumerate()
+            .filter(|(_, arg)| arg.value.is_f_string_expr())
+        {
+            found.retain(|(version, places)| {
+                let param = &signature(self.db, *version).params[places[i]];
+                self.stored_text(param.ty).is_some()
+            });
+        }
         let mut given = Vec::new();
         if found.len() > 1 {
-            given.extend(args(call).map(|arg| self.expr(arg.value)));
+            let (version, places) = &found[0];
+            let params = &signature(self.db, *version).params;
+            for (arg, place) in args(call).zip(places) {
+                given.push(match arg.value.is_f_string_expr() {
+                    true => self.wanted(arg.value, params[*place].ty),
+                    false => self.expr(arg.value),
+                });
+            }
             let types: Vec<_> = given.iter().map(|arg| arg.ty).collect();
             if types.contains(&Ty::Error) {
                 return None;
@@ -77,6 +94,10 @@ impl<'db> Checker<'db> {
         mut types: Vec<Ty<'db>>,
     ) -> Vec<Candidate<'db>> {
         let mut found = self.fitting(&from, known, &types);
+        // One for a `FixedStr` comes before one that views its text.
+        if found.iter().any(|found| !self.views_text(found, &types)) {
+            found.retain(|found| !self.views_text(found, &types));
+        }
         for i in 0..types.len() {
             for can_be in [CanBe::Int, CanBe::Float] {
                 let ty = self.literals_as(types[i], can_be);
@@ -90,6 +111,13 @@ impl<'db> Checker<'db> {
             }
         }
         found
+    }
+
+    /// Whether a candidate has a `str` for an argument that is a `FixedStr`.
+    fn views_text(&self, (version, places): &Candidate<'db>, types: &[Ty<'db>]) -> bool {
+        let params = &signature(self.db, *version).params;
+        let mut both = places.iter().zip(types);
+        both.any(|(place, ty)| self.has_view(params[*place].ty, *ty))
     }
 
     /// Makes the argument at `i` a `ty`, unless no candidate takes that.
@@ -361,6 +389,7 @@ impl<'db> Checker<'db> {
     fn share(&mut self, a: Ty<'db>, b: Ty<'db>) -> bool {
         let (a, b) = (self.known_ty(a), self.known_ty(b));
         match (a, b) {
+            _ if self.has_view(a, b) || self.has_view(b, a) => false,
             _ if self.fits(a, b) || self.fits(b, a) => true,
             (Ty::Option(_), Ty::Option(_)) => true,
             (Ty::Option(of), other) | (other, Ty::Option(of)) => self.share(of.of(self.db), other),

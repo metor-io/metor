@@ -143,12 +143,12 @@ impl<'db> Def<'db> {
     }
 }
 
-/// `from module import name as local`
+/// `from module import name as local`, or `import module as local`, which has no name
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub(crate) struct Import {
     pub local: Name,
     pub module: Name,
-    pub name: Name,
+    pub name: Option<Name>,
     pub span: Span,
 }
 
@@ -175,6 +175,7 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
     for stmt in stmts {
         match stmt {
             ast::Stmt::ImportFrom(import) => items.import(&import),
+            ast::Stmt::Import(import) => items.import_modules(&import),
             ast::Stmt::ClassDef(mut class) => {
                 let bases = class.arguments.as_deref();
                 let base = bases.and_then(|args| args.args.first());
@@ -278,6 +279,23 @@ const NOT_TOP_LEVEL: &str =
     "only imports, constants, types, classes, and functions can be at the top level";
 
 impl Items<'_> {
+    fn import_modules(&mut self, import: &ast::StmtImport) {
+        for alias in &import.names {
+            let local = alias.asname.as_ref().unwrap_or(&alias.name);
+            if local.contains('.') {
+                let message = format!("give this a name, as in `import {local} as name`");
+                self.errors.push(Error::new(alias.range, message));
+                continue;
+            }
+            self.imports.push(Import {
+                local: local.id.clone(),
+                module: alias.name.id.clone(),
+                name: None,
+                span: alias.range,
+            });
+        }
+    }
+
     fn import(&mut self, import: &ast::StmtImportFrom) {
         let Some(module) = import.module.as_ref().filter(|_| import.level == 0) else {
             let message = "relative imports are not supported";
@@ -296,7 +314,7 @@ impl Items<'_> {
             self.imports.push(Import {
                 local: alias.asname.as_ref().unwrap_or(&alias.name).id.clone(),
                 module: module.id.clone(),
-                name: alias.name.id.clone(),
+                name: Some(alias.name.id.clone()),
                 span: alias.range,
             });
         }
@@ -323,16 +341,22 @@ pub(crate) fn line_column(db: &dyn Database, file: SourceFile, offset: u32) -> (
     (line as u32, offset - lines[line - 1] + 1)
 }
 
+/// The line of `offset`, which does not change when other lines do.
+#[salsa::tracked(returns(copy))]
+pub fn line(db: &dyn Database, file: SourceFile, offset: u32) -> u32 {
+    line_column(db, file, offset).0
+}
+
 /// The definitions of a file, which do not change when they move.
 #[salsa::tracked(returns(deref))]
 pub fn defs<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
     items(db, file).defs.clone()
 }
 
-/// The module and name that `name` is imported from. This does not change when
-/// the import moves.
+/// The module and name that `name` is imported from, which has no name if it is the
+/// module. This does not change when the import moves.
 #[salsa::tracked]
-fn imported(db: &dyn Database, file: SourceFile, name: Name) -> Option<(Name, Name)> {
+fn imported(db: &dyn Database, file: SourceFile, name: Name) -> Option<(Name, Option<Name>)> {
     let mut imports = items(db, file).imports.iter();
     let import = imports.find(|import| import.local == name)?;
     Some((import.module.clone(), import.name.clone()))
@@ -351,6 +375,36 @@ pub(crate) fn prelude<'db>(db: &'db dyn Database, name: &str) -> Option<Def<'db>
     all.find(|def| def.name(db) == name)
 }
 
+/// Finds the module that `file` imports as `name`.
+pub(crate) fn module(db: &dyn Database, file: SourceFile, name: &str) -> Option<SourceFile> {
+    match imported(db, file, name.into()) {
+        Some((module, None)) => Project::find(db, file, module),
+        _ => None,
+    }
+}
+
+/// Finds the `name` in `module.name`.
+#[salsa::tracked(returns(copy))]
+pub fn member<'db>(db: &'db dyn Database, module: SourceFile, name: Name) -> Option<Def<'db>> {
+    let is_public = !name.starts_with('_');
+    find(db, module, name).filter(|_| is_public)
+}
+
+/// Finds what `name` or `module.name` means in `file`, if `expr` is one of these.
+pub(crate) fn named<'db>(
+    db: &'db dyn Database,
+    file: SourceFile,
+    expr: &ast::Expr,
+) -> Option<Def<'db>> {
+    match expr {
+        ast::Expr::Attribute(e) => {
+            let module = module(db, file, name_of(&e.value)?)?;
+            member(db, module, e.attr.id.clone())
+        }
+        expr => resolve(db, file, name_of(expr)?.into()),
+    }
+}
+
 /// Finds what `file` defines or imports as `name`.
 fn find<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Option<Def<'db>> {
     let (mut file, mut name) = (file, name);
@@ -362,7 +416,7 @@ fn find<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Option<Def<
         }
         let (module, original) = imported(db, file, name).as_ref()?;
         file = Project::find(db, file, module)?;
-        name = original.clone();
+        name = original.clone()?;
     }
     None
 }
@@ -386,7 +440,13 @@ pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
             format!("`{local}` is both imported and defined here")
         } else if let Some(target) = Project::find(db, file, module) {
             // If it does not parse, that is reported there.
-            if !items(db, target).errors.is_empty() || find(db, target, name.clone()).is_some() {
+            let Some(name) = name
+                .as_ref()
+                .filter(|_| items(db, target).errors.is_empty())
+            else {
+                continue;
+            };
+            if find(db, target, name.clone()).is_some() {
                 continue;
             }
             format!("`{module}` has no `{name}`")
@@ -420,18 +480,18 @@ pub(crate) fn exported_by(
     file: SourceFile,
     decorator: &ast::Decorator,
 ) -> Option<Export> {
-    let Some(name) = name_of(&decorator.expression) else {
-        let tag = Some(export_tag(&decorator.expression)?);
+    let expr = &decorator.expression;
+    if let Some(tag) = export_tag(expr) {
         let is_ours = resolve(db, file, "export".into()).is_none();
-        return is_ours.then_some(Export { tag });
-    };
-    match resolve(db, file, name.into()) {
+        return is_ours.then_some(Export { tag: Some(tag) });
+    }
+    match named(db, file, expr) {
         Some(def) if def.kind(db) == DefKind::Export => {
             let tag = def.tree(db).as_assign_stmt()?;
             let tag = export_tag(&tag.value);
             Some(Export { tag })
         }
-        None if name == "export" => Some(Export { tag: None }),
+        None if name_of(expr) == Some("export") => Some(Export { tag: None }),
         _ => None,
     }
 }

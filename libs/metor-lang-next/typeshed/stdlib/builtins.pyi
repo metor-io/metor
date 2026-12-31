@@ -444,6 +444,16 @@ class FixedList[T, N: u32](SlicedMut[T]):
     def __slice__(self, start: u32, end: u32, /) -> Slice[T]: ...
     def __set_slice__(self: mut[Self], start: u32, end: u32, values: Slice[T], /) -> None: ...
 
+@dataclass
+class Location:
+    """A place in the source. `at: Location = caller()` is where a call is."""
+
+    file: str
+    line: u32
+
+def caller() -> Location:
+    """Where the call is that uses this as a default, which is all it is for."""
+
 class str(Text):
     """A read-only view of text, as UTF-8. Lengths and positions count its bytes."""
 

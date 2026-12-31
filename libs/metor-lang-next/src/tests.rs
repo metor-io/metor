@@ -120,6 +120,26 @@ fn editing_a_constant_recompiles_its_readers() {
     );
 }
 
+/// A line's number is right after any edit, and only one before it matters.
+#[test]
+fn a_log_line_knows_where_it_is() {
+    let source = "import log\n#  \n@export\ndef f() -> None:\n    log.info(\"a\")\n\nX = 1\n";
+    let mut watched = Watched::new(&[("test", source)]);
+    let first = watched.compiler.compile().expect("nothing is wrong").wasm;
+    watched.compile();
+    watched
+        .compiler
+        .set_file("test", format!("{source}\nY = 2\n"));
+    assert_eq!(count(&watched.compile(), "body"), 0);
+    // Everything after this comment is where it was, but one line down.
+    watched
+        .compiler
+        .set_file("test", source.replace("#  \n", "# \n\n"));
+    assert_eq!(count(&watched.compile(), "body"), 1);
+    let moved = watched.compiler.compile().expect("nothing is wrong").wasm;
+    assert_ne!(first, moved);
+}
+
 /// Only what is used of the library is checked elsewhere, and only its types.
 #[test]
 fn the_library_has_no_errors() {
@@ -149,13 +169,19 @@ fn the_stubs_repeat_the_prelude() {
         .filter(|line| !line.starts_with("class Array[") && !line.starts_with("class FixedStr["))
         .filter(|line| *line != "    def __init__(self, text: str) -> None:")
         .collect();
-    assert_eq!(heads.len(), 59);
+    assert_eq!(heads.len(), 60);
     for head in heads {
         // Those without a docstring have a `...` after them.
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
     }
     let stubs = include_str!("../typeshed/stdlib/math.pyi");
     for head in include_str!("math.py").lines().filter(is_public) {
+        assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
+    }
+    // A `FixedStr` is a `str` to ty, so that needs no other version.
+    let stubs = include_str!("../typeshed/stdlib/log.pyi");
+    let heads = include_str!("log.py").lines().filter(is_public);
+    for head in heads.filter(|head| !head.contains("ref[_Line]")) {
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
     }
 }

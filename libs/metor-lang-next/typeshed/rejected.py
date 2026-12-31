@@ -1,5 +1,6 @@
 """What ty has to refuse. It also reports a `ty: ignore` that nothing needs."""
 
+import log
 from math import atan2, sin, sqrt
 from dataclasses import dataclass
 from typing import Literal, Protocol, Self, overload
@@ -131,3 +132,8 @@ def text(name: FixedStr[Literal[8]], text: str) -> None:
     size: u32 = len(text)
     number: i32 = text  # ty: ignore[invalid-assignment]
     text.nope()  # ty: ignore[missing-attribute]
+
+def logs(x: f64) -> None:
+    log.info(f"{x=:.1f}")
+    log.warn("a", nope=1)  # ty: ignore[unknown-argument]
+    log.enabled(1)  # ty: ignore[invalid-argument-type]

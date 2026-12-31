@@ -5,7 +5,7 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 
 use super::{Checker, Expr, ExprKind, Mode, Ty, VarKind, class};
-use crate::db::{Def, resolve};
+use crate::db::Def;
 use crate::syntax::{Span, name_of};
 use crate::tree::{CompareOp, Stmt};
 
@@ -418,7 +418,7 @@ impl<'db> Checker<'db> {
     /// The part of a value that is a class, if it can be one, with a test if it
     /// could be another.
     fn part(&self, value: &Expr<'db>, cls: &ast::Expr) -> Option<(Option<Expr<'db>>, Expr<'db>)> {
-        let wanted = resolve(self.db, self.file, name_of(cls)?.into())?;
+        let wanted = self.named(cls)?;
         let value = self.payload(value);
         match value.ty {
             Ty::Class(of) if of.def(self.db) == wanted => Some((None, value)),

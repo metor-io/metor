@@ -724,6 +724,15 @@ class str(Text):
         return str(self._bytes[start if fits else len(self) + 1:end])
 
 
+@derive(Copy)
+@dataclass
+class Location:
+    """A place in the source. `at: Location = caller()` is where a call is."""
+
+    file: str
+    line: u32
+
+
 def _is_space(byte: u8, /) -> bool:
     return byte == 32 or 9 <= byte <= 13
 

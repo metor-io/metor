@@ -120,6 +120,7 @@ impl Compiler {
     pub(crate) fn from_db(db: Db) -> Self {
         let library = [
             ("prelude", include_str!("prelude.py")),
+            ("log", include_str!("log.py")),
             ("math", include_str!("math.py")),
         ];
         let library = library.map(|(name, text)| {

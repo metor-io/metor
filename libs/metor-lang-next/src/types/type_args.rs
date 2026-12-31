@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 
 use super::generic::show_all;
 use super::{Bound, Const, Needs, ParamKind, Reader, Ty, TypeParam, class, type_params};
-use crate::db::{Def, DefKind, resolve};
+use crate::db::{Def, DefKind, named};
 use crate::syntax::{literal_int, name_of};
 
 impl<'db> Reader<'db> {
@@ -82,7 +82,7 @@ impl<'db> Reader<'db> {
             }
             _ if name_of(expr) == Some("int") => "a constant has a width, as in `N: u32`",
             ast::Expr::Name(name)
-                if let Ok(ty @ (Ty::Int(_) | Ty::Bool | Ty::Enum(_))) = self.named(&name.id) =>
+                if let Ok(ty @ (Ty::Int(_) | Ty::Bool | Ty::Enum(_))) = self.named(expr) =>
             {
                 return Bound::Const(ty);
             }
@@ -142,11 +142,10 @@ impl<'db> Reader<'db> {
 
     /// Whether `expr` names a protocol, perhaps with types in brackets.
     pub(super) fn is_protocol(&self, expr: &ast::Expr) -> bool {
-        let name = match expr {
-            ast::Expr::Subscript(of) => name_of(&of.value),
-            expr => name_of(expr),
+        let def = match expr {
+            ast::Expr::Subscript(of) => named(self.db, self.file, &of.value),
+            expr => named(self.db, self.file, expr),
         };
-        let def = name.and_then(|name| resolve(self.db, self.file, name.into()));
         def.is_some_and(|def| def.kind(self.db) == DefKind::Protocol)
     }
 
@@ -215,7 +214,7 @@ impl<'db> Reader<'db> {
         match (value, ty) {
             (ast::Expr::BooleanLiteral(value), Ty::Bool) => Some(value.value.into()),
             (ast::Expr::Attribute(member), Ty::Enum(def)) => {
-                let of = resolve(self.db, self.file, name_of(&member.value)?.into())?;
+                let of = named(self.db, self.file, &member.value)?;
                 let is_it = of.kind(self.db) == DefKind::Enum && of == def;
                 let mut members = class(self.db, def).members.iter().filter(|_| is_it);
                 let found = members.find(|(name, _)| *name == member.attr.id)?;

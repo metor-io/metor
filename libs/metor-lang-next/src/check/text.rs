@@ -5,7 +5,7 @@ use ruff_python_ast as ast;
 
 use super::call::method;
 use super::{Checker, Expr, ExprKind, Ty};
-use crate::db::prelude;
+use crate::db::{line, prelude};
 use crate::syntax::Span;
 use crate::tree::Stmt;
 use crate::types::{Instance, Int, Slice, init};
@@ -59,6 +59,16 @@ impl<'db> Checker<'db> {
         let bytes = Ty::Slice(Slice::new(self.db, Ty::Int(Int::U8)));
         let bytes = Expr::new(bytes, span, ExprKind::Bytes(text.as_bytes().to_vec()));
         Expr::new(ty, span, ExprKind::Make(vec![(0, bytes)]))
+    }
+
+    /// The `Location` of `span`.
+    pub(super) fn location(&self, span: Span) -> Expr<'db> {
+        let class = prelude(self.db, "Location").expect("the prelude has it");
+        let ty = Instance::new(self.db, class, Vec::new()).ty(self.db);
+        let line = line(self.db, self.file, span.start().into());
+        let line = Expr::new(Ty::Int(Int::U32), span, ExprKind::Int(line.into()));
+        let file = self.text_of(self.file.name(self.db), span);
+        Expr::new(ty, span, ExprKind::Make(vec![(0, file), (1, line)]))
     }
 
     /// Makes a `FixedStr` of a `str`.

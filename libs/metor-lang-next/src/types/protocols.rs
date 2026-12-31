@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::generic::show_all;
 use super::read::{Param, Reader, Signature, signature};
 use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
-use crate::db::{Def, DefKind, Project, defs, method_name, prelude, resolve};
+use crate::db::{Def, DefKind, Project, defs, method_name, named, prelude, resolve};
 use crate::syntax::{Error, Span, name_of};
 
 /// Each operator that a class can have a method for, with that, and with the one that
@@ -45,12 +45,12 @@ impl<'db> Reader<'db> {
     /// `Self`. Reports an error and returns nothing if it is no protocol.
     pub(super) fn protocol(&mut self, expr: &ast::Expr) -> Option<Instance<'db>> {
         let (name, written) = match expr {
-            ast::Expr::Subscript(of) => (name_of(&of.value), Some(&*of.slice)),
-            expr => (name_of(expr), None),
+            ast::Expr::Subscript(of) => (&*of.value, Some(&*of.slice)),
+            expr => (expr, None),
         };
-        let def = name.and_then(|name| resolve(self.db, self.file, name.into()));
+        let def = named(self.db, self.file, name);
         let Some(def) = def.filter(|def| def.kind(self.db) == DefKind::Protocol) else {
-            let name = name.unwrap_or("this");
+            let name = name_of(name).unwrap_or("this");
             self.error(expr.range(), format!("`{name}` is not a protocol"));
             return None;
         };

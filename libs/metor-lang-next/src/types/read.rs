@@ -10,7 +10,7 @@ use super::generic::show_all;
 use super::protocols::declared_errors;
 use super::type_args::in_brackets;
 use super::{Array, Instance, Mode, Tuple, Ty, Union, type_params, written_type_params};
-use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, resolve};
+use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, named};
 use crate::syntax::{Error, Span, is_empty, name_of};
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
@@ -220,7 +220,7 @@ impl<'db> Reader<'db> {
         let span = expr.range();
         match expr {
             ast::Expr::NoneLiteral(_) => Ty::None,
-            ast::Expr::Name(name) => match self.named(&name.id) {
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => match self.named(expr) {
                 Ok(ty) => ty,
                 Err(message) => self.error(span, message),
             },
@@ -238,8 +238,8 @@ impl<'db> Reader<'db> {
                     Some("Literal") => "this is a constant, not a type",
                     Some("ref") => "only a parameter or a result can be `ref`",
                     Some("mut") => "only a parameter or a result can be `mut`",
-                    name => {
-                        let def = name.and_then(|name| resolve(self.db, self.file, name.into()));
+                    _ => {
+                        let def = named(self.db, self.file, &s.value);
                         let class = def.filter(|def| def.kind(self.db) == DefKind::Class);
                         return match class {
                             Some(class) => self.class(class, &s.slice),
@@ -311,14 +311,18 @@ impl<'db> Reader<'db> {
         ty
     }
 
-    pub(super) fn named(&self, name: &str) -> Result<Ty<'db>, String> {
-        if let Some(ty) = self.type_param(name) {
+    pub(super) fn named(&self, expr: &ast::Expr) -> Result<Ty<'db>, String> {
+        let name = match expr {
+            ast::Expr::Attribute(e) => e.attr.as_str(),
+            expr => name_of(expr).ok_or("expected a type")?,
+        };
+        if let Some(ty) = self.type_param(name).filter(|_| expr.is_name_expr()) {
             return match ty.constant_ty(self.db) {
                 Some(_) => Err(format!("`{name}` is a constant, not a type")),
                 None => Ok(ty),
             };
         }
-        if let Some(def) = resolve(self.db, self.file, name.into()) {
+        if let Some(def) = named(self.db, self.file, expr) {
             return match def.kind(self.db) {
                 DefKind::Alias => Ok(alias(self.db, def).0),
                 DefKind::Class => match type_params(self.db, def) {
@@ -332,6 +336,9 @@ impl<'db> Reader<'db> {
                 DefKind::Protocol => Err(NOT_A_TYPE.into()),
                 _ => Err(format!("`{name}` is not a type")),
             };
+        }
+        if expr.is_attribute_expr() {
+            return Err(format!("no type is named `{name}` there"));
         }
         if let Some(ty) = Ty::number(name) {
             return Ok(ty);

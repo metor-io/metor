@@ -1,6 +1,6 @@
 # Text and logs
 
-How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. Steps 1 and 2 of the [order](#order) are built.
+How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. Steps 1 to 3 of the [order](#order) are built.
 
 ## Where the original ended up
 
@@ -74,25 +74,36 @@ log.warn(f"singular innovation, {r=}")
 `log` is a module that comes with the compiler, as `math` does. This is about all of it:
 
 ```python
-type Line = FixedStr[Literal[256]]
+type _Line = FixedStr[Literal[256]]
 
 @extern("metor_log")
 def _write(level: Level, text: Slice[u8], file: Slice[u8], line: u32, /) -> None: ...
+
+@extern("metor_log_enabled")
+def enabled(level: Level, /) -> bool: ...
 
 @overload
 def warn(text: str, /, *, at: Location = caller()) -> None: ...
 
 @overload
-def warn(text: ref[Line], /, *, at: Location = caller()) -> None: ...
+def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 ```
 
 - **The host decides where a line goes.** In `metor-fsw-3` that is the system's log port, in the panel its console, in a test a list, and in firmware a UART. A program that does not log imports nothing.
 - **A line gets there at once.** So those before a trap are not lost, and there is no buffer to fill up.
-- **`debug`, `info`, `warn`, and `error`** are the levels.
-- **`caller()`** is where the call is that uses it as a default, as `#file` and `#line` are in Swift. It is not only for logs. An assertion could use it too.
+- **`debug`, `info`, `warn`, and `error`** are the levels, which are 10, 20, 30, and 40, as in Python.
+- **`caller()`** is where the call is that uses it as a default, as `#file` and `#line` are in Swift. It is a `Location`, with the name of the module and the line. It is not only for logs. A function that logs for others passes theirs on, as in `def check(x: f64, *, at: Location = caller())` and `log.warn("..", at=at)`.
 - **An f-string has room for 256 bytes**, which the second version says. Text in quotes takes the first, and is not copied.
+- **A host in Rust that runs WASM** calls `add_log_to_linker` in `metor-lang-std` with two closures: one says which levels it wants, and one gets each line. A program that is machine code links to a `metor_log` of its own.
 
 **The text is made before the host can drop the line.** A `log.debug(f"..")` costs the same if nobody wants it. `log.enabled(level)` asks the host first.
+
+### What this adds to the language
+
+- **`import log`** makes a module a name, as in Python, so that `log.warn`, `log.Level`, and `math.pi` work. `import log as l` does too. A name that starts with `_` stays private to its module.
+- **An f-string can go to a function with versions**, and only to one that has a `FixedStr` there.
+- **A version for a `FixedStr` comes before one for a `str`**, for an argument that is that `FixedStr`. All others that could both take an argument are still an error.
+- **An edit that moves a log line compiles its function again**, because its number is in there.
 
 **There are no named fields**, as in the original's `log.info("mode changed", to=mode)`. They would need a call that takes any names, which only the compiler can do. `f"mode changed, {mode=}"` says the same to a person, and values that a program should read belong in telemetry.
 
@@ -100,7 +111,7 @@ def warn(text: ref[Line], /, *, at: Location = caller()) -> None: ...
 
 1. **`str`, `FixedStr`, and text in quotes.** Built 2026-12-31.
 2. **f-strings**, with the extern for numbers. Built 2026-12-31.
-3. **`log`**, with `import log` and `caller()`.
+3. **`log`**, with `import log` and `caller()`. Built 2026-12-31.
 4. **The rest of the original's text**: `in`, `match`, `split`, and `f64.parse(text)`.
 
 `FrameStr` comes with `metor.fsw`, when that moves to this compiler.

@@ -19,7 +19,7 @@ mod text;
 mod wasmi;
 
 #[cfg(feature = "wasmi")]
-pub use self::wasmi::add_to_linker;
+pub use self::wasmi::{Level, Line, add_log_to_linker, add_to_linker};
 
 /// Makes C functions of those in `libm`, which gives the same bits on every machine.
 macro_rules! math {

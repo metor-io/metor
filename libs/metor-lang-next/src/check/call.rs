@@ -7,7 +7,7 @@ use ruff_text_size::Ranged;
 use salsa::Database;
 
 use super::index::SET_SLICE;
-use super::{Checked, Checker, Expr, ExprKind, Ty, default};
+use super::{Checked, Checker, Expr, ExprKind, Ty, default, written_default};
 use crate::db::{Def, DefKind, method_name, resolve};
 use crate::syntax::{Span, name_of};
 use crate::types::{Instance, Mode, Param, class, init, signature};
@@ -43,13 +43,14 @@ impl<'db> Checker<'db> {
         let at = func.range();
         let name = match func {
             ast::Expr::Name(name) => name.id.as_str(),
+            ast::Expr::Attribute(func) if self.module(&func.value).is_some() => &func.attr,
             ast::Expr::Attribute(func) => return self.call_method(func, call),
             _ => return self.error(at, "only a function or a method can be called"),
         };
-        if self.var(name).is_some() {
+        if func.is_name_expr() && self.var(name).is_some() {
             return self.error(at, format!("`{name}` is a variable, not a function"));
         }
-        let def = resolve(self.db, self.file, name.into());
+        let def = self.named(func);
         let kind = def.map(|def| def.kind(self.db));
         if let Some(type_args) =
             type_args.filter(|_| !matches!(kind, Some(DefKind::Function | DefKind::Class)))
@@ -60,7 +61,11 @@ impl<'db> Checker<'db> {
             );
         }
         let Some(def) = def else {
-            return self.call_builtin(name, call);
+            let from = func.as_attribute_expr().and_then(|e| self.module(&e.value));
+            return match from {
+                Some(module) => self.not_in(module, name, at),
+                None => self.call_builtin(name, call),
+            };
         };
         match def.kind(self.db) {
             DefKind::Function | DefKind::Method => self.call_function(def, &[], None, call),
@@ -115,6 +120,10 @@ impl<'db> Checker<'db> {
                 span,
                 format!("`{name}` only works as in `for i in {name}(..)`"),
             ),
+            CALLER => {
+                let message = "`caller` only works as the default of a parameter or a field";
+                self.error(span, message)
+            }
             "borrow" | "borrow_mut" => {
                 let message = format!("`{name}` only works as in `name = {name}(x)`");
                 self.error(span, message)
@@ -142,8 +151,7 @@ impl<'db> Checker<'db> {
         let (name, span) = (func.attr.as_str(), call.range);
         // `Class.method(..)`
         let (value, type_args) = split_type_args(&func.value);
-        if let Some(class) = name_of(value).filter(|class| self.var(class).is_none())
-            && let Some(def) = resolve(self.db, self.file, class.into())
+        if let Some(def) = self.named(value)
             && matches!(
                 def.kind(self.db),
                 DefKind::Class | DefKind::Enum | DefKind::Alias | DefKind::Protocol
@@ -347,6 +355,12 @@ impl<'db> Checker<'db> {
                 }
                 continue;
             }
+            if written_default(self.db, def, i).is_some_and(|value| is_caller(self.db, def, value))
+            {
+                let here = self.location(call.range);
+                all.push((i, self.fit(here, param.ty, true)));
+                continue;
+            }
             let Checked { found, .. } = default(self.db, def, i);
             let value = match found {
                 Some(value) => Expr {
@@ -456,6 +470,19 @@ pub(super) fn parameter(
         Some(_) => Ok(i),
         None => Err("too many arguments".into()),
     }
+}
+
+/// What a default is written as that is where the call is.
+const CALLER: &str = "caller";
+
+/// Whether a default that is written in the head of `def` is `caller()`.
+pub(super) fn is_caller<'db>(db: &'db dyn Database, def: Def<'db>, value: &ast::Expr) -> bool {
+    let call = value.as_call_expr();
+    call.is_some_and(|call| {
+        name_of(&call.func) == Some(CALLER)
+            && call.arguments.is_empty()
+            && resolve(db, def.file(db), CALLER.into()).is_none()
+    })
 }
 
 /// The method `name` of a class.

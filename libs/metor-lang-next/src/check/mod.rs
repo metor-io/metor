@@ -31,6 +31,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 
+use self::call::is_caller;
 use crate::compiler::deep;
 use crate::db::{Def, DefKind, SourceFile, export};
 use crate::host;
@@ -112,18 +113,31 @@ fn constant_cycle<'db>(db: &'db dyn Database, _: salsa::Id, def: Def<'db>) -> Ch
 #[salsa::tracked(cycle_result = default_cycle)]
 pub fn default<'db>(db: &'db dyn Database, def: Def<'db>, slot: usize) -> Checked<Expr<'db>> {
     let mut checker = Checker::new(db, def.file(db));
-    let (written, ty) = match def.function(db) {
-        Some(f) => (written_default(f, slot), signature(db, def).params[slot].ty),
-        None => (field_default(db, def, slot), class(db, def).fields[slot].ty),
+    let ty = match def.function(db) {
+        Some(_) => signature(db, def).params[slot].ty,
+        None => class(db, def).fields[slot].ty,
     };
-    let value = match written {
+    let value = match written_default(db, def, slot) {
+        // Each call has another, but it has to fit.
+        Some(value) if is_caller(db, def, value) => {
+            let here = checker.location(value.range());
+            checker.fit(here, ty, true)
+        }
         Some(value) => checker.value(value, Some(ty)),
         None => checker.already_reported(def.name_span(db)),
     };
     checker.finish(|_| value)
 }
 
-fn written_default(f: &ast::StmtFunctionDef, slot: usize) -> Option<&ast::Expr> {
+/// How source writes the default of a parameter or a field.
+fn written_default<'db>(
+    db: &'db dyn Database,
+    def: Def<'db>,
+    slot: usize,
+) -> Option<&'db ast::Expr> {
+    let Some(f) = def.function(db) else {
+        return field_default(db, def, slot);
+    };
     let mut params = f.parameters.iter_non_variadic_params();
     params.nth(slot)?.default.as_deref()
 }
