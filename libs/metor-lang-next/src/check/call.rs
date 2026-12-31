@@ -90,7 +90,7 @@ impl<'db> Checker<'db> {
     }
 
     /// Calls something that is a value: a function, or what has a `__call__`.
-    fn call_value(&mut self, value: Expr<'db>, call: &ast::ExprCall) -> Expr<'db> {
+    pub(super) fn call_value(&mut self, value: Expr<'db>, call: &ast::ExprCall) -> Expr<'db> {
         let ty = self.known_ty(value.ty);
         if let Some(function) = ty.function(self.db) {
             let types = function.types(self.db);
@@ -379,7 +379,7 @@ impl<'db> Checker<'db> {
     /// Checks arguments for the parameters of `def` from `first` on, and adds
     /// them to `all` in the order that they run in. Those that are `given` are checked
     /// already, which is all or none.
-    pub(super) fn bind(
+    fn bind(
         &mut self,
         def: Def<'db>,
         params: &[Param<'db>],
