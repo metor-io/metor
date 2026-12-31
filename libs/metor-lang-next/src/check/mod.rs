@@ -19,12 +19,14 @@ mod overload;
 mod pattern;
 mod place;
 mod settle;
+mod signal;
 mod stmt;
 mod text;
 mod with;
 
 #[cfg(feature = "verify")]
 pub(crate) use settle::floor_div;
+pub(crate) use signal::signal_fields;
 
 use std::collections::BTreeSet;
 
@@ -33,6 +35,7 @@ use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 
 use self::call::is_caller;
+use self::signal::{Memory, checked_signal, start_body};
 use self::with::Entered;
 use crate::compiler::deep;
 use crate::db::{Def, DefKind, SourceFile, export};
@@ -60,29 +63,16 @@ pub(crate) struct Checked<T> {
 /// Checks a function's body.
 #[salsa::tracked]
 pub fn body<'db>(db: &'db dyn Database, def: Def<'db>) -> Checked<Body<'db>> {
-    let mut checker = Checker::new(db, def.file(db));
-    let sig = signature(db, def);
-    checker.scope = type_params(db, def).to_vec();
-    checker.class = def.method(db).map(|(class, _)| class);
-    checker.returns = sig.returns;
-    checker.lends = sig.lends;
-    checker.is_method = sig.has_self;
-    checker.vars = sig
-        .params
-        .iter()
-        .map(|param| Var {
-            name: Some(param.name.clone()),
-            ty: param.ty,
-            kind: VarKind::Param(param.mode),
-            is_lent: false,
-            is_set: false,
-        })
-        .collect();
-    let copied = checker.vars.iter().enumerate().filter(|(_, var)| {
-        let is_own = var.kind == VarKind::Param(Mode::Own);
-        is_own && var.ty.is_copy(db) && var.ty.has_parts(db)
-    });
-    checker.known.copied = copied.map(|(var, _)| var).collect();
+    match def.method(db) {
+        Some((class, "__init__")) if class.kind(db) == DefKind::Signal => {
+            return start_body(db, class, def);
+        }
+        Some((class, _)) if class.kind(db) == DefKind::Signal => {
+            return checked_signal(db, class).clone().map(|signal| signal.body);
+        }
+        _ => {}
+    }
+    let mut checker = Checker::for_function(db, def);
     let mut stmts = match def.function(db) {
         Some(f) => checker.block(&f.body),
         None => Vec::new(),
@@ -183,6 +173,10 @@ pub(crate) fn type_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Erro
             }
             sig.params.iter().map(|param| param.has_default).collect()
         }
+        DefKind::Signal => {
+            errors.extend(signal::errors(db, def));
+            Vec::new()
+        }
         DefKind::Class | DefKind::Enum | DefKind::Protocol => {
             errors.extend(class_errors(db, def));
             let fields = class(db, def).fields.iter();
@@ -260,6 +254,8 @@ struct Checker<'db> {
     known: Known,
     /// What is known where each loop around this ends.
     loops: Vec<Known>,
+    /// What this signal remembers, if it is one.
+    memory: Option<Memory<'db>>,
     /// Each `with` around this.
     entered: Vec<Entered<'db>>,
     errors: Vec<Error>,
@@ -267,7 +263,44 @@ struct Checker<'db> {
     broken: bool,
 }
 
+impl<T> Checked<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Checked<U> {
+        Checked {
+            found: self.found.map(f),
+            errors: self.errors,
+        }
+    }
+}
+
 impl<'db> Checker<'db> {
+    /// One that knows the head of a function, for its body.
+    fn for_function(db: &'db dyn Database, def: Def<'db>) -> Self {
+        let mut checker = Checker::new(db, def.file(db));
+        let sig = signature(db, def);
+        checker.scope = type_params(db, def).to_vec();
+        checker.class = def.method(db).map(|(class, _)| class);
+        checker.returns = sig.returns;
+        checker.lends = sig.lends;
+        checker.is_method = sig.has_self;
+        checker.vars = sig
+            .params
+            .iter()
+            .map(|param| Var {
+                name: Some(param.name.clone()),
+                ty: param.ty,
+                kind: VarKind::Param(param.mode),
+                is_lent: false,
+                is_set: false,
+            })
+            .collect();
+        let copied = checker.vars.iter().enumerate().filter(|(_, var)| {
+            let is_own = var.kind == VarKind::Param(Mode::Own);
+            is_own && var.ty.is_copy(db) && var.ty.has_parts(db)
+        });
+        checker.known.copied = copied.map(|(var, _)| var).collect();
+        checker
+    }
+
     fn new(db: &'db dyn Database, file: SourceFile) -> Self {
         Checker {
             db,
@@ -286,6 +319,7 @@ impl<'db> Checker<'db> {
                 ..Known::default()
             },
             loops: Vec::new(),
+            memory: None,
             entered: Vec::new(),
             errors: Vec::new(),
             broken: false,

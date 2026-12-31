@@ -11,7 +11,7 @@ use super::generic::show_all;
 use super::protocols::{EXIT, declared_errors};
 use super::type_args::in_brackets;
 use super::{Array, Instance, Mode, Tuple, Ty, Union, type_params, written_type_params};
-use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, named};
+use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, is_signal, named};
 use crate::syntax::{Error, Span, is_empty, name_of};
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
@@ -72,6 +72,8 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     };
     let method = def.method(db);
     let is_init = method.is_some_and(|(_, name)| name == "__init__");
+    let class = method.map_or(def, |(class, _)| class);
+    reader.is_signal = class.kind(db) == DefKind::Signal;
     let is_static = reader.decorators(f, def.kind(db) == DefKind::Method, is_init);
     signature.has_self = def.kind(db) == DefKind::Method && !is_static;
     signature.external = f.decorator_list.iter().find_map(external);
@@ -126,12 +128,20 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
                     DefKind::Protocol => reader.scope[0],
                     _ => Instance::own(db, class).ty(db),
                 };
-                reader.receiver(ty, written, is_init, span)
+                match reader.is_signal && !is_init {
+                    true => (ty, Mode::Change),
+                    false => reader.receiver(ty, written, is_init, span),
+                }
             }
             _ if let Some(written) = written.filter(|e| reader.is_function(inside_mode(e))) => {
                 let ty = reader.functions.pop().expect("each has a type parameter");
-                (ty, mode_around(written).map_or(Mode::Own, |(mode, _)| mode))
+                let mode = mode_around(written).map_or(Mode::Own, |(mode, _)| mode);
+                match reader.is_signal {
+                    true => (ty, reader.fixed_mode(mode, span)),
+                    false => (ty, mode),
+                }
             }
+            _ if reader.is_signal => reader.signal_param(name, param, span),
             _ => reader.param(name, written, span),
         };
         if param.default.is_some() && reader.scope.iter().any(|of| ty.mentions(db, *of)) {
@@ -211,6 +221,8 @@ pub(crate) struct Reader<'db> {
     pub scope: Vec<Ty<'db>>,
     /// Those of its parameters that are a `Fn[..]` and not read yet, the last one first.
     functions: Vec<Ty<'db>>,
+    /// Whether this is a signal, or one of its two methods.
+    is_signal: bool,
     /// The class that this is in, which is what `Self` means.
     pub class: Option<Def<'db>>,
     pub errors: Vec<Error>,
@@ -223,6 +235,7 @@ impl<'db> Reader<'db> {
             file,
             scope: Vec::new(),
             functions: Vec::new(),
+            is_signal: false,
             class: None,
             errors: Vec::new(),
         }
@@ -249,6 +262,10 @@ impl<'db> Reader<'db> {
                 let message = match name_of(&s.value) {
                     Some("tuple") => return self.tuple(&s.slice, span),
                     Some("Array") => return self.array(&s.slice, span),
+                    Some("Started") => return self.started(&s.slice),
+                    Some("Signal") => {
+                        "only a function at the top level can have a `Signal`, and it has to return one"
+                    }
                     Some("own") => {
                         "leave out the `own`; a parameter that is no `ref` or `mut` is one"
                     }
@@ -268,6 +285,28 @@ impl<'db> Reader<'db> {
                 self.error(span, message)
             }
             _ => self.error(span, "expected a type"),
+        }
+    }
+
+    /// Reads what is in the brackets of `Started[rate]` or `Started[rate[f64]]`.
+    fn started(&mut self, expr: &ast::Expr) -> Ty<'db> {
+        let (name, types) = match expr {
+            ast::Expr::Subscript(of) => (&*of.value, Some(&*of.slice)),
+            expr => (expr, None),
+        };
+        let def = named(self.db, self.file, name);
+        let Some(def) = def.filter(|def| def.kind(self.db) == DefKind::Signal) else {
+            let message = "this names a signal, as in `Started[rate]`";
+            return self.error(expr.range(), message);
+        };
+        match (types, type_params(self.db, def)) {
+            (Some(types), _) => self.class(def, types),
+            (None, []) => Ty::Class(Instance::new(self.db, def, Vec::new())),
+            (None, params) => {
+                let (name, params) = (def.name(self.db), show_all(self.db, params));
+                let message = format!("`{name}` needs types, as in `Started[{name}[{params}]]`");
+                self.error(expr.range(), message)
+            }
         }
     }
 
@@ -427,6 +466,42 @@ impl<'db> Reader<'db> {
         }
     }
 
+    /// Reads a parameter of a signal. What is no `Signal[..]` is fixed.
+    fn signal_param(
+        &mut self,
+        name: &str,
+        param: &ast::ParameterWithDefault,
+        span: Span,
+    ) -> (Ty<'db>, Mode) {
+        let written = param.parameter.annotation.as_deref();
+        let Some(inner) = written.and_then(inside_signal) else {
+            let (ty, mode) = self.param(name, written, span);
+            return (ty, self.fixed_mode(mode, span));
+        };
+        if param.default.is_some() {
+            self.error(span, "a `Signal` cannot have a default");
+        }
+        let ty = match self.ty(inner) {
+            Ty::None => self.error(span, "a parameter cannot be only `None`"),
+            ty => ty,
+        };
+        let payload = ty.payload(self.db);
+        match payload.is_scalar() || matches!(payload, Ty::Slice(_)) {
+            true => (ty, Mode::Own),
+            false => (ty, Mode::Read),
+        }
+    }
+
+    /// What the mode of a fixed parameter is, however it is written.
+    fn fixed_mode(&mut self, written: Mode, span: Span) -> Mode {
+        if written != Mode::Own {
+            let message = "this is fixed when the signal starts, and then its own; \
+                           leave out the `ref` or `mut`";
+            self.error(span, message);
+        }
+        Mode::Own
+    }
+
     /// Reads a type, and the `mut` or `ref` that may be around it.
     fn moded(&mut self, expr: &ast::Expr) -> (Ty<'db>, Mode) {
         let present = beside_none(expr);
@@ -482,6 +557,9 @@ impl<'db> Reader<'db> {
 
     /// Reads what a function returns, and how that is lent if it is.
     fn returns(&mut self, def: Def<'db>, expr: &ast::Expr) -> (Ty<'db>, Option<Mode>) {
+        if let Some(inner) = inside_signal(expr).filter(|_| self.is_signal) {
+            return (self.ty(inner), None);
+        }
         let (ty, mode) = self.moded(expr);
         if mode == Mode::Own {
             return (ty, None);
@@ -568,6 +646,12 @@ fn is_symbol(name: &str) -> bool {
             && !rest.is_empty()
             && is_word(rest)
     })
+}
+
+/// The type inside a `Signal[..]`.
+fn inside_signal(expr: &ast::Expr) -> Option<&ast::Expr> {
+    let of = expr.as_subscript_expr().filter(|_| is_signal(expr))?;
+    Some(&of.slice)
 }
 
 /// The other side of a `.. | None`.

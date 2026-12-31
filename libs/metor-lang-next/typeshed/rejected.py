@@ -177,3 +177,28 @@ def reads(text: str) -> f64 | None:
     if 1 in text:  # ty: ignore[unsupported-operator]
         return None
     return f64.parse(text)
+
+
+def delta(x: Signal[f64]) -> Signal[f64]:
+    last: f64 | None = keep(None)
+    last + x  # ty: ignore[unsupported-operator]
+    last = x
+    return "a"  # ty: ignore[invalid-explicit-return]
+
+
+def twice(x: Signal[f64]) -> Signal[f64]:
+    y: str = delta(x)  # ty: ignore[invalid-assignment]
+    return delta(x) + delta("a")  # ty: ignore[invalid-argument-type]
+
+
+class Holds:
+    a: Started[delta]
+
+    def __init__(self) -> None:
+        self.a = start(delta)
+
+
+def starts() -> None:
+    d = start(delta)
+    y: str = d(1.0)  # ty: ignore[invalid-assignment]
+    start(3)  # ty: ignore[invalid-argument-type]

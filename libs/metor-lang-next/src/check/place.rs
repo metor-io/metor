@@ -34,9 +34,11 @@ impl<'db> Checker<'db> {
                 ..value.clone()
             };
         }
-        match self.known_ty(self.vars[var].ty) {
-            Ty::Error => self.already_reported(span),
-            ty => Expr::new(ty, span, ExprKind::Var(var)),
+        let ty = self.known_ty(self.vars[var].ty);
+        match self.remembered(var) {
+            _ if ty == Ty::Error => self.already_reported(span),
+            Some(field) => self.memory_place(field, ty, span),
+            None => Expr::new(ty, span, ExprKind::Var(var)),
         }
     }
 
@@ -93,6 +95,9 @@ impl<'db> Checker<'db> {
             return self.no_attribute(base.ty, name, span);
         };
         let def = of.def(self.db);
+        if def.kind(self.db) == DefKind::Signal {
+            return self.no_attribute(base.ty, name, span);
+        }
         let class = class(self.db, def);
         let Some(field) = class.field(name) else {
             return self.no_attribute(base.ty, name, span);
@@ -280,6 +285,10 @@ impl<'db> Checker<'db> {
                 let types = self.type_args(def, &[], None);
                 let of = Instance::new(self.db, def, types);
                 Expr::new(Ty::Class(of), span, ExprKind::Make(Vec::new()))
+            }
+            DefKind::Signal => {
+                let message = format!("a signal is no value; `start({name}, ..)` makes one");
+                self.error(span, message)
             }
             DefKind::Alias | DefKind::Class | DefKind::Enum | DefKind::Protocol => {
                 self.error(span, format!("`{name}` is a type, not a value"))

@@ -58,6 +58,12 @@ pub(crate) fn init<'db>(db: &'db dyn Database, class: Def<'db>) -> Option<Def<'d
 #[salsa::tracked(cycle_result = class_cycle)]
 pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
     let mut class = Class::default();
+    if def.kind(db) == DefKind::Signal {
+        class.fields = crate::check::signal_fields(db, def);
+        let (_, errors) = written_type_params(db, def);
+        class.errors.extend_from_slice(errors);
+        return class;
+    }
     let ast::Stmt::ClassDef(written) = def.tree(db) else {
         return class;
     };
@@ -134,7 +140,10 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
 
 fn class_cycle<'db>(db: &'db dyn Database, _: salsa::Id, def: Def<'db>) -> Class<'db> {
     let mut class = Class::default();
-    let message = format!("`{}` needs itself as a protocol", def.name(db));
+    let message = match def.kind(db) {
+        DefKind::Signal => super::reaches_itself(def.name(db)),
+        _ => format!("`{}` needs itself as a protocol", def.name(db)),
+    };
     class.error(def.name_span(db), message);
     class
 }
@@ -264,7 +273,10 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
     }
     let layout = layout(db, Instance::own(db, def));
     if is_recursive(db, def) {
-        let message = format!("`{}` contains itself", def.name(db));
+        let message = match def.kind(db) {
+            DefKind::Signal => super::reaches_itself(def.name(db)),
+            _ => format!("`{}` contains itself", def.name(db)),
+        };
         errors.push(Error::new(def.name_span(db), message));
         return errors;
     }

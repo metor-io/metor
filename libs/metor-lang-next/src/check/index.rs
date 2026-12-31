@@ -209,6 +209,9 @@ impl<'db> Checker<'db> {
     /// Makes `place` one that can be changed, or says why that is not possible.
     /// Each `xs[key]` in it was only going to be read until now.
     pub(super) fn changeable(&mut self, place: Expr<'db>) -> Result<Expr<'db>, String> {
+        if let Some(name) = self.fixed(&place) {
+            return Err(format!("`{name}` is fixed when this signal starts"));
+        }
         let Expr { ty, span, kind } = place;
         let kind = match kind {
             ExprKind::Field(base, field) => {

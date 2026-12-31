@@ -487,6 +487,10 @@ A function that is a value is a class without fields for the compiler, whose def
 
 Not there yet: `lambda`, functions inside functions, methods and functions with versions as values, and picking a function when the program runs, as in `f if c else g`.
 
+### Signals
+
+Built 2026-12-31, without loops. [Signals](signals.md) has the design. For the compiler, one is a class that source does not write: `db` splits the function into an `__init__` and a `__call__`, and `check` finds the fields when it checks the body. So lowering, the borrow check, layout, and hosts have nothing about signals.
+
 ### `with`
 
 Built 2026-12-31. Any class with these two methods can be in a `with`, and so can a `T` whose protocol has them:

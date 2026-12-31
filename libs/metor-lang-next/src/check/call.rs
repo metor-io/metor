@@ -56,9 +56,12 @@ impl<'db> Checker<'db> {
         };
         let def = self.named(func);
         let kind = def.map(|def| def.kind(self.db));
-        if let Some(type_args) =
-            type_args.filter(|_| !matches!(kind, Some(DefKind::Function | DefKind::Class)))
-        {
+        if let Some(type_args) = type_args.filter(|_| {
+            !matches!(
+                kind,
+                Some(DefKind::Function | DefKind::Class | DefKind::Signal)
+            )
+        }) {
             return self.error(
                 type_args.range(),
                 format!("`{name}` has no type parameters"),
@@ -74,6 +77,7 @@ impl<'db> Checker<'db> {
         match def.kind(self.db) {
             DefKind::Function | DefKind::Method => self.call_function(def, &[], None, call),
             DefKind::Class => self.make(def, call),
+            DefKind::Signal => self.call_signal(def, call),
             DefKind::Enum => self.member_of(def, call),
             DefKind::Protocol => self.error(
                 at,
@@ -140,6 +144,14 @@ impl<'db> Checker<'db> {
                     return self.error(arg.range(), message);
                 }
                 Expr::new(value.ty, span, ExprKind::Copy(Box::new(value)))
+            }
+            "start" => self.start(call),
+            "keep" => {
+                let message = match self.memory {
+                    Some(_) => "`keep` only works as in `name = keep(x)`",
+                    None => "only a function that returns a `Signal` can `keep` something",
+                };
+                self.error(span, message)
             }
             "len" => match self.only_arg(name, call) {
                 Some(arg) => self.len(arg, span),
@@ -302,7 +314,7 @@ impl<'db> Checker<'db> {
     }
 
     /// Checks a call of a class, which makes one.
-    fn make(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
+    pub(super) fn make(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
         let types = self.type_args(def, &[], split_type_args(&call.func).1);
         let of = Instance::new(self.db, def, types);
         let (ty, span) = (Ty::Class(of), call.range);
@@ -367,7 +379,7 @@ impl<'db> Checker<'db> {
     /// Checks arguments for the parameters of `def` from `first` on, and adds
     /// them to `all` in the order that they run in. Those that are `given` are checked
     /// already, which is all or none.
-    fn bind(
+    pub(super) fn bind(
         &mut self,
         def: Def<'db>,
         params: &[Param<'db>],
@@ -484,7 +496,7 @@ impl<'db> Checker<'db> {
 
 /// What a call names, and what is in the brackets after that, as in the `f[i32]` of
 /// `f[i32](x)`.
-fn split_type_args(func: &ast::Expr) -> (&ast::Expr, Option<&ast::Expr>) {
+pub(super) fn split_type_args(func: &ast::Expr) -> (&ast::Expr, Option<&ast::Expr>) {
     match func {
         ast::Expr::Subscript(of) if of.value.is_name_expr() || of.value.is_attribute_expr() => {
             (&of.value, Some(&of.slice))

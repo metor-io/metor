@@ -15,8 +15,8 @@ mod type_args;
 #[cfg(feature = "verify")]
 pub(crate) use classes::ADDRESS;
 pub(crate) use classes::{
-    Size, class, class_contents, class_errors, class_grows, field_default, field_offset, init,
-    is_recursive, size, tag_offset,
+    Field, Size, class, class_contents, class_errors, class_grows, field_default, field_offset,
+    init, is_recursive, size, tag_offset,
 };
 pub(crate) use functions::{CALL, as_value};
 pub(crate) use generic::{
@@ -212,6 +212,11 @@ impl<'db> Array<'db> {
 pub(crate) struct Slice<'db> {
     #[returns(copy)]
     pub(crate) of: Ty<'db>,
+}
+
+/// Says that a signal calls itself, by way of others or not.
+pub(crate) fn reaches_itself(name: &str) -> String {
+    format!("`{name}` calls itself, so there would be no end to what it remembers")
 }
 
 impl<'db> Ty<'db> {

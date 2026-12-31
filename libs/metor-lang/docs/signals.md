@@ -1,6 +1,6 @@
 # Signals: functions that remember
 
-Status: a proposal, 2026-12-31. Nothing here is built. It would replace [nodes](nodes.md).
+Status: approved and built 2026-12-31 in `metor-lang-next`, except for loops, `@export` on a signal, and what needs `metor.fsw`. It replaces [nodes](nodes.md).
 
 A `@node` hid its memory: neither its type nor a call of it said that there was any. Here the type says so, and the memory is a value that someone owns.
 
@@ -139,13 +139,17 @@ A call of a signal in another is the same as `keep(start(smooth, gain=gain))(x)`
 | Case | Rule |
 |---|---|
 | In an `if`, `and`, `or`, or after a `return` | It steps only when it is reached, as any call. To step always, call it in a line before |
-| In a `for` over an `Array`, or a `range` of constants | One memory for each round. Round `i` always has the memory `i` |
+| In a `for` over an `Array`, or a `range` of constants | Refused until this is built. Then one memory for each round. Round `i` always has the memory `i` |
 | In a `while`, or a `for` over a `Slice` or a `FixedList` | Refused. How many there are is not known, or which is which can change. Keep an array of started ones |
 | What is fixed, and what `keep` is given | Made of fixed parameters, constants, and the number of a loop around it. Anything else is an error, as it is not known yet |
 | A signal that reaches itself | Refused, because its memory would have no size |
 | `keep`, or a call of a signal, in an ordinary function | Refused. The error says to use `start` |
+| `start(f)` in `f` itself | Allowed. It is a recursion like any other, on the stack |
 | A signal that keeps nothing | Allowed. It is a function of its inputs |
-| A `Slice` or a `str` that is kept | Refused, because it would outlive what it borrows |
+| A `Slice` or a `str` that is kept, or fixed | Refused, because it would outlive what it borrows. A `Signal[Slice[f64]]` is fine |
+| `keep` in a branch | It has its value from the start, as anywhere else |
+| Changing a fixed parameter | Refused |
+| A fixed `limit: f64 \| None` in what a signal starts with | It has to be checked there, as in `keep(0.0 if limit is None else limit)`. A check in a line before runs at a step, which is too late |
 | A method that is a signal | Refused at first |
 
 ## Examples
@@ -211,7 +215,15 @@ So the panel has to rewrite nothing for memory, as with nodes.
 
 ## Hosts
 
-An exported signal is two functions, and the manifest has the size of its memory:
+`@export` on a signal is refused for now. A function that takes one started can be exported, and the module then has a `{name}_init` for it, as for any class with an `__init__`:
+
+```python
+@export
+def expression(r: mut[Started[rate]], angle: f64) -> f64:
+    return r(angle)
+```
+
+Later, an exported signal is two functions, and the manifest has the size of its memory:
 
 - `expression.start(memory, ..)` takes what is fixed.
 - `expression(memory, ..)` takes the signals, and is one step.
@@ -222,17 +234,16 @@ The host has the memory. It starts one again by calling the first.
 
 | Where | What |
 |---|---|
+| `db` | Splits a signal into a class and its two methods: an `__init__` that takes what is fixed, and a `__call__` with the body |
 | `types` | `Signal[T]` in a signature, and `Started[f]` |
-| `check` | `keep`, `start`, the rules above, and what each `keep` and call needs in the class |
-| A query for the class | Its fields, from the checked body. A caller reads only this, so an edit that keeps the fields compiles only the body again |
-| `lower` | Makes the two functions from one body |
-| `host`, `manifest` | The above |
-| ty | `type Signal[T] = Annotated[T, "signal"]`, as `ref` is. With `start` as a function that returns a `Callable`, ty knows the type of `r(x)`. A field that is a `Started[f]` still needs work |
+| `check/signal.rs` | `keep`, `start`, and the rules above. It checks the body once, which gives the fields, the step, and the `__init__` |
+| `lower` and all after it | Nothing. They only see a class |
+| ty | `type Signal[T] = Annotated[T, "signal"]`, as `ref` is. `start` returns a `Callable`, so ty knows the type of `r(x)`. A `Started[f]` is an `Any` to it, since it has no type for a function |
 
 `__call__` for ordinary classes is separate, and small. It would make `r(x)` nothing special.
 
 ## To decide
 
-1. **`keep`.** We spoke of classes with a `__call__` for the smallest signals. This is shorter, and a class can still be kept. Is it clear enough that `y += ..` changes what is kept?
-2. **Parameters of a system.** Fixed ones are read once, at the start. If metor should change `limit` while a system runs, it has to be a `Signal[f64]`.
-3. **Loops over fixed arrays** could come second, since one can keep an array of started ones until then.
+**Parameters of a system.** `limit: f64 = 0.5` is read once, when the system starts. If metor should change it while the system runs, it has to be a `limit: Signal[f64]`, which is read at every step. This is for `metor.fsw`.
+
+Decided 2026-12-31: `keep` as it is here, and loops later. Until then, keep an array of started ones.

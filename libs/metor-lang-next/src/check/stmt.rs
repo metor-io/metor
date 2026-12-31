@@ -236,6 +236,10 @@ impl<'db> Checker<'db> {
                     return self.borrow((name, target.range()), ty, call, (func, mode));
                 }
             }
+            if self.memory.is_some() && self.is_builtin(&call.func, "keep") {
+                self.keep((name, target.range()), ty, call);
+                return None;
+            }
         }
         let known = self.var(name).map(|var| self.vars[var].ty);
         // It is checked before the name is there, because it may use what the
@@ -401,6 +405,11 @@ impl<'db> Checker<'db> {
     /// stands for something else, as a `mut` parameter does, this replaces that.
     pub(super) fn set(&mut self, name: &str, span: Span, value: Expr<'db>) -> Option<Stmt<'db>> {
         if let Some(var) = self.var(name) {
+            let place = self.whole_variable(var, span);
+            if self.fixed(&place).is_some() {
+                self.error(span, format!("`{name}` is fixed when this signal starts"));
+                return None;
+            }
             let message = match self.vars[var].kind {
                 VarKind::Param(Mode::Init) => Some("is what this makes; assign to its fields"),
                 VarKind::Param(Mode::Read) | VarKind::Borrow(Mode::Read) => {
@@ -431,17 +440,18 @@ impl<'db> Checker<'db> {
         } else {
             self.known.present.remove(&var);
         }
-        Some(Stmt::Set(Expr::new(ty, span, ExprKind::Var(var)), value))
+        Some(Stmt::Set(self.whole_variable(var, span), value))
     }
 
     /// Whether a `for` or a `case` can give this name a value. That should not
     /// change what the name stands for.
     pub(super) fn can_name(&mut self, name: &str, span: Span) -> bool {
-        let kind = self.var(name).map(|var| self.vars[var].kind);
-        if !matches!(
-            kind,
-            Some(VarKind::Param(Mode::Change) | VarKind::Borrow(_))
-        ) {
+        let is_other = self.var(name).is_some_and(|var| {
+            let kind = self.vars[var].kind;
+            self.remembered(var).is_some()
+                || matches!(kind, VarKind::Param(Mode::Change) | VarKind::Borrow(_))
+        });
+        if !is_other {
             return true;
         }
         let message = format!("`{name}` stands for something else already; use a new name");

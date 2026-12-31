@@ -82,6 +82,8 @@ pub(crate) enum DefKind {
     /// A function in a class, perhaps a static one.
     Method,
     Class,
+    /// `def name(..) -> Signal[..]`, which is a class with an `__init__` and a `__call__`.
+    Signal,
     Enum,
     /// `class Name(Protocol)`, which declares methods that other classes have.
     Protocol,
@@ -198,6 +200,15 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
                 };
                 found.push((name, kind, at, class.into()));
             }
+            ast::Stmt::FunctionDef(f) if f.returns.as_deref().is_some_and(is_signal) => {
+                let (name, at) = (f.name.id.clone(), f.name.range());
+                let (signal, methods) = split_signal(f);
+                for method in methods {
+                    let name = method_name(&name, &method.name);
+                    found.push((name, DefKind::Method, at, method.into()));
+                }
+                found.push((name, DefKind::Signal, at, signal.into()));
+            }
             _ if syntax::is_empty(&stmt) => {}
             _ => match top_level(&stmt) {
                 Ok((name, kind, at)) => found.push((name.clone(), kind, at, stmt)),
@@ -235,6 +246,58 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
         }));
     }
     items
+}
+
+/// Whether a type is a `Signal[..]`.
+pub(crate) fn is_signal(ty: &ast::Expr) -> bool {
+    let of = ty.as_subscript_expr();
+    of.is_some_and(|of| name_of(&of.value) == Some("Signal"))
+}
+
+/// Splits a signal into its head, an `__init__` that takes what is fixed, and a
+/// `__call__` that has its body and takes the signals.
+fn split_signal(mut f: ast::StmtFunctionDef) -> (ast::StmtFunctionDef, [ast::StmtFunctionDef; 2]) {
+    let body = std::mem::take(&mut f.body);
+    let method = |name: &str, takes_signals: bool| {
+        let mut method = f.clone();
+        method.name.id = name.into();
+        method.type_params = None;
+        method.decorator_list.clear();
+        let params = &mut *method.parameters;
+        for some in [
+            &mut params.posonlyargs,
+            &mut params.args,
+            &mut params.kwonlyargs,
+        ] {
+            some.retain(|param| {
+                let ty = param.parameter.annotation.as_deref();
+                ty.is_some_and(is_signal) == takes_signals
+            });
+        }
+        (params.vararg, params.kwarg) = (None, None);
+        let own = ast::ParameterWithDefault {
+            range: f.name.range,
+            node_index: ast::AtomicNodeIndex::NONE,
+            parameter: ast::Parameter {
+                range: f.name.range,
+                node_index: ast::AtomicNodeIndex::NONE,
+                name: ast::Identifier::new("self", f.name.range),
+                annotation: None,
+            },
+            default: None,
+        };
+        // It has to come first, and nothing passes it by its name.
+        match params.posonlyargs.is_empty() {
+            true => params.args.insert(0, own),
+            false => params.posonlyargs.insert(0, own),
+        }
+        method
+    };
+    let mut init = method("__init__", false);
+    init.returns = None;
+    let mut call = method("__call__", true);
+    call.body = body;
+    (f, [init, call])
 }
 
 fn is_overload(f: &ast::StmtFunctionDef) -> bool {

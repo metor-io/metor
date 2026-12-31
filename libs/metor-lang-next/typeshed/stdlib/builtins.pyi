@@ -153,6 +153,18 @@ def borrow_mut[T](x: T, /) -> T:
     """Makes a local that stands for `x` and can change it. Nothing else can use
     `x` until the last use of that."""
 
+type Signal[T] = Annotated[T, "signal"]
+
+# `Started[rate]` names a function, which ty has no type for.
+Started: Any
+
+def keep[T](x: T, /) -> T:
+    """What a signal remembers from step to step, which starts as `x`."""
+
+def start[R](signal: Callable[..., R], /, *fixed: Any, **by_name: Any) -> Callable[..., R]:
+    """Starts a signal with the parameters that are no `Signal`. Each call of what
+    this makes is one step."""
+
 def copy[T](x: T, /) -> T:
     """Copies `x`, however large it is."""
 

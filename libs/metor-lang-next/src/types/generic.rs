@@ -112,8 +112,11 @@ pub fn written_type_params<'db>(
     if let Some(written) = written {
         reader.type_params(written);
     }
-    if let Some(f) = def.function(db) {
-        reader.class = def.method(db).map(|(class, _)| class);
+    let class = def.method(db).map(|(class, _)| class);
+    // Those of a signal's two methods are its own.
+    let has_own = class.is_none_or(|class| class.kind(db) != DefKind::Signal);
+    if let Some(f) = def.function(db).filter(|_| has_own) {
+        reader.class = class;
         reader.function_params(f);
     }
     (reader.scope, reader.errors)
@@ -197,9 +200,13 @@ impl<'db> Instance<'db> {
             return shown;
         }
         let name = self.def(db).name(db);
-        match self.types(db) {
+        let shown = match self.types(db) {
             [] => name.to_string(),
             types => format!("{name}[{}]", show_all(db, types)),
+        };
+        match self.def(db).kind(db) {
+            DefKind::Signal => format!("Started[{shown}]"),
+            _ => shown,
         }
     }
 
