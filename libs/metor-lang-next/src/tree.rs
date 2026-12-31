@@ -396,7 +396,8 @@ impl<'db> Expr<'db> {
         let kind = std::mem::replace(&mut self.kind, ExprKind::Error);
         let kind = match kind {
             ExprKind::Call(callee, args) => {
-                ExprKind::Call(callee.replace(db, types).concrete(db), args)
+                let (callee, args) = concrete_call(db, callee.replace(db, types), args);
+                ExprKind::Call(callee, args)
             }
             ExprKind::Convert(inner) if inner.ty == ty => inner.kind,
             ExprKind::Const(of) => ExprKind::constant(db, of.replace(db, types)),
@@ -480,4 +481,32 @@ impl<'db> Expr<'db> {
         };
         here || self.parts().into_iter().any(|part| part.has_effect(db))
     }
+}
+
+/// What a call by a protocol calls, now that its class is known, and with what.
+fn concrete_call<'db>(
+    db: &'db dyn Database,
+    declared: Instance<'db>,
+    mut args: Vec<(usize, Expr<'db>)>,
+) -> (Instance<'db>, Vec<(usize, Expr<'db>)>) {
+    let callee = declared.concrete(db);
+    if callee == declared {
+        return (callee, args);
+    }
+    // A function has no `self`, and there is nothing in one that is a value.
+    if callee.def(db).method(db).is_none() {
+        args.retain(|(param, _)| *param != 0);
+        for (param, _) in &mut args {
+            *param -= 1;
+        }
+    }
+    let params = &signature(db, callee.def(db)).params;
+    for (param, arg) in &mut args {
+        // The protocol only lends this.
+        if params[*param].mode == Mode::Own && arg.is_place(db) && !arg.ty.is_scalar() {
+            let lent = std::mem::replace(arg, Expr::new(Ty::Error, arg.span, ExprKind::Error));
+            *arg = Expr::new(lent.ty, lent.span, ExprKind::Copy(Box::new(lent)));
+        }
+    }
+    (callee, args)
 }

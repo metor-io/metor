@@ -306,6 +306,48 @@ def _transmute[A, B](x: A, /) -> B:
     ...
 
 
+# `Fn[[A, B], R]` is the one of these for that many values, and `FnMut` one that can
+# change itself. A `Fn` can be used as a `FnMut` too.
+class _Fn0[R](Protocol):
+    def __call__(self) -> R: ...
+
+
+class _Fn1[A, R](Protocol):
+    def __call__(self, a: ref[A], /) -> R: ...
+
+
+class _Fn2[A, B, R](Protocol):
+    def __call__(self, a: ref[A], b: ref[B], /) -> R: ...
+
+
+class _Fn3[A, B, C, R](Protocol):
+    def __call__(self, a: ref[A], b: ref[B], c: ref[C], /) -> R: ...
+
+
+class _Fn4[A, B, C, D, R](Protocol):
+    def __call__(self, a: ref[A], b: ref[B], c: ref[C], d: ref[D], /) -> R: ...
+
+
+class _FnMut0[R](Protocol):
+    def __call__(self: mut[Self]) -> R: ...
+
+
+class _FnMut1[A, R](Protocol):
+    def __call__(self: mut[Self], a: ref[A], /) -> R: ...
+
+
+class _FnMut2[A, B, R](Protocol):
+    def __call__(self: mut[Self], a: ref[A], b: ref[B], /) -> R: ...
+
+
+class _FnMut3[A, B, C, R](Protocol):
+    def __call__(self: mut[Self], a: ref[A], b: ref[B], c: ref[C], /) -> R: ...
+
+
+class _FnMut4[A, B, C, D, R](Protocol):
+    def __call__(self: mut[Self], a: ref[A], b: ref[B], c: ref[C], d: ref[D], /) -> R: ...
+
+
 class Contains[T](Protocol):
     """What `x in xs` works on."""
 

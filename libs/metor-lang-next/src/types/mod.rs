@@ -6,6 +6,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::db::Def;
 
 mod classes;
+mod functions;
 mod generic;
 mod protocols;
 mod read;
@@ -17,6 +18,7 @@ pub(crate) use classes::{
     Size, class, class_contents, class_errors, class_grows, field_default, field_offset, init,
     is_recursive, size, tag_offset,
 };
+pub(crate) use functions::{CALL, as_value};
 pub(crate) use generic::{
     Bound, Const, Instance, Needs, TypeParam, grows, type_params, written_type_params,
 };
@@ -247,6 +249,7 @@ impl<'db> Ty<'db> {
 
     pub(crate) fn is_copy(self, db: &'db dyn Database) -> bool {
         match self {
+            Ty::Class(of) if of.is_function(db) => true,
             Ty::Class(of) => {
                 let is_derived = class(db, of.def(db)).copy.is_some();
                 is_derived && of.types(db).iter().all(|ty| ty.is_copy(db))

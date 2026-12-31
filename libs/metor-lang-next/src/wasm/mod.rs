@@ -236,12 +236,22 @@ impl<'db> Emitter<'db> {
 
     /// Pushes an address, and returns how far from it the place is.
     fn address(&mut self, place: &Place<'db>) -> u64 {
-        let (register, offset) = match self.at[place.local] {
-            At::Pointer(register) => (register, 0),
+        let offset = match self.at[place.local] {
+            At::Pointer(register) => {
+                self.op(I::LocalGet(register));
+                0
+            }
             At::Register(_) => unreachable!("it has no address"),
-            At::Frame(offset) => (self.base, offset),
+            // Nothing in it takes any memory, so any address but that of nothing will do.
+            At::Frame(offset) if self.frame == 0 => {
+                self.op(I::I32Const(1));
+                offset
+            }
+            At::Frame(offset) => {
+                self.op(I::LocalGet(self.base));
+                offset
+            }
         };
-        self.op(I::LocalGet(register));
         for (index, size) in &place.indices {
             self.get(*index);
             self.op(I::I32Const(*size as i32));

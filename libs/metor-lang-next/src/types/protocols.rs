@@ -12,6 +12,7 @@ use ruff_text_size::Ranged;
 use salsa::Database;
 use smallvec::SmallVec;
 
+use super::functions::{CALL, lends_to};
 use super::generic::show_all;
 use super::read::{Param, Reader, Signature, signature};
 use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
@@ -44,6 +45,9 @@ impl<'db> Reader<'db> {
     /// Reads `Filter` or `Seq[f64]`, as an instance that has every type but the
     /// `Self`. Reports an error and returns nothing if it is no protocol.
     pub(super) fn protocol(&mut self, expr: &ast::Expr) -> Option<Instance<'db>> {
+        if self.is_function(expr) {
+            return self.function(expr);
+        }
         let (name, written) = match expr {
             ast::Expr::Subscript(of) => (&*of.value, Some(&*of.slice)),
             expr => (expr, None),
@@ -129,14 +133,16 @@ impl<'db> Instance<'db> {
             return self;
         };
         let class = self.types(db).first().and_then(|ty| ty.instance(db));
+        let is_declared = protocol.kind(db) == DefKind::Protocol;
         match class {
-            Some(of) if protocol.kind(db) == DefKind::Protocol => {
+            Some(of) if is_declared && of.is_function(db) => of,
+            Some(of) if is_declared => {
                 let class = of.def(db);
                 let found = resolve(db, class.file(db), method_name(class.name(db), name));
                 let found = match found.filter(|_| conforms(db, class)) {
                     Some(first) if first.version(db).is_some() => {
                         let wanted = signature(db, self.def(db)).replace(db, self.types(db));
-                        wanted.met_by(db, first, of)
+                        wanted.met_by(db, first, of, false)
                     }
                     found => found,
                 };
@@ -173,8 +179,13 @@ impl<'db> Instance<'db> {
 
     /// Whether this class names a protocol.
     pub(crate) fn is_a(self, db: &'db dyn Database, protocol: Instance<'db>) -> bool {
-        let mut all = class(db, self.def(db)).protocols.iter();
-        all.any(|named| named.replace(db, self.types(db)) == protocol)
+        if self.is_function(db) {
+            return self.meets(db, protocol);
+        }
+        let more = protocol.read_only(db);
+        let all = class(db, self.def(db)).protocols.iter();
+        let mut all = all.map(|named| named.replace(db, self.types(db)));
+        all.any(|named| named == protocol || Some(named) == more)
     }
 }
 
@@ -244,7 +255,8 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 continue;
             }
             let wanted = declared.replace(db, of.types(db));
-            if found.is_some_and(|first| wanted.met_by(db, first, class).is_some()) {
+            let can_copy = protocol.as_call(db).is_some();
+            if found.is_some_and(|first| wanted.met_by(db, first, class, can_copy).is_some()) {
                 continue;
             }
             let message = format!(
@@ -284,7 +296,8 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         return Vec::new();
     }
     let named = &class(db, def).protocols;
-    let own = methods_in(db, def).filter(|(_, name)| name.starts_with("__") && *name != "__init__");
+    let own = methods_in(db, def)
+        .filter(|(_, name)| name.starts_with("__") && !["__init__", CALL].contains(name));
     let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| [EQUALITY, SHOW].contains(name));
     let (contexts, own) = own
         .into_iter()
@@ -440,7 +453,7 @@ fn sides(name: &str) -> Option<usize> {
 }
 
 impl<'db> Signature<'db> {
-    fn replace(&self, db: &'db dyn Database, types: &[Ty<'db>]) -> Self {
+    pub(super) fn replace(&self, db: &'db dyn Database, types: &[Ty<'db>]) -> Self {
         let params = self.params.iter().map(|param| Param {
             ty: param.ty.replace(db, types),
             ..param.clone()
@@ -452,18 +465,26 @@ impl<'db> Signature<'db> {
         }
     }
 
-    /// The version of a method of `class` that can be called as this says.
+    /// The version of a method of `class` that can be called as this says. If it
+    /// `can_copy`, it can take a copy of what this only lends.
     fn met_by(
         &self,
         db: &'db dyn Database,
         first: Def<'db>,
         class: Instance<'db>,
+        can_copy: bool,
     ) -> Option<Def<'db>> {
         let mut all = first.versions(db).into_iter();
-        all.find(|method| self.is_met_by(db, *method, class))
+        all.find(|method| self.is_met_by(db, *method, class, can_copy))
     }
 
-    fn is_met_by(&self, db: &'db dyn Database, method: Def<'db>, class: Instance<'db>) -> bool {
+    fn is_met_by(
+        &self,
+        db: &'db dyn Database,
+        method: Def<'db>,
+        class: Instance<'db>,
+        can_copy: bool,
+    ) -> bool {
         // It has the type parameters of its class, and none of its own.
         if type_params(db, method).len() != class.types(db).len() {
             return false;
@@ -476,10 +497,12 @@ impl<'db> Signature<'db> {
             // A `ref` to a scalar is that scalar.
             let is_value =
                 wanted.ty.is_scalar() && ![wanted.mode, found.mode].contains(&Mode::Change);
+            let is_lent =
+                can_copy && wanted.mode == Mode::Read && lends_to(db, found.ty, found.mode);
             let is_named = wanted.name == found.name || wanted.positional_only;
             is_named
                 && wanted.ty == found.ty
-                && (wanted.mode == found.mode || is_value)
+                && (wanted.mode == found.mode || is_value || is_lent)
                 && (wanted.positional_only || !found.positional_only)
                 && wanted.keyword_only == found.keyword_only
         });
@@ -496,7 +519,10 @@ impl<'db> Signature<'db> {
             if param.keyword_only && !self.params[i - 1].keyword_only {
                 all.push("*".into());
             }
-            let ty = moded(db, param.ty, Some(param.mode));
+            // One that is lent is a copy.
+            let mode =
+                Some(param.mode).filter(|mode| *mode == Mode::Change || !param.ty.is_scalar());
+            let ty = moded(db, param.ty, mode);
             all.push(match (i, param.mode) {
                 (1.., _) => format!("{}: {ty}", param.name),
                 _ if !self.has_self => format!("{}: {ty}", param.name),

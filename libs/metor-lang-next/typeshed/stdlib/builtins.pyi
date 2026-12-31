@@ -309,6 +309,16 @@ class IndexMut[K, T](Index[K, T], Protocol, metaclass=_ProtocolMeta):
 
     def __getitem_mut__(self: mut[Self], key: ref[K], /) -> mut[T]: ...
 
+class Fn[**P, R](Protocol, metaclass=_ProtocolMeta):
+    """What `f(x)` works on: a function, or a class with a `__call__`."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+class FnMut[**P, R](Protocol, metaclass=_ProtocolMeta):
+    """A `Fn` that can change itself when it is called."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
 class Contains[T](Protocol, metaclass=_ProtocolMeta):
     """What `x in xs` works on."""
 

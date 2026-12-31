@@ -465,6 +465,29 @@ By way of a protocol, a function can call itself with ever larger types where no
 
 Not there yet: fields, methods with a body or a type parameter, static methods, and enums that have one.
 
+### Calling values: `__call__` and `Fn`
+
+Built 2026-12-31. `f(x)` works on anything whose class has a `__call__`, which can have any parameters. A function can be a value too:
+
+```python
+def rk4(f: Fn[[f64, f64], f64], t: f64, y: f64, dt: f64) -> f64:
+    a = f(t, y)
+    ...
+
+rk4(decay, 0.0, y, 0.01)
+```
+
+- **`Fn[[A, B], R]` is for what only reads itself**, and `FnMut[..]` for what can change itself. A `Fn` can be used as a `FnMut`. A class names one to have it, as with any protocol: `class Scale(Fn[[f64], f64])`.
+- **It costs nothing to pass a function.** Each has a type of its own that takes no memory, and `rk4` is compiled for each one that it is called with. So `f: Fn[..]` is a type parameter that has no name. One with a name works too, as in `def f[F: Fn[[f64], f64]](f: F)`, and a class needs that for a field.
+- **The types of one argument give those of others.** In `def map[T, R](x: T, f: Fn[[T], R]) -> R`, the `R` is what the function returns, and a generic function gets its types from the `Fn`.
+- **What is called only reads its arguments.** So a function that takes a value for itself fits only if that is `Copy`.
+- **It cannot return a `Slice`**, or something with one in it. A caller only sees an `R`, and nothing would say what that borrows.
+- **At most four arguments** work, as the prelude has a protocol for each number.
+
+A function that is a value is a class without fields for the compiler, whose definition is the function. So types, moves, and generic code need nothing new for it. The compiler finds what a call by `Fn` is for in the same place as for any protocol.
+
+Not there yet: `lambda`, functions inside functions, methods and functions with versions as values, and picking a function when the program runs, as in `f if c else g`.
+
 ### `with`
 
 Built 2026-12-31. Any class with these two methods can be in a `with`, and so can a `T` whose protocol has them:

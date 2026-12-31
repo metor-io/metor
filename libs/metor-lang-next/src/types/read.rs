@@ -6,6 +6,7 @@ use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 
 use super::classes::{HAS_DEFAULT, written_fields};
+use super::functions::inside_mode;
 use super::generic::show_all;
 use super::protocols::{EXIT, declared_errors};
 use super::type_args::in_brackets;
@@ -79,6 +80,8 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     }
     let (type_params, errors) = written_type_params(db, def);
     reader.scope.clone_from(type_params);
+    let unnamed = type_params.iter().rev().copied();
+    reader.functions = unnamed.take_while(|ty| ty.is_unnamed(db)).collect();
     reader.class = method.map(|(class, _)| class);
     reader.errors.extend_from_slice(errors);
     if let Some(params) = f.type_params.as_ref().filter(|_| is_init) {
@@ -124,6 +127,10 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
                     _ => Instance::own(db, class).ty(db),
                 };
                 reader.receiver(ty, written, is_init, span)
+            }
+            _ if let Some(written) = written.filter(|e| reader.is_function(inside_mode(e))) => {
+                let ty = reader.functions.pop().expect("each has a type parameter");
+                (ty, mode_around(written).map_or(Mode::Own, |(mode, _)| mode))
             }
             _ => reader.param(name, written, span),
         };
@@ -202,6 +209,8 @@ pub(crate) struct Reader<'db> {
     pub(super) file: SourceFile,
     /// The type parameters that it can name, each of them a [`Ty::Param`].
     pub scope: Vec<Ty<'db>>,
+    /// Those of its parameters that are a `Fn[..]` and not read yet, the last one first.
+    functions: Vec<Ty<'db>>,
     /// The class that this is in, which is what `Self` means.
     pub class: Option<Def<'db>>,
     pub errors: Vec<Error>,
@@ -213,6 +222,7 @@ impl<'db> Reader<'db> {
             db,
             file,
             scope: Vec::new(),
+            functions: Vec::new(),
             class: None,
             errors: Vec::new(),
         }

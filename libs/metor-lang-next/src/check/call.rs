@@ -10,7 +10,7 @@ use super::index::SET_SLICE;
 use super::{Checked, Checker, Expr, ExprKind, Ty, default, written_default};
 use crate::db::{Def, DefKind, method_name, prelude, resolve};
 use crate::syntax::{Span, name_of};
-use crate::types::{Instance, Mode, Param, class, init, signature};
+use crate::types::{CALL, Instance, Mode, Param, class, init, signature};
 
 /// An argument, as source writes it.
 pub(super) struct Arg<'a> {
@@ -41,15 +41,19 @@ impl<'db> Checker<'db> {
     pub(super) fn call(&mut self, call: &ast::ExprCall) -> Expr<'db> {
         let (func, type_args) = split_type_args(&call.func);
         let at = func.range();
+        if name_of(func).is_some_and(|name| self.var(name).is_some()) {
+            let value = self.expr(&call.func);
+            return self.call_value(value, call);
+        }
         let name = match func {
             ast::Expr::Name(name) => name.id.as_str(),
             ast::Expr::Attribute(func) if self.module(&func.value).is_some() => &func.attr,
             ast::Expr::Attribute(func) => return self.call_method(func, call),
-            _ => return self.error(at, "only a function or a method can be called"),
+            func => {
+                let value = self.expr(func);
+                return self.call_value(value, call);
+            }
         };
-        if func.is_name_expr() && self.var(name).is_some() {
-            return self.error(at, format!("`{name}` is a variable, not a function"));
-        }
         let def = self.named(func);
         let kind = def.map(|def| def.kind(self.db));
         if let Some(type_args) =
@@ -79,6 +83,31 @@ impl<'db> Checker<'db> {
             DefKind::Export => self.error(at, format!("`{name}` is a decorator, not a function")),
             DefKind::Const => self.error(at, format!("`{name}` is a constant, not a function")),
         }
+    }
+
+    /// Calls something that is a value: a function, or what has a `__call__`.
+    fn call_value(&mut self, value: Expr<'db>, call: &ast::ExprCall) -> Expr<'db> {
+        let ty = self.known_ty(value.ty);
+        if let Some(function) = ty.function(self.db) {
+            let types = function.types(self.db);
+            return self.call_function(function.def(self.db), types, None, call);
+        }
+        if ty == Ty::Error {
+            return self.already_reported(value.span);
+        }
+        let Some(callee) = self.method_of(ty, CALL, value.span) else {
+            let ty = ty.show(self.db);
+            return self.error(value.span, format!("a `{ty}` cannot be called"));
+        };
+        if !signature(self.db, callee.def(self.db)).has_self {
+            return self.error(value.span, "a `__call__` needs a `self`");
+        }
+        self.call_function(
+            callee.def(self.db),
+            callee.types(self.db),
+            Some(value),
+            call,
+        )
     }
 
     /// Whether `func` is the builtin of this name, and nothing else is.
@@ -178,7 +207,8 @@ impl<'db> Checker<'db> {
         let receiver = self.expr(&func.value);
         let ty = self.known_ty(receiver.ty);
         let Some(callee) = self.method_of(ty, name, span) else {
-            return self.no_attribute(receiver.ty, name, span);
+            let value = self.field(receiver, name, func.range);
+            return self.call_value(value, call);
         };
         let found = callee.def(self.db);
         let (class, _) = found.method(self.db).expect("it was found as one");
@@ -228,7 +258,10 @@ impl<'db> Checker<'db> {
         receiver: Option<Expr<'db>>,
         call: &ast::ExprCall,
     ) -> Expr<'db> {
-        let written = split_type_args(&call.func).1;
+        let (func, written) = split_type_args(&call.func);
+        // In `fs[0](x)`, that is an index.
+        let is_value = name_of(func).is_some_and(|name| self.var(name).is_some());
+        let written = written.filter(|_| !is_value);
         if let Some(written) = written.filter(|_| def.version(self.db).is_some()) {
             let message = "leave this out; the arguments say which version this calls";
             return self.error(written.range(), message);
@@ -245,6 +278,7 @@ impl<'db> Checker<'db> {
             all.push((0, self.pass(receiver, param, def.called(self.db))));
         }
         self.bind(def, &params, first, call, given, &mut all);
+        self.connect(def, &types, call.range);
         match self.known_ty(sig.returns.replace(self.db, &types)) {
             Ty::Error => self.already_reported(call.range),
             ty => {
@@ -282,6 +316,7 @@ impl<'db> Checker<'db> {
             };
             let params = self.replaced(&signature(self.db, init).params, types);
             self.bind(init, &params, 1, call, given, &mut all);
+            self.connect(init, types, span);
             let init = Instance::new(self.db, init, types.to_vec());
             return Expr::new(ty, span, ExprKind::Call(init, all));
         }
@@ -303,6 +338,7 @@ impl<'db> Checker<'db> {
         });
         let fields: Vec<_> = fields.collect();
         self.bind(def, &fields, 0, call, Vec::new(), &mut all);
+        self.connect(def, of.types(self.db), span);
         Expr::new(ty, span, ExprKind::Make(all))
     }
 

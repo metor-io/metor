@@ -191,6 +191,12 @@ pub(crate) fn extern_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Er
             errors.push(Error::new(written.range(), message));
         }
     }
+    if type_params(db, def).iter().any(|ty| ty.is_unnamed(db)) {
+        errors.push(Error::new(
+            def.name_span(db),
+            "an extern cannot take a function",
+        ));
+    }
     for (param, span) in host_params(db, def) {
         // Its address and length are all that such a function gets.
         let is_view = matches!(param.ty, Ty::Slice(of) if !of.of(db).has_slice(db));

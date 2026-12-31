@@ -7,6 +7,7 @@ use ruff_python_ast::name::Name;
 use salsa::{Database, SalsaValue};
 use smallvec::{SmallVec, smallvec};
 
+use super::functions::RETURNS_SLICE;
 use super::{ParamKind, Reader, Ty, class, class_grows, init, signature};
 use crate::db::{Def, DefKind, prelude};
 use crate::syntax::Error;
@@ -111,6 +112,10 @@ pub fn written_type_params<'db>(
     if let Some(written) = written {
         reader.type_params(written);
     }
+    if let Some(f) = def.function(db) {
+        reader.class = def.method(db).map(|(class, _)| class);
+        reader.function_params(f);
+    }
     (reader.scope, reader.errors)
 }
 
@@ -188,6 +193,9 @@ impl<'db> Instance<'db> {
 
     /// How messages name it, such as `f` or `f[i32]`.
     pub(crate) fn show(self, db: &'db dyn Database) -> String {
+        if let Some(shown) = self.show_function(db) {
+            return shown;
+        }
         let name = self.def(db).name(db);
         match self.types(db) {
             [] => name.to_string(),
@@ -283,8 +291,14 @@ impl<'db> Ty<'db> {
         self == other || self.inside(db).iter().any(|ty| ty.mentions(db, other))
     }
 
-    /// Says why this type parameter cannot be a `ty`, if it cannot.
-    pub(crate) fn unfit(self, db: &'db dyn Database, ty: Ty<'db>) -> Option<String> {
+    /// Says why this type parameter cannot be a `ty`, if it cannot. `types` has what those
+    /// before it are.
+    pub(crate) fn unfit(
+        self,
+        db: &'db dyn Database,
+        ty: Ty<'db>,
+        types: &[Ty<'db>],
+    ) -> Option<String> {
         let Ty::Param { of, .. } = self else {
             unreachable!("only a type parameter is one");
         };
@@ -309,10 +323,24 @@ impl<'db> Ty<'db> {
                 "needs a `{name}` that `==` compares, and `{shown}` is not one"
             )),
             (Bound::Type(needs), _)
-                if let Some(of) = needs.protocols.iter().find(|of| !ty.is_a(db, **of)) =>
+                if let Some(of) = needs.protocols.iter().find_map(|of| {
+                    let of = of.replace(db, types);
+                    let (_, returns) = of.as_call(db).unzip();
+                    let is_lent = returns.is_some_and(|ty| ty.has_slice(db));
+                    (is_lent || !ty.is_a(db, of)).then_some((of, is_lent))
+                }) =>
             {
+                let (of, is_lent) = of;
+                if is_lent {
+                    return Some(format!("takes a function, and {RETURNS_SLICE}"));
+                }
+                if let Some(function) = ty.function(db) {
+                    return Some(function.why_not(db, of));
+                }
+                let is_function = of.as_call(db).is_some();
                 let of = of.show(db);
                 Some(match ty {
+                    _ if is_function => format!("needs a `{of}`, and `{shown}` is none"),
                     Ty::Class(_) => {
                         format!("needs a `{name}` that names `{of}`, as in `class {shown}({of})`")
                     }
@@ -335,7 +363,11 @@ impl<'db> Ty<'db> {
             }
             Ty::Param { of, .. } => {
                 let needs = of.bound(db).needs();
-                needs.is_some_and(|needs| needs.protocols.contains(&protocol))
+                let more = protocol.read_only(db);
+                needs.is_some_and(|needs| {
+                    let mut all = needs.protocols.iter();
+                    all.any(|of| *of == protocol || Some(*of) == more)
+                })
             }
             _ => false,
         }
@@ -376,8 +408,9 @@ impl<'db> Ty<'db> {
     /// one cannot.
     pub(crate) fn misfit(self, db: &'db dyn Database) -> Option<String> {
         if let Ty::Class(of) = self {
-            let mut both = type_params(db, of.def(db)).iter().zip(of.types(db));
-            if let Some(reason) = both.find_map(|(param, ty)| param.unfit(db, *ty)) {
+            let types = of.types(db);
+            let mut both = type_params(db, of.def(db)).iter().zip(types);
+            if let Some(reason) = both.find_map(|(param, ty)| param.unfit(db, *ty, types)) {
                 return Some(format!("`{}` {reason}", of.def(db).name(db)));
             }
         }
@@ -397,7 +430,10 @@ impl<'db> Ty<'db> {
     /// Whether source cannot make one, or something in it.
     pub(crate) fn is_host_made(self, db: &'db dyn Database) -> bool {
         self.contents(db).iter().any(|ty| match ty {
-            Ty::Class(of) => !class(db, of.def(db)).dataclass && init(db, of.def(db)).is_none(),
+            Ty::Class(of) => {
+                let def = of.def(db);
+                !of.is_function(db) && !class(db, def).dataclass && init(db, def).is_none()
+            }
             _ => false,
         })
     }

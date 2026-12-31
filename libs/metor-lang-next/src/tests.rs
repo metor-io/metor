@@ -168,6 +168,8 @@ fn the_stubs_repeat_the_prelude() {
         // `str`, so that is made of text in quotes.
         .filter(|line| !line.starts_with("class Array[") && !line.starts_with("class FixedStr["))
         .filter(|line| *line != "    def __init__(self, text: str) -> None:")
+        // Source writes these as `Fn[[A], R]`.
+        .filter(|line| !line.starts_with("class _Fn"))
         .collect();
     assert_eq!(heads.len(), 61);
     for head in heads {

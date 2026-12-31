@@ -154,6 +154,24 @@ def enters(shown: Shown) -> None:
         pass
 
 
+def doubled(x: f64) -> f64:
+    return x * 2.0
+
+
+def applied[R](f: Fn[[f64], R], x: f64) -> R:
+    return f(x)
+
+
+def calls(x: i64) -> None:
+    y: str = applied(doubled, 1.0)  # ty: ignore[invalid-assignment]
+    applied(shown_as, 1.0)  # ty: ignore[invalid-argument-type]
+    x(1)  # ty: ignore[not-callable]
+
+
+def shown_as(text: str) -> str:
+    return text
+
+
 def reads(text: str) -> f64 | None:
     x: i32 = f64.parse(text)  # ty: ignore[invalid-assignment]
     if 1 in text:  # ty: ignore[unsupported-operator]

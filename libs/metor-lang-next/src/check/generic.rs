@@ -35,6 +35,43 @@ impl<'db> Checker<'db> {
         types
     }
 
+    /// Finds what the `Fn[..]` that each type parameter of `def` needs says of the types of
+    /// a call, now that its arguments are known. What does not fit is reported later.
+    pub(super) fn connect(&mut self, def: Def<'db>, types: &[Ty<'db>], span: Span) {
+        for (param, ty) in type_params(self.db, def).iter().zip(types) {
+            let Ty::Param { of, .. } = param else {
+                continue;
+            };
+            let needs = of.bound(self.db).needs().into_iter();
+            for wanted in needs.flat_map(|needs| &needs.protocols) {
+                let wanted = wanted.replace(self.db, types);
+                let Some((params, returns)) = wanted.as_call(self.db) else {
+                    continue;
+                };
+                let ty = self.known_ty(*ty);
+                let found: Vec<_> = match ty.function(self.db) {
+                    Some(function) => {
+                        let sig = signature(self.db, function.def(self.db));
+                        let all = sig.params.iter().map(|param| param.ty);
+                        let all = all.chain([sig.returns]);
+                        all.map(|ty| ty.replace(self.db, function.types(self.db)))
+                            .collect()
+                    }
+                    None => match ty.as_function(self.db, params.len()) {
+                        Some(found) => found.types(self.db).to_vec(),
+                        None => continue,
+                    },
+                };
+                if found.len() != params.len() + 1 {
+                    continue;
+                }
+                for (wanted, found) in params.iter().chain([&returns]).zip(found) {
+                    self.unify(*wanted, found, span);
+                }
+            }
+        }
+    }
+
     /// Finds the types that a call has for the type parameters of what it calls,
     /// now that all is checked, and whether those will do.
     pub(super) fn settle_callee(
@@ -81,9 +118,11 @@ impl<'db> Checker<'db> {
             {
                 if has_all {
                     let (param, name) = (param.show(self.db), def.called(self.db));
-                    let message = format!(
-                        "nothing here says what `{param}` is in `{name}`; write it, as in `{name}[..](..)`"
-                    );
+                    let mut message = format!("nothing here says what `{param}` is in `{name}`");
+                    // Not if the function is a value.
+                    if needed > 0 || !of.is_function(self.db) {
+                        message += &format!("; write it, as in `{name}[..](..)`");
+                    }
                     self.error(span, message);
                 }
                 // Nothing else that depends on it is reported.
@@ -93,7 +132,7 @@ impl<'db> Checker<'db> {
             if ty == Ty::Error {
                 self.broken = true;
             } else if i >= given
-                && let Some(reason) = param.unfit(self.db, ty)
+                && let Some(reason) = param.unfit(self.db, ty, &types)
             {
                 let name = def.called(self.db);
                 self.error(span, format!("`{name}` {reason}"));

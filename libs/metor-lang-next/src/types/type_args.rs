@@ -19,6 +19,9 @@ impl<'db> Reader<'db> {
         written: &ast::Expr,
     ) -> Option<Vec<Option<Ty<'db>>>> {
         let params = &type_params(self.db, def)[known..];
+        // Those that an argument `f: Fn[..]` has come last, and nothing can name them.
+        let count = params.iter().filter(|ty| !ty.is_unnamed(self.db)).count();
+        let (params, unnamed) = params.split_at(count);
         let args = in_brackets(written);
         if args.len() != params.len() {
             let name = def.called(self.db);
@@ -41,6 +44,7 @@ impl<'db> Reader<'db> {
                 None => Some(self.ty(arg)),
             });
         }
+        all.extend(unnamed.iter().map(|_| None));
         Some(all)
     }
 
@@ -130,7 +134,13 @@ impl<'db> Reader<'db> {
                     .flat_map(|of| of.types(self.db));
                 if types.any(|ty| self.scope.iter().any(|param| ty.mentions(self.db, *param))) {
                     // ty says so too.
-                    self.error(expr.range(), "a bound cannot have a type parameter in it");
+                    self.error(
+                        expr.range(),
+                        match self.is_function(expr) {
+                            true => "write this for the parameter itself, as in `f: Fn[[T], T]`",
+                            false => "a bound cannot have a type parameter in it",
+                        },
+                    );
                 }
                 return;
             }
@@ -146,7 +156,7 @@ impl<'db> Reader<'db> {
             ast::Expr::Subscript(of) => named(self.db, self.file, &of.value),
             expr => named(self.db, self.file, expr),
         };
-        def.is_some_and(|def| def.kind(self.db) == DefKind::Protocol)
+        def.is_some_and(|def| def.kind(self.db) == DefKind::Protocol) || self.is_function(expr)
     }
 
     /// The type parameter of this name, if there is one.

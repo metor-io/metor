@@ -1,6 +1,6 @@
 # Wrappers: classes that ordinary code works on
 
-Status: agreed 2026-12-31, and not built. It needs `Fn` first.
+Status: agreed 2026-12-31, and not built. The `Fn` that it needs is.
 
 A wrapper is a class around a `T` on which code for a `T` still works: a value that may be invalid, a number with a unit, a number with its derivative. [Signals](signals.md) are apart from this, see the end.
 
@@ -114,7 +114,7 @@ This runs today, with named methods in place of operators and a class in place o
 
 | | |
 |---|---|
-| `Fn`, and functions as values | For `f` |
+| Fields and operators as an `f` | A function works as one already |
 | Operators of a `T` with a bound | Today a `T` has to list number types |
 | `f64` having a protocol | `@impl` in the prelude, see [rewrite.md](rewrite.md) |
 | `Metre + M` in a type | Only for units |

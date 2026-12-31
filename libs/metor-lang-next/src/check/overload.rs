@@ -237,7 +237,7 @@ impl<'db> Checker<'db> {
         let mut both = params.iter().zip(types);
         both.all(|(param, ty)| match self.known_ty(*ty) {
             Ty::Unknown { .. } => true,
-            ty => param.unfit(self.db, self.settled(ty)).is_none(),
+            ty => param.unfit(self.db, self.settled(ty), types).is_none(),
         })
     }
 
@@ -462,6 +462,8 @@ pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         format!("`{name}` cannot have versions yet")
     } else if signature(db, all[0]).has_self != signature(db, def).has_self {
         "either all versions have a `self`, or none has".into()
+    } else if type_params(db, def).iter().any(|ty| ty.is_unnamed(db)) {
+        "one that takes a function cannot have versions yet".into()
     } else {
         let mut before = all.into_iter().take_while(|other| *other != def);
         let other = before.find(|other| Checker::new(db, def.file(db)).overlap(*other, def));

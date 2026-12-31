@@ -7,7 +7,7 @@ use ruff_text_size::Ranged;
 use super::{Checker, Expr, ExprKind, Mode, Ty, VarId, VarKind, class};
 use crate::db::{Def, DefKind, SourceFile, member, module, named, resolve};
 use crate::syntax::{Span, literal_int, name_of};
-use crate::types::signature;
+use crate::types::{Instance, as_value, signature};
 
 impl<'db> Checker<'db> {
     pub(super) fn var(&self, name: &str) -> Option<VarId> {
@@ -84,6 +84,11 @@ impl<'db> Checker<'db> {
             };
         }
         let base = self.expr(base);
+        self.field(base, name, span)
+    }
+
+    /// The field `name` of a value.
+    pub(super) fn field(&mut self, base: Expr<'db>, name: &str, span: Span) -> Expr<'db> {
         let Ty::Class(of) = self.known_ty(base.ty) else {
             return self.no_attribute(base.ty, name, span);
         };
@@ -269,7 +274,12 @@ impl<'db> Checker<'db> {
                 None => self.already_reported(span),
             },
             DefKind::Function | DefKind::Method => {
-                self.error(span, "a function can only be called")
+                if let Err(message) = as_value(self.db, def) {
+                    return self.error(span, message);
+                }
+                let types = self.type_args(def, &[], None);
+                let of = Instance::new(self.db, def, types);
+                Expr::new(Ty::Class(of), span, ExprKind::Make(Vec::new()))
             }
             DefKind::Alias | DefKind::Class | DefKind::Enum | DefKind::Protocol => {
                 self.error(span, format!("`{name}` is a type, not a value"))
