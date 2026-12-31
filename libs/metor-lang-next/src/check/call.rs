@@ -1,0 +1,434 @@
+//! Checks calls.
+
+use std::borrow::Cow;
+
+use ruff_python_ast as ast;
+use ruff_text_size::Ranged;
+use salsa::Database;
+
+use super::index::SET_SLICE;
+use super::{Checked, Checker, Expr, ExprKind, Ty, default};
+use crate::db::{Def, DefKind, method_name, resolve};
+use crate::syntax::{Span, name_of};
+use crate::types::{Instance, Mode, Param, class, init, signature};
+
+/// An argument, as source writes it.
+struct Arg<'a> {
+    name: Option<&'a str>,
+    value: &'a ast::Expr,
+}
+
+impl<'db> Checker<'db> {
+    pub(super) fn call(&mut self, call: &ast::ExprCall) -> Expr<'db> {
+        let (func, type_args) = split_type_args(&call.func);
+        let at = func.range();
+        let name = match func {
+            ast::Expr::Name(name) => name.id.as_str(),
+            ast::Expr::Attribute(func) => return self.call_method(func, call),
+            _ => return self.error(at, "only a function or a method can be called"),
+        };
+        if self.var(name).is_some() {
+            return self.error(at, format!("`{name}` is a variable, not a function"));
+        }
+        let def = resolve(self.db, self.file, name.into());
+        let kind = def.map(|def| def.kind(self.db));
+        if let Some(type_args) =
+            type_args.filter(|_| !matches!(kind, Some(DefKind::Function | DefKind::Class)))
+        {
+            return self.error(
+                type_args.range(),
+                format!("`{name}` has no type parameters"),
+            );
+        }
+        let Some(def) = def else {
+            return self.call_builtin(name, call);
+        };
+        match def.kind(self.db) {
+            DefKind::Function | DefKind::Method => self.call_function(def, &[], None, call),
+            DefKind::Class => self.make(def, call),
+            DefKind::Enum => self.member_of(def, call),
+            DefKind::Protocol => self.error(
+                at,
+                format!("`{name}` is a protocol; make a class that names it"),
+            ),
+            DefKind::Alias => self.error(at, format!("`{name}` is a type, not a function")),
+            DefKind::Export => self.error(at, format!("`{name}` is a decorator, not a function")),
+            DefKind::Const => self.error(at, format!("`{name}` is a constant, not a function")),
+        }
+    }
+
+    /// Whether `func` is the builtin of this name, and nothing else is.
+    pub(super) fn is_builtin(&self, func: &ast::Expr, name: &str) -> bool {
+        name_of(func) == Some(name)
+            && self.var(name).is_none()
+            && resolve(self.db, self.file, name.into()).is_none()
+    }
+
+    fn call_builtin(&mut self, name: &str, call: &ast::ExprCall) -> Expr<'db> {
+        let span = call.range;
+        if let Some(ty) = Ty::number(name) {
+            return match self.only_arg(name, call) {
+                Some(arg) => self.convert(arg, ty, span),
+                None => self.already_reported(span),
+            };
+        }
+        match name {
+            "copy" => {
+                let Some(arg) = self.only_arg(name, call) else {
+                    return self.already_reported(span);
+                };
+                let value = self.expr(arg);
+                if value.ty.is_scalar() || !value.is_place(self.db) {
+                    return value;
+                }
+                if value.ty.is_host_made(self.db) {
+                    let ty = value.ty.show(self.db);
+                    let message = format!("only a host can make an `{ty}`, so it cannot be copied");
+                    return self.error(arg.range(), message);
+                }
+                Expr::new(value.ty, span, ExprKind::Copy(Box::new(value)))
+            }
+            "len" => match self.only_arg(name, call) {
+                Some(arg) => self.len(arg, span),
+                None => self.already_reported(span),
+            },
+            "range" | "enumerate" | "zip" => self.error(
+                span,
+                format!("`{name}` only works as in `for i in {name}(..)`"),
+            ),
+            "borrow" | "borrow_mut" => {
+                let message = format!("`{name}` only works as in `name = {name}(x)`");
+                self.error(span, message)
+            }
+            _ => self.error(span, format!("no function is named `{name}`")),
+        }
+    }
+
+    /// The argument of a builtin that takes one, which has no name.
+    pub(super) fn only_arg<'a>(
+        &mut self,
+        name: &str,
+        call: &'a ast::ExprCall,
+    ) -> Option<&'a ast::Expr> {
+        match (&call.arguments.args[..], &call.arguments.keywords[..]) {
+            ([arg], []) if !arg.is_starred_expr() => Some(arg),
+            _ => {
+                self.error(call.range, format!("`{name}` takes one value"));
+                None
+            }
+        }
+    }
+
+    fn call_method(&mut self, func: &ast::ExprAttribute, call: &ast::ExprCall) -> Expr<'db> {
+        let (name, span) = (func.attr.as_str(), call.range);
+        // `Class.method(..)`
+        let (value, type_args) = split_type_args(&func.value);
+        if let Some(class) = name_of(value).filter(|class| self.var(class).is_none())
+            && let Some(def) = resolve(self.db, self.file, class.into())
+            && matches!(
+                def.kind(self.db),
+                DefKind::Class | DefKind::Enum | DefKind::Alias | DefKind::Protocol
+            )
+        {
+            let class = def.name(self.db);
+            return match method(self.db, def, name) {
+                Some(found) if !signature(self.db, found).has_self => {
+                    self.check_private(def, name, span);
+                    let types = self.type_args(def, &[], type_args);
+                    self.call_function(found, &types, None, call)
+                }
+                None if def.kind(self.db) != DefKind::Alias => {
+                    self.error(span, format!("`{class}` has no `{name}`"))
+                }
+                _ => self.error(span, "call a method on a value, not on its class"),
+            };
+        }
+        let receiver = self.expr(&func.value);
+        let ty = self.known_ty(receiver.ty);
+        let Some(callee) = self.method_of(ty, name, span) else {
+            return self.no_attribute(receiver.ty, name, span);
+        };
+        let found = callee.def(self.db);
+        let (class, _) = found.method(self.db).expect("it was found as one");
+        self.check_private(class, name, span);
+        if name == "__init__" {
+            return self.error(span, "only making a value calls `__init__`");
+        }
+        // That can rely on the elements being `Copy`, which only `xs[a:b] = ..` checks.
+        if name == SET_SLICE {
+            return self.error(span, "write this as `xs[a:b] = ..`");
+        }
+        if !signature(self.db, found).has_self {
+            let class = class.name(self.db);
+            return self.error(
+                span,
+                format!("this has no `self`; write `{class}.{name}(..)`"),
+            );
+        }
+        self.call_function(found, callee.types(self.db), Some(receiver), call)
+    }
+
+    fn call_function(
+        &mut self,
+        def: Def<'db>,
+        class_types: &[Ty<'db>],
+        receiver: Option<Expr<'db>>,
+        call: &ast::ExprCall,
+    ) -> Expr<'db> {
+        let sig = signature(self.db, def);
+        let types = self.type_args(def, class_types, split_type_args(&call.func).1);
+        let params = self.replaced(&sig.params, &types);
+        let mut all = Vec::with_capacity(params.len());
+        if let (Some(receiver), Some(param)) = (receiver, params.first()) {
+            all.push((0, self.pass(receiver, param, def.called(self.db))));
+        }
+        let first = all.len();
+        self.bind(def, &params, first, call, &mut all);
+        match self.known_ty(sig.returns.replace(self.db, &types)) {
+            Ty::Error => self.already_reported(call.range),
+            ty => {
+                let callee = Instance::new(self.db, def, types);
+                Expr::new(ty, call.range, ExprKind::Call(callee, all))
+            }
+        }
+    }
+
+    /// Parameters with these types for the type parameters.
+    pub(super) fn replaced<'a>(
+        &self,
+        params: &'a [Param<'db>],
+        types: &[Ty<'db>],
+    ) -> Cow<'a, [Param<'db>]> {
+        let mut params = Cow::Borrowed(params);
+        if !types.is_empty() {
+            for param in params.to_mut() {
+                param.ty = param.ty.replace(self.db, types);
+            }
+        }
+        params
+    }
+
+    /// Checks a call of a class, which makes one.
+    fn make(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
+        let types = self.type_args(def, &[], split_type_args(&call.func).1);
+        let of = Instance::new(self.db, def, types);
+        let (ty, span) = (Ty::Class(of), call.range);
+        let mut all = Vec::new();
+        if let Some(init) = init(self.db, def) {
+            let types = of.types(self.db);
+            let params = self.replaced(&signature(self.db, init).params, types);
+            self.bind(init, &params, 1, call, &mut all);
+            let init = Instance::new(self.db, init, types.to_vec());
+            return Expr::new(ty, span, ExprKind::Call(init, all));
+        }
+        let class = class(self.db, def);
+        if !class.dataclass {
+            let name = def.name(self.db);
+            let message = format!(
+                "`{name}` has neither `@dataclass` nor an `__init__`, so only a host can make one"
+            );
+            return self.error(span, message);
+        }
+        let fields = class.fields.iter().map(|field| Param {
+            name: field.name.clone(),
+            ty: field.ty.replace(self.db, of.types(self.db)),
+            mode: Mode::Own,
+            has_default: field.has_default,
+            positional_only: false,
+            keyword_only: false,
+        });
+        self.bind(def, &fields.collect::<Vec<_>>(), 0, call, &mut all);
+        Expr::new(ty, span, ExprKind::Make(all))
+    }
+
+    /// Checks `Mode(x)`, which finds the member of that number.
+    fn member_of(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
+        let name = def.name(self.db);
+        let Some(arg) = self.only_arg(name, call) else {
+            return self.already_reported(call.range);
+        };
+        let value = self.expr(arg);
+        match value.ty {
+            // One that turns out to be a float is reported then.
+            Ty::Int(_) | Ty::Unknown { .. } => {
+                let ty = Ty::Enum(def).optional(self.db);
+                Expr::new(ty, call.range, ExprKind::Member(Box::new(value)))
+            }
+            Ty::Error => value,
+            ty => {
+                let ty = ty.show(self.db);
+                self.error(
+                    arg.range(),
+                    format!("`{name}` takes an integer, not a `{ty}`"),
+                )
+            }
+        }
+    }
+
+    /// Checks arguments for the parameters of `def` from `first` on, and adds
+    /// them to `all` in the order that they run in.
+    fn bind(
+        &mut self,
+        def: Def<'db>,
+        params: &[Param<'db>],
+        first: usize,
+        call: &ast::ExprCall,
+        all: &mut Vec<(usize, Expr<'db>)>,
+    ) {
+        let mut matched = true;
+        for (i, arg) in call.arguments.iter_source_order().enumerate() {
+            let arg = match arg {
+                ast::ArgOrKeyword::Arg(value) => Arg { name: None, value },
+                ast::ArgOrKeyword::Keyword(keyword) => Arg {
+                    name: keyword.arg.as_ref().map(ast::Identifier::as_str),
+                    value: &keyword.value,
+                },
+            };
+            let unpacks =
+                arg.value.is_starred_expr() || arg.name.is_none() && i >= call.arguments.args.len();
+            let found = match unpacks {
+                true => Err("`*` and `**` arguments are not supported".into()),
+                false => parameter(params, first, first + i, &arg),
+            };
+            match found {
+                Ok(param) if all.iter().any(|(other, _)| *other == param) => {
+                    matched = false;
+                    let message = format!("`{}` is given twice", params[param].name);
+                    self.error(arg.value.range(), message);
+                }
+                Ok(i) => {
+                    let param = &params[i];
+                    // Each of these is a field.
+                    if def.kind(self.db) == DefKind::Class {
+                        self.check_private(def, &param.name, arg.value.range());
+                    }
+                    let value = match param.mode {
+                        Mode::Change => self.expr(arg.value),
+                        _ => self.wanted(arg.value, self.known_ty(param.ty)),
+                    };
+                    all.push((i, self.pass(value, param, def.called(self.db))));
+                }
+                Err(message) => {
+                    matched = false;
+                    self.error(arg.value.range(), message);
+                }
+            }
+        }
+        for (i, param) in params.iter().enumerate().skip(first) {
+            if all.iter().any(|(given, _)| *given == i) {
+                continue;
+            }
+            if !param.has_default {
+                // One that is not for any parameter may have been for this.
+                if matched {
+                    self.error(call.range, format!("`{}` is missing", param.name));
+                }
+                continue;
+            }
+            let Checked { found, .. } = default(self.db, def, i);
+            let value = match found {
+                Some(value) => Expr {
+                    span: call.range,
+                    ..value.clone()
+                },
+                None => self.already_reported(call.range),
+            };
+            all.push((i, value));
+        }
+    }
+
+    /// Makes `value` what a parameter of `callee` takes.
+    pub(super) fn pass(&mut self, value: Expr<'db>, param: &Param<'db>, callee: &str) -> Expr<'db> {
+        if param.mode != Mode::Change {
+            return self.fit(value, param.ty, param.mode == Mode::Own);
+        }
+        let ty = self.unify(param.ty, value.ty, value.span);
+        if ty.is_none_or(|ty| ty == Ty::Error) {
+            return self.mismatch(param.ty, &value);
+        }
+        if !value.is_place(self.db) {
+            return value;
+        }
+        let span = value.span;
+        match self.changeable(value) {
+            Ok(value) => {
+                self.lend(&value);
+                value
+            }
+            Err(reason) => {
+                let ty = self.known_ty(param.ty).show(self.db);
+                let reason = reason.split(';').next().unwrap_or_default();
+                let message = format!("`{callee}` needs `mut[{ty}]`, but {reason}");
+                self.error(span, message)
+            }
+        }
+    }
+
+    /// Checks `i32(x)`.
+    fn convert(&mut self, e: &ast::Expr, ty: Ty<'db>, span: Span) -> Expr<'db> {
+        let is_float = matches!(ty, Ty::Float(_));
+        let value = self.expr(e);
+        if is_literal(e) && self.unify(value.ty, ty, span).is_some() {
+            return value;
+        }
+        match value.ty {
+            from if from == ty => value,
+            Ty::Error => self.already_reported(span),
+            Ty::Bool | Ty::Enum(_) if is_float => self.no_conversion(value.ty, ty, span),
+            from if from.is_scalar() => Expr::new(ty, span, ExprKind::Convert(Box::new(value))),
+            from => self.no_conversion(from, ty, span),
+        }
+    }
+
+    fn no_conversion(&mut self, from: Ty<'db>, to: Ty<'db>, span: Span) -> Expr<'db> {
+        let (from, to) = (from.show(self.db), to.show(self.db));
+        self.error(span, format!("a `{from}` does not convert to `{to}`"))
+    }
+}
+
+/// What a call names, and what is in the brackets after that, as in the `f[i32]` of
+/// `f[i32](x)`.
+fn split_type_args(func: &ast::Expr) -> (&ast::Expr, Option<&ast::Expr>) {
+    match func {
+        ast::Expr::Subscript(of) if of.value.is_name_expr() || of.value.is_attribute_expr() => {
+            (&of.value, Some(&of.slice))
+        }
+        func => (func, None),
+    }
+}
+
+/// Whether `e` is only literals, so that `u8(e)` says what they are rather than
+/// converts them.
+fn is_literal(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::NumberLiteral(_) => true,
+        ast::Expr::UnaryOp(e) => e.op != ast::UnaryOp::Not && is_literal(&e.operand),
+        ast::Expr::BinOp(e) => is_literal(&e.left) && is_literal(&e.right),
+        _ => false,
+    }
+}
+
+/// Finds which parameter an argument is for, which is the one at `i` if it has
+/// no name.
+fn parameter(params: &[Param<'_>], first: usize, i: usize, arg: &Arg<'_>) -> Result<usize, String> {
+    if let Some(name) = arg.name {
+        let mut found = (first..params.len()).filter(|i| params[*i].name == name);
+        return match found.next() {
+            Some(found) if params[found].positional_only => Err(format!(
+                "`{name}` is positional-only; pass it without `{name}=`"
+            )),
+            Some(found) => Ok(found),
+            None => Err(format!("there is no `{name}`")),
+        };
+    }
+    match params.get(i) {
+        Some(param) if param.keyword_only => Err(format!("write `{}=`", param.name)),
+        Some(_) => Ok(i),
+        None => Err("too many arguments".into()),
+    }
+}
+
+/// The method `name` of a class.
+pub(super) fn method<'db>(db: &'db dyn Database, class: Def<'db>, name: &str) -> Option<Def<'db>> {
+    resolve(db, class.file(db), method_name(class.name(db), name))
+}

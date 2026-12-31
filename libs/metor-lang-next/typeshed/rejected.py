@@ -1,0 +1,92 @@
+"""What ty has to refuse. It also reports a `ty: ignore` that nothing needs."""
+
+from dataclasses import dataclass
+from typing import Literal, Protocol, Self
+
+
+class Filter(Protocol):
+    def step(self: mut[Self], x: f64) -> f64: ...
+
+
+class Named(Protocol):
+    def name(self) -> i32: ...
+
+
+@dataclass
+class Gain(Filter):
+    by: f64
+
+    def step(self: mut[Self], x: f64) -> f64:
+        return x * self.by
+
+
+@dataclass
+class Missing(Filter):
+    by: f64
+
+
+@dataclass
+class Wrong(Filter):
+    by: f64
+
+    def step(self: mut[Self], x: i32) -> f64:  # ty: ignore[incompatible-method-override]
+        return self.by
+
+
+@dataclass
+class Pair[T](Seq[T]):
+    a: T
+    b: T
+
+    def __len__(self) -> u32:
+        return 2
+
+    def __getitem__(self, i: u32) -> ref[T]:
+        return self.a if i == 0 else self.b
+
+
+def run[T: Filter](f: mut[T], x: f64) -> f64:
+    f.total  # ty: ignore[missing-attribute]
+    f.step(x, x)  # ty: ignore[too-many-positional-arguments]
+    return f.step(x)
+
+
+def both[T: Filter & Named](f: mut[T], x: f64) -> f64:
+    f.total  # ty: ignore[missing-attribute]
+    return f.step(x) + f64(f.name())
+
+
+def total[S: Seq[i32]](xs: ref[S]) -> i32:
+    all = i32(0)
+    for x in xs:
+        all += x
+    return all
+
+
+def protocols(n: i32, x: f64) -> None:
+    run(Gain(x), x)
+    run(n, x)  # ty: ignore[invalid-argument-type]
+    both(Gain(x), x)  # ty: ignore[invalid-argument-type]
+    total(Pair(n, n))
+    total(Pair(x, x))  # ty: ignore[invalid-argument-type]
+    Missing(x)  # ty: ignore[abstract-class-instantiation]
+    Filter()  # ty: ignore[abstract-class-instantiation]
+
+
+def numbers(a: i32, b: u8, x: f64, maybe: i32 | None) -> i32:
+    a + b  # ty: ignore[unsupported-operator]
+    a + x  # ty: ignore[unsupported-operator]
+    maybe + a  # ty: ignore[unsupported-operator]
+    c: u8 = a  # ty: ignore[invalid-assignment]
+    return x  # ty: ignore[invalid-explicit-return]
+
+
+def sequences(xs: Array[i32, Literal[3]], ys: Slice[Gain], n: i32) -> None:
+    xs.n  # ty: ignore[missing-attribute]
+    ys[0].nope  # ty: ignore[missing-attribute]
+    ys[n]  # ty: ignore[invalid-argument-type]
+    list: FixedList[i32, Literal[4]] = FixedList()
+    list.append(1.5)  # ty: ignore[invalid-argument-type]
+    for i, y in enumerate(ys):
+        run(y, y.by)
+        i + n  # ty: ignore[unsupported-operator]

@@ -1,0 +1,390 @@
+//! The Salsa inputs, and what each name means.
+
+use std::collections::HashSet;
+
+use ruff_python_ast as ast;
+use ruff_python_ast::name::Name;
+use ruff_text_size::Ranged;
+use salsa::{Database, SalsaValue};
+
+use crate::syntax::{self, Error, Span, name_of};
+
+/// One module's source.
+#[salsa::input(debug)]
+pub(crate) struct SourceFile {
+    /// The module's name, as in `from name import x`.
+    #[returns(deref)]
+    pub(crate) name: String,
+    #[returns(deref)]
+    pub(crate) text: String,
+}
+
+/// Every module, in the order of their names.
+#[salsa::input(singleton)]
+pub(crate) struct Project {
+    #[returns(deref)]
+    pub(crate) files: Vec<SourceFile>,
+    /// What every module can use without an import.
+    #[returns(copy)]
+    pub(crate) prelude: SourceFile,
+}
+
+impl Project {
+    pub(crate) fn find(db: &dyn Database, module: &str) -> Option<SourceFile> {
+        let mut files = Project::get(db).files(db).iter().copied();
+        files.find(|file| file.name(db) == module)
+    }
+}
+
+/// A definition, identified by its file and name.
+///
+/// What reads one tracked field does not run again when another changes.
+#[salsa::tracked(debug)]
+pub(crate) struct Def<'db> {
+    #[returns(copy)]
+    pub(crate) file: SourceFile,
+    /// A method's is `Class.name`.
+    #[returns(ref)]
+    pub(crate) name: Name,
+    /// Another kind makes it another definition. So using it to find out what a
+    /// name means does not depend on the rest of the definition.
+    #[returns(copy)]
+    pub(crate) kind: DefKind,
+    #[tracked]
+    #[returns(copy)]
+    pub(crate) name_span: Span,
+    /// Its part of ruff's tree. This changes with anything in it or before it in
+    /// the file, so only what is about this definition should read it. A class's
+    /// does not have its methods, which are definitions of their own.
+    #[tracked]
+    #[returns(ref)]
+    pub(crate) tree: ast::Stmt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum DefKind {
+    Function,
+    /// A function in a class, perhaps a static one.
+    Method,
+    Class,
+    Enum,
+    /// `class Name(Protocol)`, which declares methods that other classes have.
+    Protocol,
+    /// `name = value`, or `name: ty = value`.
+    Const,
+    /// `type name = ty`
+    Alias,
+    /// `name = export("tag")`, which makes `@name` mean `@export("tag")`.
+    Export,
+}
+
+impl<'db> Def<'db> {
+    /// The syntax of a function or a method.
+    pub(crate) fn function(self, db: &'db dyn Database) -> Option<&'db ast::StmtFunctionDef> {
+        self.tree(db).as_function_def_stmt()
+    }
+
+    /// Whether this is a function of the prelude that `@intrinsic` marks, so that
+    /// lowering makes its body. All else goes by its signature, as for any function.
+    pub(crate) fn is_intrinsic(self, db: &'db dyn Database) -> bool {
+        self.file(db) == Project::get(db).prelude(db)
+            && self.function(db).is_some_and(|f| {
+                let mut names = f.decorator_list.iter().map(|d| name_of(&d.expression));
+                names.any(|name| name == Some("intrinsic"))
+            })
+    }
+
+    /// Whether source says what it does, rather than the compiler, or each class
+    /// that has a protocol.
+    pub(crate) fn has_body(self, db: &'db dyn Database) -> bool {
+        let class = self.method(db).map(|(class, _)| class.kind(db));
+        !self.is_intrinsic(db) && class != Some(DefKind::Protocol)
+    }
+
+    /// What a call names it: a method without its class, and an `__init__` as the
+    /// class.
+    pub(crate) fn called(self, db: &'db dyn Database) -> &'db str {
+        match self.name(db).split_once('.') {
+            Some((class, "__init__")) => class,
+            Some((_, method)) => method,
+            None => self.name(db),
+        }
+    }
+
+    /// The class that a method is in, and its name there.
+    pub(crate) fn method(self, db: &'db dyn Database) -> Option<(Def<'db>, &'db str)> {
+        let (class, name) = self.name(db).split_once('.')?;
+        Some((resolve(db, self.file(db), class.into())?, name))
+    }
+}
+
+/// `from module import name as local`
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct Import {
+    pub local: Name,
+    pub module: Name,
+    pub name: Name,
+    pub span: Span,
+}
+
+/// The top level of a file.
+#[derive(Debug, Default, PartialEq, SalsaValue)]
+pub(crate) struct Items<'db> {
+    pub defs: Vec<Def<'db>>,
+    pub imports: Vec<Import>,
+    pub errors: Vec<Error>,
+}
+
+#[salsa::tracked]
+pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
+    let mut items = Items::default();
+    let stmts = match syntax::parse(file.text(db)) {
+        Ok(stmts) => stmts,
+        // What is left of a broken file would only repeat these in other words.
+        Err(errors) => {
+            items.errors = errors;
+            return items;
+        }
+    };
+    let mut found = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::ImportFrom(import) => items.import(&import),
+            ast::Stmt::ClassDef(mut class) => {
+                let bases = class.arguments.as_deref();
+                let base = bases.and_then(|args| args.args.first());
+                let (name, at) = (class.name.id.clone(), class.name.range());
+                if base.and_then(name_of) == Some("Enum") {
+                    found.push((name, DefKind::Enum, at, class.into()));
+                    continue;
+                }
+                let body = std::mem::take(&mut class.body).into_iter();
+                let (methods, rest) = body.partition::<Vec<_>, _>(ast::Stmt::is_function_def_stmt);
+                class.body = rest.into();
+                for method in methods.into_iter().filter_map(ast::Stmt::function_def_stmt) {
+                    let (name, at) = (method_name(&name, &method.name), method.name.range());
+                    found.push((name, DefKind::Method, at, method.into()));
+                }
+                let mut bases = class.arguments.iter().flat_map(|args| &args.args);
+                let kind = match bases.any(|base| name_of(base) == Some("Protocol")) {
+                    true => DefKind::Protocol,
+                    false => DefKind::Class,
+                };
+                found.push((name, kind, at, class.into()));
+            }
+            _ if syntax::is_empty(&stmt) => {}
+            _ => match top_level(&stmt) {
+                Ok((name, kind, at)) => found.push((name.clone(), kind, at, stmt)),
+                Err(message) => items.errors.push(Error::new(stmt.range(), message)),
+            },
+        }
+    }
+    let mut names = HashSet::new();
+    for (name, kind, at, tree) in found {
+        if names.insert(name.clone()) {
+            items.defs.push(Def::new(db, file, name, kind, at, tree));
+        } else {
+            let message = format!("`{name}` is defined twice");
+            items.errors.push(Error::new(at, message));
+        }
+    }
+    items
+}
+
+/// What a method is called at the top level.
+pub(crate) fn method_name(class: &str, method: &str) -> Name {
+    Name::concat(&[class, ".", method])
+}
+
+/// The name of a definition, what it is, and where the name is.
+fn top_level(stmt: &ast::Stmt) -> Result<(&Name, DefKind, Span), &'static str> {
+    let (target, kind) = match stmt {
+        ast::Stmt::FunctionDef(f) => return Ok((&f.name.id, DefKind::Function, f.name.range())),
+        ast::Stmt::Assign(a) if a.targets.len() == 1 => match export_tag(&a.value) {
+            Some(_) => (&a.targets[0], DefKind::Export),
+            None => (&a.targets[0], DefKind::Const),
+        },
+        ast::Stmt::AnnAssign(a) if a.target.is_name_expr() => match a.value {
+            Some(_) => (&*a.target, DefKind::Const),
+            None => return Err("a constant needs a value"),
+        },
+        ast::Stmt::TypeAlias(alias) => (&*alias.name, DefKind::Alias),
+        _ => return Err(NOT_TOP_LEVEL),
+    };
+    match target {
+        ast::Expr::Name(name) => Ok((&name.id, kind, stmt.range())),
+        _ => Err(NOT_TOP_LEVEL),
+    }
+}
+
+const NOT_TOP_LEVEL: &str =
+    "only imports, constants, types, classes, and functions can be at the top level";
+
+impl Items<'_> {
+    fn import(&mut self, import: &ast::StmtImportFrom) {
+        let Some(module) = import.module.as_ref().filter(|_| import.level == 0) else {
+            let message = "relative imports are not supported";
+            return self.errors.push(Error::new(import.range, message));
+        };
+        // The compiler knows what these have.
+        if matches!(module.as_str(), "dataclasses" | "enum" | "typing") {
+            return;
+        }
+        for alias in &import.names {
+            if alias.name.as_str() == "*" {
+                let message = "wildcard imports (`*`) are not supported";
+                self.errors.push(Error::new(alias.range, message));
+                continue;
+            }
+            self.imports.push(Import {
+                local: alias.asname.as_ref().unwrap_or(&alias.name).id.clone(),
+                module: module.id.clone(),
+                name: alias.name.id.clone(),
+                span: alias.range,
+            });
+        }
+    }
+}
+
+/// Where each line of a file starts.
+#[salsa::tracked(returns(deref))]
+fn lines(db: &dyn Database, file: SourceFile) -> Vec<u32> {
+    let newlines = file
+        .text(db)
+        .bytes()
+        .zip(1..)
+        .filter(|(byte, _)| *byte == b'\n');
+    std::iter::once(0)
+        .chain(newlines.map(|(_, next)| next))
+        .collect()
+}
+
+/// The line and column at `offset` in a file, both from 1.
+pub(crate) fn line_column(db: &dyn Database, file: SourceFile, offset: u32) -> (u32, u32) {
+    let lines = lines(db, file);
+    let line = lines.partition_point(|start| *start <= offset);
+    (line as u32, offset - lines[line - 1] + 1)
+}
+
+/// The definitions of a file, which do not change when they move.
+#[salsa::tracked(returns(deref))]
+pub fn defs<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
+    items(db, file).defs.clone()
+}
+
+/// The module and name that `name` is imported from. This does not change when
+/// the import moves.
+#[salsa::tracked]
+fn imported(db: &dyn Database, file: SourceFile, name: Name) -> Option<(Name, Name)> {
+    let mut imports = items(db, file).imports.iter();
+    let import = imports.find(|import| import.local == name)?;
+    Some((import.module.clone(), import.name.clone()))
+}
+
+/// Finds what `name` means in `file`, which can be something of the prelude.
+#[salsa::tracked(returns(copy))]
+pub fn resolve<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Option<Def<'db>> {
+    let is_public = !name.starts_with('_');
+    find(db, file, name.clone()).or_else(|| prelude(db, &name).filter(|_| is_public))
+}
+
+/// Finds what the prelude calls `name`.
+pub(crate) fn prelude<'db>(db: &'db dyn Database, name: &str) -> Option<Def<'db>> {
+    let mut all = defs(db, Project::get(db).prelude(db)).iter().copied();
+    all.find(|def| def.name(db) == name)
+}
+
+/// Finds what `file` defines or imports as `name`.
+fn find<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Option<Def<'db>> {
+    let (mut file, mut name) = (file, name);
+    // A chain of imports that is longer than this goes in a circle.
+    for _ in 0..=Project::get(db).files(db).len() {
+        if let Some(def) = defs(db, file).iter().find(|def| *def.name(db) == name) {
+            return Some(*def);
+        }
+        let (module, original) = imported(db, file, name).as_ref()?;
+        file = Project::find(db, module)?;
+        name = original.clone();
+    }
+    None
+}
+
+/// Finds what is wrong with a file's imports.
+#[salsa::tracked(returns(deref))]
+pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
+    let Items { defs, imports, .. } = items(db, file);
+    let mut seen = HashSet::new();
+    let mut errors = Vec::new();
+    for Import {
+        local,
+        module,
+        name,
+        span,
+    } in imports
+    {
+        let message = if !seen.insert(local) {
+            format!("`{local}` is imported twice")
+        } else if defs.iter().any(|def| def.name(db) == local) {
+            format!("`{local}` is both imported and defined here")
+        } else if let Some(target) = Project::find(db, module) {
+            // If it does not parse, that is reported there.
+            if !items(db, target).errors.is_empty() || find(db, target, name.clone()).is_some() {
+                continue;
+            }
+            format!("`{module}` has no `{name}`")
+        } else {
+            format!("no module is named `{module}`")
+        };
+        errors.push(Error::new(*span, message));
+    }
+    errors
+}
+
+/// What marks a function for the host.
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+pub(crate) struct Export {
+    pub tag: Option<String>,
+}
+
+/// Finds how `def` is exported, if it is.
+#[salsa::tracked]
+pub fn export<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Export> {
+    if def.kind(db) != DefKind::Function {
+        return None;
+    }
+    let mut decorators = def.function(db)?.decorator_list.iter();
+    decorators.find_map(|decorator| exported_by(db, def.file(db), decorator))
+}
+
+/// Finds how a decorator in `file` exports a function, if it does.
+pub(crate) fn exported_by(
+    db: &dyn Database,
+    file: SourceFile,
+    decorator: &ast::Decorator,
+) -> Option<Export> {
+    let Some(name) = name_of(&decorator.expression) else {
+        let tag = Some(export_tag(&decorator.expression)?);
+        let is_ours = resolve(db, file, "export".into()).is_none();
+        return is_ours.then_some(Export { tag });
+    };
+    match resolve(db, file, name.into()) {
+        Some(def) if def.kind(db) == DefKind::Export => {
+            let tag = def.tree(db).as_assign_stmt()?;
+            let tag = export_tag(&tag.value);
+            Some(Export { tag })
+        }
+        None if name == "export" => Some(Export { tag: None }),
+        _ => None,
+    }
+}
+
+/// The tag in `export("tag")`.
+fn export_tag(expr: &ast::Expr) -> Option<String> {
+    let call = expr.as_call_expr()?;
+    match (&call.arguments.args[..], &call.arguments.keywords[..]) {
+        ([ast::Expr::StringLiteral(tag)], []) if name_of(&call.func) == Some("export") => {
+            Some(tag.value.to_str().into())
+        }
+        _ => None,
+    }
+}

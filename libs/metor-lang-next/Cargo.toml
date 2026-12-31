@@ -1,0 +1,44 @@
+[package]
+name = "metor-lang-next"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "The rewrite of metor-lang, which will replace it"
+
+[features]
+# Runs programs in an interpreter, to look for the compiler's own mistakes.
+verify = []
+
+[dependencies]
+miette = { version = "7.2", default-features = false }
+# Pinned exactly: ruff's parser crates do not promise API stability.
+ruff_python_ast = "=0.0.8"
+ruff_python_parser = "=0.0.8"
+ruff_text_size = "=0.0.8"
+salsa = { version = "0.29", default-features = false, features = ["inventory", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+wasm-encoder = "0.256"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+stacker = "0.1.24"
+
+[dev-dependencies]
+miette = { version = "7.2", features = ["fancy-no-backtrace"] }
+# What this has to match, until it replaces it.
+metor-lang = { path = "../metor-lang" }
+wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "generated"
+required-features = ["verify"]
+
+[[test]]
+name = "generated_classes"
+required-features = ["verify"]

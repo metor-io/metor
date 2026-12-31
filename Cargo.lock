@@ -9219,6 +9219,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-lang-next"
+version = "0.14.2"
+dependencies = [
+ "metor-lang",
+ "miette",
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
+ "salsa",
+ "serde",
+ "serde_json",
+ "smallvec 1.16.0",
+ "stacker",
+ "wasm-encoder",
+ "wasmi",
+]
+
+[[package]]
 name = "metor-panel"
 version = "0.14.2"
 dependencies = [
