@@ -5,7 +5,7 @@ of each `@intrinsic`. What begins with `unsafe_` relies on the caller for what i
 docstring says, and nothing checks that.
 """
 
-from math import sqrt
+from math import asin, atan2, cos, sin, sqrt
 
 type Vec3 = Array[f64, Literal[3]]
 type Mat3 = Array[f64, Literal[3], Literal[3]]
@@ -267,24 +267,26 @@ class Array[T, N: u32](SlicedMut[T]):
     def __matmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), K: u32](
         self: ref[Array[S, N, K]], other: ref[Array[S, K]], /
     ) -> Array[S, N]:
-        out: Array[S, N] = [0] * N
-        for i in range(N):
-            out[i] = self[i] @ other
-        return out
+        return _apply[S, N, K, Literal[1]](self, other)
 
     @overload
     def __matmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), K: u32, C: u32](
         self: ref[Array[S, N, K]], other: ref[Array[S, K, C]], /
     ) -> Array[S, N, C]:
-        out: Array[S, N, C] = [[0] * C] * N
-        for i in range(N):
-            row = borrow_mut(out[i])
-            # Row by row needs the fewest checks of an index.
-            for k in range(K):
-                x = self[i, k]
-                for j, y in enumerate(other[k]):
-                    row[j] += x * y
-        return out
+        return _matmul(self, other)
+
+
+@extern("nox_matmul")
+def _matmul[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), R: u32, K: u32, C: u32](
+    a: ref[Array[T, R, K]], b: ref[Array[T, K, C]], /
+) -> Array[T, R, C]: ...
+
+
+# A vector is a matrix with one column.
+@extern("nox_matmul")
+def _apply[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), R: u32, K: u32, One: u32](
+    m: ref[Array[T, R, K]], v: ref[Array[T, K]], /
+) -> Array[T, R]: ...
 
 
 @intrinsic
@@ -372,81 +374,21 @@ def transpose[T: Copy, R: u32, C: u32](m: ref[Array[T, R, C]], /) -> Array[T, C,
     return out
 
 
-def _abs[T: (f32, f64)](x: T, /) -> T:
-    return -x if x < 0.0 else x
-
-
-def _epsilon[T: (f32, f64)]() -> T:
-    """The distance from 1 to the next number, which is what rounding a third leaves."""
-    third: T = 4.0 / 3.0
-    return _abs((third - 1.0) * 3.0 - 1.0)
-
-
+@extern("nox_inverse")
 def inverse[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
     """The matrix `i` for which `m @ i` is `eye()`.
 
     There is none if a row is a sum of others, or so close that rounding hides it."""
-    # What is done to `rest` until it is `eye()` makes `out` the inverse.
-    rest = copy(m)
-    out: Array[T, N, N] = eye()
-    pivots: Array[T, N] = [0.0] * N
-    for k in range(N):
-        best = k
-        for i in range(k + 1, N):
-            if _abs(rest[i, k]) > _abs(rest[best, k]):
-                best = i
-        if best != k:
-            row = copy(rest[k])
-            rest[k] = copy(rest[best])
-            rest[best] = row
-            row = copy(out[k])
-            out[k] = copy(out[best])
-            out[best] = row
-        pivot = rest[k, k]
-        pivots[k] = _abs(pivot)
-        rest[k] = rest[k] / pivot
-        out[k] = out[k] / pivot
-        for i in range(N):
-            if i != k:
-                times = rest[i, k]
-                rest[i] = rest[i] - rest[k] * times
-                out[i] = out[i] - out[k] * times
-    highest, least = pivots[0], 0.0
-    for pivot in pivots:
-        highest = max(highest, pivot)
-    for pivot in pivots:
-        least += highest * _epsilon()
-    for pivot in pivots:
-        # This does not hold for a NaN either.
-        if not pivot > least:
-            return None
-    for row in out:
-        for x in row:
-            # Only a finite number less itself is 0.
-            if x - x != 0.0:
-                return None
-    return out
+    ...
 
 
+@extern("nox_cholesky")
 def cholesky[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
     """The `l` for which `l @ transpose(l)` is `m`, with nothing above its diagonal.
 
     There is none unless `m` is positive definite. This reads nothing above the diagonal
     of `m`, which has to be symmetric."""
-    out: Array[T, N, N] = [[0.0] * N] * N
-    for i in range(N):
-        for j in range(i + 1):
-            rest = m[i, j]
-            for k in range(j):
-                rest -= out[i, k] * out[j, k]
-            if i != j:
-                out[i, j] = rest / out[j, j]
-            # Only a finite number less itself is 0.
-            elif rest > 0.0 and rest - rest == 0.0:
-                out[i, i] = sqrt(rest)
-            else:
-                return None
-    return out
+    ...
 
 
 @derive(Copy)
@@ -470,6 +412,21 @@ class Quat[T: (f32, f64)]:
     def identity() -> Quat[T]:
         """Turns nothing."""
         return Quat(x=0.0, y=0.0, z=0.0, w=1.0)
+
+    @staticmethod
+    def from_axis_angle(axis: ref[Array[T, Literal[3]]], angle: T, /) -> Quat[T]:
+        """Turns by `angle` radians about `axis`, which can have any length but 0."""
+        v = axis * (sin(angle / 2.0) / norm(axis))
+        return Quat(x=v[0], y=v[1], z=v[2], w=cos(angle / 2.0))
+
+    @staticmethod
+    def from_euler(angles: ref[Array[T, Literal[3]]], /) -> Quat[T]:
+        """Takes roll, pitch, and yaw in radians, about x, then y, then z."""
+        roll, pitch, yaw = angles[0] / 2.0, angles[1] / 2.0, angles[2] / 2.0
+        about_x: Quat[T] = Quat(x=sin(roll), y=0.0, z=0.0, w=cos(roll))
+        about_y: Quat[T] = Quat(x=0.0, y=sin(pitch), z=0.0, w=cos(pitch))
+        about_z: Quat[T] = Quat(x=0.0, y=0.0, z=sin(yaw), w=cos(yaw))
+        return about_z * about_y * about_x
 
     @staticmethod
     def from_rot_mat(m: ref[Array[T, Literal[3], Literal[3]]], /) -> Quat[T]:
@@ -514,6 +471,27 @@ class Quat[T: (f32, f64)]:
         """Makes the length 1."""
         n = sqrt(self._norm_squared())
         return Quat(x=self.x / n, y=self.y / n, z=self.z / n, w=self.w / n)
+
+    def to_axis_angle(self) -> tuple[Array[T, Literal[3]], T]:
+        """The axis, of length 1, and an angle from 0 to pi. No turn is about x."""
+        v = self._axis()
+        n = norm(v)
+        if n == 0.0:
+            return [1.0, 0.0, 0.0], 0.0
+        if self.w < 0.0:
+            return -v / n, 2.0 * atan2(n, -self.w)
+        return v / n, 2.0 * atan2(n, self.w)
+
+    def to_euler(self) -> Array[T, Literal[3]]:
+        """Roll, pitch, and yaw, as `from_euler` takes them."""
+        q = self.normalize()
+        sin_pitch = 2.0 * (q.w * q.y - q.z * q.x)
+        return [
+            atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)),
+            # Rounding can put it just beyond.
+            asin(max(-1.0, min(1.0, sin_pitch))),
+            atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)),
+        ]
 
     def to_rot_mat(self) -> Array[T, Literal[3], Literal[3]]:
         """The matrix `m` for which `m @ v` is `q * v`."""

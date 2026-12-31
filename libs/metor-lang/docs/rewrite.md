@@ -181,9 +181,11 @@ Each step is a change that can be reviewed by itself.
 5. **Operator methods and math.** Methods for `+` and the like, an inliner, and then `Quat` and array math on top.
    *The inliner is built 2026-12-31, and not reviewed yet.* See [Inlining](#inlining).
    *Operator methods and `@overload` are built 2026-12-31, and not reviewed yet.* See [Versions and operators](#versions-and-operators).
-   *Array math and `Quat` are built 2026-12-31, and not reviewed yet.* See [Arithmetic on arrays](#arithmetic-on-arrays). `sin` and the like wait for externs, and so do the methods of `Quat` that need them.
+   *Array math and `Quat` are built 2026-12-31, and not reviewed yet.* See [Arithmetic on arrays](#arithmetic-on-arrays).
 6. **Text and logs.** With as much as possible in the prelude.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
+
+   *Externs are built 2026-12-31, ahead of step 6.* See [Externs](externs.md).
 8. **LLVM**, then the REPL.
 9. **Switch over.** `metor-fsw-3` and the panel move to it.
 
@@ -486,13 +488,13 @@ Not there yet: versions of what a host calls, of a protocol's own method, and of
 
 ### Arithmetic on arrays
 
-It is all in the prelude, with nothing from nox or faer. So the compiler knows of no operator on arrays, and a program needs neither the 45 KB of faer nor the 1 MiB of memory that this reserves.
+Work on each element is in the prelude, and nox does the rest, as an [extern](externs.md). The compiler knows of no operator on arrays.
 
 - **`+ - * /` and `-x` are for each element**, with an array of the same size on the other side, or a number on either. `@` is the product of two matrices, of a matrix and a vector, or of two vectors. All numbers have them, but only floats `/`, and only signed ones `-x`.
 - **They work up to two dimensions.** Each has a version for a vector and one for a matrix.
-- **`dot`, `norm`, `cross`, `outer`, `eye`, `diag`, `skew`, `transpose`, `inverse`, and `cholesky`** are functions, for `f32` and `f64`. `inverse` refuses the same matrices as nox does.
-- **`Quat[T]` is for `f32` and `f64`**, and made as `Quat(x=.., y=.., z=.., w=..)`. It has `q * r`, `q * v`, `identity`, `from_rot_mat`, `to_rot_mat`, `conjugate`, `inverse`, and `normalize`.
-- **`from math import sqrt`** is the first of a module that comes with the compiler. A project's own `math` comes before it, but not for the prelude.
+- **`dot`, `norm`, `cross`, `outer`, `eye`, `diag`, `skew`, `transpose`, `inverse`, and `cholesky`** are functions, for `f32` and `f64`. nox does the last two, and the products of matrices.
+- **`Quat[T]` is for `f32` and `f64`**, and made as `Quat(x=.., y=.., z=.., w=..)`. It has `q * r`, `q * v`, `identity`, `conjugate`, `inverse`, and `normalize`, and converts from and to a matrix, an axis and an angle, and roll, pitch, and yaw.
+- **`math`** is a module that comes with the compiler. It has `pi`, `sqrt`, `sin`, and the like. A project's own `math` comes before it, but not for the prelude.
 
 Only some arrays can be added, which a method of `Array` says with the type of its `self`:
 
@@ -506,7 +508,6 @@ These differ from the old compiler:
 
 - **Nothing stretches but a number.** There, `m + v` adds `v` to each row. For a square matrix that could as well have been meant for each column, which is why `v @ m` is an error too.
 - **There are no `zeros()`, `vec3(..)`, or `**` on arrays**, and `sqrt` takes no array. `[[0.0] * 6] * 6` and `[x, y, z]` do the first two.
-- **The last bits differ from nox**, which has a formula for the inverse of up to 3x3, and faer above that.
 
 In wasmi, in nanoseconds:
 
@@ -517,10 +518,10 @@ In wasmi, in nanoseconds:
 | `m + m`, of 3x3 | 45 | 107 |
 | `v @ v` | 12 | 14 |
 | `m @ v`, of 3x3 | 388 | 65 |
-| `m @ m`, of 3x3 | 621 | 360 |
-| `m @ m`, of 6x6 | 2,157 | 1,560 |
-| `inverse(m)`, of 3x3 | 251 | 1,520 |
-| `inverse(m)`, of 6x6 | 27,900 | 8,100 |
+| `m @ m`, of 3x3 | 621 | 72 |
+| `m @ m`, of 6x6 | 2,157 | 102 |
+| `inverse(m)`, of 3x3 | 251 | 58 |
+| `inverse(m)`, of 6x6 | 27,900 | 850 |
 | `q * r` | 99 | 62 |
 | `q * v` | 269 | 166 |
 

@@ -358,6 +358,12 @@ class Quat[T: (f32, f64)]:
     def identity() -> Quat[T]:
         """Turns nothing."""
     @staticmethod
+    def from_axis_angle(axis: ref[Array[T, Literal[3]]], angle: T, /) -> Quat[T]:
+        """Turns by `angle` radians about `axis`, which can have any length but 0."""
+    @staticmethod
+    def from_euler(angles: ref[Array[T, Literal[3]]], /) -> Quat[T]:
+        """Takes roll, pitch, and yaw in radians, about x, then y, then z."""
+    @staticmethod
     def from_rot_mat(m: ref[Array[T, Literal[3], Literal[3]]], /) -> Quat[T]:
         """Takes a rotation matrix, for which `m @ v` is `q * v`."""
     @overload
@@ -370,6 +376,10 @@ class Quat[T: (f32, f64)]:
         """Turns back."""
     def normalize(self) -> Quat[T]:
         """Makes the length 1."""
+    def to_axis_angle(self) -> tuple[Array[T, Literal[3]], T]:
+        """The axis, of length 1, and an angle from 0 to pi. No turn is about x."""
+    def to_euler(self) -> Array[T, Literal[3]]:
+        """Roll, pitch, and yaw, as `from_euler` takes them."""
     def to_rot_mat(self) -> Array[T, Literal[3], Literal[3]]:
         """The matrix `m` for which `m @ v` is `q * v`."""
 

@@ -3,6 +3,8 @@
 mod common;
 
 use common::{Host, Program, compile, errors, is_marked_right};
+#[cfg(feature = "verify")]
+use common::{library, provide};
 use metor_lang_next::Compiler;
 use nox::{Matrix, Quaternion, Vector};
 use wasmi::Val;
@@ -38,9 +40,11 @@ impl Math {
         let result = self.host.read(out, size);
         #[cfg(feature = "verify")]
         {
-            use metor_lang_next::verify::{Arg, call_with};
+            use metor_lang_next::verify::{Arg, call_provided};
             let args: Vec<_> = args.iter().map(|arg| Arg::Value(bytes(arg))).collect();
-            let again = call_with(&self.compiler, name, &args, 1_000_000).expect("no trap");
+            let provide = &|name: &str, args: &mut [Arg]| provide(library, name, args);
+            let again = call_provided(&self.compiler, name, &args, 1_000_000, provide);
+            let again = again.expect("no trap");
             for (ours, again) in result.iter().zip(again.value) {
                 assert!(again.is_none_or(|again| again == *ours), "{name}");
             }
@@ -303,6 +307,19 @@ def back(q: Q) -> Q:
 
 def same(q: Q) -> Q:
     return q.inverse() * (Quat.identity() * q) * q
+
+def about(axis: Vec3, angle: Array[f64, Literal[1]]) -> Q:
+    return Quat.from_axis_angle(axis, angle[0])
+
+def axis(q: Q) -> Array[f64, Literal[4]]:
+    v, angle = q.to_axis_angle()
+    return [v[0], v[1], v[2], angle]
+
+def from_euler(angles: Vec3) -> Q:
+    return Quat.from_euler(angles)
+
+def to_euler(q: Q) -> Vec3:
+    return q.to_euler()
 ";
 
 #[test]
@@ -327,6 +344,89 @@ fn quaternions_match_nox() {
         assert_near(mul(&rows, &v.map(|x| [x])).as_flattened(), &nox.parts());
         let nox = Quaternion::from_rot_mat(Matrix::<f64, 3, 3>::from(rows));
         assert_near(&math.call("back", &[&a], 4), &nox.parts());
+
+        // From -3 to 3, and the angle of an axis is positive.
+        let angle = a[0] * 3.0;
+        let nox = Quaternion::from_axis_angle(Vector::<f64, 3>::from(v), angle);
+        let ours = math.call("about", &[&v, &[angle]], 4);
+        assert_near(&ours, &nox.parts());
+        let size = v.iter().map(|x| x * x).sum::<f64>().sqrt() * angle.signum();
+        let [x, y, z] = v.map(|x| x / size);
+        let turned = math.call("axis", &[&ours], 4);
+        assert_near(&turned, &[x, y, z, angle.abs()]);
+        let negative: Vec<_> = ours.iter().map(|x| -x).collect();
+        assert_near(&math.call("axis", &[&negative], 4), &turned);
+        let angles = [v[0] * 3.0, v[1] * 1.5, v[2] * 3.0];
+        let nox = Quaternion::from_euler(Vector::<f64, 3>::from(angles));
+        let ours = math.call("from_euler", &[&angles], 4);
+        assert_near(&ours, &nox.parts());
+        assert_near(&math.call("to_euler", &[&ours], 3), &angles);
+    }
+    assert_eq!(
+        math.call("axis", &[&[0.0, 0.0, 0.0, 1.0]], 4),
+        [1.0, 0.0, 0.0, 0.0]
+    );
+    // Rounding makes the sine of the pitch more than 1.
+    let steep = [0.0, 0.5_f64.sqrt() + 1e-16, 0.0, 0.5_f64.sqrt()];
+    assert!(math.call("to_euler", &[&steep], 3)[1] > 1.57);
+}
+
+/// A function for an `f64`, and the same for an `f32`.
+type OfOne = (&'static str, fn(f64) -> f64, fn(f32) -> f32);
+type OfTwo = (&'static str, fn(f64, f64) -> f64, fn(f32, f32) -> f32);
+
+/// `libm` gives the same bits everywhere.
+#[test]
+fn math_is_that_of_libm() {
+    let one: [OfOne; 13] = [
+        ("sin", libm::sin, libm::sinf),
+        ("cos", libm::cos, libm::cosf),
+        ("tan", libm::tan, libm::tanf),
+        ("asin", libm::asin, libm::asinf),
+        ("acos", libm::acos, libm::acosf),
+        ("atan", libm::atan, libm::atanf),
+        ("exp", libm::exp, libm::expf),
+        ("log", libm::log, libm::logf),
+        ("log2", libm::log2, libm::log2f),
+        ("log10", libm::log10, libm::log10f),
+        ("floor", libm::floor, libm::floorf),
+        ("ceil", libm::ceil, libm::ceilf),
+        ("trunc", libm::trunc, libm::truncf),
+    ];
+    let two: [OfTwo; 4] = [
+        ("atan2", libm::atan2, libm::atan2f),
+        ("pow", libm::pow, libm::powf),
+        ("hypot", libm::hypot, libm::hypotf),
+        ("copysign", libm::copysign, libm::copysignf),
+    ];
+    let names: Vec<_> = one.iter().map(|x| x.0).chain(two.map(|x| x.0)).collect();
+    let mut source = format!("from math import {}\n", names.join(", "));
+    for (name, args) in names.iter().zip([1; 13].into_iter().chain([2; 4])) {
+        let args = ["v[0]", "v[1]"][..args].join(", ");
+        for ty in ["f64", "f32"] {
+            source += &format!(
+                "\ndef {name}_{ty}(v: Array[f64, Literal[2]]) -> Array[f64, Literal[1]]:\n    \
+                 return [f64({name}({}))]\n",
+                args.replace("v[", &format!("{ty}(v[")).replace(']', "])")
+            );
+        }
+    }
+    let mut math = Math::new(&source);
+    let bits = |x: f64| common::canonical("f64", x.to_bits());
+    for [x, y] in [[0.3, 0.7], [2.5, -1.25], [-0.75, 3.0], [f64::INFINITY, 1.0]] {
+        for (name, wide, narrow) in one {
+            let ours = math.call(&format!("{name}_f64"), &[&[x, y]], 1);
+            assert_eq!(bits(ours[0]), bits(wide(x)), "{name}({x})");
+            let ours = math.call(&format!("{name}_f32"), &[&[x, y]], 1);
+            assert_eq!(bits(ours[0]), bits(narrow(x as f32).into()), "{name}({x})");
+        }
+        for (name, wide, narrow) in two {
+            let ours = math.call(&format!("{name}_f64"), &[&[x, y]], 1);
+            assert_eq!(bits(ours[0]), bits(wide(x, y)), "{name}({x}, {y})");
+            let ours = math.call(&format!("{name}_f32"), &[&[x, y]], 1);
+            let want = narrow(x as f32, y as f32);
+            assert_eq!(bits(ours[0]), bits(want.into()), "{name}({x}, {y})");
+        }
     }
 }
 
@@ -334,7 +434,7 @@ fn quaternions_match_nox() {
 fn every_kind_of_number_works() {
     let mut program = Program::new(
         "
-from math import sqrt
+from math import degrees, e, isfinite, isinf, isnan, log, pi, radians, sqrt, tau
 
 def wraps() -> bool:
     a: Array[i8, Literal[2]] = [100, -100]
@@ -357,6 +457,35 @@ def singles() -> bool:
     v: Array[f32, Literal[3]] = [1, 2, 3]
     return i @ m == eye() and q * v == [-1, -2, 3] and norm([3 * x, 8.0]) == 10
 
+def product[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](one: T) -> bool:
+    m = [[one, one + one], [one + one + one, one]]
+    n = [[one + one, one, one], [one, one, one + one]]
+    row = [one * 4, one * 3, one * 5]
+    return m @ n == [row, [one * 7, one * 4, one * 5]] and n @ row == [one * 16, one * 17]
+
+def products() -> bool:
+    small = product(i8(1)) and product(i16(1)) and product(u8(1)) and product(u16(1))
+    large = product(i32(1)) and product(i64(1)) and product(u32(1)) and product(u64(1))
+    b: Array[u8, Literal[1], Literal[1]] = [[100]]
+    return small and large and product(f32(1)) and product(1.0) and b @ b == [[16]]
+
+def large() -> bool:
+    # Beyond the sizes that need no memory of their own.
+    m: Array[f64, Literal[13], Literal[13]] = eye() * 4.0
+    m[0, 12] = 1.0
+    i, l = inverse(m), cholesky(m)
+    if i is None or l is None:
+        return False
+    return i @ m == eye() and i[0, 12] == -0.0625 and l[12, 12] == 2.0
+
+def kinds() -> bool:
+    nan = sqrt(-1.0)
+    inf = 1.0 / 0.0
+    finite = isfinite(1.0) and not isfinite(nan) and not isfinite(inf) and not isfinite(-inf)
+    x: f32 = 180
+    turns = degrees(pi) == 180 and radians(x) == f32(pi) and tau == 2 * pi and log(e) == 1
+    return finite and isnan(nan) and not isnan(inf) and isinf(-inf) and not isinf(nan) and turns
+
 def roots() -> bool:
     x: f32 = 2
     nan = sqrt(-1.0)
@@ -378,7 +507,9 @@ def generic() -> i32:
     return of(w, 2) * 100 + i32(of(v, 0.5))  # ty: ignore[unsupported-operator]
 ",
     );
-    for name in ["wraps", "literals", "singles", "roots"] {
+    for name in [
+        "wraps", "literals", "singles", "products", "large", "kinds", "roots",
+    ] {
         assert_eq!(program.int(name, &[]), 1, "{name}");
     }
     assert_eq!(program.int("grows", &[4]), 2309);
@@ -447,14 +578,15 @@ fn only_what_could_be_there_is_suggested() {
 #[test]
 fn a_module_can_be_named_math() {
     let mut compiler = Compiler::default();
-    let source = "from math import sin\n@export\ndef f(v: Vec3) -> f64:\n    return sin(norm(v))\n";
+    let source =
+        "from math import double\n@export\ndef f(v: Vec3) -> f64:\n    return double(norm(v))\n";
     compiler.set_file("test", source);
     let messages = |compiler: &Compiler| {
         let errors = compiler.check().into_iter();
         errors.map(|error| error.message).collect::<Vec<_>>()
     };
-    assert!(messages(&compiler).contains(&"`math` has no `sin`".to_string()));
-    compiler.set_file("math", "def sin(x: f64) -> f64:\n    return x\n");
+    assert!(messages(&compiler).contains(&"`math` has no `double`".to_string()));
+    compiler.set_file("math", "def double(x: f64) -> f64:\n    return x * 2.0\n");
     // The prelude still has the `sqrt` that comes with the compiler.
     assert_eq!(messages(&compiler), [""; 0]);
     compiler.compile().expect("nothing is wrong");

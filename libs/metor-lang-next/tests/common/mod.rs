@@ -18,10 +18,16 @@ pub struct Host {
 /// Adds functions for `@extern` to a linker, which work on this memory.
 pub type Externs = fn(&mut Linker<()>, &mut Store<()>, Memory);
 
+/// Adds what the library of the language calls.
+pub fn library(linker: &mut Linker<()>, store: &mut Store<()>, memory: Memory) {
+    let added = metor_lang_std::add_to_linker(linker, store, memory);
+    added.expect("each has another name");
+}
+
 impl Host {
     /// Runs a module that has no more than `fuel`, or without a limit.
     pub fn new(wasm: &[u8], fuel: Option<u64>) -> Host {
-        Host::with(wasm, fuel, |_, _, _| {})
+        Host::with(wasm, fuel, library)
     }
 
     /// Runs a module that can import what `externs` adds.
@@ -174,7 +180,7 @@ pub struct Program {
 
 impl Program {
     pub fn new(source: &str) -> Program {
-        Program::with(source, |_, _, _| {})
+        Program::with(source, library)
     }
 
     /// A program that can use what `externs` adds.
@@ -261,7 +267,7 @@ pub fn save(source: &str) {
 
 /// Compiles `source`, which has nothing wrong with it.
 pub fn compile(source: &str) -> Host {
-    compile_with(source, |_, _, _| {})
+    compile_with(source, library)
 }
 
 /// Compiles `source`, which can use what `externs` adds.

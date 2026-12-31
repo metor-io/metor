@@ -62,7 +62,9 @@ fn small<'db>(db: &'db dyn Database, callee: Instance<'db>) -> Option<Function<'
         return None;
     }
     let function = inline(db, function);
-    let is_small = function.calls.is_empty() && size(&function.body) <= MAX_SIZE;
+    let mut calls = function.calls.iter();
+    let is_extern = |call: &Call<'db>| signature(db, call.callee.def(db)).external.is_some();
+    let is_small = calls.all(is_extern) && size(&function.body) <= MAX_SIZE;
     is_small.then_some(function)
 }
 
@@ -196,6 +198,7 @@ impl<'db> Inliner<'db> {
                 out.push(Stmt::Set(to, arg.clone(), Span::default()));
             }
         }
+        self.calls.extend_from_slice(&function.calls);
         let mut body = function.body.clone();
         renumber(&mut body, &locals);
         let end = body.pop_if(|stmt| matches!(stmt, Stmt::Return(..)));

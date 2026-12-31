@@ -147,7 +147,7 @@ fn the_stubs_repeat_the_prelude() {
         // ty has a size for each dimension of an array.
         .filter(|line| !line.starts_with("class Array["))
         .collect();
-    assert_eq!(heads.len(), 43);
+    assert_eq!(heads.len(), 47);
     for head in heads {
         // Those without a docstring have a `...` after them.
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");

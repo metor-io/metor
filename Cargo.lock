@@ -9222,7 +9222,9 @@ dependencies = [
 name = "metor-lang-next"
 version = "0.14.2"
 dependencies = [
+ "libm",
  "metor-lang",
+ "metor-lang-std",
  "miette",
  "nox",
  "ruff_python_ast",
@@ -9235,6 +9237,17 @@ dependencies = [
  "stacker",
  "wasm-encoder",
  "wasmi",
+]
+
+[[package]]
+name = "metor-lang-std"
+version = "0.14.2"
+dependencies = [
+ "libm",
+ "nox",
+ "smallvec 1.16.0",
+ "wasmi",
+ "zerocopy",
 ]
 
 [[package]]

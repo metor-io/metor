@@ -1,6 +1,6 @@
 """What ty has to refuse. It also reports a `ty: ignore` that nothing needs."""
 
-from math import sqrt
+from math import atan2, sin, sqrt
 from dataclasses import dataclass
 from typing import Literal, Protocol, Self, overload
 
@@ -121,3 +121,7 @@ def math(v: Vec3, w: Array[f64, Literal[2]], m: Mat3, q: Quat[f64]) -> None:
     q + q  # ty: ignore[unsupported-operator]
     v * q  # ty: ignore[unsupported-operator]
     root: i32 = sqrt(v[0])  # ty: ignore[invalid-assignment]
+
+def externs(x: f64) -> None:
+    whole: i32 = sin(x)  # ty: ignore[invalid-assignment]
+    atan2(1.0)  # ty: ignore[missing-argument]
