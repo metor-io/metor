@@ -643,6 +643,9 @@ class FixedList[T, N: u32](SlicedMut[T]):
         self._items[0].write(x)
         return last
 
+    def __eq__[S: Eq](self: ref[FixedList[S, N]], other: ref[FixedList[S, N]]) -> bool:
+        return self[:] == other[:]
+
     def __len__(self) -> u32:
         return self._len
 
@@ -752,6 +755,9 @@ class FixedStr[N: u32](Text):
     def clear(self: mut[Self]) -> None:
         """Removes the text."""
         self._len = 0
+
+    def __eq__(self, other: ref[Self]) -> bool:
+        return self.as_str() == other.as_str()
 
     def as_str(self) -> str:
         """Views the text."""

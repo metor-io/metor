@@ -59,6 +59,7 @@ pub fn body<'db>(db: &'db dyn Database, def: Def<'db>) -> Checked<Body<'db>> {
     let mut checker = Checker::new(db, def.file(db));
     let sig = signature(db, def);
     checker.scope = type_params(db, def).to_vec();
+    checker.class = def.method(db).map(|(class, _)| class);
     checker.returns = sig.returns;
     checker.lends = sig.lends;
     checker.is_method = sig.has_self;
@@ -223,6 +224,8 @@ struct Checker<'db> {
     file: SourceFile,
     /// The type parameters that it can name.
     scope: Vec<Ty<'db>>,
+    /// The class that a method is in.
+    class: Option<Def<'db>>,
     /// The parameters come first.
     vars: Vec<Var<'db>>,
     /// While the guard of a `case` is checked, the variables that the pattern
@@ -251,6 +254,7 @@ impl<'db> Checker<'db> {
             db,
             file,
             scope: Vec::new(),
+            class: None,
             vars: Vec::new(),
             captures: Vec::new(),
             unknowns: Vec::new(),
@@ -319,6 +323,7 @@ impl<'db> Checker<'db> {
     fn read<T>(&mut self, read: impl FnOnce(&mut Reader<'db>) -> T) -> T {
         let mut reader = Reader::new(self.db, self.file);
         reader.scope.clone_from(&self.scope);
+        reader.class = self.class;
         let found = read(&mut reader);
         self.broken |= !reader.errors.is_empty();
         self.errors.append(&mut reader.errors);

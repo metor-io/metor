@@ -236,8 +236,8 @@ fn wrong_uses_are_refused() {
         // It would compare what is not set.
         "def f(x: MaybeUninit[i32], y: MaybeUninit[i32]) -> bool:
     return x == y  # ERR `MaybeUninit[i32]` values cannot be compared this way",
-        "def f(xs: ref[FixedList[i32, Literal[2]]]) -> bool:
-    return xs == xs  # ERR `FixedList[i32, Literal[2]]` values cannot be compared this way",
+        "def f(xs: ref[FixedList[MaybeUninit[i32], Literal[2]]]) -> bool:
+    return xs == xs  # ERR `FixedList[MaybeUninit[i32], Literal[2]]` values cannot be compared this way",
         // Only the prelude has intrinsics.
         "@intrinsic  # ERR unknown decorator
 def uninit_array(x: i32) -> None:

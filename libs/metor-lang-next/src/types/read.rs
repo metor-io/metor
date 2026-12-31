@@ -79,6 +79,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     }
     let (type_params, errors) = written_type_params(db, def);
     reader.scope.clone_from(type_params);
+    reader.class = method.map(|(class, _)| class);
     reader.errors.extend_from_slice(errors);
     if let Some(params) = f.type_params.as_ref().filter(|_| is_init) {
         reader.error(params.range, "`__init__` cannot be generic");
@@ -194,6 +195,8 @@ pub(crate) struct Reader<'db> {
     pub(super) file: SourceFile,
     /// The type parameters that it can name, each of them a [`Ty::Param`].
     pub scope: Vec<Ty<'db>>,
+    /// The class that this is in, which is what `Self` means.
+    pub class: Option<Def<'db>>,
     pub errors: Vec<Error>,
 }
 
@@ -203,6 +206,7 @@ impl<'db> Reader<'db> {
             db,
             file,
             scope: Vec::new(),
+            class: None,
             errors: Vec::new(),
         }
     }
@@ -334,9 +338,8 @@ impl<'db> Reader<'db> {
         }
         match name {
             "bool" => Ok(Ty::Bool),
-            "str" | "Timestamp" | "Duration" => {
-                Err(format!("`{name}` is not in metor-lang-next yet"))
-            }
+            "Self" if let Some(class) = self.class => Ok(Instance::own(self.db, class).ty(self.db)),
+            "Timestamp" | "Duration" => Err(format!("`{name}` is not in metor-lang-next yet")),
             "int" => Err("`int` exists only at compile time; pick a width, as in `i32`".into()),
             "usize" => Err("there is no `usize`; a length or an index is a `u32`".into()),
             "float" => Err("`float` is not a type; use `f64` or `f32`".into()),

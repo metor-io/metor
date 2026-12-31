@@ -105,4 +105,3 @@ def warn(text: ref[Line], /, *, at: Location = caller()) -> None: ...
 ## Limits for now
 
 - `make()[1:]` is an error if `make()` returns text, as it is for any class. Its length is needed first, so give it a name.
-- A dataclass with a `FixedStr` in it has no `==`.

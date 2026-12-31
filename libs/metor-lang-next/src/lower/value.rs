@@ -167,13 +167,18 @@ impl<'db> Lower<'db> {
 
     /// Compares part by part, because there can be anything between them.
     fn same_parts(&mut self, ty: Ty<'db>, sides: [(Place<'db>, Span); 2]) -> Expr<'db> {
+        if let Some(method) = ty.equality(self.db) {
+            return self.call_same(method, ty, sides);
+        }
         let scalar = match ty {
             Ty::Slice(of) => {
-                return self.call_same("_same_slices", vec![of.of(self.db)], ty, sides);
+                let callee = self.library("_same_slices", vec![of.of(self.db)]);
+                return self.call_same(callee, ty, sides);
             }
             Ty::Array(of) if ty.elements(self.db) > MOST_COMPARED => {
                 let types = vec![of.of(self.db), of.len(self.db)];
-                return self.call_same("_same_arrays", types, ty, sides);
+                let callee = self.library("_same_arrays", types);
+                return self.call_same(callee, ty, sides);
             }
             // Only the borrow checker looks at this, for which it reads all of both.
             Ty::Param { .. } => Some(Scalar::Bool),
@@ -196,16 +201,19 @@ impl<'db> Lower<'db> {
         same.unwrap_or_else(|| bool(true))
     }
 
-    /// Calls what compares these in the prelude.
+    /// A function of the prelude.
+    fn library(&self, name: &str, types: Vec<Ty<'db>>) -> Instance<'db> {
+        let def = prelude(self.db, name).expect("the prelude has it");
+        Instance::new(self.db, def, types)
+    }
+
+    /// Calls what compares these.
     fn call_same(
         &mut self,
-        name: &str,
-        types: Vec<Ty<'db>>,
+        callee: Instance<'db>,
         ty: Ty<'db>,
         sides: [(Place<'db>, Span); 2],
     ) -> Expr<'db> {
-        let def = prelude(self.db, name).expect("the prelude has it");
-        let callee = Instance::new(self.db, def, types);
         let span = sides[0].1;
         self.calls.push(Call { callee, span });
         let args = sides.map(|(place, span)| {

@@ -375,7 +375,8 @@ impl<'db> Ty<'db> {
         self.contents(db).contains(&other)
     }
 
-    /// Whether `==` compares two of them, which it does part by part.
+    /// Whether `==` compares two of them, which it does part by part unless a class has
+    /// an `__eq__`.
     pub(crate) fn has_equality(self, db: &'db dyn Database) -> bool {
         // A class can have a slice of itself.
         let mut seen = vec![self];
@@ -383,6 +384,7 @@ impl<'db> Ty<'db> {
         while let Some(ty) = seen.get(next).copied() {
             next += 1;
             let parts = match ty {
+                _ if let Some(method) = ty.equality(db) => method.compared(db),
                 Ty::Class(of)
                     if class(db, of.def(db)).dataclass && !is_recursive(db, of.def(db)) =>
                 {

@@ -337,6 +337,8 @@ In every second program, `tests/generated_classes.rs` makes three of its classes
 - **`find(xs, x)`** gives the index of the first element that equals `x`, or `None`.
 - **`==` on slices, and on arrays that are long, is a call** of a loop in the prelude. Lowering adds it, because a `T == T` can turn out to compare slices. An array with at most 16 elements is compared without one.
 - **`T: Eq`** says that `==` compares two of them. A body with a plain `T` cannot use `==`, as in Rust. `Eq` does not imply `Copy`, and there is no way to ask for both yet.
+- **A class says itself what `==` does with an `__eq__`**, as in Python: `def __eq__(self, other: ref[Self]) -> bool`. Then it is `Eq`, also as a field, an element, or a `T`. A dataclass without one is compared field by field. `FixedStr` and `FixedList` need their own, since a part of each may not be set. That of `FixedList` is only for an `S: Eq`, which its `self: ref[FixedList[S, N]]` says. There is no `@derive(Eq)`, as `@dataclass` does that.
+- **`Self` is the class** in all its methods.
 - **An array beside a slice is viewed as one**, as in `xs[:2] == [1, 2]`.
 
 `tests/generated_classes.rs` runs loops in the old compiler where the new one uses these.

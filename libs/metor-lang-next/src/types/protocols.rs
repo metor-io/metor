@@ -285,7 +285,10 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     }
     let named = &class(db, def).protocols;
     let own = methods_in(db, def).filter(|(_, name)| name.starts_with("__") && *name != "__init__");
-    let (arithmetic, own) = own.partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
+    let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| *name == EQUALITY);
+    let (arithmetic, own) = own
+        .into_iter()
+        .partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
     let unnamed = own.into_iter().filter(|(_, name)| {
         let mut named = named.iter().map(|of| of.def(db));
         !named.any(|of| of.file(db) == prelude && declares(db, of, name))
@@ -318,7 +321,67 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         };
         Some(Error::new(method.name_span(db), message))
     });
-    errors.chain(wrong).collect()
+    let equality = equality.into_iter().filter_map(|(method, _)| {
+        let message = match def.kind(db) {
+            DefKind::Protocol => "a protocol cannot have this; write `T: Eq` for the `T`",
+            _ if is_equality(db, method) => return None,
+            _ => "this has to be `def __eq__(self, other: ref[Self]) -> bool`",
+        };
+        Some(Error::new(method.name_span(db), message))
+    });
+    errors.chain(wrong).chain(equality).collect()
+}
+
+/// Whether an `__eq__` looks as `==` relies on.
+fn is_equality<'db>(db: &'db dyn Database, method: Def<'db>) -> bool {
+    let sig = signature(db, method);
+    let [own, other] = &sig.params[..] else {
+        return false;
+    };
+    sig.has_self
+        && method.version(db).is_none()
+        && [own.mode, other.mode] == [Mode::Read; 2]
+        && own.ty == other.ty
+        && !other.keyword_only
+        && (sig.returns, sig.lends) == (Ty::Bool, None)
+}
+
+/// The method that `==` calls, if a class has one.
+const EQUALITY: &str = "__eq__";
+
+impl<'db> Ty<'db> {
+    /// What `==` calls to compare two of them, if they have a class that says so.
+    pub(crate) fn equality(self, db: &'db dyn Database) -> Option<Instance<'db>> {
+        let Ty::Class(of) = self else {
+            return None;
+        };
+        let class = of.def(db);
+        let method = resolve(db, class.file(db), method_name(class.name(db), EQUALITY))?;
+        if !is_equality(db, method) {
+            return None;
+        }
+        let mut types = of.types(db).to_vec();
+        // `self: ref[FixedList[S, N]]` says that an `S` is what the class has first.
+        let takes = signature(db, method).params[0].ty.inside(db);
+        for param in &type_params(db, method)[types.len()..] {
+            let at = takes.iter().position(|ty| ty == param)?;
+            types.push(types[at]);
+        }
+        Some(Instance::new(db, method, types))
+    }
+}
+
+impl<'db> Instance<'db> {
+    /// The types that this `__eq__` compares, by the `S: Eq` that it has itself.
+    pub(super) fn compared(self, db: &'db dyn Database) -> SmallVec<[Ty<'db>; 4]> {
+        let params = type_params(db, self.def(db)).iter();
+        let both = params.zip(self.types(db));
+        let compared = both.filter(|(param, _)| match param {
+            Ty::Param { of, .. } => of.bound(db).needs().is_some_and(|needs| needs.eq),
+            _ => false,
+        });
+        compared.map(|(_, ty)| *ty).collect()
+    }
 }
 
 /// How many values the operator that calls a method of this name works on.
