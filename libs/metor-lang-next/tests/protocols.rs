@@ -237,6 +237,7 @@ fn wrong_uses_are_refused() {
         "class P(Protocol):\n    def f(self) -> i32:\n        return 1  # ERR a protocol only declares this; write `...`",
         "class P(Protocol):\n    def f(self, n: i32 = 1) -> i32: ...  # ERR a protocol's method cannot have a default yet",
         "class P(Protocol):\n    def f[T](self, n: T) -> i32: ...  # ERR a protocol's method cannot be generic yet",
+        "class P(Protocol):\n    def f[T](self, n: T) -> i32: ...  # ERR a protocol's method cannot be generic yet\n\n@dataclass\nclass C(P):\n    n: i32\n\n    def f[T](self, n: T) -> i32:\n        return 1",
         "class P(Protocol):\n    @staticmethod\n    def f() -> i32: ...  # ERR a protocol's method cannot be static yet",
         "@dataclass  # ERR a protocol has no decorators\nclass P(Protocol):\n    def f(self) -> i32: ...",
         "def f[T, S: Seq[T]](x: ref[S]) -> i32:  # ERR a bound cannot have a type parameter in it\n    return 1",

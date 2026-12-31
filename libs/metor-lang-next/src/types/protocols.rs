@@ -228,6 +228,10 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
         let of = protocol.of_class(db, own);
         for (declared, name) in methods_in(db, protocol.def(db)) {
             let found = resolve(db, def.file(db), method_name(def.name(db), name));
+            if type_params(db, declared).len() > of.types(db).len() {
+                // One with type parameters of its own is an error in the protocol.
+                continue;
+            }
             let declared = signature(db, declared);
             let is_made = declared.lends.is_none() && declared.returns.has_self(db);
             if is_made && own.has_slice(db) {
