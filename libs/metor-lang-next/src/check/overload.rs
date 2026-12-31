@@ -10,7 +10,7 @@ use super::call::{args, parameter};
 use super::{Checker, Expr, Ty};
 use crate::db::{Def, DefKind};
 use crate::syntax::{Error, Span};
-use crate::types::{BINARY, CanBe, Instance, Mode, Param, UNARY, signature, type_params};
+use crate::types::{APPLY, BINARY, CanBe, Instance, Mode, Param, UNARY, signature, type_params};
 
 /// A version, and which of its parameters each argument is for.
 type Candidate<'db> = (Def<'db>, Vec<usize>);
@@ -60,7 +60,12 @@ impl<'db> Checker<'db> {
             if types.contains(&Ty::Error) {
                 return None;
             }
-            found = self.pick(found, known, types);
+            let all = std::mem::take(&mut found);
+            found = self.pick(all.clone(), known, types);
+            while found.is_empty() && given.iter().any(|arg| self.is_wrapper(arg.ty)) {
+                given = given.into_iter().map(|arg| self.lift(arg)).collect();
+                found = self.pick(all.clone(), known, given.iter().map(|arg| arg.ty).collect());
+            }
         }
         let name = def.called(self.db);
         let message = match &found[..] {
@@ -211,7 +216,7 @@ impl<'db> Checker<'db> {
     }
 
     /// Whether [`fit`](Self::fit) makes a `from` a `to`.
-    fn fits(&mut self, to: Ty<'db>, from: Ty<'db>) -> bool {
+    pub(super) fn fits(&mut self, to: Ty<'db>, from: Ty<'db>) -> bool {
         let (to, from) = (self.known_ty(to), self.known_ty(from));
         if self.unify(to, from, Span::default()).is_some() {
             return true;
@@ -242,7 +247,7 @@ impl<'db> Checker<'db> {
     }
 
     /// Runs `f`, and forgets what that found out about types.
-    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let (made, set) = (self.unknowns.len(), self.set.len());
         let result = f(self);
         for id in self.set.drain(set..) {
@@ -299,6 +304,34 @@ impl<'db> Checker<'db> {
             message += &format!("; the other side of `{ty}` can be {takes}");
         }
         Some(self.error(span, message))
+    }
+
+    /// Whether a class on one of the sides has a method for this operator and these types.
+    pub(super) fn has_binary(
+        &mut self,
+        symbol: &str,
+        left: &Expr<'db>,
+        right: &Expr<'db>,
+        span: Span,
+    ) -> bool {
+        let mut all = BINARY.iter();
+        let Some((_, of_left, of_right)) = all.find(|(op, ..)| *op == symbol) else {
+            return false;
+        };
+        let sides = [(of_left, left, right), (of_right, right, left)];
+        sides.into_iter().any(|(name, own, other)| {
+            let found = self.operators(own, name, 2, span);
+            found.is_some_and(|(of, all)| {
+                let types = vec![own.ty, other.ty];
+                !self.pick(all, of.types(self.db), types).is_empty()
+            })
+        })
+    }
+
+    /// Whether a class has a method for `-x` and the like.
+    pub(super) fn has_unary(&mut self, symbol: &str, x: &Expr<'db>, span: Span) -> bool {
+        let found = UNARY.iter().find(|(op, _)| *op == symbol);
+        found.is_some_and(|(_, name)| self.operators(x, name, 1, span).is_some())
     }
 
     /// The versions of what the class of `own` has for an operator on this many `sides`.
@@ -444,7 +477,8 @@ fn places(params: &[Param<'_>], first: usize, call: &ast::ExprCall) -> Option<Ve
 
 /// Finds what is wrong with one version, given those that are before it.
 pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
-    if def.version(db).is_none() {
+    // How many values an `__apply__` is for says which it is, see `apply::errors`.
+    if def.version(db).is_none() || def.called(db) == APPLY {
         return Vec::new();
     }
     let at = def.name_span(db);

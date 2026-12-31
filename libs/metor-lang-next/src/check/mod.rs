@@ -8,6 +8,7 @@
 //!
 //! What is known of a variable at one point of the function is in [`Known`].
 
+mod apply;
 mod array;
 mod call;
 mod expr;
@@ -34,6 +35,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 
+use self::apply::Hole;
 use self::call::is_caller;
 use self::signal::{Memory, checked_signal, start_body};
 use self::with::Entered;
@@ -71,6 +73,12 @@ pub fn body<'db>(db: &'db dyn Database, def: Def<'db>) -> Checked<Body<'db>> {
             return checked_signal(db, class).clone().map(|signal| signal.body);
         }
         _ => {}
+    }
+    if let Some(made) = def.made(db) {
+        return Checked {
+            found: Some(apply::made_body(db, def, made)),
+            errors: Vec::new(),
+        };
     }
     let mut checker = Checker::for_function(db, def);
     let mut stmts = match def.function(db) {
@@ -165,6 +173,7 @@ pub(crate) fn type_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Erro
             errors.extend_from_slice(&sig.errors);
             errors.extend_from_slice(&body(db, def).errors);
             errors.extend(overload::errors(db, def));
+            errors.extend(apply::errors(db, def));
             if export(db, def).is_some() {
                 errors.extend(host::errors(db, def));
             }
@@ -254,6 +263,10 @@ struct Checker<'db> {
     known: Known,
     /// What is known where each loop around this ends.
     loops: Vec<Known>,
+    /// Each wrapper whose inside stands for it in what is being checked.
+    holes: Vec<Hole<'db>>,
+    /// The variables that are only in a function that this made.
+    in_lambdas: Vec<VarId>,
     /// What this signal remembers, if it is one.
     memory: Option<Memory<'db>>,
     /// Each `with` around this.
@@ -319,6 +332,8 @@ impl<'db> Checker<'db> {
                 ..Known::default()
             },
             loops: Vec::new(),
+            holes: Vec::new(),
+            in_lambdas: Vec::new(),
             memory: None,
             entered: Vec::new(),
             errors: Vec::new(),
@@ -326,7 +341,11 @@ impl<'db> Checker<'db> {
         }
     }
 
-    fn finish<T>(self, make: impl FnOnce(Vec<Var<'db>>) -> T) -> Checked<T> {
+    fn finish<T>(mut self, make: impl FnOnce(Vec<Var<'db>>) -> T) -> Checked<T> {
+        for var in self.in_lambdas {
+            self.vars[var].ty = Ty::None;
+            self.vars[var].kind = VarKind::Local;
+        }
         Checked {
             found: (!self.broken).then(|| make(self.vars)),
             errors: self.errors,
@@ -399,7 +418,7 @@ impl<'db> Checker<'db> {
             return self.error(e.range(), "a constant needs a value");
         }
         // Each use has variables of its own.
-        if !self.vars.is_empty() {
+        if self.vars.len() > self.in_lambdas.len() {
             return self.error(
                 e.range(),
                 "an f-string cannot be a part of a constant or a default",

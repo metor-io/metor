@@ -313,10 +313,21 @@ impl<'db> Checker<'db> {
         {
             return Expr::new(ty, span, ExprKind::Int(-value));
         }
-        if let Some(call) = self.call_unary(e.op.as_str(), &inner, span) {
+        if self.is_wrapper(ty) && !self.has_unary(e.op.as_str(), &inner, span) {
+            let before = self.lifted();
+            let inner = self.lift(inner);
+            let result = self.unary_of(e.op, inner, span);
+            return self.applied(before, e.op.as_str(), result);
+        }
+        self.unary_of(e.op, inner, span)
+    }
+
+    fn unary_of(&mut self, op: ast::UnaryOp, inner: Expr<'db>, span: Span) -> Expr<'db> {
+        let ty = inner.ty;
+        if let Some(call) = self.call_unary(op.as_str(), &inner, span) {
             return call;
         }
-        match e.op {
+        match op {
             ast::UnaryOp::Invert if ty == Ty::Bool => {
                 self.error(span, "`~` is for integers; write `not`")
             }
@@ -348,6 +359,13 @@ impl<'db> Checker<'db> {
         let symbol = op.as_str();
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return self.already_reported(span);
+        }
+        let takes_one = self.is_wrapper(left.ty) || self.is_wrapper(right.ty);
+        if takes_one && !self.has_binary(symbol, &left, &right, span) {
+            let before = self.lifted();
+            let [left, right] = [left, right].map(|side| self.lift(side));
+            let result = self.binary(op, left, right, span);
+            return self.applied(before, symbol, result);
         }
         if let Some(call) = self.call_binary(symbol, &left, &right, span) {
             return call;
@@ -408,6 +426,18 @@ impl<'db> Checker<'db> {
         self.already_reported(span)
     }
 
+    /// Whether a comparison is of what is in a wrapper, and not of wrappers.
+    fn has_to_lift(&mut self, first: &Expr<'db>, links: &[(CompareOp, Expr<'db>)]) -> bool {
+        let mut all = std::iter::once(first).chain(links.iter().map(|(_, e)| e));
+        if !all.any(|e| self.is_wrapper(e.ty)) {
+            return false;
+        }
+        let ty = first.ty;
+        let is_order = links.iter().any(|(op, _)| op.is_order());
+        let is_same = links.iter().all(|(_, e)| self.fits(ty, e.ty));
+        is_order || !is_same || !self.known_ty(ty).has_equality(self.db)
+    }
+
     pub(super) fn compare(
         &mut self,
         mut first: Expr<'db>,
@@ -422,6 +452,17 @@ impl<'db> Checker<'db> {
                 }
                 _ => {}
             }
+        }
+        if self.has_to_lift(&first, &links) {
+            let before = self.lifted();
+            let first = self.lift(first);
+            let links: Vec<_> = links
+                .into_iter()
+                .map(|(op, e)| (op, self.lift(e)))
+                .collect();
+            let name = links[0].0.symbol();
+            let result = self.compare(first, links, span);
+            return self.applied(before, name, result);
         }
         let mut ty = first.ty;
         for (_, other) in &links {

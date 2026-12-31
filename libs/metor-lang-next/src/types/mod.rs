@@ -18,7 +18,7 @@ pub(crate) use classes::{
     Field, Size, class, class_contents, class_errors, class_grows, field_default, field_offset,
     init, is_recursive, size, tag_offset,
 };
-pub(crate) use functions::{CALL, as_value};
+pub(crate) use functions::{APPLY, CALL, RETURNS_SLICE, as_value};
 pub(crate) use generic::{
     Bound, Const, Instance, Needs, TypeParam, grows, type_params, written_type_params,
 };

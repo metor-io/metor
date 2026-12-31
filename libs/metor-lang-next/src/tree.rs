@@ -41,6 +41,18 @@ pub(crate) enum CompareOp {
 }
 
 impl CompareOp {
+    /// How source writes it.
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "==",
+            CompareOp::Ne => "!=",
+            CompareOp::Lt => "<",
+            CompareOp::Le => "<=",
+            CompareOp::Gt => ">",
+            CompareOp::Ge => ">=",
+        }
+    }
+
     /// Whether it needs one value to be less than another.
     pub(crate) fn is_order(self) -> bool {
         !matches!(self, CompareOp::Eq | CompareOp::Ne)
@@ -183,10 +195,36 @@ pub(crate) enum ExprKind<'db> {
     If(Box<[Expr<'db>; 3]>),
     /// The member of an enum that has this number, or `None`.
     Member(Box<Expr<'db>>),
+    /// A function that the checker makes of something in this one. That becomes a
+    /// [`Make`](Self::Make) once all types are known.
+    Lambda(Box<Lambda<'db>>),
     /// Converts a number, an enum, or a `bool` as Rust's `as` does.
     Convert(Box<Expr<'db>>),
     /// Reported already. No body that has one is lowered.
     Error,
+}
+
+/// What a function is made of.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub(crate) struct Lambda<'db> {
+    /// How errors name it.
+    pub name: Name,
+    pub params: Vec<VarId>,
+    /// What it keeps, each with the variable that stands for it in `body`.
+    pub captures: Vec<(VarId, Expr<'db>)>,
+    pub body: Expr<'db>,
+}
+
+/// A function that the checker made. Its variables are its parameters, and then its
+/// fields, which are what it keeps.
+#[derive(Clone, Debug, PartialEq, SalsaValue)]
+pub(crate) struct Made<'db> {
+    /// The type parameters of the function that it is in, which are its own too.
+    pub scope: Vec<Ty<'db>>,
+    pub params: Vec<Ty<'db>>,
+    pub fields: Vec<Ty<'db>>,
+    pub returns: Ty<'db>,
+    pub body: Expr<'db>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SalsaValue)]
@@ -304,7 +342,8 @@ impl<'db> Expr<'db> {
         Expr { ty, span, kind }
     }
 
-    /// The parts of it, in the order that they run in.
+    /// The parts of it, in the order that they run in. Those of a function that it makes
+    /// do not run here.
     pub(crate) fn parts(&self) -> SmallVec<[&Expr<'db>; 3]> {
         match &self.kind {
             ExprKind::Int(_)
@@ -338,6 +377,7 @@ impl<'db> Expr<'db> {
                 std::iter::once(&**first).chain(rest).collect()
             }
             ExprKind::If(parts) => parts.iter().collect(),
+            ExprKind::Lambda(lambda) => lambda.captures.iter().map(|(_, e)| e).collect(),
             ExprKind::Let(names, last) => {
                 let names = names.iter().map(|(_, e)| e);
                 names.chain([&**last]).collect()
@@ -381,6 +421,7 @@ impl<'db> Expr<'db> {
                 std::iter::once(&mut **first).chain(rest).collect()
             }
             ExprKind::If(parts) => parts.iter_mut().collect(),
+            ExprKind::Lambda(lambda) => lambda.captures.iter_mut().map(|(_, e)| e).collect(),
             ExprKind::Let(names, last) => {
                 let names = names.iter_mut().map(|(_, e)| e);
                 names.chain([&mut **last]).collect()
@@ -493,8 +534,8 @@ fn concrete_call<'db>(
     if callee == declared {
         return (callee, args);
     }
-    // A function has no `self`, and there is nothing in one that is a value.
-    if callee.def(db).method(db).is_none() {
+    // A function has no `self`, and there is nothing in one, unless the checker made it.
+    if callee.def(db).method(db).is_none() && !signature(db, callee.def(db)).has_self {
         args.retain(|(param, _)| *param != 0);
         for (param, _) in &mut args {
             *param -= 1;

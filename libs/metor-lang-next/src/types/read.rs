@@ -67,6 +67,24 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
         external: None,
         errors: Vec::new(),
     };
+    if let Some(made) = def.made(db) {
+        let param = |name, ty| Param {
+            name,
+            ty,
+            mode: Mode::Read,
+            has_default: false,
+            positional_only: true,
+            keyword_only: false,
+        };
+        let own = Ty::Class(Instance::own(db, def));
+        let params = made.params.iter().enumerate();
+        let params = params.map(|(i, ty)| param(Name::from(format!("x{i}")), *ty));
+        let own = param(Name::new_static("self"), own);
+        signature.params = std::iter::once(own).chain(params).collect();
+        signature.has_self = true;
+        signature.returns = made.returns;
+        return signature;
+    }
     let Some(f) = def.function(db) else {
         return signature;
     };

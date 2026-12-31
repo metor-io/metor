@@ -1,6 +1,6 @@
 # Wrappers: classes that ordinary code works on
 
-Status: agreed 2026-12-31, and not built. The `Fn` that it needs is.
+Status: agreed 2026-12-31. `__apply__` is built in `metor-lang-next`. The protocols for `math`, `Real`, and units are not.
 
 A wrapper is a class around a `T` on which code for a `T` still works: a value that may be invalid, a number with a unit, a number with its derivative. [Signals](signals.md) are apart from this, see the end.
 
@@ -23,11 +23,13 @@ class Checked[T]:
     value: T
     is_valid: bool
 
+    @overload
     def __apply__[R](self, f: Fn[[T], R]) -> Checked[R]:
         return Checked(f(self.value), self.is_valid)
 
-    def __both__[U](self, o: Checked[U]) -> Checked[tuple[T, U]]:
-        return Checked((self.value, o.value), self.is_valid and o.is_valid)
+    @overload
+    def __apply__[U, R](self, f: Fn[[T, U], R], other: Checked[U]) -> Checked[R]:
+        return Checked(f(self.value, other.value), self.is_valid and other.is_valid)
 ```
 
 | Written | `f` |
@@ -35,12 +37,16 @@ class Checked[T]:
 | `sqrt(x)` | `sqrt` |
 | `x + 1.0` | adds `1.0`. What is not wrapped is part of `f` |
 | `x.rate` | reads the field |
-| `x * y`, both wrapped | multiplies the two in the tuple that `__both__` gives. Without a `__both__`, an error |
+| `x * y`, both wrapped | multiplies its two arguments, with `y` as the `other`. Without a version for two values, an error |
+| `f(x, y, z)`, all wrapped | first one that makes a tuple of `x` and `y`, then one that runs `f` on that and `z` |
 
 - **It happens by itself.** ty does not know of it, and reports `x + 1.0` for the classes of a user. We accept that.
 - **What the class has comes first.** `x.is_valid` is its own field.
 - **Nothing that changes an argument is applied.** A `mut[T]` needs the value itself.
 - **`if`, `and`, and `while` are not applied.** They need a `bool`, and a `Checked[bool]` is none.
+- **What is not wrapped runs first, and once.** It then has to be `Copy`, since `f` could be called many times.
+- **`f` cannot return a `Slice`**, as for any `Fn`.
+- **A wrapper in a wrapper works.** The inner one runs what is applied, and the outer one runs that.
 - **Two different wrappers in one operation are an error**, since either could be the outer one.
 
 ## What the default gets wrong
@@ -114,14 +120,17 @@ This runs today, with named methods in place of operators and a class in place o
 
 | | |
 |---|---|
-| Fields and operators as an `f` | A function works as one already |
 | Operators of a `T` with a bound | Today a `T` has to list number types |
 | `f64` having a protocol | `@impl` in the prelude, see [rewrite.md](rewrite.md) |
 | `Metre + M` in a type | Only for units |
 
 `Real` takes plain numbers as `f64`, so an `f32` is no `Real` at first.
 
-**Cost.** A class is always in memory, so adding numbers that have a unit takes 11 ns in wasmi, and 4 ns without. LLVM should remove that, which is not measured. For WASM, small `Copy` classes would have to be in local variables.
+**Cost.** Two operations on a `Checked[f64]` in a loop take 25 ns in wasmi, 17 ns if source writes out what `__apply__` does, and 8 ns with two variables in place of the class. A class is always in memory, so adding numbers that have a unit takes 11 ns in wasmi, and 4 ns without. LLVM should remove that, which is not measured. For WASM, small `Copy` classes would have to be in local variables.
+
+## The compiler
+
+`check/apply.rs` has all of it. What finds that it cannot take a wrapper checks the same thing again with a variable for what is inside. The result becomes the body of a function, whose type is a class with what it takes along as fields. It is passed to `__apply__` as any function is, so nothing after `check` knows of wrappers. A `lambda` could be made in the same way.
 
 ## Signals
 

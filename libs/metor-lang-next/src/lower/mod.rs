@@ -32,8 +32,10 @@ fn replaced<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<tree:
 #[salsa::tracked]
 pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Function<'db>> {
     let (def, types) = (instance.def(db), instance.types(db));
-    def.function(db)
-        .filter(|_| def.kind(db) != DefKind::Signal)?;
+    let has_code = def.function(db).is_some() && def.kind(db) != DefKind::Signal;
+    if !has_code && def.made(db).is_none() {
+        return None;
+    }
     let body = match types.is_empty() {
         true => check::body(db, def).found.as_ref()?,
         false => replaced(db, instance).as_ref()?,

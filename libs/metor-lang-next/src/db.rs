@@ -9,6 +9,7 @@ use salsa::{Database, SalsaValue};
 use smallvec::{SmallVec, smallvec};
 
 use crate::syntax::{self, Error, Span, name_of};
+use crate::tree::Made;
 use crate::types::signature;
 
 /// One module's source.
@@ -74,6 +75,10 @@ pub(crate) struct Def<'db> {
     #[tracked]
     #[returns(ref)]
     pub(crate) tree: ast::Stmt,
+    /// What it is, if the checker made it, and no source.
+    #[tracked]
+    #[returns(as_ref)]
+    pub(crate) made: Option<Made<'db>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -96,6 +101,22 @@ pub(crate) enum DefKind {
 }
 
 impl<'db> Def<'db> {
+    /// A function that the checker made for what is at `span`.
+    pub(crate) fn of_made(
+        db: &'db dyn Database,
+        file: SourceFile,
+        name: Name,
+        span: Span,
+        made: Made<'db>,
+    ) -> Self {
+        let tree = ast::StmtPass {
+            range: span,
+            node_index: ast::AtomicNodeIndex::NONE,
+        };
+        let kind = DefKind::Function;
+        Def::new(db, file, name, kind, None, span, tree.into(), Some(made))
+    }
+
     /// The syntax of a function or a method.
     pub(crate) fn function(self, db: &'db dyn Database) -> Option<&'db ast::StmtFunctionDef> {
         self.tree(db).as_function_def_stmt()
@@ -233,7 +254,7 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
             }
         };
         last.insert(name.clone(), version);
-        let def = Def::new(db, file, name, kind, version, at, tree);
+        let def = Def::new(db, file, name, kind, version, at, tree, None);
         items.defs.push(def);
     }
     let defs = items.defs.iter();

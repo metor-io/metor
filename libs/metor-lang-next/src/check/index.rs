@@ -11,7 +11,7 @@ use crate::syntax::Span;
 use crate::tree::Stmt;
 use crate::types::{Instance, conforms, signature};
 
-const READ: &str = "__getitem__";
+pub(super) const READ: &str = "__getitem__";
 const CHANGE: &str = "__getitem_mut__";
 /// The method that `x in xs` calls.
 pub(super) const CONTAINS: &str = "__contains__";

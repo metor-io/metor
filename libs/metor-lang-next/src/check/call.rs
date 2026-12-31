@@ -10,7 +10,7 @@ use super::index::SET_SLICE;
 use super::{Checked, Checker, Expr, ExprKind, Ty, default, written_default};
 use crate::db::{Def, DefKind, method_name, prelude, resolve};
 use crate::syntax::{Span, name_of};
-use crate::types::{CALL, Instance, Mode, Param, class, init, signature};
+use crate::types::{CALL, Instance, Mode, Param, class, init, signature, type_params};
 
 /// An argument, as source writes it.
 pub(super) struct Arg<'a> {
@@ -39,6 +39,16 @@ pub(super) fn args(call: &ast::ExprCall) -> impl Iterator<Item = Arg<'_>> {
 
 impl<'db> Checker<'db> {
     pub(super) fn call(&mut self, call: &ast::ExprCall) -> Expr<'db> {
+        let before = self.lifted();
+        let result = self.call_once(call);
+        let name = match split_type_args(&call.func).0 {
+            ast::Expr::Attribute(func) => func.attr.as_str(),
+            func => name_of(func).unwrap_or("this"),
+        };
+        self.applied(before, name, result)
+    }
+
+    fn call_once(&mut self, call: &ast::ExprCall) -> Expr<'db> {
         let (func, type_args) = split_type_args(&call.func);
         let at = func.range();
         if name_of(func).is_some_and(|name| self.var(name).is_some()) {
@@ -216,7 +226,10 @@ impl<'db> Checker<'db> {
         {
             return self.call_number(ty, func, call);
         }
-        let receiver = self.expr(&func.value);
+        let mut receiver = self.expr(&func.value);
+        while self.is_wrapper(receiver.ty) && !self.has_member(receiver.ty, name) {
+            receiver = self.lift(receiver);
+        }
         let ty = self.known_ty(receiver.ty);
         let Some(callee) = self.method_of(ty, name, span) else {
             let value = self.field(receiver, name, func.range);
@@ -290,7 +303,8 @@ impl<'db> Checker<'db> {
         if let (Some(receiver), Some(param)) = (receiver, params.first()) {
             all.push((0, self.pass(receiver, param, def.called(self.db))));
         }
-        self.bind(def, params, first, call, given, &mut all);
+        let of = (def, callee.types(self.db));
+        self.bind(of, params, first, call, given, &mut all);
         self.connect(def, callee.types(self.db), call.range);
         match self.known_ty(sig.returns) {
             Ty::Error => self.already_reported(call.range),
@@ -325,7 +339,7 @@ impl<'db> Checker<'db> {
                 return self.already_reported(span);
             };
             let params = self.replaced(&signature(self.db, init).params, types);
-            self.bind(init, &params, 1, call, given, &mut all);
+            self.bind((init, types), &params, 1, call, given, &mut all);
             self.connect(init, types, span);
             let init = Instance::new(self.db, init, types.to_vec());
             return Expr::new(ty, span, ExprKind::Call(init, all));
@@ -347,7 +361,14 @@ impl<'db> Checker<'db> {
             keyword_only: false,
         });
         let fields: Vec<_> = fields.collect();
-        self.bind(def, &fields, 0, call, Vec::new(), &mut all);
+        self.bind(
+            (def, of.types(self.db)),
+            &fields,
+            0,
+            call,
+            Vec::new(),
+            &mut all,
+        );
         self.connect(def, of.types(self.db), span);
         Expr::new(ty, span, ExprKind::Make(all))
     }
@@ -381,7 +402,7 @@ impl<'db> Checker<'db> {
     /// already, which is all or none.
     fn bind(
         &mut self,
-        def: Def<'db>,
+        (def, types): (Def<'db>, &[Ty<'db>]),
         params: &[Param<'db>],
         first: usize,
         call: &ast::ExprCall,
@@ -408,6 +429,10 @@ impl<'db> Checker<'db> {
                         (None, Mode::Change) => self.expr(arg.value),
                         _ => self.wanted(arg.value, self.known_ty(param.ty)),
                     };
+                    let mut value = value;
+                    while self.has_to_lift_arg(&value, param, def, types) {
+                        value = self.lift(value);
+                    }
                     all.push((i, self.pass(value, param, def.called(self.db))));
                 }
                 Err(message) => {
@@ -445,6 +470,39 @@ impl<'db> Checker<'db> {
         }
     }
 
+    /// Whether a parameter only takes what is in the wrapper that `value` is.
+    fn has_to_lift_arg(
+        &mut self,
+        value: &Expr<'db>,
+        param: &Param<'db>,
+        def: Def<'db>,
+        types: &[Ty<'db>],
+    ) -> bool {
+        if param.mode == Mode::Change || !self.is_wrapper(value.ty) {
+            return false;
+        }
+        // A `T` can be anything that has what it needs.
+        let own = type_params(self.db, def).iter().zip(types);
+        let own = own.filter(|(_, ty)| **ty == param.ty).map(|(own, _)| *own);
+        let own = own.collect::<Vec<_>>();
+        !self.attempt(|checker| {
+            let ty = checker.settled(value.ty);
+            checker.fits(param.ty, value.ty)
+                && own
+                    .iter()
+                    .all(|own| own.unfit(checker.db, ty, types).is_none())
+        })
+    }
+
+    /// Whether a class has a method or a field of this name.
+    pub(super) fn has_member(&self, ty: Ty<'db>, name: &str) -> bool {
+        let Ty::Class(of) = self.known_ty(ty) else {
+            return false;
+        };
+        let def = of.def(self.db);
+        method(self.db, def, name).is_some() || class(self.db, def).field(name).is_some()
+    }
+
     /// Makes `value` what a parameter of `callee` takes.
     pub(super) fn pass(&mut self, value: Expr<'db>, param: &Param<'db>, callee: &str) -> Expr<'db> {
         if param.mode != Mode::Change {
@@ -475,7 +533,10 @@ impl<'db> Checker<'db> {
     /// Checks `i32(x)`.
     fn convert(&mut self, e: &ast::Expr, ty: Ty<'db>, span: Span) -> Expr<'db> {
         let is_float = matches!(ty, Ty::Float(_));
-        let value = self.expr(e);
+        let mut value = self.expr(e);
+        while self.is_wrapper(value.ty) {
+            value = self.lift(value);
+        }
         if is_literal(e) && self.unify(value.ty, ty, span).is_some() {
             return value;
         }

@@ -99,6 +99,9 @@ pub fn written_type_params<'db>(
     db: &'db dyn Database,
     def: Def<'db>,
 ) -> (Vec<Ty<'db>>, Vec<Error>) {
+    if let Some(made) = def.made(db) {
+        return (made.scope.clone(), Vec::new());
+    }
     let mut reader = Reader::new(db, def.file(db));
     let written = match def.tree(db) {
         ast::Stmt::FunctionDef(f) => f.type_params.as_deref(),

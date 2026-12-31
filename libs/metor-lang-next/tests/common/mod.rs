@@ -259,8 +259,11 @@ pub fn is_marked_right(head: &str, source: &str) -> bool {
 }
 
 /// Writes `source`, which has nothing wrong with it, to where `typeshed/check.sh`
-/// has ty check it.
+/// has ty check it. That does not know what an `__apply__` allows.
 pub fn save(source: &str) {
+    if source.contains("__apply__") {
+        return;
+    }
     if let Ok(dir) = std::env::var("METOR_ACCEPTED") {
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);

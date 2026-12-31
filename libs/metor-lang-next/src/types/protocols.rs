@@ -12,7 +12,7 @@ use ruff_text_size::Ranged;
 use salsa::Database;
 use smallvec::SmallVec;
 
-use super::functions::{CALL, lends_to};
+use super::functions::{APPLY, CALL, lends_to};
 use super::generic::show_all;
 use super::read::{Param, Reader, Signature, signature};
 use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
@@ -296,7 +296,7 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     }
     let named = &class(db, def).protocols;
     let own = methods_in(db, def)
-        .filter(|(_, name)| name.starts_with("__") && !["__init__", CALL].contains(name));
+        .filter(|(_, name)| name.starts_with("__") && !["__init__", CALL, APPLY].contains(name));
     let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| [EQUALITY, SHOW].contains(name));
     let (contexts, own) = own
         .into_iter()

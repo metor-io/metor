@@ -26,12 +26,15 @@ use crate::syntax::name_of;
 /// The method that `f(x)` calls, if `f` is a value.
 pub(crate) const CALL: &str = "__call__";
 
+/// The method that runs a function on what is inside a wrapper.
+pub(crate) const APPLY: &str = "__apply__";
+
 /// The protocol for what only reads itself, and the one for what can change itself.
 const FN: &str = "Fn";
 const FN_MUT: &str = "FnMut";
 
 /// A caller only sees the `R` of a `Fn[[T], R]`, so nothing would say what that borrows.
-pub(super) const RETURNS_SLICE: &str =
+pub(crate) const RETURNS_SLICE: &str =
     "what is called here cannot return a `Slice`, as nothing would say what that borrows";
 
 impl<'db> Reader<'db> {
@@ -205,8 +208,10 @@ impl<'db> Instance<'db> {
             return false;
         };
         let sig = self.signature(db);
-        let mut both = sig.params.iter().zip(params);
-        sig.params.len() == params.len()
+        // One that the checker made has a `self`.
+        let takes = &sig.params[usize::from(sig.has_self)..];
+        let mut both = takes.iter().zip(params);
+        takes.len() == params.len()
             && sig.returns == returns
             && sig.lends.is_none()
             && both.all(|(param, wanted)| {

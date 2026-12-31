@@ -64,6 +64,16 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
         class.errors.extend_from_slice(errors);
         return class;
     }
+    if let Some(made) = def.made(db) {
+        let fields = made.fields.iter().enumerate();
+        let fields = fields.map(|(i, ty)| Field {
+            name: Name::from(format!("{i}")),
+            ty: *ty,
+            has_default: false,
+        });
+        class.fields = fields.collect();
+        return class;
+    }
     let ast::Stmt::ClassDef(written) = def.tree(db) else {
         return class;
     };

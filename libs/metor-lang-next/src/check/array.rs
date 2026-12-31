@@ -182,7 +182,10 @@ impl<'db> Checker<'db> {
 
     /// Checks `len(e)`.
     pub(super) fn len(&mut self, e: &ast::Expr, span: Span) -> Expr<'db> {
-        let value = self.expr(e);
+        let mut value = self.expr(e);
+        while self.is_wrapper(value.ty) && !self.has_member(value.ty, "__len__") {
+            value = self.lift(value);
+        }
         if matches!(value.ty, Ty::Array(_)) && value.has_call(self.db) {
             // Its value is known, so nothing would call that.
             let message = "give this a name first, so that `len` calls nothing";

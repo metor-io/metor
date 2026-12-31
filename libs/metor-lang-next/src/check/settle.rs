@@ -138,7 +138,13 @@ impl<'db> Checker<'db> {
     /// Settles the types in an expression, and works out what is known already.
     pub(super) fn settle(&mut self, e: &mut Expr<'db>) {
         match (&mut e.kind, e.ty) {
+            (ExprKind::Lambda(_), _) => return self.settle_lambda(e),
             (ExprKind::Call(callee, args), _) => {
+                // What is called depends on which function this is.
+                let lambdas = args.iter_mut().map(|(_, arg)| arg);
+                for arg in lambdas.filter(|arg| matches!(arg.kind, ExprKind::Lambda(_))) {
+                    self.settle_lambda(arg);
+                }
                 *callee = self.settle_callee(*callee, args, e.span);
             }
             (ExprKind::Make(args), Ty::Class(of)) => {

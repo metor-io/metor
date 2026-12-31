@@ -491,6 +491,10 @@ Not there yet: `lambda`, functions inside functions, methods and functions with 
 
 Built 2026-12-31, without loops. [Signals](signals.md) has the design. For the compiler, one is a class that source does not write: `db` splits the function into an `__init__` and a `__call__`, and `check` finds the fields when it checks the body. So lowering, the borrow check, layout, and hosts have nothing about signals.
 
+### Wrappers: `__apply__`
+
+Built 2026-12-31. What works on a `T` also works on a class with an `__apply__`, which says how to run a function on what is inside. [Wrappers](wrappers.md) has the design. `x + 1.0` becomes a call of `__apply__` with a function that the checker makes. That function is a value with fields, here the `1.0`.
+
 ### `with`
 
 Built 2026-12-31. Any class with these two methods can be in a `with`, and so can a `T` whose protocol has them:

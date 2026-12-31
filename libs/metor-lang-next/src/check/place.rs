@@ -4,6 +4,7 @@
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
+use super::index::READ;
 use super::{Checker, Expr, ExprKind, Mode, Ty, VarId, VarKind, class};
 use crate::db::{Def, DefKind, SourceFile, member, module, named, resolve};
 use crate::syntax::{Span, literal_int, name_of};
@@ -99,6 +100,12 @@ impl<'db> Checker<'db> {
             return self.no_attribute(base.ty, name, span);
         }
         let class = class(self.db, def);
+        if class.field(name).is_none() && self.is_wrapper(base.ty) {
+            let before = self.lifted();
+            let base = self.lift(base);
+            let result = self.field(base, name, span);
+            return self.applied(before, name, result);
+        }
         let Some(field) = class.field(name) else {
             return self.no_attribute(base.ty, name, span);
         };
@@ -112,7 +119,17 @@ impl<'db> Checker<'db> {
     /// Checks `base[index]`.
     pub(super) fn index(&mut self, base: &ast::Expr, index: &ast::Expr, span: Span) -> Expr<'db> {
         let base = self.expr(base);
+        self.index_of(base, index, span)
+    }
+
+    fn index_of(&mut self, base: Expr<'db>, index: &ast::Expr, span: Span) -> Expr<'db> {
         let ty = self.known_ty(base.ty);
+        if self.is_wrapper(ty) && !self.has_member(ty, READ) {
+            let before = self.lifted();
+            let base = self.lift(base);
+            let result = self.index_of(base, index, span);
+            return self.applied(before, "[]", result);
+        }
         let of = match ty {
             Ty::Tuple(of) => of,
             Ty::Error => return self.already_reported(span),
@@ -201,6 +218,9 @@ impl<'db> Checker<'db> {
             }
             _ => return Some("this cannot be assigned".into()),
         };
+        if self.is_inside(var) {
+            return Some("what is in a wrapper is read-only".into());
+        }
         let name = self.vars[var].name.as_deref().unwrap_or("this");
         if self.known.copied.contains(&var) {
             if let VarKind::Param(_) = self.vars[var].kind {
