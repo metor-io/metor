@@ -118,10 +118,17 @@ impl Default for Compiler {
 
 impl Compiler {
     pub(crate) fn from_db(db: Db) -> Self {
-        let prelude = SourceFile::builder("prelude".into(), include_str!("prelude.py").into());
-        let prelude = prelude.durability(Durability::HIGH).new(&db);
-        let _ = Project::builder(Vec::new(), prelude)
+        let library = [
+            ("prelude", include_str!("prelude.py")),
+            ("math", include_str!("math.py")),
+        ];
+        let library = library.map(|(name, text)| {
+            let file = SourceFile::builder(name.into(), text.into());
+            file.durability(Durability::HIGH).new(&db)
+        });
+        let _ = Project::builder(Vec::new(), library[0], library.into())
             .prelude_durability(Durability::HIGH)
+            .library_durability(Durability::HIGH)
             .new(&db);
         Compiler { db }
     }
@@ -133,7 +140,8 @@ impl Compiler {
     /// Adds the module `name`, or replaces its source.
     pub fn set_file(&mut self, name: &str, text: impl Into<String>) {
         let text = text.into();
-        if let Some(file) = Project::find(&self.db, name) {
+        let mut files = self.files().iter().copied();
+        if let Some(file) = files.find(|file| file.name(&self.db) == name) {
             if file.text(&self.db) != text {
                 file.set_text(&mut self.db).to(text);
             }

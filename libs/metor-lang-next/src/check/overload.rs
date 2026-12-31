@@ -213,22 +213,12 @@ impl<'db> Checker<'db> {
         let (_, of_left, of_right) = BINARY.iter().find(|(op, ..)| *op == symbol)?;
         let mut takes = Vec::new();
         for (name, own, other) in [(of_left, left, right), (of_right, right, left)] {
-            let ty = self.known_ty(own.ty);
-            if !ty.has_methods(self.db) {
-                continue;
-            }
-            let Some(of) = self.method_of(ty, name, span) else {
+            let Some((of, all)) = self.operators(own, name, 2, span) else {
                 continue;
             };
-            let all: Vec<_> = of.def(self.db).versions(self.db).into_vec();
-            // The rest are errors where they are defined.
-            let all = all
-                .into_iter()
-                .filter(|method| signature(self.db, *method).params.len() == 2);
-            let all: Vec<_> = all.map(|method| (method, vec![1])).collect();
-            let found = self.pick(all.clone(), of.types(self.db), vec![other.ty]);
+            let found = self.pick(all.clone(), of.types(self.db), vec![own.ty, other.ty]);
             match found[..] {
-                [] => takes.push((ty, self.right_types(&all, of))),
+                [] => takes.push((own.ty, self.right_types(&all, of, own.ty))),
                 [(method, _)] => {
                     let types = self.type_args(method, of.types(self.db), None);
                     let method = Instance::new(self.db, method, types);
@@ -240,34 +230,71 @@ impl<'db> Checker<'db> {
                     return Some(self.operate(method, args, span));
                 }
                 _ => {
-                    let types = self.right_types(&found, of);
+                    let types = self.right_types(&found, of, own.ty);
                     let message = format!("this could be {types}; write which type it is");
                     return Some(self.error(other.span, message));
                 }
             }
         }
+        // An array of anything but numbers has none.
+        takes.retain(|(_, takes)| !takes.is_empty());
         if takes.is_empty() {
             return None;
         }
         let [a, b] = [left, right].map(|side| self.known_ty(side.ty).show(self.db));
         let mut message = format!("`{symbol}` does not work on `{a}` and `{b}`");
         for (ty, takes) in takes {
-            message += &format!("; the other side of `{}` can be {takes}", ty.show(self.db));
+            let ty = self.known_ty(ty).show(self.db);
+            message += &format!("; the other side of `{ty}` can be {takes}");
         }
         Some(self.error(span, message))
     }
 
-    /// What each of these methods of `of` takes besides `self`.
-    fn right_types(&self, all: &[Candidate<'db>], of: Instance<'db>) -> String {
-        let mut types = Vec::with_capacity(all.len());
-        for (method, _) in all {
-            let ty = signature(self.db, *method).params[1].ty;
-            // Its own type parameters stay as they are.
-            let mut own = type_params(self.db, *method).to_vec();
-            own[..of.types(self.db).len()].copy_from_slice(of.types(self.db));
-            types.push(format!("`{}`", ty.replace(self.db, &own).show(self.db)));
+    /// The versions of what the class of `own` has for an operator on this many `sides`.
+    fn operators(
+        &mut self,
+        own: &Expr<'db>,
+        name: &str,
+        sides: usize,
+        span: Span,
+    ) -> Option<(Instance<'db>, Vec<Candidate<'db>>)> {
+        let ty = self.known_ty(own.ty);
+        if !ty.has_methods(self.db) {
+            return None;
         }
-        types.join(" or ")
+        let of = self.method_of(ty, name, span)?;
+        let all = of.def(self.db).versions(self.db).into_iter();
+        // The rest are errors where they are defined.
+        let all = all.filter(|method| signature(self.db, *method).params.len() == sides);
+        Some((
+            of,
+            all.map(|method| (method, (0..sides).collect())).collect(),
+        ))
+    }
+
+    /// What each of these methods of `of` takes besides a `self` that is an `own`.
+    fn right_types(&mut self, all: &[Candidate<'db>], of: Instance<'db>, own: Ty<'db>) -> String {
+        let mut shown = Vec::with_capacity(all.len());
+        for (method, _) in all {
+            shown.extend(self.attempt(|checker| {
+                let db = checker.db;
+                let params = &signature(db, *method).params;
+                let mut types = checker.type_args(*method, of.types(db), None);
+                checker.unify(params[0].ty.replace(db, &types), own, Span::default())?;
+                let own = type_params(db, *method);
+                if !checker.in_bounds(own, &types) {
+                    return None;
+                }
+                for (ty, param) in types.iter_mut().zip(own) {
+                    *ty = match checker.known_ty(*ty) {
+                        Ty::Unknown { .. } => *param,
+                        ty => ty,
+                    };
+                }
+                Some(format!("`{}`", params[1].ty.replace(db, &types).show(db)))
+            }));
+        }
+        shown.join(" or ")
     }
 
     /// Checks `-x` and the like, if `x` has a method for that.
@@ -277,12 +304,12 @@ impl<'db> Checker<'db> {
         x: &Expr<'db>,
         span: Span,
     ) -> Option<Expr<'db>> {
-        let ty = self.known_ty(x.ty);
         let (_, name) = UNARY.iter().find(|(op, _)| *op == symbol)?;
-        if !ty.has_methods(self.db) {
-            return None;
-        }
-        let method = self.method_of(ty, name, span)?;
+        let (of, all) = self.operators(x, name, 1, span)?;
+        let found = self.pick(all, of.types(self.db), vec![x.ty]);
+        let (method, _) = found.first()?;
+        let types = self.type_args(*method, of.types(self.db), None);
+        let method = Instance::new(self.db, *method, types);
         Some(self.operate(method, [(0, x.clone())], span))
     }
 
@@ -372,9 +399,9 @@ pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let of_protocol = def
         .method(db)
         .is_some_and(|(class, _)| class.kind(db) == DefKind::Protocol);
-    let is_arithmetic = BINARY
-        .iter()
-        .any(|(_, left, right)| [*left, *right].contains(&name));
+    let mut binary = BINARY.iter();
+    let is_arithmetic = binary.any(|(_, left, right)| [*left, *right].contains(&name))
+        || UNARY.iter().any(|(_, own)| *own == name);
     let message = if of_protocol {
         "a protocol's method cannot have versions yet".into()
     } else if name.starts_with("__") && !is_arithmetic {

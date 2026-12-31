@@ -28,12 +28,22 @@ pub(crate) struct Project {
     /// What every module can use without an import.
     #[returns(copy)]
     pub(crate) prelude: SourceFile,
+    /// The modules that come with the compiler, of which the prelude is one.
+    #[returns(deref)]
+    pub(crate) library: Vec<SourceFile>,
 }
 
 impl Project {
-    pub(crate) fn find(db: &dyn Database, module: &str) -> Option<SourceFile> {
-        let mut files = Project::get(db).files(db).iter().copied();
-        files.find(|file| file.name(db) == module)
+    /// Finds what `file` means by `from module`. A project's own module comes before
+    /// one of the library, but not in the library itself.
+    fn find(db: &dyn Database, file: SourceFile, module: &str) -> Option<SourceFile> {
+        let project = Project::get(db);
+        let own = match project.library(db).contains(&file) {
+            true => &[],
+            false => project.files(db),
+        };
+        let mut all = own.iter().chain(project.library(db)).copied();
+        all.find(|file| file.name(db) == module)
     }
 }
 
@@ -88,10 +98,10 @@ impl<'db> Def<'db> {
         self.tree(db).as_function_def_stmt()
     }
 
-    /// Whether this is a function of the prelude that `@intrinsic` marks, so that
+    /// Whether this is a function of the library that `@intrinsic` marks, so that
     /// lowering makes its body. All else goes by its signature, as for any function.
     pub(crate) fn is_intrinsic(self, db: &'db dyn Database) -> bool {
-        self.file(db) == Project::get(db).prelude(db)
+        Project::get(db).library(db).contains(&self.file(db))
             && self.function(db).is_some_and(|f| {
                 let mut names = f.decorator_list.iter().map(|d| name_of(&d.expression));
                 names.any(|name| name == Some("intrinsic"))
@@ -343,12 +353,13 @@ pub(crate) fn prelude<'db>(db: &'db dyn Database, name: &str) -> Option<Def<'db>
 fn find<'db>(db: &'db dyn Database, file: SourceFile, name: Name) -> Option<Def<'db>> {
     let (mut file, mut name) = (file, name);
     // A chain of imports that is longer than this goes in a circle.
-    for _ in 0..=Project::get(db).files(db).len() {
+    let project = Project::get(db);
+    for _ in 0..project.files(db).len() + project.library(db).len() {
         if let Some(def) = defs(db, file).iter().find(|def| *def.name(db) == name) {
             return Some(*def);
         }
         let (module, original) = imported(db, file, name).as_ref()?;
-        file = Project::find(db, module)?;
+        file = Project::find(db, file, module)?;
         name = original.clone();
     }
     None
@@ -371,7 +382,7 @@ pub fn import_errors(db: &dyn Database, file: SourceFile) -> Vec<Error> {
             format!("`{local}` is imported twice")
         } else if defs.iter().any(|def| def.name(db) == local) {
             format!("`{local}` is both imported and defined here")
-        } else if let Some(target) = Project::find(db, module) {
+        } else if let Some(target) = Project::find(db, file, module) {
             // If it does not parse, that is reported there.
             if !items(db, target).errors.is_empty() || find(db, target, name.clone()).is_some() {
                 continue;

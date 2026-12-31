@@ -5,4 +5,5 @@ types: 3.0-
 _typeshed: 3.0-
 dataclasses: 3.7-
 enum: 3.4-
+math: 3.0-
 ty_extensions: 3.0-

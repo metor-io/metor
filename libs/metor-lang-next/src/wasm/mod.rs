@@ -509,6 +509,10 @@ impl<'db> Emitter<'db> {
                 self.expr(a);
                 self.pick(Type::from(e.ty) == Type::F64, I::F32Neg, I::F64Neg);
             }
+            ExprKind::Sqrt(a) => {
+                self.expr(a);
+                self.pick(Type::from(e.ty) == Type::F64, I::F32Sqrt, I::F64Sqrt);
+            }
             ExprKind::Not(a) => {
                 self.expr(a);
                 self.op(I::I32Eqz);

@@ -1,5 +1,6 @@
 """What ty has to refuse. It also reports a `ty: ignore` that nothing needs."""
 
+from math import sqrt
 from dataclasses import dataclass
 from typing import Literal, Protocol, Self, overload
 
@@ -113,3 +114,10 @@ def operators(q: ref[Turn], by: ref[Gain]) -> None:
     wrong: Turn = q * by  # ty: ignore[invalid-assignment]
     q * 1.5  # ty: ignore[unsupported-operator]
     q + q  # ty: ignore[unsupported-operator]
+
+def math(v: Vec3, w: Array[f64, Literal[2]], m: Mat3, q: Quat[f64]) -> None:
+    v + w  # ty: ignore[unsupported-operator]
+    v @ m  # ty: ignore[unsupported-operator]
+    q + q  # ty: ignore[unsupported-operator]
+    v * q  # ty: ignore[unsupported-operator]
+    root: i32 = sqrt(v[0])  # ty: ignore[invalid-assignment]

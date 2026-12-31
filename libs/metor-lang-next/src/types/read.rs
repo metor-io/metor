@@ -111,7 +111,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
                     DefKind::Protocol => reader.scope[0],
                     _ => Instance::own(db, class).ty(db),
                 };
-                (ty, reader.receiver(written, is_init, span))
+                reader.receiver(ty, written, is_init, span)
             }
             _ => reader.param(name, written, span),
         };
@@ -415,25 +415,36 @@ impl<'db> Reader<'db> {
         (ty, mode)
     }
 
-    /// Reads how a method takes its `self`.
-    fn receiver(&mut self, written: Option<&ast::Expr>, is_init: bool, span: Span) -> Mode {
+    /// Reads how a method takes its `self`, which is an `own`.
+    fn receiver(
+        &mut self,
+        own: Ty<'db>,
+        written: Option<&ast::Expr>,
+        is_init: bool,
+        span: Span,
+    ) -> (Ty<'db>, Mode) {
         if is_init {
             if written.is_some() {
                 let message = "`__init__` always writes to `self`; leave its type out";
                 self.error(span, message);
             }
-            return Mode::Init;
+            return (own, Mode::Init);
         }
         let Some(written) = written else {
-            return Mode::Read;
+            return (own, Mode::Read);
         };
         match mode_around(written).unwrap_or((Mode::Own, written)) {
-            (mode, inner) if name_of(inner) == Some("Self") => mode,
+            (mode, inner) if name_of(inner) == Some("Self") => (own, mode),
+            // Only some arrays have an operator, such as those of numbers. Nothing but
+            // an operator looks at this type.
+            (mode, inner) if self.file == Project::get(self.db).prelude(self.db) => {
+                (self.ty(inner), mode)
+            }
             _ => {
                 let message = "`self` is a `mut[Self]`, a `Self`, or has no type";
                 self.error(span, message);
                 // Rather than report each change to it as well.
-                Mode::Change
+                (own, Mode::Change)
             }
         }
     }
@@ -458,7 +469,9 @@ impl<'db> Reader<'db> {
             let name = name_of(&decorator.expression);
             let called = decorator.expression.as_call_expr();
             let message = match name {
-                Some("intrinsic") if self.file == Project::get(self.db).prelude(self.db) => {
+                Some("intrinsic")
+                    if Project::get(self.db).library(self.db).contains(&self.file) =>
+                {
                     if f.body.iter().all(is_empty) {
                         continue;
                     }

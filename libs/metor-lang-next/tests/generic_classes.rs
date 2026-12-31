@@ -182,10 +182,7 @@ fn one_class_works_for_every_type() {
             "r: Ring[i32, Literal[2]] = Ring(7)\nr.push(1)\nreturn digits(r.all())",
             17,
         ),
-        (
-            "return digits(Ring[i32, Literal[3]].of(n).all())  # ty: ignore[invalid-attribute-access]",
-            555,
-        ),
+        ("return digits(Ring[i32, Literal[3]].of(n).all())", 555),
         (
             "xs = [1, 2, n]\nv = View(xs[:]).rest()\nreturn v.first() * 10 + digits(v.xs)",
             45,

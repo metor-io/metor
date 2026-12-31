@@ -7,9 +7,10 @@
 use salsa::Database;
 
 use crate::lower::lower;
-use crate::mir::{Call, Expr, ExprKind, Function, Local, LocalId, Place, Stmt};
+use crate::mir::{Call, Expr, ExprKind, Function, Home, Local, LocalId, Place, Stmt};
 use crate::syntax::Span;
 use crate::types::Instance;
+use crate::unroll::{size, unroll};
 
 /// The most statements and expressions in a function that is put in place. It has
 /// room for the product of two quaternions, or the index of a `FixedList`.
@@ -22,7 +23,8 @@ pub fn inlined<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Fu
     Some(inline(db, function))
 }
 
-/// Puts small functions in place of the calls in `function`.
+/// Puts small functions in place of the calls in `function`, and then writes out its
+/// short loops, of which there are more then.
 pub(crate) fn inline<'db>(db: &'db dyn Database, function: &Function<'db>) -> Function<'db> {
     let mut inliner = Inliner {
         db,
@@ -30,15 +32,18 @@ pub(crate) fn inline<'db>(db: &'db dyn Database, function: &Function<'db>) -> Fu
         shared: Vec::new(),
         calls: Vec::new(),
     };
-    let body = inliner.block(&function.body);
-    Function {
+    let mut body = inliner.block(&function.body);
+    build_result(&mut body, &inliner.locals);
+    let mut function = Function {
         locals: inliner.locals,
         params: function.params,
         result: function.result,
         init: function.init,
         body,
         calls: inliner.calls,
-    }
+    };
+    unroll(&mut function);
+    function
 }
 
 /// What to put in place of a call of this, unless it has to stay a call. Callers
@@ -63,35 +68,52 @@ fn leads_back<'db>(_: &'db dyn Database, _: salsa::Id, _: Instance<'db>) -> Opti
     None
 }
 
-fn has_return(stmts: &[Stmt<'_>]) -> bool {
-    stmts.iter().any(|stmt| match stmt {
-        Stmt::Return(..) => true,
-        Stmt::If { then, or_else, .. } => has_return(then) || has_return(or_else),
-        Stmt::Loop(body) => has_return(body),
-        _ => false,
+/// If a function builds a variable, only to copy that to its result at the end, this
+/// makes it build the result.
+fn build_result(body: &mut Vec<Stmt<'_>>, locals: &[Local]) {
+    let [
+        before @ ..,
+        Stmt::Copy { to, from, .. },
+        Stmt::Return(None, _),
+    ] = &body[..]
+    else {
+        return;
+    };
+    let is_whole = |place: &Place<'_>| place.fields.is_empty() && place.offset == 0;
+    let (result, built) = (to.local, from.local);
+    let is_own = matches!(locals[built].home, Home::Memory(_));
+    // The pointer to the result comes first, if there is one. A parameter has a name.
+    let is_result = result == 0 && locals[0].name.is_none();
+    if !is_result || !is_whole(to) || !is_whole(from) || !is_own || uses(before, result) {
+        return;
+    }
+    let mut homes: Vec<_> = (0..locals.len()).collect();
+    homes[built] = result;
+    body.truncate(body.len() - 2);
+    renumber(body, &homes);
+}
+
+/// Whether a place in `stmts` is in this local.
+fn uses(stmts: &[Stmt<'_>], local: LocalId) -> bool {
+    fn in_expr(e: &Expr<'_>, local: LocalId) -> bool {
+        let here = match &e.kind {
+            ExprKind::Load(place, _) | ExprKind::Pointer(place, _) => place.local == local,
+            _ => false,
+        };
+        here || e.parts().into_iter().any(|part| in_expr(part, local))
+    }
+    stmts.iter().any(|stmt| {
+        stmt.places().iter().any(|place| place.local == local)
+            || stmt.exprs().iter().any(|e| in_expr(e, local))
+            || stmt.blocks().into_iter().any(|inner| uses(inner, local))
     })
 }
 
-/// How many statements and expressions there are.
-fn size(stmts: &[Stmt<'_>]) -> usize {
-    let sizes = stmts.iter().map(|stmt| match stmt {
-        Stmt::Set(_, value, _) | Stmt::Check(value) | Stmt::Return(Some(value), _) => {
-            expr_size(value)
-        }
-        Stmt::Call { args, .. } => args.iter().map(expr_size).sum(),
-        Stmt::If {
-            test,
-            then,
-            or_else,
-        } => expr_size(test) + size(then) + size(or_else),
-        Stmt::Loop(body) => size(body),
-        _ => 0,
-    });
-    stmts.len() + sizes.sum::<usize>()
-}
-
-fn expr_size(e: &Expr<'_>) -> usize {
-    1 + e.parts().into_iter().map(expr_size).sum::<usize>()
+fn has_return(stmts: &[Stmt<'_>]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Return(..) => true,
+        _ => stmt.blocks().into_iter().any(has_return),
+    })
 }
 
 struct Inliner<'db> {
@@ -229,7 +251,14 @@ fn renumber(stmts: &mut [Stmt<'_>], locals: &[LocalId]) {
             }
             Stmt::Check(value) | Stmt::Return(Some(value), _) => renumber_expr(value, locals),
             Stmt::Null(to) => *to = locals[*to],
-            Stmt::Call { .. } => unreachable!("what is put in place calls nothing"),
+            Stmt::Call { to, args, .. } => {
+                if let Some(to) = to {
+                    *to = locals[*to];
+                }
+                for arg in args {
+                    renumber_expr(arg, locals);
+                }
+            }
             Stmt::If {
                 test,
                 then,
@@ -247,20 +276,12 @@ fn renumber(stmts: &mut [Stmt<'_>], locals: &[LocalId]) {
 
 fn renumber_expr(e: &mut Expr<'_>, locals: &[LocalId]) {
     match &mut e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => {}
         ExprKind::Load(place, _) | ExprKind::Pointer(place, _) => renumber_place(place, locals),
         ExprKind::NotNull(local) => *local = locals[*local],
-        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Convert(a) => renumber_expr(a, locals),
-        ExprKind::Binary(_, parts) | ExprKind::Compare(_, parts) => {
-            for part in &mut **parts {
-                renumber_expr(part, locals);
-            }
-        }
-        ExprKind::If(parts) => {
-            for part in &mut **parts {
-                renumber_expr(part, locals);
-            }
-        }
+        _ => {}
+    }
+    for part in e.parts_mut() {
+        renumber_expr(part, locals);
     }
 }
 

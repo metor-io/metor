@@ -199,13 +199,19 @@ impl<'db> Lower<'db> {
         self.is_nullable(e).then(|| self.place(e).local)
     }
 
-    /// Makes the body of a function that the prelude marks with `@intrinsic`.
+    /// Makes the body of a function that the library marks with `@intrinsic`.
     fn intrinsic(&mut self, name: &str, returns: Ty<'db>) {
         match name {
             // What these make stays unset.
             "MaybeUninit.__init__" | "uninit_array" => {}
             "MaybeUninit.unsafe_take" | "_transmute" => self.same_bytes(returns),
             "_move_items" => self.move_items(),
+            "sqrt" => {
+                let (x, span) = (Place::local(self.homes[0]), Span::default());
+                let ty = self.scalar_of(returns);
+                let root = M::Sqrt(Box::new(Expr::new(ty, M::Load(x, span))));
+                self.out.push(Stmt::Return(Some(Expr::new(ty, root)), span));
+            }
             // Each call of these is written in place.
             _ if name.starts_with("Array.") || name.starts_with("Slice.") => {}
             _ => unreachable!("`{name}` is no intrinsic"),

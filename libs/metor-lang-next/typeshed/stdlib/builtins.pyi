@@ -31,6 +31,7 @@ class BaseException: ...
 class Exception(BaseException): ...
 class staticmethod[**P, R]:
     def __init__(self, f: Callable[P, R], /) -> None: ...
+    def __get__(self, instance: Any, owner: Any = None, /) -> Callable[P, R]: ...
 class classmethod: ...
 class str: ...
 class bytes: ...
@@ -202,6 +203,23 @@ class Array[T, *S](Slice[Any], SlicedMut[Any]):
     @overload
     def __iter__[R, *Rest](self: Array[T, R, *Rest]) -> Iterator[Array[T, *Rest]]: ...
     def __len__(self) -> u32: ...
+    # The compiler has these only for numbers, with up to two dimensions. A number on the
+    # other side has to be a `T`, but ty would refuse that for a `T` that lists numbers.
+    def __add__(self, o: Self | _Num[Any], /) -> Self: ...
+    def __radd__(self, o: _Num[Any], /) -> Self: ...
+    def __sub__(self, o: Self | _Num[Any], /) -> Self: ...
+    def __rsub__(self, o: _Num[Any], /) -> Self: ...
+    def __mul__(self, o: Self | _Num[Any], /) -> Self: ...
+    def __rmul__(self, o: _Num[Any], /) -> Self: ...
+    def __truediv__(self, o: Self | _Num[Any], /) -> Self: ...
+    def __rtruediv__(self, o: _Num[Any], /) -> Self: ...
+    def __neg__(self) -> Self: ...
+    @overload
+    def __matmul__[N](self: Array[T, N], o: Array[T, N], /) -> T: ...
+    @overload
+    def __matmul__[N, K](self: Array[T, N, K], o: Array[T, K], /) -> Array[T, N]: ...
+    @overload
+    def __matmul__[N, K, C](self: Array[T, N, K], o: Array[T, K, C], /) -> Array[T, N, C]: ...
 
 class list[T](Array[Any, *tuple[Any, ...]]):
     """What `[a, b]` is to ty, which checks neither how many there are nor what."""
@@ -242,6 +260,10 @@ def zip(*xs: _HasItems[Any]) -> Iterator[tuple[Any, ...]]: ...
 
 # What `src/prelude.py` has. A test compares them.
 
+type Vec3 = Array[f64, Literal[3]]
+type Mat3 = Array[f64, Literal[3], Literal[3]]
+type Mat6 = Array[f64, Literal[6], Literal[6]]
+
 class Seq[T](Protocol, metaclass=_ProtocolMeta):
     """What `len(xs)`, `xs[i]`, and `for x in xs` work on."""
 
@@ -278,6 +300,75 @@ def min[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T
 
 def max[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T:
     """The higher of two numbers. It is NaN if either is."""
+
+def dot[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), N: u32](a: ref[Array[T, N]], b: ref[Array[T, N]], /) -> T:
+    """`a @ b`"""
+
+def norm[T: (f32, f64), N: u32](v: ref[Array[T, N]], /) -> T:
+    """The length of a vector."""
+
+def cross[T: (f32, f64)](
+    a: ref[Array[T, Literal[3]]], b: ref[Array[T, Literal[3]]], /
+) -> Array[T, Literal[3]]:
+    """The cross product."""
+
+def outer[T: (f32, f64), R: u32, C: u32](
+    a: ref[Array[T, R]], b: ref[Array[T, C]], /
+) -> Array[T, R, C]:
+    """The matrix that has `a[i] * b[j]` at `[i, j]`."""
+
+def eye[T: (f32, f64), N: u32]() -> Array[T, N, N]:
+    """The identity matrix."""
+
+def diag[T: (f32, f64), N: u32](v: ref[Array[T, N]], /) -> Array[T, N, N]:
+    """The matrix that has `v` on its diagonal."""
+
+def skew[T: (f32, f64)](v: ref[Array[T, Literal[3]]], /) -> Array[T, Literal[3], Literal[3]]:
+    """The matrix `m` for which `m @ w` is `cross(v, w)`."""
+
+def transpose[T: Copy, R: u32, C: u32](m: ref[Array[T, R, C]], /) -> Array[T, C, R]:
+    """The matrix that has the rows of `m` as its columns."""
+
+def inverse[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
+    """The matrix `i` for which `m @ i` is `eye()`.
+
+    There is none if a row is a sum of others, or so close that rounding hides it."""
+
+def cholesky[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
+    """The `l` for which `l @ transpose(l)` is `m`, with nothing above its diagonal.
+
+    There is none unless `m` is positive definite. This reads nothing above the diagonal
+    of `m`, which has to be symmetric."""
+
+@derive(Copy)
+class Quat[T: (f32, f64)]:
+    """A rotation, laid out as nox's `Quaternion` is.
+
+    `q * r` turns by `r` and then by `q`, and `q * v` turns a vector."""
+
+    x: T
+    y: T
+    z: T
+    w: T
+    def __init__(self, *, x: T, y: T, z: T, w: T) -> None: ...
+    @staticmethod
+    def identity() -> Quat[T]:
+        """Turns nothing."""
+    @staticmethod
+    def from_rot_mat(m: ref[Array[T, Literal[3], Literal[3]]], /) -> Quat[T]:
+        """Takes a rotation matrix, for which `m @ v` is `q * v`."""
+    @overload
+    def __mul__(self, other: ref[Quat[T]], /) -> Quat[T]: ...
+    @overload
+    def __mul__(self, v: ref[Array[T, Literal[3]]], /) -> Array[T, Literal[3]]: ...
+    def conjugate(self) -> Quat[T]:
+        """The inverse, if the length is 1."""
+    def inverse(self) -> Quat[T]:
+        """Turns back."""
+    def normalize(self) -> Quat[T]:
+        """Makes the length 1."""
+    def to_rot_mat(self) -> Array[T, Literal[3], Literal[3]]:
+        """The matrix `m` for which `m @ v` is `q * v`."""
 
 def find[T: Eq](xs: Slice[T], x: ref[T], /) -> u32 | None:
     """Where the first element is that equals `x`."""

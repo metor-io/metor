@@ -120,9 +120,8 @@ A builtin stays in Rust only if the dialect cannot express it. The checker finds
 
 | Stays in Rust | Goes to the prelude or a kernel |
 |---|---|
-| Arithmetic on each element, with broadcasting | Comparing, searching, and splitting text and bytes |
 | `len`, `copy`, `range`, `enumerate`, `zip` | `Duration` and `Timestamp` helpers |
-| Conversions of numbers | `FixedList` methods, as far as generics allow |
+| Conversions of numbers | `FixedList`, arithmetic on arrays, matrices, `Quat`, and comparing, searching, and splitting text and bytes |
 | Splitting an f-string into calls | Writing each part of an f-string |
 | Laying out a log record | |
 
@@ -181,7 +180,8 @@ Each step is a change that can be reviewed by itself.
    *Built 2026-12-31, and not reviewed yet.*
 5. **Operator methods and math.** Methods for `+` and the like, an inliner, and then `Quat` and array math on top.
    *The inliner is built 2026-12-31, and not reviewed yet.* See [Inlining](#inlining).
-   *Operator methods and `@overload` are built 2026-12-31, and not reviewed yet.* See [Versions and operators](#versions-and-operators). `Quat` and array math come next.
+   *Operator methods and `@overload` are built 2026-12-31, and not reviewed yet.* See [Versions and operators](#versions-and-operators).
+   *Array math and `Quat` are built 2026-12-31, and not reviewed yet.* See [Arithmetic on arrays](#arithmetic-on-arrays). `sin` and the like wait for externs, and so do the methods of `Quat` that need them.
 6. **Text and logs.** With as much as possible in the prelude.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 8. **LLVM**, then the REPL.
@@ -484,6 +484,46 @@ A class has a method for `+ - * @ / // % ** << >> & | ^`, for the same with the 
 
 Not there yet: versions of what a host calls, of a protocol's own method, and of `__getitem__` and the like, and types in brackets for a call of a version, as in `f[i32](x)`. A host gets no constructor for a class whose `__init__` has versions.
 
+### Arithmetic on arrays
+
+It is all in the prelude, with nothing from nox or faer. So the compiler knows of no operator on arrays, and a program needs neither the 45 KB of faer nor the 1 MiB of memory that this reserves.
+
+- **`+ - * /` and `-x` are for each element**, with an array of the same size on the other side, or a number on either. `@` is the product of two matrices, of a matrix and a vector, or of two vectors. All numbers have them, but only floats `/`, and only signed ones `-x`.
+- **They work up to two dimensions.** Each has a version for a vector and one for a matrix.
+- **`dot`, `norm`, `cross`, `outer`, `eye`, `diag`, `skew`, `transpose`, `inverse`, and `cholesky`** are functions, for `f32` and `f64`. `inverse` refuses the same matrices as nox does.
+- **`Quat[T]` is for `f32` and `f64`**, and made as `Quat(x=.., y=.., z=.., w=..)`. It has `q * r`, `q * v`, `identity`, `from_rot_mat`, `to_rot_mat`, `conjugate`, `inverse`, and `normalize`.
+- **`from math import sqrt`** is the first of a module that comes with the compiler. A project's own `math` comes before it, but not for the prelude.
+
+Only some arrays can be added, which a method of `Array` says with the type of its `self`:
+
+```python
+def __add__[S: (i32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]: ...
+```
+
+Python has this too, and it is Rust's `impl<const N: usize> Array<f64, N>`. Only the prelude can write it so far, and only for operators.
+
+These differ from the old compiler:
+
+- **Nothing stretches but a number.** There, `m + v` adds `v` to each row. For a square matrix that could as well have been meant for each column, which is why `v @ m` is an error too.
+- **There are no `zeros()`, `vec3(..)`, or `**` on arrays**, and `sqrt` takes no array. `[[0.0] * 6] * 6` and `[x, y, z]` do the first two.
+- **The last bits differ from nox**, which has a formula for the inverse of up to 3x3, and faer above that.
+
+In wasmi, in nanoseconds:
+
+| | Old | New |
+|---|---|---|
+| `p + v`, of a `Vec3` | 16 | 23 |
+| `p + v * 0.5` | 24 | 37 |
+| `m + m`, of 3x3 | 45 | 107 |
+| `v @ v` | 12 | 14 |
+| `m @ v`, of 3x3 | 388 | 65 |
+| `m @ m`, of 3x3 | 621 | 360 |
+| `m @ m`, of 6x6 | 2,157 | 1,560 |
+| `inverse(m)`, of 3x3 | 251 | 1,520 |
+| `inverse(m)`, of 6x6 | 27,900 | 8,100 |
+| `q * r` | 99 | 62 |
+| `q * v` | 269 | 166 |
+
 ### What an editor sees
 
 `metor-lang-next/typeshed` has the stubs with which ty checks a module, and `ty.toml` the settings. ty must accept what the compiler accepts, and it can accept more, as only the compiler knows about borrows. `check.sh` has ty check every program that our tests accept, random ones too, and `rejected.py`, where it has to report each marked line. A Rust test compares the stubs with the prelude.
@@ -528,6 +568,16 @@ In wasmi, for one round of a loop:
 | The product of two quaternions | 70 ns | 60 ns |
 
 A value of a few scalars still goes through memory. With only scalar variables, the first takes 12 ns. Keeping such values in registers would be another step, if the math needs it.
+
+### Short loops
+
+Those numbers need one more step, in `unroll.rs`. After small functions are in place, it goes through a function as if it ran it, with the integers that it knows. A loop whose test it can answer each time is written out, up to 160 statements and expressions. Then every index is known, so no check of it is left. Without this, `p + v` takes 81 ns.
+
+This is for any loop, not only for those of the prelude, and it changes the size of a module little. A loop with a `break` or `continue` stays, as does one that depends on what only a run knows.
+
+A function that builds a variable and then returns it builds that where the result goes. This is in `inline.rs`.
+
+The interpreter runs every call in the tests with and without all of this, and compares.
 
 ## Changing what is lent
 

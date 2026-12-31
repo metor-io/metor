@@ -492,6 +492,11 @@ impl<'db> Machine<'db> {
                 Value::F64(a) => Value::F64(-a),
                 other => panic!("{other:?} has no `Neg`"),
             },
+            ExprKind::Sqrt(a) => match self.eval(frame, a)? {
+                Value::F32(a) => Value::F32(a.sqrt()),
+                Value::F64(a) => Value::F64(a.sqrt()),
+                other => panic!("{other:?} has no root"),
+            },
             ExprKind::Not(a) => Value::Bool(!self.test(frame, a)?),
             ExprKind::Binary(op, sides) => {
                 match (self.eval(frame, &sides[0])?, self.eval(frame, &sides[1])?) {

@@ -6,7 +6,7 @@ use salsa::{Database, EventKind};
 
 use crate::Compiler;
 use crate::compiler::Db;
-use crate::db::{Project, items};
+use crate::db::{Project, defs, import_errors, items};
 use crate::inline::inlined;
 use crate::types::Instance;
 use crate::wasm::frame_size;
@@ -120,13 +120,15 @@ fn editing_a_constant_recompiles_its_readers() {
     );
 }
 
-/// Only what is used of the prelude is checked elsewhere, and only its types.
+/// Only what is used of the library is checked elsewhere, and only its types.
 #[test]
-fn the_prelude_has_no_errors() {
+fn the_library_has_no_errors() {
     let compiler = Compiler::default();
-    let prelude = Project::get(&compiler.db).prelude(&compiler.db);
-    assert_eq!(items(&compiler.db, prelude).errors, []);
-    assert_eq!(compiler.file_errors(prelude).collect::<Vec<_>>(), []);
+    for file in Project::get(&compiler.db).library(&compiler.db) {
+        assert_eq!(items(&compiler.db, *file).errors, []);
+        assert_eq!(import_errors(&compiler.db, *file), []);
+        assert_eq!(compiler.file_errors(*file).collect::<Vec<_>>(), []);
+    }
 }
 
 /// ty sees the public functions and methods of the prelude as the compiler does.
@@ -136,19 +138,22 @@ fn the_stubs_repeat_the_prelude() {
     let stubs = stubs.replace(", metaclass=_ProtocolMeta", "");
     let is_public = |line: &&str| {
         let name = line.trim_start().strip_prefix("def ");
-        let is_operator = line.contains("__") && !line.contains("__init__(");
         line.starts_with("class ")
-            || name.is_some_and(|name| !name.starts_with("_") || !is_operator)
+            || name.is_some_and(|name| !name.starts_with('_') || name.starts_with("__init__"))
     };
     let prelude = include_str!("prelude.py").lines();
     let heads: Vec<_> = prelude
         .filter(is_public)
         // ty has a size for each dimension of an array.
-        .filter(|line| !line.starts_with("def _") && !line.starts_with("class Array["))
+        .filter(|line| !line.starts_with("class Array["))
         .collect();
-    assert_eq!(heads.len(), 25);
+    assert_eq!(heads.len(), 43);
     for head in heads {
         // Those without a docstring have a `...` after them.
+        assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
+    }
+    let stubs = include_str!("../typeshed/stdlib/math.pyi");
+    for head in include_str!("math.py").lines().filter(is_public) {
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
     }
 }
@@ -160,13 +165,43 @@ fn compiled(source: &str, name: &str) -> (Vec<String>, u32) {
     compiler.set_file("test", source);
     assert_eq!(compiler.check(), []);
     let db = &compiler.db;
-    let file = Project::find(db, "test").expect("it is set");
+    let file = Project::get(db).files(db)[0];
     let defs = &items(db, file).defs;
     let def = defs.iter().find(|def| *def.name(db) == *name);
     let instance = Instance::new(db, *def.expect("it is there"), Vec::new());
     let function = inlined(db, instance).as_ref().expect("nothing is wrong");
     let calls = function.calls.iter().map(|call| call.callee.show(db));
     (calls.collect(), frame_size(function))
+}
+
+/// A loop over a small array needs neither a test nor a check of an index.
+#[test]
+fn short_loops_are_written_out() {
+    let mut compiler = Compiler::default();
+    let source = "
+def short(m: Mat3, v: Vec3) -> Vec3:
+    return m @ v * 2.0
+
+def long(m: Array[f64, Literal[50]]) -> Array[f64, Literal[50]]:
+    return m * 2.0
+
+def unknown(n: i32) -> i32:
+    total = 0
+    for i in range(n):
+        total += i
+    return total
+";
+    compiler.set_file("test", source);
+    assert_eq!(compiler.check(), []);
+    let db = &compiler.db;
+    let defs = defs(db, Project::get(db).files(db)[0]);
+    for (def, has_loop) in defs.iter().zip([false, true, true]) {
+        let instance = Instance::new(db, *def, Vec::new());
+        let function = inlined(db, instance).as_ref().expect("nothing is wrong");
+        let shown = format!("{:?}", function.body);
+        assert_eq!(shown.contains("Loop"), has_loop, "{}", def.name(db));
+        assert!(has_loop || !shown.contains("Check"));
+    }
 }
 
 const CALLS: &str = "

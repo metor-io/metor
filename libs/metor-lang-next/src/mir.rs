@@ -244,6 +244,8 @@ pub(crate) enum ExprKind<'db> {
     /// Whether a pointer points to anything.
     NotNull(LocalId),
     Neg(Box<Expr<'db>>),
+    /// Rounds to the closest, and is NaN for less than 0.
+    Sqrt(Box<Expr<'db>>),
     Not(Box<Expr<'db>>),
     Binary(Op, Box<[Expr<'db>; 2]>),
     Compare(CompareOp, Box<[Expr<'db>; 2]>),
@@ -276,9 +278,72 @@ impl<'db> Expr<'db> {
             | ExprKind::Load(..)
             | ExprKind::Pointer(..)
             | ExprKind::NotNull(_) => SmallVec::new(),
-            ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Convert(a) => smallvec![&**a],
+            ExprKind::Neg(a) | ExprKind::Sqrt(a) | ExprKind::Not(a) | ExprKind::Convert(a) => {
+                smallvec![&**a]
+            }
             ExprKind::Binary(_, sides) | ExprKind::Compare(_, sides) => sides.iter().collect(),
             ExprKind::If(parts) => parts.iter().collect(),
+        }
+    }
+
+    /// The [`parts`](Self::parts), to change them.
+    pub(crate) fn parts_mut(&mut self) -> SmallVec<[&mut Expr<'db>; 3]> {
+        match &mut self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Load(..)
+            | ExprKind::Pointer(..)
+            | ExprKind::NotNull(_) => SmallVec::new(),
+            ExprKind::Neg(a) | ExprKind::Sqrt(a) | ExprKind::Not(a) | ExprKind::Convert(a) => {
+                smallvec![&mut **a]
+            }
+            ExprKind::Binary(_, sides) | ExprKind::Compare(_, sides) => sides.iter_mut().collect(),
+            ExprKind::If(parts) => parts.iter_mut().collect(),
+        }
+    }
+}
+
+impl<'db> Stmt<'db> {
+    /// The expressions in it, but not those in its blocks.
+    pub(crate) fn exprs(&self) -> &[Expr<'db>] {
+        match self {
+            Stmt::Set(_, e, _) | Stmt::Check(e) | Stmt::Return(Some(e), _) => {
+                std::slice::from_ref(e)
+            }
+            Stmt::If { test, .. } => std::slice::from_ref(test),
+            Stmt::Call { args, .. } => args,
+            _ => &[],
+        }
+    }
+
+    /// The places that it uses by itself, rather than in an expression.
+    pub(crate) fn places(&self) -> SmallVec<[&Place<'db>; 2]> {
+        match self {
+            Stmt::Set(place, ..)
+            | Stmt::New(place, ..)
+            | Stmt::Borrow { place, .. }
+            | Stmt::Open(_, place, _) => smallvec![place],
+            Stmt::Copy { to, from, .. } => smallvec![to, from],
+            _ => SmallVec::new(),
+        }
+    }
+
+    /// The statements that it runs, perhaps not all or more than once.
+    pub(crate) fn blocks(&self) -> SmallVec<[&[Stmt<'db>]; 2]> {
+        match self {
+            Stmt::If { then, or_else, .. } => smallvec![&then[..], &or_else[..]],
+            Stmt::Loop(body) => smallvec![&body[..]],
+            _ => SmallVec::new(),
+        }
+    }
+
+    /// The [`blocks`](Self::blocks), to change them.
+    pub(crate) fn blocks_mut(&mut self) -> SmallVec<[&mut Vec<Stmt<'db>>; 2]> {
+        match self {
+            Stmt::If { then, or_else, .. } => smallvec![then, or_else],
+            Stmt::Loop(body) => smallvec![body],
+            _ => SmallVec::new(),
         }
     }
 }

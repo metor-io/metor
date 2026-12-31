@@ -9224,6 +9224,7 @@ version = "0.14.2"
 dependencies = [
  "metor-lang",
  "miette",
+ "nox",
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",

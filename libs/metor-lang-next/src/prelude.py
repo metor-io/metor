@@ -5,6 +5,12 @@ of each `@intrinsic`. What begins with `unsafe_` relies on the caller for what i
 docstring says, and nothing checks that.
 """
 
+from math import sqrt
+
+type Vec3 = Array[f64, Literal[3]]
+type Mat3 = Array[f64, Literal[3], Literal[3]]
+type Mat6 = Array[f64, Literal[6], Literal[6]]
+
 
 class Seq[T](Protocol):
     """What `len(xs)`, `xs[i]`, and `for x in xs` work on."""
@@ -68,6 +74,218 @@ class Array[T, N: u32](SlicedMut[T]):
     @intrinsic
     def __set_slice__(self: mut[Self], start: u32, end: u32, values: Slice[T]) -> None: ...
 
+    # Arithmetic is for each element, for arrays of numbers with one or two dimensions.
+    # The other side is an array of the same size, or a number for all of them.
+
+    @overload
+    def __add__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: ref[Array[S, N]], /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] += other[i]
+        return out
+
+    @overload
+    def __add__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] += other
+        return out
+
+    @overload
+    def __add__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](
+        self: ref[Array[S, N, C]], other: ref[Array[S, N, C]], /
+    ) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] += other[i]
+        return out
+
+    @overload
+    def __add__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] += other
+        return out
+
+    @overload
+    def __radd__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        return self + other
+
+    @overload
+    def __radd__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        return self + other
+
+    @overload
+    def __sub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: ref[Array[S, N]], /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] -= other[i]
+        return out
+
+    @overload
+    def __sub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] -= other
+        return out
+
+    @overload
+    def __sub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](
+        self: ref[Array[S, N, C]], other: ref[Array[S, N, C]], /
+    ) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] -= other[i]
+        return out
+
+    @overload
+    def __sub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] -= other
+        return out
+
+    @overload
+    def __rsub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = other - self[i]
+        return out
+
+    @overload
+    def __rsub__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = other - self[i]
+        return out
+
+    @overload
+    def __mul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: ref[Array[S, N]], /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] *= other[i]
+        return out
+
+    @overload
+    def __mul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] *= other
+        return out
+
+    @overload
+    def __mul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](
+        self: ref[Array[S, N, C]], other: ref[Array[S, N, C]], /
+    ) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] *= other[i]
+        return out
+
+    @overload
+    def __mul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] *= other
+        return out
+
+    @overload
+    def __rmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        return self * other
+
+    @overload
+    def __rmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        return self * other
+
+    @overload
+    def __truediv__[S: (f32, f64)](self: ref[Array[S, N]], other: ref[Array[S, N]], /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] /= other[i]
+        return out
+
+    @overload
+    def __truediv__[S: (f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] /= other
+        return out
+
+    @overload
+    def __truediv__[S: (f32, f64), C: u32](
+        self: ref[Array[S, N, C]], other: ref[Array[S, N, C]], /
+    ) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] /= other[i]
+        return out
+
+    @overload
+    def __truediv__[S: (f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] /= other
+        return out
+
+    @overload
+    def __rtruediv__[S: (f32, f64)](self: ref[Array[S, N]], other: S, /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = other / self[i]
+        return out
+
+    @overload
+    def __rtruediv__[S: (f32, f64), C: u32](self: ref[Array[S, N, C]], other: S, /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = other / self[i]
+        return out
+
+    @overload
+    def __neg__[S: (i8, i16, i32, i64, f32, f64)](self: ref[Array[S, N]], /) -> Array[S, N]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = -self[i]
+        return out
+
+    @overload
+    def __neg__[S: (i8, i16, i32, i64, f32, f64), C: u32](self: ref[Array[S, N, C]], /) -> Array[S, N, C]:
+        out = copy(self)
+        for i in range(N):
+            out[i] = -self[i]
+        return out
+
+    @overload
+    def __matmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: ref[Array[S, N]], other: ref[Array[S, N]], /) -> S:
+        """The dot product."""
+        total: S = 0
+        for i in range(N):
+            total += self[i] * other[i]
+        return total
+
+    @overload
+    def __matmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), K: u32](
+        self: ref[Array[S, N, K]], other: ref[Array[S, K]], /
+    ) -> Array[S, N]:
+        out: Array[S, N] = [0] * N
+        for i in range(N):
+            out[i] = self[i] @ other
+        return out
+
+    @overload
+    def __matmul__[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), K: u32, C: u32](
+        self: ref[Array[S, N, K]], other: ref[Array[S, K, C]], /
+    ) -> Array[S, N, C]:
+        out: Array[S, N, C] = [[0] * C] * N
+        for i in range(N):
+            row = borrow_mut(out[i])
+            # Row by row needs the fewest checks of an index.
+            for k in range(K):
+                x = self[i, k]
+                for j, y in enumerate(other[k]):
+                    row[j] += x * y
+        return out
+
 
 @intrinsic
 def _transmute[A, B](x: A, /) -> B:
@@ -87,6 +305,227 @@ def min[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T
 def max[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T:
     """The higher of two numbers. It is NaN if either is."""
     return a if a > b or a != a else b
+
+
+def dot[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), N: u32](a: ref[Array[T, N]], b: ref[Array[T, N]], /) -> T:
+    """`a @ b`"""
+    return a @ b
+
+
+def norm[T: (f32, f64), N: u32](v: ref[Array[T, N]], /) -> T:
+    """The length of a vector."""
+    return sqrt(v @ v)
+
+
+def cross[T: (f32, f64)](
+    a: ref[Array[T, Literal[3]]], b: ref[Array[T, Literal[3]]], /
+) -> Array[T, Literal[3]]:
+    """The cross product."""
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def outer[T: (f32, f64), R: u32, C: u32](
+    a: ref[Array[T, R]], b: ref[Array[T, C]], /
+) -> Array[T, R, C]:
+    """The matrix that has `a[i] * b[j]` at `[i, j]`."""
+    m: Array[T, R, C] = [[0.0] * C] * R
+    for i in range(R):
+        m[i] = b * a[i]
+    return m
+
+
+def eye[T: (f32, f64), N: u32]() -> Array[T, N, N]:
+    """The identity matrix."""
+    m: Array[T, N, N] = [[0.0] * N] * N
+    for i in range(N):
+        m[i, i] = 1.0
+    return m
+
+
+def diag[T: (f32, f64), N: u32](v: ref[Array[T, N]], /) -> Array[T, N, N]:
+    """The matrix that has `v` on its diagonal."""
+    m: Array[T, N, N] = [[0.0] * N] * N
+    for i in range(N):
+        m[i, i] = v[i]
+    return m
+
+
+def skew[T: (f32, f64)](v: ref[Array[T, Literal[3]]], /) -> Array[T, Literal[3], Literal[3]]:
+    """The matrix `m` for which `m @ w` is `cross(v, w)`."""
+    return [
+        [0.0, -v[2], v[1]],
+        [v[2], 0.0, -v[0]],
+        [-v[1], v[0], 0.0],
+    ]
+
+
+def transpose[T: Copy, R: u32, C: u32](m: ref[Array[T, R, C]], /) -> Array[T, C, R]:
+    """The matrix that has the rows of `m` as its columns."""
+    out: Array[T, C, R] = [[copy(m[0, 0])] * R] * C
+    for i in range(R):
+        for j in range(C):
+            out[j, i] = copy(m[i, j])
+    return out
+
+
+def _abs[T: (f32, f64)](x: T, /) -> T:
+    return -x if x < 0.0 else x
+
+
+def _epsilon[T: (f32, f64)]() -> T:
+    """The distance from 1 to the next number, which is what rounding a third leaves."""
+    third: T = 4.0 / 3.0
+    return _abs((third - 1.0) * 3.0 - 1.0)
+
+
+def inverse[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
+    """The matrix `i` for which `m @ i` is `eye()`.
+
+    There is none if a row is a sum of others, or so close that rounding hides it."""
+    # What is done to `rest` until it is `eye()` makes `out` the inverse.
+    rest = copy(m)
+    out: Array[T, N, N] = eye()
+    pivots: Array[T, N] = [0.0] * N
+    for k in range(N):
+        best = k
+        for i in range(k + 1, N):
+            if _abs(rest[i, k]) > _abs(rest[best, k]):
+                best = i
+        if best != k:
+            row = copy(rest[k])
+            rest[k] = copy(rest[best])
+            rest[best] = row
+            row = copy(out[k])
+            out[k] = copy(out[best])
+            out[best] = row
+        pivot = rest[k, k]
+        pivots[k] = _abs(pivot)
+        rest[k] = rest[k] / pivot
+        out[k] = out[k] / pivot
+        for i in range(N):
+            if i != k:
+                times = rest[i, k]
+                rest[i] = rest[i] - rest[k] * times
+                out[i] = out[i] - out[k] * times
+    highest, least = pivots[0], 0.0
+    for pivot in pivots:
+        highest = max(highest, pivot)
+    for pivot in pivots:
+        least += highest * _epsilon()
+    for pivot in pivots:
+        # This does not hold for a NaN either.
+        if not pivot > least:
+            return None
+    for row in out:
+        for x in row:
+            # Only a finite number less itself is 0.
+            if x - x != 0.0:
+                return None
+    return out
+
+
+def cholesky[T: (f32, f64), N: u32](m: ref[Array[T, N, N]], /) -> Array[T, N, N] | None:
+    """The `l` for which `l @ transpose(l)` is `m`, with nothing above its diagonal.
+
+    There is none unless `m` is positive definite. This reads nothing above the diagonal
+    of `m`, which has to be symmetric."""
+    out: Array[T, N, N] = [[0.0] * N] * N
+    for i in range(N):
+        for j in range(i + 1):
+            rest = m[i, j]
+            for k in range(j):
+                rest -= out[i, k] * out[j, k]
+            if i != j:
+                out[i, j] = rest / out[j, j]
+            # Only a finite number less itself is 0.
+            elif rest > 0.0 and rest - rest == 0.0:
+                out[i, i] = sqrt(rest)
+            else:
+                return None
+    return out
+
+
+@derive(Copy)
+class Quat[T: (f32, f64)]:
+    """A rotation, laid out as nox's `Quaternion` is.
+
+    `q * r` turns by `r` and then by `q`, and `q * v` turns a vector."""
+
+    x: T
+    y: T
+    z: T
+    w: T
+
+    def __init__(self, *, x: T, y: T, z: T, w: T) -> None:
+        self.x = x
+        self.y = y
+        self.z = z
+        self.w = w
+
+    @staticmethod
+    def identity() -> Quat[T]:
+        """Turns nothing."""
+        return Quat(x=0.0, y=0.0, z=0.0, w=1.0)
+
+    @staticmethod
+    def from_rot_mat(m: ref[Array[T, Literal[3], Literal[3]]], /) -> Quat[T]:
+        """Takes a rotation matrix, for which `m @ v` is `q * v`."""
+        x = sqrt(max(1.0 + m[0, 0] - m[1, 1] - m[2, 2], 0.0)) / 2.0
+        y = sqrt(max(1.0 - m[0, 0] + m[1, 1] - m[2, 2], 0.0)) / 2.0
+        z = sqrt(max(1.0 - m[0, 0] - m[1, 1] + m[2, 2], 0.0)) / 2.0
+        w = sqrt(max(1.0 + m[0, 0] + m[1, 1] + m[2, 2], 0.0)) / 2.0
+        return Quat(
+            x=-x if m[2, 1] < m[1, 2] else x,
+            y=-y if m[0, 2] < m[2, 0] else y,
+            z=-z if m[1, 0] < m[0, 1] else z,
+            w=w,
+        )
+
+    @overload
+    def __mul__(self, other: ref[Quat[T]], /) -> Quat[T]:
+        return Quat(
+            x=self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y,
+            y=self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x,
+            z=self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w,
+            w=self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
+        )
+
+    @overload
+    def __mul__(self, v: ref[Array[T, Literal[3]]], /) -> Array[T, Literal[3]]:
+        # `self * v * self.inverse()`, without what cancels out.
+        axis = self._axis()
+        turned = cross(axis, v) * (2.0 / self._norm_squared())
+        return v + turned * self.w + cross(axis, turned)
+
+    def conjugate(self) -> Quat[T]:
+        """The inverse, if the length is 1."""
+        return Quat(x=-self.x, y=-self.y, z=-self.z, w=self.w)
+
+    def inverse(self) -> Quat[T]:
+        """Turns back."""
+        n = self._norm_squared()
+        return Quat(x=-self.x / n, y=-self.y / n, z=-self.z / n, w=self.w / n)
+
+    def normalize(self) -> Quat[T]:
+        """Makes the length 1."""
+        n = sqrt(self._norm_squared())
+        return Quat(x=self.x / n, y=self.y / n, z=self.z / n, w=self.w / n)
+
+    def to_rot_mat(self) -> Array[T, Literal[3], Literal[3]]:
+        """The matrix `m` for which `m @ v` is `q * v`."""
+        axis = self._axis()
+        turn = skew(axis) * (2.0 / self._norm_squared())
+        return eye() + turn * self.w + skew(axis) @ turn
+
+    def _axis(self) -> Array[T, Literal[3]]:
+        return [self.x, self.y, self.z]
+
+    def _norm_squared(self) -> T:
+        return self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w
 
 
 def find[T: Eq](xs: Slice[T], x: ref[T], /) -> u32 | None:

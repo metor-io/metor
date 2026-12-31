@@ -30,6 +30,7 @@ stacker = "0.1.24"
 miette = { version = "7.2", features = ["fancy-no-backtrace"] }
 # What this has to match, until it replaces it.
 metor-lang = { path = "../metor-lang" }
+nox = { workspace = true }
 wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
 
 [lints]

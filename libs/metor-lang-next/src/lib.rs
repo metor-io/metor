@@ -37,6 +37,7 @@ mod syntax;
 mod tests;
 mod tree;
 mod types;
+mod unroll;
 #[cfg(feature = "verify")]
 pub mod verify;
 mod wasm;
