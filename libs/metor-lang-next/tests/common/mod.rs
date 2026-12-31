@@ -15,9 +15,17 @@ pub struct Host {
     free: usize,
 }
 
+/// Adds functions for `@extern` to a linker, which work on this memory.
+pub type Externs = fn(&mut Linker<()>, &mut Store<()>, Memory);
+
 impl Host {
     /// Runs a module that has no more than `fuel`, or without a limit.
     pub fn new(wasm: &[u8], fuel: Option<u64>) -> Host {
+        Host::with(wasm, fuel, |_, _, _| {})
+    }
+
+    /// Runs a module that can import what `externs` adds.
+    pub fn with(wasm: &[u8], fuel: Option<u64>, externs: Externs) -> Host {
         let mut config = Config::default();
         config.consume_fuel(fuel.is_some());
         let engine = Engine::new(&config);
@@ -31,8 +39,9 @@ impl Host {
         linker
             .define("env", "memory", memory)
             .expect("it is the only one");
+        externs(&mut linker, &mut store, memory);
         let instance = linker.instantiate_and_start(&mut store, &module);
-        let instance = instance.expect("it imports nothing else");
+        let instance = instance.expect("all that it imports is there");
         let heap = instance
             .get_global(&store, "heap_base")
             .expect("it has one");
@@ -118,13 +127,13 @@ pub fn canonical(ty: &str, bits: u64) -> u64 {
 /// call it.
 pub fn exported(source: &str) -> String {
     let mut text = String::new();
-    let mut is_version = false;
+    // The host could not tell versions apart, and it has the externs itself.
+    let mut is_marked = false;
     for line in source.lines() {
-        // The host could not tell versions apart.
-        if !is_version && line.starts_with("def ") && !line.contains(" = ") && takes_scalars(line) {
+        if !is_marked && line.starts_with("def ") && !line.contains(" = ") && takes_scalars(line) {
             text += "@export\n";
         }
-        is_version = line == "@overload";
+        is_marked = line == "@overload" || line.starts_with("@extern");
         text += line;
         text += "\n";
     }
@@ -159,16 +168,24 @@ pub struct Program {
     host: Host,
     #[cfg_attr(not(feature = "verify"), expect(dead_code, reason = "nothing runs it"))]
     compiler: Compiler,
+    #[cfg_attr(not(feature = "verify"), expect(dead_code, reason = "nothing runs it"))]
+    externs: Externs,
 }
 
 impl Program {
     pub fn new(source: &str) -> Program {
+        Program::with(source, |_, _, _| {})
+    }
+
+    /// A program that can use what `externs` adds.
+    pub fn with(source: &str, externs: Externs) -> Program {
         let source = exported(source);
         let mut compiler = Compiler::default();
         compiler.set_file("test", &*source);
         Program {
-            host: compile(&source),
+            host: compile_with(&source, externs),
             compiler,
+            externs,
         }
     }
 
@@ -183,9 +200,11 @@ impl Program {
         };
         #[cfg(feature = "verify")]
         {
-            use metor_lang_next::verify::call;
-            let args: Vec<_> = args.iter().map(|x| *x as u64).collect();
-            let again = call(&self.compiler, name, &args, 100_000).expect("no trap");
+            use metor_lang_next::verify::{Arg, call_provided};
+            let args: Vec<_> = args.iter().map(|x| Arg::Scalar(*x as u64)).collect();
+            let provide = &|name: &str, args: &mut [Arg]| provide(self.externs, name, args);
+            let again = call_provided(&self.compiler, name, &args, 100_000, provide);
+            let again = again.expect("no trap").scalar;
             assert_eq!(again, Some(result as u64), "{name}{args:?}");
         }
         result
@@ -242,11 +261,16 @@ pub fn save(source: &str) {
 
 /// Compiles `source`, which has nothing wrong with it.
 pub fn compile(source: &str) -> Host {
+    compile_with(source, |_, _, _| {})
+}
+
+/// Compiles `source`, which can use what `externs` adds.
+pub fn compile_with(source: &str, externs: Externs) -> Host {
     save(source);
     let mut compiler = Compiler::default();
     compiler.set_file("test", source);
     match compiler.compile() {
-        Ok(module) => Host::new(&module.wasm, None),
+        Ok(module) => Host::with(&module.wasm, None, externs),
         Err(errors) => {
             let errors: Vec<_> = errors
                 .iter()
@@ -255,6 +279,66 @@ pub fn compile(source: &str) -> Host {
             panic!("{}", errors.join("\n"));
         }
     }
+}
+
+/// Calls what `externs` adds for the interpreter, whose memory is no WASM one. So
+/// this gives it one that has only the arguments.
+#[cfg(feature = "verify")]
+pub fn provide(
+    externs: Externs,
+    name: &str,
+    args: &mut [metor_lang_next::verify::Arg],
+) -> Option<u64> {
+    use metor_lang_next::verify::Arg;
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let memory = Memory::new(&mut store, MemoryType::new(16, None)).expect("there is room");
+    let mut linker = Linker::new(&engine);
+    externs(&mut linker, &mut store, memory);
+    let func = linker.get(&store, "env", name);
+    let func = func.and_then(wasmi::Extern::into_func);
+    let func = func.unwrap_or_else(|| panic!("nothing provides `{name}`"));
+    let ty = func.ty(&store);
+    let mut free = 16;
+    let mut put = |store: &mut Store<()>, bytes: &[u8]| {
+        let at = free;
+        memory.write(store, at, bytes).expect("there is room");
+        free = (at + bytes.len()).next_multiple_of(16);
+        at
+    };
+    let mut passed = Vec::new();
+    for (arg, ty) in args.iter().zip(ty.params()) {
+        passed.push(match (arg, ty) {
+            (Arg::Scalar(bits), wasmi::ValType::I64) => Val::I64(*bits as i64),
+            (Arg::Scalar(bits), wasmi::ValType::F32) => from_bits("f32", *bits),
+            (Arg::Scalar(bits), wasmi::ValType::F64) => from_bits("f64", *bits),
+            (Arg::Scalar(bits), _) => Val::I32(*bits as i32),
+            (Arg::None, _) => Val::I32(0),
+            (Arg::Value(bytes), _) => Val::I32(put(&mut store, bytes) as i32),
+            (Arg::Slice(bytes, len), _) => {
+                let mut view = (put(&mut store, bytes) as u64).to_le_bytes().to_vec();
+                view.extend(len.to_le_bytes());
+                Val::I32(put(&mut store, &view) as i32)
+            }
+        });
+    }
+    let mut results = vec![Val::I32(0); ty.results().len()];
+    func.call(&mut store, &passed, &mut results)
+        .expect("no trap");
+    for (arg, at) in args.iter_mut().zip(passed) {
+        if let (Arg::Value(bytes), Val::I32(at)) = (arg, at) {
+            memory
+                .read(&store, at as usize, bytes)
+                .expect("it is there");
+        }
+    }
+    results.pop().map(|value| match value {
+        Val::I32(value) => value as u64,
+        Val::I64(value) => value as u64,
+        Val::F32(value) => value.to_bits().into(),
+        Val::F64(value) => value.to_bits(),
+        other => panic!("{other:?} is no scalar"),
+    })
 }
 
 /// What the tests with random programs pick with.

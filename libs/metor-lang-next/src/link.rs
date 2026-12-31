@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use salsa::Database;
 use wasm_encoder::{
-    CodeSection, ConstExpr, CustomSection, ExportKind, ExportSection, Function, FunctionSection,
-    GlobalSection, GlobalType, ImportSection, MemoryType, Module, TypeSection, ValType,
+    CodeSection, ConstExpr, CustomSection, EntityType, ExportKind, ExportSection, Function,
+    FunctionSection, GlobalSection, GlobalType, ImportSection, MemoryType, Module, TypeSection,
+    ValType,
 };
 
 use crate::describe::describe;
@@ -21,47 +22,62 @@ pub(crate) const HEAP_BASE: u32 = 64 * 1024;
 /// any of them.
 pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate::Module {
     let manifest = describe(db, entries);
-    let mut exports = ExportSection::new();
     let mut linker = Linker {
         db,
-        all: Vec::new(),
-        indices: HashMap::new(),
+        externs: Vec::new(),
+        functions: Vec::new(),
+        places: HashMap::new(),
     };
-    for entry in entries {
-        let index = match entry.runs {
-            Runs::Body(instance) => linker.index(instance),
-            Runs::Defaults(def) => {
-                let code = defaults_code(db, def).as_ref();
-                linker
-                    .all
-                    .push(code.expect("only what is checked is linked"));
-                linker.all.len() as u32 - 1
-            }
-        };
-        exports.export(&entry.name, ExportKind::Func, index);
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let place = match entry.runs {
+                Runs::Body(instance) => linker.place(instance),
+                Runs::Defaults(def) => linker.add(defaults_code(db, def).as_ref()),
+            };
+            (&entry.name, place)
+        })
+        .collect();
+    let mut next = 0;
+    while let Some(code) = linker.functions.get(next).copied() {
+        for (_, callee) in &code.calls {
+            linker.place(*callee);
+        }
+        next += 1;
+    }
+
+    // What is imported has the first indices, so all of that is known by now.
+    let index = |place: Place| match place {
+        Place::Extern(at) => at,
+        Place::Function(at) => linker.externs.len() as u32 + at,
+    };
+    let mut exports = ExportSection::new();
+    for (name, place) in entries {
+        exports.export(name, ExportKind::Func, index(place));
     }
     exports.export("heap_base", ExportKind::Global, 1);
-
     let (mut types, mut functions) = (TypeSection::new(), FunctionSection::new());
+    let mut imports = ImportSection::new();
+    for (i, (name, code)) in linker.externs.iter().enumerate() {
+        let (params, result) = (value_types(&code.params), code.result.map(ValType::from));
+        types.ty().function(params, result);
+        imports.import("env", name, EntityType::Function(i as u32));
+    }
     let mut bodies = CodeSection::new();
-    // Filling a gap can add another function to go through.
-    let mut next = 0;
-    while let Some(code) = linker.all.get(next).copied() {
-        functions.function(next as u32);
+    for code in &linker.functions {
+        functions.function(types.len());
         let (params, result) = (value_types(&code.params), code.result.map(ValType::from));
         types.ty().function(params, result);
         let mut bytes = code.bytes.clone();
         for (at, callee) in &code.calls {
-            fill(&mut bytes[*at..at + GAP], linker.index(*callee));
+            fill(&mut bytes[*at..at + GAP], index(linker.places[callee]));
         }
         let mut body = Function::new_with_locals_types(value_types(&code.locals));
         body.raw(bytes);
         bodies.function(&body);
-        next += 1;
     }
 
     // The host provides the memory, so that it can limit it.
-    let mut imports = ImportSection::new();
     let memory = MemoryType {
         minimum: 1,
         maximum: None,
@@ -97,21 +113,45 @@ pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate:
 
 struct Linker<'db> {
     db: &'db dyn Database,
-    /// Every function in the module, by index.
-    all: Vec<&'db Code<'db>>,
-    indices: HashMap<Instance<'db>, u32>,
+    /// What the module imports, by name. Only the types of its code matter.
+    externs: Vec<(String, &'db Code<'db>)>,
+    /// Every function that is in the module.
+    functions: Vec<&'db Code<'db>>,
+    places: HashMap<Instance<'db>, Place>,
+}
+
+/// Which of the [`Linker`]'s functions one is.
+#[derive(Clone, Copy)]
+enum Place {
+    Extern(u32),
+    Function(u32),
 }
 
 impl<'db> Linker<'db> {
-    /// The index of a function, which this adds if it is new.
-    fn index(&mut self, instance: Instance<'db>) -> u32 {
-        *self.indices.entry(instance).or_insert_with(|| {
-            let code = code(self.db, instance).as_ref();
-            self.all.push(code.expect("only what is checked is linked"));
-            self.all.len() as u32 - 1
-        })
+    /// Finds a function, which this adds if it is new.
+    fn place(&mut self, instance: Instance<'db>) -> Place {
+        if let Some(place) = self.places.get(&instance) {
+            return *place;
+        }
+        let code = code(self.db, instance).as_ref();
+        let place = match instance.external(self.db) {
+            Some(name) => {
+                self.externs.push((name, code.expect(CHECKED)));
+                Place::Extern(self.externs.len() as u32 - 1)
+            }
+            None => self.add(code),
+        };
+        self.places.insert(instance, place);
+        place
+    }
+
+    fn add(&mut self, code: Option<&'db Code<'db>>) -> Place {
+        self.functions.push(code.expect(CHECKED));
+        Place::Function(self.functions.len() as u32 - 1)
     }
 }
+
+const CHECKED: &str = "only what is checked is linked";
 
 fn value_types(types: &[crate::wasm::Type]) -> impl ExactSizeIterator<Item = ValType> {
     types.iter().copied().map(ValType::from)

@@ -1,13 +1,15 @@
-//! What a host can call, and what the compiler adds for it.
+//! What a host can call, what the compiler adds for it, and what a host provides.
 
 use ruff_text_size::Ranged;
 use salsa::Database;
 
 use crate::check::default;
-use crate::db::{Def, DefKind};
-use crate::syntax::{Error, Span};
+use crate::db::{Def, DefKind, export};
+use crate::syntax::{Error, Span, is_empty};
 use crate::tree::{Expr, ExprKind};
-use crate::types::{Instance, Mode, Param, Tuple, Ty, class, init, signature, type_params};
+use crate::types::{
+    Instance, Mode, Param, ParamKind, Tuple, Ty, class, init, signature, type_params,
+};
 
 /// A function that a module exports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +155,58 @@ pub(crate) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let returns = def.function(db).and_then(|f| f.returns.as_deref());
     let at = returns.map_or(def.name_span(db), Ranged::range);
     errors.push(Error::new(at, message));
+    errors
+}
+
+/// Finds why a function cannot be an extern.
+pub(crate) fn extern_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
+    let Some(f) = def.function(db) else {
+        return Vec::new();
+    };
+    let sig = signature(db, def);
+    let mut errors = Vec::new();
+    if export(db, def).is_some() {
+        let message = "a host provides this, so it has no need to call it";
+        errors.push(Error::new(def.name_span(db), message));
+    }
+    if let Some(stmt) = f.body.iter().find(|stmt| !is_empty(stmt)) {
+        errors.push(Error::new(
+            stmt.range(),
+            "an extern has no body; write `...`",
+        ));
+    }
+    let written = f
+        .type_params
+        .iter()
+        .flat_map(|written| &written.type_params);
+    for (param, written) in type_params(db, def).iter().zip(written) {
+        if matches!(
+            param,
+            Ty::Param {
+                kind: ParamKind::Type,
+                ..
+            }
+        ) {
+            let message = "an extern has to list its types, as in `T: (f32, f64)`";
+            errors.push(Error::new(written.range(), message));
+        }
+    }
+    for (param, span) in host_params(db, def) {
+        // Its address and length are all that such a function gets.
+        let is_view = matches!(param.ty, Ty::Slice(of) if !of.of(db).has_slice(db));
+        if param.ty.has_slice(db) && !is_view {
+            let message = "an extern can take a `Slice`, but nothing that has one in it";
+            errors.push(Error::new(span, message));
+        }
+    }
+    if sig.lends.is_some() || sig.returns.has_slice(db) {
+        let at = f
+            .returns
+            .as_ref()
+            .map_or(def.name_span(db), |ty| ty.range());
+        let message = "an extern cannot lend its result, as nothing says how long that can be used";
+        errors.push(Error::new(at, message));
+    }
     errors
 }
 

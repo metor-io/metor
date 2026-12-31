@@ -83,10 +83,20 @@ impl<'db> Lower<'db> {
             passed.push((0, address(Place::local(pointer), span)));
         }
         passed.sort_by_key(|(slot, _)| *slot);
+        let mut args: Vec<_> = passed.into_iter().map(|(_, arg)| arg).collect();
+        if sig.external.is_some() {
+            args.extend(callee.constants(self.db).map(|constant| {
+                let kind = match constant.ty(self.db) {
+                    Ty::Bool => M::Bool(constant.value(self.db) != 0),
+                    _ => M::Int(constant.value(self.db)),
+                };
+                Expr::new(self.scalar_of(constant.ty(self.db)), kind)
+            }));
+        }
         self.out.push(Stmt::Call {
             to,
             callee,
-            args: passed.into_iter().map(|(_, arg)| arg).collect(),
+            args,
             span,
         });
     }

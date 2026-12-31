@@ -7,7 +7,7 @@ use ruff_python_ast::name::Name;
 use salsa::{Database, SalsaValue};
 use smallvec::{SmallVec, smallvec};
 
-use super::{ParamKind, Reader, Ty, class, class_grows, init};
+use super::{ParamKind, Reader, Ty, class, class_grows, init, signature};
 use crate::db::{Def, DefKind, prelude};
 use crate::syntax::Error;
 
@@ -163,6 +163,27 @@ impl<'db> Instance<'db> {
 
     pub(crate) fn node_count(self, db: &'db dyn Database) -> usize {
         self.types(db).iter().map(|ty| ty.node_count(db)).sum()
+    }
+
+    /// The C function that this is, if it is an extern. There is one for each type,
+    /// as in `nox_inverse_f64`.
+    pub(crate) fn external(self, db: &'db dyn Database) -> Option<String> {
+        let mut name = signature(db, self.def(db)).external.clone()?;
+        for ty in self.types(db) {
+            if !matches!(ty, Ty::Const(_)) {
+                name += &format!("_{}", ty.show(db));
+            }
+        }
+        Some(name)
+    }
+
+    /// The constants that it is for. An extern gets these after its arguments.
+    pub(crate) fn constants(self, db: &'db dyn Database) -> impl Iterator<Item = Const<'db>> {
+        let types = self.types(db).iter();
+        types.filter_map(|ty| match ty {
+            Ty::Const(constant) => Some(*constant),
+            _ => None,
+        })
     }
 
     /// How messages name it, such as `f` or `f[i32]`.

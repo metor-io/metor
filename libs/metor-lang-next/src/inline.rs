@@ -2,14 +2,14 @@
 //!
 //! This is after [`flow`](crate::flow), so it changes neither which programs are
 //! right nor what the errors say. A function is put in place if it is small, returns
-//! only at its end, and calls nothing that stays a call.
+//! only at its end, and calls nothing that stays a call, as an extern does.
 
 use salsa::Database;
 
 use crate::lower::lower;
 use crate::mir::{Call, Expr, ExprKind, Function, Home, Local, LocalId, Place, Stmt};
 use crate::syntax::Span;
-use crate::types::Instance;
+use crate::types::{Instance, signature};
 use crate::unroll::{size, unroll};
 
 /// The most statements and expressions in a function that is put in place. It has
@@ -50,6 +50,9 @@ pub(crate) fn inline<'db>(db: &'db dyn Database, function: &Function<'db>) -> Fu
 /// depend on nothing else in the body, so few change if a large one does.
 #[salsa::tracked(cycle_result = leads_back)]
 fn small<'db>(db: &'db dyn Database, callee: Instance<'db>) -> Option<Function<'db>> {
+    if signature(db, callee.def(db)).external.is_some() {
+        return None;
+    }
     let function = lower(db, callee).as_ref()?;
     let returns_early = match function.body.split_last() {
         Some((Stmt::Return(..), before)) => has_return(before),

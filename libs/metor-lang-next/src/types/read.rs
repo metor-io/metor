@@ -34,6 +34,8 @@ pub(crate) struct Signature<'db> {
     pub returns: Ty<'db>,
     /// Whether it returns a `mut[T]` or a `ref[T]`, which is a part of an argument.
     pub lends: Option<Mode>,
+    /// The C function that this is, as in `@extern("nox_inverse")`.
+    pub external: Option<String>,
     pub errors: Vec<Error>,
 }
 
@@ -61,6 +63,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
         has_self: false,
         returns: Ty::None,
         lends: None,
+        external: None,
         errors: Vec::new(),
     };
     let Some(f) = def.function(db) else {
@@ -70,6 +73,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     let is_init = method.is_some_and(|(_, name)| name == "__init__");
     let is_static = reader.decorators(f, def.kind(db) == DefKind::Method, is_init);
     signature.has_self = def.kind(db) == DefKind::Method && !is_static;
+    signature.external = f.decorator_list.iter().find_map(external);
     if f.is_async {
         reader.error(f.name.range, "`async` is not supported");
     }
@@ -484,6 +488,15 @@ impl<'db> Reader<'db> {
                     is_static = true;
                     continue;
                 }
+                None if external(decorator).is_some_and(|name| is_symbol(&name)) => {
+                    if !in_class {
+                        continue;
+                    }
+                    "a method cannot be an extern"
+                }
+                _ if name.or(called.and_then(|call| name_of(&call.func))) == Some("extern") => {
+                    "name a C function and whose it is, as in `@extern(\"nox_inverse\")`"
+                }
                 Some("export") if in_class => "a method cannot be exported",
                 _ if in_class => "unknown decorator",
                 _ if exported_by(self.db, self.file, decorator).is_some() => {
@@ -505,6 +518,30 @@ impl<'db> Reader<'db> {
 
 const NOT_A_TYPE: &str =
     "a protocol is not a type; use it for a `T`, as in `def f[T: Filter](x: ref[T])`";
+
+/// The name in `@extern("name")`.
+fn external(decorator: &ast::Decorator) -> Option<String> {
+    let call = decorator.expression.as_call_expr()?;
+    match (&call.arguments.args[..], &call.arguments.keywords[..]) {
+        ([ast::Expr::StringLiteral(name)], []) if name_of(&call.func) == Some("extern") => {
+            Some(name.value.to_str().into())
+        }
+        _ => None,
+    }
+}
+
+/// Whether C could call a function this, and it starts with whose it is, so that it
+/// clashes with nothing else in a program.
+fn is_symbol(name: &str) -> bool {
+    let is_word = |part: &str| part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let owned = name.split_once('_');
+    owned.is_some_and(|(owner, rest)| {
+        owner.starts_with(|c: char| c.is_ascii_alphabetic())
+            && is_word(owner)
+            && !rest.is_empty()
+            && is_word(rest)
+    })
+}
 
 /// The other side of a `.. | None`.
 fn beside_none(expr: &ast::Expr) -> Option<&ast::Expr> {

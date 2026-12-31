@@ -9,6 +9,7 @@ use salsa::{Database, SalsaValue};
 use smallvec::{SmallVec, smallvec};
 
 use crate::syntax::{self, Error, Span, name_of};
+use crate::types::signature;
 
 /// One module's source.
 #[salsa::input(debug)]
@@ -117,11 +118,12 @@ impl<'db> Def<'db> {
         }
     }
 
-    /// Whether source says what it does, rather than the compiler, or each class
-    /// that has a protocol.
+    /// Whether source says what it does, rather than the compiler, the host, or each
+    /// class that has a protocol.
     pub(crate) fn has_body(self, db: &'db dyn Database) -> bool {
         let class = self.method(db).map(|(class, _)| class.kind(db));
-        !self.is_intrinsic(db) && class != Some(DefKind::Protocol)
+        let is_external = signature(db, self).external.is_some();
+        !self.is_intrinsic(db) && !is_external && class != Some(DefKind::Protocol)
     }
 
     /// What a call names it: a method without its class, and an `__init__` as the

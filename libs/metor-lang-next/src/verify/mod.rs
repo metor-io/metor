@@ -17,7 +17,7 @@ use crate::check::floor_div;
 use crate::compiler::deep;
 use crate::host::{Role, Runs, defaults_type};
 use crate::inline::{inline, inlined};
-use crate::lower::{lower, lower_defaults};
+use crate::lower::{lower, lower_defaults, scalar_of};
 use crate::mir::{
     Borrow, CompareOp, Expr, ExprKind, Function, Home, LocalId, Op, Place, Scalar, Stmt,
 };
@@ -47,6 +47,11 @@ pub enum Arg {
     /// The address of a slice, which views this many elements with these bytes.
     Slice(Vec<u8>, u32),
 }
+
+/// Calls the extern of this name as a host would, and returns the bits of its result
+/// if that is a scalar. An [`Arg::Value`] is a copy, which it can change. The first is
+/// where any other result goes.
+pub type Provide<'a> = &'a dyn Fn(&str, &mut [Arg]) -> Option<u64>;
 
 /// What a call leaves.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,15 +93,37 @@ pub fn call(
 ///
 /// # Panics
 ///
-/// As [`call`] does, or if an argument is not what the function takes.
+/// As [`call`] does, or if an argument is not what the function takes, or if it calls
+/// an extern.
 pub fn call_with(
     compiler: &Compiler,
     name: &str,
     args: &[Arg],
     steps: u32,
 ) -> Result<Returned, Stop> {
-    let result = call_once(compiler, name, args, steps, false);
-    let again = call_once(compiler, name, args, steps, true);
+    let provide: Provide<'_> = &|name, _| panic!("nothing provides `{name}`");
+    call_provided(compiler, name, args, steps, provide)
+}
+
+/// Calls the export `name` as [`call_with`] does, with a host that provides externs.
+/// Each has to do the same whenever it is called.
+///
+/// # Errors
+///
+/// Says why it stopped.
+///
+/// # Panics
+///
+/// As [`call_with`] does, but for the externs.
+pub fn call_provided(
+    compiler: &Compiler,
+    name: &str,
+    args: &[Arg],
+    steps: u32,
+    provide: Provide<'_>,
+) -> Result<Returned, Stop> {
+    let result = call_once(compiler, name, args, steps, provide, false);
+    let again = call_once(compiler, name, args, steps, provide, true);
     // Each takes another number of steps.
     if result != Err(Stop::Limit) && again != Err(Stop::Limit) {
         assert_eq!(
@@ -112,6 +139,7 @@ fn call_once(
     name: &str,
     args: &[Arg],
     steps: u32,
+    provide: Provide<'_>,
     inlines: bool,
 ) -> Result<Returned, Stop> {
     let db = compiler.db();
@@ -144,6 +172,7 @@ fn call_once(
     }
     let mut machine = Machine {
         db,
+        provide,
         inlines,
         steps,
         calls: 0,
@@ -255,8 +284,9 @@ enum Next {
     Return(Option<Value>),
 }
 
-struct Machine<'db> {
+struct Machine<'a, 'db> {
     db: &'db dyn Database,
+    provide: Provide<'a>,
     /// Whether it runs what the backends compile.
     inlines: bool,
     /// How many are left.
@@ -277,7 +307,7 @@ struct Frame<'a, 'db> {
     own: Vec<Pointer>,
 }
 
-impl<'db> Machine<'db> {
+impl<'db> Machine<'_, 'db> {
     /// Puts what the host has in memory.
     fn pass(&mut self, bytes: &[u8], access: Access) -> Pointer {
         let size = bytes.len() as u32;
@@ -288,12 +318,78 @@ impl<'db> Machine<'db> {
     }
 
     fn call(&mut self, callee: Instance<'db>, args: Vec<Value>) -> Result<Option<Value>, Stop> {
+        if let Some(name) = callee.external(self.db) {
+            return Ok(self.call_extern(&name, callee, &args));
+        }
         let function = match self.inlines {
             true => inlined(self.db, callee),
             false => lower(self.db, callee),
         };
         let function = function.as_ref().expect("nothing is wrong");
         self.run(function, args)
+    }
+
+    /// Calls what the host provides, with copies of all that it can read.
+    fn call_extern(&mut self, name: &str, callee: Instance<'db>, args: &[Value]) -> Option<Value> {
+        let (db, types) = (self.db, callee.types(self.db));
+        let sig = signature(db, callee.def(db));
+        let returns = sig.returns.replace(db, types);
+        let has_out = returns != Ty::None && !returns.is_scalar();
+        let params = sig.params.iter().map(|param| {
+            let ty = param.ty.replace(db, types);
+            (ty, param.mode == Mode::Change)
+        });
+        let constants = callee
+            .constants(db)
+            .map(|constant| (constant.ty(db), false));
+        let out = has_out.then_some((returns, true));
+        let all: Vec<_> = out.into_iter().chain(params).chain(constants).collect();
+        assert_eq!(all.len(), args.len());
+        let passed = args.iter().zip(&all).enumerate();
+        let mut passed: Vec<_> = passed
+            .map(|(i, (value, (ty, _)))| match (*value, *ty) {
+                (Value::Address(None), _) => Arg::None,
+                (Value::Address(Some(at)), Ty::Slice(of)) => {
+                    let view = self.memory.read(at, ADDRESS.size + 4);
+                    let (address, len) = view.split_at(ADDRESS.size as usize);
+                    let address = from_bytes(Scalar::Int(Int::U64), address).bits();
+                    let len = from_bytes(Scalar::Int(Int::U32), len).bits() as u32;
+                    let elements = self.addresses[address as usize];
+                    let size = size(db, of.of(db)).size * len;
+                    Arg::Slice(self.known(elements, size), len)
+                }
+                // Nothing is there yet.
+                (Value::Address(Some(_)), ty) if has_out && i == 0 => {
+                    Arg::Value(vec![0; size(db, ty).size as usize])
+                }
+                (Value::Address(Some(at)), ty) => {
+                    // A `ref[T] | None` points to the `T`.
+                    let is_nullable = sig.params.get(i - usize::from(has_out));
+                    let is_nullable = is_nullable.is_some_and(|param| param.mode == Mode::Read);
+                    let ty = if is_nullable { ty.payload(db) } else { ty };
+                    Arg::Value(self.known(at, size(db, ty).size))
+                }
+                (value, _) => Arg::Scalar(value.bits()),
+            })
+            .collect();
+        let bits = (self.provide)(name, &mut passed);
+        for ((value, (_, can_change)), passed) in args.iter().zip(&all).zip(passed) {
+            if let (Value::Address(Some(at)), true, Arg::Value(bytes)) = (value, can_change, passed)
+            {
+                let bytes: Vec<_> = bytes.into_iter().map(Some).collect();
+                self.memory.write(*at, &bytes);
+            }
+        }
+        returns.is_scalar().then(|| {
+            let bits = bits.expect("it returns a scalar");
+            Value::from_bits(scalar_of(db, returns), bits)
+        })
+    }
+
+    /// The bytes that are at `at`, with 0 for each that is not set.
+    fn known(&mut self, at: Pointer, size: u32) -> Vec<u8> {
+        let bytes = self.memory.read(at, size).into_iter();
+        bytes.map(|byte| byte.unwrap_or(0)).collect()
     }
 
     fn run(&mut self, function: &Function<'db>, args: Vec<Value>) -> Result<Option<Value>, Stop> {

@@ -166,6 +166,9 @@ def export[F: Callable[..., Any]](f: F, /) -> F:
 @overload
 def export[F: Callable[..., Any]](tag: str, /) -> Callable[[F], F]: ...
 
+def extern[F: Callable[..., Any]](name: str, /) -> Callable[[F], F]:
+    """`@extern("nox_inverse")` calls a C function that the host provides."""
+
 # Sequences
 
 class Slice[T](Sliced[T]):

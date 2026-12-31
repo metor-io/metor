@@ -27,7 +27,8 @@ fn replaced<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<tree:
     Some(body.replace(db, instance.types(db)))
 }
 
-/// Lowers a function, unless the checker found something wrong.
+/// Lowers a function, unless the checker found something wrong. An extern has only
+/// parameters.
 #[salsa::tracked]
 pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Function<'db>> {
     let (def, types) = (instance.def(db), instance.types(db));
@@ -45,7 +46,7 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Func
     if has_out {
         lower.local(Home::Pointer);
     }
-    let params = lower.locals.len() + sig.params.len();
+    let mut params = lower.locals.len() + sig.params.len();
     for var in &body.vars {
         let home = match var.kind {
             VarKind::Param(Mode::Change) | VarKind::Borrow(Mode::Change) => Home::Pointer,
@@ -62,7 +63,12 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Func
             has_slice: var.ty.can_borrow(db),
         });
     }
-    if def.is_intrinsic(db) {
+    if sig.external.is_some() {
+        for constant in instance.constants(db) {
+            lower.local(Home::Register(scalar_of(db, constant.ty(db))));
+            params += 1;
+        }
+    } else if def.is_intrinsic(db) {
         lower.intrinsic(def.name(db), returns);
     } else {
         lower.copy_params();
@@ -104,7 +110,7 @@ pub fn lower_defaults<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Funct
     })
 }
 
-fn scalar_of<'db>(db: &'db dyn Database, ty: Ty<'db>) -> Scalar {
+pub(crate) fn scalar_of<'db>(db: &'db dyn Database, ty: Ty<'db>) -> Scalar {
     match ty {
         Ty::Int(int) => Scalar::Int(int),
         Ty::Float(float) => Scalar::Float(float),

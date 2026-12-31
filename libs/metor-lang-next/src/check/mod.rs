@@ -159,6 +159,9 @@ pub(crate) fn type_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Erro
             if export(db, def).is_some() {
                 errors.extend(host::errors(db, def));
             }
+            if sig.external.is_some() {
+                errors.extend(host::extern_errors(db, def));
+            }
             sig.params.iter().map(|param| param.has_default).collect()
         }
         DefKind::Class | DefKind::Enum | DefKind::Protocol => {

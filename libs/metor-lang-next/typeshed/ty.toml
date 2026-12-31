@@ -14,5 +14,7 @@ redundant-condition = "ignore"
 # Here each `@overload` has a body, and nothing else follows them.
 missing-overload-implementation = "ignore"
 useless-overload-body = "ignore"
+# An `@extern` has a `...` for its body. The compiler finds other functions that do.
+invalid-implicit-return-in-function-with-stub-body = "ignore"
 # `rejected.py` relies on this.
 unused-ignore-comment = "error"
