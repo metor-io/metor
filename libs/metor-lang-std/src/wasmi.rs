@@ -4,14 +4,16 @@
 //! anywhere, so a matrix in it could be unaligned, and is copied then.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
 use inplace_it::{UninitializedSliceMemoryGuard, inplace_or_alloc_array};
 use wasmi::errors::LinkerError;
-use wasmi::{AsContextMut, Caller, Error, Func, Linker, Memory, TrapCode};
+use wasmi::{AsContextMut, Caller, Error, Func, Linker, Memory, TrapCode, WasmTy};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::{math_funcs, product_funcs, square_funcs};
+use crate::text::{Style, Text, format_text};
+use crate::{format_funcs, math_funcs, product_funcs, square_funcs};
 
 /// Adds all of the functions to a linker, for a module that has this memory.
 ///
@@ -26,6 +28,8 @@ pub fn add_to_linker<T: 'static>(
     let mut all = math_funcs(&mut store);
     all.extend(product_funcs(&mut store, memory));
     all.extend(square_funcs(&mut store, memory));
+    all.extend(format_funcs(&mut store, memory));
+    all.push(("metor_format_text", text(&mut store, memory)));
     for (name, func) in all {
         linker.define("env", name, func)?;
     }
@@ -97,6 +101,64 @@ pub(crate) fn square<T: 'static, N: Number>(
     Func::wrap(store, run)
 }
 
+/// Wraps what adds a number to text. A module has a small integer as an `i32`.
+pub(crate) fn format<T: 'static, N: WasmTy + 'static>(
+    store: &mut impl AsContextMut<Data = T>,
+    memory: Memory,
+    format: fn(N, &mut Text<'_>, Style) -> fmt::Result,
+) -> Func {
+    let run = move |mut caller: Caller<'_, T>, out: u32, len: u32, value: N, style: u64, room| {
+        let bytes = memory.data_mut(&mut caller);
+        add(bytes, [out, len, room], 0..0, |out, _| {
+            format(value, out, Style(style))
+        })
+    };
+    Func::wrap(store, run)
+}
+
+/// Wraps what adds text to text.
+fn text<T: 'static>(store: &mut impl AsContextMut<Data = T>, memory: Memory) -> Func {
+    let run = move |mut caller: Caller<'_, T>, out: u32, len: u32, text: u32, style: u64, room| {
+        let bytes = memory.data_mut(&mut caller);
+        let view = part::<[u32; 3]>(bytes, text, [1, 1], 0)?;
+        // The upper half of the address is 0.
+        let [address, _, size] = read(&bytes[view]);
+        let text = match size {
+            0 => 0..0,
+            _ => part::<u8>(bytes, address, [size, 1], 0)?,
+        };
+        add(bytes, [out, len, room], text, |out, text| {
+            format_text(out, text, Style(style))
+        })
+    };
+    Func::wrap(store, run)
+}
+
+/// Adds to the text at `out`, whose length is at `len`. That cannot overlap with `text`.
+fn add(
+    bytes: &mut [u8],
+    [out, len, room]: [u32; 3],
+    text: Range<usize>,
+    format: impl FnOnce(&mut Text<'_>, &str) -> fmt::Result,
+) -> Result<u32, Error> {
+    let out = part::<u8>(bytes, out, [room, 1], 0)?;
+    let len = part::<u32>(bytes, len, [1, 1], 0)?;
+    let before: u32 = read(&bytes[len.clone()]);
+    let both = bytes.get_disjoint_mut([out, text]).ok();
+    let rest = both.and_then(|[out, text]| Some((out.get_mut(before as usize..)?, text)));
+    let (rest, text) = rest.ok_or(TrapCode::MemoryOutOfBounds)?;
+    let mut rest = Text::new(rest);
+    let fits = format(&mut rest, str::from_utf8(text).unwrap_or_default()).is_ok();
+    let after = before + rest.len() as u32;
+    bytes[len].copy_from_slice(after.as_bytes());
+    Ok(fits.into())
+}
+
+/// The number that these bytes are, wherever they are.
+fn read<N: Number>(bytes: &[u8]) -> N {
+    N::read_from_bytes(bytes).expect("it has this size")
+}
+
 /// Where the bytes of a matrix at `at` are, and `more` after it.
 fn part<N>(bytes: &[u8], at: u32, shape: [u32; 2], more: usize) -> Result<Range<usize>, Error> {
     let [rows, cols] = shape.map(|size| size as usize);
@@ -162,6 +224,38 @@ mod tests {
             ("nox_matmul_i32", vec![0, 0, 0, huge, 0, huge], outside),
         ] {
             assert_eq!(call(name, &args), expected, "{name}{args:?}");
+        }
+    }
+
+    #[test]
+    fn text_has_to_be_in_memory() {
+        const END: u32 = 1 << 16;
+        let outside = Err(Some(TrapCode::MemoryOutOfBounds));
+        // Each has a view at 0 and a length at 16.
+        for (address, size, out, before, room, expected) in [
+            (32, 2, 40, 1, 3, Ok(1)),
+            (32, 3, 40, 1, 3, Ok(0)),
+            (32, 0, 40, 3, 3, Ok(1)),
+            (32, 0, 40, 4, 3, outside),
+            (32, 2, END - 3, 1, 3, Ok(1)),
+            (32, 2, END - 2, 1, 3, outside),
+            (END - 1, 2, 40, 1, 3, outside),
+            // It would change the text that it reads.
+            (32, 9, 40, 0, 3, outside),
+        ] {
+            let engine = Engine::default();
+            let mut store = Store::new(&engine, ());
+            let memory = Memory::new(&mut store, MemoryType::new(1, None)).expect("there is room");
+            let bytes = memory.data_mut(&mut store);
+            bytes[..12].copy_from_slice([address, 0, size].as_bytes());
+            bytes[16..20].copy_from_slice(&u32::to_le_bytes(before));
+            let args = [out, 16, 0].map(|x: u32| Val::I32(x.cast_signed()));
+            let more = [Val::I64(0), Val::I32(room)];
+            let mut result = [Val::I32(0)];
+            let func = text(&mut store, memory);
+            let called = func.call(&mut store, &[&args[..], &more].concat(), &mut result);
+            let found = called.map(|()| result[0].i32().expect("it is a `bool`"));
+            assert_eq!(found.map_err(|error| error.as_trap_code()), expected);
         }
     }
 

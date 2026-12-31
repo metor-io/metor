@@ -45,6 +45,15 @@ impl<'db> Checker<'db> {
             }
             ast::Stmt::AugAssign(a) => {
                 let mut left = self.expr(&a.target);
+                if let ast::Expr::FString(e) = &*a.value
+                    && self.is_stored_text(left.ty)
+                {
+                    if e.value.elements().any(|part| part.is_interpolation()) {
+                        self.hold_indices(&mut left, out);
+                    }
+                    out.push(Stmt::Eval(self.add_format(left, e, span)));
+                    return;
+                }
                 let right = self.expr(&a.value);
                 if let Some(name) = name_of(&a.target)
                     && self.var(name).is_none()

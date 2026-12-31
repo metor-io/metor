@@ -27,10 +27,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How often a call of `name` through wasmi allocates, for `n x n` matrices of `f64`
-/// that have an inverse.
-fn count(name: &str, n: u32) -> usize {
-    const FROM: usize = 1 << 16;
+const FROM: usize = 1 << 16;
+
+/// How often a call of `name` through wasmi allocates, with an `n x n` matrix of `f64`
+/// that has an inverse at [`FROM`].
+fn count(name: &str, n: u32, args: &[Val], results: &mut [Val]) -> usize {
     let engine = Engine::default();
     let mut store = Store::new(&engine, ());
     let memory = Memory::new(&mut store, MemoryType::new(2, None)).expect("there is room");
@@ -43,6 +44,18 @@ fn count(name: &str, n: u32) -> usize {
         let written = memory.write(&mut store, FROM + i * 8, &x.to_le_bytes());
         written.expect("it fits");
     }
+    let mut run = || {
+        let before = COUNT.get();
+        func.call(&mut store, args, results).expect("no trap");
+        COUNT.get() - before
+    };
+    // The first call can set something up.
+    run();
+    run()
+}
+
+/// How often it allocates to work on such a matrix.
+fn count_matrix(name: &str, n: u32) -> usize {
     let from = Val::I32(FROM as i32);
     let size = Val::I32(n as i32);
     let args = match name {
@@ -56,14 +69,7 @@ fn count(name: &str, n: u32) -> usize {
         ],
         _ => vec![Val::I32(0), from, size],
     };
-    let mut run = || {
-        let before = COUNT.get();
-        func.call(&mut store, &args, &mut []).expect("no trap");
-        COUNT.get() - before
-    };
-    // The first call can set something up.
-    run();
-    run()
+    count(name, n, &args, &mut [])
 }
 
 #[test]
@@ -75,9 +81,34 @@ fn small_matrices_allocate_nothing() {
         ("nox_matmul_f64", 16),
     ] {
         for n in 1..=largest {
-            assert_eq!(count(name, n), 0, "{name} for {n}x{n}");
+            assert_eq!(count_matrix(name, n), 0, "{name} for {n}x{n}");
         }
     }
     // It does count.
-    assert!(count("nox_inverse_f64", 40) > 0);
+    assert!(count_matrix("nox_inverse_f64", 40) > 0);
+}
+
+#[test]
+fn text_allocates_nothing() {
+    // The matrix is no more than zeros there, which is a view of no text.
+    let [out, len, room] = [0, 512, 400].map(Val::I32);
+    let text = Val::I32(1024);
+    let fixed = i64::from(b'f') << 8;
+    for (name, value, style) in [
+        ("metor_format_f64", Val::F64(1e300.into()), fixed),
+        ("metor_format_f64", Val::F64(1.25e-9.into()), 0),
+        ("metor_format_f32", Val::F32(0.1.into()), 0),
+        ("metor_format_u64", Val::I64(-1), 0),
+        ("metor_format_text", text, 9 << 53),
+    ] {
+        let args = [
+            out.clone(),
+            len.clone(),
+            value,
+            Val::I64(style),
+            room.clone(),
+        ];
+        let mut fits = [Val::I32(0)];
+        assert_eq!(count(name, 1, &args, &mut fits), 0, "{name}");
+    }
 }

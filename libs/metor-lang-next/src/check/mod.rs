@@ -11,6 +11,7 @@
 mod array;
 mod call;
 mod expr;
+mod format;
 mod generic;
 mod index;
 mod loops;
@@ -343,6 +344,13 @@ impl<'db> Checker<'db> {
         });
         if value.ty == Ty::None {
             return self.error(e.range(), "a constant needs a value");
+        }
+        // Each use has variables of its own.
+        if !self.vars.is_empty() {
+            return self.error(
+                e.range(),
+                "an f-string cannot be a part of a constant or a default",
+            );
         }
         if value.node_count() > MAX_SIZE {
             let message = "this needs too many constants and defaults inside one another";

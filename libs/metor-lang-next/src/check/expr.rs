@@ -18,7 +18,10 @@ impl<'db> Checker<'db> {
     /// Checks an expression that should be a `ty`, or something that fits one.
     pub(super) fn wanted(&mut self, e: &ast::Expr, ty: Ty<'db>) -> Expr<'db> {
         if let ast::Expr::StringLiteral(e) = e {
-            return self.text(e, Some(ty.payload(self.db)));
+            return self.text(e, Some(ty));
+        }
+        if let ast::Expr::FString(e) = e {
+            return self.format(e, Some(ty));
         }
         // Each arm of `x if c else None` fits by itself.
         if let ast::Expr::If(e) = e
@@ -113,6 +116,7 @@ impl<'db> Checker<'db> {
                 }
             },
             ast::Expr::StringLiteral(e) => self.text(e, None),
+            ast::Expr::FString(e) => self.format(e, None),
             ast::Expr::Name(name) => match self.var(&name.id) {
                 Some(var) => self.variable(var, span),
                 None => self.global(&name.id, span),

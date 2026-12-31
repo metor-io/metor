@@ -27,6 +27,10 @@ impl<'db> Lower<'db> {
         let kind = match &e.kind {
             // Of a `T` that turned out to be a scalar.
             ExprKind::Copy(place) | ExprKind::Move(place) => return self.scalar(place),
+            ExprKind::Let(names, last) => {
+                self.name_all(names);
+                return self.scalar(last);
+            }
             ExprKind::Int(value) => M::Int(*value),
             ExprKind::Float(value) => M::Float(*value),
             ExprKind::Bool(value) => M::Bool(*value),
@@ -308,6 +312,10 @@ impl<'db> Lower<'db> {
                 }
             }
             ExprKind::Bytes(bytes) => self.constant(bytes, to, e),
+            ExprKind::Let(names, last) => {
+                self.name_all(names);
+                self.into(last, to);
+            }
             ExprKind::Repeat(value) => self.repeat(value, to, e.ty),
             ExprKind::If(parts) => {
                 let [test, a, b] = &**parts;

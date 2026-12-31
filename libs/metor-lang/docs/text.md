@@ -1,6 +1,6 @@
 # Text and logs
 
-How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. Step 1 of the [order](#order) is built.
+How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. Steps 1 and 2 of the [order](#order) are built.
 
 ## Where the original ended up
 
@@ -36,19 +36,22 @@ Both types are classes in the prelude:
 - **`==` compares any two of them.**
 - **`b"abc"`** is an `Array[u8, Literal[3]]`.
 
-The compiler knows these things of text: what is in quotes, that `FixedStr` becomes `str`, and `+=`. The rest is in the language.
+The compiler knows these things of text: what is in quotes, f-strings, that `FixedStr` becomes `str`, and `+=`. The rest is in the language.
 
 The bytes of a program's texts are in the module, each once, after its stack. `heap_base` is after that. So a module can need more than one page of memory to start with, and its import says how many.
 
 ### f-strings
 
-An f-string adds each of its parts to a `FixedStr`, in order. `f"{name}: {rate:.2f}"` adds `name`, then `": "`, then `rate`. Versions of one function in the prelude say how to add each type.
+An f-string adds each of its parts to a `FixedStr`, in order. `f"{name}: {rate:.2f}"` adds `name`, then `": "`, then `rate`. Versions of `FixedStr._format` in the prelude say how to add each type.
+
+- **All values are worked out first**, from left to right, and then added. So `line += f"{len(line)}"` adds how long `line` was, as in Python. `line += f"{line}"` is an error, since it would read what it changes.
+- **Nothing is added after a part that does not fit.** All values are still worked out.
 
 - **It needs a place to go**: a `FixedStr` that is wanted there, or the one before a `+=`. `x = f".."` alone is an error that asks for a type. The original gave it room for the longest text that it could be, which is 339 bytes for one `{x:.2f}`.
-- **`{x}` takes** numbers, `bool`, text, enums, which show the name of their member, and arrays of numbers. A class can have a `__str__` that returns a `FixedStr` of the size it needs.
-- **What is after the `:` is as in Python**: `.3f`, `.2e`, `04d`, `x`, `#06x`, `b`, and a width with a fill, an alignment, and a sign. If it does not suit the type, that is an error when compiling.
-- **`{x=}` shows `x=1.5`**, as in Python.
-- **An extern formats numbers**, in `metor-lang-std`.
+- **`{x}` takes** numbers, `bool`, text, enums, which show the name of their member, and arrays and slices of numbers with one or two dimensions. A class can have a `__str__`, which returns a `FixedStr` of the size it needs, or a `str`.
+- **What is after the `:` is as in Python**: `.3f`, `.2e`, `04d`, `x`, `#06x`, `b`, and a width with a fill, an alignment, and a sign. If it does not suit the type, that is an error when compiling. An integer does not take `.2f`, so write `f64(n)`. What it is for an array is for each number in it.
+- **`{x=}` shows `x=1.5`**, as in Python. Text has no quotes there.
+- **An extern formats numbers**, in `metor-lang-std`. There is one for each type, such as `metor_format_f64`, and `metor_format_text` for text with a width. None of them allocates. The style is a `u64` that the compiler packs.
 
 ### `FrameStr`
 
@@ -96,7 +99,7 @@ def warn(text: ref[Line], /, *, at: Location = caller()) -> None: ...
 ## Order
 
 1. **`str`, `FixedStr`, and text in quotes.** Built 2026-12-31.
-2. **f-strings**, with the extern for numbers.
+2. **f-strings**, with the extern for numbers. Built 2026-12-31.
 3. **`log`**, with `import log` and `caller()`.
 4. **The rest of the original's text**: `in`, `match`, `split`, and `f64.parse(text)`.
 
@@ -104,4 +107,7 @@ def warn(text: ref[Line], /, *, at: Location = caller()) -> None: ...
 
 ## Limits for now
 
+- An f-string cannot be a part of a constant or of a default.
+- `{x!r}`, `{x:{width}}`, and `{x:,}` are errors.
+- A body with a `T` can only show it if `T` is one of some numbers.
 - `make()[1:]` is an error if `make()` returns text, as it is for any class. Its length is needed first, so give it a name.

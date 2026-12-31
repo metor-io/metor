@@ -11,7 +11,10 @@
 
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 
+use self::text::{Format, Style, Text};
+
 pub mod matrix;
+mod text;
 #[cfg(feature = "wasmi")]
 mod wasmi;
 
@@ -179,6 +182,107 @@ squares! {
     f64: nox_cholesky_f64 = cholesky;
 }
 
+/// Makes C functions that add a number of each type to text.
+macro_rules! formats {
+    ($($ty:ident as $wasm:ident: $name:ident;)*) => {
+        $(
+            /// Adds a number to the `len` bytes of text at `out`, which has room for
+            /// `room`, and changes `len`. Returns whether all of it fit.
+            ///
+            /// # Safety
+            ///
+            /// `out` has room for that, and `len` is at most `room`.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $name(
+                out: *mut u8,
+                len: &mut u32,
+                value: $ty,
+                style: u64,
+                room: u32,
+            ) -> bool {
+                // SAFETY: the caller says so.
+                let mut text = unsafe { rest(out, *len, room) };
+                let fits = value.format(&mut text, Style(style)).is_ok();
+                *len += text.len() as u32;
+                fits
+            }
+        )*
+
+        #[cfg(feature = "wasmi")]
+        fn format_funcs<T: 'static>(
+            store: &mut impl ::wasmi::AsContextMut<Data = T>,
+            memory: ::wasmi::Memory,
+        ) -> Vec<(&'static str, ::wasmi::Func)> {
+            vec![$((
+                stringify!($name),
+                wasmi::format(store, memory, |value: $wasm, out, style| {
+                    (value as $ty).format(out, style)
+                }),
+            )),*]
+        }
+    };
+}
+
+formats! {
+    i8 as i32: metor_format_i8;
+    i16 as i32: metor_format_i16;
+    i32 as i32: metor_format_i32;
+    i64 as i64: metor_format_i64;
+    u8 as u32: metor_format_u8;
+    u16 as u32: metor_format_u16;
+    u32 as u32: metor_format_u32;
+    u64 as u64: metor_format_u64;
+    f32 as f32: metor_format_f32;
+    f64 as f64: metor_format_f64;
+}
+
+/// A `Slice` as an extern gets it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Slice {
+    /// Where the elements are.
+    pub address: u64,
+    /// How many there are.
+    pub len: u32,
+}
+
+/// Adds text to the `len` bytes of text at `out`, as [`metor_format_f64`] adds a number.
+///
+/// # Safety
+///
+/// As for that. `text` views bytes that are set, and `out` does not overlap with them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn metor_format_text(
+    out: *mut u8,
+    len: &mut u32,
+    text: &Slice,
+    style: u64,
+    room: u32,
+) -> bool {
+    let from = core::ptr::with_exposed_provenance(text.address as usize);
+    // SAFETY: the caller says so.
+    let (mut to, text) = unsafe {
+        (
+            rest(out, *len, room),
+            from_raw_parts(from, text.len as usize),
+        )
+    };
+    let text = str::from_utf8(text).unwrap_or_default();
+    let fits = text::format_text(&mut to, text, Style(style)).is_ok();
+    *len += to.len() as u32;
+    fits
+}
+
+/// What is after the first `len` of the `size` bytes at `out`, as empty text.
+///
+/// # Safety
+///
+/// `out` has room for them, `len` is at most `size`, and nothing else uses the rest.
+unsafe fn rest<'a>(out: *mut u8, len: u32, size: u32) -> Text<'a> {
+    // SAFETY: the caller says so.
+    Text::new(unsafe { room(out.add(len as usize), (size - len) as usize) })
+}
+
 /// The `len` numbers at `at`, which are 0 from now on.
 ///
 /// # Safety
@@ -232,6 +336,18 @@ mod tests {
             );
         }
         assert_eq!(product, [4.0, 32.0]);
+        let (mut text, mut len) = (*b"x = _____", 4);
+        let more = b"! and more";
+        let more = Slice {
+            address: more.as_ptr().expose_provenance() as u64,
+            len: more.len() as u32,
+        };
+        // SAFETY: there is room for 9 bytes, and 10 are at `more`.
+        unsafe {
+            assert!(metor_format_f64(text.as_mut_ptr(), &mut len, 1.5, 0, 9));
+            assert!(!metor_format_text(text.as_mut_ptr(), &mut len, &more, 0, 9));
+        }
+        assert_eq!((&text, len), (b"x = 1.5! ", 9));
         assert_eq!(metor_atan2_f64(1.0, 0.0), std::f64::consts::FRAC_PI_2);
     }
 }

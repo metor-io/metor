@@ -32,6 +32,11 @@ impl<'db> Checker<'db> {
         self.library_class(self.known_ty(ty), FIXED).is_some()
     }
 
+    /// The class that it is, if it is a `FixedStr`, perhaps in an optional.
+    pub(super) fn stored_text(&self, ty: Ty<'db>) -> Option<Instance<'db>> {
+        self.library_class(self.known_ty(ty).payload(self.db), FIXED)
+    }
+
     /// Checks text in quotes, which is a `str` unless a `FixedStr` is wanted.
     pub(super) fn text(
         &mut self,
@@ -39,25 +44,46 @@ impl<'db> Checker<'db> {
         wanted: Option<Ty<'db>>,
     ) -> Expr<'db> {
         let (text, span) = (e.value.to_str(), e.range);
+        let value = self.text_of(text, span);
+        let Some(of) = wanted.and_then(|ty| self.stored_text(ty)) else {
+            return value;
+        };
+        let error = self.no_room(of, text.len(), span);
+        error.unwrap_or_else(|| self.store_text(of, value))
+    }
+
+    /// A `str` of this text.
+    pub(super) fn text_of(&self, text: &str, span: Span) -> Expr<'db> {
         let class = prelude(self.db, STR).expect("the prelude has it");
         let ty = Instance::new(self.db, class, Vec::new()).ty(self.db);
         let bytes = Ty::Slice(Slice::new(self.db, Ty::Int(Int::U8)));
         let bytes = Expr::new(bytes, span, ExprKind::Bytes(text.as_bytes().to_vec()));
-        let value = Expr::new(ty, span, ExprKind::Make(vec![(0, bytes)]));
-        let wanted = wanted.map(|ty| self.known_ty(ty));
-        let Some(of) = wanted.and_then(|ty| self.library_class(ty, FIXED)) else {
-            return value;
-        };
-        if let Ty::Const(room) = of.types(self.db)[0]
-            && room.value(self.db) < text.len() as i128
-        {
-            let (room, len) = (room.value(self.db), text.len());
-            let message = format!("this has {len} bytes, and there is room for {room}");
-            return self.error(span, message);
-        }
+        Expr::new(ty, span, ExprKind::Make(vec![(0, bytes)]))
+    }
+
+    /// Makes a `FixedStr` of a `str`.
+    pub(super) fn store_text(&self, of: Instance<'db>, text: Expr<'db>) -> Expr<'db> {
         let init = init(self.db, of.def(self.db)).expect("it has one");
         let init = Instance::new(self.db, init, of.types(self.db).to_vec());
-        Expr::new(of.ty(self.db), span, ExprKind::Call(init, vec![(1, value)]))
+        let span = text.span;
+        Expr::new(of.ty(self.db), span, ExprKind::Call(init, vec![(1, text)]))
+    }
+
+    /// Reports it if a `FixedStr` has no room for text of this length.
+    pub(super) fn no_room(
+        &mut self,
+        of: Instance<'db>,
+        len: usize,
+        span: Span,
+    ) -> Option<Expr<'db>> {
+        let Ty::Const(room) = of.types(self.db)[0] else {
+            return None;
+        };
+        let room = room.value(self.db);
+        (room < len as i128).then(|| {
+            let message = format!("this has {len} bytes, and there is room for {room}");
+            self.error(span, message)
+        })
     }
 
     /// Whether a `from` can be used as a `to` because it stores text that a `str` views.
@@ -81,7 +107,7 @@ impl<'db> Checker<'db> {
         Stmt::Eval(self.operate(append, [(0, to), (1, more)], span))
     }
 
-    fn text_method(&self, of: Instance<'db>, name: &str) -> Instance<'db> {
+    pub(super) fn text_method(&self, of: Instance<'db>, name: &str) -> Instance<'db> {
         let method = method(self.db, of.def(self.db), name).expect("the prelude has it");
         Instance::new(self.db, method, of.types(self.db).to_vec())
     }

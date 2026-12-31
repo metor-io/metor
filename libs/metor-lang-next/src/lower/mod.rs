@@ -333,23 +333,7 @@ impl<'db> Lower<'db> {
     fn stmt(&mut self, stmt: &tree::Stmt<'db>) {
         let stmt = match stmt {
             tree::Stmt::Set(place, value) => return self.assign(place, value),
-            tree::Stmt::Borrow(var, place) => {
-                let how = match self.vars[*var].kind {
-                    VarKind::Element | VarKind::Borrow(Mode::Read) => Borrow::Read,
-                    _ => Borrow::Change,
-                };
-                // What has a `T` for a type can be a scalar. Nothing changes it
-                // while this has its name.
-                if how == Borrow::Read && place.ty.is_scalar() {
-                    let value = self.scalar(place);
-                    return self.set(Place::local(self.var(*var)), value, place.span);
-                }
-                let to = self.var(*var);
-                return match (self.vars[*var].kind, place.ty) {
-                    (VarKind::Borrow(Mode::Read), Ty::Option(_)) => self.optional(to, place),
-                    _ => self.borrow(to, place, how),
-                };
-            }
+            tree::Stmt::Borrow(var, place) => return self.stand_for(*var, place),
             tree::Stmt::Eval(e) => return self.eval(e),
             tree::Stmt::Return(None) => Stmt::Return(None, Span::default()),
             tree::Stmt::Return(Some(e)) => {
@@ -417,6 +401,38 @@ impl<'db> Lower<'db> {
         self.out.push(stmt);
     }
 
+    /// Makes `var` stand for a place.
+    fn stand_for(&mut self, var: VarId, place: &tree::Expr<'db>) {
+        let (to, kind) = (self.var(var), self.vars[var].kind);
+        let how = match kind {
+            VarKind::Element | VarKind::Borrow(Mode::Read) => Borrow::Read,
+            _ => Borrow::Change,
+        };
+        // What has a `T` for a type can be a scalar. Nothing changes it while this has
+        // its name.
+        if how == Borrow::Read && place.ty.is_scalar() {
+            let value = self.scalar(place);
+            return self.set(Place::local(to), value, place.span);
+        }
+        match (kind, place.ty) {
+            (VarKind::Borrow(Mode::Read), Ty::Option(_)) => self.optional(to, place),
+            _ => self.borrow(to, place, how),
+        }
+    }
+
+    /// Works out what a `Let` names.
+    fn name_all(&mut self, names: &[(VarId, tree::Expr<'db>)]) {
+        for (var, value) in names {
+            match self.vars[*var].kind {
+                VarKind::Borrow(_) => self.stand_for(*var, value),
+                _ => {
+                    let place = ExprKind::Var(*var);
+                    self.assign(&tree::Expr::new(value.ty, value.span, place), value);
+                }
+            }
+        }
+    }
+
     /// Works `e` out only for what else it does. It may have no value.
     fn eval(&mut self, e: &tree::Expr<'db>) {
         match &e.kind {
@@ -477,6 +493,10 @@ impl<'db> Lower<'db> {
     fn place(&mut self, e: &tree::Expr<'db>) -> Place<'db> {
         match &e.kind {
             ExprKind::Var(var) => Place::local(self.var(*var)),
+            ExprKind::Let(names, last) => {
+                self.name_all(names);
+                self.place(last)
+            }
             ExprKind::Field(base, field) => self.place(base).field(self.db, base.ty, *field),
             // It is at the start of the whole.
             ExprKind::Inside(whole) => self.place(whole),
@@ -510,6 +530,10 @@ impl<'db> Lower<'db> {
     }
 
     fn assign(&mut self, place: &tree::Expr<'db>, value: &tree::Expr<'db>) {
+        if let ExprKind::Let(names, last) = &value.kind {
+            self.name_all(names);
+            return self.assign(place, last);
+        }
         if value.ty.is_scalar() {
             let value = self.scalar(value);
             // Python works out an index after the value.

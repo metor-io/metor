@@ -70,7 +70,7 @@ impl<'db> Checker<'db> {
     /// Keeps the candidates that take arguments of these types, which is one unless a
     /// literal could be for more. That is an integer rather than a float if it can be,
     /// and then an `i64` or an `f64`.
-    fn pick(
+    pub(super) fn pick(
         &mut self,
         from: Vec<Candidate<'db>>,
         known: &[Ty<'db>],

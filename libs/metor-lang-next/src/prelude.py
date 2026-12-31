@@ -728,6 +728,16 @@ def _is_space(byte: u8, /) -> bool:
     return byte == 32 or 9 <= byte <= 13
 
 
+@extern("metor_format")
+def _format_number[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), N: u32](
+    out: mut[Array[MaybeUninit[u8], N]], len: mut[u32], number: T, style: u64, /
+) -> bool: ...
+
+
+@extern("metor_format_text")
+def _format_text[N: u32](out: mut[Array[MaybeUninit[u8], N]], len: mut[u32], text: Slice[u8], style: u64, /) -> bool: ...
+
+
 @derive(Copy)
 class FixedStr[N: u32](Text):
     """Text of up to `N` bytes, which are in here."""
@@ -751,6 +761,30 @@ class FixedStr[N: u32](Text):
         self._items[start:start + count] = _transmute(text._bytes[:count])
         self._len += count
         return count == len(text)
+
+    # An f-string calls these for all but plain text. They return whether all of it fit.
+
+    @overload
+    def _format(self: mut[Self], text: str, style: u64) -> bool:
+        return _format_text(self._items, self._len, text._bytes, style)
+
+    @overload
+    def _format[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: mut[Self], number: S, style: u64) -> bool:
+        return _format_number(self._items, self._len, number, style)
+
+    @overload
+    def _format[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](self: mut[Self], numbers: Slice[S], style: u64) -> bool:
+        fits = self.append("[")
+        for i in range(len(numbers)):
+            fits = fits and (i == 0 or self.append(", ")) and self._format(numbers[i], style)
+        return fits and self.append("]")
+
+    @overload
+    def _format[S: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64), C: u32](self: mut[Self], rows: Slice[Array[S, C]], style: u64) -> bool:
+        fits = self.append("[")
+        for i in range(len(rows)):
+            fits = fits and (i == 0 or self.append(", ")) and self._format(rows[i], style)
+        return fits and self.append("]")
 
     def clear(self: mut[Self]) -> None:
         """Removes the text."""

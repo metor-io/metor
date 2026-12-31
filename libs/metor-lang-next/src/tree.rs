@@ -153,6 +153,10 @@ pub(crate) enum ExprKind<'db> {
     /// How many elements the array or the slice that this is an index of has, less
     /// this many.
     FromEnd(u32),
+    /// Gives values a name, one after another, and is then the last one. That is a
+    /// place if nothing else uses it. A [`VarKind::Borrow`] stands for a place, as in
+    /// [`Stmt::Borrow`].
+    Let(Vec<(VarId, Expr<'db>)>, Box<Expr<'db>>),
     /// Whether an optional has something in it.
     IsSome(Box<Expr<'db>>),
     /// Whether a union is the class that is at this place in its type.
@@ -334,6 +338,10 @@ impl<'db> Expr<'db> {
                 std::iter::once(&**first).chain(rest).collect()
             }
             ExprKind::If(parts) => parts.iter().collect(),
+            ExprKind::Let(names, last) => {
+                let names = names.iter().map(|(_, e)| e);
+                names.chain([&**last]).collect()
+            }
         }
     }
 
@@ -373,6 +381,10 @@ impl<'db> Expr<'db> {
                 std::iter::once(&mut **first).chain(rest).collect()
             }
             ExprKind::If(parts) => parts.iter_mut().collect(),
+            ExprKind::Let(names, last) => {
+                let names = names.iter_mut().map(|(_, e)| e);
+                names.chain([&mut **last]).collect()
+            }
         }
     }
 

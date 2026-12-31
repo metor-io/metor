@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::generic::show_all;
 use super::read::{Param, Reader, Signature, signature};
 use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
-use crate::db::{Def, DefKind, Project, defs, method_name, resolve};
+use crate::db::{Def, DefKind, Project, defs, method_name, prelude, resolve};
 use crate::syntax::{Error, Span, name_of};
 
 /// Each operator that a class can have a method for, with that, and with the one that
@@ -285,7 +285,7 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     }
     let named = &class(db, def).protocols;
     let own = methods_in(db, def).filter(|(_, name)| name.starts_with("__") && *name != "__init__");
-    let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| *name == EQUALITY);
+    let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| [EQUALITY, SHOW].contains(name));
     let (arithmetic, own) = own
         .into_iter()
         .partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
@@ -321,8 +321,12 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         };
         Some(Error::new(method.name_span(db), message))
     });
-    let equality = equality.into_iter().filter_map(|(method, _)| {
+    let equality = equality.into_iter().filter_map(|(method, name)| {
         let message = match def.kind(db) {
+            _ if name == SHOW => match shows(db, method) {
+                true => return None,
+                false => "this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`",
+            },
             DefKind::Protocol => "a protocol cannot have this; write `T: Eq` for the `T`",
             _ if is_equality(db, method) => return None,
             _ => "this has to be `def __eq__(self, other: ref[Self]) -> bool`",
@@ -345,6 +349,22 @@ fn is_equality<'db>(db: &'db dyn Database, method: Def<'db>) -> bool {
         && !other.keyword_only
         && (sig.returns, sig.lends) == (Ty::Bool, None)
 }
+
+/// Whether a `__str__` looks as an f-string relies on.
+fn shows<'db>(db: &'db dyn Database, method: Def<'db>) -> bool {
+    let sig = signature(db, method);
+    let is_text = match sig.returns {
+        Ty::Class(of) => ["str", "FixedStr"]
+            .map(|name| prelude(db, name))
+            .contains(&Some(of.def(db))),
+        _ => false,
+    };
+    let reads = matches!(&sig.params[..], [own] if own.mode == Mode::Read);
+    sig.has_self && method.version(db).is_none() && reads && is_text && sig.lends.is_none()
+}
+
+/// The method that says how an f-string shows a class, if it has one.
+const SHOW: &str = "__str__";
 
 /// The method that `==` calls, if a class has one.
 const EQUALITY: &str = "__eq__";

@@ -2,7 +2,7 @@
 //!
 //! This is after [`flow`](crate::flow), so it changes neither which programs are
 //! right nor what the errors say. A function is put in place if it is small, returns
-//! only at its end, and calls nothing that stays a call, as an extern does.
+//! only at its end, and no call in it stays one, unless that is of an extern.
 
 use salsa::Database;
 

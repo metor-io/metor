@@ -900,7 +900,7 @@ fn bad_programs_are_refused() {
         "e = export(\"e\")\ndef f() -> None:\n    x = e  # ERR `e` is a decorator, not a value",
         "class A:\n    x = 1  # ERR a class body holds only fields",
         "def f() -> None:\n    x = 2 ** 3  # ERR `**` is not in metor-lang-next yet",
-        "def f() -> None:\n    x = f\"a\"  # ERR this expression is not in metor-lang-next yet",
+        "def f() -> None:\n    x = [y for y in z]  # ERR this expression is not in metor-lang-next yet",
         "def f() -> None:\n    for i in 3:  # ERR a `for` cannot go through a `i64`\n        pass",
         "def f() -> None:\n    raise f  # ERR there are no exceptions",
         "def f(*a: i32) -> None:  # ERR `*args` and `**kwargs`\n    pass",
