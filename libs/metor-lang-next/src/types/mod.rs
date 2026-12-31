@@ -178,7 +178,7 @@ pub(crate) struct Union<'db> {
     pub(crate) all: Vec<Ty<'db>>,
 }
 
-/// `tuple[A, B]`, which holds at least two values.
+/// `tuple[A, B]`, which holds at least two values, or any number that a `Fn` takes.
 #[salsa::interned(debug)]
 pub(crate) struct Tuple<'db> {
     #[returns(deref)]

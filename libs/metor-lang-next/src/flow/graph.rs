@@ -284,11 +284,12 @@ impl<'a, 'db> Graph<'a, 'db> {
                 self.push(Action::Point(to, lent.collect()));
             }
         } else if let Some(Some(out)) = args.first() {
-            let made = match sig.params.first() {
+            let made = |sig: &Signature<'db>| match sig.params.first() {
                 Some(param) if param.mode == Mode::Init => param.ty,
                 _ => sig.returns,
             };
-            let real = made.replace(self.db, callee.types(self.db));
+            let real = made(&callee.signature(self.db));
+            let made = made(sig);
             let lent = params
                 .clone()
                 .filter_map(|(param, arg)| self.lent(callee, sig, made, param, arg?));

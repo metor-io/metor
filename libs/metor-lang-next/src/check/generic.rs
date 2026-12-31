@@ -49,25 +49,24 @@ impl<'db> Checker<'db> {
                     continue;
                 };
                 let ty = self.known_ty(*ty);
-                let found: Vec<_> = match ty.function(self.db) {
+                let found: (Vec<_>, _) = match ty.function(self.db) {
                     Some(function) => {
-                        let sig = signature(self.db, function.def(self.db));
-                        let all = sig.params.iter().map(|param| param.ty);
-                        let all = all.chain([sig.returns]);
-                        all.map(|ty| ty.replace(self.db, function.types(self.db)))
-                            .collect()
+                        let sig = function.signature(self.db);
+                        let takes = sig.params.iter().map(|param| param.ty).collect();
+                        (takes, sig.returns)
                     }
-                    None => match ty.as_function(self.db, params.len()) {
-                        Some(found) => found.types(self.db).to_vec(),
+                    None => match ty.as_function(self.db).and_then(|of| of.as_call(self.db)) {
+                        Some((takes, returns)) => (takes.to_vec(), returns),
                         None => continue,
                     },
                 };
-                if found.len() != params.len() + 1 {
+                if found.0.len() != params.len() {
                     continue;
                 }
-                for (wanted, found) in params.iter().chain([&returns]).zip(found) {
+                for (wanted, found) in params.iter().zip(found.0) {
                     self.unify(*wanted, found, span);
                 }
+                self.unify(returns, found.1, span);
             }
         }
     }
@@ -80,9 +79,9 @@ impl<'db> Checker<'db> {
         args: &[(usize, Expr<'db>)],
         span: Span,
     ) -> Instance<'db> {
-        let def = callee.def(self.db);
+        let sig = callee.signature(self.db);
         // An `__init__` has no argument for its `self`.
-        let params = signature(self.db, def).params.iter();
+        let params = sig.params.iter();
         let params = params.filter(|param| param.mode != Mode::Init);
         self.settle_instance(callee, args, params.count(), span)
     }

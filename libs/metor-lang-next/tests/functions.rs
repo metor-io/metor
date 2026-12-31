@@ -82,6 +82,19 @@ def total(b: ref[Big]) -> i64:
 def add(a: f64, b: f64) -> f64:
     return a + b
 
+def six(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> f64:
+    return a + 2.0 * b + 3.0 * c + 4.0 * d + 5.0 * e + 6.0 * f
+
+def many(g: Fn[[f64, f64, f64, f64, f64, f64], f64]) -> f64:
+    return g(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+
+# It has more type parameters than what it calls.
+def longest[A, B, C, D, E, R](a: A, b: B, c: C, d: D, e: E, f: Fn[[A, B, C, D, E], R]) -> R:
+    return f(a, b, c, d, e)
+
+def pick(a: f64, b: i32, v: Vec, d: bool, e: f64) -> Vec:
+    return Vec(v.y, a) if d else Vec(e, e)
+
 def seven() -> i64:
     return 7
 
@@ -197,6 +210,11 @@ fn values_can_be_called() {
         ("return turn(swap_lent, Vec(1.0, 2.0))", 121.0),
         ("return turn(Shift(5.0), Vec(1.0, 2.0))", 162.0),
         ("return f64(ask(total, Big(1, 2)))", 7.0),
+        ("return many(six)", 91.0),
+        (
+            "return longest(5.0, 1, Vec(1.0, 2.0), True, 3.0, pick).y",
+            5.0,
+        ),
         ("call(nothing)\n    return f64(make(seven))", 7.0),
         // The types of one argument say what the others are.
         ("return 1.0 if map(200.0, is_big) else 0.0", 1.0),
@@ -250,10 +268,9 @@ fn mistakes_are_refused() {
         "def f() -> None:\n    g = same  # ERR nothing here says what `T` is in `same`",
         "def f(g: Fn[f64, f64]) -> None:  # ERR write this as `Fn[[i32, f64], bool]`\n    pass",
         "def f(g: Fn[[ref[Big]], f64]) -> None:  # ERR leave this out\n    pass",
-        "def f(g: Fn[[i8, i8, i8, i8, i8], i8]) -> None:  # ERR at most 4 work\n    pass",
         "def f[T, F: Fn[[T], T]](g: F, x: T) -> None:  # ERR write this for the parameter itself\n    pass",
         "@export\ndef f(g: Fn[[f64], f64]) -> None:  # ERR a generic function cannot be exported\n    pass",
-        "class A(Fn[[f64], f64]):  # ERR a `Fn[[f64], f64]` has a `def __call__(self, a: f64, /) -> f64`\n    x: f64",
+        "class A(Fn[[f64], f64]):  # ERR a `Fn[[f64], f64]` has a `def __call__(self, x0: f64, /) -> f64`\n    x: f64",
         "def f(s: Scale) -> f64:\n    g = s\n    return s(1.0)  # ERR `s` was moved",
         "def f() -> f64:\n    return apply(HEAD, 1.0)  # ERR nothing is named `HEAD`",
         "def f() -> bool:\n    return double == double  # ERR ",

@@ -2,7 +2,7 @@
 
 use super::{
     Borrow, Call, Expr, ExprKind, Home, Instance, LocalId, Lower, M, Mode, Place, Span, Stmt, Ty,
-    address, signature, tag_offset, tree,
+    address, tag_offset, tree,
 };
 
 impl<'db> Lower<'db> {
@@ -17,7 +17,7 @@ impl<'db> Lower<'db> {
         span: Span,
     ) {
         let def = callee.def(self.db);
-        let sig = signature(self.db, def);
+        let sig = callee.signature(self.db);
         self.calls.push(Call { callee, span });
         let mut passed = Vec::with_capacity(args.len() + 1);
         // What it changes is lent last, so that other arguments can read it.

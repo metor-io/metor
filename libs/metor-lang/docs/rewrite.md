@@ -482,9 +482,8 @@ rk4(decay, 0.0, y, 0.01)
 - **The types of one argument give those of others.** In `def map[T, R](x: T, f: Fn[[T], R]) -> R`, the `R` is what the function returns, and a generic function gets its types from the `Fn`.
 - **What is called only reads its arguments.** So a function that takes a value for itself fits only if that is `Copy`.
 - **It cannot return a `Slice`**, or something with one in it. A caller only sees an `R`, and nothing would say what that borrows.
-- **At most four arguments** work, as the prelude has a protocol for each number.
 
-A function that is a value is a class without fields for the compiler, whose definition is the function. So types, moves, and generic code need nothing new for it. The compiler finds what a call by `Fn` is for in the same place as for any protocol.
+A function that is a value is a class without fields for the compiler, whose definition is the function. So types, moves, and generic code need nothing new for it. `Fn` is one protocol, `Fn[Args, R]`, as in Rust. What its `__call__` takes depends on its `Args`, so a signature is found from a definition and its types. The compiler finds what a call by `Fn` is for in the same place as for any protocol.
 
 Not there yet: `lambda`, functions inside functions, methods and functions with versions as values, and picking a function when the program runs, as in `f if c else g`.
 

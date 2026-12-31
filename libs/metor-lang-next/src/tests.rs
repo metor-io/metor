@@ -169,7 +169,7 @@ fn the_stubs_repeat_the_prelude() {
         .filter(|line| !line.starts_with("class Array[") && !line.starts_with("class FixedStr["))
         .filter(|line| *line != "    def __init__(self, text: str) -> None:")
         // Source writes these as `Fn[[A], R]`.
-        .filter(|line| !line.starts_with("class _Fn"))
+        .filter(|line| !line.starts_with("class Fn"))
         .collect();
     assert_eq!(heads.len(), 61);
     for head in heads {

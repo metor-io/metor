@@ -95,14 +95,13 @@ impl<'db> Checker<'db> {
         args: impl IntoIterator<Item = (usize, Expr<'db>)>,
         span: Span,
     ) -> Expr<'db> {
-        let (method, types) = (callee.def(self.db), callee.types(self.db));
-        let sig = signature(self.db, method);
-        let params = self.replaced(&sig.params, types);
-        let mut all = Vec::with_capacity(params.len());
+        let name = callee.def(self.db).called(self.db);
+        let sig = callee.signature(self.db);
+        let mut all = Vec::with_capacity(sig.params.len());
         for (i, arg) in args {
-            all.push((i, self.pass(arg, &params[i], method.called(self.db))));
+            all.push((i, self.pass(arg, &sig.params[i], name)));
         }
-        match self.known_ty(sig.returns.replace(self.db, types)) {
+        match self.known_ty(sig.returns) {
             Ty::Error => self.already_reported(span),
             ty => Expr::new(ty, span, ExprKind::Call(callee, all)),
         }

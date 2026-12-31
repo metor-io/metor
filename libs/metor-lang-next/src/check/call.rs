@@ -270,21 +270,19 @@ impl<'db> Checker<'db> {
         let Some((def, given)) = self.version(def, class_types, first, call) else {
             return self.already_reported(call.range);
         };
-        let sig = signature(self.db, def);
         let types = self.type_args(def, class_types, written);
-        let params = self.replaced(&sig.params, &types);
+        let callee = Instance::new(self.db, def, types);
+        let sig = callee.signature(self.db);
+        let params = &sig.params;
         let mut all = Vec::with_capacity(params.len());
         if let (Some(receiver), Some(param)) = (receiver, params.first()) {
             all.push((0, self.pass(receiver, param, def.called(self.db))));
         }
-        self.bind(def, &params, first, call, given, &mut all);
-        self.connect(def, &types, call.range);
-        match self.known_ty(sig.returns.replace(self.db, &types)) {
+        self.bind(def, params, first, call, given, &mut all);
+        self.connect(def, callee.types(self.db), call.range);
+        match self.known_ty(sig.returns) {
             Ty::Error => self.already_reported(call.range),
-            ty => {
-                let callee = Instance::new(self.db, def, types);
-                Expr::new(ty, call.range, ExprKind::Call(callee, all))
-            }
+            ty => Expr::new(ty, call.range, ExprKind::Call(callee, all)),
         }
     }
 

@@ -141,7 +141,7 @@ impl<'db> Instance<'db> {
                 let found = resolve(db, class.file(db), method_name(class.name(db), name));
                 let found = match found.filter(|_| conforms(db, class)) {
                     Some(first) if first.version(db).is_some() => {
-                        let wanted = signature(db, self.def(db)).replace(db, self.types(db));
+                        let wanted = self.signature(db);
                         wanted.met_by(db, first, of, false)
                     }
                     found => found,
@@ -210,13 +210,12 @@ pub(crate) fn declared<'db>(
     callee: Instance<'db>,
 ) -> Cow<'db, Signature<'db>> {
     let (def, mut types) = (callee.def(db), callee.types(db).to_vec());
-    let sig = signature(db, def);
     match def.method(db) {
         Some((class, _)) if class.kind(db) == DefKind::Protocol => {
             types[0] = type_params(db, class)[0];
-            Cow::Owned(sig.replace(db, &types))
+            Instance::new(db, def, types).signature(db)
         }
-        _ => Cow::Borrowed(sig),
+        _ => Cow::Borrowed(signature(db, def)),
     }
 }
 
@@ -243,6 +242,7 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 // One with type parameters of its own is an error in the protocol.
                 continue;
             }
+            let wanted = Instance::new(db, declared, of.types(db).to_vec()).signature(db);
             let declared = signature(db, declared);
             let is_made = declared.lends.is_none() && declared.returns.has_self(db);
             if is_made && own.has_slice(db) {
@@ -254,7 +254,6 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 errors.push(Error::new(found.unwrap_or(def).name_span(db), message));
                 continue;
             }
-            let wanted = declared.replace(db, of.types(db));
             let can_copy = protocol.as_call(db).is_some();
             if found.is_some_and(|first| wanted.met_by(db, first, class, can_copy).is_some()) {
                 continue;
