@@ -22,7 +22,7 @@ def rate(angle: Signal[f64], gain: f64) -> Signal[f64]:
 - `x: Signal[f64]` is another value at each step.
 - `gain: f64` is **fixed** when the signal starts.
 
-**In its body, a `Signal[T]` is the `T` of this step.** So all that works on a `T` works on it: operators, methods, fields, and f-strings. Nothing has to be defined for signals, and `d` above is worked out once however often it is used.
+**In its body, a `Signal[T]` is the `T` of this step.** [Signals as functors](#signals-as-functors) says why. So all that works on a `T` works on it: operators, methods, fields, and f-strings. Nothing has to be defined for signals, and `d` above is worked out once however often it is used.
 
 **`keep(value)` is the only thing that remembers.** It makes the value when the signal starts, and its name then stands for it at every step, as with `borrow_mut`. The value can be of any class.
 
@@ -37,6 +37,71 @@ r = start(rate, gain=0.2)     # starts again
 ```
 
 `Started[rate]` is the type of `r`, for a field that holds one. It moves as any value does, and `copy(r)` copies what it remembers.
+
+## Signals as functors
+
+This is why a body can treat a `Signal[T]` as a `T`, and what that means.
+
+**A signal is a machine**: a state, and a step that takes the inputs and gives a `T`. `Signal[T]` says what comes out. What the state is depends on the function, and `Started[f]` names it.
+
+| | State | Step for the input `i` |
+|---|---|---|
+| `smooth(x, 0.1)` | `S`, which its `keep` made | updates `S`, gives an `f64` |
+| `f(a)` for an ordinary `f` | that of `a` | `f(a.step(i))` |
+| `a + b` | that of `a`, and that of `b` | `a.step(i) + b.step(i)` |
+| `1.0`, or a fixed parameter | none | the same each time |
+
+The second row is what makes it a **functor**: any `A -> B` also works as `Signal[A] -> Signal[B]`, and the state does not change. The third and fourth make it an **applicative** one: functions of two or more values work too, and so do plain values.
+
+### What `smooth(x, g) + smooth(y, g)` is
+
+It is no `Smooth[f64]`, since it remembers two things. Both sides are a `Signal[f64]`, so the sum is too. Its state is a pair:
+
+```python
+class SumState:
+    first: SmoothState
+    second: SmoothState
+
+    def __call__(self: mut[Self], x: f64, y: f64) -> f64:
+        return self.first(x) + self.second(y)
+```
+
+So states add up, and the operator only sees two `f64`. Lifted by hand, `a + b` would be `map2(add, a, b)`, and `map2` would be the only thing that knows of states.
+
+### One rule, for every operation
+
+`map` and `map2` never have to be written, or defined for each operator. Within a step, a machine has already given its value, so:
+
+> In the body of a signal, an expression of type `Signal[T]` is a `T`. The state of the body is that of every `keep` and every signal that it calls.
+
+Everything that works on a `T` is lifted by this, including what nobody thought of for signals:
+
+```python
+def example(imu: Signal[Imu], gain: f64) -> Signal[f64]:
+    a = smooth(imu.rate[0], gain) + smooth(sin(imu.rate[1]), gain)   # fields, indices, functions
+    b = twice(a) if imu.is_fast() else 0.0                           # generic functions, methods
+    return max(a, b)
+```
+
+This is the same as writing out every `map2`, because:
+
+- **A plain function has no state.** So `f` and then `g`, each lifted, is the same as both lifted at once. These are the laws of a functor, and they are why the order of `map`s need not be written.
+- **States run from left to right**, as the parts of any expression do. Each has its own, so none sees another.
+
+ty follows it as well, because `Signal[T]` is an alias of `T` there. It accepts the example, and refuses `smooth(..) + "a"`.
+
+### Where it is more than an applicative functor
+
+- **A name is one value.** `d = delta(x)` and then `d + d` steps `delta` once. With wrapped expressions, `d` would be a machine, and using it twice would step it twice or copy its state. This is what Haskell has its arrow notation for.
+- **A branch can be skipped.** `map2` always steps both sides. `a if c else b` steps one, and the other keeps its state. Each branch still has its state from the start, so the size of the whole is known.
+- **`keep` feeds a step into the next one**, which no `map` can do.
+
+### Where it stops
+
+- **It is no monad.** That would allow a `Signal[Signal[T]]`: a step that makes a new machine, whose state has any size. So this type is an error, and which signal to run is chosen with `if`, or with an enum and `match`.
+- **A fixed parameter takes no signal.** `sin(x)` lifts, because an ordinary function runs at each step. `smooth(x, gain=d)` does not, because `gain` is needed when `smooth` starts. The error says to declare it a `Signal[f64]`.
+- **Only a body lifts.** In ordinary code a signal is a value that was started, `r(x)` is a `T`, and `r + r` is an error.
+- **This is the only functor of its kind.** Which state goes with the value is up to each signal, so `smooth` and `delta` are the wrappers that one defines. But nobody can define another type that lifts like this. `T | None` does not: `x + 1` stays an error until `x` is checked. Units do not either, since `sin` of metres has to be an error.
 
 ## What it becomes
 
