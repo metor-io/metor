@@ -1075,6 +1075,8 @@ fn everything_agrees() {
             is_about_literal(error)
                 // A name that such a mistake kept from being there.
                 || error.message.starts_with("nothing is named ") && about_literals
+                // Nor does `[v] * 2` have a type then.
+                || error.message.starts_with("a list needs a type here") && about_literals
                 // It reads `a.n` in `Made(a.n, copy(v))` only after it copied `v`.
                 || error.message.contains(" still borrows ")
                     && (about_borrows || line.is_some_and(|line| line.contains("Made(")))

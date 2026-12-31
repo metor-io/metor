@@ -180,6 +180,7 @@ Each step is a change that can be reviewed by itself.
 4. **The host boundary.** Classes, slices, and state that a host passes or gets, and what the manifest says of them. The design is in [`host.md`](host.md).
    *Built 2026-12-31, and not reviewed yet.*
 5. **Operator methods and math.** Methods for `+` and the like, an inliner, and then `Quat` and array math on top.
+   *The inliner is built 2026-12-31, and not reviewed yet.* See [Inlining](#inlining).
 6. **Text and logs.** With as much as possible in the prelude.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 8. **LLVM**, then the REPL.
@@ -472,6 +473,35 @@ ty still refuses a few things that are right:
 - `Ring[i32, Literal[3]].of(n)`, a static method of a class with types.
 
 Our tests mark each of these but the first, which none of them has, with a `# ty: ignore`, and ty reports one that nothing needs any more.
+
+## Inlining
+
+`inline.rs` puts the bodies of small functions where they are called. It turns MIR into MIR, so that every backend gets the same:
+
+```
+lower → MIR → flow → inline ─┬─► WASM
+                             └─► LLVM (later)
+```
+
+- **It is after the borrow checker**, so it changes neither which programs are right nor what the errors say.
+- **A function is put in place** if it has at most 80 statements and expressions, returns only at its end, and calls nothing that stays a call. So none that can lead back to itself is. There is no `@inline` until something needs it.
+- **Pointers are not copied.** A call has a fresh pointer for each argument in memory, and for a result that is lent. The body uses those. Scalar arguments are set first, in order.
+- **Bodies share their locals.** Only one of them runs at a time, so two calls of the same function need room for one. If the frame would still be too large for the stack, the WASM backend compiles the function as it was, with its calls.
+- **A caller depends on a small body.** Editing one compiles its callers again, but does not check them again. Editing a large one changes no caller.
+- **The interpreter runs each call twice**, with and without this, and the results have to be the same.
+
+LLVM inlines too, but it cannot for a call that checks the stack or whether it trapped. This is before there is such a call.
+
+In wasmi, for one round of a loop:
+
+| | Calls | In place |
+|---|---|---|
+| `p = add(p, scale(v, 0.5))`, of 3 `f64` | 53 ns | 28 ns |
+| `xs[i]` of a `FixedList` | 120 ns | 33 ns |
+| `max(a, b)` | 20 ns | 8 ns |
+| The product of two quaternions | 70 ns | 60 ns |
+
+A value of a few scalars still goes through memory. With only scalar variables, the first takes 12 ns. Keeping such values in registers would be another step, if the math needs it.
 
 ## Changing what is lent
 

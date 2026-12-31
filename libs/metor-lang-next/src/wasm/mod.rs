@@ -16,6 +16,8 @@ use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, ValType};
 
 use self::number::{compare, float_op};
 use crate::db::Def;
+use crate::inline::{inline, inlined};
+use crate::link::HEAP_BASE;
 use crate::lower::{lower, lower_defaults};
 use crate::mir::{Expr, ExprKind, Function, Home, LocalId, Place, Scalar, Stmt};
 use crate::types::{Float, Instance, Int};
@@ -116,13 +118,29 @@ pub(crate) fn frame_size(function: &Function<'_>) -> u32 {
 /// Compiles a function, unless something is wrong with it.
 #[salsa::tracked]
 pub fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Code<'db>> {
-    lower(db, instance).as_ref().map(emit)
+    let function = lower(db, instance).as_ref()?;
+    Some(emit(within_stack(
+        function,
+        inlined(db, instance).as_ref()?,
+    )))
 }
 
 /// Compiles the function that returns the defaults of another, or of a class.
 #[salsa::tracked]
 pub fn defaults_code<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Code<'db>> {
-    lower_defaults(db, def).as_ref().map(emit)
+    let function = lower_defaults(db, def).as_ref()?;
+    Some(emit(within_stack(function, &inline(db, function))))
+}
+
+/// Picks `inlined`, unless only `function` has a frame that fits the stack.
+fn within_stack<'a, 'db>(
+    function: &'a Function<'db>,
+    inlined: &'a Function<'db>,
+) -> &'a Function<'db> {
+    match frame_size(inlined) > largest_frame(HEAP_BASE) {
+        true => function,
+        false => inlined,
+    }
 }
 
 fn emit<'db>(function: &Function<'db>) -> Code<'db> {

@@ -14,7 +14,8 @@
 //! 2. `check` finds types, and makes a `tree`.
 //! 3. `lower` turns that into `mir`.
 //! 4. `flow` checks what depends on the order that things run in.
-//! 5. `wasm` and `link` make a module, or `verify` runs the MIR. `host` says what
+//! 5. `inline` puts small functions where they are called.
+//! 6. `wasm` and `link` make a module, or `verify` runs the MIR. `host` says what
 //!    is in it, and `describe` tells the host.
 
 #![warn(missing_debug_implementations, unreachable_pub)]
@@ -25,6 +26,7 @@ mod db;
 mod describe;
 mod flow;
 mod host;
+mod inline;
 mod instances;
 mod link;
 mod lower;

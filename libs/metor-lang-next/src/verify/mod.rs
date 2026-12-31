@@ -2,7 +2,8 @@
 //!
 //! It is written to be obviously right rather than fast. Integers are worked
 //! out exactly and then wrapped. Its memory panics if a program uses a value
-//! that is not there, or in a way that the borrow checker should refuse.
+//! that is not there, or in a way that the borrow checker should refuse. It runs
+//! each call with and without [`inline`](crate::inline), which has to be the same.
 
 mod memory;
 
@@ -15,6 +16,7 @@ use crate::Compiler;
 use crate::check::floor_div;
 use crate::compiler::deep;
 use crate::host::{Role, Runs, defaults_type};
+use crate::inline::{inline, inlined};
 use crate::lower::{lower, lower_defaults};
 use crate::mir::{
     Borrow, CompareOp, Expr, ExprKind, Function, Home, LocalId, Op, Place, Scalar, Stmt,
@@ -66,8 +68,8 @@ pub struct Returned {
 ///
 /// # Panics
 ///
-/// If `compiler` finds an error, there is no such export, or it takes another
-/// number of arguments.
+/// If `compiler` finds an error, there is no such export, it takes another number
+/// of arguments, or putting functions in place changes what it does.
 pub fn call(
     compiler: &Compiler,
     name: &str,
@@ -93,6 +95,25 @@ pub fn call_with(
     args: &[Arg],
     steps: u32,
 ) -> Result<Returned, Stop> {
+    let result = call_once(compiler, name, args, steps, false);
+    let again = call_once(compiler, name, args, steps, true);
+    // Each takes another number of steps.
+    if result != Err(Stop::Limit) && again != Err(Stop::Limit) {
+        assert_eq!(
+            result, again,
+            "`{name}` differs once functions are put in place"
+        );
+    }
+    result
+}
+
+fn call_once(
+    compiler: &Compiler,
+    name: &str,
+    args: &[Arg],
+    steps: u32,
+    inlines: bool,
+) -> Result<Returned, Stop> {
     let db = compiler.db();
     let exported = compiler.exported().expect("nothing is wrong");
     let entry = exported.into_iter().find(|entry| entry.name == name);
@@ -116,9 +137,14 @@ pub fn call_with(
             (lower(db, instance), out, only_read)
         }
     };
-    let function = function.as_ref().expect("nothing is wrong");
+    let mut function = function.as_ref().expect("nothing is wrong");
+    let in_place = inline(db, function);
+    if inlines {
+        function = &in_place;
+    }
     let mut machine = Machine {
         db,
+        inlines,
         steps,
         calls: 0,
         memory: Memory::default(),
@@ -231,6 +257,8 @@ enum Next {
 
 struct Machine<'db> {
     db: &'db dyn Database,
+    /// Whether it runs what the backends compile.
+    inlines: bool,
     /// How many are left.
     steps: u32,
     calls: u32,
@@ -260,7 +288,11 @@ impl<'db> Machine<'db> {
     }
 
     fn call(&mut self, callee: Instance<'db>, args: Vec<Value>) -> Result<Option<Value>, Stop> {
-        let function = lower(self.db, callee).as_ref().expect("nothing is wrong");
+        let function = match self.inlines {
+            true => inlined(self.db, callee),
+            false => lower(self.db, callee),
+        };
+        let function = function.as_ref().expect("nothing is wrong");
         self.run(function, args)
     }
 
