@@ -102,7 +102,7 @@ def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 
 - **`import log`** makes a module a name, as in Python, so that `log.warn`, `log.Level`, and `math.pi` work. `import log as l` does too. A name that starts with `_` stays private to its module.
 - **An f-string can go to a function with versions**, and only to one that has a `FixedStr` there.
-- **A version for a `FixedStr` comes before one for a `str`**, for an argument that is that `FixedStr`. All others that could both take an argument are still an error.
+- **The more specific version is called**, so one for a `FixedStr` comes before one for a `str`. [Versions and operators](rewrite.md#versions-and-operators) has the rule.
 - **An edit that moves a log line compiles its function again**, because its number is in there.
 
 **There are no named fields**, as in the original's `log.info("mode changed", to=mode)`. They would need a call that takes any names, which only the compiler can do. `f"mode changed, {mode=}"` says the same to a person, and values that a program should read belong in telemetry.

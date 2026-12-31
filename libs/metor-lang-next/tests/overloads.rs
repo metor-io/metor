@@ -376,12 +376,13 @@ fn bad_versions_are_refused() {
         "@overload\ndef f(x: i32) -> i32:  # ERR this is the only version, so it needs no `@overload`\n    return x",
         "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(y: i32) -> i32:  # ERR a call could be for this version or for another\n    return y",
         "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(x: i32, y: i32 = 1) -> i32:  # ERR a call could be for this version\n    return x",
-        "@overload\ndef f(x: ref[Vec3]) -> i32:\n    return 1\n@overload\ndef f(x: Vec3 | None) -> i32:  # ERR a call could be for this version\n    return 2",
         "@overload\ndef f(x: Vec3 | None) -> i32:\n    return 1\n@overload\ndef f(x: Turn | None) -> i32:  # ERR a call could be for this version\n    return 2",
+        "@overload\ndef f(a: Slice[i32], b: ref[Array[i32, Literal[2]]]) -> i32:\n    return 1\n@overload\ndef f(a: ref[Array[i32, Literal[2]]], b: Slice[i32]) -> i32:  # ERR a call could be for this version\n    return 2",
+        "@overload\ndef f(xs: Slice[i32]) -> i32:\n    return 1\n@overload\ndef f(xs: Array[i32, Literal[2]] | None) -> i32:  # ERR a call could be for this version\n    return 2",
+        "@overload\ndef f(x: i32 | None) -> i32:\n    return 1\n@overload\ndef f(x: i64 | None) -> i32:  # ERR a call could be for this version\n    return 2",
+        "@overload\ndef f[T](xs: Slice[T], n: i32) -> i32:\n    return 1\n@overload\ndef f(xs: Slice[i32], n: i32) -> i32:  # ERR a call could be for this version\n    return 2",
         "@overload\ndef f[T: Copy](x: T) -> i32:\n    return 1\n@overload\ndef f(x: i32) -> i32:  # ERR a call could be for this version\n    return 2",
         "@overload\ndef f[T: (i32, i64)](x: T) -> i32:\n    return 1\n@overload\ndef f[T: (i64, f64)](x: T) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f(xs: Slice[i32]) -> i32:\n    return 1\n@overload\ndef f(xs: ref[Array[i32, Literal[3]]]) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f(xs: ref[Array[i32, Literal[3]]]) -> i32:\n    return 1\n@overload\ndef f(xs: Slice[i32]) -> i32:  # ERR a call could be for this version\n    return 2",
         "@dataclass\nclass B[T: Copy]:\n    x: T\n    @overload\n    def __mul__(self, k: T) -> i32:\n        return 1\n    @overload\n    def __mul__(self, k: f64) -> i32:  # ERR a call could be for this version\n        return 2",
         "class A:\n    @overload\n    def f(self) -> i32:\n        return 1\n    @overload\n    @staticmethod\n    def f(x: i32) -> i32:  # ERR either all versions have a `self`, or none has\n        return x",
         "class A(Protocol):\n    @overload\n    def f(self) -> i32: ...  # ERR a protocol's method cannot have versions yet\n    @overload\n    def f(self, x: i32) -> i32: ...  # ERR a protocol's method cannot have versions yet",
@@ -444,5 +445,83 @@ fn bad_operators_are_refused() {
         "class A:\n    n: i32\n    def __iadd__(self, x: i32) -> i32:  # ERR no operator calls a `__iadd__` yet\n        return 1",
     ] {
         assert!(is_marked_right("", source), "{source}");
+    }
+}
+
+const NARROWER: &str = "
+from typing import Literal
+
+@overload
+def size(xs: Slice[i32]) -> i32:
+    return 1
+
+@overload
+def size(xs: ref[Array[i32, Literal[2]]]) -> i32:
+    return 2
+
+def slices() -> bool:
+    two: Array[i32, Literal[2]] = [1, 2]
+    three: Array[i32, Literal[3]] = [1, 2, 3]
+    return size(two) == 2 and size(three) == 1 and size(two[:]) == 1
+
+@overload
+def maybe(x: i32 | None) -> i32:
+    return 1
+
+@overload
+def maybe(x: i32) -> i32:
+    return 2
+
+def optionals(n: i32) -> bool:
+    x: i32 | None = None if n < 0 else n
+    return maybe(n) == 2 and maybe(x) == 1 and maybe(None) == 1 and maybe(5) == 2
+
+@overload
+def total[T: (i32, f64)](xs: Slice[T]) -> i32:
+    return 1
+
+@overload
+def total[T: (i32, f64), N: u32](xs: ref[Array[T, N]]) -> i32:
+    return 2
+
+@overload
+def total(xs: ref[Array[bool, Literal[1]]]) -> i32:
+    return 3
+
+def generics() -> bool:
+    xs = [1.0, 2.0]
+    return total(xs) == 2 and total(xs[1:]) == 1 and total([True]) == 3
+
+@dataclass
+class Bag[T]:
+    x: T
+
+    @overload
+    def put(self, xs: Slice[T]) -> i32:
+        return 1
+
+    @overload
+    def put(self, xs: ref[Array[T, Literal[2]]]) -> i32:
+        return 2
+
+    @overload
+    def put(self, xs: ref[Array[T, Literal[2]]], n: i32) -> i32:
+        return 3
+
+def methods() -> bool:
+    bag = Bag(1.5)
+    xs = [1.0, 2.0]
+    return bag.put(xs) == 2 and bag.put(xs[:]) == 1 and bag.put(xs, 1) == 3 and bag.put([1.0]) == 1
+";
+
+/// What takes less comes first, whatever the order that they are in.
+#[test]
+fn the_more_specific_version_runs() {
+    let mut program = Program::new(NARROWER);
+    for name in ["slices", "generics", "methods"] {
+        assert_eq!(program.int(name, &[]), 1, "{name}");
+    }
+    for n in [4, -4] {
+        assert_eq!(program.int("optionals", &[n]), 1, "{n}");
     }
 }

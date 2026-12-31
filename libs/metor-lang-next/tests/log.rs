@@ -256,7 +256,7 @@ fn wrong_uses_are_refused() {
         "def f(n: i32) -> None:\n    log.warn(f\"{n:.2f}\")  # ERR `f` does not format an integer",
         "def f(level: log.Nope) -> None:  # ERR no type is named `Nope` there\n    pass",
         "@overload\ndef g(a: str) -> None:\n    pass\n@overload\ndef g(a: str, b: i32 = 1) -> None:  # ERR a call could be for this version or for another\n    pass",
-        "type A = FixedStr[Literal[1]]\n@overload\ndef g(a: str, b: ref[A]) -> None:\n    pass\n@overload\ndef g(a: ref[A], b: str) -> None:\n    pass\ndef f(a: ref[A]) -> None:\n    g(a, a)  # ERR this fits more than one version",
+        "type A = FixedStr[Literal[1]]\n@overload\ndef g(a: str, b: ref[A]) -> None:\n    pass\n@overload\ndef g(a: ref[A], b: str) -> None:  # ERR a call could be for this version or for another\n    pass",
     ] {
         let whole = format!("{head}{source}");
         assert!(

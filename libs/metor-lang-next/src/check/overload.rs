@@ -1,6 +1,7 @@
 //! Finds which version of a function a call is for, where `@overload` marks more
 //! than one, and what an operator calls. Only the types of the arguments decide, and
-//! never the order that the versions are in.
+//! never the order that the versions are in. If a call could be for two, one of them has
+//! to be more specific, as one for an array is than one for a slice.
 
 use ruff_python_ast as ast;
 use salsa::Database;
@@ -94,9 +95,10 @@ impl<'db> Checker<'db> {
         mut types: Vec<Ty<'db>>,
     ) -> Vec<Candidate<'db>> {
         let mut found = self.fitting(&from, known, &types);
-        // One for a `FixedStr` comes before one that views its text.
-        if found.iter().any(|found| !self.views_text(found, &types)) {
-            found.retain(|found| !self.views_text(found, &types));
+        // One that is more specific than another comes before that.
+        if found.len() > 1 {
+            let all = found.clone();
+            found.retain(|other| !all.iter().any(|one| self.is_narrower(one, other, known)));
         }
         for i in 0..types.len() {
             for can_be in [CanBe::Int, CanBe::Float] {
@@ -113,11 +115,31 @@ impl<'db> Checker<'db> {
         found
     }
 
-    /// Whether a candidate has a `str` for an argument that is a `FixedStr`.
-    fn views_text(&self, (version, places): &Candidate<'db>, types: &[Ty<'db>]) -> bool {
-        let params = &signature(self.db, *version).params;
-        let mut both = places.iter().zip(types);
-        both.any(|(place, ty)| self.has_view(params[*place].ty, *ty))
+    /// Whether all that `one` takes for these arguments could go to `other` too, but not
+    /// the other way around. Only a conversion makes such a difference, as from an array
+    /// to a slice. A `T` that can be an `i32` makes none.
+    fn is_narrower(
+        &mut self,
+        one: &Candidate<'db>,
+        other: &Candidate<'db>,
+        known: &[Ty<'db>],
+    ) -> bool {
+        self.attempt(|checker| {
+            let own = &type_params(checker.db, one.0)[known.len()..];
+            let types = checker.types_at(one, &[known, own].concat());
+            if !checker.accepts(other.0, &other.1, known, &types) {
+                return false;
+            }
+            let any = checker.type_args(other.0, known, None);
+            let types = checker.types_at(other, &any);
+            !checker.accepts(one.0, &one.1, known, &types)
+        })
+    }
+
+    /// What a candidate takes for each argument, with these for its type parameters.
+    fn types_at(&self, (version, places): &Candidate<'db>, types: &[Ty<'db>]) -> Vec<Ty<'db>> {
+        let params = self.replaced(&signature(self.db, *version).params, types);
+        places.iter().map(|place| params[*place].ty).collect()
     }
 
     /// Makes the argument at `i` a `ty`, unless no candidate takes that.
@@ -342,32 +364,34 @@ impl<'db> Checker<'db> {
         Some(self.operate(method, [(0, x.clone())], span))
     }
 
-    /// Whether a call could be for either of two versions. If so, one that leaves out
-    /// all that has a default is.
+    /// Whether a call could be for either of two versions, and neither is more specific.
+    /// If so, one that leaves out all that has a default is.
     fn overlap(&mut self, a: Def<'db>, b: Def<'db>) -> bool {
         let class = a.method(self.db).map(|(class, _)| class);
         // Both are for one class, whatever its types are.
         let of = class.map_or_else(Vec::new, |class| self.type_args(class, &[], None));
-        let [(a_types, a_params, a_needs), (b_types, b_params, b_needs)] = [a, b].map(|def| {
-            let types = self.type_args(def, &of, None);
-            let sig = signature(self.db, def);
-            let params = self.replaced(&sig.params, &types).into_owned();
-            let (rest, mut params) = params
-                .into_iter()
-                .partition::<Vec<_>, _>(|param| param.has_default);
-            let needs = params.len();
-            params.extend(rest);
-            (types, params, needs)
+        let sigs = [a, b].map(|def| signature(self.db, def));
+        let needs = sigs.map(|sig| sig.params.iter().filter(|param| !param.has_default).count());
+        let needs = needs[0].max(needs[1]);
+        if sigs.iter().any(|sig| needs > sig.params.len()) {
+            return false;
+        }
+        let [a, b] = [a, b].map(|def| {
+            let params = &signature(self.db, def).params;
+            let mut places: Vec<_> = (0..params.len()).collect();
+            places.sort_by_key(|place| params[*place].has_default);
+            places.truncate(needs);
+            (def, places)
         });
-        let needs = a_needs.max(b_needs);
-        if needs > a_params.len().min(b_params.len()) {
+        let [a_types, b_types] = [&a, &b].map(|(def, _)| self.type_args(*def, &of, None));
+        let mut both = self
+            .types_at(&a, &a_types)
+            .into_iter()
+            .zip(self.types_at(&b, &b_types));
+        if !both.all(|(a, b)| self.share(a, b)) {
             return false;
         }
-        let mut both = a_params[..needs].iter().zip(&b_params);
-        if !both.all(|(a, b)| self.share(a.ty, b.ty)) {
-            return false;
-        }
-        let [a_own, b_own] = [a, b].map(|def| type_params(self.db, def));
+        let [a_own, b_own] = [&a, &b].map(|(def, _)| type_params(self.db, *def));
         if !self.in_bounds(a_own, &a_types) || !self.in_bounds(b_own, &b_types) {
             return false;
         }
@@ -382,14 +406,14 @@ impl<'db> Checker<'db> {
                 }
             }
         }
-        true
+        let known = class.map_or(&[][..], |class| type_params(self.db, class));
+        !self.is_narrower(&a, &b, known) && !self.is_narrower(&b, &a, known)
     }
 
     /// Whether something fits both types.
     fn share(&mut self, a: Ty<'db>, b: Ty<'db>) -> bool {
         let (a, b) = (self.known_ty(a), self.known_ty(b));
         match (a, b) {
-            _ if self.has_view(a, b) || self.has_view(b, a) => false,
             _ if self.fits(a, b) || self.fits(b, a) => true,
             (Ty::Option(_), Ty::Option(_)) => true,
             (Ty::Option(of), other) | (other, Ty::Option(of)) => self.share(of.of(self.db), other),
