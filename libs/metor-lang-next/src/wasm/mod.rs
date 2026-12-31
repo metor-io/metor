@@ -17,7 +17,7 @@ use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, ValType};
 use self::number::{compare, float_op};
 use crate::db::Def;
 use crate::inline::{inline, inlined};
-use crate::link::HEAP_BASE;
+use crate::link::STACK_SIZE;
 use crate::lower::{lower, lower_defaults};
 use crate::mir::{Expr, ExprKind, Function, Home, LocalId, Place, Scalar, Stmt};
 use crate::types::{Float, Instance, Int};
@@ -29,13 +29,15 @@ pub(crate) struct Code<'db> {
     pub result: Option<Type>,
     /// Those after the parameters.
     pub locals: Vec<Type>,
-    /// Instructions, with [`GAP`] bytes left after each `call` opcode.
+    /// Instructions, with [`GAP`] bytes left for what the linker knows.
     pub bytes: Vec<u8>,
     /// Where each gap is, and which function goes there.
     pub calls: Vec<(usize, Instance<'db>)>,
+    /// The same for each `i32.const` that is an address of some bytes.
+    pub data: Vec<(usize, Vec<u8>)>,
 }
 
-/// The longest that a function's index can be.
+/// The longest that a function's index or an address can be.
 pub(crate) const GAP: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -137,7 +139,7 @@ fn within_stack<'a, 'db>(
     function: &'a Function<'db>,
     inlined: &'a Function<'db>,
 ) -> &'a Function<'db> {
-    match frame_size(inlined) > largest_frame(HEAP_BASE) {
+    match frame_size(inlined) > largest_frame(STACK_SIZE) {
         true => function,
         false => inlined,
     }
@@ -161,6 +163,7 @@ fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         free: Vec::new(),
         bytes: Vec::new(),
         calls: Vec::new(),
+        data: Vec::new(),
         depth: 0,
         loops: Vec::new(),
     };
@@ -182,6 +185,7 @@ fn emit<'db>(function: &Function<'db>) -> Code<'db> {
         locals: emitter.locals,
         bytes: emitter.bytes,
         calls: emitter.calls,
+        data: emitter.data,
     }
 }
 
@@ -197,6 +201,7 @@ struct Emitter<'db> {
     free: Vec<(Type, u32)>,
     bytes: Vec<u8>,
     calls: Vec<(usize, Instance<'db>)>,
+    data: Vec<(usize, Vec<u8>)>,
     /// How many blocks are open.
     depth: u32,
     /// The depth inside each loop around this.
@@ -328,6 +333,16 @@ impl<'db> Emitter<'db> {
         instruction.encode(&mut self.bytes);
     }
 
+    /// Emits an instruction whose number the linker fills in, and returns where.
+    fn gap(&mut self, instruction: I<'_>) -> usize {
+        self.op(instruction);
+        // The number is one byte so far.
+        self.bytes.pop();
+        let at = self.bytes.len();
+        self.bytes.extend([0; GAP]);
+        at
+    }
+
     /// Emits one of two instructions.
     fn pick(&mut self, wide: bool, narrow: I<'_>, if_wide: I<'_>) {
         self.op(if wide { if_wide } else { narrow });
@@ -405,11 +420,8 @@ impl<'db> Emitter<'db> {
                 for arg in args {
                     self.expr(arg);
                 }
-                self.op(I::Call(0));
-                // The index is one byte so far.
-                self.bytes.pop();
-                self.calls.push((self.bytes.len(), *callee));
-                self.bytes.extend([0; GAP]);
+                let at = self.gap(I::Call(0));
+                self.calls.push((at, *callee));
                 if let Some(to) = to {
                     self.set(*to);
                 }
@@ -491,6 +503,10 @@ impl<'db> Emitter<'db> {
                 _ => self.op(I::F64Const(value.0.into())),
             },
             ExprKind::Bool(value) => self.op(I::I32Const((*value).into())),
+            ExprKind::Bytes(bytes) => {
+                let at = self.gap(I::I32Const(0));
+                self.data.push((at, bytes.clone()));
+            }
             ExprKind::Load(place, _) => {
                 if let At::Register(register) = self.at[place.local] {
                     self.op(I::LocalGet(register));

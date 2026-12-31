@@ -5,7 +5,7 @@ use ruff_text_size::Ranged;
 
 use super::{Checker, Expr, ExprKind, Ty};
 use crate::syntax::{Span, literal_int};
-use crate::types::Array;
+use crate::types::{Array, Int};
 
 impl<'db> Checker<'db> {
     /// Checks `[a, b]` or `[a] * n`, if `e` is either. Something may say what the
@@ -24,6 +24,15 @@ impl<'db> Checker<'db> {
             }
             ast::Expr::BinOp(e) if e.op == ast::Operator::Mult && e.left.is_list_expr() => {
                 self.repeated(e, element)
+            }
+            ast::Expr::BytesLiteral(e) => {
+                let ty = Ty::Int(Int::U8);
+                let parts = e.value.bytes().enumerate();
+                let parts =
+                    parts.map(|(i, byte)| (i, Expr::new(ty, e.range, ExprKind::Int(byte.into()))));
+                let parts: Vec<_> = parts.collect();
+                let len = Ty::length(self.db, parts.len() as u32);
+                (ExprKind::Make(parts), ty, len)
             }
             _ => return None,
         };

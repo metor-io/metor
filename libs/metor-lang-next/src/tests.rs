@@ -144,10 +144,12 @@ fn the_stubs_repeat_the_prelude() {
     let prelude = include_str!("prelude.py").lines();
     let heads: Vec<_> = prelude
         .filter(is_public)
-        // ty has a size for each dimension of an array.
-        .filter(|line| !line.starts_with("class Array["))
+        // ty has a size for each dimension of an array, and takes a `FixedStr` for a
+        // `str`, so that is made of text in quotes.
+        .filter(|line| !line.starts_with("class Array[") && !line.starts_with("class FixedStr["))
+        .filter(|line| *line != "    def __init__(self, text: str) -> None:")
         .collect();
-    assert_eq!(heads.len(), 47);
+    assert_eq!(heads.len(), 59);
     for head in heads {
         // Those without a docstring have a `...` after them.
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");

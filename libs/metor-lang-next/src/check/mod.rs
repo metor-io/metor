@@ -19,6 +19,7 @@ mod pattern;
 mod place;
 mod settle;
 mod stmt;
+mod text;
 
 #[cfg(feature = "verify")]
 pub(crate) use settle::floor_div;

@@ -183,6 +183,8 @@ Each step is a change that can be reviewed by itself.
    *Operator methods and `@overload` are built 2026-12-31, and not reviewed yet.* See [Versions and operators](#versions-and-operators).
    *Array math and `Quat` are built 2026-12-31, and not reviewed yet.* See [Arithmetic on arrays](#arithmetic-on-arrays).
 6. **Text and logs.** With as much as possible in the prelude.
+
+   *`str` and `FixedStr` are built 2026-12-31.* See [Text and logs](text.md).
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 
    *Externs are built 2026-12-31, ahead of step 6.* See [Externs](externs.md).

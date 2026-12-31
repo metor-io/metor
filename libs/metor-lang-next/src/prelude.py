@@ -37,6 +37,14 @@ class SlicedMut[T](Sliced[T], SeqMut[T], Protocol):
     def __set_slice__(self: mut[Self], start: u32, end: u32, values: Slice[T], /) -> None: ...
 
 
+class Text(Protocol):
+    """What can be used as a `str`, and what `text[a:b]` works on."""
+
+    def as_str(self) -> str: ...
+    def __len__(self) -> u32: ...
+    def __slice__(self, start: u32, end: u32, /) -> str: ...
+
+
 class Index[K, T](Protocol):
     """What has a `T` for each key, as in `xs[key]`."""
 
@@ -653,3 +661,104 @@ class FixedList[T, N: u32](SlicedMut[T]):
         # What calls this checked that a `T` is `Copy`.
         # `N + 1` is outside the array.
         self._items[start:end if end <= self._len else N + 1] = _transmute(values)
+
+
+@derive(Copy)
+@dataclass
+class str(Text):
+    """A read-only view of text, as UTF-8. Lengths and positions count its bytes."""
+
+    _bytes: Slice[u8]
+
+    def as_str(self) -> str:
+        """The same text."""
+        return self
+
+    def as_bytes(self) -> Slice[u8]:
+        """Its bytes."""
+        return self._bytes
+
+    def startswith(self, prefix: str, /) -> bool:
+        """Whether it begins with `prefix`."""
+        n = len(prefix)
+        return n <= len(self) and self._bytes[:n] == prefix._bytes
+
+    def endswith(self, suffix: str, /) -> bool:
+        """Whether it ends with `suffix`."""
+        n, all = len(suffix), len(self)
+        return n <= all and self._bytes[all - n:] == suffix._bytes
+
+    def find(self, part: str, /) -> u32 | None:
+        """Where `part` is first, if it is there."""
+        n, all = len(part), len(self)
+        if n <= all:
+            for at in range(all - n + 1):
+                if self._bytes[at:at + n] == part._bytes:
+                    return at
+        return None
+
+    def strip(self) -> str:
+        """The text without the ASCII spaces at both ends."""
+        start, end = u32(0), len(self)
+        while start < end and _is_space(self._bytes[start]):
+            start += 1
+        while start < end and _is_space(self._bytes[end - 1]):
+            end -= 1
+        return self[start:end]
+
+    def _is_edge(self, at: u32, /) -> bool:
+        """Whether a character starts or ends there."""
+        n = len(self)
+        # All bytes of a character but the first are `0b10xxxxxx`.
+        return at == n or at < n and self._bytes[at] & 0xC0 != 0x80
+
+    def __len__(self) -> u32:
+        return len(self._bytes)
+
+    def __slice__(self, start: u32, end: u32) -> str:
+        fits = self._is_edge(start) and self._is_edge(end)
+        # What starts at `len + 1` is outside the text.
+        return str(self._bytes[start if fits else len(self) + 1:end])
+
+
+def _is_space(byte: u8, /) -> bool:
+    return byte == 32 or 9 <= byte <= 13
+
+
+@derive(Copy)
+class FixedStr[N: u32](Text):
+    """Text of up to `N` bytes, which are in here."""
+
+    _items: Array[MaybeUninit[u8], N]
+    # As many of the first items are set, and they are UTF-8.
+    _len: u32
+
+    def __init__(self, text: str) -> None:
+        self._items = uninit_array()
+        self._len = 0
+        self.append(text)
+
+    def append(self: mut[Self], text: str, /) -> bool:
+        """Adds `text` at the end, or as many of its characters as there is room for.
+        Returns whether that was all."""
+        count = min(len(text), N - self._len)
+        while not text._is_edge(count):
+            count -= 1
+        start = self._len
+        self._items[start:start + count] = _transmute(text._bytes[:count])
+        self._len += count
+        return count == len(text)
+
+    def clear(self: mut[Self]) -> None:
+        """Removes the text."""
+        self._len = 0
+
+    def as_str(self) -> str:
+        """Views the text."""
+        return str(_transmute(self._items[:self._len]))
+
+    def __len__(self) -> u32:
+        return self._len
+
+    def __slice__(self, start: u32, end: u32) -> str:
+        return self.as_str()[start:end]

@@ -40,7 +40,11 @@ impl Host {
         if let Some(fuel) = fuel {
             store.set_fuel(fuel).expect("it counts fuel");
         }
-        let memory = Memory::new(&mut store, MemoryType::new(1, None)).expect("there is room");
+        let memory = module
+            .imports()
+            .find_map(|import| import.ty().memory().copied());
+        let memory = Memory::new(&mut store, memory.expect("it needs one"));
+        let memory = memory.expect("there is room");
         let mut linker = Linker::new(&engine);
         linker
             .define("env", "memory", memory)

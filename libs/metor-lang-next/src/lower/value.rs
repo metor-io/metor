@@ -299,6 +299,7 @@ impl<'db> Lower<'db> {
                     self.into(value, to.clone().field(self.db, e.ty, *field));
                 }
             }
+            ExprKind::Bytes(bytes) => self.constant(bytes, to, e),
             ExprKind::Repeat(value) => self.repeat(value, to, e.ty),
             ExprKind::If(parts) => {
                 let [test, a, b] = &**parts;

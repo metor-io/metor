@@ -7,7 +7,7 @@ use salsa::Database;
 
 use crate::db::{Def, export};
 use crate::host::{self, Runs};
-use crate::link::HEAP_BASE;
+use crate::link::STACK_SIZE;
 use crate::lower::{lower, lower_defaults};
 use crate::mir::Call;
 use crate::syntax::{Error, Span};
@@ -50,11 +50,11 @@ pub(crate) fn stack_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
     }
     while let Some((name, function, called_at)) = waiting.pop() {
         let size = frame_size(function);
-        if size > largest_frame(HEAP_BASE) {
+        if size > largest_frame(STACK_SIZE) {
             let message = format!(
                 "`{name}` needs {} KiB of stack for its values, and WebAssembly has {}",
                 size.div_ceil(1024),
-                HEAP_BASE / 1024
+                STACK_SIZE / 1024
             );
             let at: Span = called_at.unwrap_or_else(|| def.name_span(db));
             errors.push(Error::new(at, message));

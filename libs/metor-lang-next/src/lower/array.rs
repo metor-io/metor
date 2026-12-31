@@ -127,6 +127,14 @@ impl<'db> Lower<'db> {
         self.set(to.field(self.db, e.ty, LEN), len, e.span);
     }
 
+    /// Puts a slice of bytes that are a part of the program in `to`.
+    pub(super) fn constant(&mut self, bytes: &[u8], to: Place<'db>, e: &tree::Expr<'db>) {
+        let first = Expr::new(Scalar::Address, M::Bytes(bytes.to_vec()));
+        self.set(to.clone().field(self.db, e.ty, FIRST), first, e.span);
+        let len = int(bytes.len() as u32);
+        self.set(to.field(self.db, e.ty, LEN), len, e.span);
+    }
+
     /// Where a range starts and how many it has, in something of this length. It
     /// traps if that is out of order or past the end.
     fn range(

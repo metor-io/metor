@@ -237,6 +237,8 @@ pub(crate) enum ExprKind<'db> {
     Int(i128),
     Float(Real),
     Bool(bool),
+    /// Where these bytes are, which are a part of the program.
+    Bytes(Vec<u8>),
     /// Reads a scalar, for what source has at this span.
     Load(Place<'db>, Span),
     /// Where a place is, which has to be in what a [`Home::Pointer`] points to.
@@ -275,6 +277,7 @@ impl<'db> Expr<'db> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
             | ExprKind::Load(..)
             | ExprKind::Pointer(..)
             | ExprKind::NotNull(_) => SmallVec::new(),
@@ -292,6 +295,7 @@ impl<'db> Expr<'db> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
             | ExprKind::Load(..)
             | ExprKind::Pointer(..)
             | ExprKind::NotNull(_) => SmallVec::new(),

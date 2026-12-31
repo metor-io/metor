@@ -58,6 +58,11 @@ impl<'db> Checker<'db> {
             return None;
         }
         if found.is_none() {
+            if self.is_text(ty) {
+                let message = "text has no elements; `text.as_bytes()` has its bytes";
+                self.error(span, message);
+                return None;
+            }
             let protocol = match name {
                 READ => "Seq` or `Index",
                 "__len__" => "Seq",
@@ -233,7 +238,11 @@ impl<'db> Checker<'db> {
         value: impl FnOnce(&mut Self, Ty<'db>) -> Expr<'db>,
     ) -> Option<Stmt<'db>> {
         let (ty, span) = (self.known_ty(part.ty), part.span);
-        let element = self.known_ty(ty.inside(self.db)[0]);
+        let Ty::Slice(slice) = ty else {
+            self.error(span, "a part of text cannot be changed");
+            return None;
+        };
+        let element = self.known_ty(slice.of(self.db));
         // `FixedList` does this for any `T`, but only `xs[a:b] = ..` calls it.
         let is_prelude = self.file == Project::get(self.db).prelude(self.db);
         if !is_prelude && !element.is_copy(self.db) {

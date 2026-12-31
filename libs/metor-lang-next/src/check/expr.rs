@@ -17,12 +17,16 @@ impl<'db> Checker<'db> {
 
     /// Checks an expression that should be a `ty`, or something that fits one.
     pub(super) fn wanted(&mut self, e: &ast::Expr, ty: Ty<'db>) -> Expr<'db> {
+        if let ast::Expr::StringLiteral(e) = e {
+            return self.text(e, Some(ty.payload(self.db)));
+        }
         // Each arm of `x if c else None` fits by itself.
         if let ast::Expr::If(e) = e
-            && matches!(
-                ty,
-                Ty::Option(_) | Ty::Union(_) | Ty::Tuple(_) | Ty::Array(_) | Ty::Slice(_)
-            )
+            && (self.is_stored_text(ty)
+                || matches!(
+                    ty,
+                    Ty::Option(_) | Ty::Union(_) | Ty::Tuple(_) | Ty::Array(_) | Ty::Slice(_)
+                ))
         {
             return self.conditional(e, |c, arm| c.expect(arm, ty));
         }
@@ -63,6 +67,7 @@ impl<'db> Checker<'db> {
             {
                 return self.view(found, None, None, span);
             }
+            (to, from) if self.has_view(to, from) => return self.as_str(found),
             (Ty::Option(_), Ty::None) => return Expr::new(ty, span, ExprKind::None),
             (Ty::Option(of), _) => self.fit(found, of.of(self.db), moves),
             (Ty::Union(of), from) => {
@@ -107,6 +112,7 @@ impl<'db> Checker<'db> {
                     self.error(span, "complex numbers are not supported")
                 }
             },
+            ast::Expr::StringLiteral(e) => self.text(e, None),
             ast::Expr::Name(name) => match self.var(&name.id) {
                 Some(var) => self.variable(var, span),
                 None => self.global(&name.id, span),
@@ -239,6 +245,7 @@ impl<'db> Checker<'db> {
             };
         }
         let first = self.expr(&e.left);
+        let first = self.as_str(first);
         let mut links = Vec::with_capacity(e.ops.len());
         for (op, right) in e.ops.iter().zip(&e.comparators) {
             let op = match op {
@@ -256,7 +263,8 @@ impl<'db> Checker<'db> {
                     return self.error(e.range, "`in` is not in metor-lang-next yet");
                 }
             };
-            links.push((op, self.expr(right)));
+            let right = self.expr(right);
+            links.push((op, self.as_str(right)));
         }
         self.compare(first, links, e.range)
     }

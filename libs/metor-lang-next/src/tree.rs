@@ -123,6 +123,8 @@ pub(crate) enum ExprKind<'db> {
     /// Is a value of its type, even if that is `f32`.
     Float(Real),
     Bool(bool),
+    /// A slice of these, which are a part of the program.
+    Bytes(Vec<u8>),
     /// A type parameter that is a constant, as `N` or as the length of an array.
     /// None is left in the body of an instance.
     Const(Ty<'db>),
@@ -304,6 +306,7 @@ impl<'db> Expr<'db> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
             | ExprKind::Const(_)
             | ExprKind::Var(_)
             | ExprKind::FromEnd(_)
@@ -340,6 +343,7 @@ impl<'db> Expr<'db> {
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
             | ExprKind::Const(_)
             | ExprKind::Var(_)
             | ExprKind::FromEnd(_)

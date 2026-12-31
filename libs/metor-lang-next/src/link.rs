@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use salsa::Database;
 use wasm_encoder::{
-    CodeSection, ConstExpr, CustomSection, EntityType, ExportKind, ExportSection, Function,
-    FunctionSection, GlobalSection, GlobalType, ImportSection, MemoryType, Module, TypeSection,
-    ValType,
+    CodeSection, ConstExpr, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
+    Function, FunctionSection, GlobalSection, GlobalType, ImportSection, MemoryType, Module,
+    TypeSection, ValType,
 };
 
 use crate::describe::describe;
@@ -15,8 +15,9 @@ use crate::manifest::SECTION;
 use crate::types::Instance;
 use crate::wasm::{Code, GAP, code, defaults_code};
 
-/// Where memory that the host can use begins. Below it is room for a stack.
-pub(crate) const HEAP_BASE: u32 = 64 * 1024;
+/// How much room there is for a stack, which is where memory begins. After it are the
+/// bytes that are a part of the program, and then what the host can use.
+pub(crate) const STACK_SIZE: u32 = 64 * 1024;
 
 /// Links these functions, and all that they call. Nothing may be wrong with
 /// any of them.
@@ -27,6 +28,8 @@ pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate:
         externs: Vec::new(),
         functions: Vec::new(),
         places: HashMap::new(),
+        data: Vec::new(),
+        texts: HashMap::new(),
     };
     let entries: Vec<_> = entries
         .iter()
@@ -42,6 +45,9 @@ pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate:
     while let Some(code) = linker.functions.get(next).copied() {
         for (_, callee) in &code.calls {
             linker.place(*callee);
+        }
+        for (_, text) in &code.data {
+            linker.text(text);
         }
         next += 1;
     }
@@ -72,14 +78,18 @@ pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate:
         for (at, callee) in &code.calls {
             fill(&mut bytes[*at..at + GAP], index(linker.places[callee]));
         }
+        for (at, text) in &code.data {
+            fill(&mut bytes[*at..at + GAP], linker.texts[&text[..]]);
+        }
         let mut body = Function::new_with_locals_types(value_types(&code.locals));
         body.raw(bytes);
         bodies.function(&body);
     }
 
+    let heap_base = (STACK_SIZE + linker.data.len() as u32).next_multiple_of(16);
     // The host provides the memory, so that it can limit it.
     let memory = MemoryType {
-        minimum: 1,
+        minimum: heap_base.div_ceil(1 << 16).into(),
         maximum: None,
         memory64: false,
         shared: false,
@@ -88,18 +98,24 @@ pub(crate) fn link<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> crate:
     imports.import("env", "memory", memory);
     let mut globals = GlobalSection::new();
     // The end of the stack that is free, and then where the heap begins.
-    for mutable in [true, false] {
+    for (value, mutable) in [(STACK_SIZE, true), (heap_base, false)] {
         let ty = GlobalType {
             val_type: ValType::I32,
             mutable,
             shared: false,
         };
-        globals.global(ty, &ConstExpr::i32_const(HEAP_BASE as i32));
+        globals.global(ty, &ConstExpr::i32_const(value as i32));
     }
 
     let mut module = Module::new();
     module.section(&types).section(&imports).section(&functions);
     module.section(&globals).section(&exports).section(&bodies);
+    if !linker.data.is_empty() {
+        let mut data = DataSection::new();
+        let at = ConstExpr::i32_const(STACK_SIZE as i32);
+        data.active(0, &at, linker.data.iter().copied());
+        module.section(&data);
+    }
     let json = serde_json::to_vec(&manifest).expect("it has only strings and numbers");
     module.section(&CustomSection {
         name: SECTION.into(),
@@ -118,6 +134,9 @@ struct Linker<'db> {
     /// Every function that is in the module.
     functions: Vec<&'db Code<'db>>,
     places: HashMap<Instance<'db>, Place>,
+    /// The bytes that are a part of the program, and the address of each text in them.
+    data: Vec<u8>,
+    texts: HashMap<&'db [u8], u32>,
 }
 
 /// Which of the [`Linker`]'s functions one is.
@@ -143,6 +162,15 @@ impl<'db> Linker<'db> {
         };
         self.places.insert(instance, place);
         place
+    }
+
+    /// Finds room for a text, unless it is there already.
+    fn text(&mut self, text: &'db [u8]) {
+        if !self.texts.contains_key(text) {
+            let at = STACK_SIZE + self.data.len() as u32;
+            self.texts.insert(text, at);
+            self.data.extend_from_slice(text);
+        }
     }
 
     fn add(&mut self, code: Option<&'db Code<'db>>) -> Place {

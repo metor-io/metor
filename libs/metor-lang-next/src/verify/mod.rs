@@ -571,6 +571,13 @@ impl<'db> Machine<'_, 'db> {
                 _ => Value::F64(value.0),
             },
             ExprKind::Bool(value) => Value::Bool(*value),
+            ExprKind::Bytes(bytes) => {
+                let at = self.memory.add(bytes.len() as u32);
+                let values: Vec<_> = bytes.iter().copied().map(Some).collect();
+                self.memory.write(at, &values);
+                let lent = self.memory.borrow(at, bytes.len() as u32, Access::Read);
+                Value::Address(Some(lent))
+            }
             ExprKind::Load(place, _) => match frame.function.locals[place.local].home {
                 Home::Register(_) => frame.get(place.local),
                 _ => {

@@ -57,6 +57,10 @@ impl<'db> Checker<'db> {
                 if right.has_effect(self.db) {
                     self.hold_indices(&mut left, out);
                 }
+                if a.op == ast::Operator::Add && self.is_stored_text(left.ty) {
+                    out.push(self.add_text(left, right, span));
+                    return;
+                }
                 let value = self.binary(a.op, left.clone(), right, span);
                 out.extend(match name_of(&a.target) {
                     Some(name) => self.set(name, a.target.range(), value),

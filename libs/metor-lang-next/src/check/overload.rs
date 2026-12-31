@@ -171,6 +171,7 @@ impl<'db> Checker<'db> {
                 let [to, from] = [to, from].map(|of| of.inside(self.db)[0]);
                 self.unify(to, from, Span::default()).is_some()
             }
+            (to, from) if self.has_view(to, from) => true,
             (Ty::Option(_), Ty::None) => true,
             (Ty::Option(of), _) => self.fits(of.of(self.db), from),
             (Ty::Union(of), _) => {

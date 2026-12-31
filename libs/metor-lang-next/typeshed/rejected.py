@@ -125,3 +125,9 @@ def math(v: Vec3, w: Array[f64, Literal[2]], m: Mat3, q: Quat[f64]) -> None:
 def externs(x: f64) -> None:
     whole: i32 = sin(x)  # ty: ignore[invalid-assignment]
     atan2(1.0)  # ty: ignore[missing-argument]
+
+def text(name: FixedStr[Literal[8]], text: str) -> None:
+    name += text[1:]
+    size: u32 = len(text)
+    number: i32 = text  # ty: ignore[invalid-assignment]
+    text.nope()  # ty: ignore[missing-attribute]
