@@ -20,7 +20,7 @@ pub(crate) use classes::{
 pub(crate) use generic::{
     Bound, Const, Instance, Needs, TypeParam, grows, type_params, written_type_params,
 };
-pub(crate) use protocols::{BINARY, UNARY, conforms, declared};
+pub(crate) use protocols::{BINARY, ENTER, EXIT, UNARY, conforms, declared};
 pub(crate) use read::{Param, Reader, Signature, alias, signature, written_types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]

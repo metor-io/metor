@@ -449,6 +449,8 @@ impl<'db> Flow<'_, 'db> {
     fn name(&self, place: &Place<'db>) -> String {
         match place.show(self.db, &self.function.locals) {
             Some(name) => format!("`{name}`"),
+            // Such as what a `with` entered, which its end uses.
+            None if self.function.locals[place.local].is_pointer() => "what is lent here".into(),
             None => "a value built here".into(),
         }
     }

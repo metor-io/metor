@@ -286,6 +286,24 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let named = &class(db, def).protocols;
     let own = methods_in(db, def).filter(|(_, name)| name.starts_with("__") && *name != "__init__");
     let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| [EQUALITY, SHOW].contains(name));
+    let (contexts, own) = own
+        .into_iter()
+        .partition::<Vec<_>, _>(|(_, name)| [ENTER, EXIT].contains(name));
+    let contexts = contexts.into_iter().filter_map(|(method, name)| {
+        let sig = signature(db, method);
+        let is_exit = name == EXIT;
+        let is_right = sig.has_self
+            && method.version(db).is_none()
+            && sig.params.len() == 1
+            && (sig.params[0].mode != Mode::Own || sig.params[0].ty.is_copy(db))
+            && !(is_exit && sig.returns != Ty::None);
+        let message = match is_exit {
+            _ if is_right => return None,
+            true => "this has to be `def __exit__(self, *_: object) -> None`, or take `mut[Self]`",
+            false => "this has to take only `self`, which it cannot own",
+        };
+        Some(Error::new(method.name_span(db), message))
+    });
     let (arithmetic, own) = own
         .into_iter()
         .partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
@@ -333,7 +351,11 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         };
         Some(Error::new(method.name_span(db), message))
     });
-    errors.chain(wrong).chain(equality).collect()
+    errors
+        .chain(wrong)
+        .chain(equality)
+        .chain(contexts)
+        .collect()
 }
 
 /// Whether an `__eq__` looks as `==` relies on.
@@ -365,6 +387,10 @@ fn shows<'db>(db: &'db dyn Database, method: Def<'db>) -> bool {
 
 /// The method that says how an f-string shows a class, if it has one.
 const SHOW: &str = "__str__";
+
+/// What a `with` calls first, and last.
+pub(crate) const ENTER: &str = "__enter__";
+pub(crate) const EXIT: &str = "__exit__";
 
 /// The method that `==` calls, if a class has one.
 const EQUALITY: &str = "__eq__";

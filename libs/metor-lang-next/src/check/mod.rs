@@ -21,6 +21,7 @@ mod place;
 mod settle;
 mod stmt;
 mod text;
+mod with;
 
 #[cfg(feature = "verify")]
 pub(crate) use settle::floor_div;
@@ -32,6 +33,7 @@ use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 
 use self::call::is_caller;
+use self::with::Entered;
 use crate::compiler::deep;
 use crate::db::{Def, DefKind, SourceFile, export};
 use crate::host;
@@ -258,6 +260,8 @@ struct Checker<'db> {
     known: Known,
     /// What is known where each loop around this ends.
     loops: Vec<Known>,
+    /// Each `with` around this.
+    entered: Vec<Entered<'db>>,
     errors: Vec<Error>,
     /// Whether anything is wrong, here or in what this uses.
     broken: bool,
@@ -282,6 +286,7 @@ impl<'db> Checker<'db> {
                 ..Known::default()
             },
             loops: Vec::new(),
+            entered: Vec::new(),
             errors: Vec::new(),
             broken: false,
         }

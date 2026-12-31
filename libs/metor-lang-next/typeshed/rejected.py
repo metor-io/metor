@@ -139,6 +139,21 @@ def logs(x: f64) -> None:
     log.enabled(1)  # ty: ignore[invalid-argument-type]
 
 
+class Shown:
+    def __enter__(self) -> i64:
+        return 1
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+
+def enters(shown: Shown) -> None:
+    with shown as n:
+        x: str = n  # ty: ignore[invalid-assignment]
+    with 3 as n:  # ty: ignore[invalid-context-manager]
+        pass
+
+
 def reads(text: str) -> f64 | None:
     x: i32 = f64.parse(text)  # ty: ignore[invalid-assignment]
     if 1 in text:  # ty: ignore[unsupported-operator]

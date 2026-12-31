@@ -465,6 +465,26 @@ By way of a protocol, a function can call itself with ever larger types where no
 
 Not there yet: fields, methods with a body or a type parameter, static methods, and enums that have one.
 
+### `with`
+
+Built 2026-12-31. Any class with these two methods can be in a `with`, and so can a `T` whose protocol has them:
+
+```python
+def __enter__(self: mut[Self]) -> mut[Row]: ...
+def __exit__(self: mut[Self], *_: object) -> None: ...
+
+with table as row:
+    row.n = 1
+```
+
+- **`__exit__` runs however the block is left**: at its end, or by `return`, `break`, or `continue`. What a `return` returns is worked out first. A trap never runs it.
+- **The `with` borrows `table` until then**, read-only if neither method takes `mut[Self]`. Neither can own a `self` that is not `Copy`.
+- **`row` is whatever `__enter__` returns.** If that is lent, `row` cannot be used after the block.
+- **`*_: object` is only for ty**, which wants an `__exit__` to take what Python passes. It is allowed nowhere else, and can be left out.
+- **`with a as x, b as y:`** is one inside the other.
+
+`check` writes the calls out, so nothing after it knows of `with`. The original's `new[T]`, a place that the block has to fill in, is not here yet. Only the frames of an `Output` need it, so it comes with `metor.fsw`.
+
 ### Versions and operators
 
 `@overload` marks each version of a function or a method. Unlike in Python, each has its own body, and nothing follows them:
@@ -490,6 +510,23 @@ Each version is a definition of its own, with a number beside its name. So only 
 A class has a method for `+ - * @ / // % ** << >> & | ^`, for the same with the class on the right, such as `__rmul__`, and for `-x`, `+x`, `~x`. The left side is tried first. `a += b` is `a = a + b`. None of them needs a protocol, unlike `xs[i]` or `len(xs)`, because their name says enough. None can change what it works on.
 
 Not there yet: versions of what a host calls, of a protocol's own method, and of `__getitem__` and the like, and types in brackets for a call of a version, as in `f[i32](x)`. A host gets no constructor for a class whose `__init__` has versions.
+
+### Implementing a protocol for a type of someone else
+
+Agreed 2026-12-31, and not built. It waits until something needs it, such as units.
+
+```python
+@impl
+class ArrayShow[T: Show, N: u32](Impl[Show, Array[T, N]]):
+    def show(self: ref[Array[T, N]]) -> str: ...
+```
+
+- **The class only holds the methods.** It has no fields, and nothing can make one. The `@impl` is required, so that this is clear before the name.
+- **It is in the file of the protocol or of the type**, so the compiler only looks in those two, and no two libraries can write the same one.
+- **There is one for each protocol and type.** Two that overlap are an error where they are defined.
+- **None is for every `F`** at first, as in `Impl[Show, F]`. Whether two of those overlap is the hard part of this in Rust.
+
+ty accepts the class, but not `x.show()` for an `f64`, since it cannot know that a type gained a method.
 
 ### Arithmetic on arrays
 

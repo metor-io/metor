@@ -7,7 +7,7 @@ use salsa::{Database, SalsaValue};
 
 use super::classes::{HAS_DEFAULT, written_fields};
 use super::generic::show_all;
-use super::protocols::declared_errors;
+use super::protocols::{EXIT, declared_errors};
 use super::type_args::in_brackets;
 use super::{Array, Instance, Mode, Tuple, Ty, Union, type_params, written_type_params};
 use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, named};
@@ -85,7 +85,14 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
         reader.error(params.range, "`__init__` cannot be generic");
     }
     let p = &*f.parameters;
-    for extra in [&p.vararg, &p.kwarg].into_iter().flatten() {
+    // An `__exit__` takes nothing, but ty wants it to take what Python passes.
+    let is_exit = method.is_some_and(|(_, name)| name == EXIT);
+    let ignored = p
+        .vararg
+        .as_ref()
+        .filter(|extra| is_exit && extra.name.as_str() == "_");
+    let extra = p.vararg.as_ref().filter(|_| ignored.is_none());
+    for extra in extra.into_iter().chain(&p.kwarg) {
         reader.error(extra.range, "`*args` and `**kwargs` are not supported");
     }
     let either = p.posonlyargs.len()..p.posonlyargs.len() + p.args.len();

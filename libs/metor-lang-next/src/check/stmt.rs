@@ -19,7 +19,7 @@ impl<'db> Checker<'db> {
 
     fn stmt(&mut self, stmt: &ast::Stmt, out: &mut Vec<Stmt<'db>>) {
         let span = stmt.range();
-        out.push(match stmt {
+        let stmt = match stmt {
             _ if is_empty(stmt) => return,
             ast::Stmt::Assign(a) => {
                 match &a.targets[..] {
@@ -79,7 +79,12 @@ impl<'db> Checker<'db> {
             }
             ast::Stmt::Expr(e) => Stmt::Eval(self.expr(&e.value)),
             ast::Stmt::Return(r) => {
-                let value = self.returned(span, r.value.as_deref());
+                let mut value = self.returned(span, r.value.as_deref());
+                if !self.entered.is_empty() {
+                    value = self.return_from_with(value, span, out);
+                    self.known.reachable = false;
+                    return out.push(Stmt::Return(value));
+                }
                 self.known.reachable = false;
                 Stmt::Return(value)
             }
@@ -93,12 +98,17 @@ impl<'db> Checker<'db> {
                 self.error(span, "not inside a loop");
                 return;
             }
+            ast::Stmt::With(s) if !s.is_async => {
+                return self.stmt_with(&s.items, &s.body, out);
+            }
             ast::Stmt::Break(_) => {
+                self.leave(self.loops.len(), span, out);
                 let known = std::mem::take(&mut self.known);
                 self.leave_loop(known);
                 Stmt::Break
             }
             ast::Stmt::Continue(_) => {
+                self.leave(self.loops.len(), span, out);
                 self.known.reachable = false;
                 Stmt::Continue
             }
@@ -110,7 +120,8 @@ impl<'db> Checker<'db> {
                 self.error(span, "this statement is not in metor-lang-next yet");
                 return;
             }
-        });
+        };
+        out.push(stmt);
     }
 
     fn stmt_if(
