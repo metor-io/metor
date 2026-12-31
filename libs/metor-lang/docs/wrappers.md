@@ -1,171 +1,128 @@
 # Wrappers: classes that ordinary code works on
 
-Status: a proposal, 2026-12-31. Nothing here is built.
+Status: agreed 2026-12-31, and not built. It needs `Fn` first.
 
-A wrapper is a class around a `T` on which code for a `T` should still work: a number with its derivative, a number with a unit, a value that may be invalid. [Signals](signals.md) are the first case we had. This is about all of them.
+A wrapper is a class around a `T` on which code for a `T` still works: a value that may be invalid, a number with a unit, a number with its derivative. [Signals](signals.md) are apart from this, see the end.
 
-## Two kinds
+## The rule
 
-What `f` does to a wrapper can come from two places.
+For a call, an operator, a field, or an index that is used on a wrapper:
 
-| | It knows | So it can do | It cannot do |
-|---|---|---|---|
-| **Rules**: the wrapper says what `+`, `*`, `sin` are | Every step inside `f` | Derivatives, units, intervals, uncertainty | What it has no rule for |
-| **Lifting**: the wrapper says how to run *any* `f` on what it holds | Only what `f` returns | Validity, timestamps, batches | Derivatives, units |
+1. If it takes the wrapper, it is called. The wrapper has a method for it.
+2. Otherwise the wrapper's `__apply__` runs it on what is inside.
+3. If the wrapper has no `__apply__`, it is an error.
 
-A functor is the second kind. It is not enough for the two cases that we want most:
+Only `__apply__` is new. The first step is protocols, as they are now.
 
-- **Derivatives.** `map(sin)` gives `sin(x)`. The slope needs `cos(x)`, which cannot be found from the result of a function.
-- **Units.** `map(sin)` accepts metres, and `both` with `+` accepts metres and seconds. The whole point is to refuse those.
-
-So the feature is one lookup with both. For an operation on a wrapper:
-
-1. If it takes the wrapper as it is, it is called.
-2. Otherwise the wrapper's own rule is used.
-3. Otherwise the wrapper lifts it, if it says that it does.
-4. Otherwise it is an error.
-
-This is the order of overloads: the more specific one wins.
-
-## Part 1: rules
-
-### A protocol for numbers
+## `__apply__`, the default
 
 ```python
-class Real(Protocol):
-    def __add__(self, o: Self, /) -> Self: ...
-    def __mul__(self, o: Self, /) -> Self: ...
-    def sin(self) -> Self: ...
-    ...                                   # the rest of the operators, and of `math`
-```
-
-`f32` and `f64` have it. A function for any of them is written once, and checked once:
-
-```python
-def drag[T: Real](v: T, k: T) -> T:
-    return -0.5 * k * v * abs(v)
-```
-
-### Derivatives, as a library
-
-```python
-@derive(Copy)
-@dataclass
-class Dual[T: Real](Real):
-    value: T
-    slope: T
-
-    def __mul__(self, o: Dual[T]) -> Dual[T]:
-        return Dual(self.value * o.value, self.value * o.slope + self.slope * o.value)
-
-    def sin(self) -> Dual[T]:
-        return Dual(sin(self.value), cos(self.value) * self.slope)
-
-d = drag(Dual(v, 1.0), Dual(k, 0.0)).slope
-```
-
-- `Dual[Dual[f64]]` is the second derivative, without more code.
-- An `if` works, because a comparison is of the values and gives a `bool`.
-- With functions as values, `slope_of(drag, v)` can be library code.
-
-### Units, as a library
-
-```python
-class Quantity[T: Real, Metre: i32, Second: i32]:
-    n: T
-
-    def __add__(self, o: Quantity[T, Metre, Second]) -> Quantity[T, Metre, Second]: ...
-    def __mul__[M: i32, S: i32](
-        self, o: Quantity[T, M, S]
-    ) -> Quantity[T, Metre + M, Second + S]: ...
-```
-
-It has no `Real`, since metres times metres are not metres. So `drag` refuses it, which is right. Because its `T` is any `Real`, a `Quantity[Dual[f64], ..]` has a unit and a derivative.
-
-### What it needs
-
-| | |
-|---|---|
-| Operators of a `T` with a bound | Today a `T` has to list number types |
-| Literals: `0.5` as a `T` | Through a `Real.of(0.5)`, which a `Dual` gives no slope |
-| `f64` having a protocol | `@impl` in the prelude, as [agreed](rewrite.md) |
-| `sin(x)` for any `Real` | The prelude calls `x.sin()`, as `str(x)` calls `x.__str__()` |
-| Array math for any `Real` | It lists `f32` and `f64` today. What is in C, as `inverse`, needs its own rule |
-| `Metre + M` in a type | Only for units |
-
-### A function that is only for `f64`
-
-`def drag(v: f64) -> f64` does not take a `Dual`. The error says to declare a `T: Real`.
-
-The compiler could instead check the body again with `Dual` in place of `f64`. That is how C++ templates work, and we decided against it for generic functions: a mistake would show up in the body of a function that someone else wrote.
-
-## Part 2: lifting
-
-```python
-@lift
 @derive(Copy)
 @dataclass
 class Checked[T]:
     value: T
     is_valid: bool
 
-    @staticmethod
-    def pure(value: T) -> Checked[T]:
-        return Checked(value, True)
-
-    def map[R, F: Fn[T, R]](self, f: F) -> Checked[R]:
+    def __apply__[R](self, f: Fn[[T], R]) -> Checked[R]:
         return Checked(f(self.value), self.is_valid)
 
-    def both[U](self, o: Checked[U]) -> Checked[tuple[T, U]]:
+    def __both__[U](self, o: Checked[U]) -> Checked[tuple[T, U]]:
         return Checked((self.value, o.value), self.is_valid and o.is_valid)
-
-rate = sqrt(sensors.x) + 1.0         # a `Checked[f64]`, if `sensors` is a `Checked`
 ```
 
-`f(a, 1.0, b)` becomes `a.both(pure(1.0)).both(b).map(..)`. So these three methods are enough for any function, operator, field, or index. No type parameters over generic types are needed, because each class only names itself.
+| Written | `f` |
+|---|---|
+| `sqrt(x)` | `sqrt` |
+| `x + 1.0` | adds `1.0`. What is not wrapped is part of `f` |
+| `x.rate` | reads the field |
+| `x * y`, both wrapped | multiplies the two in the tuple that `__both__` gives. Without a `__both__`, an error |
 
-- **What the class has itself comes first.** `rate.is_valid` is its own field.
-- **Nothing that changes an argument is lifted.** A `mut[T]` needs the value itself.
-- **`if`, `and`, and `while` are not lifted.** They need a `bool`, and `Checked[bool]` is none.
-- **Two different wrappers in one operation are an error**, since either could be the outer one. Wrap one by hand.
+- **It happens by itself.** ty does not know of it, and reports `x + 1.0` for the classes of a user. We accept that.
+- **What the class has comes first.** `x.is_valid` is its own field.
+- **Nothing that changes an argument is applied.** A `mut[T]` needs the value itself.
+- **`if`, `and`, and `while` are not applied.** They need a `bool`, and a `Checked[bool]` is none.
+- **Two different wrappers in one operation are an error**, since either could be the outer one.
 
-### ty does not follow this
+## What the default gets wrong
 
-ty reports `checked + 1.0` and `sqrt(checked)`, and stubs cannot change that for classes that a user writes. `Signal` avoids it only as an alias of `T`. The choices are:
+A wrapper says what an operation does by having the method for it. Operators have one already. A function has one if it was written with a protocol, as `str` is:
 
-1. Write the lift: `lift(sqrt)(checked)`. ty can have a type for this.
-2. Lift by itself, and accept what ty reports.
+```python
+class Sin(Protocol):
+    def sin(self) -> Self: ...
+
+def sin[T: Sin](x: T) -> T:
+    return x.sin()
+```
+
+Each function of `math` gets such a protocol, so that a class can have only some of them. `Real` is all of them, and the operators:
+
+```python
+class Real(Sin, Sqrt, ..., Protocol): ...
+```
+
+**A wrapper without an `__apply__` refuses all it has no method for.** That is as useful as the default:
+
+| | `__apply__` | Methods |
+|---|---|---|
+| Validity, timestamps | yes | few or none |
+| Units | no, so `sin(metres)` is an error | `+`, `*`, `/`, `sqrt` |
+| Derivatives | no, as it would lose the slope | all of `Real` |
+
+**A function without a protocol cannot be given a meaning by a wrapper.** `def lookup(x: f64) -> f64` is applied, or is an error.
+
+**The default runs a function as a whole.** In `length(checked)`, where `def length(x: f64)` calls `sqrt`, that `sqrt` gets an `f64`. So a `sqrt` that `Checked` has is not used there. If it should be, `length` takes a `T: Real`.
+
+## Worked example: `Dual`
+
+Derivatives are not planned. This only shows that the rule can express them.
+
+```python
+class Dual(Real):
+    value: f64
+    slope: f64
+
+    def __mul__(self, o: Dual) -> Dual:
+        return Dual(self.value * o.value, self.slope * o.value + self.value * o.slope)
+
+    def __sub__(self, o: f64) -> Dual:
+        return Dual(self.value - o, self.slope)
+
+    def sin(self) -> Dual:
+        return Dual(sin(self.value), cos(self.value) * self.slope)
+
+def curve[T: Real](x: T) -> T:
+    return x * sin(x) - 1.0
+
+curve(2.0)               # 0.8186
+curve(Dual(2.0, 1.0))    # 0.8186, with the slope 0.0770
+```
+
+`curve` is checked once, for any `T: Real`. Then there is a version for each type:
+
+| | `T = f64` | `T = Dual` | At `x = 2` |
+|---|---|---|---|
+| `a = sin(x)` | `sin` | `Dual.sin` | (0.909, -0.416) |
+| `b = x * a` | multiplies | `Dual.__mul__` | (1.819, 0.077) |
+| `b - 1.0` | subtracts | `Dual.__sub__` | (0.819, 0.077) |
+
+`def plain(x: f64) -> f64` does not take a `Dual`, and the error says to declare a `T: Real`. Checking its body again with a `Dual` would be as C++ templates are.
+
+This runs today, with named methods in place of operators and a class in place of `f64`.
+
+## What it needs
+
+| | |
+|---|---|
+| `Fn`, and functions as values | For `f` |
+| Operators of a `T` with a bound | Today a `T` has to list number types |
+| `f64` having a protocol | `@impl` in the prelude, see [rewrite.md](rewrite.md) |
+| `Metre + M` in a type | Only for units |
+
+`Real` takes plain numbers as `f64`, so an `f32` is no `Real` at first.
+
+**Cost.** A class is always in memory, so adding numbers that have a unit takes 11 ns in wasmi, and 4 ns without. LLVM should remove that, which is not measured. For WASM, small `Copy` classes would have to be in local variables.
 
 ## Signals
 
-A signal in its body is already the `T` of this step. So its `map` would be `f(x)`, its `both` a tuple, and its `pure` nothing. The lifting is trivial, and what makes it a signal is the memory: `keep`, one for each place in the code, and `start`. No wrapper class can have that, since `a.both(b)` does not know where it was written.
-
-So neither waits for the other. They also work together: `Signal[Dual[f64]]` is a filter with a derivative.
-
-## What was tried
-
-In today's compiler, with named methods in place of operators:
-
-| | In wasmi | By hand |
-|---|---|---|
-| `x³ + x²` with its slope, by `Dual` | 151 ns | 10 ns |
-| Adding numbers that have a unit | 11 ns | 4 ns |
-| `sqrt(x) + 1` by `map` and a `map2` | 50 ns | 8 ns |
-
-The slopes are right, and so is the second derivative by a `Dual` of a `Dual`. The time is because a class is always in memory. LLVM should remove most of that, but this is not measured. For WASM, small `Copy` classes would have to be kept in local variables, which would help all code.
-
-ty accepts `Dual`, `Real`, and `poly(d)`, and it reports metres plus seconds. After a `*` it no longer knows the unit, so only the compiler checks from there on.
-
-## Order
-
-1. Part 1 without units: `Real`, literals, `@impl` for the prelude, and `Dual` as its test.
-2. Small classes in local variables.
-3. Units, with arithmetic in types.
-4. `Fn` and functions as values, which `slope_of` and part 2 need.
-5. Part 2, once a real case needs it.
-
-## To decide
-
-1. Should a function have to say `T: Real` to be differentiated?
-2. Is lifting written, or does it happen by itself?
-3. Does this come before signals?
+In its body a signal is already the `T` of this step, so there is nothing to apply. What makes it a signal is its memory, one for each place in the code, and no class can have that. So neither waits for the other.
