@@ -114,6 +114,8 @@ impl<'db> Checker<'db> {
     fn case_for(&self, shape: &Shape<'db>) -> String {
         match shape {
             Shape::None => "None".into(),
+            // Its cases ask what the text is.
+            Shape::Class(def) if self.is_text_class(*def) => "_".into(),
             Shape::Class(def) => format!("{}()", def.name(self.db)),
             Shape::Bool(true) => "True".into(),
             Shape::Bool(false) => "False".into(),
@@ -339,8 +341,19 @@ impl<'db> Checker<'db> {
                     literal => is_int(literal),
                 };
                 let ty = value.ty.payload(self.db);
+                if let ast::Expr::StringLiteral(literal) = literal
+                    && (self.is_text(ty) || ty == Ty::Error)
+                {
+                    let literal = self.text(literal, None);
+                    return self.ask_value(literal, value, asked);
+                }
+                if literal.is_string_literal_expr() {
+                    let ty = ty.show(self.db);
+                    self.error(span, format!("a `{ty}` does not match text"));
+                    return self.shapes(value.ty);
+                }
                 if !ok {
-                    self.error(span, "a case takes an integer, a `bool`, or a member");
+                    self.error(span, "a case takes an integer, a `bool`, text, or a member");
                     return self.shapes(value.ty);
                 }
                 if !ty.is_scalar() {
@@ -507,6 +520,7 @@ impl<'db> Checker<'db> {
     ) -> Vec<Shape<'db>> {
         let span = literal.span;
         let part = self.payload(value);
+        let part = self.as_str(part);
         let shape = match (&literal.kind, part.ty) {
             (ExprKind::Int(value), Ty::Enum(def)) => vec![Shape::Member(def, *value)],
             (ExprKind::Bool(value), _) => vec![Shape::Bool(*value)],

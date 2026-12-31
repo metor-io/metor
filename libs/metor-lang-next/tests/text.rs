@@ -179,10 +179,141 @@ def cut(start: u32, end: u32) -> u32:
     return len(\"aéb€\"[start:end])
 ";
 
+const USES: &str = "
+from typing import Literal
+
+type Name = FixedStr[Literal[8]]
+
+@derive(Copy)
+@dataclass
+class Command:
+    name: Name
+    value: str | None
+
+@derive(Copy)
+@dataclass
+class Mask(Contains[i32]):
+    bits: i32
+
+    def __contains__(self, x: i32) -> bool:
+        return self.bits >> x & 1 == 1
+
+def contains() -> bool:
+    text = \"mode é\"
+    name: Name = \"od\"
+    long: Name = \"nominal\"
+    is_in = \"mode\" in text and \"\" in text and \"é\" in text and name in text and \"min\" in long
+    is_out = \"modes\" not in text and \"a\" not in \"\" and text not in name and not \"E\" in text
+    return is_in and is_out and 3 in Mask(8) and 2 not in Mask(8)
+
+def word(text: str) -> i32:
+    match text:
+        case \"idle\":
+            return 1
+        case \"safe\" | \"hold\":
+            return 2
+        case \"\":
+            return 3
+        case other if other.startswith(\"x\"):
+            return 4
+        case \"é\" as found:
+            return i32(len(found)) + 3
+        case _:
+            return 6
+
+def words() -> bool:
+    first = word(\"idle\") == 1 and word(\"safe\") == 2 and word(\"hold\") == 2 and word(\"\") == 3
+    return first and word(\"xy\") == 4 and word(\"é\") == 5 and word(\"idles\") == 6 and word(\"idl\") == 6
+
+def stored(name: Name | None) -> i32:
+    match name:
+        case None:
+            return 0
+        case \"on\":
+            return 1
+        case _:
+            return 2
+
+def command(c: Command) -> i32:
+    match c:
+        case Command(\"set\", \"on\"):
+            return 1
+        case Command(\"set\", None):
+            return 2
+        case Command(\"set\", _):
+            return 3
+        case _:
+            return 4
+
+def others() -> bool:
+    names = stored(None) == 0 and stored(\"on\") == 1 and stored(\"off\") == 2
+    sets = command(Command(\"set\", \"on\")) == 1 and command(Command(\"set\", None)) == 2
+    return names and sets and command(Command(\"set\", \"o\")) == 3 and command(Command(\"get\", None)) == 4
+
+def reads() -> bool:
+    name: Name = \"-12\"
+    n = i32.parse(name)
+    x = f64.parse(\" 2.5\".strip())
+    rest = i8.parse(\"128\") is None and u8.parse(\"-1\") is None and f32.parse(\"\") is None
+    return n is not None and n == -12 and x is not None and x == 2.5 and rest
+";
+
+#[test]
+fn text_is_searched_matched_and_read() {
+    let mut program = Program::new(USES);
+    for name in ["contains", "words", "others", "reads"] {
+        assert_eq!(program.int(name, &[]), 1, "{name}");
+    }
+}
+
+/// Every type reads what Rust's `parse` does, to the bit.
+#[test]
+fn numbers_are_read_as_rust_does() {
+    macro_rules! check {
+        ($($ty:ident)*) => {$({
+            let ty = stringify!($ty);
+            let mut host = compile(&format!(
+                "@export\ndef f(text: str) -> {ty} | None:\n    return {ty}.parse(text)\n"
+            ));
+            let size = size_of::<$ty>();
+            for text in [
+                "0", "-0", "+7", "007", "1.5", ".5", "5.", "-2e-3", "1E400", "nan", "-inf",
+                "infinity", " 1", "1 ", "1_000", "", "-", "127", "128", "-128", "-129", "255",
+                "256", "65535", "65536", "-32769", "2147483648", "4294967295", "4294967296",
+                "18446744073709551615", "18446744073709551616", "-9223372036854775808", "0x10",
+                "é", ".", "2.2250738585072011e-308", "0.1", "16777217", "1e", "--1",
+            ] {
+                let mut view = (host.put(text.as_bytes()) as u64).to_le_bytes().to_vec();
+                view.extend((text.len() as u64).to_le_bytes());
+                let view = Val::I32(host.put(&view) as i32);
+                let out = host.put(&[7; 16]);
+                host.call("f", &[Val::I32(out as i32), view]).expect("no trap");
+                let found = host.read(out, size + 1);
+                let expected = text.parse::<$ty>().ok();
+                assert_eq!(found[size], u8::from(expected.is_some()), "{ty} {text:?}");
+                if let Some(expected) = expected {
+                    assert_eq!(found[..size], expected.to_le_bytes(), "{ty} {text:?}");
+                }
+            }
+        })*};
+    }
+    check!(i8 i16 i32 i64 u8 u16 u32 u64 f32 f64);
+}
+
 #[test]
 fn bad_text_is_refused() {
     let head = "from typing import Literal\n\ntype Name = FixedStr[Literal[4]]\n\n";
     for source in [
+        "def f(xs: Slice[i32]) -> bool:\n    return 1 in xs  # ERR `in` does not search a list; use `find(xs, x)`",
+        "def f(x: i32) -> bool:\n    return 1 in x  # ERR `i32` is no `Contains`",
+        "def f(text: str) -> bool:\n    return 1 in text  # ERR expected `str`, found an integer",
+        "def f(text: str) -> bool:\n    return \"a\" in text in text  # ERR `in` cannot be in a chain; use `and`",
+        "def f(text: str) -> i32:\n    match text:  # ERR this `match` needs a `case _`\n        case \"a\":\n            return 1",
+        "def f(text: str) -> None:\n    match text:\n        case 1:  # ERR a `str` does not match a value\n            pass\n        case _:\n            pass",
+        "def f(x: i32) -> None:\n    match x:\n        case \"a\":  # ERR a `i32` does not match text\n            pass\n        case _:\n            pass",
+        "def f(text: str) -> None:\n    x = f64.parse()  # ERR `parse` takes one value",
+        "def f(text: str) -> None:\n    x = f64.parse(1)  # ERR expected `str`, found an integer",
+        "def f(text: str) -> None:\n    x = f64.read(text)  # ERR `f64` has no `read`",
         "def f() -> None:\n    name: Name = \"abcde\"  # ERR this has 5 bytes, and there is room for 4",
         "def f() -> u8:\n    return \"abc\"[0]  # ERR text has no elements; `text.as_bytes()` has its bytes",
         "def f(name: mut[Name]) -> None:\n    name[0:1] = \"b\"  # ERR a part of text cannot be changed",

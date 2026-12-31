@@ -5,7 +5,7 @@ use ruff_python_ast as ast;
 
 use super::call::method;
 use super::{Checker, Expr, ExprKind, Ty};
-use crate::db::{line, prelude};
+use crate::db::{Def, line, prelude};
 use crate::syntax::Span;
 use crate::tree::Stmt;
 use crate::types::{Instance, Int, Slice, init};
@@ -25,6 +25,12 @@ impl<'db> Checker<'db> {
     /// Whether it is a `str` or a `FixedStr`.
     pub(super) fn is_text(&self, ty: Ty<'db>) -> bool {
         self.library_class(ty, STR).is_some() || self.is_stored_text(ty)
+    }
+
+    pub(super) fn is_text_class(&self, class: Def<'db>) -> bool {
+        [STR, FIXED]
+            .map(|name| prelude(self.db, name))
+            .contains(&Some(class))
     }
 
     /// Whether it is a `FixedStr`.

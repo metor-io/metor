@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
+use std::str::FromStr;
 
 use inplace_it::{UninitializedSliceMemoryGuard, inplace_or_alloc_array};
 use wasmi::errors::LinkerError;
@@ -13,7 +14,7 @@ use wasmi::{AsContextMut, Caller, Error, Func, Linker, Memory, TrapCode, WasmTy}
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::text::{Style, Text, format_text};
-use crate::{format_funcs, math_funcs, product_funcs, square_funcs};
+use crate::{format_funcs, math_funcs, parse_funcs, product_funcs, square_funcs};
 
 /// Adds all of the functions to a linker, for a module that has this memory.
 ///
@@ -29,6 +30,7 @@ pub fn add_to_linker<T: 'static>(
     all.extend(product_funcs(&mut store, memory));
     all.extend(square_funcs(&mut store, memory));
     all.extend(format_funcs(&mut store, memory));
+    all.extend(parse_funcs(&mut store, memory));
     all.push(("metor_format_text", text(&mut store, memory)));
     for (name, func) in all {
         linker.define("env", name, func)?;
@@ -196,6 +198,24 @@ pub(crate) fn format<T: 'static, N: WasmTy + 'static>(
         add(bytes, [out, len, room], 0..0, |out, _| {
             format(value, out, Style(style))
         })
+    };
+    Func::wrap(store, run)
+}
+
+/// Wraps what reads a number, if text is one.
+pub(crate) fn parse<T: 'static, N: Number + FromStr>(
+    store: &mut impl AsContextMut<Data = T>,
+    memory: Memory,
+) -> Func {
+    let run = move |mut caller: Caller<'_, T>, out: u32, text: u32| {
+        let bytes = memory.data_mut(&mut caller);
+        let found = view(bytes, text)?.parse::<N>().ok();
+        // After the number is a `bool`.
+        let out = part::<N>(bytes, out, [1, 1], 1)?;
+        let (number, last) = bytes[out].split_at_mut(size_of::<N>());
+        number.copy_from_slice(found.unwrap_or_else(N::new_zeroed).as_bytes());
+        last[0] = found.is_some().into();
+        Ok::<_, Error>(())
     };
     Func::wrap(store, run)
 }

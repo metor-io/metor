@@ -1,6 +1,6 @@
 # Text and logs
 
-How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. Steps 1 to 3 of the [order](#order) are built.
+How `metor-lang-next` makes text without a heap, and how a program logs. These are two things: text knows nothing of logs, and logs only need a `str`. Agreed 2026-12-31. The [order](#order) is built, but for `split`.
 
 ## Where the original ended up
 
@@ -112,7 +112,12 @@ def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 1. **`str`, `FixedStr`, and text in quotes.** Built 2026-12-31.
 2. **f-strings**, with the extern for numbers. Built 2026-12-31.
 3. **`log`**, with `import log` and `caller()`. Built 2026-12-31.
-4. **The rest of the original's text**: `in`, `match`, `split`, and `f64.parse(text)`.
+4. **`in`, `match`, and `f64.parse(text)`.** Built 2026-12-31.
+5. **`split`**, which waits for iterators, as it gives any number of parts and there is no heap.
+
+- **`part in text`** calls the `__contains__` of a protocol, `Contains[T]`, which any class can name. An array has none, so `find(xs, x)` searches that.
+- **`case "idle":`** takes a `str` or a `FixedStr`, also in an optional or a field. Text can be anything, so such a `match` needs a `case _`.
+- **`f64.parse(text)`** is `None` unless all of the text is a number, as Rust's `parse` reads it. So `" 1"` and `1_000` are none, and `nan` is one. Each type of number has it. It is the extern `metor_parse`.
 
 `FrameStr` comes with `metor.fsw`, when that moves to this compiler.
 

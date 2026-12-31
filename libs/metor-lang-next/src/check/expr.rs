@@ -3,6 +3,7 @@
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
+use super::index::CONTAINS;
 use super::{Checker, Expr, ExprKind, Op, Ty};
 use crate::syntax::{Error, Span, is_none_test, literal_int, name_of};
 use crate::tree::{CompareOp, Real};
@@ -248,6 +249,15 @@ impl<'db> Checker<'db> {
                 }
             };
         }
+        if let ([op @ (ast::CmpOp::In | ast::CmpOp::NotIn)], [whole]) =
+            (&e.ops[..], &e.comparators[..])
+        {
+            let found = self.contains(&e.left, whole, e.range);
+            return match op {
+                ast::CmpOp::In => found,
+                _ => Expr::new(Ty::Bool, e.range, ExprKind::Not(Box::new(found))),
+            };
+        }
         let first = self.expr(&e.left);
         let first = self.as_str(first);
         let mut links = Vec::with_capacity(e.ops.len());
@@ -264,13 +274,29 @@ impl<'db> Checker<'db> {
                     return self.error(e.range, message);
                 }
                 ast::CmpOp::In | ast::CmpOp::NotIn => {
-                    return self.error(e.range, "`in` is not in metor-lang-next yet");
+                    return self.error(e.range, "`in` cannot be in a chain; use `and`");
                 }
             };
             let right = self.expr(right);
             links.push((op, self.as_str(right)));
         }
         self.compare(first, links, e.range)
+    }
+
+    /// Checks `part in whole`.
+    fn contains(&mut self, part: &ast::Expr, whole: &ast::Expr, span: Span) -> Expr<'db> {
+        let part = self.expr(part);
+        let whole = self.expr(whole);
+        let whole = self.as_str(whole);
+        if part.ty == Ty::Error || whole.ty == Ty::Error {
+            return self.already_reported(span);
+        }
+        let ty = self.known_ty(whole.ty);
+        match self.operator(ty, CONTAINS, span) {
+            // The left side runs first.
+            Some(method) => self.operate(method, [(1, part), (0, whole)], span),
+            None => self.already_reported(span),
+        }
     }
 
     fn unary(&mut self, e: &ast::ExprUnaryOp) -> Expr<'db> {

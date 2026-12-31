@@ -169,7 +169,7 @@ fn the_stubs_repeat_the_prelude() {
         .filter(|line| !line.starts_with("class Array[") && !line.starts_with("class FixedStr["))
         .filter(|line| *line != "    def __init__(self, text: str) -> None:")
         .collect();
-    assert_eq!(heads.len(), 60);
+    assert_eq!(heads.len(), 61);
     for head in heads {
         // Those without a docstring have a `...` after them.
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");

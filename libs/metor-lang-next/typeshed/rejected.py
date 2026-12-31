@@ -137,3 +137,10 @@ def logs(x: f64) -> None:
     log.info(f"{x=:.1f}")
     log.warn("a", nope=1)  # ty: ignore[unknown-argument]
     log.enabled(1)  # ty: ignore[invalid-argument-type]
+
+
+def reads(text: str) -> f64 | None:
+    x: i32 = f64.parse(text)  # ty: ignore[invalid-assignment]
+    if 1 in text:  # ty: ignore[unsupported-operator]
+        return None
+    return f64.parse(text)

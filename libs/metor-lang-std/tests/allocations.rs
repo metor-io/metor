@@ -93,6 +93,8 @@ fn text_allocates_nothing() {
     // The matrix is no more than zeros there, which is a view of no text.
     let [out, len, room] = [0, 512, 400].map(Val::I32);
     let text = Val::I32(1024);
+    let args = [out.clone(), text.clone()];
+    assert_eq!(count("metor_parse_f64", 1, &args, &mut []), 0);
     let fixed = i64::from(b'f') << 8;
     for (name, value, style) in [
         ("metor_format_f64", Val::F64(1e300.into()), fixed),

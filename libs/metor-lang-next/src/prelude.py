@@ -306,6 +306,12 @@ def _transmute[A, B](x: A, /) -> B:
     ...
 
 
+class Contains[T](Protocol):
+    """What `x in xs` works on."""
+
+    def __contains__(self, x: T, /) -> bool: ...
+
+
 def min[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T:
     """The lower of two numbers. It is NaN if either is."""
     # Only a NaN differs from itself.
@@ -668,7 +674,7 @@ class FixedList[T, N: u32](SlicedMut[T]):
 
 @derive(Copy)
 @dataclass
-class str(Text):
+class str(Text, Contains[str]):
     """A read-only view of text, as UTF-8. Lengths and positions count its bytes."""
 
     _bytes: Slice[u8]
@@ -715,6 +721,9 @@ class str(Text):
         # All bytes of a character but the first are `0b10xxxxxx`.
         return at == n or at < n and self._bytes[at] & 0xC0 != 0x80
 
+    def __contains__(self, part: str) -> bool:
+        return self.find(part) is not None
+
     def __len__(self) -> u32:
         return len(self._bytes)
 
@@ -735,6 +744,15 @@ class Location:
 
 def _is_space(byte: u8, /) -> bool:
     return byte == 32 or 9 <= byte <= 13
+
+
+@extern("metor_parse")
+def _parse[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: Slice[u8], /) -> T | None: ...
+
+
+# `f64.parse(text)` calls this.
+def _parse_text[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: str, /) -> T | None:
+    return _parse(text._bytes)
 
 
 @extern("metor_format")

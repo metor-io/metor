@@ -13,6 +13,8 @@ use crate::types::{Instance, conforms, signature};
 
 const READ: &str = "__getitem__";
 const CHANGE: &str = "__getitem_mut__";
+/// The method that `x in xs` calls.
+pub(super) const CONTAINS: &str = "__contains__";
 pub(super) const SET_SLICE: &str = "__set_slice__";
 
 impl<'db> Checker<'db> {
@@ -47,7 +49,12 @@ impl<'db> Checker<'db> {
     }
 
     /// Finds what a class has for an operator, or reports that it has nothing.
-    fn operator(&mut self, ty: Ty<'db>, name: &str, span: Span) -> Option<Instance<'db>> {
+    pub(super) fn operator(
+        &mut self,
+        ty: Ty<'db>,
+        name: &str,
+        span: Span,
+    ) -> Option<Instance<'db>> {
         let found = self.method_of(ty, name, span);
         let is_right = match ty {
             Ty::Class(of) => conforms(self.db, of.def(self.db)),
@@ -58,6 +65,10 @@ impl<'db> Checker<'db> {
             return None;
         }
         if found.is_none() {
+            if name == CONTAINS && matches!(ty, Ty::Array(_) | Ty::Slice(_)) {
+                self.error(span, "`in` does not search a list; use `find(xs, x)`");
+                return None;
+            }
             if self.is_text(ty) {
                 let message = "text has no elements; `text.as_bytes()` has its bytes";
                 self.error(span, message);
@@ -65,6 +76,7 @@ impl<'db> Checker<'db> {
             }
             let protocol = match name {
                 READ => "Seq` or `Index",
+                CONTAINS => "Contains",
                 "__len__" => "Seq",
                 "__slice__" => "Sliced",
                 _ => "SlicedMut",

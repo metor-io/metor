@@ -8,7 +8,7 @@ use salsa::Database;
 
 use super::index::SET_SLICE;
 use super::{Checked, Checker, Expr, ExprKind, Ty, default, written_default};
-use crate::db::{Def, DefKind, method_name, resolve};
+use crate::db::{Def, DefKind, method_name, prelude, resolve};
 use crate::syntax::{Span, name_of};
 use crate::types::{Instance, Mode, Param, class, init, signature};
 
@@ -170,6 +170,11 @@ impl<'db> Checker<'db> {
                 _ => self.error(span, "call a method on a value, not on its class"),
             };
         }
+        if let Some(ty) = name_of(value).and_then(Ty::number)
+            && self.is_builtin(value, &ty.show(self.db))
+        {
+            return self.call_number(ty, func, call);
+        }
         let receiver = self.expr(&func.value);
         let ty = self.known_ty(receiver.ty);
         let Some(callee) = self.method_of(ty, name, span) else {
@@ -193,6 +198,27 @@ impl<'db> Checker<'db> {
             );
         }
         self.call_function(found, callee.types(self.db), Some(receiver), call)
+    }
+
+    /// Checks `f64.parse(text)`, which is all that a type of number has.
+    fn call_number(
+        &mut self,
+        ty: Ty<'db>,
+        func: &ast::ExprAttribute,
+        call: &ast::ExprCall,
+    ) -> Expr<'db> {
+        let (name, span) = (func.attr.as_str(), call.range);
+        if name != "parse" {
+            let ty = ty.show(self.db);
+            return self.error(span, format!("`{ty}` has no `{name}`"));
+        }
+        let Some(text) = self.only_arg(name, call) else {
+            return self.already_reported(span);
+        };
+        let text = self.expr(text);
+        let parse = prelude(self.db, "_parse_text").expect("the prelude has it");
+        let parse = Instance::new(self.db, parse, vec![ty]);
+        self.operate(parse, [(0, text)], span)
     }
 
     fn call_function(

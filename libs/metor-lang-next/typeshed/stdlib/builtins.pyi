@@ -46,6 +46,9 @@ _: Any
 
 class _Num[S]:
     def __new__(cls, x: _Num[Any], /) -> Self: ...
+    @staticmethod
+    def parse(text: str, /) -> S | None:
+        """The number that all of `text` is, as Rust reads it."""
     def __add__(self, o: S, /) -> S: ...
     def __radd__(self, o: S, /) -> S: ...
     def __sub__(self, o: S, /) -> S: ...
@@ -306,6 +309,11 @@ class IndexMut[K, T](Index[K, T], Protocol, metaclass=_ProtocolMeta):
 
     def __getitem_mut__(self: mut[Self], key: ref[K], /) -> mut[T]: ...
 
+class Contains[T](Protocol, metaclass=_ProtocolMeta):
+    """What `x in xs` works on."""
+
+    def __contains__(self, x: T, /) -> bool: ...
+
 def min[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](a: T, b: T, /) -> T:
     """The lower of two numbers. It is NaN if either is."""
 
@@ -454,7 +462,7 @@ class Location:
 def caller() -> Location:
     """Where the call is that uses this as a default, which is all it is for."""
 
-class str(Text):
+class str(Text, Contains[str]):
     """A read-only view of text, as UTF-8. Lengths and positions count its bytes."""
 
     def as_str(self) -> str:
@@ -475,6 +483,7 @@ class str(Text):
     def strip(self) -> str:
         """The text without the ASCII spaces at both ends."""
 
+    def __contains__(self, part: str, /) -> bool: ...
     def __len__(self) -> u32: ...
     def __slice__(self, start: u32, end: u32, /) -> str: ...
     def __getitem__(self, i: slice[Any, Any, Any], /) -> str: ...

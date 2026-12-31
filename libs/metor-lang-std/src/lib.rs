@@ -236,6 +236,55 @@ formats! {
     f64 as f64: metor_format_f64;
 }
 
+/// Makes C functions that read a number of each type.
+macro_rules! parses {
+    ($($ty:ident: $name:ident;)*) => {
+        $(
+            /// Reads all of `text` as a number, as Rust's `parse` does. Writes it to `out`,
+            /// and after it a `bool` that says whether it is one.
+            ///
+            /// # Safety
+            ///
+            /// `out` is aligned and has room for both. `text` views bytes that are set.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $name(out: *mut $ty, text: &Slice) {
+                // SAFETY: the caller says so.
+                let text = unsafe { text.text() };
+                let found = text.parse::<$ty>().ok();
+                // SAFETY: the caller says that there is room for both.
+                unsafe {
+                    out.write(found.unwrap_or_default());
+                    out.add(1).cast::<bool>().write(found.is_some());
+                }
+            }
+        )*
+
+        #[cfg(feature = "wasmi")]
+        fn parse_funcs<T: 'static>(
+            store: &mut impl ::wasmi::AsContextMut<Data = T>,
+            memory: ::wasmi::Memory,
+        ) -> Vec<(&'static str, ::wasmi::Func)> {
+            vec![$((
+                stringify!($name),
+                wasmi::parse::<_, $ty>(store, memory),
+            )),*]
+        }
+    };
+}
+
+parses! {
+    i8: metor_parse_i8;
+    i16: metor_parse_i16;
+    i32: metor_parse_i32;
+    i64: metor_parse_i64;
+    u8: metor_parse_u8;
+    u16: metor_parse_u16;
+    u32: metor_parse_u32;
+    u64: metor_parse_u64;
+    f32: metor_parse_f32;
+    f64: metor_parse_f64;
+}
+
 /// A `Slice` as an extern gets it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +293,20 @@ pub struct Slice {
     pub address: u64,
     /// How many there are.
     pub len: u32,
+}
+
+impl Slice {
+    /// The text that it views.
+    ///
+    /// # Safety
+    ///
+    /// Its bytes are set, and nothing changes them for as long as the text is used.
+    unsafe fn text<'a>(&self) -> &'a str {
+        let from = core::ptr::with_exposed_provenance(self.address as usize);
+        // SAFETY: the caller says so.
+        let bytes = unsafe { from_raw_parts(from, self.len as usize) };
+        str::from_utf8(bytes).unwrap_or_default()
+    }
 }
 
 /// Adds text to the `len` bytes of text at `out`, as [`metor_format_f64`] adds a number.
@@ -259,15 +322,8 @@ pub unsafe extern "C" fn metor_format_text(
     style: u64,
     room: u32,
 ) -> bool {
-    let from = core::ptr::with_exposed_provenance(text.address as usize);
     // SAFETY: the caller says so.
-    let (mut to, text) = unsafe {
-        (
-            rest(out, *len, room),
-            from_raw_parts(from, text.len as usize),
-        )
-    };
-    let text = str::from_utf8(text).unwrap_or_default();
+    let (mut to, text) = unsafe { (rest(out, *len, room), text.text()) };
     let fits = text::format_text(&mut to, text, Style(style)).is_ok();
     *len += to.len() as u32;
     fits
@@ -348,6 +404,21 @@ mod tests {
             assert!(!metor_format_text(text.as_mut_ptr(), &mut len, &more, 0, 9));
         }
         assert_eq!((&text, len), (b"x = 1.5! ", 9));
+        let mut read = Found {
+            value: [9.0; 4],
+            is_there: false,
+        };
+        let digits = b"-2.5e1";
+        let digits = Slice {
+            address: digits.as_ptr().expose_provenance() as u64,
+            len: digits.len() as u32,
+        };
+        // SAFETY: a `bool` fits after the first number.
+        unsafe {
+            metor_parse_f64(read.value.as_mut_ptr(), &digits);
+            assert!(read.value.as_ptr().add(1).cast::<bool>().read());
+        }
+        assert_eq!(read.value[0], -25.0);
         assert_eq!(metor_atan2_f64(1.0, 0.0), std::f64::consts::FRAC_PI_2);
     }
 }
