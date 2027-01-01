@@ -239,6 +239,16 @@ def generic() -> bool:
     write(short, [1.0, 2.0])
     return line == \"2: [1, 2]\" and short == \"2: [1, 2\"
 
+COUNT: i32 = 3
+TITLE: Short = f\"{COUNT}{COUNT > 2}\"
+
+def size_of(line: Short = f\"{TITLE}!{COUNT:3}\") -> u32:
+    return len(line.as_str())
+
+def constants() -> bool:
+    line: Line = f\"{TITLE}{TITLE}\"
+    return TITLE == \"3True\" and line == \"3True3True\" and size_of() == 8 and size_of(f\"{1}\") == 1
+
 def show[T: (i32, f64)](x: T) -> Line:
     return f\"{x} {x:4}\"
 
@@ -250,7 +260,16 @@ def of_each() -> bool:
 fn text_goes_where_a_fixed_str_is_wanted() {
     let mut program = Program::new(&format!("{HEAD}{PLACES}"));
     for name in [
-        "in_order", "adds", "replaces", "cut", "fields", "passed", "loops", "generic", "of_each",
+        "in_order",
+        "adds",
+        "replaces",
+        "cut",
+        "fields",
+        "passed",
+        "loops",
+        "generic",
+        "of_each",
+        "constants",
     ] {
         assert_eq!(program.int(name, &[]), 1, "{name}");
     }
@@ -308,8 +327,6 @@ fn bad_formats_are_refused() {
         "def f(line: ref[Line]) -> None:\n    line += f\"a\"  # ERR `line` is a read-only borrow; declare it `mut[FixedStr[Literal[128]]]`",
         "def f(line: mut[Line]) -> None:\n    line += f\"{line}\"  # ERR `line` is already borrowed",
         "def f(line: mut[Line]) -> None:\n    line += f\"{line[1:]}\"  # ERR `line` is already borrowed",
-        "LINE: Line = f\"{1}\"  # ERR an f-string cannot be a part of a constant or a default",
-        "def f(line: Line = f\"{1}\") -> None:  # ERR an f-string cannot be a part of a constant or a default\n    pass",
         "class A:\n    n: i32\n    def __str__(self) -> i32:  # ERR this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`\n        return 1",
         "class A:\n    n: i32\n    def __str__(self: mut[Self]) -> Short:  # ERR this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`\n        return \"a\"",
     ] {

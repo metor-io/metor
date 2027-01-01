@@ -274,11 +274,6 @@ impl<'db> Checker<'db> {
                 None => return true,
                 Some(kept) => Some(&memory.kept[kept].name),
             },
-            (ExprKind::Let(..), _) => {
-                let message = "an f-string cannot be a part of what a signal starts with yet";
-                self.error(e.span, message);
-                return false;
-            }
             (ExprKind::Var(var), _) => self.vars[*var].name.as_ref(),
             _ => return e.parts().into_iter().all(|part| self.known_at_start(part)),
         };

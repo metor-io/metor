@@ -5,6 +5,7 @@ use super::{
     Stmt, Ty, address, class, size, tag_offset, tree,
 };
 use crate::db::prelude;
+use ruff_python_ast::name::Name;
 
 /// What says which class a union is, or whether an optional is there.
 const TAG: Scalar = Scalar::Int(Int::U8);
@@ -27,10 +28,6 @@ impl<'db> Lower<'db> {
         let kind = match &e.kind {
             // Of a `T` that turned out to be a scalar.
             ExprKind::Copy(place) | ExprKind::Move(place) => return self.scalar(place),
-            ExprKind::Let(names, last) => {
-                self.name_all(names);
-                return self.scalar(last);
-            }
             ExprKind::Int(value) => M::Int(*value),
             ExprKind::Float(value) => M::Float(*value),
             ExprKind::Bool(value) => M::Bool(*value),
@@ -298,10 +295,17 @@ impl<'db> Lower<'db> {
                     self.into(value, to.clone().field(self.db, e.ty, *field));
                 }
             }
-            ExprKind::Bytes(bytes) => self.constant(bytes, to, e),
-            ExprKind::Let(names, last) => {
-                self.name_all(names);
-                self.into(last, to);
+            ExprKind::Bytes(bytes) => self.constant(bytes, to, e.span),
+            ExprKind::Format(empty, calls) => self.format(Some(to), empty, calls),
+            ExprKind::MemberName(member) => {
+                let Ty::Enum(def) = member.ty else {
+                    unreachable!("only an enum has members");
+                };
+                let number = self.scalar(member);
+                let number = self.once(number);
+                let mut members: Vec<_> = class(self.db, def).members.iter().collect();
+                members.sort_by_key(|(_, number)| *number);
+                self.member_name(&members, &number, to.field(self.db, e.ty, 0), e.span);
             }
             ExprKind::Repeat(value) => self.repeat(value, to, e.ty),
             ExprKind::If(parts) => {
@@ -327,6 +331,94 @@ impl<'db> Lower<'db> {
             // An argument that is only read, as a part of a union.
             _ => self.copy(e, to, false),
         }
+    }
+
+    /// Puts the name of the member that is this `number` in `to`, which it finds by
+    /// halves. They are in the order of their numbers.
+    fn member_name(
+        &mut self,
+        members: &[&(Name, i128)],
+        number: &Expr<'db>,
+        to: Place<'db>,
+        span: Span,
+    ) {
+        let (low, high) = members.split_at(members.len() / 2);
+        let (name, first) = high.first().expect("an enum has members");
+        if low.is_empty() {
+            return self.constant(name.as_bytes(), to, span);
+        }
+        let first = Expr::new(number.ty, M::Int(*first));
+        let test = M::Compare(CompareOp::Lt, Box::new([number.clone(), first]));
+        let ((), then) = self.aside(|l| l.member_name(low, number, to.clone(), span));
+        let ((), or_else) = self.aside(|l| l.member_name(high, number, to, span));
+        self.out.push(Stmt::If {
+            test: Expr::bool(test),
+            then,
+            or_else,
+        });
+    }
+
+    /// Adds all parts of an f-string to `first`, which goes in `to` unless it is a place.
+    pub(super) fn format(
+        &mut self,
+        to: Option<Place<'db>>,
+        first: &tree::Expr<'db>,
+        calls: &[tree::Call<'db>],
+    ) {
+        let mut passed = Vec::with_capacity(calls.len());
+        for (_, args) in calls {
+            let args = args.iter().map(|(_, arg)| self.early(arg));
+            passed.push(args.collect::<Vec<_>>());
+        }
+        let to = match to {
+            Some(to) => {
+                self.into(first, to.clone());
+                to
+            }
+            None => {
+                let pointer = self.local(Home::Pointer);
+                self.borrow(pointer, first, Borrow::Change);
+                Place::local(pointer)
+            }
+        };
+        let (pointer, fits) = (
+            self.local(Home::Pointer),
+            self.local(Home::Register(Scalar::Bool)),
+        );
+        // From the last to the first, as each has all after it in its `if`.
+        let mut rest = Vec::new();
+        for ((callee, args), mut passed) in calls.iter().zip(passed).rev() {
+            let span = args[0].1.span;
+            passed.insert(0, address(Place::local(pointer), first.span));
+            let ((), mut add) =
+                self.aside(|l| l.point(pointer, to.clone(), first.ty, Borrow::Change, first.span));
+            add.push(Stmt::Call {
+                to: Some(fits),
+                callee: *callee,
+                args: passed,
+                span,
+            });
+            if !rest.is_empty() {
+                add.push(Stmt::If {
+                    test: Expr::bool(M::Load(Place::local(fits), span)),
+                    then: rest,
+                    or_else: Vec::new(),
+                });
+            }
+            rest = add;
+        }
+        self.out.extend(rest);
+    }
+
+    /// Works out an argument that is only read, before the call that it is for.
+    fn early(&mut self, arg: &tree::Expr<'db>) -> Expr<'db> {
+        if arg.ty.is_scalar() {
+            let value = self.scalar(arg);
+            return self.once(value);
+        }
+        let pointer = self.local(Home::Pointer);
+        self.borrow(pointer, arg, Borrow::Read);
+        address(Place::local(pointer), arg.span)
     }
 
     fn copy(&mut self, from: &tree::Expr<'db>, to: Place<'db>, takes: bool) {

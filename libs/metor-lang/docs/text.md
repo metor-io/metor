@@ -123,7 +123,6 @@ def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 
 ## Limits for now
 
-- An f-string cannot be a part of a constant or of a default.
 - `{x!r}`, `{x:{width}}`, and `{x:,}` are errors.
 - A body with a `T` can only show it if `T` is one of some numbers.
 - `make()[1:]` is an error if `make()` returns text, as it is for any class. Its length is needed first, so give it a name.

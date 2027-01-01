@@ -2,16 +2,12 @@
 //! the prelude has a method for each kind of value.
 
 use ruff_python_ast as ast;
-use ruff_python_ast::name::Name;
 
 use super::call::method;
-use super::{CanBe, Checker, Expr, ExprKind, Mode, Ty, VarId, VarKind};
+use super::{CanBe, Checker, Expr, ExprKind, Ty};
 use crate::syntax::Span;
-use crate::tree::CompareOp;
-use crate::types::{Instance, Int, class};
-
-/// The names that hold the values between the braces, in the order that they run in.
-type Names<'db> = Vec<(VarId, Expr<'db>)>;
+use crate::tree::Call;
+use crate::types::{Instance, Int};
 
 /// A part of an f-string.
 enum Part<'db> {
@@ -39,7 +35,7 @@ impl<'db> Checker<'db> {
                            a `str` has none";
             return self.error(span, message);
         };
-        let (mut names, parts) = self.format_parts(e);
+        let parts = self.format_parts(e);
         let fixed = parts.iter().map(|part| match part {
             Part::Text(text) => text.len(),
             Part::Value(..) => 0,
@@ -49,14 +45,11 @@ impl<'db> Checker<'db> {
         }
         let empty = self.text_of("", span);
         let empty = self.store_text(of, empty);
-        let to = self.name_value(empty, VarKind::Local, &mut names);
-        let all = self.add_parts(of, &to, parts, span);
-        self.name_value(all, VarKind::Local, &mut names);
-        Expr::new(to.ty, span, ExprKind::Let(names, Box::new(to)))
+        let parts = self.part_calls(of, parts, span);
+        Expr::new(empty.ty, span, ExprKind::Format(Box::new(empty), parts))
     }
 
-    /// Checks `to += f".."`, which adds to a `FixedStr` where it is. Gives the values
-    /// between the braces, and then what adds them.
+    /// Checks `to += f".."`, which adds to a `FixedStr` where it is, and has no value.
     pub(super) fn add_format(
         &mut self,
         to: Expr<'db>,
@@ -64,27 +57,18 @@ impl<'db> Checker<'db> {
         span: Span,
     ) -> Expr<'db> {
         let of = self.stored_text(to.ty).expect("the caller looked");
-        let (mut names, parts) = self.format_parts(e);
+        let parts = self.format_parts(e);
         let to = self.lend_to_change(to, span);
         if to.ty == Ty::Error {
             return to;
         }
-        let to = self.name_value(to, VarKind::Borrow(Mode::Change), &mut names);
-        let all = self.add_parts(of, &to, parts, span);
-        Expr::new(Ty::Bool, span, ExprKind::Let(names, Box::new(all)))
+        let parts = self.part_calls(of, parts, span);
+        Expr::new(Ty::None, span, ExprKind::Format(Box::new(to), parts))
     }
 
-    /// Names a value, and gives that variable.
-    fn name_value(&mut self, value: Expr<'db>, kind: VarKind, names: &mut Names<'db>) -> Expr<'db> {
-        let (ty, span) = (value.ty, value.span);
-        let var = self.new_var(None, ty, kind);
-        names.push((var, value));
-        Expr::new(ty, span, ExprKind::Var(var))
-    }
-
-    /// Checks the parts of an f-string, whose values all run before any is added.
-    fn format_parts(&mut self, e: &ast::ExprFString) -> (Names<'db>, Vec<Part<'db>>) {
-        let (mut names, mut parts) = (Vec::new(), Vec::new());
+    /// Checks the parts of an f-string.
+    fn format_parts(&mut self, e: &ast::ExprFString) -> Vec<Part<'db>> {
+        let mut parts = Vec::new();
         for part in &e.value {
             let elements = match part {
                 ast::FStringPart::Literal(text) => {
@@ -100,20 +84,16 @@ impl<'db> Checker<'db> {
                         if let Some(shown) = &element.debug_text {
                             add_text(&mut parts, shown.as_str());
                         }
-                        parts.extend(self.format_value(element, &mut names));
+                        parts.extend(self.format_value(element));
                     }
                 }
             }
         }
-        (names, parts)
+        parts
     }
 
     /// Checks one `{value:style}`, or reports that it cannot be text.
-    fn format_value(
-        &mut self,
-        element: &ast::InterpolatedElement,
-        names: &mut Names<'db>,
-    ) -> Option<Part<'db>> {
+    fn format_value(&mut self, element: &ast::InterpolatedElement) -> Option<Part<'db>> {
         if element.conversion != ast::ConversionFlag::None {
             self.error(element.range, "`!r` and the like are not supported");
             return None;
@@ -152,27 +132,14 @@ impl<'db> Checker<'db> {
             }
         }
         // A view is a borrow already.
-        let value = if ty.is_scalar() || ty.can_borrow(self.db) {
-            let value = self.take(value);
-            self.name_value(value, VarKind::Local, names)
-        } else {
-            self.name_value(value, VarKind::Borrow(Mode::Read), names)
-        };
-        Some(match ty {
-            Ty::Bool => {
-                let [then, or_else] = ["True", "False"].map(|text| self.text_of(text, span));
-                let ty = then.ty;
-                let kind = ExprKind::If(Box::new([value, then, or_else]));
-                Part::Value(Expr::new(ty, span, kind), style)
-            }
-            Ty::Enum(def) => {
-                let mut members: Vec<_> = class(self.db, def).members.iter().collect();
-                members.sort_by_key(|(_, number)| *number);
-                Part::Value(self.member_name(&members, &value), style)
-            }
-            _ if self.is_text(ty) => Part::Value(value, style),
-            _ => Part::Value(value, style.or(Some(0))),
-        })
+        if ty.can_borrow(self.db) {
+            value = self.take(value);
+        }
+        if let Ty::Enum(_) = ty {
+            value = Expr::new(self.text_ty(), span, ExprKind::MemberName(Box::new(value)));
+        }
+        let has_style = !self.is_text(value.ty);
+        Some(Part::Value(value, style.or(has_style.then_some(0))))
     }
 
     /// What a style can say for a number, or for each in an array or a slice. That is
@@ -208,58 +175,48 @@ impl<'db> Checker<'db> {
         self.error(span, format!("an f-string cannot show a `{shown}`{hint}"));
     }
 
-    /// Finds the name of a member by halves. They are in the order of their numbers.
-    fn member_name(&mut self, members: &[&(Name, i128)], number: &Expr<'db>) -> Expr<'db> {
-        let span = number.span;
-        let (low, high) = members.split_at(members.len() / 2);
-        let (name, first) = high.first().expect("an enum has members");
-        if low.is_empty() {
-            return self.text_of(name, span);
-        }
-        let first = Expr::new(number.ty, span, ExprKind::Int(*first));
-        let links = vec![(CompareOp::Lt, first)];
-        let is_low = ExprKind::Compare(Box::new(number.clone()), links);
-        let is_low = Expr::new(Ty::Bool, span, is_low);
-        let [low, high] = [low, high].map(|half| self.member_name(half, number));
-        Expr::new(low.ty, span, ExprKind::If(Box::new([is_low, low, high])))
-    }
-
-    /// Adds each part to `to`, until one does not fit.
-    fn add_parts(
+    /// What calls add each part, all without their `self`.
+    fn part_calls(
         &mut self,
         of: Instance<'db>,
-        to: &Expr<'db>,
         parts: Vec<Part<'db>>,
         span: Span,
-    ) -> Expr<'db> {
-        let parts = parts.into_iter().map(|part| {
+    ) -> Vec<Call<'db>> {
+        let calls = parts.into_iter().filter_map(|part| {
             let (value, style) = match part {
                 Part::Text(text) => (self.text_of(&text, span), None),
                 Part::Value(value, style) => (value, style),
             };
-            let (to, at) = (to.clone(), value.span);
+            let at = value.span;
             let Some(style) = style else {
-                return self.operate(self.text_method(of, "append"), [(0, to), (1, value)], at);
+                return self.part_call(self.text_method(of, "append"), [(1, value)], at);
             };
             let style = Expr::new(Ty::Int(Int::U64), at, ExprKind::Int(style.into()));
-            let types = vec![to.ty, value.ty, style.ty];
+            let types = vec![of.ty(self.db), value.ty, style.ty];
             let first = method(self.db, of.def(self.db), "_format").expect("the prelude has it");
             let all = first.versions(self.db).into_iter();
             let all = all.map(|version| (version, vec![0, 1, 2])).collect();
-            match self.pick(all, of.types(self.db), types)[..] {
-                [(version, _)] => {
-                    let types = self.type_args(version, of.types(self.db), None);
-                    let version = Instance::new(self.db, version, types);
-                    self.operate(version, [(0, to), (1, value), (2, style)], at)
-                }
-                _ => {
-                    self.no_text(self.known_ty(value.ty), at);
-                    self.already_reported(at)
-                }
-            }
+            let [(version, _)] = self.pick(all, of.types(self.db), types)[..] else {
+                self.no_text(self.known_ty(value.ty), at);
+                return None;
+            };
+            let types = self.type_args(version, of.types(self.db), None);
+            let version = Instance::new(self.db, version, types);
+            self.part_call(version, [(1, value), (2, style)], at)
         });
-        let all = parts.reduce(|a, b| Expr::new(Ty::Bool, span, ExprKind::And(Box::new([a, b]))));
-        all.unwrap_or_else(|| Expr::new(Ty::Bool, span, ExprKind::Bool(true)))
+        calls.collect()
+    }
+
+    fn part_call(
+        &mut self,
+        method: Instance<'db>,
+        args: impl IntoIterator<Item = (usize, Expr<'db>)>,
+        span: Span,
+    ) -> Option<Call<'db>> {
+        match self.operate(method, args, span).kind {
+            ExprKind::Call(method, args) => Some((method, args)),
+            _ => None,
+        }
     }
 }
 

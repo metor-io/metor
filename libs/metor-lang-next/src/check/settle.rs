@@ -124,6 +124,11 @@ impl<'db> Checker<'db> {
                 }
                 *callee = self.settle_callee(*callee, args, e.span);
             }
+            (ExprKind::Format(_, calls), _) => {
+                for (callee, args) in calls {
+                    *callee = self.settle_callee(*callee, args, e.span);
+                }
+            }
             (ExprKind::Make(args), Ty::Class(of)) => {
                 let fields = class(self.db, of.def(self.db)).fields.len();
                 self.settle_instance(of, args, fields, e.span);

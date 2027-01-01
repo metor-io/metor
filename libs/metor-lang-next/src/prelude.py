@@ -805,6 +805,10 @@ class FixedStr[N: u32](Text):
     # An f-string calls these for all but plain text. They return whether all of it fit.
 
     @overload
+    def _format(self: mut[Self], value: bool, style: u64) -> bool:
+        return self.append("True" if value else "False")
+
+    @overload
     def _format(self: mut[Self], text: str, style: u64) -> bool:
         return _format_text(self._items, self._len, text._bytes, style)
 

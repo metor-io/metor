@@ -366,11 +366,7 @@ impl<'db> Checker<'db> {
             *e = self.error(e.span, RETURNS_SLICE);
             return;
         }
-        if !number(&mut body, &ids) {
-            let message = "text cannot be put together in here; give it a name first";
-            *e = self.error(e.span, message);
-            return;
-        }
+        number(&mut body, &ids);
         let made = Made {
             scope: self.scope.clone(),
             returns: body.ty,
@@ -422,15 +418,15 @@ fn name_fields<'db>(e: &mut Expr<'db>, own: Ty<'db>, params: usize) {
     }
 }
 
-/// Makes each variable in `e` its place in `vars`. Returns whether all are there.
-fn number(e: &mut Expr<'_>, vars: &[VarId]) -> bool {
+/// Makes each variable in `e` its place in `vars`, which has all of them.
+fn number(e: &mut Expr<'_>, vars: &[VarId]) {
     if let ExprKind::Var(var) = &mut e.kind {
         let found = vars.iter().position(|other| other == var);
-        *var = found.unwrap_or(*var);
-        return found.is_some();
+        *var = found.expect("all else is taken out");
     }
-    let mut parts = e.parts_mut().into_iter();
-    parts.all(|part| number(part, vars))
+    for part in e.parts_mut() {
+        number(part, vars);
+    }
 }
 
 /// Whether something in `e` is an error that is reported already.

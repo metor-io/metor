@@ -4,7 +4,7 @@ use super::{
     Borrow, CompareOp, Expr, ExprKind, Home, LocalId, Lower, M, Op, Place, Scalar, Span, Stmt, Ty,
     address, tree,
 };
-use crate::types::{Array, Int, size};
+use crate::types::{Array, Int, Slice, size};
 
 /// The two fields of a slice: where its first element is, and how many it has.
 const FIRST: usize = 0;
@@ -128,11 +128,12 @@ impl<'db> Lower<'db> {
     }
 
     /// Puts a slice of bytes that are a part of the program in `to`.
-    pub(super) fn constant(&mut self, bytes: &[u8], to: Place<'db>, e: &tree::Expr<'db>) {
+    pub(super) fn constant(&mut self, bytes: &[u8], to: Place<'db>, span: Span) {
         let first = Expr::new(Scalar::Address, M::Bytes(bytes.to_vec()));
-        self.set(to.clone().field(self.db, e.ty, FIRST), first, e.span);
+        let of = Ty::Slice(Slice::new(self.db, Ty::Int(Int::U8)));
+        self.set(to.clone().field(self.db, of, FIRST), first, span);
         let len = int(bytes.len() as u32);
-        self.set(to.field(self.db, e.ty, LEN), len, e.span);
+        self.set(to.field(self.db, of, LEN), len, span);
     }
 
     /// Where a range starts and how many it has, in something of this length. It

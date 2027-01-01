@@ -128,6 +128,9 @@ pub(crate) struct Expr<'db> {
     pub kind: ExprKind<'db>,
 }
 
+/// What to call, with each argument and which parameter it is for.
+pub(crate) type Call<'db> = (Instance<'db>, Vec<(usize, Expr<'db>)>);
+
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) enum ExprKind<'db> {
     /// Fits its type. An enum's member is its number.
@@ -165,10 +168,10 @@ pub(crate) enum ExprKind<'db> {
     /// How many elements the array or the slice that this is an index of has, less
     /// this many.
     FromEnd(u32),
-    /// Gives values a name, one after another, and is then the last one. That is a
-    /// place if nothing else uses it. A [`VarKind::Borrow`] stands for a place, as in
-    /// [`Stmt::Borrow`].
-    Let(Vec<(VarId, Expr<'db>)>, Box<Expr<'db>>),
+    /// An f-string: text that starts as the first, and the calls that add each part,
+    /// until one returns that it did not fit. They have no argument for `self`. All
+    /// arguments run before that. If this has no value, the first is a place to change.
+    Format(Box<Expr<'db>>, Vec<Call<'db>>),
     /// Whether an optional has something in it.
     IsSome(Box<Expr<'db>>),
     /// Whether a union is the class that is at this place in its type.
@@ -195,6 +198,8 @@ pub(crate) enum ExprKind<'db> {
     If(Box<[Expr<'db>; 3]>),
     /// The member of an enum that has this number, or `None`.
     Member(Box<Expr<'db>>),
+    /// The name of an enum's member, as a `str`.
+    MemberName(Box<Expr<'db>>),
     /// A function that the checker makes of something in this one. That becomes a
     /// [`Make`](Self::Make) once all types are known.
     Lambda(Box<Lambda<'db>>),
@@ -367,6 +372,7 @@ impl<'db> Expr<'db> {
             | ExprKind::Invert(a)
             | ExprKind::Not(a)
             | ExprKind::Member(a)
+            | ExprKind::MemberName(a)
             | ExprKind::Convert(a) => smallvec![&**a],
             ExprKind::Binary(_, sides) | ExprKind::And(sides) | ExprKind::Or(sides) => {
                 sides.iter().collect()
@@ -378,9 +384,9 @@ impl<'db> Expr<'db> {
             }
             ExprKind::If(parts) => parts.iter().collect(),
             ExprKind::Lambda(lambda) => lambda.captures.iter().map(|(_, e)| e).collect(),
-            ExprKind::Let(names, last) => {
-                let names = names.iter().map(|(_, e)| e);
-                names.chain([&**last]).collect()
+            ExprKind::Format(first, calls) => {
+                let args = calls.iter().flat_map(|(_, args)| args).map(|(_, e)| e);
+                args.chain([&**first]).collect()
             }
         }
     }
@@ -409,6 +415,7 @@ impl<'db> Expr<'db> {
             | ExprKind::Invert(a)
             | ExprKind::Not(a)
             | ExprKind::Member(a)
+            | ExprKind::MemberName(a)
             | ExprKind::Convert(a) => smallvec![&mut **a],
             ExprKind::Binary(_, sides) | ExprKind::And(sides) | ExprKind::Or(sides) => {
                 sides.iter_mut().collect()
@@ -422,9 +429,9 @@ impl<'db> Expr<'db> {
             }
             ExprKind::If(parts) => parts.iter_mut().collect(),
             ExprKind::Lambda(lambda) => lambda.captures.iter_mut().map(|(_, e)| e).collect(),
-            ExprKind::Let(names, last) => {
-                let names = names.iter_mut().map(|(_, e)| e);
-                names.chain([&mut **last]).collect()
+            ExprKind::Format(first, calls) => {
+                let args = calls.iter_mut().flat_map(|(_, args)| args);
+                args.map(|(_, e)| e).chain([&mut **first]).collect()
             }
         }
     }
@@ -439,6 +446,12 @@ impl<'db> Expr<'db> {
             ExprKind::Call(callee, args) => {
                 let (callee, args) = concrete_call(db, callee.replace(db, types), args);
                 ExprKind::Call(callee, args)
+            }
+            ExprKind::Format(first, mut calls) => {
+                for (callee, _) in &mut calls {
+                    *callee = callee.replace(db, types);
+                }
+                ExprKind::Format(first, calls)
             }
             ExprKind::Convert(inner) if inner.ty == ty => inner.kind,
             ExprKind::Const(of) => ExprKind::constant(db, of.replace(db, types)),
@@ -506,7 +519,11 @@ impl<'db> Expr<'db> {
 
     /// Whether working it out calls a function.
     pub(crate) fn has_call(&self, db: &'db dyn Database) -> bool {
-        let here = matches!(self.kind, ExprKind::Call(..)) && self.built_in(db).is_none();
+        let here = match self.kind {
+            ExprKind::Call(..) => self.built_in(db).is_none(),
+            ExprKind::Format(..) => true,
+            _ => false,
+        };
         here || self.parts().into_iter().any(|part| part.has_call(db))
     }
 

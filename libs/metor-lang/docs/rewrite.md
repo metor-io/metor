@@ -122,7 +122,7 @@ A builtin stays in Rust only if the dialect cannot express it. The checker finds
 |---|---|
 | `len`, `copy`, `range`, `enumerate`, `zip` | `Duration` and `Timestamp` helpers |
 | Conversions of numbers | `FixedList`, arithmetic on arrays, matrices, `Quat`, and comparing, searching, and splitting text and bytes |
-| Splitting an f-string into calls | Writing each part of an f-string |
+| Finding what adds each part of an f-string, and the names of an enum's members | Writing each part of an f-string |
 | Laying out a log record | |
 
 How much can move is not known yet. Step 4 finds out.

@@ -60,11 +60,15 @@ impl<'db> Checker<'db> {
 
     /// A `str` of this text.
     pub(super) fn text_of(&self, text: &str, span: Span) -> Expr<'db> {
-        let class = prelude(self.db, STR).expect("the prelude has it");
-        let ty = Instance::new(self.db, class, Vec::new()).ty(self.db);
         let bytes = Ty::Slice(Slice::new(self.db, Ty::Int(Int::U8)));
         let bytes = Expr::new(bytes, span, ExprKind::Bytes(text.as_bytes().to_vec()));
-        Expr::new(ty, span, ExprKind::Make(vec![(0, bytes)]))
+        Expr::new(self.text_ty(), span, ExprKind::Make(vec![(0, bytes)]))
+    }
+
+    /// The type `str`.
+    pub(super) fn text_ty(&self) -> Ty<'db> {
+        let class = prelude(self.db, STR).expect("the prelude has it");
+        Instance::new(self.db, class, Vec::new()).ty(self.db)
     }
 
     /// The `Location` of `span`.

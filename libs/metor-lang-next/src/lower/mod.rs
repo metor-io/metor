@@ -407,23 +407,11 @@ impl<'db> Lower<'db> {
         }
     }
 
-    /// Works out what a `Let` names.
-    fn name_all(&mut self, names: &[(VarId, tree::Expr<'db>)]) {
-        for (var, value) in names {
-            match self.vars[*var].kind {
-                VarKind::Borrow(_) => self.stand_for(*var, value),
-                _ => {
-                    let place = ExprKind::Var(*var);
-                    self.assign(&tree::Expr::new(value.ty, value.span, place), value);
-                }
-            }
-        }
-    }
-
     /// Works `e` out only for what else it does. It may have no value.
     fn eval(&mut self, e: &tree::Expr<'db>) {
         match &e.kind {
             ExprKind::None => {}
+            ExprKind::Format(to, calls) if e.ty == Ty::None => self.format(None, to, calls),
             ExprKind::Call(callee, args)
                 if callee.built_in(self.db).is_some() && e.ty == Ty::None =>
             {
@@ -480,10 +468,6 @@ impl<'db> Lower<'db> {
     fn place(&mut self, e: &tree::Expr<'db>) -> Place<'db> {
         match &e.kind {
             ExprKind::Var(var) => Place::local(self.var(*var)),
-            ExprKind::Let(names, last) => {
-                self.name_all(names);
-                self.place(last)
-            }
             ExprKind::Field(base, field) => self.place(base).field(self.db, base.ty, *field),
             // It is at the start of the whole.
             ExprKind::Inside(whole) => self.place(whole),
@@ -513,10 +497,6 @@ impl<'db> Lower<'db> {
     }
 
     fn assign(&mut self, place: &tree::Expr<'db>, value: &tree::Expr<'db>) {
-        if let ExprKind::Let(names, last) = &value.kind {
-            self.name_all(names);
-            return self.assign(place, last);
-        }
         if value.ty.is_scalar() {
             let value = self.scalar(value);
             // Python works out an index after the value.

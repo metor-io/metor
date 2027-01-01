@@ -140,6 +140,11 @@ def turns(x: Signal[Imu]) -> Signal[f64]:
         case Imu(rate=r):
             return r[1] * f64(len(all)) + r[2]
 
+def line(x: Signal[i64], name: i64) -> Signal[i64]:
+    all: FixedStr[Literal[9]] = keep(f\"{name}:\")
+    all += f\"{x}\"
+    return i64(len(all.as_str()))
+
 def constant() -> Signal[i64]:
     return total(1) * 10 + total(2)
 
@@ -165,6 +170,7 @@ fn a_signal_remembers() {
         ),
         // What is fixed can be given by position, by name, or not.
         ("s = start(scaled)\n    s(1)\n    return s(1)", 204),
+        ("s = start(line, 25)\n    return s(10) * 10 + s(7)", 56),
         ("s = start(scaled, 3)\n    return s(1)", 303),
         ("s = start(scaled, offset=7, by=1)\n    return s(x=1)", 108),
         (
@@ -349,7 +355,7 @@ fn mistakes_are_refused() {
         "def f(x: Signal[i64]) -> Signal[i64]:  # ERR not every path returns a `i64`\n    y = keep(0)",
         "def f(x: Signal[Imu], i: Imu) -> Signal[i64]:\n    y = keep(i)  # ERR cannot move out of a borrow\n    return 1",
         "def f(x: Signal[Imu]) -> Signal[i64]:\n    y = keep(Imu([0.0, 0.0, 0.0], True))\n    y = x  # ERR cannot move out of a borrow\n    return 1",
-        "def f(x: Signal[i64]) -> Signal[i64]:\n    y: FixedStr[Literal[9]] = keep(f\"{x}\")  # ERR an f-string cannot be a part of what a signal starts with yet\n    return x",
+        "def f(x: Signal[i64]) -> Signal[i64]:\n    y: FixedStr[Literal[9]] = keep(f\"{x}\")  # ERR `x` is not known when this signal starts\n    return x",
         // A step cannot return what the next one changes, and then be called again.
         "def f(x: Signal[i64]) -> Signal[Slice[i64]]:\n    y = keep([0, 0])\n    y[0] += x\n    return y[:]\n\ndef g() -> i64:\n    s = start(f)\n    a = s(1)\n    b = s(2)  # ERR `a` still borrows `s`\n    return a[0] + b[0]",
         "@export  # ERR a signal has no decorators\ndef f(x: Signal[i64]) -> Signal[i64]:\n    return x",
