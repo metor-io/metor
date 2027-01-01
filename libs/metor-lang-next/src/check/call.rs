@@ -3,6 +3,7 @@
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use salsa::Database;
+use smallvec::SmallVec;
 
 use super::index::SET_SLICE;
 use super::{Checked, Checker, Expr, ExprKind, Ty, default, written_default};
@@ -11,6 +12,7 @@ use crate::syntax::{Span, name_of};
 use crate::types::{CALL, Instance, Mode, Param, class, init, signature, type_params};
 
 /// An argument, as source writes it.
+#[derive(Clone, Copy)]
 pub(super) struct Arg<'a> {
     name: Option<&'a str>,
     pub value: &'a ast::Expr,
@@ -18,21 +20,37 @@ pub(super) struct Arg<'a> {
     unpacks: bool,
 }
 
-/// The arguments of a call, in the order of the source.
-pub(super) fn args(call: &ast::ExprCall) -> impl Iterator<Item = Arg<'_>> {
-    let all = call.arguments.iter_source_order();
-    all.map(|arg| match arg {
-        ast::ArgOrKeyword::Arg(value) => Arg {
-            name: None,
-            value,
-            unpacks: value.is_starred_expr(),
-        },
-        ast::ArgOrKeyword::Keyword(keyword) => Arg {
-            name: keyword.arg.as_ref().map(ast::Identifier::as_str),
-            value: &keyword.value,
-            unpacks: keyword.arg.is_none(),
-        },
-    })
+/// What source writes after the name of what a call calls.
+pub(super) struct Args<'a> {
+    /// What is in the brackets, as in `f[i32](x)`.
+    pub types: Option<&'a ast::Expr>,
+    /// In the order of the source.
+    pub all: SmallVec<[Arg<'a>; 4]>,
+    /// Where the whole call is.
+    pub span: Span,
+}
+
+impl<'a> Args<'a> {
+    pub(super) fn new(call: &'a ast::ExprCall) -> Self {
+        let all = call.arguments.iter_source_order();
+        let all = all.map(|arg| match arg {
+            ast::ArgOrKeyword::Arg(value) => Arg {
+                name: None,
+                value,
+                unpacks: value.is_starred_expr(),
+            },
+            ast::ArgOrKeyword::Keyword(keyword) => Arg {
+                name: keyword.arg.as_ref().map(ast::Identifier::as_str),
+                value: &keyword.value,
+                unpacks: keyword.arg.is_none(),
+            },
+        });
+        Args {
+            types: split_type_args(&call.func).1,
+            all: all.collect(),
+            span: call.range,
+        }
+    }
 }
 
 impl<'db> Checker<'db> {
@@ -47,33 +65,33 @@ impl<'db> Checker<'db> {
     }
 
     fn call_once(&mut self, call: &ast::ExprCall) -> Expr<'db> {
-        let (func, type_args) = split_type_args(&call.func);
+        let mut args = Args::new(call);
+        let func = split_type_args(&call.func).0;
         let at = func.range();
         if name_of(func).is_some_and(|name| self.var(name).is_some()) {
+            // In `fs[0](x)`, that is an index.
+            args.types = None;
             let value = self.expr(&call.func);
-            return self.call_value(value, call);
+            return self.call_value(value, &args);
         }
         let name = match func {
             ast::Expr::Name(name) => name.id.as_str(),
             ast::Expr::Attribute(func) if self.module(&func.value).is_some() => &func.attr,
-            ast::Expr::Attribute(func) => return self.call_method(func, call),
+            ast::Expr::Attribute(func) => return self.call_method(func, &args),
             func => {
                 let value = self.expr(func);
-                return self.call_value(value, call);
+                return self.call_value(value, &args);
             }
         };
         let def = self.named(func);
         let kind = def.map(|def| def.kind(self.db));
-        if let Some(type_args) = type_args.filter(|_| {
+        if let Some(types) = args.types.filter(|_| {
             !matches!(
                 kind,
                 Some(DefKind::Function | DefKind::Class | DefKind::Signal)
             )
         }) {
-            return self.error(
-                type_args.range(),
-                format!("`{name}` has no type parameters"),
-            );
+            return self.error(types.range(), format!("`{name}` has no type parameters"));
         }
         let Some(def) = def else {
             let from = func.as_attribute_expr().and_then(|e| self.module(&e.value));
@@ -83,9 +101,9 @@ impl<'db> Checker<'db> {
             };
         };
         match def.kind(self.db) {
-            DefKind::Function | DefKind::Method => self.call_function(def, &[], None, call),
-            DefKind::Class => self.make(def, call),
-            DefKind::Signal => self.call_signal(def, call),
+            DefKind::Function | DefKind::Method => self.call_function(def, &[], None, &args),
+            DefKind::Class => self.make(def, &args),
+            DefKind::Signal => self.call_signal(def, &args),
             DefKind::Enum => self.member_of(def, call),
             DefKind::Protocol => self.error(
                 at,
@@ -99,11 +117,11 @@ impl<'db> Checker<'db> {
     }
 
     /// Calls something that is a value: a function, or what has a `__call__`.
-    pub(super) fn call_value(&mut self, value: Expr<'db>, call: &ast::ExprCall) -> Expr<'db> {
+    pub(super) fn call_value(&mut self, value: Expr<'db>, args: &Args<'_>) -> Expr<'db> {
         let ty = self.known_ty(value.ty);
         if let Some(function) = ty.function(self.db) {
             let types = function.types(self.db);
-            return self.call_function(function.def(self.db), types, None, call);
+            return self.call_function(function.def(self.db), types, None, args);
         }
         if ty == Ty::Error {
             return self.already_reported(value.span);
@@ -119,7 +137,7 @@ impl<'db> Checker<'db> {
             callee.def(self.db),
             callee.types(self.db),
             Some(value),
-            call,
+            args,
         )
     }
 
@@ -197,8 +215,8 @@ impl<'db> Checker<'db> {
         }
     }
 
-    fn call_method(&mut self, func: &ast::ExprAttribute, call: &ast::ExprCall) -> Expr<'db> {
-        let (name, span) = (func.attr.as_str(), call.range);
+    fn call_method(&mut self, func: &ast::ExprAttribute, args: &Args<'_>) -> Expr<'db> {
+        let (name, span) = (func.attr.as_str(), args.span);
         // `Class.method(..)`
         let (value, type_args) = split_type_args(&func.value);
         if let Some(def) = self.named(value)
@@ -212,7 +230,7 @@ impl<'db> Checker<'db> {
                 Some(found) if !signature(self.db, found).has_self => {
                     self.check_private(def, name, span);
                     let types = self.type_args(def, &[], type_args);
-                    self.call_function(found, &types, None, call)
+                    self.call_function(found, &types, None, args)
                 }
                 None if def.kind(self.db) != DefKind::Alias => {
                     self.error(span, format!("`{class}` has no `{name}`"))
@@ -228,7 +246,7 @@ impl<'db> Checker<'db> {
         let ty = self.known_ty(receiver.ty);
         let Some(callee) = self.method_of(ty, name, span) else {
             let value = self.field(receiver, name, func.range);
-            return self.call_value(value, call);
+            return self.call_value(value, args);
         };
         let found = callee.def(self.db);
         let (class, _) = found.method(self.db).expect("it was found as one");
@@ -247,7 +265,7 @@ impl<'db> Checker<'db> {
                 format!("this has no `self`; write `{class}.{name}(..)`"),
             );
         }
-        self.call_function(found, callee.types(self.db), Some(receiver), call)
+        self.call_function(found, callee.types(self.db), Some(receiver), args)
     }
 
     fn call_function(
@@ -255,21 +273,17 @@ impl<'db> Checker<'db> {
         def: Def<'db>,
         class_types: &[Ty<'db>],
         receiver: Option<Expr<'db>>,
-        call: &ast::ExprCall,
+        args: &Args<'_>,
     ) -> Expr<'db> {
-        let (func, written) = split_type_args(&call.func);
-        // In `fs[0](x)`, that is an index.
-        let is_value = name_of(func).is_some_and(|name| self.var(name).is_some());
-        let written = written.filter(|_| !is_value);
-        if let Some(written) = written.filter(|_| def.version(self.db).is_some()) {
+        if let Some(written) = args.types.filter(|_| def.version(self.db).is_some()) {
             let message = "leave this out; the arguments say which version this calls";
             return self.error(written.range(), message);
         }
         let first = usize::from(receiver.is_some());
-        let Some((def, given)) = self.version(def, class_types, first, call) else {
-            return self.already_reported(call.range);
+        let Some((def, given)) = self.version(def, class_types, first, args) else {
+            return self.already_reported(args.span);
         };
-        let types = self.type_args(def, class_types, written);
+        let types = self.type_args(def, class_types, args.types);
         let callee = Instance::new(self.db, def, types);
         let sig = callee.signature(self.db);
         let params = &sig.params;
@@ -278,28 +292,28 @@ impl<'db> Checker<'db> {
             all.push((0, self.pass(receiver, param, def.called(self.db))));
         }
         let of = (def, callee.types(self.db));
-        self.bind(of, params, first, call, given, &mut all);
-        self.connect(def, callee.types(self.db), call.range);
+        self.bind(of, params, first, args, given, &mut all);
+        self.connect(def, callee.types(self.db), args.span);
         match self.known_ty(sig.returns) {
-            Ty::Error => self.already_reported(call.range),
-            ty => Expr::new(ty, call.range, ExprKind::Call(callee, all)),
+            Ty::Error => self.already_reported(args.span),
+            ty => Expr::new(ty, args.span, ExprKind::Call(callee, all)),
         }
     }
 
     /// Checks a call of a class, which makes one.
-    pub(super) fn make(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
-        let types = self.type_args(def, &[], split_type_args(&call.func).1);
+    pub(super) fn make(&mut self, def: Def<'db>, args: &Args<'_>) -> Expr<'db> {
+        let types = self.type_args(def, &[], args.types);
         let of = Instance::new(self.db, def, types);
-        let (ty, span) = (Ty::Class(of), call.range);
+        let (ty, span) = (Ty::Class(of), args.span);
         let mut all = Vec::new();
         if let Some(init) = init(self.db, def) {
             let types = of.types(self.db);
-            let Some((init, given)) = self.version(init, types, 1, call) else {
+            let Some((init, given)) = self.version(init, types, 1, args) else {
                 return self.already_reported(span);
             };
             let callee = Instance::new(self.db, init, types.to_vec());
             let params = &callee.signature(self.db).params;
-            self.bind((init, types), params, 1, call, given, &mut all);
+            self.bind((init, types), params, 1, args, given, &mut all);
             self.connect(init, types, span);
             return Expr::new(ty, span, ExprKind::Call(callee, all));
         }
@@ -324,7 +338,7 @@ impl<'db> Checker<'db> {
             (def, of.types(self.db)),
             &fields,
             0,
-            call,
+            args,
             Vec::new(),
             &mut all,
         );
@@ -364,14 +378,14 @@ impl<'db> Checker<'db> {
         (def, types): (Def<'db>, &[Ty<'db>]),
         params: &[Param<'db>],
         first: usize,
-        call: &ast::ExprCall,
+        args: &Args<'_>,
         given: Vec<Expr<'db>>,
         all: &mut Vec<(usize, Expr<'db>)>,
     ) {
         let mut matched = true;
         let mut given = given.into_iter();
-        for (i, arg) in args(call).enumerate() {
-            match parameter(params, first, first + i, &arg) {
+        for (i, arg) in args.all.iter().enumerate() {
+            match parameter(params, first, first + i, arg) {
                 Ok(param) if all.iter().any(|(other, _)| *other == param) => {
                     matched = false;
                     let message = format!("`{}` is given twice", params[param].name);
@@ -407,23 +421,23 @@ impl<'db> Checker<'db> {
             if !param.has_default {
                 // One that is not for any parameter may have been for this.
                 if matched {
-                    self.error(call.range, format!("`{}` is missing", param.name));
+                    self.error(args.span, format!("`{}` is missing", param.name));
                 }
                 continue;
             }
             if written_default(self.db, def, i).is_some_and(|value| is_caller(self.db, def, value))
             {
-                let here = self.location(call.range);
+                let here = self.location(args.span);
                 all.push((i, self.fit(here, param.ty, true)));
                 continue;
             }
             let Checked { found, .. } = default(self.db, def, i);
             let value = match found {
                 Some(value) => Expr {
-                    span: call.range,
+                    span: args.span,
                     ..value.clone()
                 },
-                None => self.already_reported(call.range),
+                None => self.already_reported(args.span),
             };
             all.push((i, value));
         }

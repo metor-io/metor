@@ -3,10 +3,9 @@
 //! never the order that the versions are in. If a call could be for two, one of them has
 //! to be more specific, as one for an array is than one for a slice.
 
-use ruff_python_ast as ast;
 use salsa::Database;
 
-use super::call::{args, parameter};
+use super::call::{Args, parameter};
 use super::{Checker, Expr, Ty};
 use crate::db::Def;
 use crate::syntax::{Error, Span};
@@ -25,7 +24,7 @@ impl<'db> Checker<'db> {
         def: Def<'db>,
         known: &[Ty<'db>],
         first: usize,
-        call: &ast::ExprCall,
+        args: &Args<'_>,
     ) -> Option<(Def<'db>, Vec<Expr<'db>>)> {
         let all = def.versions(self.db);
         if let [only] = all[..] {
@@ -34,10 +33,12 @@ impl<'db> Checker<'db> {
         let mut found = Vec::new();
         for version in &all {
             let params = &signature(self.db, *version).params;
-            found.extend(places(params, first, call).map(|places| (*version, places)));
+            found.extend(places(params, first, args).map(|places| (*version, places)));
         }
         // An f-string only goes where there is room for its text.
-        for (i, _) in args(call)
+        for (i, _) in args
+            .all
+            .iter()
             .enumerate()
             .filter(|(_, arg)| arg.value.is_f_string_expr())
         {
@@ -50,7 +51,7 @@ impl<'db> Checker<'db> {
         if found.len() > 1 {
             let (version, places) = &found[0];
             let params = &signature(self.db, *version).params;
-            for (arg, place) in args(call).zip(places) {
+            for (arg, place) in args.all.iter().zip(places) {
                 given.push(match arg.value.is_f_string_expr() {
                     true => self.wanted(arg.value, params[*place].ty),
                     false => self.expr(arg.value),
@@ -79,7 +80,7 @@ impl<'db> Checker<'db> {
                 format!("this fits more than one version, {heads}; say what type each argument is")
             }
         };
-        self.error(call.range, message);
+        self.error(args.span, message);
         None
     }
 
@@ -359,10 +360,10 @@ impl<'db> Checker<'db> {
 
 /// Which parameter each argument of a call is for, if the call has all that these need
 /// and nothing else.
-fn places(params: &[Param<'_>], first: usize, call: &ast::ExprCall) -> Option<Vec<usize>> {
+fn places(params: &[Param<'_>], first: usize, args: &Args<'_>) -> Option<Vec<usize>> {
     let mut places = Vec::new();
-    for (i, arg) in args(call).enumerate() {
-        let place = parameter(params, first, first + i, &arg).ok()?;
+    for (i, arg) in args.all.iter().enumerate() {
+        let place = parameter(params, first, first + i, arg).ok()?;
         if places.contains(&place) {
             return None;
         }

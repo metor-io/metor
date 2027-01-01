@@ -9,8 +9,9 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
+use smallvec::SmallVec;
 
-use super::call::{args, parameter, split_type_args};
+use super::call::{Args, parameter, split_type_args};
 use super::{Checked, Checker, Expr, ExprKind, Ty, VarId, VarKind};
 use crate::db::{Def, DefKind, SourceFile, method_name, resolve};
 use crate::syntax::{Error, Span};
@@ -317,30 +318,25 @@ impl<'db> Checker<'db> {
 
     /// Checks `start(rate, ..)`, which calls the `__init__` that `rate` has.
     pub(super) fn start(&mut self, call: &ast::ExprCall) -> Expr<'db> {
-        let mut call = call.clone();
-        let mut args = std::mem::take(&mut call.arguments.args).into_iter();
-        let signal = args.next();
-        call.arguments.args = args.collect();
-        let named = signal
-            .as_ref()
-            .and_then(|e| self.named(split_type_args(e).0));
-        match (named, signal) {
-            (Some(def), Some(signal)) if def.kind(self.db) == DefKind::Signal => {
-                *call.func = signal;
-                self.make(def, &call)
-            }
-            (_, signal) => {
-                let at = signal.map_or(call.range, |e| e.range());
-                let message = "`start` takes the name of a signal first, as in `start(rate, ..)`";
-                self.error(at, message)
-            }
+        let signal = call.arguments.args.first();
+        if let Some((name, types)) = signal.map(split_type_args)
+            && let Some(def) = self.named(name)
+            && def.kind(self.db) == DefKind::Signal
+        {
+            let mut args = Args::new(call);
+            args.all.remove(0);
+            args.types = types;
+            return self.make(def, &args);
         }
+        let at = signal.map_or(call.range, Ranged::range);
+        let message = "`start` takes the name of a signal first, as in `start(rate, ..)`";
+        self.error(at, message)
     }
 
     /// Checks a call of a signal in another. `rate(x, 0.1)` is the same as
     /// `r = keep(start(rate, 0.1))` and then `r(x)`.
-    pub(super) fn call_signal(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
-        let (db, name, span) = (self.db, def.name(self.db), call.range);
+    pub(super) fn call_signal(&mut self, def: Def<'db>, args: &Args<'_>) -> Expr<'db> {
+        let (db, name, span) = (self.db, def.name(self.db), args.span);
         if self.memory.is_none() {
             let message = format!(
                 "`{name}` remembers something from call to call, so start it first, \
@@ -348,7 +344,19 @@ impl<'db> Checker<'db> {
             );
             return self.error(span, message);
         }
-        let (start, step) = split_call(db, def, call);
+        let params = &signature(db, def).params;
+        let fixed = &signature(db, method(db, def, "__init__")).params[1..];
+        let [mut start, mut step] = [args.types, None].map(|types| Args {
+            types,
+            all: SmallVec::new(),
+            span,
+        });
+        for (i, arg) in args.all.iter().enumerate() {
+            let param = parameter(params, 0, i, arg).map(|param| &params[param].name);
+            let is_fixed = param.is_ok_and(|name| fixed.iter().any(|param| param.name == *name));
+            let part = if is_fixed { &mut start } else { &mut step };
+            part.all.push(*arg);
+        }
         let start = self.make(def, &start);
         let is_known = self.known_at_start(&start);
         if self.is_in_loop(span) || !is_known {
@@ -358,37 +366,4 @@ impl<'db> Checker<'db> {
         let field = self.remember(name.clone(), ty, start);
         self.call_value(self.memory_place(field, ty, span), &step)
     }
-}
-
-/// Splits a call of a signal into one with what is fixed, and one with the rest.
-fn split_call<'db>(
-    db: &'db dyn Database,
-    def: Def<'db>,
-    call: &ast::ExprCall,
-) -> (ast::ExprCall, ast::ExprCall) {
-    let params = &signature(db, def).params;
-    let fixed = &signature(db, method(db, def, "__init__")).params[1..];
-    let is_fixed: Vec<_> = args(call)
-        .enumerate()
-        .map(|(i, arg)| {
-            let param = parameter(params, 0, i, &arg).map(|param| &params[param].name);
-            param.is_ok_and(|name| fixed.iter().any(|param| param.name == *name))
-        })
-        .collect();
-    let part = |takes_fixed: bool| {
-        let mut call = call.clone();
-        let mut wanted = is_fixed.iter().map(|is_fixed| *is_fixed == takes_fixed);
-        let mut is_wanted = || wanted.next().expect("there is one for each argument");
-        let mut positional = std::mem::take(&mut call.arguments.args).into_vec();
-        positional.retain(|_| is_wanted());
-        call.arguments.args = positional.into();
-        let mut named = std::mem::take(&mut call.arguments.keywords).to_vec();
-        named.retain(|_| is_wanted());
-        call.arguments.keywords = named.into();
-        call
-    };
-    let (start, mut step) = (part(true), part(false));
-    // The types are those of what is called by then.
-    *step.func = split_type_args(&call.func).0.clone();
-    (start, step)
 }
