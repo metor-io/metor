@@ -308,6 +308,7 @@ fn mistakes_are_refused() {
         "@impl\nclass A(Impl[Size, i32]):\n    def size(self) -> i32:  # ERR a `Size` has a `def size(self) -> i64`\n        return 1",
         "@impl\nclass A(Impl[Size, i32]):\n    def size(self) -> i64:\n        return 1\n    def more(self) -> i64:  # ERR nothing calls this, as `Size` does not have it\n        return 1",
         "@impl\nclass A(Impl[Scaled, f64]):\n    def size(self) -> i64:  # ERR nothing calls this\n        return 1\n    def scaled(self, by: i64) -> f64:\n        return self",
+        "@derive(Copy)\n@dataclass\nclass New[T]:\n    x: T\n@impl\nclass A[T](Impl[Size, New[T]]):\n    @extern(\"a_size\")\n    def size(self) -> i64: ...  # ERR an extern has to list its types",
         // There is one for each type.
         "@impl\nclass A(Impl[Size, i64]):  # ERR another `@impl` gives `Size` to the same type\n    def size(self) -> i64:\n        return 1",
         "@impl\nclass A(Impl[Size, f32]):  # ERR another `@impl` gives `Size` to the same type\n    def size(self) -> i64:\n        return 1",

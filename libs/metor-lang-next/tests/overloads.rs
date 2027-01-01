@@ -419,6 +419,7 @@ def h(b: bool, a: i32) -> i32:
         "def f() -> i32:\n    return g(z=1)  # ERR no version of `g` takes this",
         "def f(xs: Slice[i32]) -> i32:\n    return g(*xs)  # ERR no version of `g` takes this",
         "def f() -> i32:\n    return g(y=2, x=1)  # ERR no version of `g` takes this",
+        "@overload\ndef k(*, x: i32) -> i32:\n    return x\n@overload\ndef k(*, x: bool) -> i32:\n    return 1\ndef f() -> i32:\n    return k(x=1.5)  # ERR no version of `k` takes this; there are `def k(*, x: i32) -> i32` and",
         "def f() -> i32:\n    return h(a=1, b=True)  # ERR this fits more than one version, `def h(a: i32, b: bool) -> i32` and",
         "def f() -> i32:\n    return g[i32](1)  # ERR leave this out; the arguments say which version this calls",
         "def f() -> i32:\n    return g(nothing)  # ERR nothing is named `nothing`",

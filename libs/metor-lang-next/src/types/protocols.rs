@@ -520,8 +520,9 @@ impl<'db> Signature<'db> {
     /// How source writes it.
     pub(crate) fn show(&self, db: &'db dyn Database, name: &str) -> String {
         let mut all = Vec::new();
+        let first_by_name = self.params.iter().position(|param| param.keyword_only);
         for (i, param) in self.params.iter().enumerate() {
-            if param.keyword_only && !self.params[i - 1].keyword_only {
+            if first_by_name == Some(i) {
                 all.push("*".into());
             }
             // One that is lent is a copy.
