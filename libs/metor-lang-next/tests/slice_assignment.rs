@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{Program, check_all};
 
 const HEAD: &str = "
 @derive(Copy)
@@ -242,6 +242,5 @@ fn wrong_uses_are_refused() {
         "def f() -> i32:\n    vs = [[1][:]] * 2\n    a = [1, 2, 3]\n    vs[:1] = [a[:]]\n    a[0] = 5  # ERR `vs` still borrows `a`\n    return vs[0][0]",
         "@dataclass\nclass C:\n    n: i32\n    def __set_slice__(self: mut[Self], start: u32, end: u32, values: Slice[i32]) -> None:  # ERR only a class that names `SlicedMut` has this\n        pass",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }

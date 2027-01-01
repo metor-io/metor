@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Host, Program, errors, is_marked_right};
+use common::{Host, Program, check_all, errors};
 use metor_lang_next::Compiler;
 
 const HEAD: &str = "
@@ -146,8 +146,7 @@ fn bad_programs_are_refused() {
         "def f() -> None:\n    a: Point = Point(1)  # ERR `y` is missing",
         "def f(n: i32) -> i32:\n    match n:  # ERR needs a `case _`\n        case x if x > 1:\n            return x\n        case 1:\n            return 1",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 /// What the borrow checker must not refuse.
@@ -1300,6 +1299,5 @@ fn bad_tuples_are_refused() {
         "def f() -> None:\n    t = (Box(1), 2)\n    a, b = t\n    c = t[1]  # ERR `t` was already moved",
         "def f() -> bool:\n    return (1, 2) < (3, 4)  # ERR cannot be compared this way",
     ];
-    let right = cases.iter().filter(|source| is_marked_right(head, source));
-    assert_eq!(right.count(), cases.len());
+    check_all(head, &cases);
 }

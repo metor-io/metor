@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{Program, check_all};
 
 const HEAD: &str = "
 @dataclass
@@ -237,8 +237,5 @@ fn bad_changes_are_refused() {
         "class C:\n    n: i32\n    def __init__(self) -> None:\n        self.n = 1\n        self = C()  # ERR `self` is what this makes; assign to its fields",
         "class C:\n    n: i32\n    def __init__(self) -> None:\n        bump(self.n)  # ERR `self.n` is not set yet\n        self.n = 1",
     ];
-    let wrong = sources
-        .iter()
-        .filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &sources);
 }

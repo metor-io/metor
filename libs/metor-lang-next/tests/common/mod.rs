@@ -235,6 +235,26 @@ impl Program {
     }
 }
 
+/// Runs the body of a function of an `n: i32` for each case, which says what it returns.
+pub fn run_all(head: &str, cases: &[(&str, i64)], n: i32) {
+    let mut source = head.to_string();
+    for (i, (body, _)) in cases.iter().enumerate() {
+        let body = body.replace('\n', "\n    ");
+        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
+    }
+    let mut program = Program::new(&source);
+    for (i, (body, want)) in cases.iter().enumerate() {
+        assert_eq!(program.int(&format!("f{i}"), &[n]), *want, "{body}");
+    }
+}
+
+/// Checks that each of these [is marked right](is_marked_right).
+pub fn check_all(head: &str, sources: &[impl AsRef<str>]) {
+    let all = sources.iter().map(AsRef::as_ref);
+    let wrong = all.filter(|source| !is_marked_right(head, source));
+    assert_eq!(wrong.count(), 0);
+}
+
 /// Whether each line with `# ERR` has the error that is after it, and there are
 /// no others. Shows what is wrong if not.
 pub fn is_marked_right(head: &str, source: &str) -> bool {

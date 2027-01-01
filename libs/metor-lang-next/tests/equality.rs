@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, errors, is_marked_right};
+use common::{Program, is_marked_right};
 
 const HEAD: &str = "
 from typing import Literal
@@ -153,11 +153,6 @@ fn bad_equality_is_refused() {
         .map(method),
     );
     for source in all {
-        let whole = format!("{HEAD}{source}");
-        assert!(
-            is_marked_right(HEAD, &source),
-            "{source}\n{:?}",
-            errors(&whole)
-        );
+        assert!(is_marked_right(HEAD, &source), "{source}");
     }
 }

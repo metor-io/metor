@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{Program, check_all, run_all};
 
 const HEAD: &str = "
 class Mode(Enum):
@@ -148,15 +148,7 @@ fn one_function_works_for_every_constant() {
         // Nothing is in an array of none.
         ("return total(filled[i32, Literal[0]](n))", 0),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in functions.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in functions.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, functions, 5);
 }
 
 #[test]
@@ -192,81 +184,83 @@ def by_zero(n: i32) -> i32:
     assert!(program.traps("by_zero", &[1]));
 }
 
-fn check_all(sources: &[&str]) {
-    let wrong = sources
-        .iter()
-        .filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
-}
-
 #[test]
 fn bad_parameters_are_refused() {
-    check_all(&[
-        "def f[N: int]() -> None:  # ERR a constant has a width, as in `N: u32`\n    pass",
-        "def f[N: f64]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
-        "def f[N: Item]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
-        "def f[N: Nope]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
-        // Neither is the other.
-        "def f[N: u32](x: N) -> None:  # ERR `N` is a constant, not a type\n    pass",
-        "def f(x: Literal[3]) -> None:  # ERR this is a constant, not a type\n    pass",
-        "def f[T](x: ref[T]) -> None:\n    y = T  # ERR `T` is a type, not a value",
-        "def f[N: u32]() -> None:\n    N = 3\n    M = N",
-        "def f[N: u32]() -> None:\n    N += 1  # ERR `N` is a constant",
-        "M: i32 = 3\ndef f() -> None:\n    M += 1  # ERR `M` is a constant",
-        // A length is a `u32`.
-        "def f[N: u8](x: Array[i32, N]) -> None:  # ERR this has to be a `u32`, and `N` is a `u8`\n    pass",
-        "def f[T](x: Array[i32, T]) -> None:  # ERR a length is written as `Literal[3]`, and is at least 1\n    pass",
-        "def f[N: u32](x: Array[i32, N + 1]) -> None:  # ERR a length is written as `Literal[3]`, and is at least 1\n    pass",
-        "def f[N: u8]() -> None:\n    x = [0] * N  # ERR how often is a constant `u32`, and at least 1",
-        "def f[N: u32]() -> None:\n    x = [0] * (N + 1)  # ERR how often is a constant `u32`, and at least 1",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f[N: int]() -> None:  # ERR a constant has a width, as in `N: u32`\n    pass",
+            "def f[N: f64]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
+            "def f[N: Item]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
+            "def f[N: Nope]() -> None:  # ERR a constant is an integer, a `bool`, or an enum, as in `N: u32`\n    pass",
+            // Neither is the other.
+            "def f[N: u32](x: N) -> None:  # ERR `N` is a constant, not a type\n    pass",
+            "def f(x: Literal[3]) -> None:  # ERR this is a constant, not a type\n    pass",
+            "def f[T](x: ref[T]) -> None:\n    y = T  # ERR `T` is a type, not a value",
+            "def f[N: u32]() -> None:\n    N = 3\n    M = N",
+            "def f[N: u32]() -> None:\n    N += 1  # ERR `N` is a constant",
+            "M: i32 = 3\ndef f() -> None:\n    M += 1  # ERR `M` is a constant",
+            // A length is a `u32`.
+            "def f[N: u8](x: Array[i32, N]) -> None:  # ERR this has to be a `u32`, and `N` is a `u8`\n    pass",
+            "def f[T](x: Array[i32, T]) -> None:  # ERR a length is written as `Literal[3]`, and is at least 1\n    pass",
+            "def f[N: u32](x: Array[i32, N + 1]) -> None:  # ERR a length is written as `Literal[3]`, and is at least 1\n    pass",
+            "def f[N: u8]() -> None:\n    x = [0] * N  # ERR how often is a constant `u32`, and at least 1",
+            "def f[N: u32]() -> None:\n    x = [0] * (N + 1)  # ERR how often is a constant `u32`, and at least 1",
+        ],
+    );
 }
 
 /// What is right for one constant has to be right for every one.
 #[test]
 fn a_body_is_checked_by_itself() {
-    check_all(&[
-        "def f[N: u32]() -> i32:\n    return N  # ERR expected `i32`, found `u32`",
-        "def f[N: u32]() -> Array[i32, N]:\n    return [1, 2]  # ERR this has to have N elements, and has 2",
-        "def f[N: u32](a: Array[i32, N]) -> Two:\n    return a  # ERR expected `Array[i32, Literal[2]]`, found `Array[i32, N]`",
-        "def f[N: u32, M: u32](a: Array[i32, N]) -> Array[i32, M]:\n    return a  # ERR expected `Array[i32, M]`, found `Array[i32, N]`",
-        "def f[M: Mode]() -> i32:\n    match M:  # ERR this `match` needs a `case Mode.FAST`\n        case Mode.SLOW:\n            return 1",
-        // The borrow checker looks at all of a body, whatever the constants are.
-        "def f[B: bool](a: mut[Two]) -> u32:\n    a[0] = 0\n    v = a[:]\n    while B:\n        pass\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        "def f[N: u32](a: mut[Array[i32, N]]) -> u32:\n    v = middle(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        "def f[N: u32]() -> Slice[i32]:\n    a = filled[i32, N](0)\n    return middle(a)  # ERR `a` does not outlive this call",
-        "def f[N: u32](x: Item) -> None:\n    for i in range(N):\n        y = x  # ERR `x` was moved to `y`",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f[N: u32]() -> i32:\n    return N  # ERR expected `i32`, found `u32`",
+            "def f[N: u32]() -> Array[i32, N]:\n    return [1, 2]  # ERR this has to have N elements, and has 2",
+            "def f[N: u32](a: Array[i32, N]) -> Two:\n    return a  # ERR expected `Array[i32, Literal[2]]`, found `Array[i32, N]`",
+            "def f[N: u32, M: u32](a: Array[i32, N]) -> Array[i32, M]:\n    return a  # ERR expected `Array[i32, M]`, found `Array[i32, N]`",
+            "def f[M: Mode]() -> i32:\n    match M:  # ERR this `match` needs a `case Mode.FAST`\n        case Mode.SLOW:\n            return 1",
+            // The borrow checker looks at all of a body, whatever the constants are.
+            "def f[B: bool](a: mut[Two]) -> u32:\n    a[0] = 0\n    v = a[:]\n    while B:\n        pass\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            "def f[N: u32](a: mut[Array[i32, N]]) -> u32:\n    v = middle(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            "def f[N: u32]() -> Slice[i32]:\n    a = filled[i32, N](0)\n    return middle(a)  # ERR `a` does not outlive this call",
+            "def f[N: u32](x: Item) -> None:\n    for i in range(N):\n        y = x  # ERR `x` was moved to `y`",
+        ],
+    );
 }
 
 #[test]
 fn bad_calls_are_refused() {
-    check_all(&[
-        "def f() -> None:\n    filled(1)  # ERR nothing here says what `N` is in `filled`; write it, as in `filled[..](..)`",
-        "def f() -> None:\n    pick(1, 2)  # ERR nothing here says what `FIRST` is in `pick`",
-        "def f() -> None:\n    filled[i32, _](1)  # ERR nothing here says what `N` is in `filled`",
-        "def f() -> u32:\n    return len(filled(1))  # ERR give this a name first",
-        "def f() -> i32:\n    return trace([[1, 2]])  # ERR this has to have 2 elements, and has 1",
-        "def f() -> Two:\n    return reversed([1, 2, 3])  # ERR expected `Array[i32, Literal[2]]`, found `Array[i32, Literal[3]]`",
-        // As many as there are, and each of its kind.
-        "def f() -> None:\n    filled[i32](1)  # ERR `filled[T, N]` has 2 type parameters, and this gives 1; write `_` for what the call says",
-        "def f() -> None:\n    digits[i32]([1])  # ERR `digits` has no type parameters",
-        "def f() -> None:\n    len[i32]([1])  # ERR `len` has no type parameters",
-        "def f() -> None:\n    Item[i32](1)  # ERR `Item` has no type parameters",
-        "def f() -> None:\n    joined[i32, _]([1], [1])  # ERR this has to be a `u32`, as in `Literal[3]`",
-        "def f() -> None:\n    joined[3, _]([1], [1])  # ERR this has to be a `u32`, as in `Literal[3]`",
-        "def f() -> None:\n    last[Literal[3]]([1], 1)  # ERR this is a constant, not a type",
-        "def f() -> None:\n    pick[Literal[1]](1, 2)  # ERR this has to be a `bool`, as in `Literal[True]`",
-        "def f() -> None:\n    cost[Literal[7]](1)  # ERR this has to be a `Mode`, as in `Literal[Mode.SLOW]`",
-        "def f() -> None:\n    cost[Literal[Mode.NONE]](1)  # ERR this has to be a `Mode`, as in `Literal[Mode.SLOW]`",
-        "def f() -> None:\n    low[Literal[200]]()  # ERR 200 does not fit `i8`",
-        "def f() -> None:\n    crc[Literal[-1]]([1])  # ERR -1 does not fit `u16`",
-        "def f[N: u8]() -> None:\n    low[N]()  # ERR this has to be a `i8`, and `N` is a `u8`",
-        // What is written has to fit the arguments.
-        "def f(x: i32) -> None:\n    last[f64]([1.0], x)  # ERR expected `f64`, found `i32`",
-        "def f(x: Two) -> None:\n    total[_, Literal[3]](x)  # ERR expected `Array[i32, Literal[3]]`, found `Array[i32, Literal[2]]`",
-        "def f(x: Two) -> None:\n    size[bool, _](x)  # ERR expected `Array[bool, _]`, found `Array[i32, Literal[2]]`",
-        // One that is known late.
-        "def f() -> i32:\n    xs = filled(1)\n    n = xs[-3]  # ERR this is outside an `Array[i32, Literal[2]]`\n    return digits(xs) + joined[Literal[2], _](xs, xs)",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f() -> None:\n    filled(1)  # ERR nothing here says what `N` is in `filled`; write it, as in `filled[..](..)`",
+            "def f() -> None:\n    pick(1, 2)  # ERR nothing here says what `FIRST` is in `pick`",
+            "def f() -> None:\n    filled[i32, _](1)  # ERR nothing here says what `N` is in `filled`",
+            "def f() -> u32:\n    return len(filled(1))  # ERR give this a name first",
+            "def f() -> i32:\n    return trace([[1, 2]])  # ERR this has to have 2 elements, and has 1",
+            "def f() -> Two:\n    return reversed([1, 2, 3])  # ERR expected `Array[i32, Literal[2]]`, found `Array[i32, Literal[3]]`",
+            // As many as there are, and each of its kind.
+            "def f() -> None:\n    filled[i32](1)  # ERR `filled[T, N]` has 2 type parameters, and this gives 1; write `_` for what the call says",
+            "def f() -> None:\n    digits[i32]([1])  # ERR `digits` has no type parameters",
+            "def f() -> None:\n    len[i32]([1])  # ERR `len` has no type parameters",
+            "def f() -> None:\n    Item[i32](1)  # ERR `Item` has no type parameters",
+            "def f() -> None:\n    joined[i32, _]([1], [1])  # ERR this has to be a `u32`, as in `Literal[3]`",
+            "def f() -> None:\n    joined[3, _]([1], [1])  # ERR this has to be a `u32`, as in `Literal[3]`",
+            "def f() -> None:\n    last[Literal[3]]([1], 1)  # ERR this is a constant, not a type",
+            "def f() -> None:\n    pick[Literal[1]](1, 2)  # ERR this has to be a `bool`, as in `Literal[True]`",
+            "def f() -> None:\n    cost[Literal[7]](1)  # ERR this has to be a `Mode`, as in `Literal[Mode.SLOW]`",
+            "def f() -> None:\n    cost[Literal[Mode.NONE]](1)  # ERR this has to be a `Mode`, as in `Literal[Mode.SLOW]`",
+            "def f() -> None:\n    low[Literal[200]]()  # ERR 200 does not fit `i8`",
+            "def f() -> None:\n    crc[Literal[-1]]([1])  # ERR -1 does not fit `u16`",
+            "def f[N: u8]() -> None:\n    low[N]()  # ERR this has to be a `i8`, and `N` is a `u8`",
+            // What is written has to fit the arguments.
+            "def f(x: i32) -> None:\n    last[f64]([1.0], x)  # ERR expected `f64`, found `i32`",
+            "def f(x: Two) -> None:\n    total[_, Literal[3]](x)  # ERR expected `Array[i32, Literal[3]]`, found `Array[i32, Literal[2]]`",
+            "def f(x: Two) -> None:\n    size[bool, _](x)  # ERR expected `Array[bool, _]`, found `Array[i32, Literal[2]]`",
+            // One that is known late.
+            "def f() -> i32:\n    xs = filled(1)\n    n = xs[-3]  # ERR this is outside an `Array[i32, Literal[2]]`\n    return digits(xs) + joined[Literal[2], _](xs, xs)",
+        ],
+    );
 }

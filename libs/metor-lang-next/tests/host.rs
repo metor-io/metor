@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Host, from_bits, is_marked_right, save, to_bits};
+use common::{Host, check_all, from_bits, is_marked_right, save, to_bits};
 use metor_lang_next::manifest::{Arg, By, Function, Kind, Manifest, ParseError, SECTION, TypeId};
 use metor_lang_next::{Compiler, Module};
 
@@ -537,8 +537,7 @@ fn bad_exports_are_refused() {
         // Nothing but a host needs what only it calls to be possible.
         "def f(xs: Slice[i32] = [1, 2]) -> i32:\n    return xs[0]\n\ndef g() -> i32:\n    return f()",
     ];
-    let right = cases.iter().filter(|source| is_marked_right(HEAD, source));
-    assert_eq!(right.count(), cases.len());
+    check_all(HEAD, &cases);
 }
 
 /// There is no constructor for what a host cannot make, and no error either.

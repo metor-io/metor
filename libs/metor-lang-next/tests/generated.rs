@@ -441,12 +441,13 @@ fn everything_agrees() {
             .map(|e| (e.line, format!("{}: {}", e.line, e.message)))
             .collect();
         // Here a function can assign to its parameters, though not something of
-        // another type.
+        // another type. It is a value as well.
         let expected: Vec<_> = expected
             .iter()
             .filter(|e| {
-                !e.message.ends_with("is a parameter; assign to a new name")
-                    || found.iter().any(|(line, _)| *line == e.line)
+                let is_fine = e.message.ends_with("is a parameter; assign to a new name")
+                    || e.message == "a function can only be called";
+                !is_fine || found.iter().any(|(line, _)| *line == e.line)
             })
             .map(|e| (e.line, format!("{}: {}", e.line, e.message)))
             .collect();

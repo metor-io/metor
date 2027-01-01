@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{check_all, run_all};
 
 const HEAD: &str = "
 @dataclass
@@ -257,15 +257,7 @@ fn what_is_returned_can_be_read() {
             89,
         ),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in cases.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in cases.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, &cases, 5);
 }
 
 #[test]
@@ -305,8 +297,7 @@ fn it_is_only_read() {
         "@export\ndef f(n: i32) -> ref[i32]:  # ERR what a host calls cannot lend its result; return a value\n    return n",
         "def f(b: ref[Bag]) -> ref[Item]:\n    return Item(1)  # ERR this lends its result, so return something that has a name",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 #[test]
@@ -344,6 +335,5 @@ fn it_borrows_what_it_came_from() {
         "def f() -> i32:\n    new = [1, 2]\n    p = Pair(Part(new[:]), 1)\n    x = borrow(p.first())\n    new[0] = 7  # ERR `x` still borrows `new`\n    return x.rest[0]",
         "def f(xs: Slice[i32]) -> Slice[i32]:\n    p = Pair(Part(xs), 1)\n    return p.first().rest",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }

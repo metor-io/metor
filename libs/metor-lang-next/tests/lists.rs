@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, Random, is_marked_right};
+use common::{Program, Random, check_all, run_all};
 
 const HEAD: &str = "
 @dataclass
@@ -95,15 +95,7 @@ fn lists_work() {
             5,
         ),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in cases.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in cases.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, &cases, 5);
 }
 
 /// Does the same to a list and to a `Vec`.
@@ -245,8 +237,7 @@ def uninit_array(x: i32) -> None:
         "def f() -> i32:  # ERR not every path returns a `i32`
     ...",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 /// The interpreter finds what nothing else does.

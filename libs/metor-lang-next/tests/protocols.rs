@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{check_all, is_marked_right, run_all};
 
 const HEAD: &str = "
 class Filter(Protocol):
@@ -174,15 +174,7 @@ fn an_instance_calls_the_methods_of_its_class() {
         ("return Sum(n).step(4)", 7),
         ("return run[Gain](Gain(n), 2)", 36),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in cases.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in cases.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[3]), *want, "{body}");
-    }
+    run_all(HEAD, &cases, 3);
 }
 
 #[test]
@@ -243,8 +235,7 @@ fn wrong_uses_are_refused() {
         "def f[T, S: Seq[T]](x: ref[S]) -> i32:  # ERR a bound cannot have a type parameter in it\n    return 1",
         "class P[T: P](Protocol):  # ERR `P` needs itself as a protocol\n    def f(self) -> i32: ...",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 /// A body knows nothing of what is in a `T`, so a borrow could be of any of it.
@@ -269,8 +260,7 @@ fn a_method_can_lend_all_of_its_class() {
         "class Of[T](Protocol):\n    def of(self, xs: ref[Array[i32, Literal[2]]]) -> T: ...\ndef f[G: Of[Slice[i32]]](g: ref[G]) -> Slice[i32]:\n    xs = [1, 2]\n    return g.of(xs)  # ERR `xs` does not outlive this call",
         "class Kept[T](Protocol):\n    def keep(self: mut[Self], x: T) -> None: ...\ndef f[K: Kept[Slice[i32]]](k: mut[K]) -> None:\n    xs = [1, 2]\n    k.keep(xs)  # ERR a caller could not know that `k` now borrows `xs`",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 #[test]
@@ -408,7 +398,7 @@ def is_named[T: Eq & Named](a: ref[T], b: ref[T]) -> i32:
 
 #[test]
 fn a_type_parameter_can_need_many_things() {
-    let mut source = HEAD.to_string() + BOTH;
+    let source = HEAD.to_string() + BOTH;
     let cases = [
         ("return both(Sum(n), 4)", 71),
         (
@@ -426,14 +416,7 @@ fn a_type_parameter_can_need_many_things() {
             168,
         ),
     ];
-    for (i, (body, _)) in cases.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in cases.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[3]), *want, "{body}");
-    }
+    run_all(&source, &cases, 3);
 }
 
 #[test]
@@ -470,8 +453,5 @@ fn a_type_has_all_that_a_type_parameter_needs() {
         "def f[T: Named | Copy](x: T) -> None:  # ERR a type parameter is a `T`\n    pass",
         "def f(x: Named & Sized) -> None:  # ERR expected a type\n    pass",
     ];
-    let wrong = cases
-        .iter()
-        .filter(|source| !is_marked_right(&head, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(&head, &cases);
 }

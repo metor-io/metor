@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, errors, is_marked_right};
+use common::{Program, is_marked_right};
 
 const HEAD: &str = "
 from typing import Literal
@@ -299,12 +299,7 @@ fn bad_formats_are_refused() {
             "def f(n: i32, x: f64, text: str, raw: ref[Raw], maybe: i32 | None) -> None:
     line: Short = f\"{inside}\"  # ERR {message}"
         );
-        let whole = format!("{HEAD}{source}");
-        assert!(
-            is_marked_right(HEAD, &source),
-            "{source}\n{:?}",
-            errors(&whole)
-        );
+        assert!(is_marked_right(HEAD, &source), "{source}");
     }
     for source in [
         "def f() -> None:\n    line = f\"a\"  # ERR this needs room for its text, as in `line: FixedStr[Literal[64]] = f\"..\"`; a `str` has none",
@@ -318,11 +313,6 @@ fn bad_formats_are_refused() {
         "class A:\n    n: i32\n    def __str__(self) -> i32:  # ERR this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`\n        return 1",
         "class A:\n    n: i32\n    def __str__(self: mut[Self]) -> Short:  # ERR this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`\n        return \"a\"",
     ] {
-        let whole = format!("{HEAD}{source}");
-        assert!(
-            is_marked_right(HEAD, source),
-            "{source}\n{:?}",
-            errors(&whole)
-        );
+        assert!(is_marked_right(HEAD, source), "{source}");
     }
 }

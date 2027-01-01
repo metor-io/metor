@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{check_all, run_all};
 
 const HEAD: &str = "
 @derive(Copy)
@@ -203,15 +203,7 @@ fn a_parameter_is_a_value() {
             53,
         ),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in functions.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in functions.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, functions, 5);
 }
 
 #[test]
@@ -252,8 +244,5 @@ fn bad_uses_are_refused() {
         "def f(xs: ref[Slice[i32]]) -> None:  # ERR a `Slice` is always a read-only borrow\n    pass",
         "class C:\n    n: i32\n    def __init__(self) -> None:\n        self.n = 0\n    def go(self: C) -> None:  # ERR `self` is a `mut[Self]`, a `Self`, or has no type\n        pass",
     ];
-    let wrong = sources
-        .iter()
-        .filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &sources);
 }

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, errors, is_marked_right};
+use common::{Program, is_marked_right};
 
 const HEAD: &str = "
 from math import sin, sqrt
@@ -275,12 +275,7 @@ fn mistakes_are_refused() {
         "def f() -> f64:\n    return apply(HEAD, 1.0)  # ERR nothing is named `HEAD`",
         "def f() -> bool:\n    return double == double  # ERR ",
     ] {
-        let whole = format!("{HEAD}{source}");
-        assert!(
-            is_marked_right(HEAD, source),
-            "{source}\n{:?}",
-            errors(&whole)
-        );
+        assert!(is_marked_right(HEAD, source), "{source}");
     }
 }
 

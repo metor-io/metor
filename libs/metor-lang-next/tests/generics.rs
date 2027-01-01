@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{check_all, run_all};
 
 const HEAD: &str = "
 @dataclass
@@ -164,124 +164,124 @@ fn one_function_works_on_every_type() {
         ),
         ("small: u8 = pick(1, 255, False)\nreturn i32(small + 1)", 0),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in functions.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in functions.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
-}
-
-fn check_all(sources: &[&str]) {
-    let wrong = sources
-        .iter()
-        .filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    run_all(HEAD, functions, 5);
 }
 
 /// A body can use only what the bounds promise, whoever calls it.
 #[test]
 fn a_body_is_checked_by_itself() {
-    check_all(&[
-        "def f[T](x: ref[T]) -> T:\n    return x + x  # ERR `+` does not work on `T`",
-        "def f[T](x: ref[T]) -> T:\n    return x  # ERR cannot move out of a borrow",
-        "def f[T](x: T) -> tuple[T, T]:\n    return (x, x)  # ERR `x` was already moved",
-        "def f[T](x: ref[T]) -> bool:\n    return x == x  # ERR `T` values cannot be compared this way",
-        "def f[T](x: ref[T]) -> i32:\n    return x.n  # ERR `T` has no `n`",
-        "def f[T](x: ref[T]) -> i32:\n    return x  # ERR expected `i32`, found `T`",
-        "def f[T, U](x: T) -> U:\n    return x  # ERR expected `U`, found `T`",
-        "def f[T](x: ref[T]) -> T:\n    return 0  # ERR expected `T`, found an integer",
-        // What one of the numbers cannot do.
-        "def f[T: (f32, f64)](x: T) -> f64:\n    return x  # ERR expected `f64`, found `T`",
-        "def f[T: (u8, i32)](x: T) -> T:\n    return x + 300  # ERR 300 does not fit `T`",
-        "def f[T: (u8, i32)](x: T) -> T:\n    return -x  # ERR `-` does not work on `T`",
-        "def f[T: (i32, f64)](x: T) -> T:\n    return x / x  # ERR `/` is for floats; use `//` to divide integers",
-        "def f[T: (i32, f64)](x: T) -> T:\n    return x & x  # ERR `&` does not work on `T`",
-        "def f[T: (i32, f64)](x: T) -> T:\n    return ~x  # ERR `~` does not work on `T`",
-        "def f[T: (i32, f64)](x: T) -> T:\n    return x + 0.5  # ERR `+` does not work on `T` and `f64`",
-        "def f[T: (i32, i64)](x: T) -> T:\n    return x // 0  # ERR this divides by zero",
-        // The parameters themselves.
-        "def f[T, T](x: ref[T]) -> None:  # ERR `T` is declared twice\n    pass",
-        "def f[T: f64](x: ref[T]) -> None:  # ERR a type parameter is a `T`, a `T: Copy`, a `T: Eq`, a `T: P` for a protocol `P`, more of these as in `T: P & Copy`, or lists numbers\n    pass",
-        "def f[T: (i32, Item)](x: T) -> None:  # ERR a type parameter can only list numbers\n    pass",
-        "def f[T: (i32, i64)](x: T = 0) -> None:  # ERR a type parameter cannot be in what has a default yet\n    pass",
-        "@export\ndef f[T](x: ref[T]) -> None:  # ERR a generic function cannot be exported\n    pass",
-        "class A:\n    n: i32\n    def __init__[T](self, x: ref[T]) -> None:  # ERR `__init__` cannot be generic\n        self.n = 0",
-        "def f(x: ref[T]) -> None:  # ERR no type is named `T`\n    pass",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f[T](x: ref[T]) -> T:\n    return x + x  # ERR `+` does not work on `T`",
+            "def f[T](x: ref[T]) -> T:\n    return x  # ERR cannot move out of a borrow",
+            "def f[T](x: T) -> tuple[T, T]:\n    return (x, x)  # ERR `x` was already moved",
+            "def f[T](x: ref[T]) -> bool:\n    return x == x  # ERR `T` values cannot be compared this way",
+            "def f[T](x: ref[T]) -> i32:\n    return x.n  # ERR `T` has no `n`",
+            "def f[T](x: ref[T]) -> i32:\n    return x  # ERR expected `i32`, found `T`",
+            "def f[T, U](x: T) -> U:\n    return x  # ERR expected `U`, found `T`",
+            "def f[T](x: ref[T]) -> T:\n    return 0  # ERR expected `T`, found an integer",
+            // What one of the numbers cannot do.
+            "def f[T: (f32, f64)](x: T) -> f64:\n    return x  # ERR expected `f64`, found `T`",
+            "def f[T: (u8, i32)](x: T) -> T:\n    return x + 300  # ERR 300 does not fit `T`",
+            "def f[T: (u8, i32)](x: T) -> T:\n    return -x  # ERR `-` does not work on `T`",
+            "def f[T: (i32, f64)](x: T) -> T:\n    return x / x  # ERR `/` is for floats; use `//` to divide integers",
+            "def f[T: (i32, f64)](x: T) -> T:\n    return x & x  # ERR `&` does not work on `T`",
+            "def f[T: (i32, f64)](x: T) -> T:\n    return ~x  # ERR `~` does not work on `T`",
+            "def f[T: (i32, f64)](x: T) -> T:\n    return x + 0.5  # ERR `+` does not work on `T` and `f64`",
+            "def f[T: (i32, i64)](x: T) -> T:\n    return x // 0  # ERR this divides by zero",
+            // The parameters themselves.
+            "def f[T, T](x: ref[T]) -> None:  # ERR `T` is declared twice\n    pass",
+            "def f[T: f64](x: ref[T]) -> None:  # ERR a type parameter is a `T`, a `T: Copy`, a `T: Eq`, a `T: P` for a protocol `P`, more of these as in `T: P & Copy`, or lists numbers\n    pass",
+            "def f[T: (i32, Item)](x: T) -> None:  # ERR a type parameter can only list numbers\n    pass",
+            "def f[T: (i32, i64)](x: T = 0) -> None:  # ERR a type parameter cannot be in what has a default yet\n    pass",
+            "@export\ndef f[T](x: ref[T]) -> None:  # ERR a generic function cannot be exported\n    pass",
+            "class A:\n    n: i32\n    def __init__[T](self, x: ref[T]) -> None:  # ERR `__init__` cannot be generic\n        self.n = 0",
+            "def f(x: ref[T]) -> None:  # ERR no type is named `T`\n    pass",
+        ],
+    );
 }
 
 #[test]
 fn bad_calls_are_refused() {
-    check_all(&[
-        "def f() -> None:\n    x = nothing()  # ERR nothing here says what `T` is in `nothing`",
-        "def f() -> None:\n    id(nothing())  # ERR nothing here says what `T` is in `nothing`",
-        "def f(a: i32, b: i64) -> None:\n    pick(a, b, True)  # ERR expected `i32`, found `i64`",
-        "def f(a: i32) -> None:\n    tail(a)  # ERR expected `Slice[_]`, found `i32`",
-        "def f(xs: Slice[Item]) -> None:\n    last(xs, Item(1))  # ERR `last` needs a `T` that is Copy, and `Item` is not",
-        "def f(xs: Slice[bool]) -> None:\n    sum(xs, True)  # ERR `sum` works on `i32` or `i64` or `f32` or `f64`, not on `bool`",
-        "def f(x: i32 | None) -> None:\n    pick(x, x, True)  # ERR `pick` cannot have an optional for `T` yet, and this is a `i32 | None`",
-        "def f() -> None:\n    tail()  # ERR `xs` is missing",
-        "def f() -> f32:\n    return scale(i32(1))  # ERR expected `f32`, found `i32`",
-        "def f() -> i32:\n    return scale(1)  # ERR `scale` works on `f32` or `f64`, not on `i32`",
-        "def f[T](x: T) -> T:\n    return last([x], x)  # ERR `last` needs a `T` that is Copy, and `T` is not",
-        "def f() -> None:\n    id(None)  # ERR `id` needs a type for `T`, not `None`",
-        "class Raw:\n    n: i32\ndef f(x: ref[Raw], y: ref[Raw]) -> None:\n    pick(x, y, True)  # ERR `pick` cannot work on a `Raw`, because only a host can make one",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f() -> None:\n    x = nothing()  # ERR nothing here says what `T` is in `nothing`",
+            "def f() -> None:\n    id(nothing())  # ERR nothing here says what `T` is in `nothing`",
+            "def f(a: i32, b: i64) -> None:\n    pick(a, b, True)  # ERR expected `i32`, found `i64`",
+            "def f(a: i32) -> None:\n    tail(a)  # ERR expected `Slice[_]`, found `i32`",
+            "def f(xs: Slice[Item]) -> None:\n    last(xs, Item(1))  # ERR `last` needs a `T` that is Copy, and `Item` is not",
+            "def f(xs: Slice[bool]) -> None:\n    sum(xs, True)  # ERR `sum` works on `i32` or `i64` or `f32` or `f64`, not on `bool`",
+            "def f(x: i32 | None) -> None:\n    pick(x, x, True)  # ERR `pick` cannot have an optional for `T` yet, and this is a `i32 | None`",
+            "def f() -> None:\n    tail()  # ERR `xs` is missing",
+            "def f() -> f32:\n    return scale(i32(1))  # ERR expected `f32`, found `i32`",
+            "def f() -> i32:\n    return scale(1)  # ERR `scale` works on `f32` or `f64`, not on `i32`",
+            "def f[T](x: T) -> T:\n    return last([x], x)  # ERR `last` needs a `T` that is Copy, and `T` is not",
+            "def f() -> None:\n    id(None)  # ERR `id` needs a type for `T`, not `None`",
+            "class Raw:\n    n: i32\ndef f(x: ref[Raw], y: ref[Raw]) -> None:\n    pick(x, y, True)  # ERR `pick` cannot work on a `Raw`, because only a host can make one",
+        ],
+    );
 }
 
 /// What a call can borrow depends on the types that a function declares, in which
 /// a `T` is a `T`.
 #[test]
 fn loans_go_through_a_type_parameter() {
-    check_all(&[
-        // A `T` comes from another, and is no part of what they are in.
-        "def f(a: mut[Two]) -> i32:\n    x = last(a, 0)\n    a[0] = 1\n    return x",
-        "def f(a: mut[Array[Two, Literal[2]]]) -> i32:\n    x = last(a, [0, 0])\n    a[0, 0] = 1\n    return x[0]",
-        // Unless it borrows something itself.
-        "def f(a: mut[Two]) -> u32:\n    v = id(a[:])\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        "def f(a: mut[Two], b: Two) -> u32:\n    v = pick(a[:], b[:], True)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        "def f() -> Slice[i32]:\n    a = [1, 2]\n    return id(a[:])  # ERR `a` does not outlive this call",
-        "def f(a: Slice[i32]) -> Slice[i32]:\n    return id(a[1:])",
-        // A slice of them borrows the argument.
-        "def f(a: mut[Two]) -> u32:\n    v = tail(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        "def f(a: mut[Two]) -> u32:\n    v = rows(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
-        // What takes one borrows what that did.
-        "def f(a: mut[Two], b: Slice[i32]) -> u32:\n    vs = [b, b]\n    put(vs, 0, a)\n    a[0] = 1  # ERR `vs` still borrows `a`\n    return len(vs[0])",
-        "def f(b: Slice[i32]) -> Slice[i32]:\n    a = [1, 2]\n    vs = [b, b]\n    put(vs, 0, a)\n    return vs[1]  # ERR `a` does not outlive this call",
-        "def f(b: Slice[i32]) -> u32:\n    a = [1, 2]\n    vs = [b, b]\n    put(vs, 0, a)\n    return len(vs[1])",
-        "def f(vs: mut[Array[Slice[i32], Literal[2]]], a: Slice[i32]) -> None:\n    put(vs, 0, a)  # ERR a caller could not know that `vs` now borrows `a`",
-        "def f(a: mut[Two]) -> i32:\n    xs = [1, 2]\n    put(xs, 0, a[1])\n    a[0] = 1\n    return xs[0]",
-        // In a body, a `T` can go wherever there is one.
-        "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> None:\n    put(xs, 0, x)",
-        "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> None:\n    b = borrow_mut(xs)\n    b[0] = x",
-        "def f[T: Copy](xs: mut[Array[T, Literal[2]]], ys: Slice[T]) -> None:\n    xs[0] = ys[0]",
-        "def f[T](x: T) -> T:\n    a = [id(x)]\n    v: Slice[T] = a\n    return copy(v[0])",
-        "def f[T](out: mut[Array[Slice[T], Literal[2]]], xs: Slice[T]) -> None:\n    out[0] = xs  # ERR a caller could not know that `out` now borrows `xs`",
-        "def f[T](x: T) -> Slice[T]:\n    a = [x]\n    return a  # ERR `a` does not outlive this call",
-        "def f[T](x: T) -> Slice[T]:\n    a = [x]\n    return tail(a)  # ERR `a` does not outlive this call",
-        "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> u32:\n    v = tail(xs)\n    xs[0] = x  # ERR `v` still borrows `xs`\n    return len(v)",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            // A `T` comes from another, and is no part of what they are in.
+            "def f(a: mut[Two]) -> i32:\n    x = last(a, 0)\n    a[0] = 1\n    return x",
+            "def f(a: mut[Array[Two, Literal[2]]]) -> i32:\n    x = last(a, [0, 0])\n    a[0, 0] = 1\n    return x[0]",
+            // Unless it borrows something itself.
+            "def f(a: mut[Two]) -> u32:\n    v = id(a[:])\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            "def f(a: mut[Two], b: Two) -> u32:\n    v = pick(a[:], b[:], True)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            "def f() -> Slice[i32]:\n    a = [1, 2]\n    return id(a[:])  # ERR `a` does not outlive this call",
+            "def f(a: Slice[i32]) -> Slice[i32]:\n    return id(a[1:])",
+            // A slice of them borrows the argument.
+            "def f(a: mut[Two]) -> u32:\n    v = tail(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            "def f(a: mut[Two]) -> u32:\n    v = rows(a)\n    a[0] = 1  # ERR `v` still borrows `a`\n    return len(v)",
+            // What takes one borrows what that did.
+            "def f(a: mut[Two], b: Slice[i32]) -> u32:\n    vs = [b, b]\n    put(vs, 0, a)\n    a[0] = 1  # ERR `vs` still borrows `a`\n    return len(vs[0])",
+            "def f(b: Slice[i32]) -> Slice[i32]:\n    a = [1, 2]\n    vs = [b, b]\n    put(vs, 0, a)\n    return vs[1]  # ERR `a` does not outlive this call",
+            "def f(b: Slice[i32]) -> u32:\n    a = [1, 2]\n    vs = [b, b]\n    put(vs, 0, a)\n    return len(vs[1])",
+            "def f(vs: mut[Array[Slice[i32], Literal[2]]], a: Slice[i32]) -> None:\n    put(vs, 0, a)  # ERR a caller could not know that `vs` now borrows `a`",
+            "def f(a: mut[Two]) -> i32:\n    xs = [1, 2]\n    put(xs, 0, a[1])\n    a[0] = 1\n    return xs[0]",
+            // In a body, a `T` can go wherever there is one.
+            "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> None:\n    put(xs, 0, x)",
+            "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> None:\n    b = borrow_mut(xs)\n    b[0] = x",
+            "def f[T: Copy](xs: mut[Array[T, Literal[2]]], ys: Slice[T]) -> None:\n    xs[0] = ys[0]",
+            "def f[T](x: T) -> T:\n    a = [id(x)]\n    v: Slice[T] = a\n    return copy(v[0])",
+            "def f[T](out: mut[Array[Slice[T], Literal[2]]], xs: Slice[T]) -> None:\n    out[0] = xs  # ERR a caller could not know that `out` now borrows `xs`",
+            "def f[T](x: T) -> Slice[T]:\n    a = [x]\n    return a  # ERR `a` does not outlive this call",
+            "def f[T](x: T) -> Slice[T]:\n    a = [x]\n    return tail(a)  # ERR `a` does not outlive this call",
+            "def f[T](xs: mut[Array[T, Literal[2]]], x: T) -> u32:\n    v = tail(xs)\n    xs[0] = x  # ERR `v` still borrows `xs`\n    return len(v)",
+        ],
+    );
 }
 
 #[test]
 fn endless_instances_are_refused() {
-    check_all(&[
-        "def f[T](x: ref[T], n: i32) -> i32:  # ERR `f` calls itself with ever larger types\n    return 0 if n == 0 else f((copy(x), copy(x)), n - 1)\ndef g() -> i32:\n    return f(1, 3)",
-        "def f[T](x: Slice[T], n: i32) -> i32:  # ERR `f` calls itself with ever larger types\n    return 0 if n == 0 else g([x], n - 1)\ndef g[U](x: Slice[U], n: i32) -> i32:  # ERR `g` calls itself with ever larger types\n    return f(x, n)",
-        // These come back to the same types.
-        "def f[A, B](a: ref[A], b: ref[B], n: i32) -> i32:\n    return 0 if n == 0 else f(b, a, n - 1)\ndef g() -> i32:\n    return f(1, True, 3)",
-        "def f[T](x: ref[T], n: i32) -> i32:\n    return 0 if n == 0 else f(True, n - 1) + count([copy(x)])\ndef g() -> i32:\n    return f(Item(1), 3)",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "def f[T](x: ref[T], n: i32) -> i32:  # ERR `f` calls itself with ever larger types\n    return 0 if n == 0 else f((copy(x), copy(x)), n - 1)\ndef g() -> i32:\n    return f(1, 3)",
+            "def f[T](x: Slice[T], n: i32) -> i32:  # ERR `f` calls itself with ever larger types\n    return 0 if n == 0 else g([x], n - 1)\ndef g[U](x: Slice[U], n: i32) -> i32:  # ERR `g` calls itself with ever larger types\n    return f(x, n)",
+            // These come back to the same types.
+            "def f[A, B](a: ref[A], b: ref[B], n: i32) -> i32:\n    return 0 if n == 0 else f(b, a, n - 1)\ndef g() -> i32:\n    return f(1, True, 3)",
+            "def f[T](x: ref[T], n: i32) -> i32:\n    return 0 if n == 0 else f(True, n - 1) + count([copy(x)])\ndef g() -> i32:\n    return f(Item(1), 3)",
+        ],
+    );
 }
 
 /// What is wrong with only some of the types is reported where it is called.
 #[test]
 fn an_instance_can_need_too_much_stack() {
-    check_all(&[
-        "type Big = Array[i64, Literal[8000]]\ndef two[T](x: ref[T]) -> i32:\n    a = [copy(x), copy(x)]\n    return 1\ndef f(x: Big) -> i32:\n    two(1)\n    return two(x)  # ERR `two[Array[i64, Literal[8000]]]` needs 125 KiB of stack",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "type Big = Array[i64, Literal[8000]]\ndef two[T](x: ref[T]) -> i32:\n    a = [copy(x), copy(x)]\n    return 1\ndef f(x: Big) -> i32:\n    two(1)\n    return two(x)  # ERR `two[Array[i64, Literal[8000]]]` needs 125 KiB of stack",
+        ],
+    );
 }

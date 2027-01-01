@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, compile_with, is_marked_right};
+use common::{Program, check_all, compile_with};
 use metor_lang_next::Compiler;
 use wasmi::{AsContext, AsContextMut, Caller, Func, Linker, Memory, Store};
 
@@ -259,6 +259,5 @@ fn bad_externs_are_refused() {
         ]
         .map(String::from),
     );
-    let right = cases.iter().filter(|source| is_marked_right(HEAD, source));
-    assert_eq!(right.count(), cases.len());
+    check_all(HEAD, &cases);
 }

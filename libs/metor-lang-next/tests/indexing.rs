@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, is_marked_right};
+use common::{check_all, run_all};
 
 const HEAD: &str = "
 @dataclass
@@ -290,15 +290,7 @@ fn classes_are_indexed() {
         ),
         ("r = Ring([1, 2, 3], 2)\nr[0] += n\nreturn r.items[2]", 8),
     ];
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in cases.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in cases.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, &cases, 5);
 }
 
 #[test]
@@ -336,8 +328,7 @@ fn wrong_uses_are_refused() {
         "def f(xs: mut[Items]) -> mut[Item]:\n    return xs[0]",
         "def f(xs: ref[Items]) -> mut[Item]:\n    return xs[0]  # ERR `xs` is a read-only borrow; declare it `mut[FixedList[Item, Literal[4]]]`",
     ];
-    let wrong = cases.iter().filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
+    check_all(HEAD, &cases);
 }
 
 #[test]
@@ -353,8 +344,5 @@ fn a_class_names_what_operators_it_has() {
         // What uses one that is wrong says no more.
         "class C:\n    n: i32\n    def __len__(self) -> i32:  # ERR only a class that names `Seq` has this\n        return 1\ndef f(c: C) -> u32:\n    return len(c)",
     ];
-    let wrong = cases
-        .iter()
-        .filter(|source| !is_marked_right(&format!("{HEAD}@dataclass\n"), source));
-    assert_eq!(wrong.count(), 0);
+    check_all(&format!("{HEAD}@dataclass\n"), &cases);
 }

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Program, errors, is_marked_right};
+use common::{Program, check_all, errors, run_all};
 use metor_lang_next::Compiler;
 
 const HEAD: &str = "
@@ -55,15 +55,7 @@ def long(n: i32) -> Long:
 ";
 
 fn run(functions: &[(&str, i64)]) {
-    let mut source = HEAD.to_string();
-    for (i, (body, _)) in functions.iter().enumerate() {
-        let body = body.replace('\n', "\n    ");
-        source += &format!("def f{i}(n: i32) -> i32:\n    {body}\n\n");
-    }
-    let mut program = Program::new(&source);
-    for (i, (body, want)) in functions.iter().enumerate() {
-        assert_eq!(program.int(&format!("f{i}"), &[5]), *want, "{body}");
-    }
+    run_all(HEAD, functions, 5);
 }
 
 #[test]
@@ -218,34 +210,30 @@ def same(a: ref[Tree], b: ref[Tree]) -> bool:
     assert_eq!(errors(source), Vec::<String>::new());
 }
 
-fn check_all(sources: &[&str]) {
-    let wrong = sources
-        .iter()
-        .filter(|source| !is_marked_right(HEAD, source));
-    assert_eq!(wrong.count(), 0);
-}
-
 #[test]
 fn mistakes_are_refused() {
-    check_all(&[
-        "class Raw:\n    n: i32\ndef f(xs: Slice[Raw]) -> bool:\n    return xs == xs  # ERR `Slice[Raw]` values cannot be compared this way",
-        "class Raw:\n    n: i32\ndef f(xs: Slice[Raw], x: ref[Raw]) -> None:\n    find(xs, x)  # ERR `find` needs a `T` that `==` compares, and `Raw` is not one",
-        "def f[T](x: ref[T]) -> bool:\n    return equal(x, x)  # ERR `equal` needs a `T` that `==` compares, and `T` is not one",
-        "def f[T: Copy](x: ref[T]) -> bool:\n    return x == x  # ERR `T` values cannot be compared this way",
-        "def f[T: Eq](x: ref[T]) -> bool:\n    return x < x  # ERR `T` values cannot be compared this way",
-        "def f[T: Eq](x: ref[T]) -> T:\n    return x  # ERR cannot move out of a borrow",
-        "def f[T: Eq](x: T) -> T:\n    y = x\n    return x  # ERR `x` was already moved",
-        "def f(xs: Slice[i32]) -> bool:\n    return xs < xs  # ERR `Slice[i32]` values cannot be compared this way",
-        "def f(xs: Slice[i32]) -> bool:\n    return xs == [1.5]  # ERR expected `Slice[i32]`, found `Slice[f64]`",
-        "def f(x: bool) -> bool:\n    return min(x, x)  # ERR `min` works on `i8` or",
-        "def f(x: i32) -> i32:\n    return min(x)  # ERR `b` is missing",
-        // What only the compiler uses.
-        "def f(xs: Slice[i32]) -> bool:\n    return _same_slices(xs, xs)  # ERR no function is named `_same_slices`",
-        // What is compared is read then.
-        "def f(a: mut[Array[i32, Literal[20]]]) -> bool:\n    v = a[1:]\n    a[0] = 1  # ERR `v` still borrows `a`\n    return v == [1]",
-        "def f[T: Eq](a: mut[Array[T, Literal[2]]], x: T) -> bool:\n    v = a[1:]\n    a[0] = x  # ERR `v` still borrows `a`\n    return v[0] == v[0]",
-        "def f(a: mut[Array[i32, Literal[20]]]) -> bool:\n    v = a[1:]\n    same = v == v\n    a[0] = 1\n    return same",
-    ]);
+    check_all(
+        HEAD,
+        &[
+            "class Raw:\n    n: i32\ndef f(xs: Slice[Raw]) -> bool:\n    return xs == xs  # ERR `Slice[Raw]` values cannot be compared this way",
+            "class Raw:\n    n: i32\ndef f(xs: Slice[Raw], x: ref[Raw]) -> None:\n    find(xs, x)  # ERR `find` needs a `T` that `==` compares, and `Raw` is not one",
+            "def f[T](x: ref[T]) -> bool:\n    return equal(x, x)  # ERR `equal` needs a `T` that `==` compares, and `T` is not one",
+            "def f[T: Copy](x: ref[T]) -> bool:\n    return x == x  # ERR `T` values cannot be compared this way",
+            "def f[T: Eq](x: ref[T]) -> bool:\n    return x < x  # ERR `T` values cannot be compared this way",
+            "def f[T: Eq](x: ref[T]) -> T:\n    return x  # ERR cannot move out of a borrow",
+            "def f[T: Eq](x: T) -> T:\n    y = x\n    return x  # ERR `x` was already moved",
+            "def f(xs: Slice[i32]) -> bool:\n    return xs < xs  # ERR `Slice[i32]` values cannot be compared this way",
+            "def f(xs: Slice[i32]) -> bool:\n    return xs == [1.5]  # ERR expected `Slice[i32]`, found `Slice[f64]`",
+            "def f(x: bool) -> bool:\n    return min(x, x)  # ERR `min` works on `i8` or",
+            "def f(x: i32) -> i32:\n    return min(x)  # ERR `b` is missing",
+            // What only the compiler uses.
+            "def f(xs: Slice[i32]) -> bool:\n    return _same_slices(xs, xs)  # ERR no function is named `_same_slices`",
+            // What is compared is read then.
+            "def f(a: mut[Array[i32, Literal[20]]]) -> bool:\n    v = a[1:]\n    a[0] = 1  # ERR `v` still borrows `a`\n    return v == [1]",
+            "def f[T: Eq](a: mut[Array[T, Literal[2]]], x: T) -> bool:\n    v = a[1:]\n    a[0] = x  # ERR `v` still borrows `a`\n    return v[0] == v[0]",
+            "def f(a: mut[Array[i32, Literal[20]]]) -> bool:\n    v = a[1:]\n    same = v == v\n    a[0] = 1\n    return same",
+        ],
+    );
 }
 
 /// A module's own names come first, and it has only its own to import.
