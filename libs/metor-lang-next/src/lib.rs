@@ -34,7 +34,6 @@ mod llvm;
 mod lower;
 pub mod manifest;
 mod mir;
-pub mod native;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -48,3 +47,5 @@ mod wasm;
 pub use compiler::{Compiler, Diagnostic, Label, Module};
 #[cfg(feature = "native")]
 pub use llvm::{Jit, Machine, NativeError, Object};
+#[cfg(feature = "native")]
+pub use metor_lang_std::{Context, Trap};

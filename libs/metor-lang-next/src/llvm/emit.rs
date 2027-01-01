@@ -12,8 +12,8 @@ use inkwell::values::{
 
 use super::{Backend, Result};
 use crate::mir::{Expr, ExprKind, Function, Home, Local, LocalId, Place, Scalar, Stmt, calls};
-use crate::native::Trap;
 use crate::types::{Instance, size};
+use metor_lang_std::Trap;
 
 pub(super) struct Emitter<'a, 'ctx, 'db> {
     pub(super) backend: &'a mut Backend<'ctx, 'db>,
@@ -112,7 +112,7 @@ impl<'ctx, 'db> Emitter<'_, 'ctx, 'db> {
         self.stop_unless(fits, Trap::StackOverflow)
     }
 
-    /// The function's [`Context`](crate::native::Context).
+    /// The function's [`Context`](metor_lang_std::Context).
     fn context(&self) -> PointerValue<'ctx> {
         let param = self.value.get_nth_param(0);
         param.expect("every function has one").into_pointer_value()

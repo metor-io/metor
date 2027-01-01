@@ -288,11 +288,11 @@ fn numbers_are_read_as_rust_does() {
                 let view = Val::I32(host.put(&view) as i32);
                 let out = host.put(&[7; 16]);
                 host.call("f", &[Val::I32(out as i32), view]).expect("no trap");
-                let found = host.read(out, size + 1);
+                let found = host.read(out, size * 2);
                 let expected = text.parse::<$ty>().ok();
-                assert_eq!(found[size], u8::from(expected.is_some()), "{ty} {text:?}");
+                assert_eq!(found[0], u8::from(expected.is_some()), "{ty} {text:?}");
                 if let Some(expected) = expected {
-                    assert_eq!(found[..size], expected.to_le_bytes(), "{ty} {text:?}");
+                    assert_eq!(found[size..], expected.to_le_bytes(), "{ty} {text:?}");
                 }
             }
         })*};

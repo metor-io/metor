@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION: &str = "lang.manifest";
 
 /// The [`Manifest::version`] that this crate makes and reads.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// What a module exports.
 ///
@@ -120,10 +120,11 @@ pub enum Kind {
     /// The address of the first element, and at 8 a `u32` that says how many there
     /// are.
     Slice { element: TypeId },
-    /// The value, and at `tag` a byte that is 1 if it is there, or else 0.
-    Option { inside: TypeId, tag: u32 },
-    /// The value, and at `tag` a byte that says which of these it is.
-    Union { members: Vec<TypeId>, tag: u32 },
+    /// A byte that is 1 if the value is there, or else 0. The value is at the offset that
+    /// is the type's `align`.
+    Option { inside: TypeId },
+    /// A byte that says which of these it is. The value is where an optional has it.
+    Union { members: Vec<TypeId> },
 }
 
 /// What says which class one is.
@@ -228,14 +229,14 @@ impl Manifest {
                 of.kind == Kind::Number
                     || (0..*len).all(|i| self.is_part_valid(*element, bytes, i * of.size))
             }
-            Kind::Option { inside, tag } => match bytes[*tag as usize] {
+            Kind::Option { inside } => match bytes[0] {
                 0 => true,
-                1 => self.is_part_valid(*inside, bytes, 0),
+                1 => self.is_part_valid(*inside, bytes, ty.align),
                 _ => false,
             },
-            Kind::Union { members, tag } => {
-                let member = members.get(usize::from(bytes[*tag as usize]));
-                member.is_some_and(|member| self.is_part_valid(*member, bytes, 0))
+            Kind::Union { members } => {
+                let member = members.get(usize::from(bytes[0]));
+                member.is_some_and(|member| self.is_part_valid(*member, bytes, ty.align))
             }
         }
     }

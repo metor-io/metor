@@ -10,7 +10,7 @@ use crate::manifest::{
     Arg, By, Class, Field, Function, Kind, Location, Manifest, Param, Type, TypeId, VERSION,
 };
 use crate::syntax::{Span, docstring};
-use crate::types::{Instance, Mode, Ty, class, field_offset, signature, size, tag_offset};
+use crate::types::{Instance, Mode, Ty, class, field_offset, signature, size};
 
 /// Describes what a module exports.
 pub(crate) fn describe<'db>(db: &'db dyn Database, entries: &[Entry<'db>]) -> Manifest {
@@ -176,11 +176,9 @@ impl<'db> Types<'db> {
             },
             Ty::Option(of) => Kind::Option {
                 inside: self.id(of.of(db)),
-                tag: tag_offset(db, ty),
             },
             Ty::Union(of) => Kind::Union {
                 members: of.all(db).iter().map(|ty| self.id(*ty)).collect(),
-                tag: tag_offset(db, ty),
             },
             Ty::None | Ty::Param { .. } | Ty::Const(_) | Ty::Unknown { .. } | Ty::Error => {
                 unreachable!("no value has this type")

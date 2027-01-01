@@ -19,7 +19,7 @@ use crate::mir::{
 };
 use crate::syntax::Span;
 use crate::tree::{self, ExprKind, VarId, VarKind};
-use crate::types::{Instance, Int, Mode, Ty, class, signature, size, tag_offset};
+use crate::types::{Instance, Int, Mode, Ty, class, signature, size, value_offset};
 
 /// Lowers a function, unless the checker found something wrong. An extern has only
 /// parameters.
@@ -470,8 +470,10 @@ impl<'a, 'db> Lower<'a, 'db> {
         match &e.kind {
             ExprKind::Var(var) => Place::local(self.var(*var)),
             ExprKind::Field(base, field) => self.place(base).field(self.db, base.ty, *field),
-            // It is at the start of the whole.
-            ExprKind::Inside(whole) => self.place(whole),
+            ExprKind::Inside(whole) => match self.nullable(whole) {
+                Some(pointer) => Place::local(pointer),
+                None => self.place(whole).skip(value_offset(self.db, whole.ty)),
+            },
             ExprKind::Call(_, args) if e.is_element(self.db) => {
                 self.element(&args[0].1, &args[1].1)
             }

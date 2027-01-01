@@ -2,7 +2,7 @@
 
 use super::{
     Borrow, Expr, ExprKind, Home, Instance, LocalId, Lower, M, Mode, Place, Span, Stmt, Ty,
-    address, tag_offset, tree,
+    address, tree, value_offset,
 };
 
 impl<'db> Lower<'_, 'db> {
@@ -120,9 +120,8 @@ impl<'db> Lower<'_, 'db> {
                 }
                 None => {
                     let place = self.place(arg);
-                    let tag = place.clone().skip(tag_offset(self.db, arg.ty));
-                    let there = Expr::bool(M::Load(tag, arg.span));
-                    (place, Some(there))
+                    let there = Expr::bool(M::Load(place.clone(), arg.span));
+                    (place.skip(value_offset(self.db, arg.ty)), Some(there))
                 }
             },
         };

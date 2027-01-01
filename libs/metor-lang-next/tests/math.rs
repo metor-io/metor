@@ -60,7 +60,7 @@ impl Math {
     /// The same for a result that can be `None`.
     fn maybe(&mut self, name: &str, args: &[&[f64]], len: usize) -> Option<Vec<f64>> {
         let result = self.bytes(name, args, len * 8 + 8);
-        (result[len * 8] == 1).then(|| floats(&result[..len * 8]))
+        (result[0] == 1).then(|| floats(&result[8..]))
     }
 }
 

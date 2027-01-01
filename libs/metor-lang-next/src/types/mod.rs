@@ -17,7 +17,7 @@ mod type_args;
 pub(crate) use classes::ADDRESS;
 pub(crate) use classes::{
     Field, Size, class, class_contents, class_errors, class_grows, field_default, field_offset,
-    init, is_recursive, size, tag_offset,
+    init, is_recursive, size, value_offset,
 };
 pub(crate) use functions::{APPLY, CALL, RETURNS_SLICE, as_value};
 pub(crate) use generic::{

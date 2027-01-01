@@ -2,7 +2,7 @@
 
 use super::{
     Borrow, CompareOp, Expr, ExprKind, Home, Instance, Int, Lower, M, Op, Place, Scalar, Span,
-    Stmt, Ty, address, class, size, tag_offset, tree,
+    Stmt, Ty, address, class, size, tree, value_offset,
 };
 use crate::db::prelude;
 use ruff_python_ast::name::Name;
@@ -46,10 +46,10 @@ impl<'db> Lower<'_, 'db> {
             }
             ExprKind::IsSome(whole) => match self.nullable(whole) {
                 Some(pointer) => M::NotNull(pointer),
-                None => M::Load(self.tag(whole), e.span),
+                None => M::Load(self.place(whole), e.span),
             },
             ExprKind::IsClass(whole, class) => {
-                let tag = Expr::new(TAG, M::Load(self.tag(whole), e.span));
+                let tag = Expr::new(TAG, M::Load(self.place(whole), e.span));
                 let class = Expr::new(TAG, M::Int(*class as i128));
                 M::Compare(CompareOp::Eq, Box::new([tag, class]))
             }
@@ -243,31 +243,25 @@ impl<'db> Lower<'_, 'db> {
         to
     }
 
-    /// Where the tag of an optional or a union is.
-    fn tag(&mut self, whole: &tree::Expr<'db>) -> Place<'db> {
-        let tag = tag_offset(self.db, whole.ty);
-        self.place(whole).skip(tag)
-    }
-
     /// Puts `e` in `to`, which has nothing in it.
     pub(super) fn into(&mut self, e: &tree::Expr<'db>, to: Place<'db>) {
         if e.ty.is_scalar() {
             let value = self.scalar(e);
             return self.set(to, value, e.span);
         }
-        let tag = to.clone().skip(tag_offset(self.db, e.ty));
         match &e.kind {
-            ExprKind::None => self.out.push(set_tag(tag, false, e.span)),
+            ExprKind::None => self.out.push(set_tag(to, false, e.span)),
             ExprKind::Wrap(inner) => {
-                self.into(inner, to);
+                let value = value_offset(self.db, e.ty);
+                self.into(inner, to.clone().skip(value));
                 self.out.push(match e.ty {
                     Ty::Union(of) => {
                         let mut all = of.all(self.db).iter();
                         let class = all.position(|ty| *ty == inner.ty);
                         let class = class.expect("the checker found it there");
-                        Stmt::Set(tag, Expr::new(TAG, M::Int(class as i128)), e.span)
+                        Stmt::Set(to, Expr::new(TAG, M::Int(class as i128)), e.span)
                     }
-                    _ => set_tag(tag, true, e.span),
+                    _ => set_tag(to, true, e.span),
                 });
             }
             ExprKind::Member(number) => {
@@ -287,14 +281,15 @@ impl<'db> Lower<'_, 'db> {
                 });
                 let any = is_it.reduce(|a, b| Expr::bool(M::If(Box::new([a, bool(true), b]))));
                 let repr = self.scalar_of(Ty::Enum(def));
+                let value = value_offset(self.db, e.ty);
                 let member = Expr::new(repr, M::Convert(Box::new(number.clone())));
                 self.out.push(Stmt::If {
                     test: any.unwrap_or_else(|| bool(false)),
                     then: vec![
-                        Stmt::Set(to, member, e.span),
-                        set_tag(tag.clone(), true, e.span),
+                        Stmt::Set(to.clone().skip(value), member, e.span),
+                        set_tag(to.clone(), true, e.span),
                     ],
-                    or_else: vec![set_tag(tag, false, e.span)],
+                    or_else: vec![set_tag(to, false, e.span)],
                 });
             }
             ExprKind::Make(fields) => {
@@ -438,15 +433,16 @@ impl<'db> Lower<'_, 'db> {
             Some(pointer) => Place::local(pointer),
             None => self.place(from),
         };
-        let tag = to.clone().skip(tag_offset(self.db, from.ty));
-        let copy = self.copied(place, to, ty, takes, span);
         let Some(pointer) = pointer else {
+            let copy = self.copied(place, to, ty, takes, span);
             return self.out.push(copy);
         };
+        let value = to.clone().skip(value_offset(self.db, from.ty));
+        let copy = self.copied(place, value, ty, takes, span);
         self.out.push(Stmt::If {
             test: Expr::bool(M::NotNull(pointer)),
-            then: vec![copy, set_tag(tag.clone(), true, span)],
-            or_else: vec![set_tag(tag, false, span)],
+            then: vec![copy, set_tag(to.clone(), true, span)],
+            or_else: vec![set_tag(to, false, span)],
         });
     }
 }

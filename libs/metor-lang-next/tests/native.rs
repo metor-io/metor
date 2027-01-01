@@ -2,8 +2,8 @@
 //!
 //! What programs do is compared with WASM by every test that has a `Program`.
 
-use metor_lang_next::native::{Context, Trap};
-use metor_lang_next::{Compiler, Jit, NativeError};
+use metor_lang_next::{Compiler, Context, Jit, NativeError, Trap};
+use metor_lang_std::Optional;
 
 const STACK: usize = 64 * 1024;
 
@@ -66,13 +66,6 @@ struct Point {
 }
 
 #[repr(C)]
-#[derive(Debug, PartialEq)]
-struct MaybePoint {
-    value: Point,
-    is_there: bool,
-}
-
-#[repr(C)]
 struct Ints {
     address: u64,
     len: u32,
@@ -96,7 +89,7 @@ extern "C" fn is_low(a: i8) -> bool {
     a < 0
 }
 
-unsafe extern "C" fn half(out: *mut MaybePoint, p: &Point, xs: &Ints) {
+unsafe extern "C" fn half(out: *mut Optional<Point>, p: &Point, xs: &Ints) {
     let from = std::ptr::with_exposed_provenance::<i32>(xs.address as usize);
     // SAFETY: the program passes a view of what is there.
     let xs = unsafe { std::slice::from_raw_parts(from, xs.len as usize) };
@@ -104,9 +97,12 @@ unsafe extern "C" fn half(out: *mut MaybePoint, p: &Point, xs: &Ints) {
         x: xs.iter().sum(),
         y: p.y / 2.0,
     };
-    let is_there = p.x > 0;
+    let result = match p.x > 0 {
+        true => Optional::Some(value),
+        false => Optional::None,
+    };
     // SAFETY: there is room for the result.
-    unsafe { out.write(MaybePoint { value, is_there }) };
+    unsafe { out.write(result) };
 }
 
 fn provide(name: &str) -> Option<usize> {
@@ -159,16 +155,10 @@ fn scalars_cross_as_in_c() {
 fn values_cross_as_in_c() {
     for jit in both() {
         let (mut p, xs) = (Point { x: 3, y: 5.0 }, [10, 20, 30]);
-        let mut out = MaybePoint {
-            value: Point { x: 0, y: 0.0 },
-            is_there: false,
-        };
-        let called =
-            call!(jit.halves(&mut out => &mut MaybePoint, &p => &Point, &Ints::new(&xs) => &Ints));
+        let mut out = Optional::None;
+        let called = call!(jit.halves(&mut out => &mut Optional<Point>, &p => &Point, &Ints::new(&xs) => &Ints));
         assert_eq!(called, Ok(()));
-        let value = Point { x: 50, y: 2.5 };
-        let is_there = true;
-        assert_eq!(out, MaybePoint { value, is_there });
+        assert_eq!(out, Optional::Some(Point { x: 50, y: 2.5 }));
 
         let by = 1.5;
         let called = call!(jit.grow(&mut p => &mut Point, Some(&by) => Option<&f64>));

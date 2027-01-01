@@ -52,7 +52,7 @@ It is what functions of the language use between themselves, and what a host use
 | A scalar | The scalar |
 | Anything else, `ref[T]` and `mut[T]` | A pointer |
 | `-> T`, not a scalar | A pointer `out`, which is first |
-| `-> T \| None` | The same, to `struct { T value; bool is_there; }` |
+| `-> T \| None` | The same, to `struct { bool is_there; T value; }`, which is a Rust `enum` with `#[repr(C, u8)]`. `metor_lang_std::Optional` is one |
 | `N: u32`, `Up: bool` | The scalar, after the other arguments, in order |
 | `T: (f32, f64)` | A function for each, as in `nox_inverse_f32` and `nox_inverse_f64` |
 

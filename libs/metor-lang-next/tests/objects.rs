@@ -66,7 +66,7 @@ const MAIN: &str = r#"
 
 typedef struct { uintptr_t stack_limit; } Context;
 typedef struct { int8_t x; double y; } Point;
-typedef struct { Point value; bool is_there; } Point_option;
+typedef struct { bool is_there; Point value; } Point_option;
 typedef struct { uint64_t address; uint32_t len; } Slice;
 typedef struct { uint32_t times; } grow_defaults_t;
 

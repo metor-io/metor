@@ -11,10 +11,11 @@ description = "The rewrite of metor-lang, which will replace it"
 # Runs programs in an interpreter, to look for the compiler's own mistakes.
 verify = []
 # Compiles to machine code too. It needs LLVM 21, which `nix develop .#native` has.
-native = ["dep:inkwell"]
+native = ["dep:inkwell", "dep:metor-lang-std"]
 
 [dependencies]
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-arm", "target-x86"], optional = true }
+metor-lang-std = { workspace = true, optional = true }
 miette = { version = "7.2", default-features = false }
 # Pinned exactly: ruff's parser crates do not promise API stability.
 ruff_python_ast = "=0.0.8"
@@ -34,7 +35,7 @@ libm = "0.2.16"
 miette = { version = "7.2", features = ["fancy-no-backtrace"] }
 # What this has to match, until it replaces it.
 metor-lang = { path = "../metor-lang" }
-metor-lang-std = { workspace = true, features = ["wasmi"] }
+metor-lang-std = { workspace = true, features = ["matrix", "wasmi"] }
 nox = { workspace = true }
 wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] }
 

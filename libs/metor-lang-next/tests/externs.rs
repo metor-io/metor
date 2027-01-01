@@ -131,10 +131,10 @@ fn externs(linker: &mut Linker<()>, mut store: &mut Store<()>, memory: Memory) {
     };
     let half = move |mut caller: Caller<'_, ()>, out: u32, p: u32| {
         let (x, y) = point(&caller, p);
+        write(memory, &mut caller, out, &[u8::from(x % 2 == 0)]);
         if x % 2 == 0 {
-            set_point(&mut caller, out, x / 2, y / 2);
+            set_point(&mut caller, out + 8, x / 2, y / 2);
         }
-        write(memory, &mut caller, out + 16, &[u8::from(x % 2 == 0)]);
     };
     let bump = move |mut caller: Caller<'_, ()>, n: u32, p: u32, by: i32| {
         let changed = int(memory, &caller, n) + by;

@@ -13,11 +13,14 @@ use core::slice::{from_raw_parts, from_raw_parts_mut};
 
 use self::text::{Format, Style, Text};
 
+#[cfg(feature = "matrix")]
 pub mod matrix;
+mod native;
 mod text;
 #[cfg(feature = "wasmi")]
 mod wasmi;
 
+pub use self::native::{Context, Optional, Trap};
 #[cfg(feature = "wasmi")]
 pub use self::wasmi::{Level, Line, add_log_to_linker, add_to_linker};
 
@@ -26,10 +29,12 @@ pub use self::wasmi::{Level, Line, add_log_to_linker, add_to_linker};
 #[must_use]
 pub fn address(name: &str) -> Option<usize> {
     let found = math_address(name)
-        .or_else(|| product_address(name))
-        .or_else(|| square_address(name))
         .or_else(|| format_address(name))
         .or_else(|| parse_address(name));
+    #[cfg(feature = "matrix")]
+    let found = found
+        .or_else(|| product_address(name))
+        .or_else(|| square_address(name));
     let text = (name == "metor_format_text").then_some(metor_format_text as *const ());
     found.or(text).map(|address| address.expose_provenance())
 }
@@ -101,6 +106,7 @@ math! {
     f32: metor_copysign_f32(x, sign) = copysignf;
 }
 
+#[cfg(feature = "matrix")]
 /// Makes C functions of [`matrix::matmul`], for numbers of each type.
 macro_rules! products {
     ($($ty:ident: $matmul:ident;)*) => {
@@ -154,6 +160,7 @@ macro_rules! products {
     };
 }
 
+#[cfg(feature = "matrix")]
 products! {
     i8: nox_matmul_i8;
     i16: nox_matmul_i16;
@@ -167,25 +174,25 @@ products! {
     f64: nox_matmul_f64;
 }
 
+#[cfg(feature = "matrix")]
 /// Makes C functions of those that find a square matrix for another, if there is one.
 macro_rules! squares {
     ($($ty:ident: $name:ident = $of:ident;)*) => {
         $(
-            /// Writes the result for an `n x n` matrix to `out`, and after it a `bool`
-            /// that says whether there is one.
+            /// Writes the result for an `n x n` matrix to `out`, as an [`Optional`].
             ///
             /// # Safety
             ///
-            /// Each pointer is aligned and has room for its matrix, and `out` for the
-            /// `bool` too. `from` is set, and `out` does not overlap with it.
+            /// Each pointer is aligned and has room for its matrix, and `out` for one
+            /// more number. `from` is set, and `out` does not overlap with it.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn $name(out: *mut $ty, from: *const $ty, n: u32) {
                 let n = n as usize;
                 // SAFETY: the caller says so.
-                let (found, from) = unsafe { (room(out, n * n), from_raw_parts(from, n * n)) };
+                let (found, from) = unsafe { (room(out.add(1), n * n), from_raw_parts(from, n * n)) };
                 let is_there = matrix::$of(found, from, n);
-                // SAFETY: this is right after the matrix, where there is room for it.
-                unsafe { out.add(n * n).cast::<bool>().write(is_there) };
+                // SAFETY: this is before the matrix, where there is room for a number.
+                unsafe { out.cast::<bool>().write(is_there) };
             }
         )*
 
@@ -209,6 +216,7 @@ macro_rules! squares {
     };
 }
 
+#[cfg(feature = "matrix")]
 squares! {
     f32: nox_inverse_f32 = inverse;
     f64: nox_inverse_f64 = inverse;
@@ -281,22 +289,17 @@ formats! {
 macro_rules! parses {
     ($($ty:ident: $name:ident;)*) => {
         $(
-            /// Reads all of `text` as a number, as Rust's `parse` does. Writes it to `out`,
-            /// and after it a `bool` that says whether it is one.
+            /// Reads all of `text` as a number, if it is one, as Rust's `parse` does.
             ///
             /// # Safety
             ///
-            /// `out` is aligned and has room for both. `text` views bytes that are set.
+            /// `out` is aligned and has room. `text` views bytes that are set.
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name(out: *mut $ty, text: &Slice) {
+            pub unsafe extern "C" fn $name(out: *mut Optional<$ty>, text: &Slice) {
                 // SAFETY: the caller says so.
                 let text = unsafe { text.text() };
-                let found = text.parse::<$ty>().ok();
-                // SAFETY: the caller says that there is room for both.
-                unsafe {
-                    out.write(found.unwrap_or_default());
-                    out.add(1).cast::<bool>().write(found.is_some());
-                }
+                // SAFETY: the caller says that there is room.
+                unsafe { out.write(text.parse().ok().into()) };
             }
         )*
 
@@ -391,8 +394,8 @@ unsafe fn rest<'a>(out: *mut u8, len: u32, size: u32) -> Text<'a> {
 ///
 /// # Safety
 ///
-/// `at` is aligned, has room for them, and nothing else uses it.
-unsafe fn room<'a, T: nox::Field>(at: *mut T, len: usize) -> &'a mut [T] {
+/// `T` is a number. `at` is aligned, has room for them, and nothing else uses it.
+unsafe fn room<'a, T: Copy + Default>(at: *mut T, len: usize) -> &'a mut [T] {
     // SAFETY: the caller says so, and zeros are a number.
     unsafe {
         at.write_bytes(0, len);
@@ -407,29 +410,18 @@ mod tests {
     /// As compiled code calls them.
     #[test]
     fn c_functions_work() {
-        #[repr(C)]
-        struct Found {
-            value: [f64; 4],
-            is_there: bool,
-        }
-        let mut found = Found {
-            value: [9.0; 4],
-            is_there: false,
-        };
-        let out: *mut Found = &mut found;
+        let mut found = Optional::Some([9.0; 4]);
+        let out: *mut Optional<[f64; 4]> = &mut found;
         let m = [4.0, 0.0, 0.0, 16.0];
         let mut product = [9.0; 2];
         // SAFETY: each has room for what it is said to have.
         unsafe {
             nox_inverse_f64(out.cast(), m.as_ptr(), 2);
-            assert_eq!(
-                (found.value, found.is_there),
-                ([0.25, 0.0, 0.0, 0.0625], true)
-            );
+            assert_eq!(found, Optional::Some([0.25, 0.0, 0.0, 0.0625]));
             nox_cholesky_f64(out.cast(), m.as_ptr(), 2);
-            assert_eq!((found.value, found.is_there), ([2.0, 0.0, 0.0, 4.0], true));
+            assert_eq!(found, Optional::Some([2.0, 0.0, 0.0, 4.0]));
             nox_inverse_f64(out.cast(), [0.0; 4].as_ptr(), 2);
-            assert!(!found.is_there);
+            assert_eq!(found, Optional::None);
             nox_matmul_f64(
                 product.as_mut_ptr(),
                 m.as_ptr(),
@@ -452,21 +444,15 @@ mod tests {
             assert!(!metor_format_text(text.as_mut_ptr(), &mut len, &more, 0, 9));
         }
         assert_eq!((&text, len), (b"x = 1.5! ", 9));
-        let mut read = Found {
-            value: [9.0; 4],
-            is_there: false,
-        };
+        let mut read = Optional::None;
         let digits = b"-2.5e1";
         let digits = Slice {
             address: digits.as_ptr().expose_provenance() as u64,
             len: digits.len() as u32,
         };
-        // SAFETY: a `bool` fits after the first number.
-        unsafe {
-            metor_parse_f64(read.value.as_mut_ptr(), &digits);
-            assert!(read.value.as_ptr().add(1).cast::<bool>().read());
-        }
-        assert_eq!(read.value[0], -25.0);
+        // SAFETY: there is room, and `digits` views what is there.
+        unsafe { metor_parse_f64(&mut read, &digits) };
+        assert_eq!(read, Optional::Some(-25.0));
         assert_eq!(metor_atan2_f64(1.0, 0.0), std::f64::consts::FRAC_PI_2);
     }
 }

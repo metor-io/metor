@@ -427,9 +427,9 @@ fn no_contents<'db>(_: &'db dyn Database, _: salsa::Id, _: Instance<'db>) -> Vec
     Vec::new()
 }
 
-/// How much memory a value takes. An optional one is what is in it, and then a
-/// byte that is 1 if it is there. So the address of one is also the address of
-/// what is in it. A union is the same, but the byte says which class it is.
+/// How much memory a value takes. An optional one is a byte that is 1 if the value is
+/// there, and then the value. A union is the same, but the byte says which class it is.
+/// Rust lays out an `enum` like that if it is `#[repr(C, u8)]`.
 pub(crate) fn size<'db>(db: &'db dyn Database, ty: Ty<'db>) -> Size {
     const TAG: Size = Size { size: 1, align: 1 };
     let bytes = match ty {
@@ -459,17 +459,16 @@ pub(crate) fn size<'db>(db: &'db dyn Database, ty: Ty<'db>) -> Size {
             };
         }
         Ty::Option(_) | Ty::Union(_) => {
-            let inside = Size {
-                size: tag_offset(db, ty),
-                align: match ty {
-                    Ty::Union(of) => {
-                        let all = of.all(db).iter().map(|ty| size(db, *ty).align);
-                        all.max().unwrap_or(1)
-                    }
-                    ty => size(db, ty.payload(db)).align,
-                },
+            let all = match ty {
+                Ty::Union(of) => of.all(db).to_vec(),
+                ty => vec![ty.payload(db)],
             };
-            return inside.then(TAG).1.padded();
+            let inside = all.iter().map(|ty| size(db, *ty));
+            let inside = inside.fold(Size::ZERO, |a, b| Size {
+                size: a.size.max(b.size),
+                align: a.align.max(b.align),
+            });
+            return TAG.then(inside).1.padded();
         }
     };
     Size {
@@ -478,13 +477,7 @@ pub(crate) fn size<'db>(db: &'db dyn Database, ty: Ty<'db>) -> Size {
     }
 }
 
-/// Where the byte is that says what is in an optional or a union.
-pub(crate) fn tag_offset<'db>(db: &'db dyn Database, ty: Ty<'db>) -> u32 {
-    match ty {
-        Ty::Union(of) => {
-            let all = of.all(db).iter().map(|ty| size(db, *ty).size);
-            all.max().unwrap_or(0)
-        }
-        ty => size(db, ty.payload(db)).size,
-    }
+/// Where the value is in an optional or a union.
+pub(crate) fn value_offset<'db>(db: &'db dyn Database, ty: Ty<'db>) -> u32 {
+    size(db, ty).align
 }

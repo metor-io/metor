@@ -3,7 +3,7 @@
 //! A local is a slot on the stack, which LLVM turns into a register if it can. Memory is
 //! laid out as in WASM, and each scalar in it is aligned.
 //!
-//! A function takes a [`Context`](crate::native::Context), then where a scalar result
+//! A function takes a [`Context`](metor_lang_std::Context), then where a scalar result
 //! goes, and then its parameters. It returns 0, or why it stopped, which each caller
 //! returns too, because a machine's own trap would end the process.
 //!

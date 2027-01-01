@@ -1,4 +1,4 @@
-//! What machine code and whoever calls it share. This needs no LLVM.
+//! What machine code and whoever calls it share.
 //!
 //! An export is a C function that takes a [`Context`], where its result goes if it has
 //! one, and its arguments. It returns 0, or the number of a [`Trap`].
@@ -20,7 +20,7 @@ impl Context {
     #[must_use]
     pub fn new(stack: usize) -> Self {
         let here = 0_u8;
-        let here = std::ptr::from_ref(&here).addr();
+        let here = core::ptr::from_ref(&here).addr();
         Context {
             stack_limit: here.saturating_sub(stack),
         }
@@ -58,8 +58,8 @@ impl Trap {
     }
 }
 
-impl std::fmt::Display for Trap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Trap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Trap::OutOfRange => "an index or a length is out of range",
             Trap::DividedByZero => "an integer is divided by zero",
@@ -68,4 +68,31 @@ impl std::fmt::Display for Trap {
     }
 }
 
-impl std::error::Error for Trap {}
+impl core::error::Error for Trap {}
+
+/// A `T | None` in a program, whose layout Rust leaves open for its own [`Option`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C, u8)]
+pub enum Optional<T> {
+    #[default]
+    None,
+    Some(T),
+}
+
+impl<T> From<Option<T>> for Optional<T> {
+    fn from(value: Option<T>) -> Self {
+        match value {
+            None => Optional::None,
+            Some(value) => Optional::Some(value),
+        }
+    }
+}
+
+impl<T> From<Optional<T>> for Option<T> {
+    fn from(value: Optional<T>) -> Self {
+        match value {
+            Optional::None => None,
+            Optional::Some(value) => Some(value),
+        }
+    }
+}

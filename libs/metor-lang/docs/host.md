@@ -228,10 +228,10 @@ pub enum Kind {
     Class { class: Option<Class>, fields: Vec<Field> },
     Array { element: TypeId, len: u32 },
     Slice { element: TypeId },
-    /// The value, then at `tag` a byte that is 1 if it is there.
-    Option { inside: TypeId, tag: u32 },
-    /// The value, then at `tag` a byte that says which member it is.
-    Union { members: Vec<TypeId>, tag: u32 },
+    /// A byte that is 1 if the value is there. The value is at the type's `align`.
+    Option { inside: TypeId },
+    /// A byte that says which member it is, and the value in the same place.
+    Union { members: Vec<TypeId> },
 }
 
 /// What a host needs to recognise a class.

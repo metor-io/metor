@@ -1,7 +1,7 @@
 //! Runs machine code, which has to do what WASM does.
 
-use metor_lang_next::native::{Context, Trap};
 use metor_lang_next::{Compiler, Jit};
+use metor_lang_next::{Context, Trap};
 
 /// How much of the stack a program can use.
 const STACK: usize = 256 * 1024;

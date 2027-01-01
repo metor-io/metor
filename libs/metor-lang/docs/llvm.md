@@ -23,7 +23,7 @@ MIR ─► inline, unroll ─┬─► wasm ─► link ─► Module
 | `llvm/number.rs` | Arithmetic, comparisons, and conversions |
 | `llvm/jit.rs` | Loads it into this process |
 | `llvm/object.rs` | Which machines there are, and makes an object file for one |
-| `native.rs` | The `Context`, and why a call can stop. It needs no LLVM, so a host without it has this too |
+| `metor-lang-std/src/native.rs` | The `Context`, why a call can stop, and `Optional`. A program that links an object needs these, and no compiler |
 
 All of it is behind the feature `native`, which the panel never turns on. It reads the same MIR as `wasm`, after the same inliner. It is about 1,040 lines, and the goal is 1,200 with the ABI, against 1,330 in the original.
 
@@ -114,7 +114,7 @@ In wasmi this costs 2 to 5 ns more for each division by a variable, and about th
 
 Each function of an object has its own section, so the linker drops what nothing calls.
 
-**Firmware links today.** In a trial, bare-metal Rust for a Cortex-M4F called a program with an f-string. All of it was 8.6 KB, with the formatting of numbers. It has not run on a chip. `metor-lang-std` uses `alloc` through nox, though, so the firmware had to have an allocator, if only one that always fails. A feature for the matrix functions would remove that.
+**Firmware links today.** In a trial, bare-metal Rust for a Cortex-M4F called a program with an f-string. All of it was 8.6 KB, with the formatting of numbers. It has not run on a chip. Only the matrix functions of `metor-lang-std` need an allocator, for large ones, so they are behind its feature `matrix`.
 
 ## How fast it is
 

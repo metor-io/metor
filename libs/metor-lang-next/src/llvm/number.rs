@@ -6,8 +6,8 @@ use inkwell::{FloatPredicate, IntPredicate};
 use super::Result;
 use super::emit::Emitter;
 use crate::mir::{CompareOp, Op, Scalar};
-use crate::native::Trap;
 use crate::types::Int;
+use metor_lang_std::Trap;
 
 impl<'ctx> Emitter<'_, 'ctx, '_> {
     pub(super) fn float_op(

@@ -172,15 +172,15 @@ pub(crate) fn square<T: 'static, N: Number>(
     let run = move |mut caller: Caller<'_, T>, out: u32, from: u32, n: u32| {
         let bytes = memory.data_mut(&mut caller);
         let from = part::<N>(bytes, from, [n, n], 0)?;
-        // After the matrix is a `bool`.
+        // Before the matrix is a `bool`, which takes as much room as a number.
         let out = part::<N>(bytes, out, [n, n], 1)?;
         let len = from.len() / size_of::<N>();
         inplace_or_alloc_array(len, |result: UninitializedSliceMemoryGuard<'_, N>| {
             let mut result = result.slice(..len).init(|_| N::new_zeroed());
             let is_there = find(&mut result, &numbers(&bytes[from]), n as usize);
-            let (out, last) = bytes[out].split_at_mut(result.as_bytes().len());
+            let (first, out) = bytes[out].split_at_mut(size_of::<N>());
             out.copy_from_slice(result.as_bytes());
-            last[0] = is_there.into();
+            first[0] = is_there.into();
         });
         Ok::<_, Error>(())
     };
@@ -210,11 +210,11 @@ pub(crate) fn parse<T: 'static, N: Number + FromStr>(
     let run = move |mut caller: Caller<'_, T>, out: u32, text: u32| {
         let bytes = memory.data_mut(&mut caller);
         let found = view(bytes, text)?.parse::<N>().ok();
-        // After the number is a `bool`.
+        // Before the number is a `bool`, which takes as much room.
         let out = part::<N>(bytes, out, [1, 1], 1)?;
-        let (number, last) = bytes[out].split_at_mut(size_of::<N>());
+        let (first, number) = bytes[out].split_at_mut(size_of::<N>());
         number.copy_from_slice(found.unwrap_or_else(N::new_zeroed).as_bytes());
-        last[0] = found.is_some().into();
+        first[0] = found.is_some().into();
         Ok::<_, Error>(())
     };
     Func::wrap(store, run)
@@ -257,11 +257,11 @@ fn read<N: Number>(bytes: &[u8]) -> N {
     N::read_from_bytes(bytes).expect("it has this size")
 }
 
-/// Where the bytes of a matrix at `at` are, and `more` after it.
+/// Where the bytes of a matrix at `at` are, and of `more` numbers.
 fn part<N>(bytes: &[u8], at: u32, shape: [u32; 2], more: usize) -> Result<Range<usize>, Error> {
     let [rows, cols] = shape.map(|size| size as usize);
-    let len = rows.checked_mul(cols);
-    let len = len.and_then(|len| len.checked_mul(size_of::<N>())?.checked_add(more));
+    let len = rows.checked_mul(cols).and_then(|len| len.checked_add(more));
+    let len = len.and_then(|len| len.checked_mul(size_of::<N>()));
     let start = at as usize;
     let end = len.and_then(|len| start.checked_add(len));
     let end = end.filter(|end| *end <= bytes.len());
@@ -306,8 +306,8 @@ mod tests {
         let outside = Err(Some(TrapCode::MemoryOutOfBounds));
         let huge = 1 << 31;
         for (name, args, expected) in [
-            ("nox_inverse_f64", vec![END - 9, 0, 1], Ok(())),
-            ("nox_inverse_f64", vec![END - 8, 0, 1], outside),
+            ("nox_inverse_f64", vec![END - 16, 0, 1], Ok(())),
+            ("nox_inverse_f64", vec![END - 15, 0, 1], outside),
             ("nox_inverse_f64", vec![0, END - 8, 1], Ok(())),
             ("nox_inverse_f64", vec![0, END - 7, 1], outside),
             ("nox_inverse_f64", vec![u32::MAX, 0, 1], outside),

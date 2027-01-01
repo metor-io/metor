@@ -10,7 +10,7 @@ use super::{Machine, NativeError, Result, build, llvm, optimize};
 use crate::describe::describe;
 use crate::host::Entry;
 use crate::manifest::Manifest;
-use crate::native::{self, Trap};
+use metor_lang_std::Trap;
 
 /// Machine code that is loaded into this process.
 #[derive(Debug)]
@@ -46,11 +46,12 @@ impl Jit {
     pub unsafe fn call(
         &self,
         name: &str,
-        context: &native::Context,
+        context: &metor_lang_std::Context,
         out: *mut u8,
         args: &[*const u8],
     ) -> std::result::Result<(), Trap> {
-        type Call = unsafe extern "C" fn(&native::Context, *mut u8, *const *const u8) -> i32;
+        type Call =
+            unsafe extern "C" fn(&metor_lang_std::Context, *mut u8, *const *const u8) -> i32;
         let address = self.address(&format!("{name}_call"));
         let address = address.expect("there is such an export");
         let address = std::ptr::with_exposed_provenance::<()>(address);

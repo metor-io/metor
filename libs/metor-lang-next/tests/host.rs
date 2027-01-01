@@ -308,11 +308,11 @@ fn a_system_runs() {
         left.result.expect_err("it is no scalar")
     };
     // Where the byte is that says whether there is a command.
-    assert_eq!(step(Pass::Null)[16], 0);
-    assert_eq!(step(Pass::Bytes(vec![0]))[16], 0);
+    assert_eq!(step(Pass::Null)[0], 0);
+    assert_eq!(step(Pass::Bytes(vec![0]))[0], 0);
     let command = step(Pass::Bytes(vec![4]));
-    assert_eq!(command[..8], bytes![4f64]);
-    assert_eq!((command[8], command[16]), (7, 1));
+    assert_eq!(command[8..16], bytes![4f64]);
+    assert_eq!((command[16], command[0]), (7, 1));
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn the_manifest_describes_a_system() {
         [("k", 0, "f64", true), ("limit", 8, "i16", true)]
     );
     let returns = ty(detumble.returns.expect("it returns something"));
-    let Kind::Option { inside, tag: 16 } = returns.kind else {
+    let Kind::Option { inside } = returns.kind else {
         panic!("{returns:?}");
     };
     assert_eq!(
@@ -445,9 +445,9 @@ fn values_of_every_kind_cross() {
         Some(left.result.expect_err("it is no scalar"))
     };
     let picked = pick(2, 1).expect("no trap");
-    assert_eq!((&picked[..2], picked[8]), (&bytes![30u16][..], 0));
+    assert_eq!((&picked[8..10], picked[0]), (&bytes![30u16][..], 0));
     let picked = pick(1, 20).expect("no trap");
-    assert_eq!((&picked[..8], picked[8]), (&bytes![3f64][..], 1));
+    assert_eq!((&picked[8..], picked[0]), (&bytes![3f64][..], 1));
     assert_eq!(pick(3, 1), None);
 
     let args = [
@@ -470,7 +470,7 @@ fn values_of_every_kind_cross() {
         let ty = both.function("fill").params[0].ty;
         vec![0; both.module.manifest.ty(ty).size as usize]
     };
-    let some = [bytes![9u16], vec![1, 0]].concat();
+    let some = [vec![1, 0], bytes![9u16]].concat();
     for (maybe, fits) in [(none.clone(), 1), (some, 1), (none, 0)] {
         let args = [
             Pass::Bytes(list),
@@ -542,18 +542,18 @@ fn bytes_are_checked() {
     assert!(!valid("tuple[bool, i32]", &[9, 0, 0, 0, 0, 0, 0, 0]));
     assert!(valid("Array[bool, Literal[2]]", &[1, 0]));
     assert!(!valid("Array[bool, Literal[2]]", &[1, 2]));
-    assert!(valid("A | None", &[9, 9, 0, 9]) && !valid("A | None", &[9, 9, 2, 0]));
+    assert!(valid("A | None", &[0, 9, 9, 9]) && !valid("A | None", &[2, 9, 0, 0]));
     let mut either = vec![9; 16];
     for (tag, is_valid) in [(0, true), (1, true), (2, false)] {
-        either[8] = tag;
+        either[0] = tag;
         assert_eq!(valid("A | B", &either), is_valid);
     }
     let both = Both::new(DETUMBLE);
     let mode = both.function("detumble").params[2].ty;
     for (value, is_valid) in [(0, true), (4, true), (1, false)] {
-        assert_eq!(both.module.manifest.is_valid(mode, &[value, 1]), is_valid);
+        assert_eq!(both.module.manifest.is_valid(mode, &[1, value]), is_valid);
         // Nothing reads what is not there.
-        assert!(both.module.manifest.is_valid(mode, &[value, 0]));
+        assert!(both.module.manifest.is_valid(mode, &[0, value]));
     }
 }
 
