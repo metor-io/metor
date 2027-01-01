@@ -120,7 +120,7 @@ This leaves out most of what a `Real` has. `curve` is checked once, for any `T: 
 
 Only units need more, which is `Metre + M` in a type.
 
-`Real` takes plain numbers as `f64`. An `f32` is one too, and rounds them. It has no comparisons yet, as no class can have a `<`. `sin(x)` takes 2 ns more in wasmi than a call of the C function, as the inliner leaves a few copies of `x`.
+`Real` takes plain numbers as `f64`. An `f32` is one too, and rounds them. It has no comparisons yet, as no class can have a `<`. `curve` takes 2 ns more in wasmi than the same on an `f64` with a call of the C function.
 
 **Cost.** Two operations on a `Checked[f64]` in a loop take 25 ns in wasmi, 17 ns if source writes out what `__apply__` does, and 8 ns with two variables in place of the class. A class is always in memory, so adding numbers that have a unit takes 11 ns in wasmi, and 4 ns without. LLVM should remove that, which is not measured. For WASM, small `Copy` classes would have to be in local variables.
 

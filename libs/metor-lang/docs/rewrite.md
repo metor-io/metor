@@ -631,7 +631,8 @@ lower → MIR → flow → inline ─┬─► WASM
 
 - **It is after the borrow checker**, so it changes neither which programs are right nor what the errors say.
 - **A function is put in place** if it has at most 80 statements and expressions, returns only at its end, and calls nothing that stays a call. So none that can lead back to itself is. There is no `@inline` until something needs it.
-- **Pointers are not copied.** A call has a fresh pointer for each argument in memory, and for a result that is lent. The body uses those. Scalar arguments are set first, in order.
+- **Pointers are not copied.** A call has a fresh pointer for each argument in memory, and for a result that is lent. The body uses those.
+- **Nor are numbers, where they can stay.** If the body never sets a parameter, it reads the variable that was passed. Its result goes straight to the variable of the caller, unless that is an argument too. All other scalar arguments are set first, in order.
 - **Bodies share their locals.** Only one of them runs at a time, so two calls of the same function need room for one. If the frame would still be too large for the stack, the WASM backend compiles the function as it was, with its calls.
 - **A caller depends on a small body.** Editing one compiles its callers again, but does not check them again. Editing a large one changes no caller.
 - **The interpreter runs each call twice**, with and without this, and the results have to be the same.

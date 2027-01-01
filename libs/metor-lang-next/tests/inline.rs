@@ -419,3 +419,85 @@ def g(n: i32) -> i32:
     assert_eq!(program.int("g", &[1]), 2_302);
     assert_eq!(program.int("g", &[0]), 2_201);
 }
+
+/// A number that is passed on needs no copy, unless one of the two changes.
+#[test]
+fn numbers_are_copied_where_that_matters() {
+    let mut program = Program::new(
+        "
+def add(a: i64, b: i64) -> i64:
+    return a + b
+
+def halved(x: i64, y: i64) -> i64:
+    # The result is ready before the last use of `y`.
+    r = x // 2
+    r = r + y
+    return r
+
+def changes(x: i64) -> i64:
+    x += 1
+    x *= 2
+    return x
+
+def same(x: i64) -> i64:
+    return x
+
+def pick(x: i64) -> i64:
+    r = 0
+    if x > 2:
+        r = x * 10
+    return r + x - x
+
+def lent(x: mut[i64], y: i64) -> i64:
+    x += y
+    r = x
+    x += y
+    return r
+
+def f(m: i32) -> i64:
+    n = i64(m)
+    x = n
+    kept = x
+    y = changes(x)
+    x = add(x, x)
+    x = halved(x, x)
+    x = halved(n, x)
+    same(x)
+    z = same(x)
+    z += 1
+    for i in range(3):
+        x = pick(x) + i64(i)
+        x = lent(x, x)
+    return x * 1000000 + y * 10000 + z * 100 + kept
+
+def through(x: mut[i64]) -> i64:
+    a = add(x, 1)
+    x = add(x, x)
+    x = halved(x, x)
+    b = lent(x, x)
+    return a * 10000 + b * 100 + x
+
+def g(m: i32) -> i64:
+    x = i64(m)
+    return through(x) * 100 + x
+",
+    );
+    let halved = |x: i64, y: i64| x / 2 + y;
+    let n = 5;
+    let mut x = halved(n, halved(2 * n, 2 * n));
+    let z = x + 1;
+    for i in 0..3 {
+        x = if x > 2 { x * 10 } else { 0 } + i;
+        // `lent` gets `x` as it is before the call, and the call then sets it.
+        x += x;
+    }
+    assert_eq!(
+        program.int("f", &[n as i32]),
+        x * 1_000_000 + 12 * 10_000 + z * 100 + n
+    );
+    // `x` is 10, then 15, and then 30, which `lent` returns before it is 45.
+    assert_eq!(
+        program.int("g", &[5]),
+        (6 * 10_000 + 30 * 100 + 45) * 100 + 45
+    );
+}

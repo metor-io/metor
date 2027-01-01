@@ -181,19 +181,28 @@ impl<'db> Inliner<'db> {
             Some(Stmt::Return(Some(value), _)) => pointer(value),
             _ => None,
         };
+        let result = match function.body.last() {
+            Some(Stmt::Return(Some(value), _)) => register(value, &function.locals),
+            _ => None,
+        };
+        // An argument would change too early if the result goes there.
+        let mut read = args.iter().map(|arg| register(arg, &self.locals));
+        let result = result.filter(|_| !read.any(|arg| arg == to));
         // Which local of this function each of the other's is.
         let mut locals = Vec::with_capacity(function.locals.len());
         for (i, local) in function.locals.iter().enumerate() {
             // A call has pointers of its own, for its arguments and for a result that
-            // is lent. So those can stand for the other's.
+            // is lent. So those can stand for the other's. So can a register that the
+            // other only reads, and the one that its result goes in.
             let same = match args.get(i) {
-                Some(arg) => pointer(arg),
-                None => to.filter(|_| lent == Some(i)),
+                Some(arg) => pointer(arg)
+                    .or_else(|| register(arg, &self.locals).filter(|_| !sets(&function.body, i))),
+                None => to.filter(|_| lent == Some(i) || result == Some(i)),
             };
             locals.push(same.unwrap_or_else(|| self.share(local, &locals)));
         }
         for (arg, local) in args.iter().zip(&locals) {
-            if !arg.is_pointer() {
+            if !arg.is_pointer() && register(arg, &self.locals) != Some(*local) {
                 let to = Place::local(*local);
                 out.push(Stmt::Set(to, arg.clone(), Span::default()));
             }
@@ -203,7 +212,9 @@ impl<'db> Inliner<'db> {
         renumber(&mut body, &locals);
         let end = body.pop_if(|stmt| matches!(stmt, Stmt::Return(..)));
         out.append(&mut body);
-        if let (Some(Stmt::Return(Some(value), span)), Some(to), None) = (end, to, lent) {
+        if let (Some(Stmt::Return(Some(value), span)), Some(to), None) = (end, to, lent)
+            && register(&value, &self.locals) != Some(to)
+        {
             out.push(Stmt::Set(Place::local(to), value, span));
         }
     }
@@ -231,6 +242,25 @@ fn pointer(e: &Expr<'_>) -> Option<LocalId> {
         }
         _ => None,
     }
+}
+
+/// The register that this only reads, if it is no more than that.
+fn register(e: &Expr<'_>, locals: &[Local]) -> Option<LocalId> {
+    match &e.kind {
+        ExprKind::Load(place, _) if matches!(locals[place.local].home, Home::Register(_)) => {
+            Some(place.local)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `stmts` put something else in this local.
+fn sets(stmts: &[Stmt<'_>], local: LocalId) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Set(to, ..) => to.local == local,
+        Stmt::Call { to, .. } => *to == Some(local),
+        _ => stmt.blocks().into_iter().any(|inner| sets(inner, local)),
+    })
 }
 
 /// Makes each local in `stmts` the one that `locals` has for it.
