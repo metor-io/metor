@@ -1,6 +1,6 @@
 //! Emits what calculates with the numbers on WASM's stack.
 
-use wasm_encoder::{BlockType, Instruction as I};
+use wasm_encoder::Instruction as I;
 
 use super::{Emitter, Type};
 use crate::mir::{CompareOp, Op, Scalar};
@@ -29,75 +29,11 @@ impl Emitter<'_> {
                     (_, false) => self.pick(wide, I::I32ShrU, I::I64ShrU),
                 }
             }
-            Op::FloorDiv if signed => self.floor_div(wide),
-            Op::Mod if signed => self.floor_mod(wide),
+            Op::Div => self.pick(wide, I::I32DivS, I::I64DivS),
             Op::FloorDiv => self.pick(wide, I::I32DivU, I::I64DivU),
             Op::Mod => self.pick(wide, I::I32RemU, I::I64RemU),
-            Op::Div => unreachable!("the checker allows it only on floats"),
         }
         self.wrap(int);
-    }
-
-    /// Divides signed integers, rounding down.
-    fn floor_div(&mut self, wide: bool) {
-        let ty = if wide { Type::I64 } else { Type::I32 };
-        let [x, y] = [self.scratch(ty), self.scratch(ty)];
-        self.op(I::LocalSet(y));
-        self.op(I::LocalSet(x));
-        // The lowest integer divided by -1 wraps, but WASM would trap.
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32Const(-1), I::I64Const(-1));
-        self.pick(wide, I::I32Eq, I::I64Eq);
-        self.op(I::If(BlockType::Result(ty.into())));
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.op(I::LocalGet(x));
-        self.pick(wide, I::I32Sub, I::I64Sub);
-        self.op(I::Else);
-        self.op(I::LocalGet(x));
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32DivS, I::I64DivS);
-        // WASM rounds toward zero, which is 1 too high if anything is left and
-        // the signs differ.
-        self.op(I::LocalGet(x));
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32RemS, I::I64RemS);
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.pick(wide, I::I32Ne, I::I64Ne);
-        self.op(I::LocalGet(x));
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32Xor, I::I64Xor);
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.pick(wide, I::I32LtS, I::I64LtS);
-        self.op(I::I32And);
-        if wide {
-            self.op(I::I64ExtendI32U);
-        }
-        self.pick(wide, I::I32Sub, I::I64Sub);
-        self.op(I::End);
-        self.free.extend([(ty, x), (ty, y)]);
-    }
-
-    /// What is left after [`Self::floor_div`].
-    fn floor_mod(&mut self, wide: bool) {
-        let ty = if wide { Type::I64 } else { Type::I32 };
-        let [y, rest] = [self.scratch(ty), self.scratch(ty)];
-        self.op(I::LocalTee(y));
-        self.pick(wide, I::I32RemS, I::I64RemS);
-        self.op(I::LocalTee(rest));
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.op(I::LocalGet(rest));
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.pick(wide, I::I32Ne, I::I64Ne);
-        self.op(I::LocalGet(rest));
-        self.op(I::LocalGet(y));
-        self.pick(wide, I::I32Xor, I::I64Xor);
-        self.pick(wide, I::I32Const(0), I::I64Const(0));
-        self.pick(wide, I::I32LtS, I::I64LtS);
-        self.op(I::I32And);
-        self.op(I::Select);
-        self.pick(wide, I::I32Add, I::I64Add);
-        self.free.extend([(ty, y), (ty, rest)]);
     }
 
     /// Drops the bits that an `int` of 8 or 16 bits has no room for.

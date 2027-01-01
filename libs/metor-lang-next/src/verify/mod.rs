@@ -714,7 +714,7 @@ fn int_op(op: Op, a: i128, b: i128, ty: Scalar) -> Result<i128, Stop> {
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a.wrapping_mul(b),
-        Op::FloorDiv | Op::Mod if b == 0 => return Err(Stop::Trap),
+        Op::Div | Op::FloorDiv | Op::Mod if b == 0 => return Err(Stop::Trap),
         Op::FloorDiv => floor_div(a, b),
         Op::Mod => a - floor_div(a, b) * b,
         Op::And => a & b,
@@ -722,7 +722,7 @@ fn int_op(op: Op, a: i128, b: i128, ty: Scalar) -> Result<i128, Stop> {
         Op::Xor => a ^ b,
         Op::Shl => a.wrapping_shl(b.rem_euclid(bits) as u32),
         Op::Shr => a >> b.rem_euclid(bits),
-        Op::Div => panic!("integers have no `Div`"),
+        Op::Div => a / b,
     })
 }
 

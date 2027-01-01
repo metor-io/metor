@@ -19,7 +19,7 @@ use crate::db::Def;
 use crate::inline::{inline, inlined};
 use crate::link::STACK_SIZE;
 use crate::lower::{lower, lower_defaults};
-use crate::mir::{Expr, ExprKind, Function, Home, LocalId, Place, Scalar, Stmt};
+use crate::mir::{Expr, ExprKind, Function, Home, LocalId, Op, Place, Scalar, Stmt};
 use crate::types::{Float, Instance, Int};
 
 /// One function's code, before it is in a module.
@@ -502,6 +502,18 @@ impl<'db> Emitter<'db> {
         self.op(I::LocalGet(self.register(local)));
     }
 
+    /// Whether `e` is faster to work out than to skip, and cannot trap.
+    fn is_quick(&self, e: &Expr<'db>) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+            ExprKind::Load(place, _) => matches!(self.at[place.local], At::Register(_)),
+            ExprKind::Compare(_, sides) | ExprKind::Binary(Op::Add | Op::Sub, sides) => {
+                sides.iter().all(|side| self.is_quick(side))
+            }
+            _ => false,
+        }
+    }
+
     fn expr(&mut self, e: &Expr<'db>) {
         match &e.kind {
             ExprKind::Int(value) => match Type::from(e.ty) {
@@ -561,6 +573,12 @@ impl<'db> Emitter<'db> {
             }
             ExprKind::If(parts) => {
                 let [test, a, b] = &**parts;
+                if self.is_quick(a) && self.is_quick(b) {
+                    for part in [a, b, test] {
+                        self.expr(part);
+                    }
+                    return self.op(I::Select);
+                }
                 self.expr(test);
                 self.op(I::If(BlockType::Result(Type::from(e.ty).into())));
                 self.expr(a);

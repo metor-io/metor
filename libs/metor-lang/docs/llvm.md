@@ -46,7 +46,6 @@ The module is built whole each time. Only WASM has to be fast while someone edit
 | | WASM | Machine code |
 |---|---|---|
 | Dividing by zero, a failed check | Traps by itself | A branch that returns a status |
-| `//` for the lowest integer and -1 | A branch of ours | The same, as LLVM gives it no meaning |
 | A shift by too much | WASM takes the amount modulo the width | We mask it |
 | A float to an integer | Clamps, with more code for 8 and 16 bits | `llvm.fptosi.sat`, for any width |
 | Narrow integers | An `i32` that we wrap | Their own type, so nothing to wrap |
@@ -82,7 +81,9 @@ An extern is an undefined symbol, with the C signature in `externs.md`. It gets 
 
 ## Once for both backends
 
-Signed `//` and `%` round down, and both WASM and LLVM round toward zero. The WASM backend corrects that in about 65 lines, and the original's LLVM backend does it again in 30. I would try to have `lower` write the correction once, so that a backend only divides. If that turns out longer, each backend keeps its own.
+Signed `//` and `%` round down, as in Python, and both WASM and LLVM round toward zero. The prelude has that rule now, in `_floor_div`, which the inliner puts in place. So a backend only has a plain division, which never sees -1, and 65 lines of the WASM backend are gone.
+
+In wasmi this costs 2 to 5 ns more for each division by a variable, and about the same as before for one by a constant.
 
 ## Tests
 

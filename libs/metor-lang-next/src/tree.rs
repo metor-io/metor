@@ -237,10 +237,12 @@ pub(crate) enum Op {
     Add,
     Sub,
     Mul,
-    /// Floats only.
+    /// For floats. MIR has it for signed integers too, where it rounds toward zero, and
+    /// traps if it divides by zero. Nothing divides one by -1.
     Div,
     /// The rest are for integers only. Rounds down. Dividing by zero traps, and
-    /// the lowest integer divided by -1 wraps.
+    /// the lowest integer divided by -1 wraps. MIR has this and the next only for
+    /// unsigned integers, as the prelude does the others with `Div`.
     FloorDiv,
     /// Has the sign of the divisor.
     Mod,
@@ -524,9 +526,20 @@ impl<'db> Expr<'db> {
         let here = match self.kind {
             ExprKind::Call(..) => self.built_in(db).is_none(),
             ExprKind::Format(..) => true,
-            _ => false,
+            _ => self.signed_division().is_some(),
         };
         here || self.parts().into_iter().any(|part| part.has_call(db))
+    }
+
+    /// The function of the prelude that divides signed integers, if this does.
+    pub(crate) fn signed_division(&self) -> Option<&'static str> {
+        match (&self.kind, self.ty) {
+            (ExprKind::Binary(Op::FloorDiv, _), Ty::Int(int)) if int.is_signed() => {
+                Some("_floor_div")
+            }
+            (ExprKind::Binary(Op::Mod, _), Ty::Int(int)) if int.is_signed() => Some("_floor_mod"),
+            _ => None,
+        }
     }
 
     /// Whether working it out can change a variable, or move what is in one. So

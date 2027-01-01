@@ -306,6 +306,25 @@ def _transmute[A, B](x: A, /) -> B:
     ...
 
 
+@intrinsic
+def _divide[T: (i8, i16, i32, i64)](a: T, b: T, /) -> T:
+    """Rounds toward zero, as a machine does. `b` cannot be -1, for which the lowest
+    `a` has no result."""
+    ...
+
+
+def _floor_div[T: (i8, i16, i32, i64)](a: T, b: T, /) -> T:
+    """`a // b`, which rounds down."""
+    out = -a if b == -1 else _divide(a, b)
+    rest = a - out * b
+    return out - 1 if (rest ^ b) < 0 and rest != 0 else out
+
+
+def _floor_mod[T: (i8, i16, i32, i64)](a: T, b: T, /) -> T:
+    """`a % b`, which has the sign of `b`."""
+    return a - _floor_div(a, b) * b
+
+
 class Fn[Args, R](Protocol):
     """What `f(x)` works on, written as `Fn[[A, B], R]`."""
 

@@ -4,7 +4,7 @@ mod common;
 
 use std::fmt::Write;
 
-use common::{Host, compile, errors, exported};
+use common::{Host, Program, compile, errors, exported};
 use metor_lang_next::Compiler;
 use wasmi::Val;
 
@@ -1187,4 +1187,29 @@ def f(a: A) -> i32:
         assert!(text.contains(part), "{part}\n{text}");
     }
     println!("{text}");
+}
+
+#[test]
+fn signed_division_rounds_down() {
+    let source = "
+def quotient(a: i32, b: i32) -> i32:
+    return i32(i8(a) // i8(b))
+
+def rest(a: i32, b: i32) -> i32:
+    return i32(i8(a) % i8(b))
+";
+    let mut program = Program::new(source);
+    let all = [-128, -127, -8, -7, -1, 0, 1, 7, 8, 127];
+    for (a, b) in all.iter().flat_map(|a| all.map(|b| (*a, b))) {
+        if b == 0 {
+            assert!(program.traps("quotient", &[a, b]) && program.traps("rest", &[a, b]));
+            continue;
+        }
+        let exact = (f64::from(a) / f64::from(b)).floor() as i64;
+        let rest = i64::from(a) - exact * i64::from(b);
+        // Only the lowest divided by -1 does not fit.
+        let wrapped = i64::from(exact as i8);
+        assert_eq!(program.int("quotient", &[a, b]), wrapped, "{a} // {b}");
+        assert_eq!(program.int("rest", &[a, b]), rest, "{a} % {b}");
+    }
 }

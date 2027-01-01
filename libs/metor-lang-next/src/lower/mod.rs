@@ -212,6 +212,12 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let root = M::Sqrt(Box::new(Expr::new(ty, M::Load(x, span))));
                 self.out.push(Stmt::Return(Some(Expr::new(ty, root)), span));
             }
+            "_divide" => {
+                let (ty, span) = (self.scalar_of(returns), Span::default());
+                let side = |i| Expr::new(ty, M::Load(Place::local(self.homes[i]), span));
+                let result = Expr::new(ty, M::Binary(Op::Div, Box::new([side(0), side(1)])));
+                self.out.push(Stmt::Return(Some(result), span));
+            }
             // Each call of these is written in place.
             _ if name.starts_with("Array.") || name.starts_with("Slice.") => {}
             _ => unreachable!("`{name}` is no intrinsic"),

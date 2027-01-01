@@ -75,7 +75,14 @@ impl<'db> Lower<'_, 'db> {
                 let [a, b] = &**sides;
                 let left = self.scalar(a);
                 let left = self.keep(left, b.has_call(self.db));
-                M::Binary(*op, Box::new([left, self.scalar(b)]))
+                let sides = [left, self.scalar(b)];
+                match e.signed_division() {
+                    Some(name) => {
+                        let callee = self.library(name, vec![e.ty]);
+                        return self.call_scalar(callee, self.scalar_of(e.ty), sides, e.span);
+                    }
+                    None => M::Binary(*op, Box::new(sides)),
+                }
             }
             ExprKind::Compare(first, links) if !first.ty.is_scalar() => {
                 let (op, second) = &links[0];
@@ -201,20 +208,30 @@ impl<'db> Lower<'_, 'db> {
         sides: [(Place<'db>, Span); 2],
     ) -> Expr<'db> {
         let span = sides[0].1;
-
         let args = sides.map(|(place, span)| {
             let pointer = self.local(Home::Pointer);
             self.point(pointer, place, ty, Borrow::Read, span);
             address(Place::local(pointer), span)
         });
-        let to = self.local(Home::Register(Scalar::Bool));
+        self.call_scalar(callee, Scalar::Bool, args, span)
+    }
+
+    /// Calls a function of two arguments that returns a scalar.
+    fn call_scalar(
+        &mut self,
+        callee: Instance<'db>,
+        returns: Scalar,
+        args: [Expr<'db>; 2],
+        span: Span,
+    ) -> Expr<'db> {
+        let to = self.local(Home::Register(returns));
         self.out.push(Stmt::Call {
             to: Some(to),
             callee,
             args: args.into(),
             span,
         });
-        Expr::bool(M::Load(Place::local(to), span))
+        Expr::new(returns, M::Load(Place::local(to), span))
     }
 
     /// Copies what is in a place now, so that nothing changes the copy.
