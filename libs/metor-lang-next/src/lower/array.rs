@@ -166,8 +166,7 @@ impl<'db> Lower<'db> {
         let Ty::Array(array) = of.ty else {
             unreachable!("a `Slice` is read-only");
         };
-        let from = self.memory(value.ty);
-        self.fill(value, from.clone());
+        let from = self.fill(value);
         let first = from.clone().field(self.db, value.ty, FIRST);
         let elements = self.local(Home::Pointer);
         self.out.push(Stmt::Open(elements, first, value.span));
@@ -230,15 +229,9 @@ impl<'db> Lower<'db> {
         let first = to.clone().field(self.db, ty, 0);
         self.into(value, first.clone());
         self.count(1, len, |lower, index| {
-            lower.out.push(Stmt::Copy {
-                to: to.element(lower.db, ty, index),
-                from: first,
-                ty: value.ty,
-                size: size(lower.db, value.ty).size,
-                count: None,
-                takes: false,
-                span: value.span,
-            });
+            let to = to.element(lower.db, ty, index);
+            let copy = lower.copied(first, to, value.ty, false, value.span);
+            lower.out.push(copy);
         });
     }
 

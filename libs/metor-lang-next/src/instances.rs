@@ -9,7 +9,7 @@ use crate::db::{Def, export};
 use crate::host::{self, Runs};
 use crate::link::STACK_SIZE;
 use crate::lower::{lower, lower_defaults};
-use crate::mir::Call;
+use crate::mir::calls;
 use crate::syntax::{Error, Span};
 use crate::types::{Instance, grows};
 use crate::wasm::{frame_size, largest_frame};
@@ -20,8 +20,8 @@ use crate::wasm::{frame_size, largest_frame};
 pub fn function_grows<'db>(db: &'db dyn Database, def: Def<'db>) -> bool {
     grows(db, def, |caller| {
         let function = lower(db, Instance::generic(db, caller)).as_ref();
-        let calls = function.into_iter().flat_map(|function| &function.calls);
-        calls.map(|call| call.callee).collect()
+        let calls = function.map_or_else(Vec::new, |function| calls(&function.body));
+        calls.into_iter().map(|(callee, _)| callee).collect()
     })
 }
 
@@ -59,17 +59,17 @@ pub(crate) fn stack_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
             let at: Span = called_at.unwrap_or_else(|| def.name_span(db));
             errors.push(Error::new(at, message));
         }
-        for Call { callee, span } in &function.calls {
+        for (callee, span) in calls(&function.body) {
             let is_generic = !callee.types(db).is_empty();
             // A protocol's method can lead back to where it is called from.
             if is_generic && callee.node_count(db) > MAX_NODES {
-                let at = called_at.unwrap_or(*span);
+                let at = called_at.unwrap_or(span);
                 errors.push(Error::new(at, "this needs ever larger types"));
                 return errors;
             }
-            if is_generic && !function_grows(db, callee.def(db)) && seen.insert(*callee) {
-                let function = lower(db, *callee).as_ref();
-                let at = Some(called_at.unwrap_or(*span));
+            if is_generic && !function_grows(db, callee.def(db)) && seen.insert(callee) {
+                let function = lower(db, callee).as_ref();
+                let at = Some(called_at.unwrap_or(span));
                 waiting.extend(function.map(|function| (callee.show(db), function, at)));
             }
         }

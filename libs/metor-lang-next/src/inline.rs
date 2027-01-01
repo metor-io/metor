@@ -7,7 +7,7 @@
 use salsa::Database;
 
 use crate::lower::lower;
-use crate::mir::{Call, Expr, ExprKind, Function, Home, Local, LocalId, Place, Stmt};
+use crate::mir::{Expr, ExprKind, Function, Home, Local, LocalId, Place, Stmt, calls};
 use crate::syntax::Span;
 use crate::types::{Instance, signature};
 use crate::unroll::{size, unroll};
@@ -30,7 +30,6 @@ pub(crate) fn inline<'db>(db: &'db dyn Database, function: &Function<'db>) -> Fu
         db,
         locals: function.locals.clone(),
         shared: Vec::new(),
-        calls: Vec::new(),
     };
     let mut body = inliner.block(&function.body);
     build_result(&mut body, &inliner.locals);
@@ -40,7 +39,6 @@ pub(crate) fn inline<'db>(db: &'db dyn Database, function: &Function<'db>) -> Fu
         result: function.result,
         init: function.init,
         body,
-        calls: inliner.calls,
     };
     unroll(&mut function);
     function
@@ -62,9 +60,9 @@ fn small<'db>(db: &'db dyn Database, callee: Instance<'db>) -> Option<Function<'
         return None;
     }
     let function = inline(db, function);
-    let mut calls = function.calls.iter();
-    let is_extern = |call: &Call<'db>| signature(db, call.callee.def(db)).external.is_some();
-    let is_small = calls.all(is_extern) && size(&function.body) <= MAX_SIZE;
+    let mut calls = calls(&function.body).into_iter();
+    let has_externs = calls.all(|(callee, _)| signature(db, callee.def(db)).external.is_some());
+    let is_small = has_externs && size(&function.body) <= MAX_SIZE;
     is_small.then_some(function)
 }
 
@@ -128,8 +126,6 @@ struct Inliner<'db> {
     /// Those of what is put in it. Only one such body runs at a time, so all of them
     /// share these, and the frame stays small.
     shared: Vec<LocalId>,
-    /// The calls that stay.
-    calls: Vec<Call<'db>>,
 }
 
 impl<'db> Inliner<'db> {
@@ -138,20 +134,10 @@ impl<'db> Inliner<'db> {
         for stmt in stmts {
             out.push(match stmt {
                 Stmt::Call {
-                    to,
-                    callee,
-                    args,
-                    span,
-                } => {
-                    if let Some(function) = small(self.db, *callee) {
-                        self.put(function, *to, args, &mut out);
-                        continue;
-                    }
-                    self.calls.push(Call {
-                        callee: *callee,
-                        span: *span,
-                    });
-                    stmt.clone()
+                    to, callee, args, ..
+                } if let Some(function) = small(self.db, *callee) => {
+                    self.put(function, *to, args, &mut out);
+                    continue;
                 }
                 Stmt::If {
                     test,
@@ -207,7 +193,7 @@ impl<'db> Inliner<'db> {
                 out.push(Stmt::Set(to, arg.clone(), Span::default()));
             }
         }
-        self.calls.extend_from_slice(&function.calls);
+
         let mut body = function.body.clone();
         renumber(&mut body, &locals);
         let end = body.pop_if(|stmt| matches!(stmt, Stmt::Return(..)));

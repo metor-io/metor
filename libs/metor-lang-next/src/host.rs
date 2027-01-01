@@ -145,16 +145,12 @@ pub(crate) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     }
     let mut errors = takes_errors(db, def);
     let sig = signature(db, def);
-    let message = if sig.lends.is_some() {
-        "what a host calls cannot lend its result"
-    } else if sig.returns.has_slice(db) {
-        "a host cannot get a `Slice`, as nothing says how long that can be used"
-    } else {
-        return errors;
-    };
-    let returns = def.function(db).and_then(|f| f.returns.as_deref());
-    let at = returns.map_or(def.name_span(db), Ranged::range);
-    errors.push(Error::new(at, message));
+    if sig.returns.has_slice(db) {
+        let returns = def.function(db).and_then(|f| f.returns.as_deref());
+        let at = returns.map_or(def.name_span(db), Ranged::range);
+        let message = "a host cannot get a `Slice`, as nothing says how long that can be used";
+        errors.push(Error::new(at, message));
+    }
     errors
 }
 

@@ -82,10 +82,20 @@ pub fn call(
     steps: u32,
 ) -> Result<Option<u64>, Stop> {
     let args: Vec<_> = args.iter().map(|bits| Arg::Scalar(*bits)).collect();
-    Ok(call_with(compiler, name, &args, steps)?.scalar)
+    Ok(call_provided(compiler, name, &args, steps, &nothing)?.scalar)
 }
 
-/// Calls the export `name` as [`call`] does, but with any arguments.
+/// Provides no externs.
+///
+/// # Panics
+///
+/// If a program calls one.
+pub fn nothing(name: &str, _: &mut [Arg]) -> Option<u64> {
+    panic!("nothing provides `{name}`")
+}
+
+/// Calls the export `name` as [`call`] does, but with any arguments, and with a host
+/// that provides externs. Each has to do the same whenever it is called.
 ///
 /// # Errors
 ///
@@ -93,28 +103,7 @@ pub fn call(
 ///
 /// # Panics
 ///
-/// As [`call`] does, or if an argument is not what the function takes, or if it calls
-/// an extern.
-pub fn call_with(
-    compiler: &Compiler,
-    name: &str,
-    args: &[Arg],
-    steps: u32,
-) -> Result<Returned, Stop> {
-    let provide: Provide<'_> = &|name, _| panic!("nothing provides `{name}`");
-    call_provided(compiler, name, args, steps, provide)
-}
-
-/// Calls the export `name` as [`call_with`] does, with a host that provides externs.
-/// Each has to do the same whenever it is called.
-///
-/// # Errors
-///
-/// Says why it stopped.
-///
-/// # Panics
-///
-/// As [`call_with`] does, but for the externs.
+/// As [`call`] does, or if an argument is not what the function takes.
 pub fn call_provided(
     compiler: &Compiler,
     name: &str,

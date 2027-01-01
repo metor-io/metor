@@ -1,8 +1,8 @@
 //! Lowers expressions: scalars to [`Expr`], and all else into a place.
 
 use super::{
-    Borrow, Call, CompareOp, Expr, ExprKind, Home, Instance, Int, Lower, M, Op, Place, Scalar,
-    Span, Stmt, Ty, address, class, size, tag_offset, tree,
+    Borrow, CompareOp, Expr, ExprKind, Home, Instance, Int, Lower, M, Op, Place, Scalar, Span,
+    Stmt, Ty, address, class, size, tag_offset, tree,
 };
 use crate::db::prelude;
 
@@ -34,23 +34,18 @@ impl<'db> Lower<'db> {
             ExprKind::Int(value) => M::Int(*value),
             ExprKind::Float(value) => M::Float(*value),
             ExprKind::Bool(value) => M::Bool(*value),
-            ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Inside(_) => {
-                M::Load(self.place(e), e.span)
+            ExprKind::Call(_, args) if e.built_in(self.db).is_some() && !e.is_element(self.db) => {
+                return self.len(&args[0].1);
             }
-            ExprKind::Call(_, args) if e.built_in(self.db).is_some() => {
-                match e.is_element(self.db) {
-                    true => M::Load(self.place(e), e.span),
-                    false => return self.len(&args[0].1),
-                }
-            }
-            ExprKind::Call(callee, args) => {
-                if self.gives_address(*callee, e.ty) {
-                    let place = self.place(e);
-                    return Expr::new(self.scalar_of(e.ty), M::Load(place, e.span));
-                }
+            ExprKind::Call(callee, args)
+                if !e.is_element(self.db) && !self.gives_address(*callee, e.ty) =>
+            {
                 let to = self.local(Home::Register(self.scalar_of(e.ty)));
                 self.call(Some(to), None, *callee, args, e.span);
                 M::Load(Place::local(to), e.span)
+            }
+            ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Inside(_) | ExprKind::Call(..) => {
+                M::Load(self.place(e), e.span)
             }
             ExprKind::IsSome(whole) => match self.nullable(whole) {
                 Some(pointer) => M::NotNull(pointer),
@@ -219,7 +214,7 @@ impl<'db> Lower<'db> {
         sides: [(Place<'db>, Span); 2],
     ) -> Expr<'db> {
         let span = sides[0].1;
-        self.calls.push(Call { callee, span });
+
         let args = sides.map(|(place, span)| {
             let pointer = self.local(Home::Pointer);
             self.point(pointer, place, ty, Borrow::Read, span);
@@ -239,15 +234,7 @@ impl<'db> Lower<'db> {
     pub(super) fn snapshot(&mut self, from: Place<'db>, ty: Ty<'db>, span: Span) -> Place<'db> {
         let to = self.memory(ty);
         let size = size(self.db, ty).size;
-        let copy = Stmt::Copy {
-            to: to.clone(),
-            from,
-            ty,
-            size,
-            count: None,
-            takes: false,
-            span,
-        };
+        let copy = self.copied(from, to.clone(), ty, false, span);
         self.out.extend([Stmt::New(to.clone(), size, span), copy]);
         to
     }
@@ -353,15 +340,7 @@ impl<'db> Lower<'db> {
             None => self.place(from),
         };
         let tag = to.clone().skip(tag_offset(self.db, from.ty));
-        let copy = Stmt::Copy {
-            to,
-            from: place,
-            ty,
-            size: size(self.db, ty).size,
-            count: None,
-            takes,
-            span,
-        };
+        let copy = self.copied(place, to, ty, takes, span);
         let Some(pointer) = pointer else {
             return self.out.push(copy);
         };

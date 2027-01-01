@@ -29,14 +29,18 @@ pub(crate) struct Function<'db> {
     /// one that has nothing in it yet.
     pub init: Option<Instance<'db>>,
     pub body: Vec<Stmt<'db>>,
-    pub calls: Vec<Call<'db>>,
 }
 
-/// What a function calls, and where.
-#[derive(Clone, Debug, PartialEq, SalsaValue)]
-pub(crate) struct Call<'db> {
-    pub callee: Instance<'db>,
-    pub span: Span,
+/// What `stmts` call, and where.
+pub(crate) fn calls<'db>(stmts: &[Stmt<'db>]) -> Vec<(Instance<'db>, Span)> {
+    let mut found = Vec::new();
+    for stmt in stmts {
+        if let Stmt::Call { callee, span, .. } = stmt {
+            found.push((*callee, *span));
+        }
+        found.extend(stmt.blocks().into_iter().flat_map(calls));
+    }
+    found
 }
 
 /// A place in [`Function::locals`].

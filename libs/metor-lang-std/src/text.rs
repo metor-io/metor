@@ -74,7 +74,8 @@ impl Style {
             2 => " ",
             _ => "",
         };
-        let mut both = Digits::<4>::new();
+        let mut room = [0; 4];
+        let mut both = Text::new(&mut room);
         both.write_str(sign)?;
         if self.has_prefix() {
             both.write_str(prefix)?;
@@ -100,6 +101,10 @@ impl<'a> Text<'a> {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
+
+    fn get(&self) -> &str {
+        from_utf8(&self.room[..self.len]).unwrap_or_default()
+    }
 }
 
 impl Write for Text<'_> {
@@ -115,34 +120,6 @@ impl Write for Text<'_> {
     }
 }
 
-/// Up to `N` bytes of text.
-struct Digits<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> Digits<N> {
-    fn new() -> Self {
-        Digits {
-            bytes: [0; N],
-            len: 0,
-        }
-    }
-
-    fn get(&self) -> &str {
-        from_utf8(&self.bytes[..self.len]).unwrap_or_default()
-    }
-}
-
-impl<const N: usize> Write for Digits<N> {
-    fn write_str(&mut self, s: &str) -> Result {
-        let to = self.bytes.get_mut(self.len..self.len + s.len());
-        to.ok_or(Error)?.copy_from_slice(s.as_bytes());
-        self.len += s.len();
-        Ok(())
-    }
-}
-
 /// A number that [`Style`] can write.
 pub(crate) trait Format: Copy {
     /// Adds it to `out`. It is an error if there is no room for all of it.
@@ -150,7 +127,8 @@ pub(crate) trait Format: Copy {
 }
 
 fn write_int(out: &mut Text<'_>, style: Style, negative: bool, size: u128) -> Result {
-    let mut digits = Digits::<64>::new();
+    let mut room = [0; 64];
+    let mut digits = Text::new(&mut room);
     let prefix = match style.letter() {
         b'x' => write!(digits, "{size:x}").map(|()| "0x"),
         b'X' => write!(digits, "{size:X}").map(|()| "0X"),
@@ -177,10 +155,10 @@ macro_rules! ints {
 ints!(i8 i16 i32 i64 u8 u16 u32 u64);
 
 /// Has room for the longest float: 309 digits, a point, and [`MOST_PRECISE`] more.
-type FloatDigits = Digits<{ 309 + 1 + MOST_PRECISE }>;
+const MOST_DIGITS: usize = 309 + 1 + MOST_PRECISE;
 
 /// Writes `e+05`, with at least two digits as Python does.
-fn write_exponent(digits: &mut FloatDigits, exponent: i32) -> Result {
+fn write_exponent(digits: &mut Text<'_>, exponent: i32) -> Result {
     let sign = if exponent < 0 { '-' } else { '+' };
     write!(digits, "e{sign}{:02}", exponent.unsigned_abs())
 }
@@ -193,7 +171,7 @@ fn split(text: &str) -> (&str, i32) {
 
 /// Writes the fewest digits that read back as the same float, given as `1.25e-5`. This
 /// is how Python's `repr` lays them out.
-fn write_shortest(digits: &mut FloatDigits, shortest: &str) -> Result {
+fn write_shortest(digits: &mut Text<'_>, shortest: &str) -> Result {
     let (mantissa, exponent) = split(shortest);
     let (first, rest) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let size = exponent.unsigned_abs() as usize;
@@ -218,8 +196,8 @@ macro_rules! floats {
                 fn format(self, out: &mut Text<'_>, style: Style) -> Result {
                     let size = self.abs();
                     let precision = style.precision().unwrap_or(6).min(MOST_PRECISE);
-                    let mut digits = FloatDigits::new();
-                    let mut parts = FloatDigits::new();
+                    let mut rooms = [[0; MOST_DIGITS]; 2];
+                    let [mut digits, mut parts] = rooms.each_mut().map(|room| Text::new(room));
                     match style.letter() {
                         _ if self.is_nan() => digits.write_str("nan")?,
                         _ if self.is_infinite() => digits.write_str("inf")?,

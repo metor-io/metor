@@ -122,7 +122,7 @@ impl Both {
 
     #[cfg(feature = "verify")]
     fn compare(&self, name: &str, args: &[Pass], left: Option<&Left>) {
-        use metor_lang_next::verify::{self, Stop, call_with};
+        use metor_lang_next::verify::{self, Stop, call_provided, nothing};
         let args: Vec<_> = args
             .iter()
             .map(|arg| match arg.clone() {
@@ -132,7 +132,7 @@ impl Both {
                 Pass::View(bytes, len) => verify::Arg::Slice(bytes, len),
             })
             .collect();
-        let again = call_with(&self.compiler, name, &args, 100_000);
+        let again = call_provided(&self.compiler, name, &args, 100_000, &nothing);
         let Some(left) = left else {
             assert_eq!(again, Err(Stop::Trap), "{name}");
             return;

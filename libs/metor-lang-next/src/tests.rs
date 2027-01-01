@@ -8,6 +8,7 @@ use crate::Compiler;
 use crate::compiler::Db;
 use crate::db::{Project, defs, import_errors, items};
 use crate::inline::inlined;
+use crate::mir::calls;
 use crate::types::Instance;
 use crate::wasm::frame_size;
 
@@ -202,7 +203,8 @@ fn compiled(source: &str, name: &str) -> (Vec<String>, u32) {
     let def = defs.iter().find(|def| *def.name(db) == *name);
     let instance = Instance::new(db, *def.expect("it is there"), Vec::new());
     let function = inlined(db, instance).as_ref().expect("nothing is wrong");
-    let calls = function.calls.iter().map(|call| call.callee.show(db));
+    let calls = calls(&function.body).into_iter();
+    let calls = calls.map(|(callee, _)| callee.show(db));
     (calls.collect(), frame_size(function))
 }
 

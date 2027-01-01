@@ -1,7 +1,7 @@
 //! Lowers calls, which take a scalar as it is and a pointer to all else.
 
 use super::{
-    Borrow, Call, Expr, ExprKind, Home, Instance, LocalId, Lower, M, Mode, Place, Span, Stmt, Ty,
+    Borrow, Expr, ExprKind, Home, Instance, LocalId, Lower, M, Mode, Place, Span, Stmt, Ty,
     address, tag_offset, tree,
 };
 
@@ -18,7 +18,7 @@ impl<'db> Lower<'db> {
     ) {
         let def = callee.def(self.db);
         let sig = callee.signature(self.db);
-        self.calls.push(Call { callee, span });
+
         let mut passed = Vec::with_capacity(args.len() + 1);
         // What it changes is lent last, so that other arguments can read it.
         let mut changed = Vec::new();
@@ -106,7 +106,13 @@ impl<'db> Lower<'db> {
         let inner = arg.ty.payload(self.db);
         let (place, there) = match &arg.kind {
             ExprKind::None => return self.out.push(Stmt::Null(to)),
-            ExprKind::Wrap(inner) => (self.place_of_any(inner), None),
+            ExprKind::Wrap(inner) => (
+                match inner.ty.is_scalar() {
+                    true => self.fill(inner),
+                    false => self.place(inner),
+                },
+                None,
+            ),
             _ => match self.nullable(arg) {
                 Some(pointer) => {
                     let there = Expr::bool(M::NotNull(pointer));
@@ -129,15 +135,5 @@ impl<'db> Lower<'db> {
                 or_else: vec![Stmt::Null(to)],
             }),
         }
-    }
-
-    /// Where `e` is in memory. A scalar in a register is copied there.
-    fn place_of_any(&mut self, e: &tree::Expr<'db>) -> Place<'db> {
-        if e.ty.is_scalar() {
-            let to = self.memory(e.ty);
-            self.fill(e, to.clone());
-            return to;
-        }
-        self.place(e)
     }
 }

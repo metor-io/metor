@@ -13,8 +13,7 @@ use crate::check;
 use crate::db::{Def, DefKind};
 use crate::host::default_values;
 use crate::mir::{
-    Borrow, Call, CompareOp, Expr, ExprKind as M, Function, Home, Local, LocalId, Op, Place,
-    Scalar, Stmt,
+    Borrow, CompareOp, Expr, ExprKind as M, Function, Home, Local, LocalId, Op, Place, Scalar, Stmt,
 };
 use crate::syntax::Span;
 use crate::tree::{self, ExprKind, VarId, VarKind};
@@ -91,7 +90,6 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Func
             Instance::new(db, class, types.to_vec())
         }),
         body: lower.out,
-        calls: lower.calls,
     })
 }
 
@@ -109,7 +107,6 @@ pub fn lower_defaults<'db>(db: &'db dyn Database, def: Def<'db>) -> Option<Funct
         result: None,
         init: None,
         body: lower.out,
-        calls: lower.calls,
     })
 }
 
@@ -138,7 +135,6 @@ struct Lower<'db> {
     locals: Vec<Local>,
     /// The statements so far.
     out: Vec<Stmt<'db>>,
-    calls: Vec<Call<'db>>,
     /// How many loops this is in the `else` of, inside the loop that a `break`
     /// ends. Each runs in its own loop.
     elses: u32,
@@ -153,7 +149,7 @@ impl<'db> Lower<'db> {
             lends,
             locals: Vec::new(),
             out: Vec::new(),
-            calls: Vec::new(),
+
             elses: 0,
         }
     }
@@ -234,15 +230,9 @@ impl<'db> Lower<'db> {
             let value = Expr::new(self.scalar_of(returns), M::Load(from, span));
             return self.out.push(Stmt::Return(Some(value), span));
         }
-        self.out.push(Stmt::Copy {
-            to: Place::local(0),
-            from,
-            ty: returns,
-            size: size(self.db, returns).size,
-            count: None,
-            takes: !returns.is_copy(self.db),
-            span,
-        });
+        let takes = !returns.is_copy(self.db);
+        let copy = self.copied(from, Place::local(0), returns, takes, span);
+        self.out.push(copy);
     }
 
     /// Copies parameters that this changes to memory of its own. A scalar comes in
@@ -265,26 +255,20 @@ impl<'db> Lower<'db> {
                 continue;
             }
             let from = Place::local(self.homes[var]);
-            let to = self.memory(*ty);
+            let span = Span::default();
+            let to = match ty.is_scalar() {
+                true => {
+                    let to = self.memory(*ty);
+                    let value = Expr::new(self.scalar_of(*ty), M::Load(from, span));
+                    self.out
+                        .push(Stmt::New(to.clone(), size(self.db, *ty).size, span));
+                    self.set(to.clone(), value, span);
+                    to
+                }
+                false => self.snapshot(from, *ty, span),
+            };
             self.locals[to.local].name = self.vars[var].name.clone();
             self.homes[var] = to.local;
-            let (span, size) = (Span::default(), size(self.db, *ty).size);
-            self.out.push(Stmt::New(to.clone(), size, span));
-            self.out.push(match ty.is_scalar() {
-                true => {
-                    let value = Expr::new(self.scalar_of(*ty), M::Load(from, span));
-                    Stmt::Set(to, value, span)
-                }
-                false => Stmt::Copy {
-                    to,
-                    from,
-                    ty: *ty,
-                    size,
-                    count: None,
-                    takes: false,
-                    span,
-                },
-            });
         }
     }
 
@@ -511,11 +495,7 @@ impl<'db> Lower<'db> {
                 self.call(Some(to), None, *callee, args, e.span);
                 Place::local(to)
             }
-            _ => {
-                let to = self.memory(e.ty);
-                self.fill(e, to.clone());
-                to
-            }
+            _ => self.fill(e),
         }
     }
 
@@ -552,8 +532,7 @@ impl<'db> Lower<'db> {
             let to = self.place(place);
             return self.build(value, to, place.span);
         }
-        let from = self.memory(value.ty);
-        self.fill(value, from.clone());
+        let from = self.fill(value);
         let to = self.place(place);
         self.replace(to, from, value.ty, place.span);
     }
@@ -566,20 +545,15 @@ impl<'db> Lower<'db> {
         self.set(to, value, var.span);
     }
 
-    /// Replaces what is in `to` with `e`.
+    /// Replaces what is in `to` with `e`, which is no scalar.
     fn build(&mut self, e: &tree::Expr<'db>, to: Place<'db>, span: Span) {
-        if e.ty.is_scalar() {
-            let value = self.scalar(e);
-            return self.set(to, value, span);
-        }
-        let size = size(self.db, e.ty).size;
         if !self.mentions(e, to.local) {
-            self.out.push(Stmt::New(to.clone(), size, span));
+            self.out
+                .push(Stmt::New(to.clone(), size(self.db, e.ty).size, span));
             return self.into(e, to);
         }
         // It could need what is there until all of it is worked out.
-        let from = self.memory(e.ty);
-        self.fill(e, from.clone());
+        let from = self.fill(e);
         self.replace(to, from, e.ty, span);
     }
 
@@ -587,21 +561,36 @@ impl<'db> Lower<'db> {
     fn replace(&mut self, to: Place<'db>, from: Place<'db>, ty: Ty<'db>, span: Span) {
         let size = size(self.db, ty).size;
         self.out.push(Stmt::New(to.clone(), size, span));
-        self.out.push(Stmt::Copy {
+        let copy = self.copied(from, to, ty, true, span);
+        self.out.push(copy);
+    }
+
+    /// What copies one value.
+    fn copied(
+        &self,
+        from: Place<'db>,
+        to: Place<'db>,
+        ty: Ty<'db>,
+        takes: bool,
+        span: Span,
+    ) -> Stmt<'db> {
+        Stmt::Copy {
             to,
             from,
             ty,
-            size,
+            size: size(self.db, ty).size,
             count: None,
-            takes: true,
+            takes,
             span,
-        });
+        }
     }
 
-    /// Puts `e` in `to`, a new temporary.
-    fn fill(&mut self, e: &tree::Expr<'db>, to: Place<'db>) {
+    /// Puts `e` in a new temporary.
+    fn fill(&mut self, e: &tree::Expr<'db>) -> Place<'db> {
+        let to = self.memory(e.ty);
         let size = size(self.db, e.ty).size;
         self.out.push(Stmt::New(to.clone(), size, e.span));
-        self.into(e, to);
+        self.into(e, to.clone());
+        to
     }
 }
