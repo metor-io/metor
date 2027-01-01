@@ -539,11 +539,13 @@ Each version is a definition of its own, with a number beside its name. So only 
 
 A class has a method for `+ - * @ / // % ** << >> & | ^`, for the same with the class on the right, such as `__rmul__`, and for `-x`, `+x`, `~x`. The left side is tried first. `a += b` is `a = a + b`. None of them needs a protocol, unlike `xs[i]` or `len(xs)`, because their name says enough. None can change what it works on.
 
-Not there yet: versions of what a host calls, of a protocol's own method, and of `__getitem__` and the like, and types in brackets for a call of a version, as in `f[i32](x)`. A host gets no constructor for a class whose `__init__` has versions.
+A protocol's method can have versions too, and a class needs one for each. In `Real` these are `x * y` and `x * 2.0`. An `f64` has one method for both.
+
+Not there yet: versions of what a host calls, and of `__getitem__` and the like, and types in brackets for a call of a version, as in `f[i32](x)`. A host gets no constructor for a class whose `__init__` has versions.
 
 ### Implementing a protocol for a type of someone else
 
-Agreed 2026-12-31, and not built. It waits until something needs it, such as units.
+Built 2027-01-01. `types/impls.rs` has it.
 
 ```python
 @impl
@@ -553,10 +555,15 @@ class ArrayShow[T: Show, N: u32](Impl[Show, Array[T, N]]):
 
 - **The class only holds the methods.** It has no fields, and nothing can make one. The `@impl` is required, so that this is clear before the name.
 - **It is in the file of the protocol or of the type**, so the compiler only looks in those two, and no two libraries can write the same one.
-- **There is one for each protocol and type.** Two that overlap are an error where they are defined.
-- **None is for every `F`** at first, as in `Impl[Show, F]`. Whether two of those overlap is the hard part of this in Rust.
+- **There is one for each protocol and type.** Two that overlap are an error where the later one is.
+- **It also has the methods of each protocol that `Show` extends**, unless another `@impl` or the class itself gives the type that one. So `Impl[Real, f64]` has no `sin`, as `Impl[_Functions, T]` has it for both floats.
+- **Only a `T: Show` can call its methods.** An `f64` gets no `x.show()` itself, and a class no `len(x)`, so what a method means never depends on what is imported.
+- **A `T` alone has to list numbers**, as in `Impl[Show, T]` for a `T: (f32, f64)`. None is for every `T` at first. Whether two of those overlap is the hard part of this in Rust.
+- **A method can be an `@extern`.** Each type has a C function of its own, as for any extern.
 
-ty accepts the class, but not `x.show()` for an `f64`, since it cannot know that a type gained a method.
+ty accepts the class if each `self` has a type, as above. It cannot know that the type gained a protocol, so it reports `show(x)` for it. It does know what `math` gives the floats, as our stubs say so.
+
+A method of a class or of an `@impl` can take a copy where the protocol only lends, as in `def __mul__(self, o: Dual)` for an `other: ref[Self]`. The caller makes that copy.
 
 ### Arithmetic on arrays
 
@@ -566,7 +573,7 @@ Work on each element is in the prelude, and nox does the rest, as an [extern](ex
 - **They work up to two dimensions.** Each has a version for a vector and one for a matrix.
 - **`dot`, `norm`, `cross`, `outer`, `eye`, `diag`, `skew`, `transpose`, `inverse`, and `cholesky`** are functions, for `f32` and `f64`. nox does the last two, and the products of matrices.
 - **`Quat[T]` is for `f32` and `f64`**, and made as `Quat(x=.., y=.., z=.., w=..)`. It has `q * r`, `q * v`, `identity`, `conjugate`, `inverse`, and `normalize`, and converts from and to a matrix, an axis and an angle, and roll, pitch, and yaw.
-- **`math`** is a module that comes with the compiler. It has `pi`, `sqrt`, `sin`, and the like. A project's own `math` comes before it, but not for the prelude.
+- **`math`** is a module that comes with the compiler. It has `pi`, `sqrt`, `sin`, and the like. Each function has a protocol, so that a class can have it too, and `Real` is all of them with `+ - * /`. A project's own `math` comes before it, but not for the prelude.
 
 Only some arrays can be added, which a method of `Array` says with the type of its `self`:
 

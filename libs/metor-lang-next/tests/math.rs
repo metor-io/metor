@@ -549,7 +549,7 @@ def f(
         "    q * w  # ERR `*` does not work on",
         "    q[0]  # ERR `Quat[f64]`",
         "    Quat(0.0, y=0.0, z=0.0, w=1.0)  # ERR write `x=`",
-        "    sqrt(k)  # ERR `sqrt` works on `f32` or `f64`, not on `i32`",
+        "    sqrt(k)  # ERR `sqrt` needs a `Sqrt`, and `i32` is none",
         "    inverse(outer(v, w))  # ERR expected",
         "    m @ v + 2 * v / [1, 2, 3]",
     ] {

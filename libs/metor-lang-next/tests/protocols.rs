@@ -190,10 +190,10 @@ fn wrong_uses_are_refused() {
     let cases = [
         // Only what names a protocol has it.
         "def f(x: mut[ByShape]) -> i32:\n    return run(x, 1)  # ERR `run` needs a `T` that names `Filter`, as in `class ByShape(Filter)`",
-        "def f(x: mut[i32]) -> i32:\n    return run(x, 1)  # ERR `run` needs a class that names `Filter`, and `i32` is none",
+        "def f(x: mut[i32]) -> i32:\n    return run(x, 1)  # ERR `run` needs a `Filter`, and `i32` is none",
         "def f(x: ref[Pair[Item]]) -> i32:\n    return total(x)  # ERR `total` needs a `S` that names `Seq[i32]`",
         "def f(x: Twice[Item]) -> None:  # ERR `Twice` needs a `F` that names `Filter`\n    pass",
-        "def f[T: Named](x: mut[T]) -> i32:\n    return run(x, 1)  # ERR `run` needs a class that names `Filter`, and `T` is none",
+        "def f[T: Named](x: mut[T]) -> i32:\n    return run(x, 1)  # ERR `run` needs a `Filter`, and `T` is none",
         "def f[T: Filter](x: mut[T]) -> i32:\n    return run(x, 1)",
         // Only what a protocol declares can be used.
         "def f[T: Filter](x: mut[T]) -> i32:\n    return x.total  # ERR `T` has no `total`",
@@ -445,7 +445,7 @@ fn a_type_has_all_that_a_type_parameter_needs() {
         "def f(x: Holds[Two]) -> None:  # ERR `Holds` needs a `T` that is Copy, and `Two` is not\n    pass",
         // What a `T` needs is what it can be passed as, in any order.
         "def f[T: Named & Filter](x: mut[T]) -> i32:\n    return both(x, 1) + run(x, 1)",
-        "def f[T: Named](x: mut[T]) -> i32:\n    return both(x, 1)  # ERR `both` needs a class that names `Filter`, and `T` is none",
+        "def f[T: Named](x: mut[T]) -> i32:\n    return both(x, 1)  # ERR `both` needs a `Filter`, and `T` is none",
         "def f[T: Named & Sized](a: T, b: T) -> T:\n    return larger(a, b)  # ERR `larger` needs a `T` that is Copy, and `T` is not",
         "def f[T: Named & Copy](x: T) -> T:\n    y = x\n    return x",
         "def f[T: Named & Copy](a: T, b: T) -> bool:\n    return a == b  # ERR `T` values cannot be compared this way",
@@ -454,7 +454,7 @@ fn a_type_has_all_that_a_type_parameter_needs() {
         "def f[T: Named & Renamed](x: ref[T]) -> i32:\n    return x.name()  # ERR `T` has a `name` of `Named` and `Renamed`, so this could be either",
         "def f[T: Seq[i32] & Index[u8, i32]](x: ref[T]) -> i32:\n    return x[0]  # ERR `T` has a `__getitem__` of `Seq` and `Index`, so this could be either",
         // One that extends others.
-        "def f[T: Sized](x: mut[T]) -> i32:\n    return resized(x)  # ERR `resized` needs a class that names `Resized`, and `T` is none",
+        "def f[T: Sized](x: mut[T]) -> i32:\n    return resized(x)  # ERR `resized` needs a `Resized`, and `T` is none",
         "@dataclass\nclass A(Resized):  # ERR a `Sized` has a `def size(self) -> u32`\n    n: i32\n    def resize(self: mut[Self], n: i32) -> None:\n        pass",
         "class A(A, Protocol):  # ERR `A` needs itself as a protocol\n    def a(self) -> i32: ...",
         "class A(Item, Protocol):  # ERR `Item` is not a protocol\n    def a(self) -> i32: ...",

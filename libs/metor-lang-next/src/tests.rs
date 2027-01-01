@@ -158,7 +158,7 @@ fn the_stubs_repeat_the_prelude() {
     let stubs = stubs.replace(", metaclass=_ProtocolMeta", "");
     let is_public = |line: &&str| {
         let name = line.trim_start().strip_prefix("def ");
-        line.starts_with("class ")
+        line.starts_with("class ") && !line.starts_with("class _")
             || name.is_some_and(|name| !name.starts_with('_') || name.starts_with("__init__"))
     };
     let prelude = include_str!("prelude.py").lines();
@@ -177,7 +177,9 @@ fn the_stubs_repeat_the_prelude() {
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
     }
     let stubs = include_str!("../typeshed/stdlib/math.pyi");
-    for head in include_str!("math.py").lines().filter(is_public) {
+    // No module can name what comes after the first `@impl`.
+    let (math, _) = include_str!("math.py").split_once("@impl").unwrap();
+    for head in math.lines().filter(is_public) {
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");
     }
     // A `FixedStr` is a `str` to ty, so that needs no other version.

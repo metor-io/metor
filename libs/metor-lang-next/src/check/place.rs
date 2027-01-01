@@ -313,6 +313,7 @@ impl<'db> Checker<'db> {
             DefKind::Alias | DefKind::Class | DefKind::Enum | DefKind::Protocol => {
                 self.error(span, format!("`{name}` is a type, not a value"))
             }
+            DefKind::Impl => self.error(span, format!("`{name}` only holds methods")),
             DefKind::Export => self.error(span, format!("`{name}` is a decorator, not a value")),
         }
     }

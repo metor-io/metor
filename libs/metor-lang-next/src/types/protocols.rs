@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 
 use super::functions::{APPLY, CALL, lends_to};
 use super::generic::show_all;
+use super::impls::impl_errors;
 use super::read::{Param, Reader, Signature, signature};
 use super::{Array, Instance, Mode, Slice, Ty, class, type_params};
 use crate::db::{Def, DefKind, Project, defs, method_name, named, prelude, resolve};
@@ -132,17 +133,18 @@ impl<'db> Instance<'db> {
         let Some((protocol, name)) = self.def(db).method(db) else {
             return self;
         };
-        let class = self.types(db).first().and_then(|ty| ty.instance(db));
-        let is_declared = protocol.kind(db) == DefKind::Protocol;
-        match class {
-            Some(of) if is_declared && of.is_function(db) => of,
-            Some(of) if is_declared => {
+        if protocol.kind(db) != DefKind::Protocol {
+            return self;
+        }
+        match self.types(db)[0].given_by(db, protocol) {
+            Some(of) if of.is_function(db) => of,
+            Some(of) => {
                 let class = of.def(db);
                 let found = resolve(db, class.file(db), method_name(class.name(db), name));
                 let found = match found.filter(|_| conforms(db, class)) {
                     Some(first) if first.version(db).is_some() => {
                         let wanted = self.signature(db);
-                        wanted.met_by(db, first, of, false)
+                        wanted.met_by(db, first, of)
                     }
                     found => found,
                 };
@@ -152,7 +154,7 @@ impl<'db> Instance<'db> {
                     None => self,
                 }
             }
-            _ => self,
+            None => self,
         }
     }
 
@@ -228,13 +230,26 @@ pub(crate) fn conforms<'db>(db: &'db dyn Database, class: Def<'db>) -> bool {
 
 /// Finds which methods a class does not have as its protocols declare them.
 pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
-    let mut errors = operator_errors(db, def);
+    let mut errors = match def.kind(db) {
+        DefKind::Impl => impl_errors(db, def),
+        _ => operator_errors(db, def),
+    };
     if def.kind(db) == DefKind::Protocol {
         return errors;
     }
     let class = Instance::own(db, def);
-    let own = class.ty(db);
+    let own = def.self_ty(db);
+    if own == Ty::Error {
+        return errors;
+    }
     for protocol in &self::class(db, def).protocols {
+        // Something else gives the type of an `@impl` this one.
+        if own
+            .given_by(db, protocol.def(db))
+            .is_some_and(|by| by.def(db) != def)
+        {
+            continue;
+        }
         let of = protocol.of_class(db, own);
         for (declared, name) in methods_in(db, protocol.def(db)) {
             let found = resolve(db, def.file(db), method_name(def.name(db), name));
@@ -254,8 +269,7 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
                 errors.push(Error::new(found.unwrap_or(def).name_span(db), message));
                 continue;
             }
-            let can_copy = protocol.as_call(db).is_some();
-            if found.is_some_and(|first| wanted.met_by(db, first, class, can_copy).is_some()) {
+            if found.is_some_and(|first| wanted.met_by(db, first, class).is_some()) {
                 continue;
             }
             let message = format!(
@@ -271,7 +285,7 @@ pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<
 }
 
 /// The methods that are written in a class or a protocol.
-fn methods_in<'db>(
+pub(super) fn methods_in<'db>(
     db: &'db dyn Database,
     of: Def<'db>,
 ) -> impl Iterator<Item = (Def<'db>, &'db str)> {
@@ -464,26 +478,19 @@ impl<'db> Signature<'db> {
         }
     }
 
-    /// The version of a method of `class` that can be called as this says. If it
-    /// `can_copy`, it can take a copy of what this only lends.
+    /// The version of a method of `class` that can be called as this says. It can take a
+    /// copy of what this only lends.
     fn met_by(
         &self,
         db: &'db dyn Database,
         first: Def<'db>,
         class: Instance<'db>,
-        can_copy: bool,
     ) -> Option<Def<'db>> {
         let mut all = first.versions(db).into_iter();
-        all.find(|method| self.is_met_by(db, *method, class, can_copy))
+        all.find(|method| self.is_met_by(db, *method, class))
     }
 
-    fn is_met_by(
-        &self,
-        db: &'db dyn Database,
-        method: Def<'db>,
-        class: Instance<'db>,
-        can_copy: bool,
-    ) -> bool {
+    fn is_met_by(&self, db: &'db dyn Database, method: Def<'db>, class: Instance<'db>) -> bool {
         // It has the type parameters of its class, and none of its own.
         if type_params(db, method).len() != class.types(db).len() {
             return false;
@@ -496,8 +503,7 @@ impl<'db> Signature<'db> {
             // A `ref` to a scalar is that scalar.
             let is_value =
                 wanted.ty.is_scalar() && ![wanted.mode, found.mode].contains(&Mode::Change);
-            let is_lent =
-                can_copy && wanted.mode == Mode::Read && lends_to(db, found.ty, found.mode);
+            let is_lent = wanted.mode == Mode::Read && lends_to(db, found.ty, found.mode);
             let is_named = wanted.name == found.name || wanted.positional_only;
             is_named
                 && wanted.ty == found.ty

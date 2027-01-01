@@ -92,6 +92,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     let is_init = method.is_some_and(|(_, name)| name == "__init__");
     let class = method.map_or(def, |(class, _)| class);
     reader.is_signal = class.kind(db) == DefKind::Signal;
+    reader.class = method.map(|(class, _)| class);
     let is_static = reader.decorators(f, def.kind(db) == DefKind::Method, is_init);
     signature.has_self = def.kind(db) == DefKind::Method && !is_static;
     signature.external = f.decorator_list.iter().find_map(external);
@@ -102,7 +103,6 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     reader.scope.clone_from(type_params);
     let unnamed = type_params.iter().rev().copied();
     reader.functions = unnamed.take_while(|ty| ty.is_unnamed(db)).collect();
-    reader.class = method.map(|(class, _)| class);
     reader.errors.extend_from_slice(errors);
     if let Some(params) = f.type_params.as_ref().filter(|_| is_init) {
         reader.error(params.range, "`__init__` cannot be generic");
@@ -141,11 +141,7 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
                 if param.default.is_some() {
                     reader.error(span, "`self` cannot have a default");
                 }
-                let ty = match class.kind(db) {
-                    // Its `Self`.
-                    DefKind::Protocol => reader.scope[0],
-                    _ => Instance::own(db, class).ty(db),
-                };
+                let ty = class.self_ty(db);
                 match reader.is_signal && !is_init {
                     true => (ty, Mode::Change),
                     false => reader.receiver(ty, written, is_init, span),
@@ -419,7 +415,7 @@ impl<'db> Reader<'db> {
         }
         match name {
             "bool" => Ok(Ty::Bool),
-            "Self" if let Some(class) = self.class => Ok(Instance::own(self.db, class).ty(self.db)),
+            "Self" if let Some(class) = self.class => Ok(class.self_ty(self.db)),
             "Timestamp" | "Duration" => Err(format!("`{name}` is not in metor-lang-next yet")),
             "int" => Err("`int` exists only at compile time; pick a width, as in `i32`".into()),
             "usize" => Err("there is no `usize`; a length or an index is a `u32`".into()),
@@ -564,6 +560,8 @@ impl<'db> Reader<'db> {
             (mode, inner) if self.file == Project::get(self.db).prelude(self.db) => {
                 (self.ty(inner), mode)
             }
+            // ty takes the `self` of an `@impl` to be one of that.
+            (mode, inner) if self.is_in_impl() && self.ty(inner) == own => (own, mode),
             _ => {
                 let message = "`self` is a `mut[Self]`, a `Self`, or has no type";
                 self.error(span, message);
@@ -571,6 +569,11 @@ impl<'db> Reader<'db> {
                 (own, Mode::Change)
             }
         }
+    }
+
+    fn is_in_impl(&self) -> bool {
+        let kind = self.class.map(|class| class.kind(self.db));
+        kind == Some(DefKind::Impl)
     }
 
     /// Reads what a function returns, and how that is lent if it is.
@@ -612,7 +615,7 @@ impl<'db> Reader<'db> {
                     continue;
                 }
                 None if external(decorator).is_some_and(|name| is_symbol(&name)) => {
-                    if !in_class {
+                    if !in_class || self.is_in_impl() {
                         continue;
                     }
                     "a method cannot be an extern"

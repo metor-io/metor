@@ -385,7 +385,6 @@ fn bad_versions_are_refused() {
         "@overload\ndef f[T: (i32, i64)](x: T) -> i32:\n    return 1\n@overload\ndef f[T: (i64, f64)](x: T) -> i32:  # ERR a call could be for this version\n    return 2",
         "@dataclass\nclass B[T: Copy]:\n    x: T\n    @overload\n    def __mul__(self, k: T) -> i32:\n        return 1\n    @overload\n    def __mul__(self, k: f64) -> i32:  # ERR a call could be for this version\n        return 2",
         "class A:\n    @overload\n    def f(self) -> i32:\n        return 1\n    @overload\n    @staticmethod\n    def f(x: i32) -> i32:  # ERR either all versions have a `self`, or none has\n        return x",
-        "class A(Protocol):\n    @overload\n    def f(self) -> i32: ...  # ERR a protocol's method cannot have versions yet\n    @overload\n    def f(self, x: i32) -> i32: ...  # ERR a protocol's method cannot have versions yet",
         "@export\n@overload\ndef f(x: i32) -> i32:  # ERR a host calls this by its name, so it cannot have other versions\n    return x\n@overload\ndef f(x: f64) -> f64:\n    return x",
         "class A(Seq[i32]):\n    n: i32\n    def __len__(self) -> u32:\n        return 1\n    @overload\n    def __getitem__(self, i: u32) -> ref[i32]:  # ERR `__getitem__` cannot have versions yet\n        return self.n\n    @overload\n    def __getitem__(self, i: bool) -> ref[i32]:  # ERR `__getitem__` cannot have versions yet\n        return self.n",
     ] {

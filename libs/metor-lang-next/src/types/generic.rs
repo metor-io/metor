@@ -347,14 +347,13 @@ impl<'db> Ty<'db> {
                 if let Some(function) = ty.function(db) {
                     return Some(function.why_not(db, of));
                 }
-                let is_function = of.as_call(db).is_some();
+                let can_name = matches!(ty, Ty::Class(_)) && of.as_call(db).is_none();
                 let of = of.show(db);
-                Some(match ty {
-                    _ if is_function => format!("needs a `{of}`, and `{shown}` is none"),
-                    Ty::Class(_) => {
+                Some(match can_name {
+                    true => {
                         format!("needs a `{name}` that names `{of}`, as in `class {shown}({of})`")
                     }
-                    _ => format!("needs a class that names `{of}`, and `{shown}` is none"),
+                    false => format!("needs a `{of}`, and `{shown}` is none"),
                 })
             }
             // The body may copy it.
@@ -365,13 +364,10 @@ impl<'db> Ty<'db> {
         }
     }
 
-    /// Whether it is a class that names this protocol, or a `T` that has to be.
+    /// Whether it has this protocol, or is a `T` that has to.
     fn is_a(self, db: &'db dyn Database, protocol: Instance<'db>) -> bool {
         match self {
-            Ty::Class(_) | Ty::Array(_) | Ty::Slice(_) => {
-                self.instance(db).is_some_and(|of| of.is_a(db, protocol))
-            }
-            Ty::Param { of, .. } => {
+            Ty::Param { of, .. } if of.bound(db).needs().is_some() => {
                 let needs = of.bound(db).needs();
                 let more = protocol.read_only(db);
                 needs.is_some_and(|needs| {
@@ -379,7 +375,10 @@ impl<'db> Ty<'db> {
                     all.any(|of| *of == protocol || Some(*of) == more)
                 })
             }
-            _ => false,
+            _ => self.each(db).into_iter().all(|ty| {
+                let given = ty.given_by(db, protocol.def(db));
+                given.is_some_and(|of| of.is_a(db, protocol))
+            }),
         }
     }
 

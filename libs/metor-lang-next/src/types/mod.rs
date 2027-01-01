@@ -8,6 +8,7 @@ use crate::db::Def;
 mod classes;
 mod functions;
 mod generic;
+mod impls;
 mod protocols;
 mod read;
 mod type_args;

@@ -23,6 +23,8 @@ pub(crate) struct Class<'db> {
     /// The protocols that it names, and those that they extend, each without the
     /// `Self`.
     pub protocols: Vec<Instance<'db>>,
+    /// The `X` of an `Impl[P, X]`, whose first protocol is the `P`.
+    pub target: Option<Ty<'db>>,
     /// The name and number of each member of an enum.
     pub members: Vec<(Name, i128)>,
     pub errors: Vec<Error>,
@@ -94,6 +96,11 @@ pub fn class<'db>(db: &'db dyn Database, def: Def<'db>) -> Class<'db> {
     reader.scope.clone_from(params);
     class.errors.extend_from_slice(errors);
     let bases = written.arguments.iter().flat_map(|args| &args.args);
+    if def.kind(db) == DefKind::Impl {
+        class.target = reader.target(written, &mut class.protocols);
+        class.errors.append(&mut reader.errors);
+        return class;
+    }
     for base in bases.skip(usize::from(is_enum)) {
         let message = match name_of(base) {
             Some("Protocol") => continue,
@@ -230,6 +237,8 @@ impl Class<'_> {
                 (_, Some([only])) if name_of(only) == Some("Copy") => {
                     self.copy = Some(decorator.range);
                 }
+                // What is not one is reported with its base.
+                (Some("impl"), _) => {}
                 (Some("export"), _) => {
                     self.error(decorator.range, "only a function can be exported");
                 }

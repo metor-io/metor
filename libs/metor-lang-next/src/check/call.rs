@@ -93,6 +93,7 @@ impl<'db> Checker<'db> {
                 at,
                 format!("`{name}` is a protocol; make a class that names it"),
             ),
+            DefKind::Impl => self.error(at, format!("`{name}` only holds methods")),
             DefKind::Alias => self.error(at, format!("`{name}` is a type, not a function")),
             DefKind::Export => self.error(at, format!("`{name}` is a decorator, not a function")),
             DefKind::Const => self.error(at, format!("`{name}` is a constant, not a function")),

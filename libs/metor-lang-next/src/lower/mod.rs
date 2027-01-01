@@ -215,7 +215,7 @@ impl<'db> Lower<'db> {
             "MaybeUninit.__init__" | "uninit_array" => {}
             "MaybeUninit.unsafe_take" | "_transmute" => self.same_bytes(returns),
             "_move_items" => self.move_items(),
-            "sqrt" => {
+            "_Float.sqrt" => {
                 let (x, span) = (Place::local(self.homes[0]), Span::default());
                 let ty = self.scalar_of(returns);
                 let root = M::Sqrt(Box::new(Expr::new(ty, M::Load(x, span))));

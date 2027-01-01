@@ -186,7 +186,7 @@ pub(crate) fn type_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Erro
             errors.extend(signal::errors(db, def));
             Vec::new()
         }
-        DefKind::Class | DefKind::Enum | DefKind::Protocol => {
+        DefKind::Class | DefKind::Enum | DefKind::Protocol | DefKind::Impl => {
             errors.extend(class_errors(db, def));
             let fields = class(db, def).fields.iter();
             fields.map(|field| field.has_default).collect()

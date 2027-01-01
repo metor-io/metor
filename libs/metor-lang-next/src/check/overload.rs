@@ -401,8 +401,15 @@ impl<'db> Checker<'db> {
     /// If so, one that leaves out all that has a default is.
     fn overlap(&mut self, a: Def<'db>, b: Def<'db>) -> bool {
         let class = a.method(self.db).map(|(class, _)| class);
-        // Both are for one class, whatever its types are.
-        let of = class.map_or_else(Vec::new, |class| self.type_args(class, &[], None));
+        // Both are for one class, whatever its types are. The `Self` of a protocol is always
+        // some `T`, and so never what a version has there.
+        let of = class.map_or_else(Vec::new, |class| {
+            let known = match class.kind(self.db) {
+                DefKind::Protocol => &type_params(self.db, class)[..1],
+                _ => &[],
+            };
+            self.type_args(class, known, None)
+        });
         let sigs = [a, b].map(|def| signature(self.db, def));
         let needs = sigs.map(|sig| sig.params.iter().filter(|param| !param.has_default).count());
         let needs = needs[0].max(needs[1]);
@@ -484,15 +491,10 @@ pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let at = def.name_span(db);
     let name = def.called(db);
     let all = def.versions(db);
-    let of_protocol = def
-        .method(db)
-        .is_some_and(|(class, _)| class.kind(db) == DefKind::Protocol);
     let mut binary = BINARY.iter();
     let is_arithmetic = binary.any(|(_, left, right)| [*left, *right].contains(&name))
         || UNARY.iter().any(|(_, own)| *own == name);
-    let message = if of_protocol {
-        "a protocol's method cannot have versions yet".into()
-    } else if name.starts_with("__") && !is_arithmetic {
+    let message = if name.starts_with("__") && !is_arithmetic {
         format!("`{name}` cannot have versions yet")
     } else if signature(db, all[0]).has_self != signature(db, def).has_self {
         "either all versions have a `self`, or none has".into()

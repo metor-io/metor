@@ -145,7 +145,7 @@ impl<'db> Ty<'db> {
 }
 
 impl<'db> Def<'db> {
-    fn is_function_protocol(self, db: &'db dyn Database) -> bool {
+    pub(super) fn is_function_protocol(self, db: &'db dyn Database) -> bool {
         self.file(db) == Project::get(db).prelude(db) && [FN, FN_MUT].contains(&&**self.name(db))
     }
 }

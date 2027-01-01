@@ -1,6 +1,6 @@
 # Wrappers: classes that ordinary code works on
 
-Status: agreed 2026-12-31. `__apply__` is built in `metor-lang-next`. The protocols for `math`, `Real`, and units are not.
+Status: agreed 2026-12-31. `__apply__` is built in `metor-lang-next`. Since 2027-01-01, so are `@impl`, the protocols for `math`, and `Real`. Units are not.
 
 A wrapper is a class around a `T` on which code for a `T` still works: a value that may be invalid, a number with a unit, a number with its derivative. [Signals](signals.md) are apart from this, see the end.
 
@@ -57,11 +57,11 @@ A wrapper says what an operation does by having the method for it. Operators hav
 class Sin(Protocol):
     def sin(self) -> Self: ...
 
-def sin[T: Sin](x: T) -> T:
+def sin[T: Sin](x: ref[T], /) -> T:
     return x.sin()
 ```
 
-Each function of `math` gets such a protocol, so that a class can have only some of them. `Real` is all of them, and the operators:
+Each function of `math` has such a protocol, so that a class can have only some of them. `Real` is all of them, and the operators:
 
 ```python
 class Real(Sin, Sqrt, ..., Protocol): ...
@@ -97,14 +97,14 @@ class Dual(Real):
     def sin(self) -> Dual:
         return Dual(sin(self.value), cos(self.value) * self.slope)
 
-def curve[T: Real](x: T) -> T:
+def curve[T: Real](x: ref[T]) -> T:
     return x * sin(x) - 1.0
 
 curve(2.0)               # 0.8186
 curve(Dual(2.0, 1.0))    # 0.8186, with the slope 0.0770
 ```
 
-`curve` is checked once, for any `T: Real`. Then there is a version for each type:
+This leaves out most of what a `Real` has. `curve` is checked once, for any `T: Real`. Then there is a version for each type:
 
 | | `T = f64` | `T = Dual` | At `x = 2` |
 |---|---|---|---|
@@ -114,17 +114,13 @@ curve(Dual(2.0, 1.0))    # 0.8186, with the slope 0.0770
 
 `def plain(x: f64) -> f64` does not take a `Dual`, and the error says to declare a `T: Real`. Checking its body again with a `Dual` would be as C++ templates are.
 
-This runs today, with named methods in place of operators and a class in place of `f64`.
+`tests/impls.rs` has all of it.
 
 ## What it needs
 
-| | |
-|---|---|
-| Operators of a `T` with a bound | Today a `T` has to list number types |
-| `f64` having a protocol | `@impl` in the prelude, see [rewrite.md](rewrite.md) |
-| `Metre + M` in a type | Only for units |
+Only units need more, which is `Metre + M` in a type.
 
-`Real` takes plain numbers as `f64`, so an `f32` is no `Real` at first.
+`Real` takes plain numbers as `f64`. An `f32` is one too, and rounds them. It has no comparisons yet, as no class can have a `<`. `sin(x)` takes 2 ns more in wasmi than a call of the C function, as the inliner leaves a few copies of `x`.
 
 **Cost.** Two operations on a `Checked[f64]` in a loop take 25 ns in wasmi, 17 ns if source writes out what `__apply__` does, and 8 ns with two variables in place of the class. A class is always in memory, so adding numbers that have a unit takes 11 ns in wasmi, and 4 ns without. LLVM should remove that, which is not measured. For WASM, small `Copy` classes would have to be in local variables.
 

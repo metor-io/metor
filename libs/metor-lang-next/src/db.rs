@@ -92,6 +92,9 @@ pub(crate) enum DefKind {
     Enum,
     /// `class Name(Protocol)`, which declares methods that other classes have.
     Protocol,
+    /// `@impl class Name(Impl[P, X])`, which holds the methods that give an `X` the
+    /// protocol `P`.
+    Impl,
     /// `name = value`, or `name: ty = value`.
     Const,
     /// `type name = ty`
@@ -217,6 +220,7 @@ pub fn items<'db>(db: &'db dyn Database, file: SourceFile) -> Items<'db> {
                 let mut bases = class.arguments.iter().flat_map(|args| &args.args);
                 let kind = match bases.any(|base| name_of(base) == Some("Protocol")) {
                     true => DefKind::Protocol,
+                    false if is_impl(&class) => DefKind::Impl,
                     false => DefKind::Class,
                 };
                 found.push((name, kind, at, class.into()));
@@ -319,6 +323,19 @@ fn split_signal(mut f: ast::StmtFunctionDef) -> (ast::StmtFunctionDef, [ast::Stm
     let mut call = method("__call__", true);
     call.body = body;
     (f, [init, call])
+}
+
+/// Whether a class is marked as an `@impl`, or has an `Impl[..]`. It needs both.
+fn is_impl(class: &ast::StmtClassDef) -> bool {
+    let mut names = class.decorator_list.iter().map(|d| name_of(&d.expression));
+    let mut bases = class.arguments.iter().flat_map(|args| &args.args);
+    names.any(|name| name == Some("impl")) || bases.any(|base| in_impl(base).is_some())
+}
+
+/// What is in the brackets of an `Impl[..]`.
+pub(crate) fn in_impl(base: &ast::Expr) -> Option<&ast::Expr> {
+    let of = base.as_subscript_expr()?;
+    (name_of(&of.value) == Some("Impl")).then_some(&*of.slice)
 }
 
 fn is_overload(f: &ast::StmtFunctionDef) -> bool {
@@ -435,6 +452,13 @@ pub fn line(db: &dyn Database, file: SourceFile, offset: u32) -> u32 {
 #[salsa::tracked(returns(deref))]
 pub fn defs<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
     items(db, file).defs.clone()
+}
+
+/// Each `@impl` of a file.
+#[salsa::tracked(returns(deref))]
+pub fn impls<'db>(db: &'db dyn Database, file: SourceFile) -> Vec<Def<'db>> {
+    let all = defs(db, file).iter().copied();
+    all.filter(|def| def.kind(db) == DefKind::Impl).collect()
 }
 
 /// The module and name that `name` is imported from, which has no name if it is the
