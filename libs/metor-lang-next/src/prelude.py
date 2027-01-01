@@ -763,8 +763,8 @@ def _is_space(byte: u8, /) -> bool:
 def _parse[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: Slice[u8], /) -> T | None: ...
 
 
-# `f64.parse(text)` calls this.
-def _parse_text[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: str, /) -> T | None:
+def parse[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: str, /) -> T | None:
+    """The number that all of `text` is, as in `parse[f64]("2.5")`."""
     return _parse(text._bytes)
 
 

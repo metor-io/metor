@@ -172,7 +172,7 @@ fn the_stubs_repeat_the_prelude() {
         // Source writes these as `Fn[[A], R]`.
         .filter(|line| !line.starts_with("class Fn"))
         .collect();
-    assert_eq!(heads.len(), 61);
+    assert_eq!(heads.len(), 62);
     for head in heads {
         // Those without a docstring have a `...` after them.
         assert!(stubs.lines().any(|line| line.starts_with(head)), "{head}");

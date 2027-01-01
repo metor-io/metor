@@ -147,16 +147,16 @@ Neither the panel's library nor `metor.nodes` exports anything, so the panel get
 
 ## Size
 
-These are goals, not measurements. Lines are without blanks and comments.
+Lines are without blanks and comments. The goals were set before generic classes, protocols, `@overload`, `@impl`, `__apply__`, and signals were in the plan.
 
-| Part | Now | Goal |
-|---|---|---|
-| `syntax`, `db`, `types` | 3,580 | 2,800 |
-| Checking and lowering | 8,890 | 5,000 |
-| Borrow and MIR checkers | 1,200 | 900 |
-| WASM, linker, libraries | 1,890 | 1,700 |
-| LLVM and its ABI | 1,330 | 1,200 |
-| Interpreter, without tests | 1,530 | 1,300 |
+| Part | Old | Goal | Now, 2027-01-01 |
+|---|---|---|---|
+| `syntax`, `db`, `types` | 3,580 | 2,800 | 3,590 |
+| Checking and lowering, with the tree and MIR | 8,890 | 5,000 | 7,290 |
+| Borrow and MIR checkers | 1,200 | 900 | 940 |
+| WASM, linker, libraries | 1,890 | 1,700 | 2,330, of which `inline` and `unroll` are 530 |
+| LLVM and its ABI | 1,330 | 1,200 | Not built |
+| Interpreter, without tests | 1,530 | 1,300 | 730 |
 
 No file should be over about 600 lines.
 
@@ -530,8 +530,8 @@ class Quat:
 
 Each version is a definition of its own, with a number beside its name. So only the checker knows of them, in `check/overload.rs`: the tree says which one a call is for.
 
-- **The types of the arguments decide**, with how many there are and what they are called. The order of the versions never does. If one call could be for two, the more specific one is called, and it is an error where they are defined if neither is. Only names can still make a call fit two, as in `h(a=1, b=True)` for an `h(a, b)` and an `h(b, a)`, and that is an error at the call.
-- **A version is more specific than another if all that it takes could be converted for the other**, but not the other way around: `Array[f64, Literal[3]]` than `Slice[f64]`, `FixedStr` than `str`, `i32` than `i32 | None`. This asks the function that says what an argument can be converted to, so there is no list of these. A `T` and an `i32` are still an error, because that would be specialization. Adding a version can change what a call runs, so versions should differ in how fast they are, and not in what they mean.
+- **The types of the arguments decide**, with how many there are and what they are called. The order of the versions never does. If one call could be for two, the more specific one is called, and the call is an error if neither is. The versions themselves are not compared, so two that are ambiguous are only an error once a call could be for both.
+- **A version is more specific than another if all that it takes could be converted for the other**, but not the other way around: `Array[f64, Literal[3]]` than `Slice[f64]`, `FixedStr` than `str`, `i32` than `i32 | None`. This asks the function that says what an argument can be converted to, so there is no list of these. A call that fits both a `T` and an `i32` is an error, because that would be specialization. Adding a version can change what a call runs, so versions should differ in how fast they are, and not in what they mean.
 - **A literal is an integer if a version takes that, and else a float.** If that leaves more than one, it is an `i64` or an `f64`. If that is none of them, it is an error. Adding a version can so change what `v * 2.0` calls, as in Rust.
 - **The arguments are checked by themselves first**, if more than one version has the right number of them. So the type of a parameter does not help with an argument there.
 - **To try a version, the checker runs unification, and undoes it.** `set` lists what got a type, so that nothing is copied.

@@ -46,9 +46,6 @@ _: Any
 
 class _Num[S]:
     def __new__(cls, x: _Num[Any], /) -> Self: ...
-    @staticmethod
-    def parse(text: str, /) -> S | None:
-        """The number that all of `text` is, as Rust reads it."""
     def __add__(self, o: S, /) -> S: ...
     def __radd__(self, o: S, /) -> S: ...
     def __sub__(self, o: S, /) -> S: ...
@@ -445,6 +442,9 @@ class Quat[T: (f32, f64)]:
         """Roll, pitch, and yaw, as `from_euler` takes them."""
     def to_rot_mat(self) -> Array[T, Literal[3], Literal[3]]:
         """The matrix `m` for which `m @ v` is `q * v`."""
+
+def parse[T: (i8, i16, i32, i64, u8, u16, u32, u64, f32, f64)](text: str, /) -> T | None:
+    """The number that all of `text` is, as in `parse[f64]("2.5")`."""
 
 def find[T: Eq](xs: Slice[T], x: ref[T], /) -> u32 | None:
     """Where the first element is that equals `x`."""

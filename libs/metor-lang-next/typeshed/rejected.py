@@ -173,10 +173,10 @@ def shown_as(text: str) -> str:
 
 
 def reads(text: str) -> f64 | None:
-    x: i32 = f64.parse(text)  # ty: ignore[invalid-assignment]
+    x: i32 = parse(text)  # ty: ignore[invalid-assignment]
     if 1 in text:  # ty: ignore[unsupported-operator]
         return None
-    return f64.parse(text)
+    return parse[f64](text)
 
 
 def delta(x: Signal[f64]) -> Signal[f64]:

@@ -8,7 +8,7 @@ use salsa::Database;
 
 use super::call::{args, parameter};
 use super::{Checker, Expr, Ty};
-use crate::db::{Def, DefKind};
+use crate::db::Def;
 use crate::syntax::{Error, Span};
 use crate::types::{APPLY, BINARY, CanBe, Instance, Mode, Param, UNARY, signature, type_params};
 
@@ -355,74 +355,6 @@ impl<'db> Checker<'db> {
         let method = Instance::new(self.db, *method, types);
         Some(self.operate(method, [(0, x.clone())], span))
     }
-
-    /// Whether a call could be for either of two versions, and neither is more specific.
-    /// If so, one that leaves out all that has a default is.
-    fn overlap(&mut self, a: Def<'db>, b: Def<'db>) -> bool {
-        let class = a.method(self.db).map(|(class, _)| class);
-        // Both are for one class, whatever its types are. The `Self` of a protocol is always
-        // some `T`, and so never what a version has there.
-        let of = class.map_or_else(Vec::new, |class| {
-            let known = match class.kind(self.db) {
-                DefKind::Protocol => &type_params(self.db, class)[..1],
-                _ => &[],
-            };
-            self.type_args(class, known, None)
-        });
-        let sigs = [a, b].map(|def| signature(self.db, def));
-        let needs = sigs.map(|sig| sig.params.iter().filter(|param| !param.has_default).count());
-        let needs = needs[0].max(needs[1]);
-        if sigs.iter().any(|sig| needs > sig.params.len()) {
-            return false;
-        }
-        let [a, b] = [a, b].map(|def| {
-            let params = &signature(self.db, def).params;
-            let mut places: Vec<_> = (0..params.len()).collect();
-            places.sort_by_key(|place| params[*place].has_default);
-            places.truncate(needs);
-            (def, places)
-        });
-        let [a_types, b_types] = [&a, &b].map(|(def, _)| self.type_args(*def, &of, None));
-        let mut both = self
-            .types_at(&a, &a_types)
-            .into_iter()
-            .zip(self.types_at(&b, &b_types));
-        if !both.all(|(a, b)| self.share(a, b)) {
-            return false;
-        }
-        let [a_own, b_own] = [&a, &b].map(|(def, _)| type_params(self.db, *def));
-        if !self.in_bounds(a_own, &a_types) || !self.in_bounds(b_own, &b_types) {
-            return false;
-        }
-        // Two that are the same number have to be one that both allow.
-        for (a, a_ty) in a_own.iter().zip(&a_types).filter(|(a, _)| a.is_number()) {
-            for (b, b_ty) in b_own.iter().zip(&b_types).filter(|(b, _)| b.is_number()) {
-                let allowed = b.each(self.db);
-                if self.known_ty(*a_ty) == self.known_ty(*b_ty)
-                    && !a.each(self.db).iter().any(|ty| allowed.contains(ty))
-                {
-                    return false;
-                }
-            }
-        }
-        let known = class.map_or(&[][..], |class| type_params(self.db, class));
-        !self.is_narrower(&a, &b, known) && !self.is_narrower(&b, &a, known)
-    }
-
-    /// Whether something fits both types.
-    fn share(&mut self, a: Ty<'db>, b: Ty<'db>) -> bool {
-        let (a, b) = (self.known_ty(a), self.known_ty(b));
-        match (a, b) {
-            _ if self.fits(a, b) || self.fits(b, a) => true,
-            (Ty::Option(_), Ty::Option(_)) => true,
-            (Ty::Option(of), other) | (other, Ty::Option(of)) => self.share(of.of(self.db), other),
-            (Ty::Union(of), other) | (other, Ty::Union(of)) => {
-                let mut all = of.all(self.db).iter();
-                all.any(|ty| self.share(*ty, other))
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Which parameter each argument of a call is for, if the call has all that these need
@@ -441,7 +373,8 @@ fn places(params: &[Param<'_>], first: usize, call: &ast::ExprCall) -> Option<Ve
     has_all.then_some(places)
 }
 
-/// Finds what is wrong with one version, given those that are before it.
+/// Finds what is wrong with one version. Whether a call could be for two is only known
+/// where that is.
 pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     // How many values an `__apply__` is for says which it is, see `apply::errors`.
     if def.version(db).is_none() || def.called(db) == APPLY {
@@ -460,17 +393,7 @@ pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     } else if type_params(db, def).iter().any(|ty| ty.is_unnamed(db)) {
         "one that takes a function cannot have versions yet".into()
     } else {
-        let mut before = all.into_iter().take_while(|other| *other != def);
-        let other = before.find(|other| Checker::new(db, def.file(db)).overlap(*other, def));
-        let Some(other) = other else {
-            return Vec::new();
-        };
-        let message = "a call could be for this version or for another";
-        let mut error = Error::new(at, message);
-        error
-            .labels
-            .push((other.name_span(db), "the other one".into()));
-        return vec![error];
+        return Vec::new();
     };
     vec![Error::new(at, message)]
 }

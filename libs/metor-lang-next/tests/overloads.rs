@@ -374,19 +374,39 @@ fn bad_versions_are_refused() {
         "def f(x: i32) -> i32:\n    return x\ndef f(x: f64) -> f64:  # ERR `f` is defined twice\n    return x",
         "@overload\ndef f(x: i32) -> i32:\n    return x\ndef f(x: f64) -> f64:  # ERR `f` is defined twice; mark each version with `@overload`\n    return x",
         "@overload\ndef f(x: i32) -> i32:  # ERR this is the only version, so it needs no `@overload`\n    return x",
-        "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(y: i32) -> i32:  # ERR a call could be for this version or for another\n    return y",
-        "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(x: i32, y: i32 = 1) -> i32:  # ERR a call could be for this version\n    return x",
-        "@overload\ndef f(x: Vec3 | None) -> i32:\n    return 1\n@overload\ndef f(x: Turn | None) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f(a: Slice[i32], b: ref[Array[i32, Literal[2]]]) -> i32:\n    return 1\n@overload\ndef f(a: ref[Array[i32, Literal[2]]], b: Slice[i32]) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f(xs: Slice[i32]) -> i32:\n    return 1\n@overload\ndef f(xs: Array[i32, Literal[2]] | None) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f(x: i32 | None) -> i32:\n    return 1\n@overload\ndef f(x: i64 | None) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f[T](xs: Slice[T], n: i32) -> i32:\n    return 1\n@overload\ndef f(xs: Slice[i32], n: i32) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f[T: Copy](x: T) -> i32:\n    return 1\n@overload\ndef f(x: i32) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@overload\ndef f[T: (i32, i64)](x: T) -> i32:\n    return 1\n@overload\ndef f[T: (i64, f64)](x: T) -> i32:  # ERR a call could be for this version\n    return 2",
-        "@dataclass\nclass B[T: Copy]:\n    x: T\n    @overload\n    def __mul__(self, k: T) -> i32:\n        return 1\n    @overload\n    def __mul__(self, k: f64) -> i32:  # ERR a call could be for this version\n        return 2",
         "class A:\n    @overload\n    def f(self) -> i32:\n        return 1\n    @overload\n    @staticmethod\n    def f(x: i32) -> i32:  # ERR either all versions have a `self`, or none has\n        return x",
         "@export\n@overload\ndef f(x: i32) -> i32:  # ERR a host calls this by its name, so it cannot have other versions\n    return x\n@overload\ndef f(x: f64) -> f64:\n    return x",
         "class A(Seq[i32]):\n    n: i32\n    def __len__(self) -> u32:\n        return 1\n    @overload\n    def __getitem__(self, i: u32) -> ref[i32]:  # ERR `__getitem__` cannot have versions yet\n        return self.n\n    @overload\n    def __getitem__(self, i: bool) -> ref[i32]:  # ERR `__getitem__` cannot have versions yet\n        return self.n",
+    ] {
+        assert!(is_marked_right(HEAD, source), "{source}");
+    }
+}
+
+/// Versions that one call could be for are only wrong where there is such a call.
+#[test]
+fn a_call_is_for_one_version() {
+    for source in [
+        "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(y: i32) -> i32:\n    return y\ndef g() -> i32:
+    return f(1)  # ERR this fits more than one version",
+        "@overload\ndef f(x: i32) -> i32:\n    return x\n@overload\ndef f(x: i32, y: i32 = 1) -> i32:\n    return x\ndef g() -> i32:
+    return f(1)  # ERR this fits more than one version",
+        "@overload\ndef f(x: Vec3 | None) -> i32:\n    return 1\n@overload\ndef f(x: Turn | None) -> i32:\n    return 2\ndef g() -> i32:
+    return f(None)  # ERR this fits more than one version",
+        "@overload\ndef f(a: Slice[i32], b: ref[Array[i32, Literal[2]]]) -> i32:\n    return 1\n@overload\ndef f(a: ref[Array[i32, Literal[2]]], b: Slice[i32]) -> i32:\n    return 2\ndef g() -> i32:
+    return f([1, 2], [3, 4])  # ERR this fits more than one version",
+        "@overload\ndef f(xs: Slice[i32]) -> i32:\n    return 1\n@overload\ndef f(xs: Array[i32, Literal[2]] | None) -> i32:\n    return 2\ndef g(xs: ref[Array[i32, Literal[2]]]) -> i32:
+    return f(xs)  # ERR this fits more than one version",
+        "@overload\ndef f(x: i32 | None) -> i32:\n    return 1\n@overload\ndef f(x: i64 | None) -> i32:\n    return 2\ndef g() -> i32:
+    return f(None)  # ERR this fits more than one version",
+        "@overload\ndef f[T](xs: Slice[T], n: i32) -> i32:\n    return 1\n@overload\ndef f(xs: Slice[i32], n: i32) -> i32:\n    return 2\ndef g(xs: Slice[i32]) -> i32:
+    return f(xs, 1)  # ERR this fits more than one version",
+        "@overload\ndef f[T: Copy](x: T) -> i32:\n    return 1\n@overload\ndef f(x: i32) -> i32:\n    return 2\ndef g(x: i32) -> i32:
+    return f(x)  # ERR this fits more than one version",
+        "@overload\ndef f[T: (i32, i64)](x: T) -> i32:\n    return 1\n@overload\ndef f[T: (i64, f64)](x: T) -> i32:\n    return 2\ndef g(x: i64) -> i32:
+    return f(x)  # ERR this fits more than one version",
+        "@dataclass\nclass B[T: Copy]:\n    x: T\n    @overload\n    def __mul__(self, k: T) -> i32:\n        return 1\n    @overload\n    def __mul__(self, k: f64) -> i32:\n        return 2\ndef g(b: ref[B[f64]]) -> i32:
+    return b * 2.0  # ERR this could be",
+        "@overload\ndef f[T: Copy](x: T) -> i32:\n    return 1\n@overload\ndef f(x: i32) -> i32:\n    return 2\ndef g(x: f64) -> i32:\n    return f(x)",
     ] {
         assert!(is_marked_right(HEAD, source), "{source}");
     }

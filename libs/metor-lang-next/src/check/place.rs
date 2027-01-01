@@ -273,6 +273,7 @@ impl<'db> Checker<'db> {
         let Some(def) = resolve(self.db, self.file, name.into()) else {
             let message = match module(self.db, self.file, name) {
                 Some(_) => format!("`{name}` is a module; name what is in it, as in `{name}.x`"),
+                None if Ty::number(name).is_some() => format!("`{name}` is a type, not a value"),
                 None => format!("nothing is named `{name}`"),
             };
             return self.error(span, message);

@@ -112,12 +112,12 @@ def warn(text: ref[_Line], /, *, at: Location = caller()) -> None: ...
 1. **`str`, `FixedStr`, and text in quotes.** Built 2026-12-31.
 2. **f-strings**, with the extern for numbers. Built 2026-12-31.
 3. **`log`**, with `import log` and `caller()`. Built 2026-12-31.
-4. **`in`, `match`, and `f64.parse(text)`.** Built 2026-12-31.
+4. **`in`, `match`, and `parse[f64](text)`.** Built 2026-12-31.
 5. **`split`**, which waits for iterators, as it gives any number of parts and there is no heap.
 
 - **`part in text`** calls the `__contains__` of a protocol, `Contains[T]`, which any class can name. An array has none, so `find(xs, x)` searches that.
 - **`case "idle":`** takes a `str` or a `FixedStr`, also in an optional or a field. Text can be anything, so such a `match` needs a `case _`.
-- **`f64.parse(text)`** is `None` unless all of the text is a number, as Rust's `parse` reads it. So `" 1"` and `1_000` are none, and `nan` is one. Each type of number has it. It is the extern `metor_parse`.
+- **`parse[f64](text)`**, a function of the prelude, is `None` unless all of the text is a number, as Rust's `parse` reads it. So `" 1"` and `1_000` are none, and `nan` is one. It works for each type of number, and can leave out the type where something else says it. It calls the extern `metor_parse`. ty does not know the type of a call with one in brackets, so in an editor only `parse(text)` shows a wrong type.
 
 `FrameStr` comes with `metor.fsw`, when that moves to this compiler.
 

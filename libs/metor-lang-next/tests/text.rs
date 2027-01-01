@@ -252,9 +252,9 @@ def others() -> bool:
 
 def reads() -> bool:
     name: Name = \"-12\"
-    n = i32.parse(name)
-    x = f64.parse(\" 2.5\".strip())
-    rest = i8.parse(\"128\") is None and u8.parse(\"-1\") is None and f32.parse(\"\") is None
+    n = parse[i32](name)
+    x: f64 | None = parse(\" 2.5\".strip())
+    rest = parse[i8](\"128\") is None and parse[u8](\"-1\") is None and parse[f32](\"\") is None
     return n is not None and n == -12 and x is not None and x == 2.5 and rest
 ";
 
@@ -273,7 +273,7 @@ fn numbers_are_read_as_rust_does() {
         ($($ty:ident)*) => {$({
             let ty = stringify!($ty);
             let mut host = compile(&format!(
-                "@export\ndef f(text: str) -> {ty} | None:\n    return {ty}.parse(text)\n"
+                "@export\ndef f(text: str) -> {ty} | None:\n    return parse[{ty}](text)\n"
             ));
             let size = size_of::<$ty>();
             for text in [
@@ -311,9 +311,10 @@ fn bad_text_is_refused() {
         "def f(text: str) -> i32:\n    match text:  # ERR this `match` needs a `case _`\n        case \"a\":\n            return 1",
         "def f(text: str) -> None:\n    match text:\n        case 1:  # ERR a `str` does not match a value\n            pass\n        case _:\n            pass",
         "def f(x: i32) -> None:\n    match x:\n        case \"a\":  # ERR a `i32` does not match text\n            pass\n        case _:\n            pass",
-        "def f(text: str) -> None:\n    x = f64.parse()  # ERR `parse` takes one value",
-        "def f(text: str) -> None:\n    x = f64.parse(1)  # ERR expected `str`, found an integer",
-        "def f(text: str) -> None:\n    x = f64.read(text)  # ERR `f64` has no `read`",
+        "def f(text: str) -> None:\n    x = parse[f64]()  # ERR `text` is missing",
+        "def f(text: str) -> None:\n    x: i32 | None = parse[f64](text)  # ERR expected `i32`, found `f64 | None`",
+        "def f(text: str) -> None:\n    x = parse[f64](1)  # ERR expected `str`, found an integer",
+        "def f(text: str) -> None:\n    x = f64.read(text)  # ERR `f64` is a type, not a value",
         "def f() -> None:\n    name: Name = \"abcde\"  # ERR this has 5 bytes, and there is room for 4",
         "def f() -> u8:\n    return \"abc\"[0]  # ERR text has no elements; `text.as_bytes()` has its bytes",
         "def f(name: mut[Name]) -> None:\n    name[0:1] = \"b\"  # ERR a part of text cannot be changed",
