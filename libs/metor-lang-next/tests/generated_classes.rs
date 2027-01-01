@@ -1017,6 +1017,8 @@ fn is_about_literal(error: &metor_lang::Diagnostic) -> bool {
 /// it did. All of them have to do the same.
 fn run(compiler: &Compiler, old: Option<&[u8]>, source: &str, seed: u64, limits: &mut u32) {
     let module = compiler.compile().expect("nothing is wrong").wasm;
+    #[cfg(feature = "native")]
+    let natives = common::native::Native::both(compiler);
     for n in [0_i32, 3, 6] {
         let context = format!("seed {seed}, test({n})\n{source}");
         let result = match verify::call(compiler, "test", &[n as u64], 50_000) {
@@ -1028,6 +1030,12 @@ fn run(compiler: &Compiler, old: Option<&[u8]>, source: &str, seed: u64, limits:
             // A slice can be shorter than what an index was made for.
             Err(Stop::Trap) => None,
         };
+        #[cfg(feature = "native")]
+        for native in &natives {
+            let found = native.scalar("test", &[n as u64]).ok();
+            let found = found.map(|value| value.expect("it has a result") as i32);
+            assert_eq!(found, result, "{context}");
+        }
         for wasm in std::iter::once(&*module).chain(old) {
             let mut host = Host::new(wasm, Some(20_000_000));
             let found = match host.call("test", &[Val::I32(n)]) {

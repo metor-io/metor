@@ -3,7 +3,9 @@
 mod common;
 
 use common::{Host, check_all, from_bits, is_marked_right, save, to_bits};
-use metor_lang_next::manifest::{Arg, By, Function, Kind, Manifest, ParseError, SECTION, TypeId};
+use metor_lang_next::manifest::{
+    Arg, By, Function, Kind, Manifest, ParseError, SECTION, Type, TypeId,
+};
 use metor_lang_next::{Compiler, Module};
 
 /// What to pass for a parameter.
@@ -26,6 +28,8 @@ struct Left {
 struct Both {
     module: Module,
     host: Host,
+    #[cfg(feature = "native")]
+    native: Vec<common::native::Native>,
     #[cfg_attr(not(feature = "verify"), expect(dead_code, reason = "nothing runs it"))]
     compiler: Compiler,
 }
@@ -39,6 +43,8 @@ impl Both {
         Both {
             host: Host::new(&module.wasm, None),
             module,
+            #[cfg(feature = "native")]
+            native: common::native::Native::both(&compiler),
             compiler,
         }
     }
@@ -53,18 +59,22 @@ impl Both {
         all.find(|f| f.name == name).expect("it is exported")
     }
 
+    /// The type of what an export returns, if that is anything.
+    fn returns(&self, name: &str) -> Option<&Type> {
+        let id = match name.strip_suffix("_defaults") {
+            Some(of) => self.function(of).defaults,
+            None => self.function(name).returns,
+        };
+        id.map(|id| self.module.manifest.ty(id))
+    }
+
     /// Calls an export in WASM, by what the manifest says, and in the interpreter.
     /// `None` means that it trapped.
     fn call(&mut self, name: &str, args: &[Pass]) -> Option<Left> {
         let manifest = &self.module.manifest;
         let function = manifest.functions.iter().chain(&manifest.constructors);
         let function = function.clone().find(|f| f.name == name);
-        let returns = match (function, name.strip_suffix("_defaults")) {
-            (Some(function), _) => function.returns,
-            (None, Some(of)) => self.function(of).defaults,
-            _ => panic!("nothing is exported as `{name}`"),
-        };
-        let returns = returns.map(|id| manifest.ty(id).clone());
+        let returns = self.returns(name).cloned();
         let is_scalar = |kind: &Kind| matches!(kind, Kind::Number | Kind::Bool | Kind::Enum { .. });
         let out = returns.as_ref().filter(|ty| !is_scalar(&ty.kind));
         let out = out.map(|ty| ty.size as usize);
@@ -120,10 +130,62 @@ impl Both {
         left
     }
 
+    #[cfg(all(feature = "native", feature = "verify"))]
+    fn compare_native(
+        &self,
+        name: &str,
+        args: &[Pass],
+        left: Option<&metor_lang_next::verify::Returned>,
+    ) {
+        use common::native::{aligned, bytes};
+        for native in &self.native {
+            let mut kept = Vec::new();
+            let mut views = Vec::new();
+            let mut list = Vec::new();
+            for arg in args {
+                let value = match arg {
+                    Pass::Null => {
+                        list.push(std::ptr::null());
+                        continue;
+                    }
+                    Pass::Bits(bits) => aligned(&bits.to_ne_bytes()),
+                    Pass::Bytes(value) => {
+                        let value = aligned(value);
+                        list.push(value.as_ptr().cast());
+                        kept.push(value);
+                        continue;
+                    }
+                    Pass::View(value, len) => {
+                        let value = aligned(value);
+                        let address = value.as_ptr().expose_provenance() as u64;
+                        views.push(value);
+                        aligned(&[address.to_ne_bytes(), u64::from(*len).to_ne_bytes()].concat())
+                    }
+                };
+                list.push(value.as_ptr().cast());
+                views.push(value);
+            }
+            let size = self.returns(name).map_or(0, |ty| ty.size as usize);
+            let out = native.call(name, size, &list);
+            let Some(left) = left else {
+                assert!(out.is_err(), "{name}");
+                continue;
+            };
+            let out = out.expect("no trap");
+            match left.scalar {
+                Some(bits) => assert_eq!(out, bits.to_ne_bytes()[..size], "{name}"),
+                None => assert!(is_same(&out, &left.value), "{name}: {left:?}"),
+            }
+            for (value, want) in kept.iter().zip(&left.args) {
+                assert!(is_same(&bytes(value, want.len()), want), "{name}: {left:?}");
+            }
+        }
+    }
+
     #[cfg(feature = "verify")]
     fn compare(&self, name: &str, args: &[Pass], left: Option<&Left>) {
         use metor_lang_next::verify::{self, Stop, call_provided, nothing};
-        let args: Vec<_> = args
+        let passed: Vec<_> = args
             .iter()
             .map(|arg| match arg.clone() {
                 Pass::Bits(bits) => verify::Arg::Scalar(bits),
@@ -132,25 +194,32 @@ impl Both {
                 Pass::View(bytes, len) => verify::Arg::Slice(bytes, len),
             })
             .collect();
-        let again = call_provided(&self.compiler, name, &args, 100_000, &nothing);
+        let again = call_provided(&self.compiler, name, &passed, 100_000, &nothing);
         let Some(left) = left else {
             assert_eq!(again, Err(Stop::Trap), "{name}");
+            #[cfg(feature = "native")]
+            self.compare_native(name, args, None);
             return;
         };
         let again = again.expect("no trap");
-        // WASM has a 0 or anything else where nothing is set.
-        let is_same = |bytes: &[u8], again: &[Option<u8>]| {
-            let mut both = bytes.iter().zip(again);
-            bytes.len() == again.len() && both.all(|(a, b)| b.is_none_or(|b| *a == b))
-        };
         match &left.result {
             Ok(bits) => assert_eq!(again.scalar, Some(*bits), "{name}"),
             Err(bytes) => assert!(is_same(bytes, &again.value), "{name}: {again:?}"),
         }
         assert_eq!(left.args.len(), again.args.len());
-        let mut args = left.args.iter().zip(&again.args);
-        assert!(args.all(|(a, b)| is_same(a, b)), "{name}: {again:?}");
+        let mut both = left.args.iter().zip(&again.args);
+        assert!(both.all(|(a, b)| is_same(a, b)), "{name}: {again:?}");
+        #[cfg(feature = "native")]
+        self.compare_native(name, args, Some(&again));
     }
+}
+
+/// Whether two values are the same. A backend has a 0 or anything else where nothing is
+/// set.
+#[cfg(feature = "verify")]
+fn is_same(bytes: &[u8], again: &[Option<u8>]) -> bool {
+    let mut both = bytes.iter().zip(again);
+    bytes.len() == again.len() && both.all(|(a, b)| b.is_none_or(|b| *a == b))
 }
 
 /// The bytes of these, one after another.

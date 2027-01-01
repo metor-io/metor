@@ -9222,6 +9222,7 @@ dependencies = [
 name = "metor-lang-next"
 version = "0.14.2"
 dependencies = [
+ "inkwell",
  "libm",
  "metor-lang",
  "metor-lang-std",

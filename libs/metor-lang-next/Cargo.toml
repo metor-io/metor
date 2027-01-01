@@ -10,8 +10,11 @@ description = "The rewrite of metor-lang, which will replace it"
 [features]
 # Runs programs in an interpreter, to look for the compiler's own mistakes.
 verify = []
+# Compiles to machine code too. It needs LLVM 21, which `nix develop .#native` has.
+native = ["dep:inkwell"]
 
 [dependencies]
+inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
 miette = { version = "7.2", default-features = false }
 # Pinned exactly: ruff's parser crates do not promise API stability.
 ruff_python_ast = "=0.0.8"
@@ -37,6 +40,10 @@ wasmi = { version = "1.1", default-features = false, features = ["simd", "std"] 
 
 [lints]
 workspace = true
+
+[[test]]
+name = "native"
+required-features = ["native"]
 
 [[test]]
 name = "generated"

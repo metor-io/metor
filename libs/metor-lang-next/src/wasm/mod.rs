@@ -120,11 +120,16 @@ pub(crate) fn frame_size(function: &Function<'_>) -> u32 {
 /// Compiles a function, unless something is wrong with it.
 #[salsa::tracked]
 pub fn code<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Code<'db>> {
+    body(db, instance).map(emit)
+}
+
+/// What to compile for a function, unless something is wrong with it.
+pub(crate) fn body<'db>(
+    db: &'db dyn Database,
+    instance: Instance<'db>,
+) -> Option<&'db Function<'db>> {
     let function = lower(db, instance).as_ref()?;
-    Some(emit(within_stack(
-        function,
-        inlined(db, instance).as_ref()?,
-    )))
+    Some(within_stack(function, inlined(db, instance).as_ref()?))
 }
 
 /// Compiles the function that returns the defaults of another, or of a class.

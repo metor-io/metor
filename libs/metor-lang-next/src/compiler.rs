@@ -178,6 +178,22 @@ impl Compiler {
         Ok(deep(|| link(&self.db, &exported)))
     }
 
+    /// Compiles the same to machine code, and loads it here. `externs` finds the address of
+    /// each C function that the program declares.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`check`](Self::check) does, if that is not empty, or what is missing.
+    #[cfg(feature = "native")]
+    pub fn jit(
+        &self,
+        optimize: bool,
+        externs: &dyn Fn(&str) -> Option<usize>,
+    ) -> Result<crate::Jit, crate::NativeError> {
+        let exported = self.exported().map_err(crate::NativeError::Source)?;
+        deep(|| crate::llvm::jit(&self.db, &exported, optimize, externs))
+    }
+
     #[cfg(feature = "verify")]
     pub(crate) fn db(&self) -> &dyn salsa::Database {
         &self.db

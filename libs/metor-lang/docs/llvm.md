@@ -1,6 +1,6 @@
 # Machine code
 
-How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: LLVM through inkwell is decided. The rest is a proposal, and nothing is built.
+How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: steps 1 and 2 of [the order](#order) are built, and not reviewed yet: the JIT runs every program of the tests.
 
 [The host boundary](host.md) already settles what an export looks like in C, and [externs](externs.md) what a call to Rust looks like. This is about the backend between them, and how LLVM reaches whoever uses it.
 
@@ -21,14 +21,16 @@ MIR ─► inline, unroll ─┬─► wasm ─► link ─► Module
 | `llvm/mod.rs` | Declares functions, constants, and externs, and makes the module |
 | `llvm/emit.rs` | One function's statements, places, and expressions |
 | `llvm/number.rs` | Arithmetic, comparisons, and conversions |
-| `llvm/target.rs` | Which machine, and from a module to an `Object` or a `Jit` |
+| `llvm/jit.rs` | Loads it into this process. What makes an `Object` comes with step 3 |
+| `native.rs` | The `Context`, and why a call can stop. It needs no LLVM, so a host without it has this too |
 
-All of it is behind the feature `native`, which the panel never turns on. It reads the same MIR as `wasm`, after the same inliner. The goal is 1,200 lines with the ABI, against 1,330 in the original.
+All of it is behind the feature `native`, which the panel never turns on. It reads the same MIR as `wasm`, after the same inliner. It is 950 lines so far, and the goal is 1,200 with the ABI, against 1,330 in the original.
 
 ```rust
 impl Compiler {
     pub fn compile_native(&self, machine: &Machine) -> Result<Object, NativeError>;
-    pub fn jit(&self, externs: &dyn Fn(&str) -> Option<usize>) -> Result<Jit, NativeError>;
+    pub fn jit(&self, optimize: bool, externs: &dyn Fn(&str) -> Option<usize>)
+        -> Result<Jit, NativeError>;
 }
 ```
 
@@ -75,9 +77,13 @@ pub struct Context {
 
 The original's has a log and a table of nox's functions as well. Neither is needed: logs are a call to `metor_log`, and nox's functions are symbols like any other extern. That also makes it small enough for firmware.
 
+## Calling by a list
+
+Each export `f` has a second function, `f_call(context, out, args)`, where `args` is a list with the address of each argument. A host that only learns at run time what `f` takes can call that, through `Jit::call`. The tests and a REPL need it, and so will metor for packs. An object file for a Rust crate or for firmware will leave it out.
+
 ## Externs
 
-An extern is an undefined symbol, with the C signature in `externs.md`. It gets no `Context` and returns no status, so it cannot stop the program. Whoever links the object provides it: a Rust crate by depending on `metor-lang-std`, and a `Jit` through the function that it is given.
+An extern is an undefined symbol, with the C signature in `externs.md`. It gets no `Context` and returns no status, so it cannot stop the program. Whoever links the object provides it: a Rust crate by depending on `metor-lang-std`, and a `Jit` through the function that it is given. `metor_lang_std::address` finds all that the library of the language calls.
 
 ## Once for both backends
 
@@ -89,8 +95,22 @@ In wasmi this costs 2 to 5 ns more for each division by a variable, and about th
 
 - **The harness runs each program both ways.** Nearly every integration test calls `Program::int` or `Program::traps`. With `native`, these run the JIT as well and compare, so the whole suite covers LLVM without new tests.
 - **The random programs** compare the interpreter, WASM, and the JIT, with and without optimizing.
-- **LLVM's verifier** runs on every module in tests and in debug builds.
+- **LLVM's verifier** runs on every module.
 - **aarch64 and ARM** are compiled in tests. They run under qemu where that is installed.
+
+## How fast it is
+
+For one round of a loop, in nanoseconds, on x86-64. Both give the same results:
+
+| | wasmi | Machine code |
+|---|---|---|
+| Add two `Vec3` and scale | 54 | 0.4 |
+| `Quat` times `Quat` | 61 | 2.7 |
+| Rotate a `Vec3` | 149 | 9.0 |
+| `f @ p @ transpose(f)`, 6x6 | 1,848 | 131 |
+| An f-string with a number | 337 | 35 |
+
+Compiling these programs takes 11 to 26 ms, with LLVM's `O2`.
 
 ## How LLVM reaches a user
 
@@ -121,8 +141,8 @@ I lean to `lld`. A pack with Rust of its own needs cargo in any case, and so has
 
 ## Order
 
-1. **Scalars, control flow, and the JIT**, with the random scalar programs.
-2. **Values in memory, calls, the stack check, and externs**, with the whole suite in the harness.
+1. **Scalars, control flow, and the JIT**, with the random scalar programs. *Built 2027-01-01.*
+2. **Values in memory, calls, the stack check, and externs**, with the whole suite in the harness. *Built 2027-01-01.*
 3. **Object files**, for x86-64, aarch64, and ARM, and the Rust module that `host.md` describes.
 4. **A static LLVM for releases.**
 5. **Packs**: how to link them, and `detumble_call`.

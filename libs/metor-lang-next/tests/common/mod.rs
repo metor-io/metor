@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "native")]
+pub mod native;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use metor_lang_next::Compiler;
@@ -173,9 +176,11 @@ pub fn errors(source: &str) -> Vec<String> {
 }
 
 /// A program that runs in WASM and, with the feature `verify`, in the interpreter
-/// too.
+/// too. With `native`, so does its machine code.
 pub struct Program {
     host: Host,
+    #[cfg(feature = "native")]
+    native: Vec<native::Native>,
     #[cfg_attr(not(feature = "verify"), expect(dead_code, reason = "nothing runs it"))]
     compiler: Compiler,
     #[cfg_attr(not(feature = "verify"), expect(dead_code, reason = "nothing runs it"))]
@@ -184,16 +189,25 @@ pub struct Program {
 
 impl Program {
     pub fn new(source: &str) -> Program {
-        Program::with(source, library)
+        #[cfg_attr(not(feature = "native"), expect(unused_mut, reason = "it has all"))]
+        let mut program = Program::with(source, library);
+        #[cfg(feature = "native")]
+        {
+            program.native = native::Native::both(&program.compiler);
+        }
+        program
     }
 
-    /// A program that can use what `externs` adds.
+    /// A program that can use what `externs` adds. That is only for WASM and the
+    /// interpreter.
     pub fn with(source: &str, externs: Externs) -> Program {
         let source = exported(source);
         let mut compiler = Compiler::default();
         compiler.set_file("test", &*source);
         Program {
             host: compile_with(&source, externs),
+            #[cfg(feature = "native")]
+            native: Vec::new(),
             compiler,
             externs,
         }
@@ -217,6 +231,11 @@ impl Program {
             let again = again.expect("no trap").scalar;
             assert_eq!(again, Some(result as u64), "{name}{args:?}");
         }
+        #[cfg(feature = "native")]
+        for native in &self.native {
+            let again = native.scalar(name, &bits(args)).expect("no trap");
+            assert_eq!(again, Some(result as u64), "{name}{args:?}");
+        }
         result
     }
 
@@ -231,8 +250,19 @@ impl Program {
             let stop = call(&self.compiler, name, &args, 100_000).err();
             assert_eq!(stop == Some(Stop::Trap), traps, "{name}{args:?}");
         }
+        #[cfg(feature = "native")]
+        for native in &self.native {
+            let stop = native.scalar(name, &bits(args)).err();
+            assert_eq!(stop.is_some(), traps, "{name}{args:?}");
+        }
         traps
     }
+}
+
+/// The bits of each, extended.
+#[cfg(feature = "native")]
+fn bits(args: &[i32]) -> Vec<u64> {
+    args.iter().map(|arg| *arg as u64).collect()
 }
 
 /// Runs the body of a function of an `n: i32` for each case, which says what it returns.

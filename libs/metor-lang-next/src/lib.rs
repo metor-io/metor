@@ -15,8 +15,8 @@
 //! 3. `lower` turns that into `mir`.
 //! 4. `flow` checks what depends on the order that things run in.
 //! 5. `inline` puts small functions where they are called.
-//! 6. `wasm` and `link` make a module, or `verify` runs the MIR. `host` says what
-//!    is in it, and `describe` tells the host.
+//! 6. `wasm` and `link` make a module, `llvm` makes machine code, or `verify` runs the
+//!    MIR. `host` says what is in it, and `describe` tells the host.
 
 #![warn(missing_debug_implementations, unreachable_pub)]
 
@@ -29,9 +29,12 @@ mod host;
 mod inline;
 mod instances;
 mod link;
+#[cfg(feature = "native")]
+mod llvm;
 mod lower;
 pub mod manifest;
 mod mir;
+pub mod native;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -43,3 +46,5 @@ pub mod verify;
 mod wasm;
 
 pub use compiler::{Compiler, Diagnostic, Label, Module};
+#[cfg(feature = "native")]
+pub use llvm::{Jit, NativeError};

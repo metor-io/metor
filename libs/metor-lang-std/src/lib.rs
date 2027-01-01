@@ -21,6 +21,19 @@ mod wasmi;
 #[cfg(feature = "wasmi")]
 pub use self::wasmi::{Level, Line, add_log_to_linker, add_to_linker};
 
+/// The address of the C function of this name, for a program that is compiled in the
+/// process that runs it. Any other is linked.
+#[must_use]
+pub fn address(name: &str) -> Option<usize> {
+    let found = math_address(name)
+        .or_else(|| product_address(name))
+        .or_else(|| square_address(name))
+        .or_else(|| format_address(name))
+        .or_else(|| parse_address(name));
+    let text = (name == "metor_format_text").then_some(metor_format_text as *const ());
+    found.or(text).map(|address| address.expose_provenance())
+}
+
 /// Makes C functions of those in `libm`, which gives the same bits on every machine.
 macro_rules! math {
     ($($ty:ty: $name:ident($($arg:ident),+) = $of:ident;)*) => {
@@ -40,6 +53,13 @@ macro_rules! math {
                 stringify!($name),
                 ::wasmi::Func::wrap(&mut *store, |$($arg: $ty),+| $name($($arg),+)),
             )),*]
+        }
+
+        fn math_address(name: &str) -> Option<*const ()> {
+            match name {
+                $(stringify!($name) => Some($name as *const ()),)*
+                _ => None,
+            }
         }
     };
 }
@@ -124,6 +144,13 @@ macro_rules! products {
                 wasmi::product(store, memory, matrix::matmul::<$ty>),
             )),*]
         }
+
+        fn product_address(name: &str) -> Option<*const ()> {
+            match name {
+                $(stringify!($matmul) => Some($matmul as *const ()),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -171,6 +198,13 @@ macro_rules! squares {
                 stringify!($name),
                 wasmi::square(store, memory, matrix::$of::<$ty>),
             )),*]
+        }
+
+        fn square_address(name: &str) -> Option<*const ()> {
+            match name {
+                $(stringify!($name) => Some($name as *const ()),)*
+                _ => None,
+            }
         }
     };
 }
@@ -220,6 +254,13 @@ macro_rules! formats {
                 }),
             )),*]
         }
+
+        fn format_address(name: &str) -> Option<*const ()> {
+            match name {
+                $(stringify!($name) => Some($name as *const ()),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -268,6 +309,13 @@ macro_rules! parses {
                 stringify!($name),
                 wasmi::parse::<_, $ty>(store, memory),
             )),*]
+        }
+
+        fn parse_address(name: &str) -> Option<*const ()> {
+            match name {
+                $(stringify!($name) => Some($name as *const ()),)*
+                _ => None,
+            }
         }
     };
 }

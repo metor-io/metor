@@ -502,6 +502,8 @@ fn everything_agrees() {
         }
         save(&source);
         let module = compiler.compile().expect("nothing is wrong");
+        #[cfg(feature = "native")]
+        let natives = common::native::Native::both(&compiler);
         let old = old.compile("test").ok();
         if let Some(old) = &old {
             correct += 1;
@@ -534,7 +536,13 @@ fn everything_agrees() {
                 };
                 let context = || format!("seed {seed}, {}{args:x?}\n{source}", function.name);
                 calls += 1;
-                match verify::call(&compiler, &function.name, &args, STEPS) {
+                let result = verify::call(&compiler, &function.name, &args, STEPS);
+                #[cfg(feature = "native")]
+                for native in natives.iter().filter(|_| result != Err(Stop::Limit)) {
+                    let found = native.scalar(&function.name, &args).map(returned).ok();
+                    assert_eq!(found, result.ok().map(returned), "{}", context());
+                }
+                match result {
                     Ok(result) => {
                         assert_eq!(run(&module.wasm), Ok(returned(result)), "{}", context());
                         if let Some(old) = &old {
@@ -570,13 +578,16 @@ fn has_open_variable(source: &str) -> bool {
     })
 }
 
-/// Whether a line has something like `1 / 0`.
+/// Whether a line has something like `1 / 0` or `(-1) / 0`.
 fn divides_literals(source: &str, line: u32) -> bool {
     let line = source.lines().nth(line as usize - 1).unwrap_or_default();
     let mut sides = line.split(" / ").zip(line.split(" / ").skip(1));
+    let is_digit = |c: char| c.is_ascii_digit();
     sides.any(|(left, right)| {
-        left.ends_with(|c: char| c.is_ascii_digit())
-            && right.starts_with(|c: char| c.is_ascii_digit())
+        let negative = left.strip_suffix(')').unwrap_or_default();
+        let negative = negative.trim_end_matches(is_digit).ends_with("(-");
+        (negative || left.ends_with(is_digit))
+            && right.trim_start_matches("(-").starts_with(is_digit)
     })
 }
 

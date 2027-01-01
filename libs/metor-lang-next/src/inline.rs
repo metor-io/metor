@@ -85,8 +85,7 @@ fn build_result(body: &mut Vec<Stmt<'_>>, locals: &[Local]) {
     let is_whole = |place: &Place<'_>| place.fields.is_empty() && place.offset == 0;
     let (result, built) = (to.local, from.local);
     let is_own = matches!(locals[built].home, Home::Memory(_));
-    // The pointer to the result comes first, if there is one. A parameter has a name.
-    let is_result = result == 0 && locals[0].name.is_none();
+    let is_result = result == 0 && has_out(locals);
     if !is_result || !is_whole(to) || !is_whole(from) || !is_own || uses(before, result) {
         return;
     }
@@ -94,6 +93,12 @@ fn build_result(body: &mut Vec<Stmt<'_>>, locals: &[Local]) {
     homes[built] = result;
     body.truncate(body.len() - 2);
     renumber(body, &homes);
+}
+
+/// Whether the first of a function's locals points to where its result goes, if it has
+/// any. A parameter has a name.
+pub(crate) fn has_out(locals: &[Local]) -> bool {
+    locals[0].name.is_none()
 }
 
 /// Whether a place in `stmts` is in this local.
