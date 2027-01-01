@@ -129,13 +129,11 @@ impl<'db> Ty<'db> {
             let found = types[of.index(db)].get_or_insert(other);
             return *found == other && self.constant_ty(db) == other.constant_ty(db);
         }
-        let (own, others) = (self.inside(db), other.inside(db));
-        own.len() == others.len()
-            && self.with_inside(db, &others) == other
-            && own
-                .iter()
-                .zip(others)
-                .all(|(own, other)| own.is_like(db, other, types))
+        let parts = self.beside(db, other);
+        parts.is_some_and(|parts| {
+            let mut all = parts.into_iter();
+            all.all(|(own, other)| own.is_like(db, other, types))
+        })
     }
 
     /// Whether some type could be both, whatever the type parameters in them are.
@@ -144,15 +142,10 @@ impl<'db> Ty<'db> {
         self.each(db).into_iter().any(|own| {
             others.iter().any(|other| match (own, *other) {
                 (Ty::Param { .. }, _) | (_, Ty::Param { .. }) => true,
-                (own, other) => {
-                    let (parts, others) = (own.inside(db), other.inside(db));
-                    parts.len() == others.len()
-                        && own.with_inside(db, &others) == other
-                        && parts
-                            .iter()
-                            .zip(others)
-                            .all(|(own, other)| own.overlaps(db, other))
-                }
+                (own, other) => own.beside(db, other).is_some_and(|parts| {
+                    let mut all = parts.into_iter();
+                    all.all(|(own, other)| own.overlaps(db, other))
+                }),
             })
         })
     }

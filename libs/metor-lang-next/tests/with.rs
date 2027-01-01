@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Program, errors, is_marked_right};
+use common::{Program, is_marked_right};
 
 const HEAD: &str = "
 from typing import Literal
@@ -229,7 +229,7 @@ fn mistakes_are_refused() {
         "def f(t: mut[Table]) -> None:\n    with t as r:\n        t.count = 1  # ERR `t` is already borrowed",
         "def f(t: mut[Table]) -> None:\n    with t as r:\n        r.n = i64(t.count)  # ERR `t` is already borrowed",
         "def f(t: mut[Table]) -> None:\n    with t as r:  # ERR `r` still borrows what is lent here\n        r.n = 1\n    r.n = 2",
-        "def f(t: ref[Table]) -> None:\n    with t as r:  # ERR this `with` needs `mut[Table]`, but `t` is a read-only borrow\n        pass",
+        "def f(t: ref[Table]) -> None:\n    with t as r:  # ERR `with` needs `mut[Table]`, but `t` is a read-only borrow\n        pass",
         "def f(g: mut[Guard], t: mut[Table]) -> None:\n    with g as n:\n        with t as n:  # ERR `n` is already a `i64`; use another name\n            pass",
         "def f() -> None:\n    with 3 as r:  # ERR a `with` needs `__enter__` and `__exit__`, which `i64` lacks\n        x = r.n",
         "def f(r: Row) -> None:\n    with r:  # ERR a `with` needs `__enter__` and `__exit__`, which `Row` lacks\n        pass",
@@ -245,11 +245,6 @@ fn mistakes_are_refused() {
         "class A:\n    x: i64\n    def __exit__(self, *args: object) -> None:  # ERR `*args` and `**kwargs` are not supported\n        pass",
         "def f(*_: object) -> None:  # ERR `*args` and `**kwargs` are not supported\n    pass",
     ] {
-        let whole = format!("{HEAD}{source}");
-        assert!(
-            is_marked_right(HEAD, source),
-            "{source}\n{:?}",
-            errors(&whole)
-        );
+        assert!(is_marked_right(HEAD, source), "{source}");
     }
 }

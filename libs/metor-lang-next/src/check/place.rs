@@ -7,7 +7,7 @@ use ruff_text_size::Ranged;
 use super::index::READ;
 use super::{Checker, Expr, ExprKind, Mode, Ty, VarId, VarKind, class};
 use crate::db::{Def, DefKind, SourceFile, member, module, named, resolve};
-use crate::syntax::{Span, literal_int, name_of};
+use crate::syntax::{Span, name_of, signed_int};
 use crate::types::{Instance, as_value, signature};
 
 impl<'db> Checker<'db> {
@@ -101,7 +101,7 @@ impl<'db> Checker<'db> {
         }
         let class = class(self.db, def);
         if class.field(name).is_none() && self.is_wrapper(base.ty) {
-            let before = self.lifted();
+            let before = self.holes.len();
             let base = self.lift(base);
             let result = self.field(base, name, span);
             return self.applied(before, name, result);
@@ -125,7 +125,7 @@ impl<'db> Checker<'db> {
     fn index_of(&mut self, base: Expr<'db>, index: &ast::Expr, span: Span) -> Expr<'db> {
         let ty = self.known_ty(base.ty);
         if self.is_wrapper(ty) && !self.has_member(ty, READ) {
-            let before = self.lifted();
+            let before = self.holes.len();
             let base = self.lift(base);
             let result = self.index_of(base, index, span);
             return self.applied(before, "[]", result);
@@ -322,13 +322,11 @@ impl<'db> Checker<'db> {
 /// The index that `e` is, in something of this length. A negative one counts from
 /// the end.
 fn literal_index(e: &ast::Expr, len: usize) -> Option<usize> {
-    let index = match e {
-        ast::Expr::UnaryOp(e) if e.op == ast::UnaryOp::USub => {
-            len.checked_sub(literal_int(&e.operand)?.try_into().ok()?)?
-        }
-        e => literal_int(e)?.try_into().ok()?,
+    let index = match signed_int(e)? {
+        back @ ..0 => len as i128 + back,
+        index => index,
     };
-    (index < len).then_some(index)
+    usize::try_from(index).ok().filter(|index| *index < len)
 }
 
 /// Whether a place is only a part of its variable.

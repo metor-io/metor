@@ -143,8 +143,9 @@ impl<'db> Checker<'db> {
 
     /// What a candidate takes for each argument, with these for its type parameters.
     fn types_at(&self, (version, places): &Candidate<'db>, types: &[Ty<'db>]) -> Vec<Ty<'db>> {
-        let params = self.replaced(&signature(self.db, *version).params, types);
-        places.iter().map(|place| params[*place].ty).collect()
+        let of = Instance::new(self.db, *version, types.to_vec());
+        let sig = of.signature(self.db);
+        places.iter().map(|place| sig.params[*place].ty).collect()
     }
 
     /// Makes the argument at `i` a `ty`, unless no candidate takes that.
@@ -164,21 +165,6 @@ impl<'db> Checker<'db> {
         }
         *found = fewer;
         true
-    }
-
-    /// A type with each literal in it, as the `1` in `[1]`, as one of these numbers.
-    fn literals_as(&mut self, ty: Ty<'db>, can_be: CanBe) -> Ty<'db> {
-        match self.known_ty(ty) {
-            Ty::Unknown {
-                can_be: CanBe::Number,
-                ..
-            } => self.unknown(can_be),
-            ty => {
-                let parts = ty.inside(self.db).into_iter();
-                let parts: Vec<_> = parts.map(|ty| self.literals_as(ty, can_be)).collect();
-                ty.with_inside(self.db, &parts)
-            }
-        }
     }
 
     fn fitting(
@@ -203,8 +189,8 @@ impl<'db> Checker<'db> {
     ) -> bool {
         self.attempt(|checker| {
             let own = checker.type_args(version, known, None);
-            let params = checker.replaced(&signature(checker.db, version).params, &own);
-            let mut both = places.iter().map(|place| &params[*place]).zip(types);
+            let sig = Instance::new(checker.db, version, own.clone()).signature(checker.db);
+            let mut both = places.iter().map(|place| &sig.params[*place]).zip(types);
             both.all(|(param, ty)| match param.mode {
                 Mode::Change => checker.unify(param.ty, *ty, Span::default()).is_some(),
                 _ => checker.fits(param.ty, *ty),
@@ -294,7 +280,8 @@ impl<'db> Checker<'db> {
         }
         // An array of anything but numbers has none.
         takes.retain(|(_, takes)| !takes.is_empty());
-        if takes.is_empty() {
+        // What is in a wrapper can have one.
+        if takes.is_empty() || self.is_wrapper(left.ty) || self.is_wrapper(right.ty) {
             return None;
         }
         let [a, b] = [left, right].map(|side| self.known_ty(side.ty).show(self.db));
@@ -304,34 +291,6 @@ impl<'db> Checker<'db> {
             message += &format!("; the other side of `{ty}` can be {takes}");
         }
         Some(self.error(span, message))
-    }
-
-    /// Whether a class on one of the sides has a method for this operator and these types.
-    pub(super) fn has_binary(
-        &mut self,
-        symbol: &str,
-        left: &Expr<'db>,
-        right: &Expr<'db>,
-        span: Span,
-    ) -> bool {
-        let mut all = BINARY.iter();
-        let Some((_, of_left, of_right)) = all.find(|(op, ..)| *op == symbol) else {
-            return false;
-        };
-        let sides = [(of_left, left, right), (of_right, right, left)];
-        sides.into_iter().any(|(name, own, other)| {
-            let found = self.operators(own, name, 2, span);
-            found.is_some_and(|(of, all)| {
-                let types = vec![own.ty, other.ty];
-                !self.pick(all, of.types(self.db), types).is_empty()
-            })
-        })
-    }
-
-    /// Whether a class has a method for `-x` and the like.
-    pub(super) fn has_unary(&mut self, symbol: &str, x: &Expr<'db>, span: Span) -> bool {
-        let found = UNARY.iter().find(|(op, _)| *op == symbol);
-        found.is_some_and(|(_, name)| self.operators(x, name, 1, span).is_some())
     }
 
     /// The versions of what the class of `own` has for an operator on this many `sides`.

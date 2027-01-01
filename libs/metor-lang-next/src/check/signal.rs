@@ -305,13 +305,7 @@ impl<'db> Checker<'db> {
         let Some(arg) = self.only_arg("keep", call) else {
             return;
         };
-        let value = match ty {
-            Some(ty) => self.expect(arg, ty),
-            None => {
-                let value = self.expr(arg);
-                self.take(value)
-            }
-        };
+        let value = self.owned(arg, ty);
         self.known_at_start(&value);
         let is_in_loop = self.is_in_loop(call.range);
         let var = self.declare(name, at, ty.unwrap_or(value.ty));

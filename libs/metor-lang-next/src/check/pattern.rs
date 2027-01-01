@@ -61,18 +61,10 @@ impl<'db> Checker<'db> {
         let is_part = ty.is_scalar() && !matches!(subject.kind, ExprKind::Var(_));
         if is_part || !subject.is_place(self.db) || subject.has_call(self.db) {
             let lent = subject.is_place(self.db) && !ty.is_scalar();
-            let kind = match lent {
-                true => VarKind::Borrow(Mode::Read),
-                false => VarKind::Local,
+            subject = match lent {
+                true => self.stand_in(subject, VarKind::Borrow(Mode::Read), out),
+                false => self.hold(subject, out),
             };
-            let var = self.new_var(None, ty, kind);
-            let place = Expr::new(ty, span, ExprKind::Var(var));
-            out.push(if lent {
-                Stmt::Borrow(var, subject)
-            } else {
-                Stmt::Set(place.clone(), self.take(subject))
-            });
-            subject = place;
         }
         let left = self.shapes(ty);
         out.extend(self.cases(subject, &m.cases, left, m.range));
@@ -398,9 +390,7 @@ impl<'db> Checker<'db> {
                     false => format!("`{ty}` is not Copy, and a case cannot move it yet"),
                 },
             );
-            if self.var(name).is_none() {
-                self.new_var(Some(name.into()), Ty::Error, VarKind::Local);
-            }
+            self.declare(name, span, Ty::Error);
             return;
         }
         for inner in &mut asked.names[first..] {

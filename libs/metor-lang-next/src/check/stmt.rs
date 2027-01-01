@@ -206,13 +206,7 @@ impl<'db> Checker<'db> {
         if mode == Mode::Read {
             return Some(place);
         }
-        match self.changeable(place) {
-            Err(reason) => Some(self.error(value.range(), reason)),
-            Ok(place) => {
-                self.lend(&place);
-                Some(place)
-            }
-        }
+        Some(self.lend_to_change(place, value.range()))
     }
 
     fn assign(
@@ -244,13 +238,7 @@ impl<'db> Checker<'db> {
         let known = self.var(name).map(|var| self.vars[var].ty);
         // It is checked before the name is there, because it may use what the
         // name stood for until now.
-        let value = match ty.or(known) {
-            Some(ty) => self.expect(value, ty),
-            None => {
-                let value = self.expr(value);
-                self.take(value)
-            }
-        };
+        let value = self.owned(value, ty.or(known));
         if let Some(ty) = ty {
             let var = self.declare(name, target.range(), ty);
             if self.known_ty(self.vars[var].ty) != ty {
@@ -484,6 +472,19 @@ impl<'db> Checker<'db> {
         var
     }
 
+    /// Has a variable without a name stand for a place.
+    pub(super) fn stand_in(
+        &mut self,
+        place: Expr<'db>,
+        kind: VarKind,
+        out: &mut Vec<Stmt<'db>>,
+    ) -> Expr<'db> {
+        let (ty, span) = (place.ty, place.span);
+        let var = self.new_var(None, ty, kind);
+        out.push(Stmt::Borrow(var, place));
+        Expr::new(ty, span, ExprKind::Var(var))
+    }
+
     pub(super) fn new_var(&mut self, name: Option<Name>, ty: Ty<'db>, kind: VarKind) -> VarId {
         self.vars.push(Var {
             name,
@@ -536,18 +537,12 @@ impl<'db> Checker<'db> {
             return None;
         }
         let place = match mode {
-            Mode::Change => match self.changeable(place) {
-                Ok(place) => {
-                    self.lend(&place);
-                    place
-                }
-                Err(reason) => {
-                    self.error(arg.range(), reason);
-                    return None;
-                }
-            },
+            Mode::Change => self.lend_to_change(place, arg.range()),
             _ => place,
         };
+        if place.ty == Ty::Error {
+            return None;
+        }
         let var = self.borrower(name, name_span, ty, VarKind::Borrow(mode))?;
         self.known.present.remove(&var);
         Some(Stmt::Borrow(var, place))

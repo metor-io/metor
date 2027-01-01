@@ -65,11 +65,10 @@ impl<'db> Checker<'db> {
     ) -> Expr<'db> {
         let of = self.stored_text(to.ty).expect("the caller looked");
         let (mut names, parts) = self.format_parts(e);
-        let to = match self.changeable(to) {
-            Ok(to) => to,
-            Err(reason) => return self.error(span, reason),
-        };
-        self.lend(&to);
+        let to = self.lend_to_change(to, span);
+        if to.ty == Ty::Error {
+            return to;
+        }
         let to = self.name_value(to, VarKind::Borrow(Mode::Change), &mut names);
         let all = self.add_parts(of, &to, parts, span);
         Expr::new(Ty::Bool, span, ExprKind::Let(names, Box::new(all)))

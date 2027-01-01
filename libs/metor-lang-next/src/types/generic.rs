@@ -232,12 +232,7 @@ impl<'db> Ty<'db> {
         if let Ty::Param { of, .. } = self {
             return types[of.index(db)];
         }
-        let parts = self.inside(db);
-        if parts.is_empty() {
-            return self;
-        }
-        let parts: SmallVec<[_; 4]> = parts.iter().map(|ty| ty.replace(db, types)).collect();
-        self.with_inside(db, &parts)
+        self.map_inside(db, |ty| ty.replace(db, types))
     }
 
     /// The length `len`, as a type has it.

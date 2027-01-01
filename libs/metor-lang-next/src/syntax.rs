@@ -143,6 +143,14 @@ pub(crate) fn docstring(body: &[ast::Stmt]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// The integer that `e` is, which can have a `-` before it.
+pub(crate) fn signed_int(e: &ast::Expr) -> Option<i128> {
+    match e {
+        ast::Expr::UnaryOp(e) if e.op == ast::UnaryOp::USub => Some(-literal_int(&e.operand)?),
+        e => literal_int(e),
+    }
+}
+
 /// The integer that `e` is.
 pub(crate) fn literal_int(e: &ast::Expr) -> Option<i128> {
     match &e.as_number_literal_expr()?.value {

@@ -1,7 +1,5 @@
 //! Checks calls.
 
-use std::borrow::Cow;
-
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use salsa::Database;
@@ -39,7 +37,7 @@ pub(super) fn args(call: &ast::ExprCall) -> impl Iterator<Item = Arg<'_>> {
 
 impl<'db> Checker<'db> {
     pub(super) fn call(&mut self, call: &ast::ExprCall) -> Expr<'db> {
-        let before = self.lifted();
+        let before = self.holes.len();
         let result = self.call_once(call);
         let name = match split_type_args(&call.func).0 {
             ast::Expr::Attribute(func) => func.attr.as_str(),
@@ -313,21 +311,6 @@ impl<'db> Checker<'db> {
         }
     }
 
-    /// Parameters with these types for the type parameters.
-    pub(super) fn replaced<'a>(
-        &self,
-        params: &'a [Param<'db>],
-        types: &[Ty<'db>],
-    ) -> Cow<'a, [Param<'db>]> {
-        let mut params = Cow::Borrowed(params);
-        if !types.is_empty() {
-            for param in params.to_mut() {
-                param.ty = param.ty.replace(self.db, types);
-            }
-        }
-        params
-    }
-
     /// Checks a call of a class, which makes one.
     pub(super) fn make(&mut self, def: Def<'db>, call: &ast::ExprCall) -> Expr<'db> {
         let types = self.type_args(def, &[], split_type_args(&call.func).1);
@@ -339,11 +322,11 @@ impl<'db> Checker<'db> {
             let Some((init, given)) = self.version(init, types, 1, call) else {
                 return self.already_reported(span);
             };
-            let params = self.replaced(&signature(self.db, init).params, types);
-            self.bind((init, types), &params, 1, call, given, &mut all);
+            let callee = Instance::new(self.db, init, types.to_vec());
+            let params = &callee.signature(self.db).params;
+            self.bind((init, types), params, 1, call, given, &mut all);
             self.connect(init, types, span);
-            let init = Instance::new(self.db, init, types.to_vec());
-            return Expr::new(ty, span, ExprKind::Call(init, all));
+            return Expr::new(ty, span, ExprKind::Call(callee, all));
         }
         let class = class(self.db, def);
         if !class.dataclass {

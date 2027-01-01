@@ -3,28 +3,23 @@
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
+use super::index::READ;
 use super::{Checker, Expr, ExprKind, Known, Mode, Op, Ty, VarKind};
-use crate::syntax::{Span, literal_int, name_of};
+use crate::syntax::{name_of, signed_int};
 use crate::tree::{CompareOp, Stmt};
 
 /// What a `for` does, once it is known what it goes through.
 struct Plan<'a, 'db> {
     start: Expr<'db>,
     end: Expr<'db>,
-    step: Step,
+    /// How far this goes each time, which is not 0, and whether that is down.
+    step: Expr<'db>,
+    is_down: bool,
     /// What gets the number that it is at.
     count: Option<&'a ast::Expr>,
     /// What gets the element at that number, and what that is in. There are more
     /// of them for a `zip`.
     elements: Vec<(&'a ast::Expr, Expr<'db>)>,
-}
-
-/// How far a `for` goes each time, which is not 0.
-#[derive(Clone, Copy)]
-struct Step {
-    size: i128,
-    is_down: bool,
-    span: Span,
 }
 
 impl<'db> Checker<'db> {
@@ -93,15 +88,17 @@ impl<'db> Checker<'db> {
             self.assign_part(target, count.clone(), &mut body);
         }
         for (target, array) in plan.elements {
-            let element = self.element_class(array, count.clone(), target.range());
+            let ty = self.known_ty(array.ty);
+            let args = [(0, array), (1, count.clone())];
+            let element = self.call_operator(ty, READ, args, target.range());
             self.name_element(target, element, &mut body);
         }
-        let next = plan.step.after(&count, &end);
+        let next = after(&count, &end, plan.step, plan.is_down);
         body.push(Stmt::Set(count.clone(), next));
         body.extend(self.block(&s.body));
         let or_else = self.end_loop(before, &s.orelse);
         out.push(Stmt::While {
-            test: plan.step.is_before(count, end),
+            test: is_before(count, end, plan.is_down),
             body,
             or_else,
         });
@@ -124,14 +121,7 @@ impl<'db> Checker<'db> {
         let span = iter.range();
         let mut count = None;
         if let Some(call) = self.call_of("range", iter) {
-            let (start, end, step) = self.range(call)?;
-            return Some(Plan {
-                start,
-                end,
-                step,
-                count: Some(target),
-                elements: Vec::new(),
-            });
+            return self.range(target, call);
         }
         if let Some(call) = self.call_of("enumerate", iter) {
             iter = self.only_arg("enumerate", call)?;
@@ -172,7 +162,8 @@ impl<'db> Checker<'db> {
         Some(Plan {
             start: Expr::new(Ty::U32, span, ExprKind::Int(0)),
             end,
-            step: Step::one(span),
+            step: Expr::new(Ty::U32, span, ExprKind::Int(1)),
+            is_down: false,
             count,
             elements,
         })
@@ -225,10 +216,7 @@ impl<'db> Checker<'db> {
         let array = if !array.is_place(self.db) || matches!(array.ty, Ty::Slice(_)) {
             self.hold(array, out)
         } else {
-            let (ty, span) = (array.ty, array.span);
-            let var = self.new_var(None, ty, VarKind::Element);
-            out.push(Stmt::Borrow(var, array));
-            Expr::new(ty, span, ExprKind::Var(var))
+            self.stand_in(array, VarKind::Element, out)
         };
         let len = self.len_of(array.clone(), span);
         (len.ty != Ty::Error).then_some((array, len))
@@ -249,7 +237,7 @@ impl<'db> Checker<'db> {
     }
 
     /// Checks `range(end)`, `range(start, end)`, or `range(start, end, step)`.
-    fn range(&mut self, call: &ast::ExprCall) -> Option<(Expr<'db>, Expr<'db>, Step)> {
+    fn range<'a>(&mut self, target: &'a ast::Expr, call: &ast::ExprCall) -> Option<Plan<'a, 'db>> {
         let span = call.range;
         let (start, end, step) = match (&call.arguments.args[..], &call.arguments.keywords[..]) {
             ([end], []) => (None, end, None),
@@ -263,16 +251,11 @@ impl<'db> Checker<'db> {
         };
         let start = start.map(|start| self.expr(start));
         let end = self.expr(end);
-        let step = match step.map(|step| (step, Step::read(step))) {
-            None => Step::one(span),
-            Some((_, Some(step))) => step,
-            Some((step, None)) => {
-                self.error(
-                    step.range(),
-                    "a step is a number other than 0, as in `2` or `-1`",
-                );
-                return None;
-            }
+        let step_span = step.map_or(span, Ranged::range);
+        let Some(size) = step.map_or(Some(1), signed_int).filter(|size| *size != 0) else {
+            let message = "a step is a number other than 0, as in `2` or `-1`";
+            self.error(step_span, message);
+            return None;
         };
         let ty = start.as_ref().map_or(end.ty, |start| start.ty);
         let Some(ty) = self.unify(ty, end.ty, end.span) else {
@@ -289,7 +272,15 @@ impl<'db> Checker<'db> {
         }
         let zero = Expr::new(ty, span, ExprKind::Int(0));
         let start = start.map_or(zero, |start| Expr { ty, ..start });
-        Some((start, Expr { ty, ..end }, step))
+        Some(Plan {
+            start,
+            end: Expr { ty, ..end },
+            // An unsigned number can count down too.
+            step: Expr::new(ty, step_span, ExprKind::Int(size.abs())),
+            is_down: size < 0,
+            count: Some(target),
+            elements: Vec::new(),
+        })
     }
 
     /// Gives the target of a `for` its element. One that is not `Copy` is only
@@ -328,57 +319,31 @@ impl<'db> Checker<'db> {
     }
 }
 
-impl Step {
-    fn one(span: Span) -> Self {
-        Step {
-            size: 1,
-            is_down: false,
-            span,
-        }
-    }
+/// Whether a `for` at `count` goes on.
+fn is_before<'db>(count: Expr<'db>, end: Expr<'db>, is_down: bool) -> Expr<'db> {
+    let op = if is_down {
+        CompareOp::Gt
+    } else {
+        CompareOp::Lt
+    };
+    let span = count.span;
+    let is_before = ExprKind::Compare(Box::new(count), vec![(op, end)]);
+    Expr::new(Ty::Bool, span, is_before)
+}
 
-    /// Reads `2` or `-1`.
-    fn read(e: &ast::Expr) -> Option<Self> {
-        let (number, is_down) = match e {
-            ast::Expr::UnaryOp(e) if e.op == ast::UnaryOp::USub => (&*e.operand, true),
-            e => (e, false),
-        };
-        let size = literal_int(number).filter(|size| *size != 0)?;
-        Some(Step {
-            size,
-            is_down,
-            span: e.range(),
-        })
+/// Where a `for` goes from `count`. That is the end if its type has no numbers as far
+/// away as that, which it wraps around for.
+fn after<'db>(count: &Expr<'db>, end: &Expr<'db>, step: Expr<'db>, is_down: bool) -> Expr<'db> {
+    let (ty, span) = (count.ty, count.span);
+    let is_one = step.kind == ExprKind::Int(1);
+    let op = if is_down { Op::Sub } else { Op::Add };
+    let next = ExprKind::Binary(op, Box::new([count.clone(), step]));
+    let next = Expr::new(ty, span, next);
+    if is_one {
+        // It was before the end, so it is at most there now.
+        return next;
     }
-
-    /// Whether a `for` at `count` goes on.
-    fn is_before<'db>(self, count: Expr<'db>, end: Expr<'db>) -> Expr<'db> {
-        let (op, span) = (self.forward(), count.span);
-        let is_before = ExprKind::Compare(Box::new(count), vec![(op, end)]);
-        Expr::new(Ty::Bool, span, is_before)
-    }
-
-    /// Where a `for` goes from `count`. That is the end if its type has no numbers
-    /// as far away as that, which it wraps around for.
-    fn after<'db>(self, count: &Expr<'db>, end: &Expr<'db>) -> Expr<'db> {
-        let (ty, span) = (count.ty, count.span);
-        let size = Expr::new(ty, self.span, ExprKind::Int(self.size));
-        let op = if self.is_down { Op::Sub } else { Op::Add };
-        let next = ExprKind::Binary(op, Box::new([count.clone(), size]));
-        let next = Expr::new(ty, span, next);
-        if self.size == 1 {
-            // It was before the end, so it is at most there now.
-            return next;
-        }
-        let is_wrapped = self.is_before(next.clone(), count.clone());
-        let next = ExprKind::If(Box::new([is_wrapped, end.clone(), next]));
-        Expr::new(ty, span, next)
-    }
-
-    fn forward(self) -> CompareOp {
-        match self.is_down {
-            true => CompareOp::Gt,
-            false => CompareOp::Lt,
-        }
-    }
+    let is_wrapped = is_before(next.clone(), count.clone(), is_down);
+    let next = ExprKind::If(Box::new([is_wrapped, end.clone(), next]));
+    Expr::new(ty, span, next)
 }

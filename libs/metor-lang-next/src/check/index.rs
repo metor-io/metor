@@ -160,7 +160,14 @@ impl<'db> Checker<'db> {
         let Some(slice) = self.operator(of, "__slice__", span) else {
             return self.already_reported(span);
         };
-        let (mut start, mut end) = self.positions(start, end, span);
+        let mut start = match start {
+            Some(start) => self.position(start),
+            None => Expr::new(Ty::U32, span, ExprKind::Int(0)),
+        };
+        let mut end = match end {
+            Some(end) => self.position(end),
+            None => Expr::new(Ty::U32, span, ExprKind::FromEnd(0)),
+        };
         let needs_len = [&start, &end]
             .into_iter()
             .any(|at| matches!(at.kind, ExprKind::FromEnd(_)));
@@ -180,7 +187,7 @@ impl<'db> Checker<'db> {
         let ExprKind::FromEnd(back) = at.kind else {
             return at;
         };
-        let len = self.len_class(xs.clone(), at.span);
+        let len = self.call_operator(self.known_ty(xs.ty), "__len__", [(0, xs.clone())], at.span);
         if back == 0 || len.ty == Ty::Error {
             return len;
         }
@@ -190,20 +197,18 @@ impl<'db> Checker<'db> {
         Expr::new(Ty::U32, at.span, at_start)
     }
 
-    /// Checks `len(xs)`, where `xs` has methods.
-    pub(super) fn len_class(&mut self, xs: Expr<'db>, span: Span) -> Expr<'db> {
-        match self.operator(self.known_ty(xs.ty), "__len__", span) {
-            Some(len) => self.operate(len, [(0, xs)], span),
+    /// Calls what a `ty` has for an operator, if it has that.
+    pub(super) fn call_operator(
+        &mut self,
+        ty: Ty<'db>,
+        name: &str,
+        args: impl IntoIterator<Item = (usize, Expr<'db>)>,
+        span: Span,
+    ) -> Expr<'db> {
+        match self.operator(ty, name, span) {
+            Some(method) => self.operate(method, args, span),
             None => self.already_reported(span),
         }
-    }
-
-    /// The element of `xs` that a `for` is at.
-    pub(super) fn element_class(&mut self, xs: Expr<'db>, at: Expr<'db>, span: Span) -> Expr<'db> {
-        let Some(read) = self.operator(self.known_ty(xs.ty), READ, span) else {
-            return self.already_reported(span);
-        };
-        self.operate(read, [(0, xs), (1, at)], span)
     }
 
     /// Makes `place` one that can be changed, or says why that is not possible.
@@ -243,6 +248,17 @@ impl<'db> Checker<'db> {
             }
         };
         Ok(Expr::new(ty, span, kind))
+    }
+
+    /// Makes `place` one that is changed now, or reports why that is not possible.
+    pub(super) fn lend_to_change(&mut self, place: Expr<'db>, span: Span) -> Expr<'db> {
+        match self.changeable(place) {
+            Ok(place) => {
+                self.lend(&place);
+                place
+            }
+            Err(reason) => self.error(span, reason),
+        }
     }
 
     /// Assigns to an `xs[a:b]`.

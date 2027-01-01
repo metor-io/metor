@@ -319,6 +319,31 @@ impl<'db> Ty<'db> {
         }
     }
 
+    /// This type with each that is inside it changed.
+    pub(crate) fn map_inside(
+        self,
+        db: &'db dyn Database,
+        change: impl FnMut(Ty<'db>) -> Ty<'db>,
+    ) -> Ty<'db> {
+        let parts = self.inside(db);
+        if parts.is_empty() {
+            return self;
+        }
+        let parts: SmallVec<[_; 4]> = parts.into_iter().map(change).collect();
+        self.with_inside(db, &parts)
+    }
+
+    /// What is inside two types, in pairs, if they differ at most in that.
+    pub(crate) fn beside(
+        self,
+        db: &'db dyn Database,
+        other: Ty<'db>,
+    ) -> Option<SmallVec<[(Ty<'db>, Ty<'db>); 4]>> {
+        let (own, others) = (self.inside(db), other.inside(db));
+        let is_alike = own.len() == others.len() && self.with_inside(db, &others) == other;
+        is_alike.then(|| own.into_iter().zip(others).collect())
+    }
+
     /// How many values an array has, over all its dimensions, or the most there can
     /// be if that is not known. Others are one.
     pub(crate) fn elements(self, db: &'db dyn Database) -> u32 {

@@ -38,6 +38,15 @@ fn takes_function<'db>(
     function.ty.as_function(db)?.as_call(db)
 }
 
+/// The `__apply__` of a class for a function of this many values.
+fn apply_method<'db>(db: &'db dyn Database, of: Instance<'db>, sides: usize) -> Option<Def<'db>> {
+    let all = super::call::method(db, of.def(db), APPLY)?.versions(db);
+    all.into_iter().find(|def| {
+        signature(db, *def).params.len() == sides + 1
+            && takes_function(db, *def).is_some_and(|(takes, _)| takes.len() == sides)
+    })
+}
+
 /// Finds what is wrong with an `__apply__`.
 pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let Some((class, APPLY)) = def.method(db) else {
@@ -80,19 +89,14 @@ pub(super) fn errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
 }
 
 impl<'db> Checker<'db> {
-    /// The `__apply__` of a class for a function of this many values.
+    /// That of a type, and what it takes and returns there.
     fn apply_of(&mut self, ty: Ty<'db>, sides: usize) -> Option<Apply<'db>> {
         let db = self.db;
         let Ty::Class(of) = self.known_ty(ty) else {
             return None;
         };
-        let first = super::call::method(db, of.def(db), APPLY)?;
-        let mut all = first.versions(db).into_iter();
-        let method = all.find(|def| signature(db, *def).params.len() == sides + 1)?;
+        let method = apply_method(db, of, sides)?;
         let (takes, returns) = takes_function(db, method)?;
-        if takes.len() != sides {
-            return None;
-        }
         let types = self.type_args(method, of.types(db), None);
         Some(Apply {
             takes: takes.iter().map(|ty| ty.replace(db, &types)).collect(),
@@ -106,11 +110,7 @@ impl<'db> Checker<'db> {
         let Ty::Class(of) = self.known_ty(ty) else {
             return false;
         };
-        let method = super::call::method(self.db, of.def(self.db), APPLY);
-        method.is_some_and(|def| {
-            let mut all = def.versions(self.db).into_iter();
-            all.any(|def| takes_function(self.db, def).is_some_and(|(takes, _)| takes.len() == 1))
-        })
+        apply_method(self.db, of, 1).is_some()
     }
 
     /// Stands for what is inside a wrapper, until [`applied`](Self::applied). Anything else
@@ -137,11 +137,6 @@ impl<'db> Checker<'db> {
     /// Whether a variable stands for what is inside a wrapper.
     pub(super) fn is_inside(&self, var: VarId) -> bool {
         self.holes.iter().any(|hole| hole.var == var)
-    }
-
-    /// How many wrappers are lifted by now.
-    pub(super) fn lifted(&self) -> usize {
-        self.holes.len()
     }
 
     /// Has the wrappers that were lifted since there were `before` run `body`, if there

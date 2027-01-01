@@ -25,31 +25,22 @@ impl<'db> Checker<'db> {
         {
             ty = found;
         }
-        self.map_parts(ty, |part| self.known_ty(part))
-    }
-
-    /// Changes each type that is inside another.
-    fn map_parts(&self, ty: Ty<'db>, change: impl FnMut(Ty<'db>) -> Ty<'db>) -> Ty<'db> {
-        let parts = ty.inside(self.db);
-        if parts.is_empty() {
-            return ty;
-        }
-        let parts: SmallVec<[_; 4]> = parts.into_iter().map(change).collect();
-        ty.with_inside(self.db, &parts)
+        ty.map_inside(self.db, |part| self.known_ty(part))
     }
 
     /// Makes two types one, if they can be, and returns that. `span` is what
     /// says that they have to be.
     pub(super) fn unify(&mut self, a: Ty<'db>, b: Ty<'db>, span: Span) -> Option<Ty<'db>> {
         let (a, b) = (self.known_ty(a), self.known_ty(b));
+        if a == b {
+            return Some(a);
+        }
+        if let Some(parts) = a.beside(self.db, b) {
+            let all = parts.into_iter().map(|(a, b)| self.unify(a, b, span));
+            let all: Option<SmallVec<[_; 4]>> = all.collect();
+            return Some(a.with_inside(self.db, &all?));
+        }
         let (id, found) = match (a, b) {
-            _ if a == b => return Some(a),
-            _ if self.same_shape(a, b) => {
-                let both = a.inside(self.db).into_iter().zip(b.inside(self.db));
-                let all: Option<SmallVec<[_; 4]>> =
-                    both.map(|(a, b)| self.unify(a, b, span)).collect();
-                return Some(a.with_inside(self.db, &all?));
-            }
             (_, Ty::Unknown { id, can_be }) if can_be.includes(self.db, a) => (id, a),
             (Ty::Unknown { id, can_be }, _) if can_be.includes(self.db, b) => (id, b),
             _ => return None,
@@ -63,35 +54,21 @@ impl<'db> Checker<'db> {
         Some(found)
     }
 
-    /// Whether two types differ at most in what is inside them.
-    fn same_shape(&self, a: Ty<'db>, b: Ty<'db>) -> bool {
-        match (a, b) {
-            (Ty::Tuple(a), Ty::Tuple(b)) => a.all(self.db).len() == b.all(self.db).len(),
-            (Ty::Union(a), Ty::Union(b)) => a.all(self.db).len() == b.all(self.db).len(),
-            (Ty::Class(a), Ty::Class(b)) => a.def(self.db) == b.def(self.db),
-            (Ty::Array(_), Ty::Array(_))
-            | (Ty::Slice(_), Ty::Slice(_))
-            | (Ty::Option(_), Ty::Option(_)) => true,
-            _ => false,
-        }
-    }
-
     /// The type of a variable that is made of a `ty`. A literal like `0` can be a
     /// float, but a variable that is made of one is an integer.
     pub(super) fn variable_ty(&mut self, ty: Ty<'db>, span: Span) -> Ty<'db> {
+        let int = self.literals_as(ty, CanBe::Int);
+        self.unify(int, ty, span).unwrap_or(Ty::Error)
+    }
+
+    /// A type with each literal in it, as the `1` in `[1]`, as one of these numbers.
+    pub(super) fn literals_as(&mut self, ty: Ty<'db>, can_be: CanBe) -> Ty<'db> {
         match self.known_ty(ty) {
             Ty::Unknown {
                 can_be: CanBe::Number,
                 ..
-            } => {
-                let int = self.unknown(CanBe::Int);
-                self.unify(int, ty, span).unwrap_or(Ty::Error)
-            }
-            ty => {
-                let parts = ty.inside(self.db).into_iter();
-                let parts: SmallVec<[_; 4]> = parts.map(|ty| self.variable_ty(ty, span)).collect();
-                ty.with_inside(self.db, &parts)
-            }
+            } => self.unknown(can_be),
+            ty => ty.map_inside(self.db, |part| self.literals_as(part, can_be)),
         }
     }
 
@@ -121,7 +98,7 @@ impl<'db> Checker<'db> {
                 // [`Self::settle_callee`] reports it.
                 CanBe::Any | CanBe::Const => Ty::Error,
             },
-            ty => self.map_parts(ty, |part| self.settled(part)),
+            ty => ty.map_inside(self.db, |part| self.settled(part)),
         }
     }
 
@@ -208,8 +185,11 @@ impl<'db> Checker<'db> {
         span: Span,
     ) -> Expr<'db> {
         let xs = args.iter().find(|(param, _)| *param == 0);
-        let of = xs.expect("it is a method").1.ty;
-        let len = self.count(of);
+        let of = self.known_ty(xs.expect("it is a method").1.ty);
+        let len = match of {
+            Ty::Array(of) => of.count(self.db),
+            _ => None,
+        };
         let mut known = [None; 2];
         for (param, at) in &mut args {
             if let 1 | 2 = *param {

@@ -4,7 +4,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
 use super::{Checker, Expr, ExprKind, Ty};
-use crate::syntax::{Span, literal_int};
+use crate::syntax::{Span, signed_int};
 use crate::types::{Array, Int};
 
 impl<'db> Checker<'db> {
@@ -54,21 +54,6 @@ impl<'db> Checker<'db> {
         Some(Expr::new(ty, span, kind))
     }
 
-    /// Checks one element, of a type that may be `wanted`.
-    fn one_element(&mut self, e: &ast::Expr, wanted: Option<Ty<'db>>) -> Expr<'db> {
-        let value = match wanted {
-            Some(ty) => self.expect(e, ty),
-            None => {
-                let value = self.expr(e);
-                self.take(value)
-            }
-        };
-        match value.ty {
-            Ty::None => self.error(e.range(), "an array cannot hold `None`"),
-            _ => value,
-        }
-    }
-
     /// Checks what is between the brackets of a list, and finds the type of all
     /// of them.
     fn elements(
@@ -80,7 +65,7 @@ impl<'db> Checker<'db> {
         let mut parts = Vec::with_capacity(all.len());
         let mut common = wanted;
         for (i, e) in all.iter().enumerate() {
-            let part = self.one_element(e, wanted);
+            let part = self.held(e, wanted, "an array");
             let known = common.unwrap_or(part.ty);
             common = Some(match self.unify(known, part.ty, part.span) {
                 _ if part.ty == Ty::Error => Ty::Error,
@@ -108,7 +93,7 @@ impl<'db> Checker<'db> {
             self.error(e.range, "write one value to repeat, as in `[0] * 8`");
             return WRONG;
         };
-        let value = self.one_element(value, wanted);
+        let value = self.held(value, wanted, "an array");
         let len = self.expr(&e.right);
         if value.ty == Ty::Error || len.ty == Ty::Error {
             return WRONG;
@@ -141,43 +126,13 @@ impl<'db> Checker<'db> {
 
     /// Checks an index, which counts from the end if it is a negative literal.
     pub(super) fn position(&mut self, e: &ast::Expr) -> Expr<'db> {
-        if let ast::Expr::UnaryOp(minus) = e
-            && minus.op == ast::UnaryOp::USub
-            && let Some(back) = literal_int(&minus.operand)
-            && back > 0
-        {
-            return match u32::try_from(back) {
+        if let Some(index @ ..0) = signed_int(e) {
+            return match u32::try_from(-index) {
                 Ok(back) => Expr::new(Ty::U32, e.range(), ExprKind::FromEnd(back)),
                 Err(_) => self.error(e.range(), "this index does not fit `u32`"),
             };
         }
         self.expect(e, Ty::U32)
-    }
-
-    /// Checks the two sides of the `:` in `xs[start:end]`.
-    pub(super) fn positions(
-        &mut self,
-        start: Option<&ast::Expr>,
-        end: Option<&ast::Expr>,
-        span: Span,
-    ) -> (Expr<'db>, Expr<'db>) {
-        let start = match start {
-            Some(start) => self.position(start),
-            None => Expr::new(Ty::U32, span, ExprKind::Int(0)),
-        };
-        let end = match end {
-            Some(end) => self.position(end),
-            None => Expr::new(Ty::U32, span, ExprKind::FromEnd(0)),
-        };
-        (start, end)
-    }
-
-    /// How many elements an array has, if this is one and that is known.
-    pub(super) fn count(&self, ty: Ty<'db>) -> Option<u32> {
-        match self.known_ty(ty) {
-            Ty::Array(of) => of.count(self.db),
-            _ => None,
-        }
     }
 
     /// Checks `len(e)`.
@@ -202,7 +157,7 @@ impl<'db> Checker<'db> {
                 let len = ExprKind::constant(self.db, of.len(self.db));
                 Expr::new(Ty::U32, span, len)
             }
-            ty if ty.has_methods(self.db) => self.len_class(value, span),
+            ty if ty.has_methods(self.db) => self.call_operator(ty, "__len__", [(0, value)], span),
             ty => {
                 let ty = ty.show(self.db);
                 self.error(value.span, format!("a `{ty}` has no length"))

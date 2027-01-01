@@ -44,10 +44,8 @@ impl<'db> Checker<'db> {
             None => {
                 self.broken = true;
                 // So that nothing in the block is about this.
-                if let Some(name) = item.optional_vars.as_deref().and_then(name_of)
-                    && self.var(name).is_none()
-                {
-                    self.new_var(Some(name.into()), Ty::Error, VarKind::Local);
+                if let Some(name) = item.optional_vars.as_deref().and_then(name_of) {
+                    self.declare(name, span, Ty::Error);
                 }
                 self.stmt_with(rest, body, out);
             }
@@ -78,28 +76,19 @@ impl<'db> Checker<'db> {
         if !conforms(self.db, class) {
             return None;
         }
-        let modes = [enter, exit].map(|of| signature(self.db, of.def(self.db)).params[0].mode);
-        let mode = match modes.contains(&Mode::Change) {
-            true => Mode::Change,
-            false => Mode::Read,
-        };
         if value.is_place(self.db) {
-            if mode == Mode::Change {
-                value = match self.changeable(value) {
-                    Ok(value) => value,
-                    Err(reason) => {
-                        let ty = ty.show(self.db);
-                        let reason = reason.split(';').next().unwrap_or_default();
-                        let message = format!("this `with` needs `mut[{ty}]`, but {reason}");
-                        self.error(span, message);
-                        return None;
-                    }
-                };
-                self.lend(&value);
+            let mut mode = Mode::Read;
+            for of in [enter, exit] {
+                let sig = of.signature(self.db);
+                if sig.params[0].mode == Mode::Change && mode == Mode::Read {
+                    mode = Mode::Change;
+                    value = self.pass(value, &sig.params[0], "with");
+                }
             }
-            let var = self.new_var(None, ty, VarKind::Borrow(mode));
-            out.push(Stmt::Borrow(var, value));
-            value = Expr::new(ty, span, ExprKind::Var(var));
+            if value.ty == Ty::Error {
+                return None;
+            }
+            value = self.stand_in(value, VarKind::Borrow(mode), out);
         } else {
             value = self.hold(value, out);
         }
@@ -168,12 +157,7 @@ impl<'db> Checker<'db> {
                 out.push(Stmt::Eval(value));
                 None
             }
-            (Some(mode), ty) => {
-                let var = self.new_var(None, ty, VarKind::Borrow(mode));
-                let place = Expr::new(ty, value.span, ExprKind::Var(var));
-                out.push(Stmt::Borrow(var, value));
-                Some(place)
-            }
+            (Some(mode), _) => Some(self.stand_in(value, VarKind::Borrow(mode), out)),
             (None, _) => {
                 let place = self.hold(value, out);
                 Some(self.take(place))

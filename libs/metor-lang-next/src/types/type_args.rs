@@ -6,7 +6,7 @@ use ruff_text_size::Ranged;
 use super::generic::show_all;
 use super::{Bound, Const, Needs, ParamKind, Reader, Ty, TypeParam, class, type_params};
 use crate::db::{Def, DefKind, named};
-use crate::syntax::{literal_int, name_of};
+use crate::syntax::{literal_int, name_of, signed_int};
 
 impl<'db> Reader<'db> {
     /// Reads what is in the brackets of `f[T, _]` or `Pair[A, B]`, for the type
@@ -230,10 +230,7 @@ impl<'db> Reader<'db> {
                 let found = members.find(|(name, _)| *name == member.attr.id)?;
                 Some(found.1)
             }
-            (ast::Expr::UnaryOp(minus), Ty::Int(_)) if minus.op == ast::UnaryOp::USub => {
-                Some(-literal_int(&minus.operand)?)
-            }
-            (value, Ty::Int(_)) => literal_int(value),
+            (value, Ty::Int(_)) => signed_int(value),
             _ => None,
         }
     }

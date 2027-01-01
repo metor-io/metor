@@ -16,6 +16,26 @@ impl<'db> Checker<'db> {
         self.fit(found, ty, true)
     }
 
+    /// Checks an expression for a value of its own, which has to be a `ty` if there is one.
+    pub(super) fn owned(&mut self, e: &ast::Expr, ty: Option<Ty<'db>>) -> Expr<'db> {
+        match ty {
+            Some(ty) => self.expect(e, ty),
+            None => {
+                let value = self.expr(e);
+                self.take(value)
+            }
+        }
+    }
+
+    /// The same for a part of something, such as `an array`.
+    pub(super) fn held(&mut self, e: &ast::Expr, ty: Option<Ty<'db>>, by: &str) -> Expr<'db> {
+        let value = self.owned(e, ty);
+        match value.ty {
+            Ty::None => self.error(e.range(), format!("{by} cannot hold `None`")),
+            _ => value,
+        }
+    }
+
     /// Checks an expression that should be a `ty`, or something that fits one.
     pub(super) fn wanted(&mut self, e: &ast::Expr, ty: Ty<'db>) -> Expr<'db> {
         if let ast::Expr::StringLiteral(e) = e {
@@ -134,10 +154,7 @@ impl<'db> Checker<'db> {
             ast::Expr::Tuple(e) => self.tuple(e, None),
             ast::Expr::Subscript(e) => self.index(&e.value, &e.slice, span),
             ast::Expr::If(e) => {
-                let mut value = self.conditional(e, |c, arm| {
-                    let arm = c.expr(arm);
-                    c.take(arm)
-                });
+                let mut value = self.conditional(e, |c, arm| c.owned(arm, None));
                 if let ExprKind::If(parts) = &value.kind {
                     let [_, then, or_else] = &**parts;
                     match self.unify(then.ty, or_else.ty, or_else.span) {
@@ -158,20 +175,8 @@ impl<'db> Checker<'db> {
         }
         let mut parts = Vec::with_capacity(e.elts.len());
         for (i, part) in e.elts.iter().enumerate() {
-            let value = match wanted {
-                Some(types) => self.expect(part, types[i]),
-                None => {
-                    let value = self.expr(part);
-                    self.take(value)
-                }
-            };
-            parts.push((
-                i,
-                match value.ty {
-                    Ty::None => self.error(part.range(), "a tuple cannot hold `None`"),
-                    _ => value,
-                },
-            ));
+            let wanted = wanted.map(|types| types[i]);
+            parts.push((i, self.held(part, wanted, "a tuple")));
         }
         let types: Vec<_> = parts.iter().map(|(_, part)| part.ty).collect();
         if types.contains(&Ty::Error) {
@@ -292,11 +297,8 @@ impl<'db> Checker<'db> {
             return self.already_reported(span);
         }
         let ty = self.known_ty(whole.ty);
-        match self.operator(ty, CONTAINS, span) {
-            // The left side runs first.
-            Some(method) => self.operate(method, [(1, part), (0, whole)], span),
-            None => self.already_reported(span),
-        }
+        // The left side runs first.
+        self.call_operator(ty, CONTAINS, [(1, part), (0, whole)], span)
     }
 
     fn unary(&mut self, e: &ast::ExprUnaryOp) -> Expr<'db> {
@@ -313,12 +315,7 @@ impl<'db> Checker<'db> {
         {
             return Expr::new(ty, span, ExprKind::Int(-value));
         }
-        if self.is_wrapper(ty) && !self.has_unary(e.op.as_str(), &inner, span) {
-            let before = self.lifted();
-            let inner = self.lift(inner);
-            let result = self.unary_of(e.op, inner, span);
-            return self.applied(before, e.op.as_str(), result);
-        }
+
         self.unary_of(e.op, inner, span)
     }
 
@@ -326,6 +323,12 @@ impl<'db> Checker<'db> {
         let ty = inner.ty;
         if let Some(call) = self.call_unary(op.as_str(), &inner, span) {
             return call;
+        }
+        if self.is_wrapper(ty) {
+            let before = self.holes.len();
+            let inner = self.lift(inner);
+            let result = self.unary_of(op, inner, span);
+            return self.applied(before, op.as_str(), result);
         }
         match op {
             ast::UnaryOp::Invert if ty == Ty::Bool => {
@@ -360,15 +363,14 @@ impl<'db> Checker<'db> {
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return self.already_reported(span);
         }
-        let takes_one = self.is_wrapper(left.ty) || self.is_wrapper(right.ty);
-        if takes_one && !self.has_binary(symbol, &left, &right, span) {
-            let before = self.lifted();
+        if let Some(call) = self.call_binary(symbol, &left, &right, span) {
+            return call;
+        }
+        if self.is_wrapper(left.ty) || self.is_wrapper(right.ty) {
+            let before = self.holes.len();
             let [left, right] = [left, right].map(|side| self.lift(side));
             let result = self.binary(op, left, right, span);
             return self.applied(before, symbol, result);
-        }
-        if let Some(call) = self.call_binary(symbol, &left, &right, span) {
-            return call;
         }
         // How far to shift can be any integer.
         let shifts = matches!(op, O::LShift | O::RShift);
@@ -454,7 +456,7 @@ impl<'db> Checker<'db> {
             }
         }
         if self.has_to_lift(&first, &links) {
-            let before = self.lifted();
+            let before = self.holes.len();
             let first = self.lift(first);
             let links: Vec<_> = links
                 .into_iter()
