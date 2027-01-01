@@ -1,6 +1,6 @@
 # Machine code
 
-How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: steps 1 and 2 of [the order](#order) are built, and not reviewed yet: the JIT runs every program of the tests.
+How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: steps 1 to 3 of [the order](#order) are built, and not reviewed yet, apart from the generated Rust module.
 
 [The host boundary](host.md) already settles what an export looks like in C, and [externs](externs.md) what a call to Rust looks like. This is about the backend between them, and how LLVM reaches whoever uses it.
 
@@ -21,10 +21,11 @@ MIR ─► inline, unroll ─┬─► wasm ─► link ─► Module
 | `llvm/mod.rs` | Declares functions, constants, and externs, and makes the module |
 | `llvm/emit.rs` | One function's statements, places, and expressions |
 | `llvm/number.rs` | Arithmetic, comparisons, and conversions |
-| `llvm/jit.rs` | Loads it into this process. What makes an `Object` comes with step 3 |
+| `llvm/jit.rs` | Loads it into this process |
+| `llvm/object.rs` | Which machines there are, and makes an object file for one |
 | `native.rs` | The `Context`, and why a call can stop. It needs no LLVM, so a host without it has this too |
 
-All of it is behind the feature `native`, which the panel never turns on. It reads the same MIR as `wasm`, after the same inliner. It is 950 lines so far, and the goal is 1,200 with the ABI, against 1,330 in the original.
+All of it is behind the feature `native`, which the panel never turns on. It reads the same MIR as `wasm`, after the same inliner. It is about 1,040 lines, and the goal is 1,200 with the ABI, against 1,330 in the original.
 
 ```rust
 impl Compiler {
@@ -79,7 +80,7 @@ The original's has a log and a table of nox's functions as well. Neither is need
 
 ## Calling by a list
 
-Each export `f` has a second function, `f_call(context, out, args)`, where `args` is a list with the address of each argument. A host that only learns at run time what `f` takes can call that, through `Jit::call`. The tests and a REPL need it, and so will metor for packs. An object file for a Rust crate or for firmware will leave it out.
+Each export `f` has a second function, `f_call(context, out, args)`, where `args` is a list with the address of each argument. A host that only learns at run time what `f` takes can call that, through `Jit::call`. The tests and a REPL need it, and so will metor for packs. An object file leaves it out.
 
 ## Externs
 
@@ -96,7 +97,24 @@ In wasmi this costs 2 to 5 ns more for each division by a variable, and about th
 - **The harness runs each program both ways.** Nearly every integration test calls `Program::int` or `Program::traps`. With `native`, these run the JIT as well and compare, so the whole suite covers LLVM without new tests.
 - **The random programs** compare the interpreter, WASM, and the JIT, with and without optimizing.
 - **LLVM's verifier** runs on every module.
-- **aarch64 and ARM** are compiled in tests. They run under qemu where that is installed.
+- **A program in C** links an object and calls each kind of function, so a C compiler checks the convention too. Then it does the same with 200 random programs at once.
+- **For aarch64 and a Cortex-M4 too**, if `zig` and `qemu-user` are on the path. The code for the Cortex-M runs as a program for Linux. Without those, the tests only make the object files. `nix develop .#native` does not have them, as they are large.
+
+## Machines
+
+`Machine::new` takes the name that Rust has for a machine, which in a `build.rs` is `TARGET`. It knows Linux and macOS on x86-64 and 64-bit ARM, and the Cortex-M family, and refuses all else. It picks the oldest CPU that the name allows, and `cpu` can say another:
+
+| Machine | CPU |
+|---|---|
+| `x86_64-..` | `x86-64` |
+| `aarch64-..` | `generic` |
+| `thumbv6m-..`, `thumbv7m-..` | `cortex-m0`, `cortex-m3` |
+| `thumbv7em-..` | `cortex-m4`, whose FPU has no `f64`. A Cortex-M7 is `cortex-m7` |
+| `thumbv8m.main-..` | `cortex-m33` |
+
+Each function of an object has its own section, so the linker drops what nothing calls.
+
+**Firmware links today.** In a trial, bare-metal Rust for a Cortex-M4F called a program with an f-string. All of it was 8.6 KB, with the formatting of numbers. It has not run on a chip. `metor-lang-std` uses `alloc` through nox, though, so the firmware had to have an allocator, if only one that always fails. A feature for the matrix functions would remove that.
 
 ## How fast it is
 
@@ -143,7 +161,7 @@ I lean to `lld`. A pack with Rust of its own needs cargo in any case, and so has
 
 1. **Scalars, control flow, and the JIT**, with the random scalar programs. *Built 2027-01-01.*
 2. **Values in memory, calls, the stack check, and externs**, with the whole suite in the harness. *Built 2027-01-01.*
-3. **Object files**, for x86-64, aarch64, and ARM, and the Rust module that `host.md` describes.
+3. **Object files**, for x86-64, aarch64, and ARM. *Built 2027-01-01.* Then the Rust module that `host.md` describes, which is to be discussed first.
 4. **A static LLVM for releases.**
 5. **Packs**: how to link them, and `detumble_call`.
 

@@ -47,4 +47,4 @@ mod wasm;
 
 pub use compiler::{Compiler, Diagnostic, Label, Module};
 #[cfg(feature = "native")]
-pub use llvm::{Jit, NativeError};
+pub use llvm::{Jit, Machine, NativeError, Object};

@@ -12,6 +12,7 @@
 mod emit;
 mod jit;
 mod number;
+mod object;
 
 use std::collections::HashMap;
 
@@ -27,6 +28,8 @@ use salsa::Database;
 
 pub use self::jit::Jit;
 pub(crate) use self::jit::jit;
+pub(crate) use self::object::object;
+pub use self::object::{Machine, Object};
 use crate::Diagnostic;
 use crate::host::{Entry, Runs};
 use crate::inline::{has_out, inline};
@@ -42,7 +45,9 @@ pub enum NativeError {
     Source(Vec<Diagnostic>),
     /// Nothing provides the extern of this name.
     Missing(String),
-    /// LLVM refuses what the compiler made, or the machine.
+    /// There is no machine code for this kind of machine.
+    Machine(String),
+    /// LLVM refuses what the compiler made.
     Llvm(String),
 }
 
@@ -51,6 +56,7 @@ impl std::fmt::Display for NativeError {
         match self {
             NativeError::Source(errors) => write!(f, "the source has {} errors", errors.len()),
             NativeError::Missing(name) => write!(f, "nothing provides `{name}`"),
+            NativeError::Machine(triple) => write!(f, "this cannot compile for `{triple}`"),
             NativeError::Llvm(message) => write!(f, "LLVM: {message}"),
         }
     }
@@ -72,12 +78,14 @@ fn llvm(error: impl ToString) -> NativeError {
 }
 
 /// Makes a module with these functions, and all that they call. Nothing may be wrong with
-/// any of them. Each has a second function that takes a list, as [`Jit::call`] does.
+/// any of them. If it is `with_lists`, each has a second function that takes a list, as
+/// [`Jit::call`] does.
 fn build<'ctx>(
     db: &dyn Database,
     context: &'ctx Context,
     entries: &[Entry<'_>],
     target: &TargetMachine,
+    with_lists: bool,
 ) -> Result<Module<'ctx>> {
     let layout = target.get_target_data();
     let module = context.create_module("metor");
@@ -107,7 +115,9 @@ fn build<'ctx>(
     for (name, function) in &defaults {
         let value = backend.declare(name, function, Linkage::External);
         backend.emit(value, function)?;
-        backend.emit_listed(name, value, function)?;
+        if with_lists {
+            backend.emit_listed(name, value, function)?;
+        }
     }
     for entry in entries {
         if let Runs::Body(instance) = entry.runs {
@@ -115,7 +125,9 @@ fn build<'ctx>(
             let value = backend.declare(&entry.name, function, Linkage::External);
             backend.functions.insert(instance, value);
             backend.waiting.push((value, function));
-            backend.emit_listed(&entry.name, value, function)?;
+            if with_lists {
+                backend.emit_listed(&entry.name, value, function)?;
+            }
         }
     }
     // A call can add another function.

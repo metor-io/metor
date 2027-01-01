@@ -155,7 +155,7 @@ Lines are without blanks and comments. The goals were set before generic classes
 | Checking and lowering, with the tree and MIR | 8,890 | 5,000 | 7,290 |
 | Borrow and MIR checkers | 1,200 | 900 | 940 |
 | WASM, linker, libraries | 1,890 | 1,700 | 2,330, of which `inline` and `unroll` are 530 |
-| LLVM and its ABI | 1,330 | 1,200 | 950, without object files |
+| LLVM and its ABI | 1,330 | 1,200 | 1,040, without the generated Rust |
 | Interpreter, without tests | 1,530 | 1,300 | 730 |
 
 No file should be over about 600 lines.
@@ -188,7 +188,7 @@ Each step is a change that can be reviewed by itself.
 7. **`with`, nodes, externs.** *Done when* every integration test passes.
 
    *Externs are built 2026-12-31, ahead of step 6.* See [Externs](externs.md).
-8. **LLVM**, then the REPL. The design is in [Machine code](llvm.md), and the JIT is built 2027-01-01, and not reviewed yet.
+8. **LLVM**, then the REPL. The design is in [Machine code](llvm.md), and the JIT and object files are built 2027-01-01, and not reviewed yet.
 9. **Switch over.** `metor-fsw-3` and the panel move to it.
 
 Nothing in the new crate comes from the old one by reference, and each step adds only the syntax and the parts of the manifest that it needs. Some files can be copied with few changes, after a review: `library.rs`, `link.rs`, `verify/memory.rs`, and the kernels.

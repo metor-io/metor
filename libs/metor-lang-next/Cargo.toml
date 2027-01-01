@@ -14,7 +14,7 @@ verify = []
 native = ["dep:inkwell"]
 
 [dependencies]
-inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-x86"], optional = true }
+inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-arm", "target-x86"], optional = true }
 miette = { version = "7.2", default-features = false }
 # Pinned exactly: ruff's parser crates do not promise API stability.
 ruff_python_ast = "=0.0.8"
@@ -43,6 +43,10 @@ workspace = true
 
 [[test]]
 name = "native"
+required-features = ["native"]
+
+[[test]]
+name = "objects"
 required-features = ["native"]
 
 [[test]]

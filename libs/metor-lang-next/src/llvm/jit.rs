@@ -1,14 +1,12 @@
 //! Loads machine code into this process.
 
-use std::sync::Once;
-
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
 use inkwell::execution_engine::ExecutionEngine;
-use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
+use inkwell::targets::{CodeModel, RelocMode};
 use salsa::Database;
 
-use super::{NativeError, Result, build, llvm, optimize};
+use super::{Machine, NativeError, Result, build, llvm, optimize};
 use crate::describe::describe;
 use crate::host::Entry;
 use crate::manifest::Manifest;
@@ -86,12 +84,12 @@ pub(crate) fn jit(
         true => OptimizationLevel::Default,
         false => OptimizationLevel::None,
     };
-    let target = host(level)?;
+    let target = Machine::host().target(level, RelocMode::Default, CodeModel::JITDefault)?;
     let owned = OwnedContext(Box::into_raw(Box::new(Context::create())));
     // SAFETY: nothing that has this borrow lives longer than `owned`. Here, all of it is
     // declared after that, and in a `Jit` it is dropped first.
     let context: &'static Context = unsafe { &*owned.0 };
-    let module = build(db, context, entries, &target)?;
+    let module = build(db, context, entries, &target, true)?;
     if with_optimizing {
         optimize(&module, &target)?;
     }
@@ -109,18 +107,4 @@ pub(crate) fn jit(
         _context: owned,
         manifest: describe(db, entries),
     })
-}
-
-/// The machine that this runs on.
-fn host(level: OptimizationLevel) -> Result<TargetMachine> {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        let started = Target::initialize_native(&InitializationConfig::default());
-        started.expect("LLVM was built for this machine");
-    });
-    let triple = TargetMachine::get_default_triple();
-    let target = Target::from_triple(&triple).map_err(llvm)?;
-    let (reloc, model) = (RelocMode::Default, CodeModel::JITDefault);
-    let machine = target.create_target_machine(&triple, "", "", level, reloc, model);
-    machine.ok_or_else(|| llvm("there is no such machine"))
 }

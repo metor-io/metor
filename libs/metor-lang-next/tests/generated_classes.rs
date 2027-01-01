@@ -1190,3 +1190,66 @@ fn everything_agrees() {
         "{correct} are correct, and {wrong} are not"
     );
 }
+
+/// Links many programs at once with one in C, for each machine that can run here.
+#[cfg(feature = "native")]
+#[test]
+fn every_machine_agrees() {
+    const CASES: [i32; 3] = [0, 3, 6];
+    let runners = common::machines::runners();
+    let start = number("METOR_SEED", 0);
+    let mut objects = vec![Vec::new(); runners.len()];
+    let (mut declared, mut called, mut wanted) = (String::new(), String::new(), String::new());
+    for seed in start..start + number("METOR_PROGRAMS", 1_000) / 5 {
+        let source = without(&lines_but(&program(seed), ONLY_OLD), "own").replace("INDEX", "u32");
+        let source = source
+            .replace("INT", "u32")
+            .replace("borrow(", "borrow_mut(")
+            + PRELUDE;
+        let mut compiler = Compiler::default();
+        compiler.set_file(
+            "test",
+            source.replace("def test(", &format!("def test{seed}(")),
+        );
+        if !compiler.check().is_empty() {
+            continue;
+        }
+        for (runner, objects) in runners.iter().zip(&mut objects) {
+            let object = compiler.compile_native(&runner.machine);
+            objects.push(object.expect("LLVM compiles it").bytes);
+        }
+        let name = format!("test{seed}");
+        writeln!(declared, "int {name}(Context *, int *out, int);").expect("it is text");
+        for n in CASES {
+            let want = match verify::call(&compiler, &name, &[n as u64], 50_000) {
+                Ok(result) => result.expect("it has a result") as i32,
+                Err(Stop::Trap) => -1,
+                Err(Stop::Limit) => continue,
+            };
+            writeln!(called, "    show({seed}, {n}, {name});").expect("it is text");
+            writeln!(wanted, "{seed} {n} {want}").expect("it is text");
+        }
+    }
+    let main = format!(
+        "#include <stdint.h>
+#include <stdio.h>
+typedef struct {{ uintptr_t stack_limit; }} Context;
+{declared}
+static void show(int seed, int n, int (*run)(Context *, int *, int)) {{
+    char here;
+    Context cx = {{ (uintptr_t)&here - 262144 }};
+    int out;
+    if (run(&cx, &out, n) != 0) out = -1;
+    printf(\"%d %d %d\\n\", seed, n, out);
+}}
+int main(void) {{
+{called}    return 0;
+}}
+"
+    );
+    for (runner, objects) in runners.iter().zip(&objects) {
+        assert!(objects.len() > 10, "nearly all of them are wrong");
+        let triple = &runner.machine.triple;
+        assert_eq!(runner.run(objects, &main), wanted, "{triple}, from {start}");
+    }
+}

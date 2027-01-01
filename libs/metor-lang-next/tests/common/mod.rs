@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "native")]
+pub mod machines;
+#[cfg(feature = "native")]
 pub mod native;
 
 use std::hash::{DefaultHasher, Hash, Hasher};

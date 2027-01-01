@@ -178,6 +178,21 @@ impl Compiler {
         Ok(deep(|| link(&self.db, &exported)))
     }
 
+    /// Compiles the same to machine code, as an object file to link.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`check`](Self::check) does, if that is not empty, or what is wrong
+    /// with the machine.
+    #[cfg(feature = "native")]
+    pub fn compile_native(
+        &self,
+        machine: &crate::Machine,
+    ) -> Result<crate::Object, crate::NativeError> {
+        let exported = self.exported().map_err(crate::NativeError::Source)?;
+        deep(|| crate::llvm::object(&self.db, &exported, machine))
+    }
+
     /// Compiles the same to machine code, and loads it here. `externs` finds the address of
     /// each C function that the program declares.
     ///
