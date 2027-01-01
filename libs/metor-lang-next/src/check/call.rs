@@ -352,22 +352,10 @@ impl<'db> Checker<'db> {
         let Some(arg) = self.only_arg(name, call) else {
             return self.already_reported(call.range);
         };
+        // Settling reports one that is no integer.
         let value = self.expr(arg);
-        match value.ty {
-            // One that turns out to be a float is reported then.
-            Ty::Int(_) | Ty::Unknown { .. } => {
-                let ty = Ty::Enum(def).optional(self.db);
-                Expr::new(ty, call.range, ExprKind::Member(Box::new(value)))
-            }
-            Ty::Error => value,
-            ty => {
-                let ty = ty.show(self.db);
-                self.error(
-                    arg.range(),
-                    format!("`{name}` takes an integer, not a `{ty}`"),
-                )
-            }
-        }
+        let ty = Ty::Enum(def).optional(self.db);
+        Expr::new(ty, call.range, ExprKind::Member(Box::new(value)))
     }
 
     /// Checks arguments for the parameters of `def` from `first` on, and adds

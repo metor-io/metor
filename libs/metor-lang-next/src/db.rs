@@ -8,7 +8,7 @@ use ruff_text_size::Ranged;
 use salsa::{Database, SalsaValue};
 use smallvec::{SmallVec, smallvec};
 
-use crate::syntax::{self, Error, Span, name_of};
+use crate::syntax::{self, Error, Span, marked, name_of};
 use crate::tree::Made;
 use crate::types::signature;
 
@@ -359,7 +359,7 @@ pub(crate) fn method_name(class: &str, method: &str) -> Name {
 fn top_level(stmt: &ast::Stmt) -> Result<(&Name, DefKind, Span), &'static str> {
     let (target, kind) = match stmt {
         ast::Stmt::FunctionDef(f) => return Ok((&f.name.id, DefKind::Function, f.name.range())),
-        ast::Stmt::Assign(a) if a.targets.len() == 1 => match export_tag(&a.value) {
+        ast::Stmt::Assign(a) if a.targets.len() == 1 => match marked(&a.value, "export") {
             Some(_) => (&a.targets[0], DefKind::Export),
             None => (&a.targets[0], DefKind::Const),
         },
@@ -589,28 +589,17 @@ pub(crate) fn exported_by(
     decorator: &ast::Decorator,
 ) -> Option<Export> {
     let expr = &decorator.expression;
-    if let Some(tag) = export_tag(expr) {
+    if let Some(tag) = marked(expr, "export") {
         let is_ours = resolve(db, file, "export".into()).is_none();
         return is_ours.then_some(Export { tag: Some(tag) });
     }
     match named(db, file, expr) {
         Some(def) if def.kind(db) == DefKind::Export => {
             let tag = def.tree(db).as_assign_stmt()?;
-            let tag = export_tag(&tag.value);
+            let tag = marked(&tag.value, "export");
             Some(Export { tag })
         }
         None if name_of(expr) == Some("export") => Some(Export { tag: None }),
-        _ => None,
-    }
-}
-
-/// The tag in `export("tag")`.
-fn export_tag(expr: &ast::Expr) -> Option<String> {
-    let call = expr.as_call_expr()?;
-    match (&call.arguments.args[..], &call.arguments.keywords[..]) {
-        ([ast::Expr::StringLiteral(tag)], []) if name_of(&call.func) == Some("export") => {
-            Some(tag.value.to_str().into())
-        }
         _ => None,
     }
 }

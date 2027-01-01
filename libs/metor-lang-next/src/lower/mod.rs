@@ -7,6 +7,8 @@ mod array;
 mod call;
 mod value;
 
+use std::borrow::Cow;
+
 use salsa::Database;
 
 use crate::check;
@@ -19,13 +21,6 @@ use crate::syntax::Span;
 use crate::tree::{self, ExprKind, VarId, VarKind};
 use crate::types::{Instance, Int, Mode, Ty, class, signature, size, tag_offset};
 
-/// A generic body with a type for each of its type parameters.
-#[salsa::tracked(returns(ref))]
-fn replaced<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<tree::Body<'db>> {
-    let body = check::body(db, instance.def(db)).found.as_ref()?;
-    Some(body.replace(db, instance.types(db)))
-}
-
 /// Lowers a function, unless the checker found something wrong. An extern has only
 /// parameters.
 #[salsa::tracked]
@@ -35,10 +30,10 @@ pub fn lower<'db>(db: &'db dyn Database, instance: Instance<'db>) -> Option<Func
     if !has_code && def.made(db).is_none() {
         return None;
     }
-    let body = match types.is_empty() {
-        true => check::body(db, def).found.as_ref()?,
-        false => replaced(db, instance).as_ref()?,
-    };
+    let mut body = Cow::Borrowed(check::body(db, def).found.as_ref()?);
+    if !types.is_empty() {
+        body = Cow::Owned(body.replace(db, types));
+    }
     let sig = signature(db, def);
     let returns = sig.returns.replace(db, types);
     let returns_address = sig.returns_address(db, returns);
@@ -125,9 +120,9 @@ fn address<'db>(of: Place<'db>, span: Span) -> Expr<'db> {
     Expr::new(Scalar::Address, M::Pointer(of, span))
 }
 
-struct Lower<'db> {
+struct Lower<'a, 'db> {
     db: &'db dyn Database,
-    vars: &'db [tree::Var<'db>],
+    vars: &'a [tree::Var<'db>],
     /// The local of each variable.
     homes: Vec<LocalId>,
     /// What for the function returns an address, if it does.
@@ -140,8 +135,8 @@ struct Lower<'db> {
     elses: u32,
 }
 
-impl<'db> Lower<'db> {
-    fn new(db: &'db dyn Database, vars: &'db [tree::Var<'db>], lends: Option<Mode>) -> Self {
+impl<'a, 'db> Lower<'a, 'db> {
+    fn new(db: &'db dyn Database, vars: &'a [tree::Var<'db>], lends: Option<Mode>) -> Self {
         Lower {
             db,
             vars,

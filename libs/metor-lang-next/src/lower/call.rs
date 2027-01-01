@@ -5,7 +5,7 @@ use super::{
     address, tag_offset, tree,
 };
 
-impl<'db> Lower<'db> {
+impl<'db> Lower<'_, 'db> {
     /// Calls `callee`, which leaves its result, if it has one, in the register
     /// `to`, or in memory at `out`, which has nothing in it.
     pub(super) fn call(

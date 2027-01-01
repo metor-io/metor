@@ -20,7 +20,7 @@ fn load<'db>(register: LocalId) -> Expr<'db> {
     Expr::new(INDEX, M::Load(Place::local(register), Span::default()))
 }
 
-impl<'db> Lower<'db> {
+impl<'db> Lower<'_, 'db> {
     /// An element of an array or a slice, which traps if there is none.
     pub(super) fn element(&mut self, of: &tree::Expr<'db>, index: &tree::Expr<'db>) -> Place<'db> {
         let (elements, len) = match of.ty {

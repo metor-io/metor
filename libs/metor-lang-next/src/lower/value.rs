@@ -22,7 +22,7 @@ fn set_tag<'db>(tag: Place<'db>, is_there: bool, span: Span) -> Stmt<'db> {
     Stmt::Set(tag, bool(is_there), span)
 }
 
-impl<'db> Lower<'db> {
+impl<'db> Lower<'_, 'db> {
     /// Lowers a scalar.
     pub(super) fn scalar(&mut self, e: &tree::Expr<'db>) -> Expr<'db> {
         let kind = match &e.kind {
@@ -88,16 +88,6 @@ impl<'db> Lower<'db> {
             ExprKind::Compare(first, links) => {
                 let first = self.scalar(first);
                 return self.compare(first, links);
-            }
-            ExprKind::And(sides) => {
-                let [a, b] = &**sides;
-                let a = self.scalar(a);
-                return self.either(a, |l| l.scalar(b), |_| bool(false));
-            }
-            ExprKind::Or(sides) => {
-                let [a, b] = &**sides;
-                let a = self.scalar(a);
-                return self.either(a, |_| bool(true), |l| l.scalar(b));
             }
             ExprKind::If(parts) => {
                 let [test, then, or_else] = &**parts;

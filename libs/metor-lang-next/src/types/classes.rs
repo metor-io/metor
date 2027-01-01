@@ -315,7 +315,7 @@ pub(crate) fn class_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Err
             errors.push(Error::new(span, message));
         }
     }
-    errors.extend(protocol_errors(db, def));
+    errors.extend_from_slice(protocol_errors(db, def));
     errors
 }
 

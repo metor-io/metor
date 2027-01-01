@@ -103,6 +103,17 @@ pub(crate) fn name_of(expr: &ast::Expr) -> Option<&str> {
     expr.as_name_expr().map(|name| name.id.as_str())
 }
 
+/// The text in `name("text")`.
+pub(crate) fn marked(expr: &ast::Expr, name: &str) -> Option<String> {
+    let call = expr.as_call_expr()?;
+    match (&call.arguments.args[..], &call.arguments.keywords[..]) {
+        ([ast::Expr::StringLiteral(text)], []) if name_of(&call.func) == Some(name) => {
+            Some(text.value.to_str().into())
+        }
+        _ => None,
+    }
+}
+
 /// `value is None`, or `value is not None` if it is `negated`.
 pub(crate) struct IsNone<'a> {
     pub value: &'a ast::Expr,

@@ -12,7 +12,7 @@ use super::protocols::{EXIT, declared_errors};
 use super::type_args::in_brackets;
 use super::{Array, Instance, Mode, Tuple, Ty, Union, type_params, written_type_params};
 use crate::db::{Def, DefKind, Project, SourceFile, export, exported_by, is_signal, named};
-use crate::syntax::{Error, Span, is_empty, name_of};
+use crate::syntax::{Error, Span, is_empty, marked, name_of};
 
 #[derive(Clone, Debug, PartialEq, SalsaValue)]
 pub(crate) struct Param<'db> {
@@ -95,7 +95,10 @@ pub fn signature<'db>(db: &'db dyn Database, def: Def<'db>) -> Signature<'db> {
     reader.class = method.map(|(class, _)| class);
     let is_static = reader.decorators(f, def.kind(db) == DefKind::Method, is_init);
     signature.has_self = def.kind(db) == DefKind::Method && !is_static;
-    signature.external = f.decorator_list.iter().find_map(external);
+    signature.external = f
+        .decorator_list
+        .iter()
+        .find_map(|d| marked(&d.expression, "extern"));
     if f.is_async {
         reader.error(f.name.range, "`async` is not supported");
     }
@@ -614,7 +617,9 @@ impl<'db> Reader<'db> {
                     is_static = true;
                     continue;
                 }
-                None if external(decorator).is_some_and(|name| is_symbol(&name)) => {
+                None if marked(&decorator.expression, "extern")
+                    .is_some_and(|name| is_symbol(&name)) =>
+                {
                     if !in_class || self.is_in_impl() {
                         continue;
                     }
@@ -644,17 +649,6 @@ impl<'db> Reader<'db> {
 
 const NOT_A_TYPE: &str =
     "a protocol is not a type; use it for a `T`, as in `def f[T: Filter](x: ref[T])`";
-
-/// The name in `@extern("name")`.
-fn external(decorator: &ast::Decorator) -> Option<String> {
-    let call = decorator.expression.as_call_expr()?;
-    match (&call.arguments.args[..], &call.arguments.keywords[..]) {
-        ([ast::Expr::StringLiteral(name)], []) if name_of(&call.func) == Some("extern") => {
-            Some(name.value.to_str().into())
-        }
-        _ => None,
-    }
-}
 
 /// Whether C could call a function this, and it starts with whose it is, so that it
 /// clashes with nothing else in a program.

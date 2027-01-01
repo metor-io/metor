@@ -223,13 +223,13 @@ pub(crate) fn declared<'db>(
 
 /// Whether a class has all that its protocols declare, and what its operators call is
 /// as the prelude says. Of a protocol, only the latter.
-#[salsa::tracked(returns(copy))]
 pub(crate) fn conforms<'db>(db: &'db dyn Database, class: Def<'db>) -> bool {
     protocol_errors(db, class).is_empty()
 }
 
 /// Finds which methods a class does not have as its protocols declare them.
-pub(super) fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
+#[salsa::tracked(returns(ref))]
+pub fn protocol_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
     let mut errors = match def.kind(db) {
         DefKind::Impl => impl_errors(db, def),
         _ => operator_errors(db, def),
@@ -309,79 +309,70 @@ fn operator_errors<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Error> {
         return Vec::new();
     }
     let named = &class(db, def).protocols;
-    let own = methods_in(db, def)
-        .filter(|(_, name)| name.starts_with("__") && !["__init__", CALL, APPLY].contains(name));
-    let (equality, own) = own.partition::<Vec<_>, _>(|(_, name)| [EQUALITY, SHOW].contains(name));
-    let (contexts, own) = own
-        .into_iter()
-        .partition::<Vec<_>, _>(|(_, name)| [ENTER, EXIT].contains(name));
-    let contexts = contexts.into_iter().filter_map(|(method, name)| {
+    let mut errors = Vec::new();
+    for (method, name) in methods_in(db, def).filter(|(_, name)| name.starts_with("__")) {
         let sig = signature(db, method);
-        let is_exit = name == EXIT;
-        let is_right = sig.has_self
-            && method.version(db).is_none()
-            && sig.params.len() == 1
-            && (sig.params[0].mode != Mode::Own || sig.params[0].ty.is_copy(db))
-            && !(is_exit && sig.returns != Ty::None);
-        let message = match is_exit {
-            _ if is_right => return None,
-            true => "this has to be `def __exit__(self, *_: object) -> None`, or take `mut[Self]`",
-            false => "this has to take only `self`, which it cannot own",
-        };
-        Some(Error::new(method.name_span(db), message))
-    });
-    let (arithmetic, own) = own
-        .into_iter()
-        .partition::<Vec<_>, _>(|(_, name)| sides(name).is_some());
-    let unnamed = own.into_iter().filter(|(_, name)| {
-        let mut named = named.iter().map(|of| of.def(db));
-        !named.any(|of| of.file(db) == prelude && declares(db, of, name))
-    });
-    let errors = unnamed.map(|(method, name)| {
-        let mut all = defs(db, prelude).iter().copied();
-        let of = all.find(|of| of.kind(db) == DefKind::Protocol && declares(db, *of, name));
-        let message = match of {
-            None => format!("no operator calls a `{name}` yet"),
-            Some(of) if def.kind(db) == DefKind::Protocol => {
-                format!("`{}` has this already; extend that", of.name(db))
+        let message = match (name, sides(name)) {
+            ("__init__" | CALL | APPLY, _) => continue,
+            (ENTER | EXIT, _) => {
+                let is_right = sig.has_self
+                    && method.version(db).is_none()
+                    && sig.params.len() == 1
+                    && (sig.params[0].mode != Mode::Own || sig.params[0].ty.is_copy(db))
+                    && (name == ENTER || sig.returns == Ty::None);
+                match name {
+                    _ if is_right => continue,
+                    EXIT => {
+                        "this has to be `def __exit__(self, *_: object) -> None`, or take `mut[Self]`"
+                    }
+                    _ => "this has to take only `self`, which it cannot own",
+                }
+                .into()
             }
-            Some(of) => {
-                let (class, of) = (def.name(db), of.name(db));
-                format!("only a class that names `{of}` has this, as in `class {class}({of}[..])`")
-            }
-        };
-        Error::new(method.name_span(db), message)
-    });
-    let wrong = arithmetic.into_iter().filter_map(|(method, name)| {
-        let sig = signature(db, method);
-        let mut params = sig.params.iter();
-        let is_right = sig.has_self
-            && Some(sig.params.len()) == sides(name)
-            && params.all(|p| p.mode != Mode::Change && !p.has_default && !p.keyword_only);
-        let message = match sides(name) {
-            _ if is_right => return None,
-            Some(1) => format!("`{name}` takes only `self`, and does not change it"),
-            _ => format!("`{name}` takes `self` and one value, and changes neither"),
-        };
-        Some(Error::new(method.name_span(db), message))
-    });
-    let equality = equality.into_iter().filter_map(|(method, name)| {
-        let message = match def.kind(db) {
-            _ if name == SHOW => match shows(db, method) {
-                true => return None,
-                false => "this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`",
+            (SHOW, _) if shows(db, method) => continue,
+            (SHOW, _) => "this has to be `def __str__(self) -> FixedStr[..]`, or `-> str`".into(),
+            (EQUALITY, _) => match def.kind(db) {
+                DefKind::Protocol => {
+                    "a protocol cannot have this; write `T: Eq` for the `T`".into()
+                }
+                _ if is_equality(db, method) => continue,
+                _ => "this has to be `def __eq__(self, other: ref[Self]) -> bool`".into(),
             },
-            DefKind::Protocol => "a protocol cannot have this; write `T: Eq` for the `T`",
-            _ if is_equality(db, method) => return None,
-            _ => "this has to be `def __eq__(self, other: ref[Self]) -> bool`",
+            (_, Some(sides)) => {
+                let mut params = sig.params.iter();
+                let is_right = sig.has_self
+                    && sig.params.len() == sides
+                    && params.all(|p| p.mode != Mode::Change && !p.has_default && !p.keyword_only);
+                match sides {
+                    _ if is_right => continue,
+                    1 => format!("`{name}` takes only `self`, and does not change it"),
+                    _ => format!("`{name}` takes `self` and one value, and changes neither"),
+                }
+            }
+            (_, None) => {
+                let mut named = named.iter().map(|of| of.def(db));
+                if named.any(|of| of.file(db) == prelude && declares(db, of, name)) {
+                    continue;
+                }
+                let mut all = defs(db, prelude).iter().copied();
+                let of = all.find(|of| of.kind(db) == DefKind::Protocol && declares(db, *of, name));
+                match of {
+                    None => format!("no operator calls a `{name}` yet"),
+                    Some(of) if def.kind(db) == DefKind::Protocol => {
+                        format!("`{}` has this already; extend that", of.name(db))
+                    }
+                    Some(of) => {
+                        let (class, of) = (def.name(db), of.name(db));
+                        format!(
+                            "only a class that names `{of}` has this, as in `class {class}({of}[..])`"
+                        )
+                    }
+                }
+            }
         };
-        Some(Error::new(method.name_span(db), message))
-    });
+        errors.push(Error::new(method.name_span(db), message));
+    }
     errors
-        .chain(wrong)
-        .chain(equality)
-        .chain(contexts)
-        .collect()
 }
 
 /// Whether an `__eq__` looks as `==` relies on.

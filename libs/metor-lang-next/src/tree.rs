@@ -192,9 +192,8 @@ pub(crate) enum ExprKind<'db> {
     /// before it hold. There is at least one link, and only one if they are
     /// no scalars, which can also be places.
     Compare(Box<Expr<'db>>, Vec<(CompareOp, Expr<'db>)>),
-    And(Box<[Expr<'db>; 2]>),
-    Or(Box<[Expr<'db>; 2]>),
-    /// The first is the test, then what it is if that holds, and if not.
+    /// The first is the test, then what it is if that holds, and if not. So this is `and`
+    /// and `or` too.
     If(Box<[Expr<'db>; 3]>),
     /// The member of an enum that has this number, or `None`.
     Member(Box<Expr<'db>>),
@@ -343,6 +342,13 @@ impl<'db> ExprKind<'db> {
 }
 
 impl<'db> Expr<'db> {
+    /// `a and b`, or else `a or b`.
+    pub(crate) fn logic(is_and: bool, a: Self, b: Self, span: Span) -> Self {
+        let known = Expr::new(Ty::Bool, span, ExprKind::Bool(!is_and));
+        let parts = if is_and { [a, b, known] } else { [a, known, b] };
+        Expr::new(Ty::Bool, span, ExprKind::If(Box::new(parts)))
+    }
+
     pub(crate) fn new(ty: Ty<'db>, span: Span, kind: ExprKind<'db>) -> Self {
         Expr { ty, span, kind }
     }
@@ -374,9 +380,7 @@ impl<'db> Expr<'db> {
             | ExprKind::Member(a)
             | ExprKind::MemberName(a)
             | ExprKind::Convert(a) => smallvec![&**a],
-            ExprKind::Binary(_, sides) | ExprKind::And(sides) | ExprKind::Or(sides) => {
-                sides.iter().collect()
-            }
+            ExprKind::Binary(_, sides) => sides.iter().collect(),
             ExprKind::Call(_, all) | ExprKind::Make(all) => all.iter().map(|(_, e)| e).collect(),
             ExprKind::Compare(first, links) => {
                 let rest = links.iter().map(|(_, e)| e);
@@ -417,9 +421,7 @@ impl<'db> Expr<'db> {
             | ExprKind::Member(a)
             | ExprKind::MemberName(a)
             | ExprKind::Convert(a) => smallvec![&mut **a],
-            ExprKind::Binary(_, sides) | ExprKind::And(sides) | ExprKind::Or(sides) => {
-                sides.iter_mut().collect()
-            }
+            ExprKind::Binary(_, sides) => sides.iter_mut().collect(),
             ExprKind::Call(_, all) | ExprKind::Make(all) => {
                 all.iter_mut().map(|(_, e)| e).collect()
             }

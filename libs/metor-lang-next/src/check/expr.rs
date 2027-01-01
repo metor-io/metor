@@ -226,9 +226,8 @@ impl<'db> Checker<'db> {
             self.assume(value, is_and);
         }
         self.known.present = before;
-        let make = if is_and { ExprKind::And } else { ExprKind::Or };
         all.into_iter()
-            .reduce(|a, b| Expr::new(Ty::Bool, e.range, make(Box::new([a, b]))))
+            .reduce(|a, b| Expr::logic(is_and, a, b, e.range))
             .expect("the parser finds at least two")
     }
 

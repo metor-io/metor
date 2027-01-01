@@ -41,7 +41,7 @@ struct Capture<'db> {
 
 fn and<'db>(a: Expr<'db>, b: Expr<'db>) -> Expr<'db> {
     let span = b.span;
-    Expr::new(Ty::Bool, span, ExprKind::And(Box::new([a, b])))
+    Expr::logic(true, a, b, span)
 }
 
 impl<'db> Checker<'db> {
@@ -296,10 +296,7 @@ impl<'db> Checker<'db> {
                         .reduce(and)
                         .unwrap_or_else(|| Expr::new(Ty::Bool, span, ExprKind::Bool(true)));
                     any = Some(match any {
-                        Some(any) => {
-                            let either = ExprKind::Or(Box::new([any, test]));
-                            Expr::new(Ty::Bool, span, either)
-                        }
+                        Some(any) => Expr::logic(false, any, test, span),
                         None => test,
                     });
                 }
