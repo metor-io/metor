@@ -20,6 +20,8 @@
 
 #![warn(missing_debug_implementations, unreachable_pub)]
 
+#[cfg(feature = "native")]
+mod build;
 mod check;
 mod compiler;
 mod db;
@@ -34,6 +36,8 @@ mod llvm;
 mod lower;
 pub mod manifest;
 mod mir;
+#[cfg(feature = "native")]
+mod rust;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -44,6 +48,8 @@ mod unroll;
 pub mod verify;
 mod wasm;
 
+#[cfg(feature = "native")]
+pub use build::Build;
 pub use compiler::{Compiler, Diagnostic, Label, Module};
 #[cfg(feature = "native")]
 pub use llvm::{Jit, Machine, NativeError, Object};

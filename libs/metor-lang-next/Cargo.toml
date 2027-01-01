@@ -11,9 +11,10 @@ description = "The rewrite of metor-lang, which will replace it"
 # Runs programs in an interpreter, to look for the compiler's own mistakes.
 verify = []
 # Compiles to machine code too. It needs LLVM 21, which `nix develop .#native` has.
-native = ["dep:inkwell", "dep:metor-lang-std"]
+native = ["dep:ar_archive_writer", "dep:inkwell", "dep:metor-lang-std", "miette/fancy-no-backtrace"]
 
 [dependencies]
+ar_archive_writer = { version = "0.5.2", optional = true }
 inkwell = { version = "0.11", default-features = false, features = ["llvm21-1-prefer-dynamic", "target-aarch64", "target-arm", "target-x86"], optional = true }
 metor-lang-std = { workspace = true, optional = true }
 miette = { version = "7.2", default-features = false }
@@ -48,6 +49,10 @@ required-features = ["native"]
 
 [[test]]
 name = "objects"
+required-features = ["native"]
+
+[[test]]
+name = "rust"
 required-features = ["native"]
 
 [[test]]

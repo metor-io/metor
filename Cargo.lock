@@ -9219,9 +9219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "metor-lang-example"
+version = "0.14.2"
+dependencies = [
+ "metor-lang-next",
+ "metor-lang-std",
+]
+
+[[package]]
 name = "metor-lang-next"
 version = "0.14.2"
 dependencies = [
+ "ar_archive_writer",
  "inkwell",
  "libm",
  "metor-lang",

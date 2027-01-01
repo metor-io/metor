@@ -40,6 +40,7 @@ members = [
     "libs/metor-gpui",
     "libs/metor-expr",
     "libs/metor-lang",
+    "libs/metor-lang-example",
     "libs/metor-lang-next",
     "libs/metor-lang-std",
     "examples/adcs-fsw3",

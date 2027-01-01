@@ -155,7 +155,7 @@ Lines are without blanks and comments. The goals were set before generic classes
 | Checking and lowering, with the tree and MIR | 8,890 | 5,000 | 7,290 |
 | Borrow and MIR checkers | 1,200 | 900 | 940 |
 | WASM, linker, libraries | 1,890 | 1,700 | 2,330, of which `inline` and `unroll` are 530 |
-| LLVM and its ABI | 1,330 | 1,200 | 1,040, without the generated Rust |
+| LLVM and its ABI | 1,330 | 1,200 | 1,040, and 570 for the generated Rust |
 | Interpreter, without tests | 1,530 | 1,300 | 730 |
 
 No file should be over about 600 lines.

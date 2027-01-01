@@ -193,6 +193,27 @@ impl Compiler {
         deep(|| crate::llvm::object(&self.db, &exported, machine))
     }
 
+    /// Writes a Rust module that calls an [`Object`](crate::Object) of this. Each of
+    /// `existing` is the full name of a class or an enum, such as `frames.Imu`, and the
+    /// path of the Rust type to use for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`check`](Self::check) does, if that is not empty, or what Rust
+    /// cannot have.
+    #[cfg(feature = "native")]
+    pub fn rust_module(&self, existing: &[(String, String)]) -> Result<String, crate::NativeError> {
+        use crate::{NativeError, rust};
+        let exported = self.exported().map_err(NativeError::Source)?;
+        let module = deep(|| rust::rust(&self.db, &exported, existing));
+        module.map_err(|mistake| match mistake {
+            rust::Mistake::Source(file, error) => {
+                NativeError::Source(vec![locate(&self.db, file, &error)])
+            }
+            rust::Mistake::Unused(name) => NativeError::Unused(name),
+        })
+    }
+
     /// Compiles the same to machine code, and loads it here. `externs` finds the address of
     /// each C function that the program declares.
     ///

@@ -1,0 +1,25 @@
+[package]
+name = "metor-lang-example"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+description = "A crate that links functions written in metor-lang"
+
+[features]
+# Compiles the programs, which needs LLVM 21. Without this, the crate is empty.
+native = ["dep:metor-lang-next", "dep:metor-lang-std"]
+
+[dependencies]
+metor-lang-std = { workspace = true, optional = true }
+
+[build-dependencies]
+metor-lang-next = { path = "../metor-lang-next", features = ["native"], optional = true }
+
+[[test]]
+name = "calls"
+required-features = ["native"]
+
+[lints]
+workspace = true

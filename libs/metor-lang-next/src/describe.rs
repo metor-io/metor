@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use salsa::Database;
 
 use crate::db::{Def, SourceFile, export, line_column, prelude};
-use crate::host::{Entry, Role, Runs, defaults_type, host_params};
+use crate::host::{Entry, Role, defaults_type, host_params};
 use crate::manifest::{
     Arg, By, Class, Field, Function, Kind, Location, Manifest, Param, Type, TypeId, VERSION,
 };
@@ -43,11 +43,7 @@ impl<'db> Types<'db> {
 
     fn function(&mut self, entry: &Entry<'db>) -> Function {
         let db = self.db;
-        let def = match entry.runs {
-            Runs::Body(instance) => instance.def(db),
-            // It makes a class out of only defaults.
-            Runs::Defaults(def) => def,
-        };
+        let def = entry.def(db);
         let file = def.file(db);
         let params = host_params(db, def).map(|(param, span)| Param {
             name: param.name.to_string(),

@@ -347,6 +347,19 @@ pub struct Slice {
 }
 
 impl Slice {
+    /// Views `items`, for as long as those are borrowed.
+    ///
+    /// # Panics
+    ///
+    /// If there are more than a `u32` can count.
+    #[must_use]
+    pub fn new<T>(items: &[T]) -> Self {
+        Slice {
+            address: items.as_ptr().expose_provenance() as u64,
+            len: u32::try_from(items.len()).expect("a program counts with a `u32`"),
+        }
+    }
+
     /// The text that it views.
     ///
     /// # Safety

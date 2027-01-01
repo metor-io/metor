@@ -1,6 +1,6 @@
 # Machine code
 
-How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: steps 1 to 3 of [the order](#order) are built, and not reviewed yet, apart from the generated Rust module.
+How `metor-lang-next` is to make machine code, which is step 8. Status, 2027-01-01: steps 1 to 3 of [the order](#order) are built, and not reviewed yet.
 
 [The host boundary](host.md) already settles what an export looks like in C, and [externs](externs.md) what a call to Rust looks like. This is about the backend between them, and how LLVM reaches whoever uses it.
 
@@ -161,7 +161,7 @@ I lean to `lld`. A pack with Rust of its own needs cargo in any case, and so has
 
 1. **Scalars, control flow, and the JIT**, with the random scalar programs. *Built 2027-01-01.*
 2. **Values in memory, calls, the stack check, and externs**, with the whole suite in the harness. *Built 2027-01-01.*
-3. **Object files**, for x86-64, aarch64, and ARM. *Built 2027-01-01.* Then the Rust module that `host.md` describes, which is to be discussed first.
+3. **Object files**, for x86-64, aarch64, and ARM. Then the Rust module that `host.md` describes. *Built 2027-01-01.*
 4. **A static LLVM for releases.**
 5. **Packs**: how to link them, and `detumble_call`.
 

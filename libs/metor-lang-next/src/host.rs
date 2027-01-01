@@ -36,6 +36,16 @@ pub(crate) enum Runs<'db> {
     Defaults(Def<'db>),
 }
 
+impl<'db> Entry<'db> {
+    /// The function or class that source has for it.
+    pub(crate) fn def(&self, db: &'db dyn Database) -> Def<'db> {
+        match self.runs {
+            Runs::Body(instance) => instance.def(db),
+            Runs::Defaults(def) => def,
+        }
+    }
+}
+
 /// What there is to call for a function that `@export` marks.
 pub(crate) fn entries<'db>(db: &'db dyn Database, def: Def<'db>) -> Vec<Entry<'db>> {
     let mut entries = with_defaults(db, def.name(db).to_string(), Role::Function, def);

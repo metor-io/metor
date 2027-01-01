@@ -1,6 +1,6 @@
 # The host boundary
 
-Status, 2026-12-31: agreed, and built for WASM in `metor-lang-next`. Machine code and the generated Rust come with step 8.
+Status, 2027-01-01: agreed, and built in `metor-lang-next`, apart from `detumble_call` for packs.
 
 A host is any program that runs a compiled module. There are two: metor (`metor-fsw-3`), and the panel, on its branch. A third kind is planned: a Rust crate that links compiled functions into itself, some day as firmware for a Cortex-M. This is about how a host calls a function, and what it is told about it.
 
@@ -103,26 +103,49 @@ In a linked program these names are global, so an export named `log` would clash
 
 ### From a Rust crate
 
-`metor-lang` is a build dependency. `build.rs` compiles the source to an object file, and writes a Rust module from the manifest. That has the structs, and a safe function for each export:
+The compiler is a build dependency, so whoever builds the crate needs LLVM's libraries. `build.rs` has it write a static library, and a Rust module:
 
 ```rust
-#[repr(C)]
-pub struct DetumbleDefaults { pub k: f64 }
-
-pub fn detumble(
-    cx: &mut Context,
-    state: &mut DetumbleState,
-    estimate: &AttitudeEstimate,
-    mode: Option<&ModeCmd>,
-    k: f64,
-) -> Result<Option<MtqCmd>, Trap>;
+metor_lang_next::Build::new()
+    .file("src/frames.py")
+    .file("src/control.py")
+    .existing_type("frames.Imu", "crate::Imu")
+    .compile("programs");
 ```
+
+The crate includes that module, which has one for each file. In those are the types, and a safe function for each export:
+
+```rust
+include!(concat!(env!("OUT_DIR"), "/programs.rs"));
+
+pub mod control {
+    #[repr(C)]
+    pub struct DetumbleDefaults { pub limit: f64 }
+
+    pub fn detumble(
+        cx: &Context,
+        state: &mut Detumble,
+        imu: &crate::Imu,
+        mode: Option<&super::frames::Mode>,
+        limit: f64,
+    ) -> Result<Option<super::frames::Torque>, Trap>;
+}
+```
+
+`libs/metor-lang-example` is such a crate. `Context` and `Trap` are in `metor-lang-std`, which the crate depends on.
+
+- **A generic class is a generic struct**, as in `FixedStr<const N: usize>`. Rust has only `usize` for a length, so that is what a `u32` becomes.
+- **An optional or a union is an `enum`** with `#[repr(C, u8)]`, which has the layout that the program uses. A parameter or a result is a plain `Option`, where that is possible. A `Circle | Square` is called `CircleOrSquare`.
+- **The prelude's classes are generated too.** `existing_type` lets one crate use those of another, so that both have one `FixedStr`.
+- **`existing_type` uses a type that Rust has already.** The same assertions check it, so a field in another place does not compile. They check no types of fields, so an `i64` for an `f64` goes unnoticed.
+- **A field that starts with `_`** is only for the module that includes this. So that one can add methods, such as a `Display` for `FixedStr`.
+- **Not supported, with an error that says so:** a class with a `Slice` in it, an enum as a type parameter, and a union in a generic class that has one of its type parameters.
 
 - **Rust checks what is a convention elsewhere.** `&mut` cannot overlap with another argument, and a Rust `enum` or `bool` is always valid.
 - **`Option<&T>` is null for `None`** in Rust's own ABI, so it needs no conversion.
 - **The layout is checked when the crate is built**, by an assertion for each size and offset.
 
-The generator needs only the manifest. It comes with machine code, in step 8.
+The generator, `rust.rs`, reads the compiler's own types and not the manifest, which has each version of a generic class but not the class itself.
 
 ### Cortex-M
 
@@ -278,7 +301,7 @@ The exported functions are there already. `detumble_defaults`, and the `_init` o
 
 - **Logs** come with step 6, and **nodes** with step 7. What a node remembers is one more address, after the others.
 - **`metor.fsw`** moves over later. `Frame` is a protocol there and no base class, so each frame writes its own `timestamp` field, and metor checks that it is there.
-- **Machine code**, and with it the generated Rust and `detumble_call`, comes with step 8.
+- **`detumble_call`** comes with packs, in step 8.
 - **`Compiler::returned`**, which gives the type of an expression, comes when the panel moves over. The panel needs only the type's name, to write it in the source, since the manifest has the rest.
 
 ## Decided

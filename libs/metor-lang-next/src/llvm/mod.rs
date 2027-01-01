@@ -45,6 +45,8 @@ pub enum NativeError {
     Source(Vec<Diagnostic>),
     /// Nothing provides the extern of this name.
     Missing(String),
+    /// No export has this type, for which there is one in Rust.
+    Unused(String),
     /// There is no machine code for this kind of machine.
     Machine(String),
     /// LLVM refuses what the compiler made.
@@ -56,6 +58,7 @@ impl std::fmt::Display for NativeError {
         match self {
             NativeError::Source(errors) => write!(f, "the source has {} errors", errors.len()),
             NativeError::Missing(name) => write!(f, "nothing provides `{name}`"),
+            NativeError::Unused(name) => write!(f, "nothing that is exported uses `{name}`"),
             NativeError::Machine(triple) => write!(f, "this cannot compile for `{triple}`"),
             NativeError::Llvm(message) => write!(f, "LLVM: {message}"),
         }
